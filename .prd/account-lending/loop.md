@@ -91,7 +91,21 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
   installed app's bundle id (`ai.2lab.LlmuxIslands`, installed app running) — its live right-click
   check waits for the preview install instead of a side-by-side debug run.
 
+- 2026-12-11 live receipt (scratch daemon on :39456 from the branch's release binary, fake apikey
+  subscriptions shared-a / spare-1 / spare-2, recording mock upstream on :39457; user daemon :3456
+  untouched, scratch stopped by recorded pids):
+  - scenario 1: all three new subscriptions `pool: shared`, label `global`.
+  - `llmux pool assign spare-1 key:Z`, `spare-2 key:Z --until reset` → `pool list` shows both under Z.
+  - scenarios 2 + 5: Z,J alternating ×3 → upstream served `spare-1, shared-a` ×3; `current_by_lane`
+    `claude/key:…: spare-1`, `claude/shared: shared-a`.
+  - fallback/recovery: both Z members paused → Z served by `shared-a`; resumed → `spare-1`.
+  - scenario 11: TUI 200x45 first dashboard shows `pool` column (`global`, `Z`, `Z`) with `►` on each
+    lane's current; `a` → `s` → row → `d` opens `pool · spare-2` (Global, J, Z (current)); `k` Enter →
+    row reads `J`, status line `✓ ok moved spare-2 to J`, status API and config file agree.
+  - Fixed from it: `pool list` called a pool without its own mode "global" → `mode: follows scheduler`
+    (commit 75ead54). Final gate on 75ead54: `just check` 2399 passed; islands-core 66, macOS bridge 14.
+  - Captures kept privately (owner notes); not in this public repo.
+
 ## Next
 
-- Live receipts on a scratch daemon (port 39456, fake apikey subscriptions, recording mock upstream):
-  requests by key served from the right pool; TUI first dashboard and picker captures.
+- trinity merge-gate review (3 engines) → push branch, PR, CI → merge → preview → local daemon.
