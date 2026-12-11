@@ -1,30 +1,35 @@
 # account-lending — convergence loop
 
-SSOT: ./ssot.md (frozen) · Spec: ../28-account-lending-and-key-pools.md ·
-Evidence: ../research/key-account-binding-2026-12-10.md · Repo: 2lab-ai/llmux · Started: 2026-12-10
+SSOT: ./ssot.md (frozen, entry 3 = owner's design) · Spec: ../28-account-lending-and-key-pools.md ·
+Traces: ./trace.md · Evidence: ../research/key-account-binding-2026-12-10.md · Repo: 2lab-ai/llmux ·
+Started: 2026-12-10
 
-Status: R0 (research and plan) written; waiting for the owner's decisions D1–D6 in the spec. No code.
+Status: R1 (owner's pool model) written 2026-12-11; waiting for the owner's confirm of readings
+R1–R7 in the spec. No code.
 
-## Build facts (measured 2026-12-10)
+## Build facts (measured)
 
-- Code read at `origin/main` 334e9f7 (preview 2026-11-27-0748-334e9f74c91c), the build the shared-host
-  daemon runs (`llmux status`, 2026-12-10 17:0x KST).
-- The shared-host daemon runs `scheduler.mode = default`, save mode off, `routing.default_group = claude`.
-- The team bot's soma-work runtime points at that daemon (`auth-runtime.json` mode `llmux`, base URL on
-  the same host).
-- Rust gate for later rounds: `just check` (fmt + clippy -D warnings + tests).
+- Code read at `origin/main` 334e9f7 (preview 2026-11-27-0748-334e9f74c91c), the build both
+  daemons run (`llmux status`, 2026-12-10 and 2026-12-11).
+- The team's shared daemon runs `scheduler.mode = default` with save mode off. On 2026-12-11 it holds
+  13 accounts, 7 of them Claude; two new Claude subscriptions (0–1% used, reset in 10.3 h) are being
+  served first.
+- Rust gate for build rounds: `just check` (fmt + clippy -D warnings + tests).
 
-## R0 — plan (this round)
+## R1 — plan on the owner's model
 
 | ID | Work unit | Status | Gate / note |
 |---|---|---|---|
-| W0 | Stage 0 recipe tried on one lent Claude account on the shared host (operator run) | 🚪 | Owner go; needs an unassigned account. Observe: paused account shows 7d reading; after resume, activity shows it served |
-| W1 | Stage 1: per-account `tier` + `lend_until` in config, `select.rs` tier partition, status fields | 🚪 | D1. Contract tests = spec scenarios 1–4, RED first |
-| W2 | Stage 2: pools, policies, key→policy; lanes `(group, pool)` for `current` / `fable_current` / `manual_pin` | 🚪 | D2, D3, D6; human implementer + security review (#22) |
-| W3 | Stage 3: `GET /llmux/me` per-key view | 🚪 | D4; #248 and #257 constraints |
-| W4 | soma-work: `auth` card "my policy" section, admin policy column, key split per surface | 🚪 | D5; soma-work repo |
-| W5 | Delete orphan `paused_accounts` names; make `remove_account` drop its pause and limit entries | 🔴 | Independent; found while researching (schema.rs:1433) |
+| W6 | Owner confirms readings R1–R7 | 🚪 | Report page + one question |
+| W7 | External review of 28 + trace.md (two engines) | 🔴 | After W6; fix findings in the spec first |
+| W8 | Scheduler lanes: `(group, pool)` slots for `current` / `fable_current` / `manual_pin`, `in_lane`, per-pool mode, membership on the snapshot | 🔴 | Contract tests from trace T1, red first; `just check` |
+| W9 | Forward: pool order per tenant, walk lanes, retry-after over walked lanes, post-lease pool invariant | 🔴 | depends-on W8; scenarios 2–5, 7 |
+| W10 | Config + operator endpoints + CLI + TUI column + docs; `remove_account` drops its per-account entries | 🔴 | depends-on W8; trace T2; scenarios 1, 9 |
+| W11 | End time (`until`, `reset`) on the tick | 🔴 | depends-on W10; trace T3; scenario 6 |
+| W12 | Per-key view `GET /llmux/me` | 🚪 | Later phase; #248 allowlist + security review; separate PR |
+| W13 | soma-work: "my pools" on the `auth` card, admin pool column, separate keys for bot work and local Claude Code | 🚪 | soma-work repo; after W10 ships |
+| W14 | Delete orphan `paused_accounts` names on both daemons | 🔴 | Operator step after W10; config only |
 
 ## Next
 
-- Owner answers D1–D6 → external review of 28 → freeze → W1.
+- W6 → W7 → W8.

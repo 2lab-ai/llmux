@@ -1,158 +1,183 @@
-# 28 — Lending spare accounts, dedicated accounts, and per-key pools
+# 28 — Explicit pools: subscriptions in pools, keys choose pool order
 
-Status: **planned** — research and plan only, no code (2026-12-10). Not reviewed yet: the external
-review runs after the owner's decisions in [Open decisions](#open-decisions), because they change the design.
-Original requests (redacted) and frozen scope: [account-lending/ssot.md](account-lending/ssot.md).
+Status: **planned** — design fixed by the owner on 2026-12-11; waiting for the owner's confirm of
+[How this plan reads the owner's words](#how-this-plan-reads-the-owners-words), then an external
+spec review, then code. No code yet.
+Original requests and frozen scope: [account-lending/ssot.md](account-lending/ssot.md).
+Scenario traces (written before code): [account-lending/trace.md](account-lending/trace.md).
 Work units: [account-lending/loop.md](account-lending/loop.md).
-Prior-art notes: [research/key-account-binding-2026-12-10.md](research/key-account-binding-2026-12-10.md).
+Prior art and the as-built selection state: [research/key-account-binding-2026-12-10.md](research/key-account-binding-2026-12-10.md).
 
 ## Problem
 
-A team runs a soma-work bot ([team bot]) on a shared-host llmux daemon. Every Slack user of the bot
-has their own client key, and the bot runs short of Claude quota. Two asks arrived on 2026-12-10:
+llmux has one pool per backend group, and every key draws from it. A key cannot be given its own
+subscriptions. A subscription lent for a few days cannot be kept for the keys it was lent to. Nobody
+can see which subscriptions a key may use.
 
-1. **Lending.** An operator lends unassigned personal subscription accounts to the bot shortly before
-   their weekly refill (36 h or less left). The bot uses the lent accounts first and its own accounts
-   only after the lent ones are spent. The loan ends before the refill, and the refilled account goes
-   back to waiting for a person. The question asked: *can step 2 ("use the lent accounts first") work?*
-2. **Generic structure.** Bind a dedicated subscription to a specific user, add spare accounts freely,
-   and let each key holder see which pools and accounts apply to them. Today soma-work only sends a
-   key and a request; llmux decides everything, and nobody can see how.
+The trigger: a team lends unassigned subscriptions to a soma-work bot shortly before their weekly
+refill. The bot should spend the lent ones first, fall back to its usual ones, and give the lent ones
+back before the refill. (Today's scheduler already prefers a soon-to-refill subscription by score,
+but it does not guarantee it; see [Today](#today-as-built-334e9f7).)
 
-## Answer to "can step 2 work?" (as-built, 334e9f7)
+## The model (owner, 2026-12-11)
 
-**Mostly yes today, but as a preference, not a guarantee.** It becomes exact with Stage 1 below.
-
-- Lending = adding the account to the daemon's pool. That is live, with no restart
-  (`inject-account` / `login/start` → `apply_roster`, server.rs).
-- Under `scheduler.mode = default`, an account scores `headroom × urgency`, with
-  `urgency = 4 − 3 × (time to 7d reset ÷ 7 days)` (select.rs:747-766). At 36 h to reset the urgency is
-  **3.36×**. An account that reset a week ago scores **≈1.0×**.
-- The scheduler leaves the current account only when the challenger scores more than 1.25× the current
-  (`SWITCH_MARGIN`, select.rs:730, 594-630). A lent account at 36 h with headroom `h` takes over from
-  a current account with headroom `c` and urgency `u` when `3.36·h > 1.25·c·u`:
-  - Current just reset (`u ≈ 1.0`): the lent account wins when `h > 0.37·c`. This is almost always true.
-  - Equal headroom: the lent account wins only when the current resets more than **≈74 h** away.
-  - A bot account that itself resets sooner can stay current. Its quota would also be lost at its
-    reset, so "least total waste" keeps it. Strict "lent first" does not.
-- **Fable traffic** uses `fable_score`, which has a hyperbolic urgency (week ÷ time left, select.rs:770-812):
-  4.7× at 36 h. With equal headroom the lent account wins when the current Fable reset is more than **≈45 h** away.
-  A challenger with no live Fable window can never take over (select.rs:540-555).
-- **Spill to the bot's own accounts:** automatic. A lent account is ineligible at the 7d ceiling
-  (`seven_day_max`, 0.99), so selection moves to the next eligible account.
-- **Not covered today:**
-  - **A lent account with no running weekly window scores 1.0× and is used last** (`None => 1.0`,
-    select.rs:764). Only accounts that already have a reset time count as "perishable".
-  - **No reclaim timer.** Step 3 is a manual pause or remove before the reset. If it is forgotten, the
-    bot keeps draining the account's fresh week once its own accounts are spent.
-  - **Scope is the whole daemon.** Every key on that daemon draws from the lent account: the bot's
-    per-user keys, those users' local Claude Code (same key), environment keys and admin services.
-  - **Two daemons.** An account added to two daemons is scheduled twice, independently.
-  - **`round-robin` mode never moves proactively** (select.rs:611-613). Lending only helps after the
-    current account is exhausted.
-
-## As-built facts the design rests on
-
-| Fact | Evidence |
-|---|---|
-| The key is admission and metering only. The scheduler never sees it. | Tenant id kept as `Option<String>` "Counting only" (forward.rs:1393-1396, 405-407); `acquire_lease(state, group, &params, scope)` has no identity argument (forward.rs:1858, 3189-3194) |
-| One sticky current account per backend group, plus one for the Fable lane and one manual pin | `PoolState.current`, `fable_current`, `manual_pin` keyed by `BackendGroup` (scheduler/mod.rs:413, 421, 429) |
-| The request fast path leases whatever the group slot holds | `lease_for_scoped` reads `state.current.get(&slot)` (scheduler/mod.rs:1191-1220) |
-| The only candidate filter is `in_group` | select.rs:437-439, shared by pick, exhaustion and display ordering |
-| Accounts carry no label, owner or pool | `AccountConfig { name, credential }` (config/schema.rs:1175-1178); per-account state lives in name-keyed maps `paused_accounts` and `account_limits` (schema.rs:163, 169) |
-| Paused Claude accounts are still usage-polled | Poll roster = `healthy && is_polled_kind` (scheduler/usage.rs:616-623); paused accounts are never *probed* (docs/configuration.md:148). So a paused Codex account has no reading. |
-| A non-admin key can read nothing on `/llmux/*` | `control && !tenant.admin` → 403 (proxy/server.rs:2228-2232) |
-| Removing an account leaves its pause and limit entries | `Config::remove_account` only filters `accounts` (schema.rs:1433-1437) |
-| soma-work: one key per Slack user per daemon. Title and summary calls use the thread owner's key. A call with no user or key falls back to the shared key. | soma-work `src/auth/llmux-tenant-keys.ts:247-263, 433-492`; `src/auth/query-env-builder.ts:380-396`; title/summary owner keys in `src/conversation/title-generator.ts:47`, `summarizer.ts:72` |
-
-## Model (target)
-
-Four nouns. Each answers one question a key holder or operator asks.
+Three nouns:
 
 ```
-Account   physical  — a subscription login: group (claude/codex/…), quota windows, health
-Pool      logical   — a named set of accounts; membership may carry an end time
-Policy    logical   — an ordered list of tiers; each tier is one pool + "spill" or "stop"
-Key       identity  — a client key → one policy (default policy = [shared])
+Subscription   a logged-in account (claude / codex / grok / gemini / …). Belongs to exactly one pool.
+Pool           an explicit, named set of subscriptions with its own scheduler.
+               Built-in pool `shared` always exists. A newly added subscription lands in `shared`.
+Key            a client key. Holds an ordered list of pools to use first; `shared` is always last.
 ```
 
-- **Lending** is pool membership with an end time. Example: `lent` pool, account X, ends at
-  `reset(X) − 1h`.
-- **A dedicated account** is a pool that only one policy references. "Exclusive" also takes the account
-  out of the shared pool, on both sides (as in claude-relay-service `accountType=dedicated` and
-  sub2api `is_exclusive`).
-- **The bot's rule from the Slack message** is the policy `[lent → spill, bot-own → stop]`.
-- **Many keys share one policy.** A bot has one key per user, so policy binding cannot be one key per
-  dedicated account. soma-work assigns the policy when it issues each user's key.
-- **Scheduling stays as-built inside one lane = (group, pool).** Each lane has its own sticky slot, so
-  two populations never fight over one current account (with one slot per group the fight would leak
-  accounts across keys and thrash the cache; see the research note, "Two populations, one slot"). `acquire_lease` walks the policy's tiers and moves to the next tier only on
-  `Exhausted` from a `spill` tier.
-- **Visibility:** each key can read only its own view, `GET /llmux/me`. It shows the policy, its tiers,
-  each tier's accounts with weekly remaining and reset, the lane's current account, and the account
-  that served this key's last request. Emails are masked unless the key is admin. No other key or
-  pool is visible.
+Rules:
 
-## Staged plan
+1. Adding a subscription puts it in `shared`. Nothing else changes for anyone.
+2. An operator can move a subscription to another pool, which takes it out of `shared`.
+3. A key's pool order defaults to `[shared]`. An operator can put pools in front of it,
+   e.g. `[lent, shared]`.
+4. A request walks its key's pools in order. The first pool that can serve the request's model
+   group serves it. `shared` is the last resort.
+5. Inside a pool, that pool's scheduler picks the subscription. This is today's algorithm
+   (eligibility gate, perishability score, stickiness), run over that pool's members only.
+6. Keys are neutral about who holds them. One key may be one person, many people or a service.
+   llmux only sees keys.
 
-| Stage | What | Size | Answers |
+## How this plan reads the owner's words
+
+These are readings, not quotes. The owner's confirm is needed on each.
+
+| # | Owner's words | Reading in this plan | Why |
 |---|---|---|---|
-| 0 | No-code recipe (below) | 0 lines | Steps 1–3 by hand, Claude accounts only |
-| 1 | Per-account `tier` + `lend_until` (`"reset"` or epoch), applied across the whole daemon | ~150 lines + tests | Step 2 exact (tier before score), step 3 automatic |
-| 2 | Pools + policies + key→policy; lanes keyed `(group, pool)` | large: select/mod/forward/server/TUI | Dedicated per user, spare pools |
-| 3 | `GET /llmux/me` + soma-work `auth` card section + admin policy column | medium, two repos | "See my logical and physical structure" |
+| R1 | "각각의 key에 전용 pool이 있음" | A pool is named and **several keys may list the same pool**. A key with no extra pools lists only `shared`. | One soma-work bot uses one key per Slack user. Lending one subscription to "the bot" means many keys share one pool. |
+| R2 | "아무것도 사용할수 없는게 있을경우 공용 풀을 사용함" | **"Cannot serve" = the pool's scheduler returns `Exhausted` for this request's group**: no member of that group, or every member gated (paused, held by save mode, cooling down after a 429, over its weekly ceiling, login failed). Every request walks from the first pool again, so a subscription that recovers is used again on the next request. | Makes the fallback exact and testable. |
+| R3 | (same) | A 429 whose `retry-after` is 5 s or less still **waits on the same subscription**, as today (`SAME_ACCOUNT_WAIT_MAX`). It does not fall back to `shared`. | Keeps prompt-cache locality for a one-second blip. |
+| R4 | "스케쥴러는 pool에 할당됨" | Each pool keeps **its own sticky state** per model group: current subscription, Fable-lane current and manual pin. A pool may also set its own **`mode`** (`default` or `round-robin`; absent = the global mode). Weekly ceilings, save mode and probe settings stay global. | Separate sticky state is required, or keys fight over one current subscription (research note, "Two populations, one slot"). A per-pool mode is the plan's reading of "설정된 스케쥴러대로". |
+| R5 | "디폴트는 공용 풀" | Keys with no pool entry use the **daemon's default order**. It ships as `[shared]` and an operator can change it, e.g. to `[lent, shared]`. The built-in tenants `local` (keyless loopback) and `legacy` (the shared proxy key), soma-work's shared-key fallback, and keys issued later all follow it. | A bot issues a new key for every new user, and some of its calls fall back to the shared key. Without a daemon default those would skip the lent pool. |
+| R6 | (lending, from the 2026-12-10 message, step 3) | A move to a pool may carry an **end time** (`until`: a time, or `reset` = the subscription's next weekly reset minus 1 h). At the end time the subscription is **paused and moved back to `shared`**. It stays out of use until an operator resumes it. | "회수" means out of use. Returning it to `shared` while still active would hand it to everyone. |
+| R7 | "용도별로 키를 다르게 쓰니까" | Separate purposes need separate keys. **soma-work today gives each user one key for both bot work and their local Claude Code**, so a pool order on that key applies to both. Splitting them is soma-work work (W13), not llmux. | States the gap plainly. |
 
-**Stage 0 recipe (works on the current preview):**
-1. Log each unassigned Claude account into the daemon, then pause it at once (TUI `p` or
-   `POST /llmux/pause-account`). Paused Claude accounts keep their 7-day utilization and reset fresh
-   in `llmux status`. [추정] Between login and pause the new account can be picked, but only when
-   everything else is gated, because a new account scores 1.0×.
-2. To lend: resume an account whose reset is within 36 h and which has headroom left.
-3. Before its reset: pause it again. Do not remove it, so next week's readings keep coming.
+## Request path (target)
 
-**Stage 1 rules:**
-- `tier` partitions the eligible accounts. The scheduler picks from the lowest-numbered tier that has
-  any eligible account, then uses the as-built score and stickiness inside that tier.
-- When a lower-numbered tier becomes eligible, the scheduler switches at once (one cache miss).
-- `lend_until` makes the account ineligible at the end time, like a pause. `"reset"` resolves to the
-  live 7d `resets_at` minus a margin.
+`client_auth` resolves the key to a `Tenant` (unchanged) →
+`forward` reads `tenant.id` (unchanged, forward.rs:1393-1396) →
+**new:** look up the key's pool order in config `key_pools[tenant.id]`; if absent, use
+`default_pools`; append `shared` if not listed →
+**new:** for each pool, `acquire_lease(lane = (group, pool))`. The first `Ok` serves the request.
+`Exhausted` moves to the next pool. After the last pool, return 429 with the soonest `retry-after`
+over the lanes that were walked →
+forward, failover and metering as today. A 429 park inside a lane re-picks inside the same lane first.
 
-## Acceptance scenarios (Stage 1)
+The scheduler stays pure: membership is snapshot data (`AccountSnapshot.pool`), and the lane replaces
+today's `Option<BackendGroup>` argument. `in_group` becomes `in_lane`. It stays the one candidate
+predicate, so selection and the status/TUI order still cannot disagree.
 
-1. Lend account L (36 h to reset, 60% left) while the bot's current B has 99% left and just reset →
-   the next request is served by L (activity row shows L), and `llmux status` marks L `lent · until <t>`.
-2. Drive L to the 7d ceiling → the next request is served by B with no 429. Activity shows the switch.
-3. Advance the clock past `lend_until` → L is not selected even if others are gated, and the status
-   reads `lend ended`. A manual switch to L is refused.
-4. Fable request with L lent → served by L while L's Fable bucket has headroom.
+## Configuration (target)
+
+Top-level maps, like `paused_accounts` and `account_limits`. Account entries and client-key entries
+stay as they are, so the auth gate and the key store do not change.
+
+```jsonc
+"pools":         { "lent": { "mode": "default" } },            // `shared` is implicit
+"account_pools": { "claude:L": { "pool": "lent", "until": "reset" } },  // absent = shared
+"key_pools":     { "k-1a2b3c4d": ["lent"] },                    // key id (stable across rotate)
+"default_pools": []                                             // ships empty = [shared]
+```
+
+- **Key id is stable across rotation.** `rotate_client_key` keeps the id and only retires the old
+  digest (proxy/server.rs:949-968).
+- **Removing a subscription drops its `account_pools`, `paused_accounts` and `account_limits`
+  entries.** Today it leaves the last two behind (schema.rs:1433).
+- **A pool can be deleted only when empty and no key lists it.**
+- **Unknown names** (pool, key or account) in a write are rejected with 400. On load they are kept
+  but ignored, with a warning.
+
+## Operator surface (admin key, `/llmux/*`)
+
+| Action | Endpoint (target) | CLI (target) |
+|---|---|---|
+| Create / delete a pool, set its mode | `POST /llmux/pools` `{name, mode?}` · `POST /llmux/pools/remove` `{name}` | `llmux pool new|rm|mode` |
+| Move a subscription (optional end time) | `POST /llmux/pools/assign` `{account, pool, until?}` | `llmux pool assign <account> <pool> [--until reset|<time>]` |
+| Set a key's pool order | `POST /llmux/keys/pools` `{id, pools}` | `llmux key pools <id> <pool>…` |
+| Set the default order | `POST /llmux/pools/default` `{pools}` | `llmux pool default <pool>…` |
+| See it all | `GET /llmux/status`: each account gets `pool` and `pool_until`; new `pools[]` with members and current per group; `GET /llmux/keys`: each key gets `pools` | `llmux status`, TUI accounts tab `pool` column |
+
+All of these go through the existing admin gate (proxy/server.rs:2228) and the read-merge-write
+config path, followed by a live re-apply with no restart (as `apply_roster` does).
+
+## Per-key view (later phase)
+
+`GET /llmux/me` with the caller's own key returns that key's pool order, each pool's subscriptions
+(masked labels unless admin), weekly remaining and reset, the current subscription per pool, and the
+subscription that served the key's last request. No other key or pool is visible. This changes the
+control-plane gate, so it needs the #248 allowlist and a security review before merge. It is not part
+of the first build.
+
+## Today (as-built, 334e9f7)
+
+- The key decides admission and metering only. `acquire_lease(state, group, &params, scope)` takes no
+  identity (forward.rs:1858, 3189-3194).
+- There is one sticky current subscription per group, plus a Fable-lane current and a manual pin
+  (scheduler/mod.rs:413, 421, 429). The request fast path leases that slot (scheduler/mod.rs:1191-1220).
+- The `default` score is `headroom × urgency`, with `urgency = 4 − 3 × (time to reset ÷ 7 days)`
+  (select.rs:747-766). A subscription 36 h from its reset scores 3.36× its headroom. The scheduler
+  leaves the current subscription only when a challenger scores 1.25× more (select.rs:594-630).
+  A subscription with no live weekly window scores 1.0× and is used last (select.rs:764).
+- Live, 2026-12-11 on the team's shared daemon: two newly added Claude subscriptions, each at 0–1%
+  used and resetting in 10.3 h, and the scheduler already serving one of them. Other Claude
+  subscriptions there are at 66–100% used and reset in 55–148 h.
+- Paused Claude subscriptions keep their weekly reading. The usage poller takes `healthy` and
+  polled-kind accounts, whether paused or not (scheduler/usage.rs:616-623). On a local daemon,
+  2026-12-11: a paused subscription at 47% used, resetting in 109 h. Paused Codex subscriptions are
+  never probed, so they have no reading.
+
+## Who builds what
+
+- **No change to the auth gate, `ClientKey` or `Tenant`** in the first build. The pool order is a
+  config map read in `forward` by the tenant id that already reaches it. The operator endpoints are
+  new routes behind the existing admin gate.
+- **The per-key view (`/llmux/me`) changes what a non-admin key can read.** That is the auth surface:
+  llmux's rule is an agent-written PR with the owner's merge as the security backstop (#22 triage
+  notes). It is a separate PR with a security review.
+
+## Acceptance scenarios (first build)
+
+Each scenario is traced layer by layer in [trace.md](account-lending/trace.md) and becomes a contract
+test, red first.
+
+1. **New subscription goes to `shared`.** Add subscription S → `GET /llmux/status` shows
+   `S.pool = "shared"`, and a key with no pool order is served by S once S scores highest.
+2. **Lent first.** Create pool `lent`, assign L (`until: reset`), set key K's order `[lent]` → K's next
+   Claude request is served by L, even while a `shared` subscription scores higher. Another key with
+   order `[shared]` is never served by L.
+3. **Fallback.** Drive L over its weekly ceiling (or park it after a 429 with `retry-after` over 5 s)
+   → K's next request is served from `shared` with no 429. When L recovers, K's next request is
+   served by L again.
+4. **Group miss.** K sends a Codex request and `lent` has no Codex member → served from `shared`.
+5. **Per-pool stickiness.** Requests from K (on `lent`) and from J (on `shared`) alternate → neither
+   pool's current subscription changes because of the other key.
+6. **End time.** The clock passes L's `until` → L is paused and back in `shared`. K is served from
+   `shared`. A manual switch to L is refused while it is paused.
+7. **Default order.** Set `default_pools = [lent]` → a key with no entry, and the `legacy` and `local`
+   tenants, are served by L first.
+8. **Pool mode.** Set `lent.mode = round-robin` → inside `lent` the current subscription is kept until
+   it is ineligible, while `shared` keeps the global `default` behaviour.
+9. **Errors.** Assigning to an unknown pool, ordering an unknown pool, or deleting a non-empty pool
+   → 400, and the config is unchanged.
 
 ## Constraints
 
-- **#248 (data-plane allowlist):** `/llmux/me` and any per-key read must not open a new forwarded path.
-- **#257:** no per-key view built by proxying admin data through a helper.
-- **#22:** credential and auth-gate code needs a human implementer plus a security review, so Stage 2
-  and Stage 3 auth changes are not agent-only work.
-- Scheduler purity (AGENTS.md): pools and tiers enter `select.rs` as snapshot data, not IO.
-- This repo is public: host names, emails and team names stay out of `.prd`.
-
-## Open decisions
-
-| # | Decision | Default in this plan |
-|---|---|---|
-| D1 | "Lent first" as a strict tier, or the existing least-waste score | Strict tier (the operator's rule), score inside the tier |
-| D2 | When a dedicated tier is spent: spill to the shared pool, or stop with 429 | Per policy; the default policy stops (prior art fails closed) |
-| D3 | A dedicated account leaves the shared pool | Yes |
-| D4 | What a non-admin key may see | Pool names, masked account labels, remaining, reset |
-| D5 | soma-work uses one key per user for both bot work and local Claude Code | Split into two keys if bot and local use need different policies |
-| D6 | Product scope: README and 01-spec say one human's own accounts | Owner decision; see Tensions |
+- Scheduler purity (AGENTS.md): pool membership and pool mode enter `select.rs` as snapshot data.
+- Config writes are read-merge-write; a running daemon applies them live.
+- #248 and #257 apply to the later per-key view, not to the first build.
+- This repo is public: no host names, emails or team names in `.prd`.
 
 ## Tensions
 
-- **Scope.** `README.md:266` says "one human using their own accounts — no credential pooling",
-  `docs/remote.md:96` says "not for sharing accounts across people", and the 01-spec non-goals (`.prd/01-spec.md:46-48`)
-  say "One human's own accounts". Stage 2 and Stage 3 name per-person policies. The shared-host daemon
-  already serves many people's keys from one pool. Stage 1 adds no per-person semantics. Whether the
-  stated scope changes is the owner's call, and it is not settled here.
-- **Strict priority versus least waste.** Strict "lent first" can let a bot account that resets sooner
-  expire unused. The as-built score would have spent it first. D1 picks the operator's rule, and the
-  status view should show what the strict rule cost.
+- **Strict lent-first vs least waste.** The owner chose strict lent-first (2026-12-11). Pool order is
+  strict, so a `shared` subscription that resets sooner can expire unused while a key spends its lent
+  pool. Inside each pool the least-waste score still decides.
+- **Scope wording.** `README.md:266` ("one human using their own accounts") and the 01-spec non-goals
+  speak of people. The owner's 2026-12-11 answer: this feature is per key and makes no claim about
+  who holds a key. The first build's user-visible docs describe pools per key and change neither
+  sentence.

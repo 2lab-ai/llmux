@@ -3,7 +3,7 @@
 - Repo: `2lab-ai/llmux`.
 - Redaction (public repo): the Slack link is `[Slack DM link]`, the team bot's name is `[team bot]`.
   The unredacted text is kept in the owner's private notes.
-- Frozen: 2026-12-10. Changes only by an explicit owner message → append it below, then re-plan.
+- Frozen: 2026-12-10, appended 2026-12-11 (entry 3). Changes only by an explicit owner message → append it below, then re-plan.
 
 ## Verbatim dictation (oldest first)
 
@@ -35,6 +35,25 @@
 
    2.를 할 수 있을지가 궁금합니다."
 
+3. 2026-12-11 — owner's answers to the plan's open decisions (multiple choice + free text):
+
+   - Lent first: "Strict lent-first (Recommended)" — chosen option text: "Lent accounts always serve
+     first. Inside each group, today's soonest-reset scoring still decides. Needs the small change:
+     account priority + loan end time."
+   - When a dedicated account or lent tier is used up (free text):
+
+     "이렇게 해줘. 지금 물리적 구독을 추가하면 항상 공용 풀에 들어감.
+
+
+     각각의 구독마다 공용 풀에 디폴트로 들어가는데 이걸 특정 key 풀에 배정할수 있음. 그리고 키별로 어떤 풀을 먼저 사용할지 정할수 있음. 디폴트는 공용 풀이고 아무것도 사용할수 없는게 있을경우 공용 풍르 사용함. dedicated pool에 할당된 구독이 있으면 이 구독중에서 설정된 스케쥴러대로 사용함.
+
+
+     즉. pool을 명식적으로 분리하고 스케쥴러는 pool에 할당됨. 그리고 공용 pool은 디폴트로 모든 key에서 디폴트로 사용할수 있고, 각각의 key에 전용 pool이 있음. 이 key별로 먼저 저뇽ㅇ 풀이 있으면 전용 풀을 먼저 쓰고 그 다음에 없으면 공용 풀을 사용하도록해줘 
+
+
+     일단 이거 dotprd로 만들고 나서 나에게 human-readable한 리포트를 만들어서 보여주고 나에게 컨펌 받고 작업 ㄱ"
+   - Product scope (free text): "여기에는 누가 누구인지 한명인지는 중요하지 않고, 그냥 키별로 pool을 다르게 쓸수 있다는것임. 키에는 한명인지 여려명인지라는 판단과 중립적임. 용도별로 키를 다르게 쓰니까 "
+
 ## Fixed scope (from 1 and 2)
 
 - Research and plan only. No code change in this round.
@@ -45,3 +64,15 @@
 - Each key holder can see the logical structure (pools, rules) and the physical one (accounts) that
   apply to them.
 - The plan covers the scheduler, not only configuration.
+
+## Fixed scope (from 3, replaces the design parts of the scope above)
+
+- Pools are explicit. Every subscription belongs to one pool; a newly added subscription lands in
+  the built-in shared pool.
+- An operator can assign a subscription to another pool.
+- Each key has an ordered list of pools to use first. The default is the shared pool, and the
+  shared pool is the fallback whenever nothing earlier can serve.
+- Each pool has its own scheduler. Within a pool, the configured scheduler picks among that pool's
+  subscriptions.
+- Keys are neutral about who holds them (one person, many, or a service); keys are per purpose.
+- Order of work: update this `.prd` → a human-readable report to the owner → owner confirms → build.
