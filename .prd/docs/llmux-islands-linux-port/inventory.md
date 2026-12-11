@@ -23,6 +23,7 @@ Swift sources, not from the older planned-only documents 11 and 12.
 | Current/in-flight | Current account and per-provider counts | Same grouping and counters |
 | Pause/resume | POST /llmux/pause-account with paused boolean | Context action, optimistic busy state, authoritative refresh |
 | Remove | POST /llmux/remove-account with confirm=true | Confirmation dialog and authoritative refresh |
+| Pool (lend to a key) | POST /llmux/pools/assign {account, pool, until?}; keys from the dashboard's live `client_keys` | Pool and Until-next-reset submenus with a check on the current pool, pool label on the card, daemon refusal shown in the receipt |
 | API key add | POST /llmux/add-account | Kirigami form; secrets never enter logs, receipts, or persisted UI state |
 | Claude/Codex login | start/status/cancel login state machine | Browser flow progress, cancel, success/error receipt |
 | Grok login | Device-code URI and user code while daemon polls | Copy/open verification UI plus terminal verification receipt |

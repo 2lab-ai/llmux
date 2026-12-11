@@ -81,7 +81,7 @@ Instead:
 | Closed provider counters | tray tooltip/menu/warning icon plus optional compact layer surface | Same provider grouping and total; the portable tray API has no attention-status setter |
 | Native Usage/Statistics/Menu routes | Checkable Qt Quick segmented actions | Same semantic routes and state retention; Linux route `menu` is labelled Settings without changing macOS navigation |
 | SwiftUI colored quota-tile grid | Equal-width QML card delegates in GridLayout | Same account/current/attention state; Linux defaults to primary quota and reveals secondary detail in Advanced |
-| ContextMenu | Qt Quick Controls Menu | Pause/resume/remove actions and disable rules match |
+| ContextMenu | Qt Quick Controls Menu | Pause/resume, Pool / Until next reset, and remove actions and disable rules match |
 | alert/confirmationDialog/sheet | Kirigami.PromptDialog/Dialog | Destructive and channel changes require confirmation |
 | ProgressView | Kirigami.LoadingPlaceholder/BusyIndicator | Busy is operation-scoped, not global |
 | Linux-only contextual `Advanced` disclosure | Checkable labelled control plus conditional Qt Quick sections | Presentation-local only; macOS keeps its original hierarchy |

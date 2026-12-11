@@ -42,7 +42,9 @@ version, last_success_ms, retry_at_ms, and a sanitized error. It never contains
 the API key.
 
 UsageState contains ordered AccountTile values, current_by_group, aggregate
-in-flight counters, the add-dialog/login state, and empty/offline labels.
+in-flight counters, the add-dialog/login state, empty/offline labels, and
+`keys` — the live client keys a subscription can be lent to (`{id, name}`,
+revoked keys dropped, sorted by name; from the dashboard's `client_keys`).
 
 StatisticsState contains overview, model/client/health rows, 24h/72h heatmap
 data, data-quality labels, and ActivityReceipt values.
@@ -73,6 +75,13 @@ epoch milliseconds even when the daemon source document uses epoch seconds.
     gauges[]           five_hour | seven_day | fable_weekly
     warning_level      normal | warning | critical
     busy_action?
+    pool?              shared | key:<key id> | named pool (sent back verbatim)
+    pool_label?        global | the key's name | the pool's name
+    pool_until_ms?     loan end time; null without one
+
+`current` is also true for a subscription that is the current account of a
+non-shared lane (`current_by_lane`), so a lent subscription its key is using
+reads as in use.
 
 Gauge values contain used_fraction clamped to 0..1, remaining_fraction, reset
 timestamp/countdown, availability, and constraining. The renderer chooses only
@@ -112,7 +121,7 @@ the handle-to-real-id map and rejects unknown or stale handles before HTTP.
 
     id
     operation          login | add_account | remove_account | pause_account |
-                       settings | event | maintenance | autostart
+                       assign_pool | settings | event | maintenance | autostart
     target_display?
     started_at_ms
     finished_at_ms
@@ -157,6 +166,7 @@ correlation.
 
     AddAccount { name?, api_key }
     PauseAccount { account_id, paused }
+    AssignPool { account_id, pool, until? }
     RemoveAccount { account_id, confirmed }
     UpdateSettings { email_anonymous }
     UpsertEvent { event }
