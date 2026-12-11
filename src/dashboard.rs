@@ -762,7 +762,8 @@ pub struct PoolDoc {
 
 /// The pool list (`.prd/28` trace T2 6): `shared` first, then every named
 /// pool (members or not, from `named` — the live routing's named pools),
-/// then each key's dedicated pool that has a member, in pool order.
+/// then each key's dedicated pool that has a member or its own mode (the
+/// live `pool_modes`), in pool order.
 pub fn pool_docs(
     snapshot: &PoolSnapshot,
     named: &BTreeMap<String, crate::config::PoolConfig>,
@@ -787,19 +788,20 @@ pub fn pool_docs(
             members: members(name),
         });
     }
-    let mut dedicated: Vec<&str> = snapshot
+    let mut dedicated: Vec<&crate::scheduler::PoolId> = snapshot
         .accounts
         .iter()
-        .filter(|a| a.pool.key_id().is_some())
-        .map(|a| a.pool.0.as_str())
+        .map(|a| &a.pool)
+        .chain(snapshot.pool_modes.keys())
+        .filter(|pool| pool.key_id().is_some())
         .collect();
     dedicated.sort_unstable();
     dedicated.dedup();
-    for name in dedicated {
+    for pool in dedicated {
         pools.push(PoolDoc {
-            name: name.to_string(),
-            mode: None,
-            members: members(name),
+            name: pool.0.clone(),
+            mode: snapshot.pool_modes.get(pool).copied(),
+            members: members(&pool.0),
         });
     }
     pools
@@ -3295,6 +3297,50 @@ mod tests {
         assert_eq!(by_name, (0..6).collect::<Vec<_>>());
         assert!(view.snapshot.is_current(&AccountId("k".into())));
         assert_eq!(view.pool_labels.get("k").map(String::as_str), Some("Z"));
+    }
+
+    /// A key pool's own mode (rule 4, R4) rides the document: `pools` names
+    /// it, and the TUI's rebuilt snapshot carries it, so that lane's displayed
+    /// order runs in the mode its selector runs in.
+    #[test]
+    fn a_key_pool_mode_reaches_the_tui_through_the_document() {
+        let (pool, meta) = pooled();
+        let round_robin = crate::config::PoolConfig {
+            mode: Some(crate::config::SchedulerMode::RoundRobin),
+        };
+        let named: BTreeMap<String, crate::config::PoolConfig> = [
+            ("team".to_string(), round_robin.clone()),
+            ("key:k-1".to_string(), round_robin),
+        ]
+        .into_iter()
+        .collect();
+        let entry = |pool: &str| crate::config::AccountPool {
+            pool: pool.to_string(),
+            until: None,
+            until_source: None,
+        };
+        let assigned: BTreeMap<String, crate::config::AccountPool> = [
+            ("k", entry("key:k-1")),
+            ("k2", entry("key:k-1")),
+            ("t1", entry("team")),
+            ("t2", entry("team")),
+            ("t3", entry("team")),
+        ]
+        .into_iter()
+        .map(|(name, entry)| (name.to_string(), entry))
+        .collect();
+        let live: std::collections::BTreeSet<String> = ["k-1".to_string()].into_iter().collect();
+        pool.apply_pools(&named, &assigned, &live);
+        let json = serde_json::to_string(&pooled_doc(&pool, &meta)).expect("serialize");
+        let doc: DashboardDoc = serde_json::from_str(&json).expect("parse");
+        let key = doc
+            .pools
+            .iter()
+            .find(|p| p.name == "key:k-1")
+            .expect("key pool");
+        assert_eq!(key.mode, Some(crate::config::SchedulerMode::RoundRobin));
+        let view = crate::tui::view::DashboardView::from_doc(&doc);
+        assert_eq!(view.snapshot.pool_modes, pool.snapshot().pool_modes);
     }
 
     /// Additive both ways: a document from an older daemon (no pool fields)

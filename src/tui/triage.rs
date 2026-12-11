@@ -275,8 +275,14 @@ fn tier(account: &AccountSnapshot, gate: Option<IneligibleReason>) -> u8 {
         // Eligible but no weekly sample yet: "ready" — below the known rows.
         None => 3,
         // Save mode and an ended loan hold like a pause: an operator
-        // decision, not a fault.
-        Some(IneligibleReason::Paused | IneligibleReason::Saved | IneligibleReason::LendEnded) => 4,
+        // decision, not a fault. (The gate never says `NotInLane`; it sorts
+        // with them for completeness.)
+        Some(
+            IneligibleReason::Paused
+            | IneligibleReason::Saved
+            | IneligibleReason::LendEnded
+            | IneligibleReason::NotInLane,
+        ) => 4,
         // cold / unknown last — distinctly BELOW paused so a stale account
         // can't shadow an operator decision. (#33 keeps the label distinct.)
         Some(IneligibleReason::UsageStale) => 5,

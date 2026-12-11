@@ -300,12 +300,12 @@ impl DashboardView {
             // the non-Fable current; the churn fix lives in the daemon).
             fable_current: std::collections::BTreeMap::new(),
             manual_pin: Default::default(),
-            // Each named pool's own mode (`.prd/28` rule 4), so a lane's
-            // display order runs in the mode its selector runs in.
+            // Each named or key pool's own mode (`.prd/28` rule 4), so a
+            // lane's display order runs in the mode its selector runs in.
             pool_modes: doc
                 .pools
                 .iter()
-                .filter(|p| !crate::scheduler::PoolId::is_implicit_name(&p.name))
+                .filter(|p| p.name != crate::scheduler::PoolId::SHARED)
                 .filter_map(|p| {
                     p.mode
                         .map(|mode| (crate::scheduler::PoolId(p.name.clone()), mode))

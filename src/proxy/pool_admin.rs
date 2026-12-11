@@ -267,6 +267,46 @@ pub fn upsert_pool(
     Ok(created)
 }
 
+/// `POST /llmux/pools/mode`: set the selection mode of a named pool or of a
+/// live key's own `key:<id>` pool (`.prd/28` rule 4, R4); `None` = the pool
+/// follows the global scheduler mode again. A key pool's mode is stored as
+/// `pools["key:<id>"] = {mode}` and the entry is removed when cleared; a
+/// named pool keeps its entry. `shared` is refused: it always follows
+/// `scheduler.mode`. Returns the stored mode.
+pub fn set_pool_mode(
+    config: &mut Config,
+    pool: &str,
+    mode: Option<SchedulerMode>,
+) -> Result<Option<SchedulerMode>, PoolAdminError> {
+    if pool == PoolId::SHARED || pool == GLOBAL_ALIAS {
+        return Err(invalid(
+            "shared follows the scheduler's mode (scheduler.mode); set that instead",
+        ));
+    }
+    match pool.strip_prefix(PoolId::KEY_PREFIX) {
+        Some(id) => {
+            require_live_key(config, id)?;
+            match mode {
+                Some(mode) => {
+                    config
+                        .pools
+                        .insert(pool.to_string(), PoolConfig { mode: Some(mode) });
+                }
+                None => {
+                    config.pools.remove(pool);
+                }
+            }
+        }
+        None => {
+            require_named_pool(config, pool)?;
+            if let Some(named) = config.pools.get_mut(pool) {
+                named.mode = mode;
+            }
+        }
+    }
+    Ok(mode)
+}
+
 /// `POST /llmux/pools/remove`: delete a named pool. Refused while any
 /// account is in it, any key's `key_pools` lists it, or `default_pools`
 /// lists it.
@@ -341,11 +381,13 @@ pub fn set_key_pools(
 }
 
 /// A revoked key's pools end with it (`.prd/28` rule 6): its `key_pools`
-/// entry is dropped and its dedicated members return to `shared` (their
-/// entries are removed). Returns the accounts that returned.
+/// entry and its own pool's mode are dropped, and its dedicated members
+/// return to `shared` (their entries are removed). Returns the accounts that
+/// returned.
 pub fn release_key(config: &mut Config, id: &str) -> Vec<String> {
     config.key_pools.remove(id);
     let dedicated = PoolId::for_key(id).0;
+    config.pools.remove(&dedicated);
     let returned: Vec<String> = config
         .account_pools
         .iter()
@@ -366,6 +408,14 @@ pub struct LoansSettled {
     /// `(account, pool)`: a loan whose end time had passed, returned to
     /// `shared` and paused.
     pub ended: Vec<(String, String)>,
+    /// Accounts due to end that the config does not list (removed from the
+    /// file while the daemon still serves them): nothing to end, so they
+    /// stay refused live until the roster is re-applied.
+    pub missing: Vec<String>,
+    /// Accounts due to end whose entry in the config no longer ends now (it
+    /// is gone, or names another end): the file already moved past the live
+    /// state, which the caller re-applies.
+    pub stale: Vec<String>,
 }
 
 /// The loan tick's config edit, against a fresh read (`.prd/28` rule 5,
@@ -378,7 +428,9 @@ pub struct LoansSettled {
 ///   `until` is never moved.
 /// - `due`: accounts whose loan's end time has passed. Each one, and each
 ///   loan just resolved to a time already past, whose stored `until` is at
-///   or before `now` loses its entry (back to `shared`) and is paused.
+///   or before `now` loses its entry (back to `shared`) and is paused. A due
+///   account the config does not list is left alone and reported in
+///   `missing`; one whose entry no longer ends now, in `stale`.
 pub fn settle_loans(
     config: &mut Config,
     resets: &[(String, u64)],
@@ -403,12 +455,21 @@ pub fn settle_loans(
         .cloned()
         .collect();
     for account in candidates {
+        if !config.accounts.iter().any(|a| a.name == account) {
+            if due.contains(&account) && !settled.missing.contains(&account) {
+                settled.missing.push(account);
+            }
+            continue;
+        }
         let ended = config
             .account_pools
             .get(&account)
             .and_then(|entry| entry.until)
             .is_some_and(|until| until <= now);
-        if !ended || !config.accounts.iter().any(|a| a.name == account) {
+        if !ended {
+            if due.contains(&account) && !settled.stale.contains(&account) {
+                settled.stale.push(account);
+            }
             continue;
         }
         if let Some(entry) = config.account_pools.remove(&account) {
@@ -761,10 +822,51 @@ mod tests {
         assign(&mut config, "a", "key:k-1", None, None, NOW).expect("a");
         assign(&mut config, "b", "lent", None, None, NOW).expect("b");
         config.key_pools.insert("k-1".into(), names(&["lent"]));
+        set_pool_mode(&mut config, "key:k-1", Some(SchedulerMode::RoundRobin)).expect("mode");
         assert_eq!(release_key(&mut config, "k-1"), names(&["a"]));
         assert!(!config.key_pools.contains_key("k-1"));
         assert!(!config.account_pools.contains_key("a"));
+        assert!(!config.pools.contains_key("key:k-1"), "its mode goes too");
         assert_eq!(config.account_pools["b"].pool, "lent", "other pools stay");
+        assert!(config.pools.contains_key("lent"));
+    }
+
+    /// Rule 4 (R4): a named pool or a live key's own pool sets its mode;
+    /// `None` follows the scheduler again. A key pool's mode is stored as
+    /// `pools["key:<id>"]` and removed, not emptied, when cleared; a named
+    /// pool keeps its entry. `shared`, `global`, an unknown pool and a
+    /// revoked or unknown key are refused and change nothing.
+    #[test]
+    fn set_pool_mode_on_named_and_key_pools() {
+        let mut config = config();
+        let round_robin = Some(SchedulerMode::RoundRobin);
+        assert_eq!(
+            set_pool_mode(&mut config, "key:k-1", round_robin).expect("key"),
+            round_robin
+        );
+        assert_eq!(config.pools["key:k-1"].mode, round_robin);
+        set_pool_mode(&mut config, "lent", round_robin).expect("named");
+        assert_eq!(config.pools["lent"].mode, round_robin);
+
+        set_pool_mode(&mut config, "key:k-1", None).expect("follow");
+        assert!(!config.pools.contains_key("key:k-1"));
+        set_pool_mode(&mut config, "lent", None).expect("follow");
+        assert_eq!(config.pools["lent"].mode, None);
+        assert!(config.pools.contains_key("lent"), "the named pool stays");
+
+        for pool in [
+            "shared",
+            "global",
+            "ghost",
+            "key:k-old",
+            "key:k-ghost",
+            "key:",
+        ] {
+            let before = config.clone();
+            let err = set_pool_mode(&mut config, pool, round_robin).expect_err(pool);
+            assert!(!reason(err).is_empty(), "{pool}");
+            assert_eq!(config, before, "{pool}");
+        }
     }
 
     // ---- loan tick (`.prd/28` rule 5, trace T3) ----
@@ -817,10 +919,22 @@ mod tests {
         assert_eq!(config.account_pools["b"].until, Some(NOW + 1));
         assert!(!config.paused_accounts.contains("b"));
         assert!(!config.paused_accounts.contains("gone"));
+        // An account the config does not list, and one whose stored end is
+        // not due (moved since the live state read it), are reported, not
+        // edited.
+        assert_eq!(done.missing, names(&["gone"]));
+        assert_eq!(done.stale, names(&["b"]));
+        let read = config.clone();
         assert_eq!(
             settle_loans(&mut config, &[], &due, NOW),
-            LoansSettled::default()
+            LoansSettled {
+                missing: names(&["gone"]),
+                stale: names(&["a", "b"]),
+                ..LoansSettled::default()
+            },
+            "a's entry is gone now too"
         );
+        assert_eq!(config, read, "nothing left to edit");
     }
 
     /// A first reading less than an hour before the reset resolves to a time

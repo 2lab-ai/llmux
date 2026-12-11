@@ -71,7 +71,7 @@ Key            a client key. Uses its dedicated pool first, then its extra pools
 | TUI switcher (`s`) and right-click account menu | The same column | `d` in the switcher, or `Pool…` in the right-click menu, opens a picker of `Global`, every live key by name, and the named pools. `Enter` assigns; `u` assigns until the next reset. |
 | llmux Islands (macOS, Linux) | A check mark on the current choice | Right-click a subscription → **Pool** → `Global` or a key name; **Until next reset** → a key name |
 | CLI | `llmux status` shows the pool | `llmux pool assign <account> global|key:<key>|<pool> [--until reset|<time>]`, `llmux key pools <id> <pool>…`, `llmux pool new|rm|mode|default` |
-| HTTP (admin key) | `GET /llmux/status`: per account `pool`, `pool_label`, `pool_until`; `current_by_lane`, `pools[]` (`current` / `current_by_group` stay the `shared` lane); `GET /llmux/keys`: `pools` per key | `POST /llmux/pools/assign`, `/llmux/pools`, `/llmux/pools/remove`, `/llmux/pools/default`, `/llmux/keys/pools` |
+| HTTP (admin key) | `GET /llmux/status`: per account `pool`, `pool_label`, `pool_until`; `current_by_lane`, `pools[]` (`current` / `current_by_group` stay the `shared` lane); `GET /llmux/keys`: `pools` per key | `POST /llmux/pools/assign`, `/llmux/pools`, `/llmux/pools/mode`, `/llmux/pools/remove`, `/llmux/pools/default`, `/llmux/keys/pools` |
 
 Screens lead with global and the keys, as the owner described; named pools also appear in the TUI picker, and an Islands tile in a named pool shows it as a checked, disabled row.
 
@@ -84,6 +84,8 @@ Each scenario becomes a contract test that starts red. Scenarios 11–14 are cli
    higher. Another key J is never served by L.
 3. L reaches its weekly ceiling (from headers or a poll), or gets a 429 with `retry-after` over 5 s.
    K's next request is served from `shared` with no 429. Once L recovers, K's next request is served by L again.
+   A ceiling seen only by a poll takes effect at the next evaluation tick (at most a minute), as it
+   does for a `shared` current today (trace rev 9).
    - **3b.** L gets a 429 with no `retry-after`. K is served from `shared` at once, with no 502 and
      no 8 s pacing on L.
 4. K sends a Codex request and `key:K` has no Codex member, so `shared` serves it. If no lane in K's

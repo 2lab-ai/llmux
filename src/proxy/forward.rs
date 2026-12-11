@@ -1955,8 +1955,9 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 _ => {
                     // Real exhaustion (quota windows) or upstream-mandated
                     // retry-after parks: a 429 carrying the honest wait —
-                    // `info.retry_after` is the min park expiry for mandated
-                    // parks, the soonest window reset otherwise.
+                    // `info.retry_after` is the soonest recovery over the
+                    // walked lanes ([`combine_exhaustion`]): mandated park
+                    // expiries and window resets.
                     ctx.log("=== ERROR ===\nall accounts exhausted".to_string());
                     ctx.flush_log(state);
                     state.emit(ActivityEvent::Error {
@@ -1975,22 +1976,18 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // 3d), and the activity rows name its pool.
         let lane = lease.lane().clone();
         ctx.served_pool = Some(lane.pool.clone());
-        // Routing invariant: the lease comes from a lane of THIS request's
-        // walk, and when a group filter is active the leased credential MUST
-        // belong to that group — a mismatch is a routing bug (the scheduler
-        // handed back an out-of-walk or out-of-group account), never served.
+        // Routing invariant ([`lease_mismatch`]): a mismatch is a routing bug
+        // (the scheduler handed back an out-of-walk, out-of-pool or
+        // out-of-group account), never served.
         let leased_group = BackendGroup::from_kind(credential.kind());
-        let mismatch = if lane.group != group || !order.contains(&lane.pool) {
-            Some(format!(
-                "{account} was leased from lane {}/{} outside the request's walk",
-                lane.group.map(|g| g.as_str()).unwrap_or("legacy"),
-                lane.pool
-            ))
-        } else {
-            group
-                .filter(|group| *group != leased_group)
-                .map(|group| format!("{account} is {leased_group} but request routed to {group}"))
-        };
+        let mismatch = lease_mismatch(
+            &account,
+            &lane,
+            lease.account_pool(),
+            leased_group,
+            group,
+            &order,
+        );
         if let Some(mismatch) = mismatch {
             tracing::error!(
                 account = %account, ?group, ?leased_group, ?lane,
@@ -3257,6 +3254,44 @@ fn walk_lanes(snapshot: &PoolSnapshot, order: &[PoolId], group: Option<BackendGr
     }
 }
 
+/// The request loop's routing invariant (`.prd/28` trace T1 3d): the lease
+/// comes from a lane of THIS request's walk, the leased account was a member
+/// of that lane's pool when it was leased (`account_pool`, recorded under
+/// the lease's lock), and when a group filter is active the leased
+/// credential belongs to that group. `Some` names the violation — a routing
+/// bug, answered 500 and never served. Pure.
+fn lease_mismatch(
+    account: &AccountId,
+    lane: &Lane,
+    account_pool: &PoolId,
+    leased_group: BackendGroup,
+    group: Option<BackendGroup>,
+    order: &[PoolId],
+) -> Option<String> {
+    let lane_name = || {
+        format!(
+            "{}/{}",
+            lane.group.map(|g| g.as_str()).unwrap_or("legacy"),
+            lane.pool
+        )
+    };
+    if lane.group != group || !order.contains(&lane.pool) {
+        return Some(format!(
+            "{account} was leased from lane {} outside the request's walk",
+            lane_name()
+        ));
+    }
+    if account_pool != &lane.pool {
+        return Some(format!(
+            "{account} is in pool {account_pool} but was leased from lane {}",
+            lane_name()
+        ));
+    }
+    group
+        .filter(|group| *group != leased_group)
+        .map(|group| format!("{account} is {leased_group} but request routed to {group}"))
+}
+
 /// Lease for one attempt of a request walking `order` (`.prd/28` trace T1
 /// 3c). Pass 1 takes the walk's lanes in order, skipping a lane that is
 /// heuristic-degraded (its usable members are all parked by retry-after-less
@@ -3302,7 +3337,7 @@ fn acquire_walk(
     let mut failed = Vec::with_capacity(lanes.len());
     for pass in [NORMAL, UNSWEPT, SWEPT] {
         for (lane, _) in lanes.iter().filter(|(_, rank)| *rank == pass) {
-            match acquire_lease_in(state, lane, params, scope) {
+            match acquire_lease_in(state, lane, params, scope, swept) {
                 Ok(lease) => return Ok(lease),
                 Err(info) => failed.push(info),
             }
@@ -3330,13 +3365,23 @@ fn has_unswept_candidate(
 }
 
 /// The one answer of a walk whose every lane failed (`.prd/28` trace T1 3c).
-/// Any lane cooldown-blocked → `CooldownBlocked` with the soonest park, and
-/// `upstream_mandated` of THAT park (the first lane's on a tie); otherwise
-/// `WindowBlocked` with the soonest of the lanes' own window answers.
-/// `eligible` is the sum over the lanes. With one lane this is that lane's
-/// answer unchanged. Pure.
+/// `eligible` is the sum over the lanes.
+///
+/// - Any lane cooldown-blocked → `CooldownBlocked` with the soonest park as
+///   `min_expiry`, and `upstream_mandated` of THAT park; on a tie the
+///   mandated park wins, so the answer never depends on the lane order.
+///   - Not mandated (the grace park / 502 path): `retry_after` is that park.
+///   - Mandated (the 429 path): `retry_after` is the soonest honest wait over
+///     EVERY walked lane — mandated parks and window-blocked lanes' resets
+///     alike — since the client may come back as soon as any lane recovers.
+///     A non-mandated park is never sooner here (it would have won).
+/// - Otherwise `WindowBlocked` with the soonest of the lanes' own window
+///   answers.
+///
+/// With one lane this is that lane's answer unchanged. Pure.
 fn combine_exhaustion(lanes: &[ExhaustInfo]) -> ExhaustInfo {
     let eligible = lanes.iter().map(|info| info.eligible).sum();
+    let soonest_wait = lanes.iter().filter_map(|info| info.retry_after).min();
     let soonest_park = lanes
         .iter()
         .filter_map(|info| match info.kind {
@@ -3346,10 +3391,14 @@ fn combine_exhaustion(lanes: &[ExhaustInfo]) -> ExhaustInfo {
             } => Some((min_expiry, upstream_mandated)),
             select::ExhaustionKind::WindowBlocked => None,
         })
-        .min_by_key(|(min_expiry, _)| *min_expiry);
+        .min_by_key(|(min_expiry, upstream_mandated)| (*min_expiry, !*upstream_mandated));
     match soonest_park {
         Some((min_expiry, upstream_mandated)) => ExhaustInfo {
-            retry_after: Some(min_expiry),
+            retry_after: if upstream_mandated {
+                soonest_wait
+            } else {
+                Some(min_expiry)
+            },
             kind: select::ExhaustionKind::CooldownBlocked {
                 min_expiry,
                 upstream_mandated,
@@ -3357,7 +3406,7 @@ fn combine_exhaustion(lanes: &[ExhaustInfo]) -> ExhaustInfo {
             eligible,
         },
         None => ExhaustInfo {
-            retry_after: lanes.iter().filter_map(|info| info.retry_after).min(),
+            retry_after: soonest_wait,
             kind: select::ExhaustionKind::WindowBlocked,
             eligible,
         },
@@ -3397,13 +3446,17 @@ fn walk_sweep_state(
 }
 
 /// Lease the current account of `lane`; when that fails, run one selection
-/// pass in the lane and try once more. `Err` carries why the lane is
-/// exhausted plus the honest recovery hint ([`lane_exhaustion`]).
+/// pass in the lane and try once more. A heuristic-degraded lane's selection
+/// prefers a candidate this request has not 429'd (`swept`;
+/// [`select::pick_in_avoiding`]), so a lane the walk ranked for its unswept
+/// candidate yields one. `Err` carries why the lane is exhausted plus the
+/// honest recovery hint ([`lane_exhaustion`]).
 fn acquire_lease_in(
     state: &AppState,
     lane: &Lane,
     params: &select::SelectParams,
     scope: select::RequestScope,
+    swept: &HashSet<AccountId>,
 ) -> Result<crate::scheduler::AccountLease, ExhaustInfo> {
     let now = SystemTime::now();
     // Heuristic-degraded selection MUST go through `pick`, not the sticky
@@ -3425,7 +3478,10 @@ fn acquire_lease_in(
             return Ok(lease);
         }
     }
-    match state.pool.evaluate_in(lane, params, now, scope) {
+    match state
+        .pool
+        .evaluate_in_avoiding(lane, params, now, scope, swept)
+    {
         // `Decision::Exhausted` predates the reason split; classify on a
         // fresh snapshot so a cooldown park answers with its own expiry.
         Decision::Exhausted { .. } => Err(lane_exhaustion(state, lane, params, scope)),
@@ -8822,7 +8878,7 @@ mod tests {
         params: &select::SelectParams,
         scope: select::RequestScope,
     ) -> Result<crate::scheduler::AccountLease, ExhaustInfo> {
-        acquire_lease_in(state, &Lane::shared(group), params, scope)
+        acquire_lease_in(state, &Lane::shared(group), params, scope, &HashSet::new())
     }
 
     /// A live client key `id`, so its dedicated `key:<id>` pool exists.
@@ -9473,6 +9529,59 @@ mod tests {
         );
     }
 
+    /// A failed walk whose answer is an upstream-mandated cooldown (the 429
+    /// path): on a tie for the soonest park the mandated park wins, whatever
+    /// the lane order, and the `retry-after` is the soonest honest wait over
+    /// every walked lane — a window-blocked lane's reset included — while
+    /// `min_expiry` stays the soonest park. A non-mandated answer (the grace
+    /// park / 502 path) is unchanged.
+    #[test]
+    fn a_failed_walks_mandated_429_answers_the_soonest_honest_wait() {
+        let secs = Duration::from_secs;
+        let window = |retry: Option<u64>, eligible| ExhaustInfo {
+            retry_after: retry.map(secs),
+            kind: select::ExhaustionKind::WindowBlocked,
+            eligible,
+        };
+        let park = |expiry: u64, upstream_mandated, eligible| ExhaustInfo {
+            retry_after: Some(secs(expiry)),
+            kind: select::ExhaustionKind::CooldownBlocked {
+                min_expiry: secs(expiry),
+                upstream_mandated,
+            },
+            eligible,
+        };
+        let mandated = |expiry: u64, retry: u64, eligible| ExhaustInfo {
+            retry_after: Some(secs(retry)),
+            kind: select::ExhaustionKind::CooldownBlocked {
+                min_expiry: secs(expiry),
+                upstream_mandated: true,
+            },
+            eligible,
+        };
+        assert_eq!(
+            combine_exhaustion(&[park(5, false, 1), park(5, true, 1)]),
+            park(5, true, 2)
+        );
+        assert_eq!(
+            combine_exhaustion(&[park(5, true, 1), park(5, false, 1)]),
+            park(5, true, 2)
+        );
+        assert_eq!(
+            combine_exhaustion(&[park(600, true, 1), window(Some(100), 2)]),
+            mandated(600, 100, 3)
+        );
+        assert_eq!(
+            combine_exhaustion(&[window(None, 1), park(600, true, 1), window(Some(900), 1)]),
+            mandated(600, 600, 3)
+        );
+        assert_eq!(
+            combine_exhaustion(&[window(Some(1), 1), park(8, false, 1)]),
+            park(8, false, 2),
+            "the 502 path keeps the soonest park"
+        );
+    }
+
     /// The walk-wide sweep check (trace T1 3c): with one lane it is exactly
     /// the lane's heuristic-degraded mode and candidate count; across lanes a
     /// lane that serves normally vetoes it, and a lane with no leasable
@@ -9531,5 +9640,242 @@ mod tests {
         record_7d(&state, "s", 0.1);
         state.pool.record_429(&AccountId("s".into()), None, now);
         assert_eq!(check(&[key, shared]), (true, 3));
+    }
+
+    /// Pass 2 leases an UNSWEPT candidate from a lane it ranked as having one
+    /// (`.prd/28` trace T1 3c): `key:k-1` holds A (429'd by this request,
+    /// the sooner park) and B (not), `shared` holds S (not); every lane is
+    /// heuristic-parked, so pass 1 serves nothing. The degraded pick in
+    /// `key:k-1` must not hand A back.
+    #[test]
+    fn pass_two_leases_an_unswept_candidate_of_its_lane() {
+        let state = pool_state(
+            "http://127.0.0.1:9",
+            vec![
+                oauth_account("a", "at-a"),
+                oauth_account("b", "at-b"),
+                oauth_account("s", "at-s"),
+            ],
+            |c| {
+                c.client_keys.push(live_key("k-1"));
+                assign(c, "a", "key:k-1");
+                assign(c, "b", "key:k-1");
+            },
+        );
+        let now = SystemTime::now();
+        state
+            .pool
+            .record_429(&AccountId("a".into()), None, now - Duration::from_secs(4));
+        state.pool.record_429(&AccountId("b".into()), None, now);
+        state.pool.record_429(&AccountId("s".into()), None, now);
+        let swept: HashSet<AccountId> = [AccountId("a".into())].into_iter().collect();
+        let order = state.pool_routing.order_for("k-1");
+        let lease = acquire_walk(
+            &state,
+            &order,
+            Some(BackendGroup::Claude),
+            &state.select_params(),
+            select::RequestScope::NonFable,
+            &swept,
+        )
+        .expect("pass 2 serves");
+        assert_eq!(lease.account_id(), &AccountId("b".into()));
+        assert_eq!(lease.lane().pool, PoolId::for_key("k-1"));
+    }
+
+    /// The request loop's routing invariant (trace T1 3d): a lease from a lane
+    /// of the walk is refused (500) when the leased account's pool is not the
+    /// lane's pool, when the lane is outside the walk, or when the credential
+    /// is of another group.
+    #[test]
+    fn the_routing_invariant_checks_the_walk_the_pool_and_the_group() {
+        let claude = Some(BackendGroup::Claude);
+        let account = AccountId("a".into());
+        let order = [PoolId::for_key("k-1"), PoolId::shared()];
+        let key = Lane::new(claude, PoolId::for_key("k-1"));
+        let check = |lane: &Lane, pool: &PoolId, leased: BackendGroup| {
+            lease_mismatch(&account, lane, pool, leased, claude, &order)
+        };
+        assert_eq!(check(&key, &key.pool, BackendGroup::Claude), None);
+        assert_eq!(
+            check(&key, &PoolId::shared(), BackendGroup::Claude).as_deref(),
+            Some("a is in pool shared but was leased from lane claude/key:k-1")
+        );
+        let outside = Lane::new(claude, PoolId::for_key("k-2"));
+        assert!(check(&outside, &outside.pool, BackendGroup::Claude)
+            .is_some_and(|m| m.contains("outside the request's walk")));
+        assert!(check(&key, &key.pool, BackendGroup::Codex)
+            .is_some_and(|m| m.contains("but request routed to")));
+    }
+
+    /// A 7d reading for `account` resetting `resets_in` from now.
+    fn record_7d_resetting(state: &AppState, account: &str, utilization: f64, resets_in: u64) {
+        let now = SystemTime::now();
+        let reading = rl_headers::ParsedRateLimitHeaders {
+            seven_day: Some(rl_headers::WindowReading {
+                utilization,
+                resets_at: now + Duration::from_secs(resets_in),
+            }),
+            ..Default::default()
+        };
+        state
+            .pool
+            .record_headers(&AccountId(account.into()), &reading, now);
+    }
+
+    /// The `retry-after` seconds of a 429.
+    fn retry_after_secs(response: &Response) -> u64 {
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        response
+            .headers()
+            .get("retry-after")
+            .expect("retry-after")
+            .to_str()
+            .expect("ascii")
+            .parse()
+            .expect("seconds")
+    }
+
+    /// With no pools, the window-blocked 429's `retry-after` is what
+    /// `origin/main` 334e9f7 answers for the same snapshot (its pool-wide
+    /// `soonest_reset`, select.rs:1180-1193 there) whenever the request's
+    /// lane holds every account with a reset: routing off, or one backend
+    /// group. With routing on and another group resetting sooner, the answer
+    /// is the request's own group's reset — trace rev 3's recorded change
+    /// (a Codex reset no longer answers a Claude request).
+    #[tokio::test]
+    async fn a_poolless_window_429_answers_as_before_within_its_group() {
+        let upstream = "http://127.0.0.1:9"; // never reached
+                                             // Routing off: every account is the legacy lane's.
+        let state = pool_state(
+            upstream,
+            vec![oauth_account("a", "at-a"), codex_account("cx", "at-cx")],
+            |c| c.routing.enabled = false,
+        );
+        record_7d_resetting(&state, "a", 1.0, 5 * 3_600);
+        record_7d_resetting(&state, "cx", 1.0, 2 * 3_600);
+        let response = forward(&state, client_request(OPUS)).await;
+        let secs = retry_after_secs(&response);
+        assert!(
+            (7_190..=7_200).contains(&secs),
+            "soonest of all, got {secs}"
+        );
+
+        // Routing on, one group: the same pool-wide minimum.
+        let state = pool_state(
+            upstream,
+            vec![oauth_account("a", "at-a"), oauth_account("b", "at-b")],
+            |_| {},
+        );
+        record_7d_resetting(&state, "a", 1.0, 5 * 3_600);
+        record_7d_resetting(&state, "b", 1.0, 2 * 3_600);
+        let response = forward(&state, as_tenant(client_request(OPUS), "k-1")).await;
+        let secs = retry_after_secs(&response);
+        assert!(
+            (7_190..=7_200).contains(&secs),
+            "soonest of all, got {secs}"
+        );
+
+        // Routing on, two groups (trace rev 3): Claude answers its own reset,
+        // where 334e9f7 answered the sooner Codex one.
+        let state = pool_state(
+            upstream,
+            vec![oauth_account("a", "at-a"), codex_account("cx", "at-cx")],
+            |_| {},
+        );
+        record_7d_resetting(&state, "a", 1.0, 5 * 3_600);
+        record_7d_resetting(&state, "cx", 1.0, 2 * 3_600);
+        let response = forward(&state, client_request(OPUS)).await;
+        let secs = retry_after_secs(&response);
+        assert!(
+            (5 * 3_600 - 10..=5 * 3_600).contains(&secs),
+            "the Claude lane's own reset, got {secs}"
+        );
+    }
+
+    /// A poll (not response headers) puts A, K's warm current, over its 7d
+    /// ceiling. The lease fast path leaves the ceiling to the evaluation
+    /// tick, so K's next request is still served by A — exactly as a warm
+    /// `shared` current is today — and after the tick K is served from
+    /// `shared`. Response headers would move it at once (scenario 3); these
+    /// answers carry none.
+    #[tokio::test]
+    async fn a_polled_ceiling_moves_a_warm_lane_at_the_tick_as_shared_does() {
+        let poll_over_ceiling = |state: &AppState, account: &str| {
+            let now = SystemTime::now();
+            let usage = crate::scheduler::usage::UsageSnapshot {
+                seven_day: Some(rl_headers::WindowReading {
+                    utilization: 1.0,
+                    resets_at: now + Duration::from_secs(86_400),
+                }),
+                scoped: Vec::new(),
+            };
+            state
+                .pool
+                .record_usage(&AccountId(account.into()), &usage, now);
+        };
+        let tick = |state: &AppState| {
+            let params = state.select_params();
+            for lane in crate::proxy::server::eval_lanes(&state.pool, true) {
+                state.pool.evaluate_in(
+                    &lane,
+                    &params,
+                    SystemTime::now(),
+                    select::RequestScope::NonFable,
+                );
+            }
+        };
+        let headerless = |shared: &MockShared, n: usize| {
+            let mut script = shared.script.lock().expect("lock");
+            for _ in 0..n {
+                script.push_back(Scripted::RequireBearer {
+                    accept: &["at-a", "at-s"],
+                    body: "{}",
+                });
+            }
+        };
+
+        // K's dedicated lane.
+        let shared = MockShared::default();
+        headerless(&shared, 3);
+        let upstream = spawn_mock(shared.clone()).await;
+        let state = pool_state(
+            &upstream,
+            vec![oauth_account("a", "at-a"), oauth_account("s", "at-s")],
+            |c| {
+                c.client_keys.push(live_key("k-1"));
+                assign(c, "a", "key:k-1");
+            },
+        );
+        let k = || as_tenant(client_request(OPUS), "k-1");
+        assert_eq!(forward(&state, k()).await.status(), StatusCode::OK);
+        poll_over_ceiling(&state, "a");
+        assert_eq!(forward(&state, k()).await.status(), StatusCode::OK);
+        tick(&state);
+        assert_eq!(forward(&state, k()).await.status(), StatusCode::OK);
+        assert_eq!(
+            bearers(&shared),
+            ["Bearer at-a", "Bearer at-a", "Bearer at-s"]
+        );
+
+        // The same sequence on a `shared` lane with no pools.
+        let shared = MockShared::default();
+        headerless(&shared, 3);
+        let upstream = spawn_mock(shared.clone()).await;
+        let state = pool_state(
+            &upstream,
+            vec![oauth_account("a", "at-a"), oauth_account("s", "at-s")],
+            |_| {},
+        );
+        assert_eq!(forward(&state, k()).await.status(), StatusCode::OK);
+        assert_eq!(bearers(&shared), ["Bearer at-a"]);
+        poll_over_ceiling(&state, "a");
+        assert_eq!(forward(&state, k()).await.status(), StatusCode::OK);
+        tick(&state);
+        assert_eq!(forward(&state, k()).await.status(), StatusCode::OK);
+        assert_eq!(
+            bearers(&shared),
+            ["Bearer at-a", "Bearer at-a", "Bearer at-s"]
+        );
     }
 }

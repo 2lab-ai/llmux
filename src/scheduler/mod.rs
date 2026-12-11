@@ -105,7 +105,8 @@ impl PoolId {
     }
 
     /// Whether `name` can only be an implicit pool (`shared` or `key:*`),
-    /// never a named one in config `pools`.
+    /// never a named one (config `pools` may hold a `key:*` entry, but only
+    /// for that key pool's mode).
     pub fn is_implicit_name(name: &str) -> bool {
         name == Self::SHARED || name.starts_with(Self::KEY_PREFIX)
     }
@@ -611,9 +612,10 @@ pub struct PoolState {
     /// failure, a recorded 429 park, operator pause) or expiry. Cleared on
     /// the pinned account's 429.
     pub manual_pin: BTreeMap<LaneSlot, ManualPin>,
-    /// Selection mode of each named pool that sets one (config
-    /// `pools[].mode`); a pool absent here follows the global mode. Never
-    /// holds `shared` or a `key:*` pool. Set by [`Self::apply_pools`].
+    /// Selection mode of each pool that sets one (config `pools[].mode`): a
+    /// named pool, or a live key's own `key:<id>` pool; a pool absent here
+    /// follows the global mode. Never holds `shared`. Set by
+    /// [`Self::apply_pools`].
     pub pool_modes: BTreeMap<PoolId, crate::config::SchedulerMode>,
     /// `(account, pool)` assignments that named a pool which does not exist,
     /// already warned about; see [`AccountPool::apply_pools`].
@@ -743,7 +745,8 @@ impl PoolState {
     ///   use. A suspended key is still live, so its members stay.
     /// - A named pool missing from `pools` resolves to `shared`; it is
     ///   returned in the result so the caller can warn.
-    /// - Pool modes are taken from `pools`; `shared` and `key:*` never carry one.
+    /// - Pool modes are taken from `pools`: a named pool's, and a `key:<id>`
+    ///   pool's while the key is live; `shared` never carries one.
     /// - Every current / Fable current / manual pin whose account is no
     ///   longer a member of its lane is dropped (as [`AccountPool::reload_accounts`]
     ///   drops a removed account's), so the next evaluation of that lane picks
@@ -782,7 +785,10 @@ impl PoolState {
         }
         self.pool_modes = pools
             .iter()
-            .filter(|(name, _)| !PoolId::is_implicit_name(name))
+            .filter(|(name, _)| match name.strip_prefix(PoolId::KEY_PREFIX) {
+                Some(key_id) => live_key_ids.contains(key_id),
+                None => name.as_str() != PoolId::SHARED,
+            })
             .filter_map(|(name, pool)| pool.mode.map(|mode| (PoolId(name.clone()), mode)))
             .collect();
         // A slot keeps its account only while that account is still a member
@@ -1139,6 +1145,15 @@ impl PoolState {
             .iter()
             .find(|a| &a.id == target)
             .ok_or_else(|| SwitchError::UnknownAccount(target.clone()))?;
+        // Membership first (`.prd/28` trace T1 3c): a target moved to another
+        // pool between the pick and this commit is refused, before the gate,
+        // so no manual pin can waive it.
+        if !select::in_lane(target_snapshot, lane) {
+            return Err(SwitchError::TargetIneligible {
+                account: target.clone(),
+                reason: select::IneligibleReason::NotInLane,
+            });
+        }
         let headers_only = select::headers_only_mode_in(&snapshot, params, lane, now);
         let heuristic_degraded = select::heuristic_degraded_mode_in(&snapshot, params, lane, now);
         // The selector may legitimately pick a Heuristic-parked account in
@@ -1492,13 +1507,13 @@ impl std::fmt::Debug for AccountPool {
 }
 
 /// No account is currently usable. Carries WHY (issue #71): a transient
-/// cooldown park answers with its own seconds-scale expiry, a genuine
-/// window/health exhaustion answers with the soonest window reset — so the
-/// proxy never advertises a window-reset-scale `retry-after` for an 8s park.
+/// cooldown park vs a genuine window/health exhaustion. The client-facing
+/// `retry-after` is not computed here: the request walk answers with the
+/// lane's own recovery on a fresh snapshot (`proxy::forward::lane_exhaustion`),
+/// so a lease refusal never advertises another lane's or group's reset.
 #[derive(Debug, thiserror::Error)]
-#[error("no account available (retry after {retry_after:?})")]
+#[error("no account available ({kind:?})")]
 pub struct NoAccountAvailable {
-    pub retry_after: Option<Duration>,
     /// Transient cooldown park vs real quota/health exhaustion.
     pub kind: select::ExhaustionKind,
     /// How many accounts the answer speaks for (in-scope count, not the
@@ -1576,18 +1591,9 @@ impl AccountPool {
         let now = SystemTime::now();
         let mut state = self.write();
         let no_account = |state: &PoolState| {
-            let snapshot = state.snapshot();
             let (kind, eligible) =
-                select::classify_exhaustion_in(&snapshot, params, lane, scope, now);
-            let retry_after = match kind {
-                select::ExhaustionKind::CooldownBlocked { min_expiry, .. } => Some(min_expiry),
-                select::ExhaustionKind::WindowBlocked => select::soonest_reset(&snapshot, now),
-            };
-            NoAccountAvailable {
-                retry_after,
-                kind,
-                eligible,
-            }
+                select::classify_exhaustion_in(&state.snapshot(), params, lane, scope, now);
+            NoAccountAvailable { kind, eligible }
         };
         // Lease the sticky current of the request's OWN scope: a Fable request
         // reads `fable_current`, a non-Fable request `current`.
@@ -1609,6 +1615,11 @@ impl AccountPool {
         let headers_only = select::headers_only_mode_in(&snapshot, params, lane, now);
         let heuristic_degraded = select::heuristic_degraded_mode_in(&snapshot, params, lane, now);
         let unusable = match snapshot.accounts.iter().find(|a| a.id == current) {
+            // A current that is no longer a member of the lane (its pool
+            // changed after the slot was written; `.prd/28` trace T1 3c) is
+            // refused like an ineligible one: the caller falls back to a
+            // selection pass among the lane's members.
+            Some(acct) if !select::in_lane(acct, lane) => true,
             // Reuse the pure gate so the lease agrees with what the selector
             // chose. Auth failure, operator pause and a RetryAfter cooldown
             // always refuse; a Heuristic cooldown refuses UNLESS the group is
@@ -1642,7 +1653,6 @@ impl AccountPool {
         // Re-borrow mutably now that the immutable checks are done.
         let Some(acct) = state.account_mut(&current) else {
             return Err(NoAccountAvailable {
-                retry_after: None,
                 kind: select::ExhaustionKind::WindowBlocked,
                 eligible: 0,
             });
@@ -1657,8 +1667,10 @@ impl AccountPool {
             // describe a different credential than the one this request will
             // send, which is exactly the race the guards exist to refuse.
             fingerprint: AccountFingerprint::of(acct),
-            // The lane this lease was served from, under the same lock.
+            // The lane this lease was served from, and the account's pool,
+            // both under the same lock.
             lane: lane.clone(),
+            account_pool: acct.pool.clone(),
         };
         Ok(lease)
     }
@@ -1702,10 +1714,24 @@ impl AccountPool {
         now: SystemTime,
         scope: select::RequestScope,
     ) -> select::Decision {
+        self.evaluate_in_avoiding(lane, params, now, scope, &std::collections::HashSet::new())
+    }
+
+    /// [`Self::evaluate_in`] for a request that has already 429'd the
+    /// accounts in `avoid`: the selection is [`select::pick_in_avoiding`], so
+    /// a heuristic-degraded lane prefers a candidate outside `avoid`.
+    pub fn evaluate_in_avoiding(
+        &self,
+        lane: &Lane,
+        params: &select::SelectParams,
+        now: SystemTime,
+        scope: select::RequestScope,
+        avoid: &std::collections::HashSet<AccountId>,
+    ) -> select::Decision {
         let slot = lane.slot();
         let mut state = self.write();
         let snapshot = state.snapshot();
-        let decision = select::pick_in(&snapshot, params, lane, now, scope);
+        let decision = select::pick_in_avoiding(&snapshot, params, lane, now, scope, avoid);
         match &decision {
             select::Decision::Stay => decision,
             select::Decision::Switch { to } => {
@@ -2213,6 +2239,7 @@ pub struct AccountLease {
     credential: AccountCredential,
     fingerprint: AccountFingerprint,
     lane: Lane,
+    account_pool: PoolId,
 }
 
 /// Manual impl: never print the pinned credential (it holds live secrets).
@@ -2246,6 +2273,13 @@ impl AccountLease {
     /// the lease — the lane every later call for the request must use.
     pub fn lane(&self) -> &Lane {
         &self.lane
+    }
+
+    /// The leased account's pool AT LEASE TIME, recorded under the same lock
+    /// as [`Self::lane`] — the request loop's routing invariant checks it
+    /// equals the lane's pool.
+    pub fn account_pool(&self) -> &PoolId {
+        &self.account_pool
     }
 }
 
@@ -3514,12 +3548,24 @@ mod tests {
         assert_eq!(pool.snapshot().accounts[0].in_flight, 0);
     }
 
+    /// The lease refusal says why (issue #71); the client's `retry-after` is
+    /// the walk's (`proxy::forward::lane_exhaustion`), not the lease's.
     #[test]
-    fn lease_for_without_selection_reports_soonest_reset() {
+    fn lease_for_without_selection_reports_the_park() {
         let pool = AccountPool::new(&[oauth_account("a")]);
         pool.record_429(&id("a"), Some(Duration::from_secs(3600)), SystemTime::now());
         let err = pool.lease_for(None, &params()).unwrap_err();
-        assert!(err.retry_after.is_some());
+        assert!(
+            matches!(
+                err.kind,
+                select::ExhaustionKind::CooldownBlocked {
+                    upstream_mandated: true,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.eligible, 1);
     }
 
     #[test]
@@ -4888,15 +4934,157 @@ mod tests {
             Decision::Stay,
             "the round-robin pool keeps its eligible current"
         );
-        // A mode on `shared` or a key pool in a hand-edited `pools` is ignored.
+        // A mode on `shared` in a hand-edited `pools` is ignored; a key
+        // pool's is taken only while its key is live (rule 4, R4).
+        let round_robin = Some(crate::config::SchedulerMode::RoundRobin);
         pool.apply_pools(
             &named_pools(&[
-                ("shared", Some(crate::config::SchedulerMode::RoundRobin)),
-                ("key:k-1", Some(crate::config::SchedulerMode::RoundRobin)),
+                ("shared", round_robin),
+                ("key:k-1", round_robin),
+                ("key:k-dead", round_robin),
             ]),
             &BTreeMap::new(),
             &live_keys(&["k-1"]),
         );
-        assert!(pool.snapshot().pool_modes.is_empty());
+        assert_eq!(
+            pool.snapshot().pool_modes,
+            [(
+                PoolId::for_key("k-1"),
+                crate::config::SchedulerMode::RoundRobin
+            )]
+            .into_iter()
+            .collect()
+        );
+    }
+
+    /// Rule 4 (R4) for a key's own pool: `round-robin` on `key:k-1` keeps
+    /// that lane's eligible current while `shared`, on the global default
+    /// mode, moves to the clearly better score. Revoking the key drops the
+    /// mode with the members.
+    #[test]
+    fn a_key_pool_with_its_own_mode_round_robins_while_shared_stays_default() {
+        let pool = AccountPool::new(&[
+            oauth_account("s1"),
+            oauth_account("s2"),
+            oauth_account("l1"),
+            oauth_account("l2"),
+        ]);
+        let pools = named_pools(&[("key:k-1", Some(crate::config::SchedulerMode::RoundRobin))]);
+        let assigned = assignments(&[("l1", "key:k-1"), ("l2", "key:k-1")]);
+        pool.apply_pools(&pools, &assigned, &live_keys(&["k-1"]));
+        let key_pool = PoolId::for_key("k-1");
+        let snapshot = pool.snapshot();
+        assert_eq!(
+            select::lane_mode(&snapshot, &params(), &key_pool),
+            crate::config::SchedulerMode::RoundRobin
+        );
+        assert_eq!(
+            select::lane_mode(&snapshot, &params(), &PoolId::shared()),
+            crate::config::SchedulerMode::Default
+        );
+        let reset = NOW_SECS + 3 * 86_400;
+        for (name, used) in [("s1", 0.9), ("s2", 0.1), ("l1", 0.9), ("l2", 0.1)] {
+            pool.record_usage(&id(name), &usage(Some(reading(used, reset))), now());
+        }
+        let non_fable = select::RequestScope::NonFable;
+        let shared = Lane::shared(Some(BackendGroup::Claude));
+        let key = Lane::new(Some(BackendGroup::Claude), key_pool.clone());
+        {
+            let mut state = pool.write();
+            state
+                .commit_switch_in(&shared, None, &id("s1"), &params(), now(), non_fable)
+                .expect("seed shared current");
+            state
+                .commit_switch_in(&key, None, &id("l1"), &params(), now(), non_fable)
+                .expect("seed key current");
+        }
+        assert_eq!(
+            pool.evaluate_in(&shared, &params(), now(), non_fable),
+            Decision::Switch { to: id("s2") },
+            "shared follows the global default mode"
+        );
+        assert_eq!(
+            pool.evaluate_in(&key, &params(), now(), non_fable),
+            Decision::Stay,
+            "the round-robin key pool keeps its eligible current"
+        );
+
+        pool.apply_pools(&pools, &assigned, &BTreeSet::new());
+        assert!(pool.snapshot().pool_modes.is_empty(), "revoked: no mode");
+    }
+
+    /// Lane membership at the commit (`.prd/28` trace T1 3c): a switch
+    /// decided in `shared` whose target is moved to another key's pool before
+    /// the commit is refused, and a manual pin on the target does not waive it.
+    #[test]
+    fn a_commit_refuses_a_target_that_left_the_lane_between_pick_and_commit() {
+        let pool = AccountPool::new(&[oauth_account("a"), oauth_account("b")]);
+        let reset = NOW_SECS + 86_400;
+        pool.record_usage(&id("a"), &usage(Some(reading(0.1, reset))), now());
+        pool.record_usage(&id("b"), &usage(Some(reading(0.9, reset))), now());
+        let non_fable = select::RequestScope::NonFable;
+        let shared = Lane::shared(Some(BackendGroup::Claude));
+        let mut state = pool.write();
+        let snapshot = state.snapshot();
+        assert_eq!(
+            select::pick_in(&snapshot, &params(), &shared, now(), non_fable),
+            Decision::Switch { to: id("a") }
+        );
+        state.apply_pools(
+            &BTreeMap::new(),
+            &assignments(&[("a", "key:k-j")]),
+            &live_keys(&["k-j"]),
+        );
+        let commit = |state: &mut PoolState| {
+            state.commit_switch_in(&shared, None, &id("a"), &params(), now(), non_fable)
+        };
+        let refused = Err(SwitchError::TargetIneligible {
+            account: id("a"),
+            reason: IneligibleReason::NotInLane,
+        });
+        assert_eq!(commit(&mut state), refused, "a is in key:k-j now");
+        assert_eq!(state.current.get(&shared.slot()), None);
+        state.manual_pin.insert(
+            shared.slot(),
+            ManualPin {
+                account: id("a"),
+                until: now() + MANUAL_PIN_DURATION,
+            },
+        );
+        assert_eq!(commit(&mut state), refused, "a pin does not waive it");
+        assert_eq!(state.current.get(&shared.slot()), None);
+    }
+
+    /// Lane membership at the lease (`.prd/28` trace T1 3c): a slot whose
+    /// current is no longer a member of the lane is not leased. `apply_pools`
+    /// drops such slots under the lock, so the stale slot is built directly.
+    #[test]
+    fn the_lease_fast_path_refuses_a_current_outside_the_lane() {
+        let pool = AccountPool::new(&[oauth_account("a"), oauth_account("b")]);
+        pool.apply_pools(
+            &BTreeMap::new(),
+            &assignments(&[("a", "key:k-j")]),
+            &live_keys(&["k-j"]),
+        );
+        let non_fable = select::RequestScope::NonFable;
+        let shared = Lane::shared(Some(BackendGroup::Claude));
+        pool.write().current.insert(shared.slot(), id("a"));
+        assert!(
+            pool.lease_in(&shared, &params(), non_fable).is_err(),
+            "a left shared"
+        );
+        let key = Lane::new(Some(BackendGroup::Claude), PoolId::for_key("k-j"));
+        pool.write().current.insert(key.slot(), id("b"));
+        assert!(
+            pool.lease_in(&key, &params(), non_fable).is_err(),
+            "b was never in key:k-j"
+        );
+        // The walk's fallback, a selection pass, picks among the members.
+        assert_eq!(
+            pool.evaluate_in(&shared, &params(), SystemTime::now(), non_fable),
+            Decision::Switch { to: id("b") }
+        );
+        let lease = pool.lease_in(&shared, &params(), non_fable).expect("b");
+        assert_eq!(lease.account_id(), &id("b"));
     }
 }

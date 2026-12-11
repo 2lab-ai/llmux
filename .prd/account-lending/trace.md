@@ -167,6 +167,33 @@ Files: src/proxy/server.rs (tick), src/scheduler/{select,mod}.rs, src/config/*.
 
 ## Trace Deviations
 
+- **2026-12-11, rev 9 (merge-gate review, code):**
+  - ADDED T1 3c/3d: the lease fast path and the commit refuse an account that is not a member of the
+    lane (`NotInLane`; the lease falls back to a selection pass, no pin waives it). The routing
+    invariant also checks that the leased account's pool, recorded under the lease's lock, is the
+    lane's pool (500).
+  - MODIFIED T1 3c pass 2 (before: the degraded pick of a lane ranked for its unswept candidate could
+    return an account this request had 429'd; after: a degraded lane's pick prefers a candidate this
+    request has not 429'd while one exists).
+  - MODIFIED T1 3c "all lanes failed" (before: the soonest park's mandate, the first lane's on a tie,
+    and that park as retry-after; after: a tie goes to the mandated park, and a mandated answer's
+    retry-after is the soonest honest wait over every walked lane, window resets included). The
+    non-mandated (grace park / 502) answer and every one-lane answer are unchanged.
+  - REMOVED the retry-after of a lease refusal: every caller answered with the lane's own recovery.
+  - MODIFIED T3 5: a tick whose edit changes nothing writes and re-applies nothing (so does any pool
+    write); a due loan whose account the config no longer lists is warned about once and stays
+    refused; a due loan whose entry the file no longer holds (hand edit, older binary) is re-applied
+    live from the file, still without a write.
+  - MODIFIED scenario 3 (poll): a warm current that a poll puts over its ceiling keeps serving until
+    the next evaluation tick (at most a minute), as a warm `shared` current does; response headers
+    still move it at once.
+  - MODIFIED rule 4 / T2 (before: only named pools set a mode, and rev 4 removed `llmux pool mode`;
+    after: a key's own pool may set one too, stored as `pools["key:<id>"] = {mode}`):
+    `POST /llmux/pools/mode {pool, mode}` (`default`, `round-robin`, or `null` to follow the
+    scheduler) for named and key pools, `shared` refused (it follows `scheduler.mode`);
+    `llmux pool mode <pool|key:<id or name>> <default|round-robin|follow>`; revoking a key drops the
+    entry; `pools[]` shows a key pool's mode and lists a key pool that has a mode but no member.
+
 - **2026-12-11, rev 8 (W21, code):** MODIFIED T2 0 TUI (before: `Global` then live keys; after: also
   named pools, plus a `Pool…` item in the right-click account menu that opens the same picker). Key
   names come from the dashboard document's `client_keys`, as in Islands (rev 7).

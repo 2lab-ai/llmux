@@ -555,10 +555,11 @@ pub struct AppState {
     /// tenant's pool order, read from here and never from the boot-time
     /// `config` snapshot. Swapped by [`Self::apply_pool_config`].
     pub pool_routing: Arc<PoolRoutingLive>,
-    /// Accounts whose loan end could not be written because config
-    /// persistence is disabled, already warned about: the loan tick says so
-    /// once per account, not every tick ([`Self::settle_loans`]).
-    loan_end_unwritable_warned: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// Accounts whose loan end could not be written, already warned about —
+    /// config persistence is disabled, or the config no longer lists the
+    /// account: the loan tick says so once per account, not every tick
+    /// ([`Self::settle_loans`]).
+    loan_end_warned: Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// Graceful-shutdown trigger fired by `POST /llmux/shutdown`.
     pub shutdown: Arc<tokio::sync::Notify>,
     /// GUI-initiated OAuth login registry (FR4, `.prd/11-llmux-islands-spec.md`):
@@ -696,7 +697,7 @@ impl AppState {
             event_banners: Arc::new(RwLock::new(config.events.clone())),
             keys: Arc::new(crate::proxy::keys::KeyRegistry::from_config(&config)),
             pool_routing: Arc::new(PoolRoutingLive::from_config(&config)),
-            loan_end_unwritable_warned: Arc::default(),
+            loan_end_warned: Arc::default(),
             config,
             events: Some(events_tx),
             hub: Arc::new(DashboardHub::default()),
@@ -1188,11 +1189,26 @@ impl AppState {
     /// [`Self::mutate_pool_config`]; with `pauses` the written pause set
     /// (`paused_accounts`) is applied live too, BEFORE membership: the two
     /// applies take the pool lock separately, and an account that leaves a
-    /// pool paused must never be `shared` and unpaused in between.
+    /// pool paused must never be `shared` and unpaused in between. An edit
+    /// that leaves the config as it was read writes nothing and applies
+    /// nothing (the loan tick runs every minute).
     fn write_pool_config<T>(
         &self,
         pauses: bool,
         mutate: impl FnOnce(&mut Config) -> Result<T, PoolAdminError>,
+    ) -> Result<T, PoolAdminError> {
+        self.write_pool_config_or_apply(pauses, mutate, |_| false)
+    }
+
+    /// [`Self::write_pool_config`], where `apply_unchanged` may still ask for
+    /// the live apply of a config the edit left as it was read (nothing is
+    /// written then): the loan tick's way to heal live state that the file
+    /// already moved past.
+    fn write_pool_config_or_apply<T>(
+        &self,
+        pauses: bool,
+        mutate: impl FnOnce(&mut Config) -> Result<T, PoolAdminError>,
+        apply_unchanged: impl FnOnce(&T) -> bool,
     ) -> Result<T, PoolAdminError> {
         let Some(path) = &self.config_path else {
             return Err(PoolAdminError::Config(
@@ -1201,8 +1217,13 @@ impl AppState {
         };
         let _config_write = crate::config::write_lock();
         let mut config = crate::config::load_path(path).map_err(PoolAdminError::Config)?;
+        let read = config.clone();
         let value = mutate(&mut config)?;
-        crate::config::save_path(path, &config).map_err(PoolAdminError::Config)?;
+        if config != read {
+            crate::config::save_path(path, &config).map_err(PoolAdminError::Config)?;
+        } else if !apply_unchanged(&value) {
+            return Ok(value);
+        }
         if pauses {
             self.pool.apply_paused(&config.paused_accounts);
         }
@@ -1252,15 +1273,20 @@ impl AppState {
         if resets.is_empty() && due.is_empty() {
             return;
         }
-        let settled = match self.write_pool_config(true, |config| {
-            between();
-            Ok(pool_admin::settle_loans(
-                config,
-                &resets,
-                &due,
-                epoch_secs(now),
-            ))
-        }) {
+        let settled = match self.write_pool_config_or_apply(
+            true,
+            |config| {
+                between();
+                Ok(pool_admin::settle_loans(
+                    config,
+                    &resets,
+                    &due,
+                    epoch_secs(now),
+                ))
+            },
+            // A due loan the file no longer holds: the live state is stale.
+            |settled| !settled.stale.is_empty(),
+        ) {
             Ok(settled) => settled,
             Err(PoolAdminError::Config(crate::config::ConfigError::NoConfigDir)) => {
                 // Persistence is off for good: warn once per account, not
@@ -1270,17 +1296,7 @@ impl AppState {
                     .cloned()
                     .chain(resets.iter().map(|(account, _)| account.clone()))
                     .collect();
-                let fresh: Vec<String> = {
-                    let mut warned = self
-                        .loan_end_unwritable_warned
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    warned.retain(|account| accounts.contains(account));
-                    accounts
-                        .into_iter()
-                        .filter(|account| warned.insert(account.clone()))
-                        .collect()
-                };
+                let fresh = self.loan_end_unwarned(&accounts);
                 if !fresh.is_empty() {
                     tracing::warn!(
                         accounts = %fresh.join(","),
@@ -1305,6 +1321,13 @@ impl AppState {
         for (account, until) in &settled.resolved {
             tracing::info!(%account, until, "pool lend end resolved");
         }
+        let fresh = self.loan_end_unwarned(&settled.missing.iter().cloned().collect());
+        if !fresh.is_empty() {
+            tracing::warn!(
+                accounts = %fresh.join(","),
+                "pool loan end not written: the config does not list the account; the subscription stays refused"
+            );
+        }
         if settled.ended.is_empty() {
             return;
         }
@@ -1318,6 +1341,22 @@ impl AppState {
                 now,
             );
         }
+    }
+
+    /// The accounts of `accounts` not yet warned about by the loan tick, now
+    /// marked warned; an account no longer in `accounts` is forgotten, so it
+    /// is warned about again if it comes back.
+    fn loan_end_unwarned(&self, accounts: &std::collections::BTreeSet<String>) -> Vec<String> {
+        let mut warned = self
+            .loan_end_warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        warned.retain(|account| accounts.contains(account));
+        accounts
+            .iter()
+            .filter(|account| warned.insert((*account).clone()))
+            .cloned()
+            .collect()
     }
 
     /// Move `account` into `pool` (`shared`, `key:<live key id>` or a named
@@ -1370,6 +1409,23 @@ impl AppState {
             "pool saved"
         );
         Ok(created)
+    }
+
+    /// Set the mode of a named pool or a live key's own pool
+    /// (`POST /llmux/pools/mode`); `None` follows the global mode. Returns
+    /// the stored mode.
+    pub fn set_pool_mode(
+        &self,
+        pool: &str,
+        mode: Option<crate::config::SchedulerMode>,
+    ) -> Result<Option<crate::config::SchedulerMode>, PoolAdminError> {
+        let mode = self.mutate_pool_config(|c| pool_admin::set_pool_mode(c, pool, mode))?;
+        tracing::info!(
+            %pool,
+            mode = mode.map_or("follows scheduler", |m| m.label()),
+            "pool mode set"
+        );
+        Ok(mode)
     }
 
     /// Delete an unused named pool (`POST /llmux/pools/remove`).
@@ -2493,6 +2549,7 @@ pub fn router(state: AppState) -> Router {
         .route("/llmux/account-limits", post(account_limits_endpoint))
         .route("/llmux/pools", post(pools_upsert_endpoint))
         .route("/llmux/pools/assign", post(pools_assign_endpoint))
+        .route("/llmux/pools/mode", post(pools_mode_endpoint))
         .route("/llmux/pools/remove", post(pools_remove_endpoint))
         .route("/llmux/pools/default", post(pools_default_endpoint))
         .route("/llmux/keys/pools", post(keys_pools_endpoint))
@@ -4807,6 +4864,40 @@ async fn pools_upsert_endpoint(
 }
 
 #[derive(serde::Deserialize)]
+struct PoolModeRequest {
+    /// A named pool or `key:<live key id>`; `shared` is refused.
+    pool: String,
+    /// `default` / `round-robin`; absent / `null` follows the global mode.
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+/// `POST /llmux/pools/mode` `{pool, mode}` — the selection mode of a named
+/// pool or of a key's own `key:<id>` pool (`.prd/28` rule 4); `null` = the
+/// pool follows `scheduler.mode` again. The entry is `{pool, mode}`.
+async fn pools_mode_endpoint(
+    State(state): State<AppState>,
+    body: PoolBody<PoolModeRequest>,
+) -> Response {
+    let body = match pool_body(body) {
+        Ok(body) => body,
+        Err(reason) => return relay_error(StatusCode::BAD_REQUEST, &reason),
+    };
+    let mode = match pool_admin::parse_mode(body.mode.as_deref()) {
+        Ok(mode) => mode,
+        Err(reason) => return relay_error(StatusCode::BAD_REQUEST, &reason),
+    };
+    let pool = body.pool.trim();
+    if pool.is_empty() {
+        return relay_error(StatusCode::BAD_REQUEST, "pool is required");
+    }
+    pool_write_response(
+        state.set_pool_mode(pool, mode),
+        |mode| serde_json::json!({ "pool": pool, "mode": mode.map(|m| m.label()) }),
+    )
+}
+
+#[derive(serde::Deserialize)]
 struct PoolRemoveRequest {
     name: String,
 }
@@ -5486,6 +5577,7 @@ mod tests {
         for path in [
             "/llmux/pools",
             "/llmux/pools/assign",
+            "/llmux/pools/mode",
             "/llmux/pools/remove",
             "/llmux/pools/default",
             "/llmux/keys/pools",
@@ -8123,6 +8215,44 @@ mod tests {
         assert_eq!(routing.order_for("k-9"), pool_ids(&["key:k-9", "shared"]));
     }
 
+    /// No walk visits a lane twice: a `key:*` name in `key_pools` or
+    /// `default_pools` — the key's own pool or another key's — is never an
+    /// extra pool, even while `pools` carries a `key:*` entry (a key pool's
+    /// mode).
+    #[test]
+    fn order_for_never_walks_a_key_pool_as_an_extra() {
+        let mut config = Config::default();
+        config
+            .pools
+            .insert("lent".into(), crate::config::PoolConfig::default());
+        for key in ["key:k-1", "key:k-2"] {
+            config.pools.insert(
+                key.into(),
+                crate::config::PoolConfig {
+                    mode: Some(crate::config::SchedulerMode::RoundRobin),
+                },
+            );
+        }
+        config
+            .key_pools
+            .insert("k-1".into(), pool_names(&["key:k-1", "lent", "key:k-2"]));
+        config.default_pools = pool_names(&["key:k-1", "key:k-2", "lent"]);
+        let (routing, _) = PoolRouting::build(&config);
+        assert_eq!(
+            routing.order_for("k-1"),
+            pool_ids(&["key:k-1", "lent", "shared"])
+        );
+        assert_eq!(
+            routing.order_for("k-2"),
+            pool_ids(&["key:k-2", "lent", "shared"])
+        );
+        assert_eq!(routing.order_for("local"), pool_ids(&["lent", "shared"]));
+        assert!(
+            !routing.named.keys().any(|name| name.starts_with("key:")),
+            "a key pool is never a named pool"
+        );
+    }
+
     #[test]
     fn eval_lanes_covers_every_lane_with_a_member() {
         let pool = AccountPool::new(&[
@@ -8662,6 +8792,112 @@ mod tests {
         assert_eq!(on_disk.key_pools["k-1"], pool_names(&["listed"]));
     }
 
+    /// Rule 4 (R4) through the write path: `POST /llmux/pools/mode` sets
+    /// `round-robin` on a key's own pool — stored as `pools["key:k-1"]`,
+    /// applied live (that lane round-robins, `shared` keeps the global
+    /// mode), and shown in the status `pools`; `null` follows the scheduler
+    /// again. An unknown pool, `shared` and a revoked key are 400s that leave
+    /// the file as it was; revoking the key drops its mode in the same write.
+    #[tokio::test]
+    async fn a_key_pool_mode_is_set_live_shown_and_dropped_with_its_key() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let (state, _) = pool_write_state(&path);
+        let mode_request = |pool: &str, mode: Option<&str>| {
+            pool_request(PoolModeRequest {
+                pool: pool.into(),
+                mode: mode.map(str::to_string),
+            })
+        };
+        let key_pool = PoolId::for_key("k-1");
+        let lane_mode = |state: &AppState| {
+            crate::scheduler::select::lane_mode(
+                &state.pool.snapshot(),
+                &state.select_params(),
+                &key_pool,
+            )
+        };
+        let status_mode = |doc: &serde_json::Value, name: &str| {
+            doc["pools"]
+                .as_array()
+                .expect("pools")
+                .iter()
+                .find(|p| p["name"] == name)
+                .map(|p| p["mode"].clone())
+        };
+
+        let before = std::fs::read(&path).expect("read");
+        for (pool, mode) in [
+            ("ghost", Some("round-robin")),
+            ("shared", Some("round-robin")),
+            ("global", None),
+            ("key:k-old", Some("round-robin")),
+            ("key:k-1", Some("fastest")),
+            ("", Some("default")),
+        ] {
+            let response =
+                pools_mode_endpoint(State(state.clone()), mode_request(pool, mode)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{pool:?}");
+            assert_eq!(std::fs::read(&path).expect("read"), before, "{pool:?}");
+        }
+
+        let response = pools_mode_endpoint(
+            State(state.clone()),
+            mode_request("key:k-1", Some("round-robin")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await["entry"],
+            serde_json::json!({"pool": "key:k-1", "mode": "round-robin"})
+        );
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert_eq!(
+            on_disk.pools["key:k-1"].mode,
+            Some(crate::config::SchedulerMode::RoundRobin)
+        );
+        assert_eq!(lane_mode(&state), crate::config::SchedulerMode::RoundRobin);
+        assert_eq!(
+            crate::scheduler::select::lane_mode(
+                &state.pool.snapshot(),
+                &state.select_params(),
+                &PoolId::shared()
+            ),
+            crate::config::SchedulerMode::Default
+        );
+        let doc = response_json(status(State(state.clone())).await).await;
+        assert_eq!(
+            status_mode(&doc, "key:k-1"),
+            Some(serde_json::json!("round-robin")),
+            "a key pool with a mode is listed, member or not"
+        );
+        assert_eq!(status_mode(&doc, "shared"), Some(serde_json::Value::Null));
+
+        // `null` follows the scheduler again; set it back for the revoke.
+        let response =
+            pools_mode_endpoint(State(state.clone()), mode_request("key:k-1", None)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert!(!on_disk.pools.contains_key("key:k-1"));
+        assert_eq!(lane_mode(&state), crate::config::SchedulerMode::Default);
+        let response = pools_mode_endpoint(
+            State(state.clone()),
+            mode_request("key:k-1", Some("round-robin")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        state.revoke_client_key("k-1").expect("revoke");
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert!(
+            !on_disk.pools.contains_key("key:k-1"),
+            "dropped with its key"
+        );
+        assert!(state.pool.snapshot().pool_modes.is_empty());
+        let doc = response_json(status(State(state.clone())).await).await;
+        assert_eq!(status_mode(&doc, "key:k-1"), None);
+    }
+
     /// The write path end to end, no restart: an assignment moves the
     /// account into its key's lane at once; pools, key orders and the
     /// default order read back live from `GET /llmux/keys` and
@@ -9085,6 +9321,65 @@ mod tests {
         state.settle_loans(SystemTime::now());
         assert_eq!(std::fs::read(&path).expect("read"), written);
         assert_eq!(loan_notes(&state).len(), 1);
+    }
+
+    /// A loan tick whose edit changes nothing writes nothing and applies
+    /// nothing: here the live pool still holds a due loan of `a`, but the
+    /// config on disk no longer lists the account, so the tick cannot end
+    /// the loan. The file keeps its bytes on every tick, and the account is
+    /// warned about once.
+    #[tokio::test]
+    async fn a_loan_tick_that_changes_nothing_does_not_write_the_config() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let (state, _) = pool_write_state(&path);
+        let now = SystemTime::now();
+        lend_a(&state, &path, Some(epoch_secs(now) - 60), None);
+        let mut on_disk = crate::config::load_path(&path).expect("load");
+        on_disk.accounts.retain(|account| account.name != "a");
+        // Compact JSON: a re-save (pretty) would change the bytes.
+        let text = serde_json::to_vec(&on_disk).expect("json");
+        std::fs::write(&path, &text).expect("hand edit");
+
+        for tick in 0..2 {
+            state.settle_loans(now + Duration::from_secs(tick));
+            assert_eq!(std::fs::read(&path).expect("read"), text, "tick {tick}");
+        }
+        assert_eq!(pool_of(&state, "a"), PoolId::for_key("k-1"));
+        assert_eq!(
+            gate_of(&state, "a", now),
+            Some(crate::scheduler::select::IneligibleReason::LendEnded),
+            "still refused"
+        );
+        assert!(loan_notes(&state).is_empty());
+        assert_eq!(
+            *state.loan_end_warned.lock().expect("warned"),
+            std::collections::BTreeSet::from(["a".to_string()]),
+            "warned about once"
+        );
+    }
+
+    /// A due loan whose entry is already gone from the file (a hand edit, or
+    /// an older binary that dropped the pool keys) has nothing to write, but
+    /// the live state is stale: the tick re-applies the file without writing
+    /// it, so the subscription leaves `LendEnded` and serves from `shared`.
+    #[tokio::test]
+    async fn a_loan_tick_re_applies_a_file_that_already_ended_the_loan() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let (state, _) = pool_write_state(&path);
+        let now = SystemTime::now();
+        lend_a(&state, &path, Some(epoch_secs(now) - 60), None);
+        let mut on_disk = crate::config::load_path(&path).expect("load");
+        on_disk.account_pools.remove("a");
+        let text = serde_json::to_vec(&on_disk).expect("json");
+        std::fs::write(&path, &text).expect("hand edit");
+
+        state.settle_loans(now);
+        assert_eq!(std::fs::read(&path).expect("read"), text, "no write");
+        assert_eq!(pool_of(&state, "a"), PoolId::shared());
+        assert_eq!(gate_of(&state, "a", now), None, "serves from shared");
+        assert!(loan_notes(&state).is_empty());
     }
 
     /// Scenario 6, a restart after the weekly reset: the config holds the

@@ -126,8 +126,8 @@ pub enum Command {
     /// key's pool order.
     Key(KeyArgs),
     /// Subscription pools on the target daemon: lend a subscription to one
-    /// key (or a named pool), create and delete named pools, set the default
-    /// order, list them.
+    /// key (or a named pool), create and delete named pools, set a pool's
+    /// mode, set the default order, list them.
     Pool(PoolArgs),
     /// Force every account's usage windows and cooldowns back to cold on the
     /// target daemon (POST /llmux/reset-usage) — for when the provider reset
@@ -388,6 +388,10 @@ pub enum PoolCommand {
     Assign(PoolAssignArgs),
     /// Create a named pool, or replace an existing one's mode.
     New(PoolNewArgs),
+    /// Set the selection mode of a named pool or of a key's own pool
+    /// (`key:<key id or exact name>`); `follow` returns it to the
+    /// scheduler's mode. `shared` always follows the scheduler's mode.
+    Mode(PoolModeArgs),
     /// Delete a named pool. Refused while it has a subscription, or a key's
     /// order or the default order lists it.
     Rm(PoolNameArgs),
@@ -426,6 +430,23 @@ pub struct PoolNewArgs {
 pub enum PoolMode {
     Default,
     RoundRobin,
+}
+
+#[derive(Debug, Args)]
+pub struct PoolModeArgs {
+    /// A named pool, or `key:<key id or exact name>` for that key's own pool.
+    pub pool: String,
+    /// `default`, `round-robin`, or `follow` (the scheduler's mode).
+    #[arg(value_enum)]
+    pub mode: PoolModeSetting,
+}
+
+/// `llmux pool mode`'s MODE: a mode of the pool's own, or `follow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PoolModeSetting {
+    Default,
+    RoundRobin,
+    Follow,
 }
 
 #[derive(Debug, Args)]

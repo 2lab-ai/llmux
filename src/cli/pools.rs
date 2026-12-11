@@ -1,11 +1,11 @@
-//! `llmux pool <assign|new|rm|default|list>` — subscription pools on the
+//! `llmux pool <assign|new|mode|rm|default|list>` — subscription pools on the
 //! target daemon (`.prd/28-account-lending-and-key-pools.md`). Every
 //! subcommand talks to the daemon's admin `/llmux/pools*` endpoints (and reads
 //! `/llmux/status` + `/llmux/keys`), so it works the same with `--remote`;
 //! like `llmux key`, it needs an admin credential.
 
 use super::keys::{get, post, resolve_id_in};
-use super::{resolve_endpoint, CliError, PoolArgs, PoolCommand, PoolMode};
+use super::{resolve_endpoint, CliError, PoolArgs, PoolCommand, PoolMode, PoolModeSetting};
 
 pub async fn run(args: PoolArgs, remote: Option<String>) -> Result<(), CliError> {
     let config = crate::config::load_or_init()?;
@@ -47,6 +47,27 @@ pub async fn run(args: PoolArgs, remote: Option<String>) -> Result<(), CliError>
                 new.name,
                 mode_label(mode)
             );
+            Ok(())
+        }
+        PoolCommand::Mode(args) => {
+            let pool = match parse_target(&args.pool)? {
+                // The daemon refuses it with the reason: shared follows the
+                // scheduler's mode.
+                Target::Shared => crate::scheduler::PoolId::SHARED.to_string(),
+                Target::Named(name) => name,
+                Target::Key(selector) => {
+                    let keys = get(&endpoint, "/llmux/keys").await?;
+                    crate::scheduler::PoolId::for_key(&resolve_id_in(&keys, &selector)?).0
+                }
+            };
+            let mode = match args.mode {
+                PoolModeSetting::Default => Some("default"),
+                PoolModeSetting::RoundRobin => Some("round-robin"),
+                PoolModeSetting::Follow => None,
+            };
+            let body = serde_json::json!({ "pool": pool, "mode": mode });
+            post(&endpoint, "/llmux/pools/mode", &body).await?;
+            println!("pool {} ({})", args.pool.trim(), mode_label(mode));
             Ok(())
         }
         PoolCommand::Rm(rm) => {
@@ -316,6 +337,26 @@ mod tests {
         assert_eq!(new.mode, Some(PoolMode::RoundRobin));
         assert!(Cli::try_parse_from(["llmux", "pool", "new", "lent", "--mode", "fast"]).is_err());
 
+        let Command::Pool(args) = parse(&["llmux", "pool", "mode", "key:z", "round-robin"]) else {
+            panic!("expected pool");
+        };
+        let PoolCommand::Mode(mode) = args.command else {
+            panic!("expected mode");
+        };
+        assert_eq!(
+            (mode.pool.as_str(), mode.mode),
+            ("key:z", PoolModeSetting::RoundRobin)
+        );
+        let Command::Pool(args) = parse(&["llmux", "pool", "mode", "lent", "follow"]) else {
+            panic!("expected pool");
+        };
+        let PoolCommand::Mode(mode) = args.command else {
+            panic!("expected mode");
+        };
+        assert_eq!(mode.mode, PoolModeSetting::Follow);
+        assert!(Cli::try_parse_from(["llmux", "pool", "mode", "lent", "fast"]).is_err());
+        assert!(Cli::try_parse_from(["llmux", "pool", "mode", "lent"]).is_err());
+
         let Command::Pool(args) = parse(&["llmux", "pool", "default"]) else {
             panic!("expected pool");
         };
@@ -413,11 +454,12 @@ mod tests {
                 {"name": "lent", "mode": "round-robin", "members": ["c"]},
                 {"name": "team", "mode": null, "members": []},
                 {"name": "key:k-1", "mode": null, "members": ["d"]},
+                {"name": "key:k-2", "mode": "round-robin", "members": []},
             ],
         });
         let out = render_pool_list(&status, &keys_doc()).expect("render");
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 5, "{out}");
+        assert_eq!(lines.len(), 6, "{out}");
         assert!(
             lines[0].starts_with("  shared (global)  ") && lines[0].ends_with("a, b"),
             "{out}"
@@ -439,7 +481,12 @@ mod tests {
             lines[3].starts_with("  key:k-1 (z)") && lines[3].ends_with('d'),
             "{out}"
         );
-        assert_eq!(lines[4], "default order: lent, then shared");
+        // A key pool with its own mode shows it, member or not.
+        assert!(
+            lines[4].starts_with("  key:k-2 (bot)") && lines[4].contains("  mode: round-robin  "),
+            "{out}"
+        );
+        assert_eq!(lines[5], "default order: lent, then shared");
 
         assert!(render_pool_list(&serde_json::json!({}), &keys_doc()).is_err());
     }

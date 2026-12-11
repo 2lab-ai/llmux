@@ -6559,9 +6559,12 @@ impl CompactKind {
                 CompactKind::Cooling
             }
             // Save mode and an ended loan hold like a pause (their words say
-            // `saved` / `loan ended`).
+            // `saved` / `loan ended`); the gate never says `NotInLane`.
             Some(
-                IneligibleReason::Paused | IneligibleReason::Saved | IneligibleReason::LendEnded,
+                IneligibleReason::Paused
+                | IneligibleReason::Saved
+                | IneligibleReason::LendEnded
+                | IneligibleReason::NotInLane,
             ) => CompactKind::Paused,
             Some(IneligibleReason::UsageStale) => CompactKind::Stale,
         }
@@ -7479,9 +7482,10 @@ fn status_span(
             None,
             Style::new().fg(THEME.fail).add_modifier(Modifier::BOLD),
         ),
-        IneligibleReason::Paused | IneligibleReason::Saved | IneligibleReason::LendEnded => {
-            (None, Style::new().fg(THEME.wait))
-        }
+        IneligibleReason::Paused
+        | IneligibleReason::Saved
+        | IneligibleReason::LendEnded
+        | IneligibleReason::NotInLane => (None, Style::new().fg(THEME.wait)),
         IneligibleReason::SevenDayOverThreshold => (
             Some(SpinnerKind::Breathe.glyph(frame)),
             Style::new().fg(THEME.crit),

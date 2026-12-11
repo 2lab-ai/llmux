@@ -5,6 +5,7 @@
 //! impure half (snapshotting, CAS commit) lives in `scheduler::AccountPool`.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{AccountId, AccountSnapshot, CooldownSource, Lane, PoolId, PoolSnapshot};
@@ -83,13 +84,19 @@ pub enum IneligibleReason {
     /// constraining (preemptive Fable-critical avoidance, W2 point 4).
     /// Non-Fable requests never see this.
     FableWeeklyExhausted,
+    /// The account is not a member of the lane it would be leased from or
+    /// committed to ([`in_lane`]; `.prd/28` trace T1 3c) — its pool changed
+    /// after the slot was written or the switch was decided. Never returned
+    /// by the gate: only the lease fast path and the commit re-check raise
+    /// it, and no manual pin waives it.
+    NotInLane,
 }
 
 impl IneligibleReason {
     /// Whether the reason is a REAL failure — one that even a manual
     /// operator pin (issue #122) must respect: auth failure, operator
     /// pause, save mode, an ended loan, an account-wide 429/park, a
-    /// Fable-scoped 429/park. The
+    /// Fable-scoped 429/park, a target outside its lane. The
     /// remaining reasons (ceiling thresholds, staleness, the preemptive
     /// Fable-weekly exclusion) are ADVISORY: an operator who manually
     /// switched just overrode them ("send it until it actually errors").
@@ -102,6 +109,7 @@ impl IneligibleReason {
                 | IneligibleReason::LendEnded
                 | IneligibleReason::CoolingDown
                 | IneligibleReason::FableCoolingDown
+                | IneligibleReason::NotInLane
         )
     }
 }
@@ -496,9 +504,9 @@ pub fn in_lane(account: &AccountSnapshot, lane: &Lane) -> bool {
 }
 
 /// The selection mode of `pool`'s lanes: the pool's own mode (config
-/// `pools[].mode`, carried on the snapshot), else the global `params.mode`.
-/// `shared` and `key:*` pools never carry one. Every mode read in this module
-/// goes through here.
+/// `pools[].mode` of a named or `key:<id>` pool, carried on the snapshot),
+/// else the global `params.mode`. `shared` never carries one. Every mode read
+/// in this module goes through here.
 pub fn lane_mode(
     snapshot: &PoolSnapshot,
     params: &SelectParams,
@@ -560,16 +568,38 @@ pub fn pick_in(
     now: SystemTime,
     scope: RequestScope,
 ) -> Decision {
+    pick_in_avoiding(snapshot, params, lane, now, scope, &HashSet::new())
+}
+
+/// [`pick_in`] for a request that has already 429'd the accounts in `avoid`
+/// (`.prd/28` trace T1 3c, pass 2): in heuristic-degraded mode, where every
+/// candidate is parked and the soonest-freed one wins, the candidates outside
+/// `avoid` are ranked alone while there is one — so a lane the walk tried for
+/// its unswept candidate does not hand back an account this request just
+/// 429'd. Outside degraded mode, or when every candidate is in `avoid`,
+/// `avoid` changes nothing. The modes (headers-only, degraded) are read on
+/// the whole lane, as in [`pick_in`].
+pub fn pick_in_avoiding(
+    snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    lane: &Lane,
+    now: SystemTime,
+    scope: RequestScope,
+    avoid: &HashSet<AccountId>,
+) -> Decision {
     let group = lane.group;
     let mode = lane_mode(snapshot, params, &lane.pool);
     let headers_only = headers_only_mode_in(snapshot, params, lane, now);
     let heuristic_degraded = heuristic_degraded_mode_in(snapshot, params, lane, now);
-    let eligible: Vec<&AccountSnapshot> = snapshot
+    let mut eligible: Vec<&AccountSnapshot> = snapshot
         .accounts
         .iter()
         .filter(|a| in_lane(a, lane))
         .filter(|a| gate_scoped(a, params, now, headers_only, heuristic_degraded, scope).is_none())
         .collect();
+    if heuristic_degraded && eligible.iter().any(|a| !avoid.contains(&a.id)) {
+        eligible.retain(|a| !avoid.contains(&a.id));
+    }
 
     // Manual operator pin (issue #122) outranks every automatic policy: a
     // manual switch is an informed decision, so while the pin is alive both
@@ -1292,6 +1322,7 @@ pub fn blocking_reason(
             ),
             None => "fable critical".to_string(),
         },
+        IneligibleReason::NotInLane => "not in this pool".to_string(),
     }
 }
 
