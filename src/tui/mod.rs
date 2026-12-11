@@ -369,6 +369,14 @@ pub(crate) enum Mode {
     EditLimits {
         idx: usize,
     },
+    /// Picking the pool of the switcher's highlighted row (`d`, `.prd/28`):
+    /// `idx` is the display row it opened on, `item` the highlighted choice
+    /// ([`DashboardView::pool_choices`]). The account itself is pinned in
+    /// [`App::pool_account`] when it opens, as the context menu pins its own.
+    PoolPicker {
+        idx: usize,
+        item: usize,
+    },
     /// Right-click context menu on an accounts row (UI-3 U11): `idx` is the
     /// display row, `item` the highlighted menu entry. The anchor cell lives
     /// in [`App::menu_anchor`] (Mode stays `Copy`).
@@ -735,6 +743,8 @@ pub(crate) struct Chrome {
     /// source of truth for both the menu's rendering and its execution
     /// (display indexes reorder every frame; review R2 MUST-FIX).
     pub menu_account: Option<String>,
+    /// The pinned account id the open pool picker moves (`Mode::PoolPicker`).
+    pub pool_account: Option<String>,
     /// Tokens-per-day chart span in days (`d` cycles, UI-3 U14).
     pub chart_days: u64,
     /// Perf-overlay chart/table span in days (perf telemetry v1), cycled with
@@ -1055,6 +1065,48 @@ enum Backend {
     Remote(Box<Remote>),
 }
 
+/// One pool assignment from the switcher's pool picker (`d`, `.prd/28`):
+/// what `POST /llmux/pools/assign` carries in attach mode, and what the
+/// in-process write takes locally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PoolAssign {
+    /// The account name (as in `/llmux/status`).
+    pub account: String,
+    /// `shared`, `key:<id>` or a named pool.
+    pub pool: String,
+    /// The picker row's wording (`Global`, the key's name, the pool's name),
+    /// for the status line.
+    pub label: String,
+    /// `u`: the loan ends at the account's next weekly reset (`until:
+    /// "reset"`, resolved by the daemon to one hour before it).
+    pub until_reset: bool,
+}
+
+impl PoolAssign {
+    /// The request body of `POST /llmux/pools/assign`.
+    fn body(&self) -> serde_json::Value {
+        let mut body = serde_json::json!({ "account": self.account, "pool": self.pool });
+        if self.until_reset {
+            body["until"] = serde_json::json!(crate::proxy::pool_admin::UNTIL_SOURCE_RESET);
+        }
+        body
+    }
+
+    /// The status line once the daemon took it.
+    fn done_line(&self) -> String {
+        if self.pool == crate::scheduler::PoolId::SHARED {
+            format!("moved {} to global", self.account)
+        } else if self.until_reset {
+            format!(
+                "moved {} to {} until its next reset",
+                self.account, self.label
+            )
+        } else {
+            format!("moved {} to {}", self.account, self.label)
+        }
+    }
+}
+
 struct Remote {
     client: reqwest::Client,
     base_url: String,
@@ -1080,6 +1132,9 @@ struct Remote {
     /// Limits change queued by the switcher's `L` editor, performed by the
     /// event loop via `POST /llmux/account-limits`.
     pending_limits: Option<(String, crate::config::AccountLimits)>,
+    /// Pool assignment queued by the switcher's pool picker (`d`), performed
+    /// by the event loop via `POST /llmux/pools/assign`.
+    pending_pool: Option<PoolAssign>,
     /// Scheduler-mode change queued by `S`, performed by the event loop via
     /// `POST /llmux/scheduler-mode`.
     pending_mode: Option<crate::config::SchedulerMode>,
@@ -1188,6 +1243,13 @@ struct App {
     /// display row at execution — a reorder between open and click can never
     /// retarget another account (review R1 MUST-FIX 6).
     menu_account: Option<String>,
+    /// The REAL account id the open pool picker moves, captured when it
+    /// opens — the same pinning as [`Self::menu_account`], so a reorder while
+    /// the picker is open can never move another account.
+    pool_account: Option<String>,
+    /// Whether the pool picker was opened FROM the context menu (then it
+    /// closes to Normal, not into the switcher).
+    pool_from_menu: bool,
     /// Whether the limits editor was opened FROM the context menu (then it
     /// exits to Normal, not back into the switcher).
     limits_from_menu: bool,
@@ -1396,6 +1458,8 @@ impl App {
             perf_day_off: None,
             menu_anchor: None,
             menu_account: None,
+            pool_account: None,
+            pool_from_menu: false,
             limits_from_menu: false,
             drag: None,
             model_cursor: 0,
@@ -1671,6 +1735,7 @@ impl App {
             pane_heights: self.pane_heights,
             menu_anchor: self.menu_anchor,
             menu_account: self.menu_account.clone(),
+            pool_account: self.pool_account.clone(),
             chart_days: self.chart_days,
             perf_days: self.perf_days,
             perf_cursor: self.perf_cursor,
@@ -1938,6 +2003,9 @@ impl App {
         match self.mode {
             Mode::Select { idx } => return self.on_key_select(key.code, idx, view),
             Mode::EditLimits { idx } => return self.on_key_edit_limits(key, idx, view),
+            Mode::PoolPicker { idx, item } => {
+                return self.on_key_pool_picker(key.code, idx, item, view)
+            }
             Mode::AddKey => return self.on_key_add(key),
             Mode::ConfirmRemove { idx } => return self.on_key_confirm_remove(key.code, idx, view),
             Mode::ConfirmReset { idx } => return self.on_key_confirm_reset(key.code, idx, view),
@@ -3315,8 +3383,9 @@ impl App {
                 self.limits_from_menu = true;
                 self.open_limits_editor(idx, view);
             }
+            3 => self.open_pool_picker(idx, view, true),
             // Destructive delete keeps its confirm gate (y/N) — never silent.
-            3 => self.mode = Mode::ConfirmRemove { idx },
+            4 => self.mode = Mode::ConfirmRemove { idx },
             _ => {}
         }
     }
@@ -4920,6 +4989,189 @@ impl App {
         }
     }
 
+    /// Open the pool picker for the switcher's highlighted row (`d` in
+    /// `Mode::Select`) or the context menu's account (`Pool…`, `from_menu`),
+    /// its cursor on the account's own pool. The account is pinned now: rows
+    /// reorder while the picker is open.
+    fn open_pool_picker(&mut self, idx: usize, view: Option<&DashboardView>, from_menu: bool) {
+        let Some(view) = view else { return };
+        let order = view.display_order(self.account_sort, SystemTime::now());
+        let Some(target) = order.get(idx).and_then(|&i| view.snapshot.accounts.get(i)) else {
+            return;
+        };
+        let item = view
+            .pool_choices(Some(target))
+            .iter()
+            .position(|choice| choice.current)
+            .unwrap_or(0);
+        self.pool_account = Some(target.id.0.clone());
+        self.pool_from_menu = from_menu;
+        self.mode = Mode::PoolPicker { idx, item };
+    }
+
+    /// Close the pool picker: back to the switcher on the row it opened on,
+    /// or to Normal when the context menu opened it (as the limits editor).
+    fn close_pool_picker(&mut self, idx: usize) {
+        self.pool_account = None;
+        self.mode = if std::mem::take(&mut self.pool_from_menu) {
+            Mode::Normal
+        } else {
+            Mode::Select { idx }
+        };
+    }
+
+    /// Key handling for `Mode::PoolPicker`: the arrows, `j`/`k`, PgUp/PgDn
+    /// and Home/End move (stopping at the ends); Enter assigns the
+    /// highlighted pool; `u` assigns it until the account's next weekly
+    /// reset; Esc closes with no change. Every other key is ignored — the
+    /// picker stays, so a stray key can neither assign nor lose it.
+    fn on_key_pool_picker(
+        &mut self,
+        code: KeyCode,
+        idx: usize,
+        item: usize,
+        view: Option<&DashboardView>,
+    ) {
+        let len = view.map_or(0, |v| {
+            let account = self
+                .pool_account
+                .as_deref()
+                .and_then(|name| v.snapshot.accounts.iter().find(|a| a.id.0 == name));
+            v.pool_choices(account).len()
+        });
+        let last = len.saturating_sub(1);
+        // The key list can shrink while the picker is open: keep the cursor
+        // on a row that exists, so Enter never acts on nothing.
+        let item = item.min(last);
+        let page = ui::POOL_PICKER_ROWS.saturating_sub(1).max(1);
+        let moved = match code {
+            KeyCode::Up | KeyCode::Char('k') => Some(item.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => Some((item + 1).min(last)),
+            KeyCode::PageUp => Some(item.saturating_sub(page)),
+            KeyCode::PageDown => Some((item + page).min(last)),
+            KeyCode::Home => Some(0),
+            KeyCode::End => Some(last),
+            _ => None,
+        };
+        if let Some(item) = moved {
+            self.mode = Mode::PoolPicker { idx, item };
+            return;
+        }
+        match code {
+            KeyCode::Enter => self.assign_pool_choice(idx, item, false, view),
+            KeyCode::Char('u') => self.assign_pool_choice(idx, item, true, view),
+            KeyCode::Esc => self.close_pool_picker(idx),
+            _ => {}
+        }
+    }
+
+    /// Assign the picker's highlighted pool to the pinned account. Local mode
+    /// writes in-process (the same write `POST /llmux/pools/assign` runs) and
+    /// closes the picker on success; attach mode queues the POST, and the
+    /// event loop closes the picker once the daemon took it. A refusal shows
+    /// the daemon's reason and keeps the picker open.
+    fn assign_pool_choice(
+        &mut self,
+        idx: usize,
+        item: usize,
+        until_reset: bool,
+        view: Option<&DashboardView>,
+    ) {
+        let Some(view) = view else { return };
+        let Some(name) = self.pool_account.clone() else {
+            self.close_pool_picker(idx);
+            return;
+        };
+        let Some(account) = view.snapshot.accounts.iter().find(|a| a.id.0 == name) else {
+            self.close_pool_picker(idx);
+            self.set_status(StatusMsg::warn(format!(
+                "{name} is gone — pool change cancelled"
+            )));
+            return;
+        };
+        let Some(choice) = view.pool_choices(Some(account)).into_iter().nth(item) else {
+            return;
+        };
+        let assign = PoolAssign {
+            account: name,
+            pool: choice.pool,
+            label: choice.label,
+            until_reset,
+        };
+        match &mut self.backend {
+            Backend::Local(state) => {
+                use crate::proxy::pool_admin::{PoolAdminError, UntilRequest};
+                let until = until_reset.then_some(UntilRequest::Reset);
+                match state.assign_pool(&assign.account, &assign.pool, until) {
+                    Ok(_) => {
+                        self.close_pool_picker(idx);
+                        self.set_status(StatusMsg::ok(assign.done_line()));
+                    }
+                    Err(PoolAdminError::Invalid(reason)) => {
+                        self.set_status(StatusMsg::fail(format!("pool change refused — {reason}")))
+                    }
+                    Err(PoolAdminError::Config(crate::config::ConfigError::NoConfigDir)) => self
+                        .set_status(StatusMsg::fail(
+                            "pool change failed: config persistence disabled",
+                        )),
+                    Err(PoolAdminError::Config(err)) => self.set_status(StatusMsg::fail(format!(
+                        "pool change failed: config write failed: {err}"
+                    ))),
+                }
+            }
+            Backend::Remote(remote) => {
+                let pending = format!("moving {} to {}…", assign.account, assign.label);
+                remote.pending_pool = Some(assign);
+                self.set_status(StatusMsg::ok(pending));
+            }
+        }
+    }
+
+    fn take_pending_pool(&mut self) -> Option<PoolAssign> {
+        match &mut self.backend {
+            Backend::Remote(remote) => remote.pending_pool.take(),
+            Backend::Local(_) => None,
+        }
+    }
+
+    /// Perform the queued remote pool assignment (`POST
+    /// /llmux/pools/assign`). Taken: the picker closes and the row's `pool`
+    /// column follows on the next document. Refused (400): the daemon's
+    /// `error.message` goes to the status line and the picker stays open for
+    /// another choice; so does any other failure.
+    async fn perform_remote_pool(&mut self, assign: PoolAssign) {
+        let Backend::Remote(remote) = &mut self.backend else {
+            return;
+        };
+        let url = format!("{}/llmux/pools/assign", remote.base_url);
+        let mut request = remote.client.post(&url).json(&assign.body());
+        if let Some(key) = &remote.api_key {
+            request = request.header("x-api-key", key);
+        }
+        match request.send().await {
+            Ok(response) if response.status().is_success() => {
+                if let Mode::PoolPicker { idx, .. } = self.mode {
+                    if self.pool_account.as_deref() == Some(assign.account.as_str()) {
+                        self.close_pool_picker(idx);
+                    }
+                }
+                self.set_status(StatusMsg::ok(assign.done_line()));
+            }
+            Ok(response) => {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                let message = http_error_text(status, &body);
+                let verb = if status.is_client_error() {
+                    "refused —"
+                } else {
+                    "failed:"
+                };
+                self.set_status(StatusMsg::fail(format!("pool change {verb} {message}")));
+            }
+            Err(err) => self.set_status(StatusMsg::fail(format!("pool change failed: {err}"))),
+        }
+    }
+
     /// Perform the queued remote codex change (`POST /llmux/codex`).
     async fn perform_remote_codex(&mut self, new: CodexSettingsDoc) {
         let Backend::Remote(remote) = &mut self.backend else {
@@ -4998,6 +5250,9 @@ impl App {
             // `L` from the switcher: edit the highlighted account's ceiling
             // overrides (config `account_limits`).
             KeyCode::Char('L') => self.open_limits_editor(idx, view),
+            // `d` from the switcher: pick the highlighted account's pool —
+            // global or a key's own (`.prd/28`).
+            KeyCode::Char('d') => self.open_pool_picker(idx, view, false),
             // `f` from the switcher: refresh THIS account's usage (.prd/16) —
             // the targeted form of the overlay's all-accounts refresh.
             KeyCode::Char('f') => {
@@ -6419,6 +6674,7 @@ pub async fn run_remote(opts: RemoteOptions) -> std::io::Result<()> {
         pending_settings: None,
         pending_pause: None,
         pending_limits: None,
+        pending_pool: None,
         pending_mode: None,
         pending_add: None,
         pending_remove: None,
@@ -6623,6 +6879,10 @@ async fn event_loop(
         }
         if let Some((account, limits)) = app.take_pending_limits() {
             app.perform_remote_limits(account, limits).await;
+            redraw = true;
+        }
+        if let Some(assign) = app.take_pending_pool() {
+            app.perform_remote_pool(assign).await;
             redraw = true;
         }
         if let Some(mode) = app.take_pending_mode() {
@@ -7312,6 +7572,7 @@ mod tests {
             pending_settings: None,
             pending_pause: None,
             pending_limits: None,
+            pending_pool: None,
             pending_mode: None,
             pending_add: None,
             pending_remove: None,
@@ -7662,7 +7923,8 @@ mod tests {
         app.on_key(press(KeyCode::Esc), Some(&view));
         assert_eq!(app.mode, Mode::Normal);
 
-        // delete (item 3): opens the destructive confirm, never silent.
+        // delete (item 4, after `Pool…`): opens the destructive confirm,
+        // never silent.
         let mut app = remote_app();
         app.hits.push(row_rect, ui::ClickTarget::AccountRow(0));
         assert!(app.on_mouse(rclick, Some(&view)));
@@ -7670,7 +7932,7 @@ mod tests {
         app.on_key(press(KeyCode::Char('x')), Some(&view));
         assert_eq!(app.mode, Mode::Normal, "unknown key dismisses");
         assert!(app.on_mouse(rclick, Some(&view)));
-        for _ in 0..3 {
+        for _ in 0..4 {
             app.on_key(press(KeyCode::Down), Some(&view));
         }
         app.on_key(press(KeyCode::Enter), Some(&view));
@@ -7736,7 +7998,8 @@ mod tests {
         app.on_key(press(KeyCode::Home), Some(&view));
         assert_eq!(app.mode, Mode::ContextMenu { idx: 0, item: 1 });
         app.on_key(press(KeyCode::End), Some(&view));
-        assert_eq!(app.mode, Mode::ContextMenu { idx: 0, item: 3 });
+        assert_eq!(app.mode, Mode::ContextMenu { idx: 0, item: 4 });
+        app.on_key(press(KeyCode::Up), Some(&view));
         app.on_key(press(KeyCode::Up), Some(&view));
         app.on_key(press(KeyCode::Up), Some(&view));
         app.on_key(press(KeyCode::Enter), Some(&view));
@@ -7785,7 +8048,7 @@ mod tests {
             ui::ClickTarget::Surface(ui::Surface::Menu),
         );
         app.hits
-            .extend((1..4).map(|index| (rect(7 + index as u16), ui::ClickTarget::MenuItem(index))));
+            .extend((1..5).map(|index| (rect(7 + index as u16), ui::ClickTarget::MenuItem(index))));
         let lclick = |row| MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 12,
@@ -7795,7 +8058,7 @@ mod tests {
         assert!(app.on_mouse(lclick(7), Some(&view)), "dim switch row");
         assert_eq!(app.mode, Mode::ContextMenu { idx: 0, item: 0 });
         assert!(app.take_pending_control().is_none());
-        assert!(app.on_mouse(lclick(10), Some(&view)), "delete row");
+        assert!(app.on_mouse(lclick(11), Some(&view)), "delete row");
         assert_eq!(app.mode, Mode::ConfirmRemove { idx: 0 });
     }
 
@@ -11479,6 +11742,7 @@ mod tests {
             usage_controls: Default::default(),
             plans: Default::default(),
             pool_labels: Default::default(),
+            named_pools: Vec::new(),
             auth_history: Default::default(),
             health: Default::default(),
             session_labels: Default::default(),
@@ -12733,5 +12997,439 @@ mod tests {
         let busy = control_error_result("codex:c@x.com", &E::Busy("codex:c@x.com".into()));
         assert!(busy.hold.is_none());
         assert!(busy.resolved.is_none());
+    }
+
+    // --- pool picker (`d` in the switcher, .prd/28 W21) ---------------------
+
+    /// A client key row as the dashboard document carries it.
+    fn key_row(id: &str, name: &str) -> crate::dashboard::KeyRowDoc {
+        crate::dashboard::KeyRowDoc {
+            id: id.into(),
+            name: name.into(),
+            email: None,
+            kind: "default".into(),
+            key_prefix: "lmk-test".into(),
+            suspended: false,
+            created_at_ms: 1,
+            revoked_at_ms: None,
+            retired_secret: None,
+        }
+    }
+
+    /// The switcher's one account in `key:k-b` (key `Bravo`), keys `zed`,
+    /// `Alpha`, `Bravo` and a revoked `Gone`, and the named pool `lent`.
+    fn pool_picker_view() -> DashboardView {
+        let mut view = stats_view_with_account();
+        view.snapshot.accounts[0].pool = crate::scheduler::PoolId::for_key("k-b");
+        view.pool_labels
+            .insert("claude:me@example.com".into(), "Bravo".into());
+        let mut gone = key_row("k-r", "Gone");
+        gone.revoked_at_ms = Some(2);
+        view.client_keys = vec![
+            key_row("k-c", "zed"),
+            key_row("k-a", "Alpha"),
+            gone,
+            key_row("k-b", "Bravo"),
+        ];
+        view.named_pools = vec!["lent".into()];
+        view
+    }
+
+    /// The app in the switcher on row 0 with the pool picker opened by `d`.
+    fn open_pool_picker(view: &DashboardView) -> App {
+        let mut app = remote_app();
+        app.mode = Mode::Select { idx: 0 };
+        app.on_key(press(KeyCode::Char('d')), Some(view));
+        app
+    }
+
+    fn queued_pool(app: &App) -> Option<PoolAssign> {
+        match &app.backend {
+            Backend::Remote(remote) => remote.pending_pool.clone(),
+            Backend::Local(_) => None,
+        }
+    }
+
+    /// The frame row holding `text`, if any.
+    fn row_of(frame: &str, text: &str) -> Option<usize> {
+        frame.lines().position(|line| line.contains(text))
+    }
+
+    /// `d` opens a card titled with the account: `Global`, the live keys by
+    /// name (the revoked one absent), then the named pool, the account's own
+    /// pool marked current and under the cursor; the footer lists its keys.
+    #[test]
+    fn pool_picker_lists_global_live_keys_and_named_pools_marking_the_current() {
+        let view = pool_picker_view();
+        let app = open_pool_picker(&view);
+        assert_eq!(app.mode, Mode::PoolPicker { idx: 0, item: 2 });
+        assert_eq!(app.pool_account.as_deref(), Some("claude:me@example.com"));
+        let frame = render_app(&app, &view, 100, 30);
+        assert!(frame.contains("pool · me@example.com"), "{frame}");
+        let rows: Vec<usize> = ["Global", "Alpha", "Bravo (current)", "zed", "lent"]
+            .iter()
+            .map(|text| row_of(&frame, text).unwrap_or_else(|| panic!("{text}:\n{frame}")))
+            .collect();
+        assert!(rows.windows(2).all(|w| w[0] < w[1]), "{rows:?}\n{frame}");
+        assert!(
+            !frame.contains("Gone"),
+            "a revoked key is not offered:\n{frame}"
+        );
+        let cursor = frame.lines().nth(rows[2]).unwrap_or_default();
+        assert!(cursor.contains('›'), "cursor on the current row:\n{frame}");
+        assert!(frame.contains("Enter assign"), "{frame}");
+        assert!(frame.contains("u until reset"), "{frame}");
+        assert!(frame.contains("Esc close"), "{frame}");
+    }
+
+    /// Enter queues `key:<id>`, `u` the same with `until: "reset"`, Global
+    /// queues `shared` (reached UP from a key row, so the cursor drawn is the
+    /// row assigned), Esc queues nothing; the picker stays open until the
+    /// daemon answers, and a stray key neither assigns nor closes it.
+    #[test]
+    fn pool_picker_enter_u_global_and_esc_queue_the_right_assign() {
+        let view = pool_picker_view();
+        let account = "claude:me@example.com";
+
+        let mut app = open_pool_picker(&view);
+        app.on_key(press(KeyCode::Up), Some(&view));
+        app.on_key(press(KeyCode::Enter), Some(&view));
+        let assign = queued_pool(&app).expect("queued");
+        assert_eq!(
+            assign,
+            PoolAssign {
+                account: account.into(),
+                pool: "key:k-a".into(),
+                label: "Alpha".into(),
+                until_reset: false,
+            }
+        );
+        assert_eq!(
+            assign.body(),
+            serde_json::json!({"account": account, "pool": "key:k-a"})
+        );
+        assert_eq!(app.mode, Mode::PoolPicker { idx: 0, item: 1 });
+
+        let mut app = open_pool_picker(&view);
+        app.on_key(press(KeyCode::Char('j')), Some(&view));
+        app.on_key(press(KeyCode::Char('u')), Some(&view));
+        let assign = queued_pool(&app).expect("queued");
+        assert_eq!(
+            (assign.pool.as_str(), assign.until_reset),
+            ("key:k-c", true)
+        );
+        assert_eq!(
+            assign.body(),
+            serde_json::json!({"account": account, "pool": "key:k-c", "until": "reset"})
+        );
+
+        let mut app = open_pool_picker(&view);
+        app.on_key(press(KeyCode::Char('k')), Some(&view));
+        app.on_key(press(KeyCode::Char('k')), Some(&view));
+        app.on_key(press(KeyCode::Up), Some(&view));
+        assert_eq!(
+            app.mode,
+            Mode::PoolPicker { idx: 0, item: 0 },
+            "stops at the top"
+        );
+        let frame = render_app(&app, &view, 100, 30);
+        let global = row_of(&frame, "Global").expect("global row");
+        assert!(
+            frame.lines().nth(global).unwrap_or_default().contains('›'),
+            "the cursor drawn is on Global:\n{frame}"
+        );
+        app.on_key(press(KeyCode::Enter), Some(&view));
+        assert_eq!(
+            queued_pool(&app).map(|a| (a.pool, a.until_reset)),
+            Some(("shared".into(), false))
+        );
+
+        let mut app = open_pool_picker(&view);
+        for code in [KeyCode::Char('1'), KeyCode::Char('x'), KeyCode::Char('q')] {
+            app.on_key(press(code), Some(&view));
+            assert_eq!(app.mode, Mode::PoolPicker { idx: 0, item: 2 }, "{code:?}");
+        }
+        app.on_key(press(KeyCode::End), Some(&view));
+        assert_eq!(app.mode, Mode::PoolPicker { idx: 0, item: 4 });
+        app.on_key(press(KeyCode::Esc), Some(&view));
+        assert_eq!(app.mode, Mode::Select { idx: 0 });
+        assert_eq!(app.pool_account, None);
+        assert_eq!(queued_pool(&app), None, "Esc queues nothing");
+    }
+
+    /// The right-click account menu lists `Pool…` (key `d`); choosing it
+    /// (Enter on the item, or typing `d`) opens the same pool picker on that
+    /// account, pinned, its current pool under the cursor; Esc closes it back
+    /// to the dashboard, as the menu's limits editor does.
+    #[test]
+    fn context_menu_pool_opens_the_picker_on_that_account() {
+        use crossterm::event::{MouseEvent, MouseEventKind};
+        let view = pool_picker_view();
+        let open = |app: &mut App| {
+            app.hits.push(
+                ratatui::layout::Rect {
+                    x: 0,
+                    y: 5,
+                    width: 80,
+                    height: 1,
+                },
+                ui::ClickTarget::AccountRow(0),
+            );
+            let rclick = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            };
+            assert!(app.on_mouse(rclick, Some(&view)));
+        };
+
+        let mut app = remote_app();
+        open(&mut app);
+        let frame = render_app(&app, &view, 100, 30);
+        assert!(frame.contains("Pool…"), "{frame}");
+        for _ in 0..3 {
+            app.on_key(press(KeyCode::Down), Some(&view));
+        }
+        assert_eq!(app.mode, Mode::ContextMenu { idx: 0, item: 3 });
+        app.on_key(press(KeyCode::Enter), Some(&view));
+        assert_eq!(app.mode, Mode::PoolPicker { idx: 0, item: 2 });
+        assert_eq!(app.pool_account.as_deref(), Some("claude:me@example.com"));
+        assert_eq!(app.menu_account, None, "the menu closed");
+        let frame = render_app(&app, &view, 100, 30);
+        assert!(frame.contains("pool · me@example.com"), "{frame}");
+        assert!(frame.contains("Bravo (current)"), "{frame}");
+        app.on_key(press(KeyCode::Up), Some(&view));
+        app.on_key(press(KeyCode::Enter), Some(&view));
+        assert_eq!(
+            queued_pool(&app).map(|a| (a.account, a.pool)),
+            Some(("claude:me@example.com".into(), "key:k-a".into()))
+        );
+
+        let mut app = remote_app();
+        open(&mut app);
+        app.on_key(press(KeyCode::Char('d')), Some(&view));
+        assert_eq!(app.mode, Mode::PoolPicker { idx: 0, item: 2 });
+        app.on_key(press(KeyCode::Esc), Some(&view));
+        assert_eq!(app.mode, Mode::Normal, "back to the dashboard");
+        assert_eq!(queued_pool(&app), None);
+    }
+
+    /// The switcher's footer (at 80 columns too, `Esc cancel` kept) and the
+    /// `?` help name `d pool`; the help lists the pool picker's keys.
+    #[test]
+    fn switcher_keys_name_the_pool_picker() {
+        let view = stats_view_with_account();
+        let mut app = remote_app();
+        app.mode = Mode::Select { idx: 0 };
+        let frame = render_app(&app, &view, 120, 30);
+        let footer = frame.lines().last().unwrap_or_default();
+        assert!(footer.contains("d pool"), "{footer}");
+        assert!(footer.contains("Esc cancel"), "{footer}");
+        let frame = render_app(&app, &view, 80, 24);
+        let footer = frame.lines().last().unwrap_or_default();
+        assert!(footer.contains("d pool"), "80 columns: {footer}");
+        assert!(footer.contains("Esc cancel"), "80 columns: {footer}");
+        app.mode = Mode::Normal;
+        app.overlay = Overlay::Misc;
+        let help = render_app(&app, &view, 120, 40);
+        let switcher = row_of(&help, "switcher (s)").expect("switcher group");
+        assert!(
+            help.lines()
+                .skip(switcher)
+                .any(|line| line.contains("d        pool")),
+            "{help}"
+        );
+        assert!(help.contains("pool picker (d)"), "{help}");
+        assert!(help.contains("until reset"), "{help}");
+    }
+
+    /// A team daemon has more keys than the card has rows: End reaches the
+    /// last one, and it is drawn under the cursor.
+    #[test]
+    fn pool_picker_scrolls_to_the_last_of_many_keys() {
+        let mut view = pool_picker_view();
+        view.client_keys = (0..14)
+            .map(|n| key_row(&format!("k-{n:02}"), &format!("key{n:02}")))
+            .collect();
+        let mut app = open_pool_picker(&view);
+        app.on_key(press(KeyCode::End), Some(&view));
+        assert_eq!(app.mode, Mode::PoolPicker { idx: 0, item: 15 });
+        let frame = render_app(&app, &view, 100, 30);
+        let last = row_of(&frame, "lent").expect("last row drawn");
+        assert!(
+            frame.lines().nth(last).unwrap_or_default().contains('›'),
+            "{frame}"
+        );
+        app.on_key(press(KeyCode::PageUp), Some(&view));
+        let Mode::PoolPicker { item, .. } = app.mode else {
+            panic!("still open")
+        };
+        let frame = render_app(&app, &view, 100, 30);
+        let label = format!("key{:02}", item - 1);
+        let row = row_of(&frame, &label).unwrap_or_else(|| panic!("{label}:\n{frame}"));
+        assert!(
+            frame.lines().nth(row).unwrap_or_default().contains('›'),
+            "{frame}"
+        );
+    }
+
+    /// Attach mode: a 400 shows the daemon's message and keeps the picker
+    /// open; a 200 closes it back to the switcher row.
+    #[tokio::test]
+    async fn remote_pool_refusal_shows_the_message_and_keeps_the_picker() {
+        const REFUSAL: &str = r#"{"type":"error","error":{"type":"proxy_error","message":"the weekly reset of \"claude:me@example.com\" is less than an hour away, so a loan until reset would end at once"}}"#;
+        let view = pool_picker_view();
+        let mut app = open_pool_picker(&view);
+        app.on_key(press(KeyCode::Up), Some(&view));
+        app.on_key(press(KeyCode::Char('u')), Some(&view));
+        let assign = app.take_pending_pool().expect("queued");
+        let base = one_shot_settings_daemon("400 Bad Request", REFUSAL).await;
+        if let Backend::Remote(remote) = &mut app.backend {
+            remote.base_url = base;
+        }
+        app.perform_remote_pool(assign.clone()).await;
+        assert_eq!(app.mode, Mode::PoolPicker { idx: 0, item: 1 }, "stays open");
+        let (msg, _) = app.status.clone().expect("status");
+        assert_eq!(msg.outcome, twolab_tui::banner::Outcome::Fail);
+        assert!(
+            msg.text.contains("less than an hour away"),
+            "the daemon's message: {msg:?}"
+        );
+        let frame = render_app(&app, &view, 160, 30);
+        assert!(frame.contains("less than an hour away"), "{frame}");
+        assert!(frame.contains("pool · me@example.com"), "{frame}");
+
+        let base =
+            one_shot_settings_daemon("200 OK", r#"{"ok":true,"entry":{"pool":"key:k-a"}}"#).await;
+        if let Backend::Remote(remote) = &mut app.backend {
+            remote.base_url = base;
+        }
+        app.perform_remote_pool(assign).await;
+        assert_eq!(app.mode, Mode::Select { idx: 0 });
+        assert_eq!(app.pool_account, None);
+        let (msg, _) = app.status.clone().expect("status");
+        assert_eq!(msg.outcome, twolab_tui::banner::Outcome::Ok);
+        assert_eq!(
+            msg.text,
+            "moved claude:me@example.com to Alpha until its next reset"
+        );
+    }
+
+    /// Local mode end to end, against an in-process daemon on a throwaway
+    /// config: `d`, the key, Enter moves the subscription — the next document
+    /// shows the key's name in the `pool` column and the config holds the
+    /// assignment; `u` on Global is refused with the daemon's reason and the
+    /// picker stays open.
+    #[tokio::test]
+    async fn local_pool_picker_assigns_and_the_pool_column_follows() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = Scratch(
+            std::env::temp_dir().join(format!("llmux-tui-pool-{}-{nanos}", std::process::id())),
+        );
+        std::fs::create_dir_all(&dir.0).expect("scratch dir");
+        let path = dir.0.join("llmux.json");
+        let account = |name: &str| crate::config::AccountConfig {
+            name: name.into(),
+            credential: crate::config::AccountCredential::Oauth {
+                account_uuid: format!("uuid-{name}"),
+                access_token: format!("at-{name}"),
+                refresh_token: format!("rt-{name}"),
+                expires_at_ms: 0,
+                tier: None,
+                last_refresh_ms: None,
+                login_expires_at_ms: None,
+            },
+        };
+        let key = |id: &str, name: &str, revoked: Option<u64>| crate::config::ClientKey {
+            id: id.into(),
+            name: name.into(),
+            email: None,
+            kind: crate::config::ClientKeyKind::Default,
+            key_prefix: "lmk-test".into(),
+            key_digest: format!("sha256:{id}"),
+            retired_digests: Vec::new(),
+            suspended: false,
+            created_at_ms: 1,
+            revoked_at_ms: revoked,
+        };
+        let mut config = crate::config::Config {
+            accounts: vec![account("a@x.com")],
+            ..Default::default()
+        };
+        config.client_keys.push(key("k-1", "Z", None));
+        config.client_keys.push(key("k-0", "Old", Some(2)));
+        crate::config::save_path(&path, &config).expect("seed config");
+        let pool = crate::scheduler::AccountPool::new(&config.accounts);
+        let mut state =
+            crate::proxy::server::AppState::new(config, pool, None, None).expect("state");
+        state.config_path = Some(path.clone());
+        let mut app = App::new(Backend::Local(Box::new(state)));
+        app.mode = Mode::Select { idx: 0 };
+
+        let view = app.view(SystemTime::now()).expect("view");
+        assert_eq!(
+            view.pool_labels.get("a@x.com").map(String::as_str),
+            Some("global")
+        );
+        let frame = render_app(&app, &view, 160, 30);
+        let account_row = frame
+            .lines()
+            .position(|line| line.contains("a@x.com") && line.contains(" global "))
+            .unwrap_or_else(|| panic!("the account row reads global:\n{frame}"));
+        app.on_key(press(KeyCode::Char('d')), Some(&view));
+        assert_eq!(app.mode, Mode::PoolPicker { idx: 0, item: 0 });
+        let frame = render_app(&app, &view, 100, 30);
+        assert!(frame.contains("Global (current)"), "{frame}");
+        assert!(!frame.contains("Old"), "{frame}");
+        app.on_key(press(KeyCode::Down), Some(&view));
+        app.on_key(press(KeyCode::Enter), Some(&view));
+        assert_eq!(app.mode, Mode::Select { idx: 0 }, "{:?}", app.status);
+        let (msg, _) = app.status.clone().expect("status");
+        assert_eq!(msg.text, "moved a@x.com to Z");
+
+        let view = app.view(SystemTime::now()).expect("view");
+        assert_eq!(
+            view.pool_labels.get("a@x.com").map(String::as_str),
+            Some("Z")
+        );
+        let stored = crate::config::load_path(&path).expect("load");
+        assert_eq!(
+            stored.account_pools.get("a@x.com").map(|p| p.pool.as_str()),
+            Some("key:k-1")
+        );
+        let frame = render_app(&app, &view, 160, 30);
+        let row = frame.lines().nth(account_row).unwrap_or_default();
+        assert!(
+            row.contains("a@x.com") && row.contains(" Z ") && !row.contains(" global "),
+            "the same row's pool column reads Z:\n{frame}"
+        );
+
+        // `u` on Global: the daemon refuses an end time for global use.
+        app.on_key(press(KeyCode::Char('d')), Some(&view));
+        assert_eq!(app.mode, Mode::PoolPicker { idx: 0, item: 1 });
+        app.on_key(press(KeyCode::Home), Some(&view));
+        app.on_key(press(KeyCode::Char('u')), Some(&view));
+        assert_eq!(app.mode, Mode::PoolPicker { idx: 0, item: 0 }, "stays open");
+        let (msg, _) = app.status.clone().expect("status");
+        assert_eq!(msg.outcome, twolab_tui::banner::Outcome::Fail);
+        assert!(msg.text.contains("until needs a key"), "{msg:?}");
+        assert_eq!(
+            crate::config::load_path(&path)
+                .expect("load")
+                .account_pools
+                .get("a@x.com")
+                .map(|p| p.pool.clone()),
+            Some("key:k-1".into()),
+            "nothing written"
+        );
     }
 }

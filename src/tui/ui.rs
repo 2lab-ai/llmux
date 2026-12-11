@@ -610,6 +610,7 @@ pub(crate) fn draw(
     // stands on the footer, over whichever surface opened it.
     draw_gate(frame, view, &ctx, chrome, &mut main.hits);
     draw_login_picker(frame, chrome, &mut main.hits);
+    draw_pool_picker(frame, view, &ctx, chrome, &mut main.hits);
 
     // The footer keybar is part of the chrome and reflects the active overlay /
     // mode; drawn last so it sits above everything.
@@ -4039,7 +4040,8 @@ pub(crate) fn menu_target<'a>(
 }
 
 /// The context menu's entries, in the order `App::run_menu_item` runs
-/// them: switch now, pause/resume, set limit, delete — each with the key
+/// them: switch now, pause/resume, set limit, Pool… (the switcher's pool
+/// picker, `.prd/28`), delete — each with the key
 /// that runs the same flow in the account switcher (typed while the menu is
 /// open, it runs the item too). What cannot run is shown dim and skipped:
 /// everything when there is no account to act on, and `switch now` on a
@@ -4060,6 +4062,7 @@ pub(crate) fn account_menu_items(
             .key("p")
             .disabled(none),
         MenuItem::new("set limit").key("L").disabled(none),
+        MenuItem::new("Pool…").key("d").disabled(none),
         MenuItem::new("delete")
             .key("r")
             .destructive(true)
@@ -6303,6 +6306,7 @@ fn cursor_pos(chrome: &Chrome, len: usize) -> Option<usize> {
         | Mode::ConfirmRemove { idx }
         | Mode::ConfirmReset { idx }
         | Mode::EditLimits { idx }
+        | Mode::PoolPicker { idx, .. }
         | Mode::ContextMenu { idx, .. } => Some(idx.min(len.saturating_sub(1))),
         // NewLogin is a provider picker, not an account-row cursor; the
         // config-editor modes live in the Config overlay.
@@ -9027,6 +9031,7 @@ fn detail_parts(view: &DashboardView, ctx: &FrameCtx, chrome: &Chrome) -> Option
         | Mode::ConfirmRemove { idx }
         | Mode::ConfirmReset { idx }
         | Mode::EditLimits { idx }
+        | Mode::PoolPicker { idx, .. }
         | Mode::ContextMenu { idx, .. } => idx.min(ctx.order.len().saturating_sub(1)),
         // NewLogin keeps the detail pane on the current account.
         Mode::Normal
@@ -12441,12 +12446,98 @@ fn draw_login_picker(frame: &mut Frame, chrome: &Chrome, hits: &mut Hits) {
     }
 }
 
+/// Rows the pool picker shows before it scrolls.
+pub(crate) const POOL_PICKER_ROWS: usize = 10;
+
+/// The switcher's pool picker (`d`, `.prd/28`; twolab-tui `select_list`)
+/// over `choices` ([`DashboardView::pool_choices`]) with its cursor on
+/// `item`: `Global`, the live keys by name, then the named pools, the
+/// account's own pool marked `(current)`. Names are operator text, masked
+/// like every other name under `email_anonymous`. Rows are not numbered: only
+/// Enter and `u` assign. Built fresh from `Mode::PoolPicker` for every draw,
+/// so the mode stays the one source of truth.
+fn pool_list(
+    choices: &[super::view::PoolChoice],
+    item: usize,
+    mask: bool,
+) -> twolab_tui::select_list::SelectList {
+    use twolab_tui::select_list::{RowDisplay, SelectItem, SelectList};
+    use twolab_tui::{Key, KeyInput};
+    let items = choices
+        .iter()
+        .map(|choice| {
+            let row = SelectItem::new(masked_text(&choice.label, mask))
+                .description(masked_text(&choice.note, mask));
+            if choice.current {
+                row.current()
+            } else {
+                row
+            }
+        })
+        .collect();
+    let mut list = SelectList::new(items)
+        .numbered(false)
+        .row_display(RowDisplay::SingleLine)
+        .max_rows(POOL_PICKER_ROWS)
+        .footer(Line::styled(
+            "a key's pool takes the subscription out of global use; u ends the loan 1 h \
+             before its weekly reset",
+            dim(),
+        ))
+        .theme(THEME);
+    // The list opens on its `(current)` row; walk from the top instead, so
+    // the cursor drawn is the row Enter assigns.
+    list.key(KeyInput::new(Key::Home));
+    select_at(&mut list, item);
+    list
+}
+
+/// Draw the pool picker as a card standing on the footer, titled with the
+/// account it moves (pinned when it opened, like the context menu); the
+/// footer row lists its keys.
+fn draw_pool_picker(
+    frame: &mut Frame,
+    view: &DashboardView,
+    ctx: &FrameCtx,
+    chrome: &Chrome,
+    hits: &mut Hits,
+) {
+    use twolab_tui::render::Renderable;
+    let Mode::PoolPicker { idx, item } = chrome.mode else {
+        return;
+    };
+    let target = menu_target(view, chrome.pool_account.as_deref(), &ctx.order, idx);
+    let name = match target {
+        Err(pinned) => format!(
+            "{} — gone",
+            row_account_name(pinned, ctx.mask, &view.domain_abbrev)
+        ),
+        Ok(Some(a)) => row_account_name(&a.id.0, ctx.mask, &view.domain_abbrev),
+        Ok(None) => "?".into(),
+    };
+    let list = pool_list(&view.pool_choices(target.ok().flatten()), item, ctx.mask);
+    let body = list.desired_height(card_width(frame.area()).saturating_sub(2));
+    let title = format!("pool · {name}");
+    if let Some(inner) = footer_card(frame, hits, body, &title, THEME.accent) {
+        frame.render_widget(&list, inner);
+    }
+}
+
+/// The pool picker's keys (its footer and the `?` help).
+const POOL_PICKER_KEYS: [(&str, &str); 4] = [
+    ("↑/k ↓/j", "move"),
+    ("Enter", "assign"),
+    ("u", "until reset"),
+    ("Esc", "close"),
+];
+
 /// The account switcher's keys (`s`; its footer and the `?` help).
-const SELECT_KEYS: [(&str, &str); 6] = [
+const SELECT_KEYS: [(&str, &str); 7] = [
     ("↑/k ↓/j", "move"),
     ("Enter", "switch"),
     ("p", "pause"),
     ("L", "limits"),
+    ("d", "pool"),
     ("n", "new login"),
     ("Esc", "cancel"),
 ];
@@ -12500,6 +12591,7 @@ fn help_groups(chrome: &Chrome) -> Vec<twolab_tui::key_hints::HintGroup<'static>
         groups.push(group(title, &overlay_hints(overlay, chrome, true).1));
     }
     groups.push(group("switcher (s)", &SELECT_KEYS));
+    groups.push(group("pool picker (d)", &POOL_PICKER_KEYS));
     groups.push(group(
         "text fields (add key · limits · config)",
         &field_keys("apply"),
@@ -12814,6 +12906,8 @@ fn draw_footer(frame: &mut Frame, area: Rect, chrome: &Chrome, mask: bool) -> Op
             keybar(title, &hints, area.width)
         }
         Mode::Select { .. } => keybar(None, &SELECT_KEYS, area.width),
+        // Pool picker: the rows are the card above (`draw_pool_picker`).
+        Mode::PoolPicker { .. } => keybar(Some("pool"), &POOL_PICKER_KEYS, area.width),
         Mode::EditLimits { .. } => {
             let (bar, width) = field_bar(
                 " limits (7d,fbl %)",
@@ -13111,6 +13205,7 @@ mod tests {
             usage_controls: Default::default(),
             plans: Default::default(),
             pool_labels: Default::default(),
+            named_pools: Vec::new(),
             auth_history: Default::default(),
             health: Default::default(),
             session_labels: Default::default(),
@@ -15194,6 +15289,7 @@ mod tests {
             pane_heights: Default::default(),
             menu_anchor: None,
             menu_account: None,
+            pool_account: None,
             chart_days: 14,
             perf_days: 14,
             perf_cursor: 0,
@@ -20652,13 +20748,14 @@ mod tests {
         };
         assert_eq!(
             row("┌ b@x.com "),
-            14,
+            13,
             "titled with the pinned account:\n{frame}"
         );
         for (label, key) in [
             ("switch now", "⏎"),
             ("resume", "p"),
             ("set limit", "L"),
+            ("Pool…", "d"),
             ("delete", "r"),
         ] {
             let line = &rows[row(label)];
@@ -20677,7 +20774,7 @@ mod tests {
         // The dim item has no rect; the selection settled on `resume`.
         assert_eq!(menu.hit(menu.area.x + 2, switch), None);
         assert_eq!(menu.hit(menu.area.x + 2, row("resume") as u16), Some(1));
-        assert_eq!(menu.hit(menu.area.x + 2, delete), Some(3));
+        assert_eq!(menu.hit(menu.area.x + 2, delete), Some(4));
         let resume = row("resume") as u16;
         assert!(buf[(menu.area.x + 2, resume)]
             .modifier
@@ -25811,6 +25908,7 @@ mod tests {
                 pending_settings: None,
                 pending_pause: None,
                 pending_limits: None,
+                pending_pool: None,
                 pending_mode: None,
                 pending_add: None,
                 pending_remove: None,
@@ -26480,7 +26578,7 @@ mod tests {
         let frame = drawn.join("\n");
         let delete = hits
             .hits
-            .area_of(&ClickTarget::MenuItem(3))
+            .area_of(&ClickTarget::MenuItem(4))
             .expect("delete has a rect");
         let (x, y) = (delete.x + 1, delete.y);
         assert!(
@@ -26489,7 +26587,7 @@ mod tests {
             }),
             "delete lies over an account row recorded beneath it:\n{frame}"
         );
-        assert_eq!(hits.hits.hit_test(x, y), Some(&ClickTarget::MenuItem(3)));
+        assert_eq!(hits.hits.hit_test(x, y), Some(&ClickTarget::MenuItem(4)));
         let mut app = fold_app();
         app.hits = hits.hits.clone();
         app.mode = chrome.mode;

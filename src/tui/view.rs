@@ -147,6 +147,10 @@ pub(crate) struct DashboardView {
     /// pool itself and the loan's end ride on the snapshot (`pool`,
     /// `lend_until`).
     pub pool_labels: std::collections::BTreeMap<String, String>,
+    /// Every named pool the daemon has (`pools[]` without `shared` and the
+    /// `key:*` pools), members or not, in the document's order — the named
+    /// rows of the switcher's pool picker ([`Self::pool_choices`]).
+    pub named_pools: Vec<String>,
     pub auth_history: std::collections::BTreeMap<String, Vec<crate::account_history::AccountEvent>>,
     /// Rolling 5-minute status-class counts for the header health verdict
     /// (glance-triage), carried on the document. `None` from an older daemon
@@ -545,6 +549,12 @@ impl DashboardView {
                         .map(|label| (a.name.clone(), label.clone()))
                 })
                 .collect(),
+            named_pools: doc
+                .pools
+                .iter()
+                .filter(|p| !crate::scheduler::PoolId::is_implicit_name(&p.name))
+                .map(|p| p.name.clone())
+                .collect(),
             health: doc.health.as_ref().map(|h| super::activity::HealthCounts {
                 requests: h.requests,
                 errors: h.errors,
@@ -590,6 +600,77 @@ impl DashboardView {
     ) -> Option<&crate::proxy::usage_controls::UsageControlDoc> {
         self.usage_controls.get(account)
     }
+
+    /// The rows of the switcher's pool picker (`d`, `.prd/28` "Where the
+    /// operator sets and sees it") for `account`: `Global` first, then every
+    /// live client key (revoked ones dropped, suspended ones kept — they keep
+    /// their pool, rule 6) sorted by name case-insensitively, then id — the
+    /// order the Islands pool menu uses — then every named pool. The row
+    /// matching the account's pool is `current`.
+    pub(crate) fn pool_choices(&self, account: Option<&AccountSnapshot>) -> Vec<PoolChoice> {
+        use crate::scheduler::PoolId;
+        let current = account.map(|a| a.pool.0.as_str());
+        let mut keys: Vec<&crate::dashboard::KeyRowDoc> = self
+            .client_keys
+            .iter()
+            .filter(|key| key.revoked_at_ms.is_none())
+            .collect();
+        keys.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let choice = |pool: String, label: String, note: String| PoolChoice {
+            current: current == Some(pool.as_str()),
+            pool,
+            label,
+            note,
+        };
+        let mut choices = vec![choice(
+            PoolId::SHARED.to_string(),
+            "Global".to_string(),
+            "every key".to_string(),
+        )];
+        choices.extend(keys.into_iter().map(|key| {
+            choice(
+                PoolId::for_key(&key.id).0,
+                // A key with no name reads its id, as the `pool` column does.
+                if key.name.is_empty() {
+                    key.id.clone()
+                } else {
+                    key.name.clone()
+                },
+                if key.suspended {
+                    format!("{} · suspended", key.id)
+                } else {
+                    key.id.clone()
+                },
+            )
+        }));
+        choices.extend(
+            self.named_pools
+                .iter()
+                .map(|name| choice(name.clone(), name.clone(), "named pool".to_string())),
+        );
+        choices
+    }
+}
+
+/// One row of the switcher's pool picker ([`DashboardView::pool_choices`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PoolChoice {
+    /// The pool posted to `/llmux/pools/assign`: `shared`, `key:<id>` or a
+    /// named pool.
+    pub pool: String,
+    /// What the row reads: `Global`, the key's name (its id when it has
+    /// none) or the pool's name. Operator text — masked at the render site.
+    pub label: String,
+    /// The grey text beside it: `every key`, the key's id (and `suspended`),
+    /// or `named pool`.
+    pub note: String,
+    /// The account is in this pool now.
+    pub current: bool,
 }
 
 /// Providers that can carry rate-limit reset entitlements. Anything else has

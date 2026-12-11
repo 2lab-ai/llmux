@@ -863,6 +863,7 @@ mod tests {
             usage_controls: Default::default(),
             plans: Default::default(),
             pool_labels: Default::default(),
+            named_pools: Vec::new(),
             auth_history: Default::default(),
             version: "llmux test".into(),
             pid: 1,
