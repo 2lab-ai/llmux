@@ -21,7 +21,7 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
 | ID | Work unit | Status | Gate / note |
 |---|---|---|---|
 | W15 | Lane plumbing, no behaviour change: `Lane{Option<BackendGroup>, PoolId}`, `pool` on account state/snapshot (always `shared`), lane-keyed slots, `in_lane`, lane-filtered `soonest_reset`, `lane_mode`, lane on `AccountLease` | 🟡 | done, see R3 progress; row moves at R3 close |
-| W16 | Membership + live state: `apply_pools`, `PoolRouting` Arc, boot + `apply_roster` apply, `eval_lanes` at all sites, key lifecycle | 🔴 | depends-on W15; scenarios 5, 8 (scheduler level), 10 |
+| W16 | Membership + live state: `apply_pools`, `PoolRouting` Arc, boot + `apply_roster` apply, `eval_lanes` at all sites, key lifecycle | 🟡 | done, see R3 progress; row moves at R3 close |
 | W17 | Forward walk: two passes, combined outcome, served lane through the request, walk-scoped group check, `pool` on activity | 🔴 | depends-on W16; scenarios 2, 3, 3b, 4, 7 + #71/#83 regressions |
 | W18 | Read surfaces: status/dashboard fields, `view.rs` rebuild, per-lane order, TUI `pool` column, `llmux status` | 🔴 | depends-on W16; scenario 11 (column), 8 (display) |
 | W19 | Operator writes: endpoints, validation, normalization, CLI `pool` / `key pools`, `remove_account` cleanup, docs | 🔴 | depends-on W16; scenarios 1, 9 |
@@ -37,6 +37,16 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
 
 - 2026-12-11 W15 done: commit 21f0e1a; `just check` exit 0, 2311 passed (2301 + 10), 175 s; islands-core `cargo check --all-targets` exit 0. Existing tests changed only mechanically (pool field, slot keys). Not yet in W15: callers still use the unfiltered `soonest_reset` and `selection_order`; W17/W18 switch them.
 
+- 2026-12-11 W16 done: commit 2e1daba; `just check` exit 0, 2323 passed (+12), 43 s (warm); islands-core check exit 0.
+  Deviation: `apply_pools` takes live key ids (trace T2 3c shows two args). Interim: a subscription
+  moved out of `shared` serves nothing until W17. Carried to later units:
+  - W18: `PoolSnapshot::is_current` counts pool-lane currents (readers dashboard.rs:1775, 2074;
+    server.rs:3001; tui/mod.rs:5653; select.rs:998; tui/ui.rs:4382, 6626, 6811, 8955); TUI `R`
+    reload (tui/mod.rs:5617) does not re-apply pools; non-shared lane switches only log.
+  - W19: `LLMUX_DEMO_MODE` aliases names but not `account_pools` keys; docs for the four new maps.
+  - Known race (same as pause/limits today): `apply_roster` from a config read before a concurrent
+    key revoke can treat that key as live until the next apply.
+
 ## Next
 
-- W16.
+- W17 (forward walk), then W18 and W19.
