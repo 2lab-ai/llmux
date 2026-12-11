@@ -23,7 +23,7 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
 | W15 | Lane plumbing, no behaviour change: `Lane{Option<BackendGroup>, PoolId}`, `pool` on account state/snapshot (always `shared`), lane-keyed slots, `in_lane`, lane-filtered `soonest_reset`, `lane_mode`, lane on `AccountLease` | 🟡 | done, see R3 progress; row moves at R3 close |
 | W16 | Membership + live state: `apply_pools`, `PoolRouting` Arc, boot + `apply_roster` apply, `eval_lanes` at all sites, key lifecycle | 🟡 | done, see R3 progress; row moves at R3 close |
 | W17 | Forward walk: two passes, combined outcome, served lane through the request, walk-scoped group check, `pool` on activity | 🟡 | done, see R3 progress; row moves at R3 close |
-| W18 | Read surfaces: status/dashboard fields, `view.rs` rebuild, per-lane order, TUI `pool` column, `llmux status` | 🔴 | depends-on W16; scenario 11 (column), 8 (display) |
+| W18 | Read surfaces: status/dashboard fields, `view.rs` rebuild, per-lane order, TUI `pool` column, `llmux status` | 🟡 | done, see R3 progress; row moves at R3 close |
 | W19 | Operator writes: endpoints, validation, normalization, CLI `pool` / `key pools`, `remove_account` cleanup, docs | 🟡 | done, see R3 progress; row moves at R3 close |
 | W20 | End time: `reset` resolved once and stored, `LendEnded` hard failure, tick expiry | 🔴 | depends-on W19; scenario 6 |
 | W21 | TUI switcher picker (`d`, `Enter`, `u`) | 🔴 | depends-on W18, W19; scenario 11 (picker), tmux capture |
@@ -63,7 +63,13 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
   `resets_at > now` and updates the "not enforced yet" sentences in schedulers.md and
   operational-reference.md. Deviations in trace.md rev 4.
 
+- 2026-12-11 W18 done: commit dd6718b; `just check` exit 0, 2377 passed (+18), 237 s; islands-core tests
+  54 passed. Status/doc fields: per account `pool`, `pool_label`, `pool_until`; top level
+  `current_by_lane`, `pools[]`. TUI: `pool` column (global / key name / pool, `· until HH:MM`),
+  detail line and modal row; a lane current shows active. No-pools account order is identical to
+  334e9f7 (fixed after a first pass changed it; test pins it). Carried: non-shared lane switches
+  only log (no feed row); the eval tick reads the routing flag from boot config (existing).
+
 ## Next
 
-- W18 (read surfaces: dashboard doc + TUI column, which Islands reads), then W20 and W22 in parallel
-  (W22 in its own worktree), then W21.
+- W20 (end time) here and W22 (Islands) in its own worktree, in parallel; then W21 (TUI picker).

@@ -167,6 +167,14 @@ Files: src/proxy/server.rs (tick), src/scheduler/{select,mod}.rs, src/config/*.
 
 ## Trace Deviations
 
+- **2026-12-11, rev 5 (W18, code):**
+  - MODIFIED T2 "Display agreement" (before: per-lane blocks for every order; after: `accounts`
+    order = legacy `selection_order` over `shared` members, then one block per non-shared lane
+    headed by `pick_in`; with no pools it equals the 334e9f7 order exactly). Why: users without pools
+    must not see a reorder.
+  - ADDED: `lend_until` on account state (display now; W20 gates on it); `R` reload in the local TUI
+    re-applies pauses, limits and pools.
+
 - **2026-12-11, rev 4 (W19, code):**
   - ADDED refusals: `until` with `shared`; `global` as a pool name (it is a CLI alias of `shared`);
     `until: "reset"` less than 1 h before the reset (nothing left to lend). The TUI `u` key and the
