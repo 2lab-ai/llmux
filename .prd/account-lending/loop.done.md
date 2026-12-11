@@ -23,3 +23,21 @@ R0 — plan. Research (identity trace, scheduler state, control plane, soma-work
 art, live topology) → spec 28 v1: account / pool / policy / key, staged 0–3, open decisions D1–D6.
 Owner answers 2026-12-11: strict lent-first; explicit pools, each key orders its pools, `shared` is
 the default and the fallback, one scheduler per pool; keys are neutral about who holds them.
+
+## R1 — closed 2026-12-11
+
+- measured 1✅ 0🟡 0🔴 0🚪 0⚫ · result: spec 28 rewritten on the owner's explicit-pool model, traces written, readings R1–R7 confirmed · closed rows: W6 · commits: 15631ea, 99e567f
+
+### Closed rows
+
+| ID | Source | Universe Item | Observable Acceptance | AS-IS Evidence | Status | Gap | Dispatch | Verification Evidence | Last Measured |
+|---|---|---|---|---|---|---|---|---|---|
+| W6 | ssot 3 | Owner confirms readings R1–R7 | owner answers the confirm question | report page (local server) | ✅ | — | main thread | ssot entry 4: "All seven as written (Recommended)" | 2026-12-11 |
+
+### Round section (as it was in loop.md)
+
+R1 — plan on the owner's model. Spec 28 rewritten (subscription / pool / key; readings R1–R7),
+trace.md (T1 request, T2 operator, T3 end time), human-readable confirm page served from the local
+report server (sha256 995faaaa…; Artifact refused because the session uses a gateway credential).
+A fresh reader of the first screen flagged six ambiguous labels; fixed before serving. Owner
+confirmed all seven readings.
