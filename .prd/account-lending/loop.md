@@ -70,6 +70,13 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
   334e9f7 (fixed after a first pass changed it; test pins it). Carried: non-shared lane switches
   only log (no feed row); the eval tick reads the routing flag from boot config (existing).
 
+- 2026-12-11 W20 done: commit 189407a; `just check` exit 0, 2391 passed (+14), 771 s (machine shared with
+  the Islands build and another session's tests; TIME_WAIT 58). Scenario 6, restart-after-reset,
+  pending reset (expired vs future reading) and failed-write retry were red first. Added after the
+  first pass: one process-wide config-write lock over every in-process writer (17 sites) with a
+  racing test (red first); NoConfigDir warns once per account. Main thread checked the locked
+  sections for re-entry: none takes the lock again.
+
 ## Next
 
-- W20 (end time) here and W22 (Islands) in its own worktree, in parallel; then W21 (TUI picker).
+- W22 (Islands, own worktree) → merge; W21 (TUI picker); then live receipts on a scratch daemon.

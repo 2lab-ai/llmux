@@ -167,6 +167,14 @@ Files: src/proxy/server.rs (tick), src/scheduler/{select,mod}.rs, src/config/*.
 
 ## Trace Deviations
 
+- **2026-12-11, rev 6 (W20, code):**
+  - MODIFIED T3 2: a pending `reset` resolves on the tick (within ~60 s of a reading), in the same
+    config write as expiry; a first reading less than 1 h before the reset ends the loan in that write.
+  - MODIFIED T3 3: the pause is applied before membership, so the subscription is never shared and
+    unpaused in between. The dashboard event is a hub note, not a new activity variant.
+  - ADDED: one config-write lock (`config::write_lock`) over every in-process read-merge-write —
+    the tick became a background writer, so operator writes could otherwise be lost.
+
 - **2026-12-11, rev 5 (W18, code):**
   - MODIFIED T2 "Display agreement" (before: per-lane blocks for every order; after: `accounts`
     order = legacy `selection_order` over `shared` members, then one block per non-shared lane
