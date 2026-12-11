@@ -20,7 +20,7 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
 
 | ID | Work unit | Status | Gate / note |
 |---|---|---|---|
-| W15 | Lane plumbing, no behaviour change: `Lane{Option<BackendGroup>, PoolId}`, `pool` on account state/snapshot (always `shared`), lane-keyed slots, `in_lane`, lane-filtered `soonest_reset`, `lane_mode`, lane on `AccountLease` | 🔴 | Existing suite passes untouched (incl. current_by_group assertions) |
+| W15 | Lane plumbing, no behaviour change: `Lane{Option<BackendGroup>, PoolId}`, `pool` on account state/snapshot (always `shared`), lane-keyed slots, `in_lane`, lane-filtered `soonest_reset`, `lane_mode`, lane on `AccountLease` | 🟡 | done, see R3 progress; row moves at R3 close |
 | W16 | Membership + live state: `apply_pools`, `PoolRouting` Arc, boot + `apply_roster` apply, `eval_lanes` at all sites, key lifecycle | 🔴 | depends-on W15; scenarios 5, 8 (scheduler level), 10 |
 | W17 | Forward walk: two passes, combined outcome, served lane through the request, walk-scoped group check, `pool` on activity | 🔴 | depends-on W16; scenarios 2, 3, 3b, 4, 7 + #71/#83 regressions |
 | W18 | Read surfaces: status/dashboard fields, `view.rs` rebuild, per-lane order, TUI `pool` column, `llmux status` | 🔴 | depends-on W16; scenario 11 (column), 8 (display) |
@@ -33,6 +33,10 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
 | W14 | Delete orphan `paused_accounts` names on both daemons | 🔴 | Operator step after W19 ships |
 | W23 | Worked example on the team's daemon: two subscriptions resetting ~10 h → `key:Z` | 🚪 | Needs the build on that daemon; restarting it is the owner's call |
 
+## R3 progress (rows move to loop.done.md when R3 closes)
+
+- 2026-12-11 W15 done: commit 21f0e1a; `just check` exit 0, 2311 passed (2301 + 10), 175 s; islands-core `cargo check --all-targets` exit 0. Existing tests changed only mechanically (pool field, slot keys). Not yet in W15: callers still use the unfiltered `soonest_reset` and `selection_order`; W17/W18 switch them.
+
 ## Next
 
-- W15.
+- W16.
