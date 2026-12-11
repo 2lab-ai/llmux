@@ -167,6 +167,17 @@ Files: src/proxy/server.rs (tick), src/scheduler/{select,mod}.rs, src/config/*.
 
 ## Trace Deviations
 
+- **2026-12-11, rev 4 (W19, code):**
+  - ADDED refusals: `until` with `shared`; `global` as a pool name (it is a CLI alias of `shared`);
+    `until: "reset"` less than 1 h before the reset (nothing left to lend). The TUI `u` key and the
+    Islands "Until next reset" show that 400 message.
+  - MODIFIED T2 3b: an expired weekly reading counts as no reading (only `until_source` is stored).
+  - ADDED `default_pools` to the status read; `GET /llmux/keys` `pools` comes from the live routing.
+  - MODIFIED T2 4: revoking or removing a key also drops its `key_pools` entry and its `key:<id>`
+    assignments in the same config write (spec rule 6 holds either way).
+  - MODIFIED T2 5: a body that fails to parse is 400 (axum's default was 422).
+  - REMOVED `llmux pool mode` (spec CLI row): `llmux pool new <name> --mode …` updates an existing pool.
+
 - **2026-12-11, rev 3 (W17, code):**
   - MODIFIED T1 3c sweep check (before: "all lanes degraded"; after: the walk is locked out when at
     least one lane is degraded and no lane can serve normally; a lane with nothing leasable neither

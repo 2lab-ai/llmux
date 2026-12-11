@@ -24,7 +24,7 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
 | W16 | Membership + live state: `apply_pools`, `PoolRouting` Arc, boot + `apply_roster` apply, `eval_lanes` at all sites, key lifecycle | 🟡 | done, see R3 progress; row moves at R3 close |
 | W17 | Forward walk: two passes, combined outcome, served lane through the request, walk-scoped group check, `pool` on activity | 🟡 | done, see R3 progress; row moves at R3 close |
 | W18 | Read surfaces: status/dashboard fields, `view.rs` rebuild, per-lane order, TUI `pool` column, `llmux status` | 🔴 | depends-on W16; scenario 11 (column), 8 (display) |
-| W19 | Operator writes: endpoints, validation, normalization, CLI `pool` / `key pools`, `remove_account` cleanup, docs | 🔴 | depends-on W16; scenarios 1, 9 |
+| W19 | Operator writes: endpoints, validation, normalization, CLI `pool` / `key pools`, `remove_account` cleanup, docs | 🟡 | done, see R3 progress; row moves at R3 close |
 | W20 | End time: `reset` resolved once and stored, `LendEnded` hard failure, tick expiry | 🔴 | depends-on W19; scenario 6 |
 | W21 | TUI switcher picker (`d`, `Enter`, `u`) | 🔴 | depends-on W18, W19; scenario 11 (picker), tmux capture |
 | W22 | Islands: core `AssignPool` op + macOS bridge + Swift menu + Linux menu | 🔴 | depends-on W19 contract; scenarios 12, 13 with captures |
@@ -53,6 +53,17 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
   Carried: W18 shows `pool` on the in-flight row; docs for `pool` in activity.jsonl/raw-io go with W19.
   `lease_in`/`pick_in` still use the unfiltered `soonest_reset` internally (forward.rs recomputes per lane).
 
+- 2026-12-11 W19 done: commit 3b79eda; `just check` exit 0, 2359 passed (+22), 45 s; islands-core check exit 0;
+  `llmux pool --help` lists assign/new/rm/default/list. Built API (Islands and TUI call these):
+  `POST /llmux/pools/assign {account, pool, until?}` → `{ok, entry}`; `/llmux/pools {name, mode?}`;
+  `/llmux/pools/remove {name}`; `/llmux/pools/default {pools}`; `/llmux/keys/pools {id, pools|null}`;
+  refused → 400 `{error:{message}}`. `GET /llmux/status`: `pool` per account, `pools[]`, `default_pools`.
+  `GET /llmux/keys`: `pools` per key. Carried: W18 builds `pool_label`, `pool_until`, `current_by_lane`
+  and the dashboard doc `pool`; W20 resolves `until_source: reset` only from a reading with
+  `resets_at > now` and updates the "not enforced yet" sentences in schedulers.md and
+  operational-reference.md. Deviations in trace.md rev 4.
+
 ## Next
 
-- W19 (operator writes: the API Islands and the TUI picker build on), then W18 and W22 in parallel, then W20, W21.
+- W18 (read surfaces: dashboard doc + TUI column, which Islands reads), then W20 and W22 in parallel
+  (W22 in its own worktree), then W21.
