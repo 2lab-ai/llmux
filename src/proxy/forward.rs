@@ -41,7 +41,8 @@ use crate::provider::{
 use crate::routing::BackendGroup;
 use crate::scheduler::select::{self, Decision};
 use crate::scheduler::{
-    headers as rl_headers, AccountFingerprint, AccountId, DEFAULT_HEURISTIC_COOLDOWN,
+    headers as rl_headers, AccountFingerprint, AccountId, Lane, PoolId, PoolSnapshot,
+    DEFAULT_HEURISTIC_COOLDOWN,
 };
 use crate::tui::{ActivityEvent, TokenCounts};
 
@@ -420,6 +421,10 @@ struct ForwardContext {
     /// then, e.g. a pre-routing failure). Drives the activity log's
     /// group/model/effort columns even when `group` is `None` (routing off).
     served_by: Option<BackendGroup>,
+    /// The pool of the lane the current lease was served from (`.prd/28`
+    /// trace T1 3d), set at every lease. Activity and raw-io records name it
+    /// whenever they name the serving account.
+    served_pool: Option<PoolId>,
     /// Whether the anthropic provider floats a superseded claude id in this
     /// body to its family alias's owner
     /// ([`crate::provider::anthropic::floats_superseded_ids`], evaluated once
@@ -683,6 +688,7 @@ impl ForwardContext {
             group,
             model,
             account.map(|a| a.0.clone()),
+            self.pool_of(account),
             Some(status.as_u16()),
             Some(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)),
             &self.ingress_body,
@@ -779,6 +785,7 @@ impl ForwardContext {
             method: self.method.to_string(),
             path: self.path_query.clone(),
             account: account.map(|a| a.0.clone()),
+            pool: self.pool_of(account),
             status: status.as_u16(),
             duration: self.started.elapsed(),
             tokens,
@@ -803,6 +810,15 @@ impl ForwardContext {
             sub_usage,
             price_class,
         });
+    }
+
+    /// The pool a record names next to `account`: the served lane's, and
+    /// only while the record names a serving account (a pre-routing or
+    /// walk-exhausted finish names neither).
+    fn pool_of(&self, account: Option<&AccountId>) -> Option<String> {
+        account
+            .and(self.served_pool.as_ref())
+            .map(|pool| pool.0.clone())
     }
 
     /// [`refuses_claude_code_gemini`] for this request, served by `group`.
@@ -838,6 +854,7 @@ impl ForwardContext {
             method: self.method.to_string(),
             path: self.path_query.clone(),
             account: account.map(|a| a.0.clone()),
+            pool: self.pool_of(account),
             status: StatusCode::BAD_REQUEST.as_u16(),
             duration: self.started.elapsed(),
             tokens: None,
@@ -1434,6 +1451,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
                 method: parts.method.to_string(),
                 path: path_query,
                 account: None,
+                pool: None,
                 status: status.as_u16(),
                 duration: started.elapsed(),
                 tokens: None,
@@ -1468,6 +1486,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
             method: parts.method.to_string(),
             path: path_query.clone(),
             account: None,
+            pool: None,
             status: status.as_u16(),
             duration: started.elapsed(),
             tokens: None,
@@ -1664,6 +1683,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         excerpt: classified.excerpt,
         group,
         served_by: None,
+        served_pool: None,
         superseded_float,
         compatibility: None,
         auto_classifier,
@@ -1719,6 +1739,11 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
                 group: meta.group,
                 model: meta.model,
                 account: ctx.native_account.clone(),
+                pool: ctx
+                    .native_account
+                    .as_ref()
+                    .and(ctx.served_pool.as_ref())
+                    .map(|pool| pool.0.clone()),
                 started: ctx.started,
                 request: ctx.ingress_body.clone(),
                 request_headers: redacted_header_pairs(&ctx.headers),
@@ -1823,9 +1848,18 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
     // retry-after 429s and other errors are unrelated.
     let mut swept: HashSet<AccountId> = HashSet::new();
 
-    // Resolve the effective routing group, applying `on_empty_group` when the
-    // model's group has no configured account. `None` = legacy path.
-    let group = match resolve_group(state, ctx, &snapshot) {
+    // The pools this request walks, in order (`.prd/28` rule 2, trace T1 3b):
+    // read ONCE from the live routing, so an order written mid-request binds
+    // the next request. A request the auth gate never tagged is keyless
+    // loopback (`local`).
+    let order = state
+        .pool_routing
+        .order_for(ctx.tenant.as_deref().unwrap_or("local"));
+
+    // Resolve the effective routing group, applying `on_empty_group` when no
+    // pool of the walk has an account of the model's group. `None` = legacy
+    // path.
+    let group = match resolve_group(state, ctx, &snapshot, &order) {
         Ok(group) => group,
         Err(response) => return *response,
     };
@@ -1853,9 +1887,10 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // waited between attempts (save mode turned on, a ceiling moved) must
         // bind its next lease, as a pause does through the pool state.
         let params = state.select_params();
-        // 1. Lease the current account for the group (evaluate on demand when
-        // none).
-        let lease = match acquire_lease(state, group, &params, scope) {
+        // 1. Walk the pools: lease the current account of the first lane that
+        // can serve (evaluate on demand when none). Every attempt starts at
+        // the first lane again, so a recovered subscription is used again.
+        let lease = match acquire_walk(state, &order, group, &params, scope, &swept) {
             Ok(lease) => {
                 // Forensics for the multi-park path: one quiet line per park
                 // episode when the pool recovered after grace park(s) — never
@@ -1935,42 +1970,57 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         };
         let account = lease.account_id().clone();
         let mut credential = lease.credential().clone();
-        // Routing invariant: when a group filter is active the leased
-        // credential MUST belong to that group — a mismatch is a routing bug
-        // (the scheduler handed back an out-of-group account), never served.
-        if let Some(group) = group {
-            let leased_group = BackendGroup::from_kind(credential.kind());
-            if leased_group != group {
-                tracing::error!(
-                    account = %account, ?group, ?leased_group,
-                    "routing bug: leased credential does not match the request group"
-                );
-                ctx.log(format!(
-                    "=== ERROR ===\nrouting bug: {account} is {leased_group} but request routed to {group}"
-                ));
-                ctx.flush_log(state);
-                drop(lease);
-                ctx.emit_finished(
-                    state,
-                    Some(&account),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    None,
-                );
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "proxy_error",
-                    "internal routing error: account/group mismatch",
-                );
-            }
+        // The lane that served the lease, recorded under the lease's own
+        // lock: every later scheduler call for this request uses it (trace T1
+        // 3d), and the activity rows name its pool.
+        let lane = lease.lane().clone();
+        ctx.served_pool = Some(lane.pool.clone());
+        // Routing invariant: the lease comes from a lane of THIS request's
+        // walk, and when a group filter is active the leased credential MUST
+        // belong to that group — a mismatch is a routing bug (the scheduler
+        // handed back an out-of-walk or out-of-group account), never served.
+        let leased_group = BackendGroup::from_kind(credential.kind());
+        let mismatch = if lane.group != group || !order.contains(&lane.pool) {
+            Some(format!(
+                "{account} was leased from lane {}/{} outside the request's walk",
+                lane.group.map(|g| g.as_str()).unwrap_or("legacy"),
+                lane.pool
+            ))
+        } else {
+            group
+                .filter(|group| *group != leased_group)
+                .map(|group| format!("{account} is {leased_group} but request routed to {group}"))
+        };
+        if let Some(mismatch) = mismatch {
+            tracing::error!(
+                account = %account, ?group, ?leased_group, ?lane,
+                "routing bug: leased account does not match the request's lanes"
+            );
+            ctx.log(format!("=== ERROR ===\nrouting bug: {mismatch}"));
+            ctx.flush_log(state);
+            drop(lease);
+            ctx.emit_finished(
+                state,
+                Some(&account),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+            );
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "proxy_error",
+                "internal routing error: account/group mismatch",
+            );
         }
-        // One-line routing trace: model → group → account.
+        // One-line routing trace: model → group → pool → account.
         tracing::info!(
             model = ctx.model.as_deref().unwrap_or("<none>"),
             group = group.map(|g| g.as_str()).unwrap_or("legacy"),
+            pool = %lane.pool,
             account = %account,
-            "routing: model={} -> group={} -> account={}",
+            "routing: model={} -> group={} -> pool={} -> account={}",
             ctx.model.as_deref().unwrap_or("<none>"),
             group.map(|g| g.as_str()).unwrap_or("legacy"),
+            lane.pool,
             account,
         );
         // Served (group, model, effort, fast) for in-flight attribution
@@ -1988,6 +2038,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             model: served_model,
             effort: served_effort,
             fast: served_fast,
+            pool: Some(lane.pool.0.clone()),
         });
 
         // The group that will serve this request. Computed HERE — before the
@@ -2726,7 +2777,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         if !parsed.is_empty() {
             let now = SystemTime::now();
             state.pool.record_headers(&account, &parsed, now);
-            reevaluate_if_current_ineligible(state, group, &params, &account, now);
+            reevaluate_if_current_ineligible(state, &lane, &params, &account, now);
         }
 
         // 5. Taxonomy.
@@ -2832,13 +2883,16 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                         if switches > max_switches {
                             let snapshot = state.pool.snapshot();
                             let now = SystemTime::now();
-                            let retry = select::soonest_reset(&snapshot, now);
+                            // The served lane's own soonest recovery (trace T1
+                            // 3d), not the whole pool's.
+                            let retry = select::soonest_reset_in(&snapshot, &lane, now);
                             // Honest count: these parks are upstream-mandated
                             // (retry-after present), so the 429 stands — but
                             // the message speaks for the in-scope accounts,
                             // not the whole multi-group pool.
-                            let (_, eligible) =
-                                select::classify_exhaustion(&snapshot, &params, group, scope, now);
+                            let (_, eligible) = select::classify_exhaustion_in(
+                                &snapshot, &params, &lane, scope, now,
+                            );
                             ctx.flush_log(state);
                             ctx.emit_finished(
                                 state,
@@ -2896,10 +2950,14 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                         // Candidate count then confirms EVERY leasable account was
                         // actually swept (an account another request already parked
                         // is still leasable in degraded mode, so must be probed too).
-                        let candidates = select::degraded_candidate_count(
+                        // Both checks span the request's WALK (`.prd/28` T1 3c):
+                        // pass 1 serves from any lane that can serve normally, so
+                        // only a walk with no such lane is locked out.
+                        let sweep_lanes = walk_lanes(&sweep_snapshot, &order, group);
+                        let (walk_degraded, candidates) = walk_sweep_state(
                             &sweep_snapshot,
                             &params,
-                            group,
+                            &sweep_lanes,
                             scope,
                             sweep_now,
                         );
@@ -2920,12 +2978,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                         // safe side (pace, never hammer), and self-correcting on
                         // the next probe. A membership check would instead risk
                         // MISSING completion under churn and resume hammering.
-                        let swept_whole_pool = select::heuristic_degraded_mode(
-                            &sweep_snapshot,
-                            &params,
-                            group,
-                            sweep_now,
-                        ) && swept.len() >= candidates.max(1);
+                        let swept_whole_pool = walk_degraded && swept.len() >= candidates.max(1);
                         if swept_whole_pool {
                             if should_park_swept(exhaust_parked) {
                                 let park = sweep_park_duration();
@@ -3139,57 +3192,217 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
 }
 
 /// Re-run selection immediately when fresh evidence shows the CURRENT
-/// account is no longer eligible (threshold crossed, window data updated).
-/// In-flight leases stay pinned; only the pool's `current` moves. Emits
-/// `AccountSwitched` when a switch commits.
+/// account of the request's served `lane` is no longer eligible (threshold
+/// crossed, window data updated). In-flight leases stay pinned; only the
+/// lane's `current` moves. A committed switch of a `shared` lane emits
+/// `AccountSwitched`; a pool lane's is logged, as on the evaluation tick (the
+/// feed's switch row describes the global current).
 fn reevaluate_if_current_ineligible(
     state: &AppState,
-    group: Option<BackendGroup>,
+    lane: &Lane,
     params: &select::SelectParams,
     account: &AccountId,
     now: SystemTime,
 ) {
-    let slot = group.unwrap_or(BackendGroup::Claude);
+    let non_fable = select::RequestScope::NonFable;
     let snapshot = state.pool.snapshot();
-    if snapshot.current_for_group(slot) != Some(account) {
+    if snapshot.current_in(lane, non_fable) != Some(account) {
         return;
     }
     let Some(target) = snapshot.accounts.iter().find(|a| &a.id == account) else {
         return;
     };
-    let headers_only = select::headers_only_mode(&snapshot, params, group, now);
+    let headers_only = select::headers_only_mode_in(&snapshot, params, lane, now);
     let Some(reason) = select::eligibility(target, params, now, headers_only) else {
         return; // still eligible — session stickiness holds
     };
-    let before = snapshot.current_for_group(slot).cloned();
-    if let Decision::Switch { to } = state.pool.evaluate(group, params, now) {
-        tracing::info!(from = %account, to = %to, ?reason, "current account became ineligible; switched");
-        state.emit(ActivityEvent::AccountSwitched {
-            from: before.map(|id| id.0),
-            to: to.0,
-            reason: Some(format!("{reason:?}")),
-        });
+    let before = snapshot.current_in(lane, non_fable).cloned();
+    if let Decision::Switch { to } = state.pool.evaluate_in(lane, params, now, non_fable) {
+        tracing::info!(from = %account, to = %to, pool = %lane.pool, ?reason, "current account became ineligible; switched");
+        if lane.pool.is_shared() {
+            state.emit(ActivityEvent::AccountSwitched {
+                from: before.map(|id| id.0),
+                to: to.0,
+                reason: Some(format!("{reason:?}")),
+            });
+        }
     }
 }
 
-/// Why `acquire_lease` failed, for the client-facing failure mode (issue
-/// #71): a transient cooldown park must never be answered with a
-/// window-reset-scale `retry-after`.
-#[derive(Debug)]
+/// Why a lane, or a whole walk, could not lease, for the client-facing
+/// failure mode (issue #71): a transient cooldown park must never be answered
+/// with a window-reset-scale `retry-after`.
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct ExhaustInfo {
     retry_after: Option<Duration>,
     kind: select::ExhaustionKind,
     eligible: usize,
 }
 
-/// Lease the current account for `group`; when that fails, run one selection
-/// pass and try once more. `Err` carries why the pool is exhausted plus the
-/// honest recovery hint (seconds for a cooldown park, window reset for real
-/// exhaustion).
-fn acquire_lease(
+/// The lanes of a request's walk (`.prd/28` trace T1 3c): one per pool of
+/// `order`, in order, keeping only the lanes with at least one member of
+/// `group` (any group under `None`). A walk with no member anywhere keeps
+/// the `shared` lane alone, so an empty pool answers exactly as before (a
+/// routed group no lane has is already a 404 in [`resolve_group`]).
+fn walk_lanes(snapshot: &PoolSnapshot, order: &[PoolId], group: Option<BackendGroup>) -> Vec<Lane> {
+    let lanes: Vec<Lane> = order
+        .iter()
+        .map(|pool| Lane::new(group, pool.clone()))
+        .filter(|lane| snapshot.accounts.iter().any(|a| select::in_lane(a, lane)))
+        .collect();
+    if lanes.is_empty() {
+        vec![Lane::shared(group)]
+    } else {
+        lanes
+    }
+}
+
+/// Lease for one attempt of a request walking `order` (`.prd/28` trace T1
+/// 3c). Pass 1 takes the walk's lanes in order, skipping a lane that is
+/// heuristic-degraded (its usable members are all parked by retry-after-less
+/// 429s); `Exhausted` moves on to the next lane. Only when pass 1 served
+/// nothing does pass 2 let a heuristic-degraded lane serve through the
+/// degraded path: the first one with a candidate this request has not yet
+/// 429-swept (`swept`), else the first one — so a burst across lanes probes
+/// every lane's candidates once and the sweep paces, as it does in one lane.
+/// When every lane failed, `Err` is the walk's ONE combined answer
+/// ([`combine_exhaustion`]).
+fn acquire_walk(
     state: &AppState,
+    order: &[PoolId],
     group: Option<BackendGroup>,
-    params: &crate::scheduler::select::SelectParams,
+    params: &select::SelectParams,
+    scope: select::RequestScope,
+    swept: &HashSet<AccountId>,
+) -> Result<crate::scheduler::AccountLease, ExhaustInfo> {
+    /// The order a lane is tried in: serves normally, then degraded with an
+    /// unswept candidate, then degraded.
+    const NORMAL: u8 = 0;
+    const UNSWEPT: u8 = 1;
+    const SWEPT: u8 = 2;
+    let lanes: Vec<(Lane, u8)> = {
+        let snapshot = state.pool.snapshot();
+        let now = SystemTime::now();
+        walk_lanes(&snapshot, order, group)
+            .into_iter()
+            .map(|lane| {
+                let rank = if !select::heuristic_degraded_mode_in(&snapshot, params, &lane, now) {
+                    NORMAL
+                } else if has_unswept_candidate(&snapshot, params, &lane, scope, now, swept) {
+                    UNSWEPT
+                } else {
+                    SWEPT
+                };
+                (lane, rank)
+            })
+            .collect()
+    };
+    // Each walked lane contributes exactly one answer: from pass 1, or from
+    // pass 2 when pass 1 skipped it.
+    let mut failed = Vec::with_capacity(lanes.len());
+    for pass in [NORMAL, UNSWEPT, SWEPT] {
+        for (lane, _) in lanes.iter().filter(|(_, rank)| *rank == pass) {
+            match acquire_lease_in(state, lane, params, scope) {
+                Ok(lease) => return Ok(lease),
+                Err(info) => failed.push(info),
+            }
+        }
+    }
+    Err(combine_exhaustion(&failed))
+}
+
+/// Whether `lane` has a candidate the degraded path could lease (the filter
+/// of `degraded_candidate_count_in`) that is not in `swept`.
+fn has_unswept_candidate(
+    snapshot: &PoolSnapshot,
+    params: &select::SelectParams,
+    lane: &Lane,
+    scope: select::RequestScope,
+    now: SystemTime,
+    swept: &HashSet<AccountId>,
+) -> bool {
+    let headers_only = select::headers_only_mode_in(snapshot, params, lane, now);
+    snapshot.accounts.iter().any(|account| {
+        select::in_lane(account, lane)
+            && !swept.contains(&account.id)
+            && select::gate_scoped(account, params, now, headers_only, true, scope).is_none()
+    })
+}
+
+/// The one answer of a walk whose every lane failed (`.prd/28` trace T1 3c).
+/// Any lane cooldown-blocked → `CooldownBlocked` with the soonest park, and
+/// `upstream_mandated` of THAT park (the first lane's on a tie); otherwise
+/// `WindowBlocked` with the soonest of the lanes' own window answers.
+/// `eligible` is the sum over the lanes. With one lane this is that lane's
+/// answer unchanged. Pure.
+fn combine_exhaustion(lanes: &[ExhaustInfo]) -> ExhaustInfo {
+    let eligible = lanes.iter().map(|info| info.eligible).sum();
+    let soonest_park = lanes
+        .iter()
+        .filter_map(|info| match info.kind {
+            select::ExhaustionKind::CooldownBlocked {
+                min_expiry,
+                upstream_mandated,
+            } => Some((min_expiry, upstream_mandated)),
+            select::ExhaustionKind::WindowBlocked => None,
+        })
+        .min_by_key(|(min_expiry, _)| *min_expiry);
+    match soonest_park {
+        Some((min_expiry, upstream_mandated)) => ExhaustInfo {
+            retry_after: Some(min_expiry),
+            kind: select::ExhaustionKind::CooldownBlocked {
+                min_expiry,
+                upstream_mandated,
+            },
+            eligible,
+        },
+        None => ExhaustInfo {
+            retry_after: lanes.iter().filter_map(|info| info.retry_after).min(),
+            kind: select::ExhaustionKind::WindowBlocked,
+            eligible,
+        },
+    }
+}
+
+/// Walk-wide state for the retry-after-less 429 sweep (2026-07-13 incident)
+/// over a request's `lanes` (`.prd/28` trace T1 3c): whether the walk is
+/// locked out by heuristic parks — at least one lane is heuristic-degraded
+/// and no other lane can serve normally (pass 1 would take that one; a lane
+/// with no leasable candidate at all neither arms nor vetoes the lockout) —
+/// and how many accounts the request could still lease through those parks,
+/// the union of the lanes' candidates (lanes are disjoint). With one lane
+/// this is exactly `heuristic_degraded_mode_in` and
+/// `degraded_candidate_count_in`. Pure.
+fn walk_sweep_state(
+    snapshot: &PoolSnapshot,
+    params: &select::SelectParams,
+    lanes: &[Lane],
+    scope: select::RequestScope,
+    now: SystemTime,
+) -> (bool, usize) {
+    let mut degraded = false;
+    let mut serves_normally = false;
+    let mut candidates = 0usize;
+    for lane in lanes {
+        let lane_candidates =
+            select::degraded_candidate_count_in(snapshot, params, lane, scope, now);
+        candidates += lane_candidates;
+        if select::heuristic_degraded_mode_in(snapshot, params, lane, now) {
+            degraded = true;
+        } else if lane_candidates > 0 {
+            serves_normally = true;
+        }
+    }
+    (degraded && !serves_normally, candidates)
+}
+
+/// Lease the current account of `lane`; when that fails, run one selection
+/// pass in the lane and try once more. `Err` carries why the lane is
+/// exhausted plus the honest recovery hint ([`lane_exhaustion`]).
+fn acquire_lease_in(
+    state: &AppState,
+    lane: &Lane,
+    params: &select::SelectParams,
     scope: select::RequestScope,
 ) -> Result<crate::scheduler::AccountLease, ExhaustInfo> {
     let now = SystemTime::now();
@@ -3202,64 +3415,78 @@ fn acquire_lease(
     // gates quota AND picks the soonest-freed, fully-gated account.
     let degraded = {
         let snapshot = state.pool.snapshot();
-        select::heuristic_degraded_mode(&snapshot, params, group, now)
+        select::heuristic_degraded_mode_in(&snapshot, params, lane, now)
     };
     if !degraded {
         // Scope-aware lease: a Fable request refuses a Fable-dead sticky current
         // (Fable cooldown / preemptive exclusion) and falls through to a
         // scope-aware selection pass below; non-Fable is the sticky fast-path.
-        if let Ok(lease) = state.pool.lease_for_scoped(group, params, scope) {
+        if let Ok(lease) = state.pool.lease_in(lane, params, scope) {
             return Ok(lease);
         }
     }
-    match state.pool.evaluate_scoped(group, params, now, scope) {
-        Decision::Exhausted { retry_after } => {
-            // `Decision::Exhausted` predates the reason split; classify on a
-            // fresh snapshot so a cooldown park answers with its own expiry.
-            let snapshot = state.pool.snapshot();
-            let now = SystemTime::now();
-            let (kind, eligible) =
-                select::classify_exhaustion(&snapshot, params, group, scope, now);
-            let retry_after = match kind {
-                select::ExhaustionKind::CooldownBlocked { min_expiry, .. } => Some(min_expiry),
-                select::ExhaustionKind::WindowBlocked => {
-                    select::cap_at_save_cutoff(retry_after, params, now)
-                }
-            };
-            Err(ExhaustInfo {
-                retry_after,
-                kind,
-                eligible,
-            })
-        }
+    match state.pool.evaluate_in(lane, params, now, scope) {
+        // `Decision::Exhausted` predates the reason split; classify on a
+        // fresh snapshot so a cooldown park answers with its own expiry.
+        Decision::Exhausted { .. } => Err(lane_exhaustion(state, lane, params, scope)),
         Decision::Stay | Decision::Switch { .. } => state
             .pool
-            .lease_for_scoped(group, params, scope)
-            .map_err(|err| ExhaustInfo {
-                retry_after: err.retry_after,
-                kind: err.kind,
-                eligible: err.eligible,
-            }),
+            .lease_in(lane, params, scope)
+            .map_err(|_| lane_exhaustion(state, lane, params, scope)),
+    }
+}
+
+/// Why `lane` cannot lease, on a fresh snapshot: a cooldown park answers
+/// with its own expiry, real exhaustion with the lane's OWN soonest recovery
+/// (`soonest_reset_in`, not the whole pool's), capped at the save cutoff.
+fn lane_exhaustion(
+    state: &AppState,
+    lane: &Lane,
+    params: &select::SelectParams,
+    scope: select::RequestScope,
+) -> ExhaustInfo {
+    let snapshot = state.pool.snapshot();
+    let now = SystemTime::now();
+    let (kind, eligible) = select::classify_exhaustion_in(&snapshot, params, lane, scope, now);
+    let retry_after = match kind {
+        select::ExhaustionKind::CooldownBlocked { min_expiry, .. } => Some(min_expiry),
+        select::ExhaustionKind::WindowBlocked => {
+            select::cap_at_save_cutoff(select::soonest_reset_in(&snapshot, lane, now), params, now)
+        }
+    };
+    ExhaustInfo {
+        retry_after,
+        kind,
+        eligible,
     }
 }
 
 /// Resolve the effective routing group for a request, applying the
 /// `on_empty_group` policy. Returns:
 /// - `Ok(None)` — routing disabled (legacy single-slot path).
-/// - `Ok(Some(group))` — routing on; the model's group has ≥1 configured
-///   account (or `on_empty_group="fallback"` redirected to a group that does).
-/// - `Err(response)` — `on_empty_group="error"` and the matched group has no
-///   configured account: a clean Anthropic-shaped 404 not_found_error. The
-///   other group's accounts are left untouched.
+/// - `Ok(Some(group))` — routing on; the model's group has ≥1 account in a
+///   pool of `order` (or `on_empty_group="fallback"` redirected to a group
+///   that does).
+/// - `Err(response)` — `on_empty_group="error"` and no pool of `order` has an
+///   account of the matched group: a clean Anthropic-shaped 404
+///   not_found_error. The other group's accounts are left untouched.
 fn resolve_group(
     state: &AppState,
     ctx: &ForwardContext,
-    snapshot: &crate::scheduler::PoolSnapshot,
+    snapshot: &PoolSnapshot,
+    order: &[PoolId],
 ) -> Result<Option<BackendGroup>, Box<Response>> {
     let Some(group) = ctx.group else {
         return Ok(None); // routing disabled
     };
-    let has_account = |g: BackendGroup| snapshot.accounts.iter().any(|a| a.group == g);
+    // Members are counted over the request's walk only (`.prd/28` trace T1
+    // 3c): another key's dedicated subscription is not this request's.
+    let has_account = |g: BackendGroup| {
+        snapshot
+            .accounts
+            .iter()
+            .any(|a| a.group == g && order.contains(&a.pool))
+    };
     if has_account(group) {
         return Ok(Some(group));
     }
@@ -4041,6 +4268,7 @@ async fn relay(
                     raw_io_group,
                     raw_io_model,
                     Some(account.0.clone()),
+                    Some(lease.lane().pool.0.clone()),
                     Some(status.as_u16()),
                     Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
                     &raw_io_request,
@@ -4080,6 +4308,7 @@ async fn relay(
                         method,
                         path,
                         account: Some(account.0.clone()),
+                        pool: Some(lease.lane().pool.0.clone()),
                         status: status.as_u16(),
                         duration: started.elapsed(),
                         tokens: Some(token_counts(&usage)),
@@ -4654,6 +4883,7 @@ async fn relay_translate(
                     raw_io_group,
                     raw_io_model,
                     Some(account.0.clone()),
+                    Some(lease.lane().pool.0.clone()),
                     Some(StatusCode::OK.as_u16()),
                     Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
                     &raw_io_request,
@@ -4700,6 +4930,7 @@ async fn relay_translate(
                         method,
                         path,
                         account: Some(account.0.clone()),
+                        pool: Some(lease.lane().pool.0.clone()),
                         status: StatusCode::OK.as_u16(),
                         duration: started.elapsed(),
                         tokens: Some(token_counts(&usage)),
@@ -5476,6 +5707,7 @@ mod tests {
             tenant: None,
             group: Some(group),
             served_by: None,
+            served_pool: None,
             superseded_float: false,
             compatibility: None,
             auto_classifier: None,
@@ -5726,7 +5958,8 @@ mod tests {
         state.raw_io_path = None;
         let ctx = ctx_for_group("grok-4.5", BackendGroup::Grok);
         let snapshot = state.pool.snapshot();
-        let resolved = resolve_group(&state, &ctx, &snapshot).expect("fallback resolves");
+        let resolved =
+            resolve_group(&state, &ctx, &snapshot, &[PoolId::shared()]).expect("fallback resolves");
         assert_eq!(
             resolved,
             Some(BackendGroup::Claude),
@@ -5750,7 +5983,7 @@ mod tests {
         let ctx = ctx_for_group("grok-4.5", BackendGroup::Grok);
         let snapshot = state.pool.snapshot();
         assert!(
-            resolve_group(&state, &ctx, &snapshot).is_err(),
+            resolve_group(&state, &ctx, &snapshot, &[PoolId::shared()]).is_err(),
             "on_empty_group=error → 404"
         );
     }
@@ -5777,7 +6010,8 @@ mod tests {
         );
         let ctx = ctx_for_group("grok-4.5", BackendGroup::Grok);
         let snapshot = state.pool.snapshot();
-        let resolved = resolve_group(&state, &ctx, &snapshot).expect("resolves");
+        let resolved =
+            resolve_group(&state, &ctx, &snapshot, &[PoolId::shared()]).expect("resolves");
         assert_eq!(
             resolved,
             Some(BackendGroup::Grok),
@@ -6054,6 +6288,11 @@ mod tests {
         Ok {
             body: &'static str,
         },
+        /// [`Scripted::Ok`] reporting this 7d `utilization` instead of 0.42.
+        OkUtil {
+            body: &'static str,
+            utilization: &'static str,
+        },
         /// 200 `text/event-stream` with this exact body.
         OkSse {
             body: &'static str,
@@ -6145,6 +6384,13 @@ mod tests {
                 .status(200)
                 .header("content-type", "application/json")
                 .header("anthropic-ratelimit-unified-7d-utilization", "0.42")
+                .header("anthropic-ratelimit-unified-7d-reset", epoch(reset_7d))
+                .body(axum::body::Body::from(body))
+                .expect("response"),
+            Scripted::OkUtil { body, utilization } => http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .header("anthropic-ratelimit-unified-7d-utilization", utilization)
                 .header("anthropic-ratelimit-unified-7d-reset", epoch(reset_7d))
                 .body(axum::body::Body::from(body))
                 .expect("response"),
@@ -8563,5 +8809,666 @@ mod tests {
         let account = &state.pool.snapshot().accounts[0];
         assert!(account.healthy, "a missing client never benches");
         assert_eq!(account.auth_failure_status, None);
+    }
+
+    // ---- .prd/28 account lending: a request walks its key's pools (T1) ----
+
+    /// The single-lane lease the pre-walk tests above exercise: the `shared`
+    /// lane of `group`, exactly the old per-group entry point.
+    fn acquire_lease(
+        state: &AppState,
+        group: Option<BackendGroup>,
+        params: &select::SelectParams,
+        scope: select::RequestScope,
+    ) -> Result<crate::scheduler::AccountLease, ExhaustInfo> {
+        acquire_lease_in(state, &Lane::shared(group), params, scope)
+    }
+
+    /// A live client key `id`, so its dedicated `key:<id>` pool exists.
+    fn live_key(id: &str) -> crate::config::ClientKey {
+        crate::config::ClientKey {
+            id: id.to_string(),
+            name: format!("name-{id}"),
+            email: None,
+            kind: crate::config::ClientKeyKind::Default,
+            key_prefix: "lmk-test".into(),
+            key_digest: format!("sha256:{id}"),
+            retired_digests: Vec::new(),
+            suspended: false,
+            created_at_ms: 1,
+            revoked_at_ms: None,
+        }
+    }
+
+    fn assign(config: &mut Config, account: &str, pool: &str) {
+        config.account_pools.insert(
+            account.to_string(),
+            crate::config::AccountPool {
+                pool: pool.to_string(),
+                until: None,
+                until_source: None,
+            },
+        );
+    }
+
+    /// State for the pool-walk tests. Unlike [`test_state`] no lane is
+    /// seeded: every lane selects on its first request, from its own members.
+    fn pool_state(
+        upstream: &str,
+        accounts: Vec<AccountConfig>,
+        configure: impl FnOnce(&mut Config),
+    ) -> AppState {
+        let mut config = Config {
+            upstream: upstream.to_string(),
+            accounts,
+            ..Default::default()
+        };
+        config.proxy.idle_probe.enabled = false;
+        configure(&mut config);
+        let pool = AccountPool::new(&config.accounts);
+        let mut state = AppState::new(config, pool, None, None).expect("state");
+        state.config_path = None;
+        state.activity_log_path = None;
+        state.raw_io_path = None;
+        state
+    }
+
+    /// `request` as the auth gate hands it on for tenant `id`.
+    fn as_tenant(mut request: axum::extract::Request, id: &str) -> axum::extract::Request {
+        request.extensions_mut().insert(crate::proxy::keys::Tenant {
+            id: id.to_string(),
+            name: id.to_string(),
+            admin: false,
+            retired_secret: false,
+        });
+        request
+    }
+
+    /// A fresh 7d reading for `account`, resetting in a day.
+    fn record_7d(state: &AppState, account: &str, utilization: f64) {
+        let now = SystemTime::now();
+        let reading = rl_headers::ParsedRateLimitHeaders {
+            seven_day: Some(rl_headers::WindowReading {
+                utilization,
+                resets_at: now + Duration::from_secs(86_400),
+            }),
+            ..Default::default()
+        };
+        state
+            .pool
+            .record_headers(&AccountId(account.into()), &reading, now);
+    }
+
+    /// The bearer of every upstream call so far, in order.
+    fn bearers(shared: &MockShared) -> Vec<String> {
+        shared
+            .seen
+            .lock()
+            .expect("seen lock")
+            .iter()
+            .filter_map(|s| s.authorization.clone())
+            .collect()
+    }
+
+    const OPUS: &str = r#"{"model":"claude-opus-4-8","max_tokens":1}"#;
+
+    /// Scenario 2: K's dedicated subscription serves K even while a shared
+    /// one scores higher; another key J is never served by it, not even
+    /// when `shared` is exhausted.
+    #[tokio::test]
+    async fn scenario_2_a_key_is_served_by_its_dedicated_subscription() {
+        let shared = MockShared::default();
+        let upstream = spawn_mock(shared.clone()).await;
+        let state = pool_state(
+            &upstream,
+            vec![oauth_account("lent", "at-lent"), oauth_account("s", "at-s")],
+            |c| {
+                c.client_keys.push(live_key("k-1"));
+                c.client_keys.push(live_key("k-2"));
+                assign(c, "lent", "key:k-1");
+            },
+        );
+        record_7d(&state, "lent", 0.6);
+        record_7d(&state, "s", 0.05);
+
+        let k = forward(&state, as_tenant(client_request(OPUS), "k-1")).await;
+        assert_eq!(k.status(), StatusCode::OK);
+        let j = forward(&state, as_tenant(client_request(OPUS), "k-2")).await;
+        assert_eq!(j.status(), StatusCode::OK);
+        assert_eq!(bearers(&shared), ["Bearer at-lent", "Bearer at-s"]);
+
+        state.pool.record_429(
+            &AccountId("s".into()),
+            Some(Duration::from_secs(1800)),
+            SystemTime::now(),
+        );
+        let j = forward(&state, as_tenant(client_request(OPUS), "k-2")).await;
+        assert_eq!(j.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            bearers(&shared).len(),
+            2,
+            "J never reaches K's subscription"
+        );
+    }
+
+    /// Scenario 3 (ceiling from headers): L, K's sticky current, crosses its
+    /// 7d ceiling on a response. K's next request is served from `shared`
+    /// with no 429; once L recovers, K is served by L again.
+    #[tokio::test]
+    async fn scenario_3_a_lent_subscription_at_its_ceiling_falls_back_to_shared() {
+        let shared = MockShared::default();
+        {
+            let mut script = shared.script.lock().expect("lock");
+            script.push_back(Scripted::OkUtil {
+                body: r#"{"ok":1}"#,
+                utilization: "1.0",
+            });
+        }
+        let upstream = spawn_mock(shared.clone()).await;
+        let state = pool_state(
+            &upstream,
+            vec![oauth_account("lent", "at-lent"), oauth_account("s", "at-s")],
+            |c| {
+                c.client_keys.push(live_key("k-1"));
+                assign(c, "lent", "key:k-1");
+            },
+        );
+        for _ in 0..2 {
+            let k = forward(&state, as_tenant(client_request(OPUS), "k-1")).await;
+            assert_eq!(k.status(), StatusCode::OK);
+        }
+        assert_eq!(bearers(&shared), ["Bearer at-lent", "Bearer at-s"]);
+
+        record_7d(&state, "lent", 0.1);
+        let k = forward(&state, as_tenant(client_request(OPUS), "k-1")).await;
+        assert_eq!(k.status(), StatusCode::OK);
+        assert_eq!(bearers(&shared)[2], "Bearer at-lent", "L serves K again");
+    }
+
+    /// Scenario 3 (retry-after over 5 s): the same request moves on to
+    /// `shared` with no 429, and a recovered L serves K again.
+    #[tokio::test]
+    async fn scenario_3_a_long_retry_after_on_the_lent_subscription_moves_to_shared() {
+        let shared = MockShared::default();
+        shared
+            .script
+            .lock()
+            .expect("lock")
+            .push_back(Scripted::Rate {
+                retry_after: Some(6),
+            });
+        let upstream = spawn_mock(shared.clone()).await;
+        let state = pool_state(
+            &upstream,
+            vec![oauth_account("lent", "at-lent"), oauth_account("s", "at-s")],
+            |c| {
+                c.client_keys.push(live_key("k-1"));
+                assign(c, "lent", "key:k-1");
+            },
+        );
+        let k = forward(&state, as_tenant(client_request(OPUS), "k-1")).await;
+        assert_eq!(k.status(), StatusCode::OK);
+        assert_eq!(bearers(&shared), ["Bearer at-lent", "Bearer at-s"]);
+
+        let lent = AccountId("lent".into());
+        let fingerprint = state.pool.fingerprint(&lent).expect("lent");
+        assert!(state
+            .pool
+            .clear_cooldown_if(&lent, &fingerprint, SystemTime::now()));
+        let k = forward(&state, as_tenant(client_request(OPUS), "k-1")).await;
+        assert_eq!(k.status(), StatusCode::OK);
+        assert_eq!(bearers(&shared)[2], "Bearer at-lent", "L serves K again");
+    }
+
+    /// Scenario 3b: a 429 without `retry-after` on L sends K to `shared` at
+    /// once — no 502, and no 8 s pacing on L.
+    #[tokio::test]
+    async fn scenario_3b_a_headerless_429_on_the_lent_subscription_moves_to_shared_at_once() {
+        let shared = MockShared::default();
+        shared
+            .script
+            .lock()
+            .expect("lock")
+            .push_back(Scripted::Rate { retry_after: None });
+        let upstream = spawn_mock(shared.clone()).await;
+        let state = pool_state(
+            &upstream,
+            vec![oauth_account("lent", "at-lent"), oauth_account("s", "at-s")],
+            |c| {
+                c.client_keys.push(live_key("k-1"));
+                assign(c, "lent", "key:k-1");
+            },
+        );
+        let started = std::time::Instant::now();
+        let k = forward(&state, as_tenant(client_request(OPUS), "k-1")).await;
+        assert_eq!(k.status(), StatusCode::OK);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "no pacing on L, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(bearers(&shared), ["Bearer at-lent", "Bearer at-s"]);
+    }
+
+    fn codex_account(name: &str, token: &str) -> AccountConfig {
+        AccountConfig {
+            name: name.to_string(),
+            credential: AccountCredential::Codex {
+                account_id: format!("acct-{name}"),
+                access_token: token.to_string(),
+                refresh_token: format!("crt-{name}"),
+                expires_at_ms: far_future_ms(),
+                last_refresh_ms: None,
+            },
+        }
+    }
+
+    /// The account of the first `RequestRouted` event received so far.
+    fn routed_account(rx: &mut tokio::sync::mpsc::Receiver<ActivityEvent>) -> Option<String> {
+        while let Ok(event) = rx.try_recv() {
+            if let ActivityEvent::RequestRouted { account, .. } = event {
+                return Some(account);
+            }
+        }
+        None
+    }
+
+    const CODEX: &str = r#"{"model":"gpt-5.5","max_tokens":1}"#;
+
+    /// Scenario 4: K's Codex request with no Codex member in `key:K` is
+    /// served from `shared`; with no Codex member anywhere in K's walk, the
+    /// no-account outcome applies (404, or the group fallback), never 429.
+    #[tokio::test]
+    async fn scenario_4_a_group_missing_from_the_key_pool_is_served_by_shared() {
+        let shared = MockShared::default();
+        let upstream = spawn_mock(shared.clone()).await;
+        let accounts = || {
+            vec![
+                oauth_account("lent", "at-lent"),
+                codex_account("cx", "at-cx"),
+            ]
+        };
+        let mut state = pool_state(&upstream, accounts(), |c| {
+            c.codex.upstream = upstream.clone();
+            c.client_keys.push(live_key("k-1"));
+            assign(c, "lent", "key:k-1");
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        state.events = Some(tx);
+        let k = forward(&state, as_tenant(client_request(CODEX), "k-1")).await;
+        assert_ne!(k.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(routed_account(&mut rx).as_deref(), Some("cx"));
+
+        // The only Codex subscription is lent to another key J.
+        for on_empty_group in ["error", "fallback"] {
+            let shared = MockShared::default();
+            let upstream = spawn_mock(shared.clone()).await;
+            let mut state = pool_state(&upstream, accounts(), |c| {
+                c.codex.upstream = upstream.clone();
+                c.routing.on_empty_group = on_empty_group.to_string();
+                c.client_keys.push(live_key("k-1"));
+                c.client_keys.push(live_key("k-2"));
+                assign(c, "lent", "key:k-1");
+                assign(c, "cx", "key:k-2");
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+            state.events = Some(tx);
+            let k = forward(&state, as_tenant(client_request(CODEX), "k-1")).await;
+            if on_empty_group == "error" {
+                assert_eq!(k.status(), StatusCode::NOT_FOUND);
+                assert_eq!(routed_account(&mut rx), None);
+            } else {
+                assert_ne!(k.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(routed_account(&mut rx).as_deref(), Some("lent"));
+            }
+            assert!(
+                !bearers(&shared).iter().any(|b| b.contains("at-cx")),
+                "J's Codex subscription never serves K ({on_empty_group})"
+            );
+        }
+    }
+
+    /// Scenario 7: with `default_pools = [lent]`, a key with no entry, the
+    /// `legacy` tenant and keyless loopback (`local`) are served by `lent`
+    /// first, while a `shared` subscription scores higher.
+    #[tokio::test]
+    async fn scenario_7_default_pools_lead_for_keys_without_an_entry_and_builtin_tenants() {
+        let shared = MockShared::default();
+        let upstream = spawn_mock(shared.clone()).await;
+        let state = pool_state(
+            &upstream,
+            vec![oauth_account("t", "at-t"), oauth_account("s", "at-s")],
+            |c| {
+                c.client_keys.push(live_key("k-9"));
+                c.pools
+                    .insert("lent".into(), crate::config::PoolConfig::default());
+                c.default_pools = vec!["lent".into()];
+                assign(c, "t", "lent");
+            },
+        );
+        record_7d(&state, "t", 0.6);
+        record_7d(&state, "s", 0.05);
+        for request in [
+            as_tenant(client_request(OPUS), "k-9"),
+            as_tenant(client_request(OPUS), "legacy"),
+            client_request(OPUS),
+        ] {
+            let response = forward(&state, request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(bearers(&shared), ["Bearer at-t"; 3]);
+    }
+
+    /// Pass 2: when no lane serves normally, the first lane with a
+    /// heuristic-degraded candidate serves through the degraded path rather
+    /// than the request ending in a 429.
+    #[tokio::test]
+    async fn walk_pass_two_serves_a_heuristic_degraded_lane() {
+        let shared = MockShared::default();
+        let upstream = spawn_mock(shared.clone()).await;
+        let state = pool_state(
+            &upstream,
+            vec![oauth_account("lent", "at-lent"), oauth_account("s", "at-s")],
+            |c| {
+                c.client_keys.push(live_key("k-1"));
+                assign(c, "lent", "key:k-1");
+            },
+        );
+        let now = SystemTime::now();
+        state.pool.record_429(&AccountId("lent".into()), None, now);
+        state
+            .pool
+            .record_429(&AccountId("s".into()), Some(Duration::from_secs(1800)), now);
+        let k = forward(&state, as_tenant(client_request(OPUS), "k-1")).await;
+        assert_eq!(k.status(), StatusCode::OK);
+        assert_eq!(bearers(&shared), ["Bearer at-lent"]);
+    }
+
+    /// The 2026-07-13 sweep across lanes: with every lane already
+    /// heuristic-parked (a sibling's burst), a non-Fable request probes each
+    /// lane's candidates once and then paces, as one lane holding the same
+    /// accounts does — it never re-hammers the first degraded lane.
+    #[tokio::test]
+    async fn a_burst_across_lanes_sweeps_every_lane_then_paces() {
+        let shared = MockShared::default();
+        {
+            let mut script = shared.script.lock().expect("lock");
+            script.push_back(Scripted::Rate { retry_after: None });
+            script.push_back(Scripted::Rate { retry_after: None });
+        }
+        let upstream = spawn_mock(shared.clone()).await;
+        let state = pool_state(
+            &upstream,
+            vec![oauth_account("lent", "at-lent"), oauth_account("s", "at-s")],
+            |c| {
+                c.client_keys.push(live_key("k-1"));
+                assign(c, "lent", "key:k-1");
+            },
+        );
+        let now = SystemTime::now();
+        state.pool.record_429(&AccountId("lent".into()), None, now);
+        state.pool.record_429(&AccountId("s".into()), None, now);
+
+        let started = std::time::Instant::now();
+        let k = forward(&state, as_tenant(client_request(OPUS), "k-1")).await;
+        assert_eq!(k.status(), StatusCode::OK, "paced, then served");
+        assert!(
+            started.elapsed() >= Duration::from_millis(7_500),
+            "paced on the heuristic cooldown, took {:?}",
+            started.elapsed()
+        );
+        let seen = bearers(&shared);
+        assert_eq!(
+            seen.len(),
+            3,
+            "both lanes probed once, then one reprobe: {seen:?}"
+        );
+        assert_eq!(&seen[..2], ["Bearer at-lent", "Bearer at-s"]);
+    }
+
+    /// R3 on a dedicated lane: a 429 with `retry-after` of 5 s or less waits
+    /// on the same subscription.
+    #[tokio::test]
+    async fn a_short_retry_after_on_the_lent_subscription_stays_on_it() {
+        let shared = MockShared::default();
+        shared
+            .script
+            .lock()
+            .expect("lock")
+            .push_back(Scripted::Rate {
+                retry_after: Some(0),
+            });
+        let upstream = spawn_mock(shared.clone()).await;
+        let state = pool_state(
+            &upstream,
+            vec![oauth_account("lent", "at-lent"), oauth_account("s", "at-s")],
+            |c| {
+                c.client_keys.push(live_key("k-1"));
+                assign(c, "lent", "key:k-1");
+            },
+        );
+        let k = forward(&state, as_tenant(client_request(OPUS), "k-1")).await;
+        assert_eq!(k.status(), StatusCode::OK);
+        assert_eq!(bearers(&shared), ["Bearer at-lent", "Bearer at-lent"]);
+    }
+
+    /// #71 / #83 for a keyed tenant whose dedicated pool is empty: the walk's
+    /// memberless `key:K` lane changes neither answer.
+    #[tokio::test]
+    async fn an_empty_dedicated_pool_keeps_the_issue_71_answers() {
+        let shared = MockShared::default();
+        {
+            let mut script = shared.script.lock().expect("lock");
+            script.push_back(Scripted::Rate { retry_after: None });
+            script.push_back(Scripted::Rate { retry_after: None });
+        }
+        let upstream = spawn_mock(shared.clone()).await;
+        let state = test_state(
+            &upstream,
+            vec![oauth_account("a", "at-a"), oauth_account("b", "at-b")],
+        );
+        let fable = r#"{"model":"claude-fable-5","max_tokens":1}"#;
+        let response = forward(&state, as_tenant(client_request(fable), "k-1")).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(response.headers().get("retry-after").is_none());
+
+        let state = test_state("http://127.0.0.1:9", vec![oauth_account("a", "at-a")]);
+        state.pool.record_429(
+            &AccountId("a".into()),
+            Some(Duration::from_secs(1800)),
+            SystemTime::now(),
+        );
+        let response = forward(&state, as_tenant(client_request("{}"), "k-1")).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = response
+            .headers()
+            .get("retry-after")
+            .expect("retry-after")
+            .to_str()
+            .expect("ascii")
+            .parse()
+            .expect("seconds");
+        assert!((1790..=1800).contains(&retry_after), "got {retry_after}");
+    }
+
+    /// The served lane's pool rides the routed and finished activity events
+    /// and the raw-io record (trace T1 §4, §7). A walk-exhausted finish names
+    /// neither an account nor a pool.
+    #[tokio::test]
+    async fn the_served_pool_rides_the_activity_events_and_raw_io() {
+        let shared = MockShared::default();
+        let upstream = spawn_mock(shared.clone()).await;
+        let mut state = pool_state(
+            &upstream,
+            vec![oauth_account("lent", "at-lent"), oauth_account("s", "at-s")],
+            |c| {
+                c.client_keys.push(live_key("k-1"));
+                assign(c, "lent", "key:k-1");
+            },
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "llmux-rawio-pool-{}-{}",
+            std::process::id(),
+            ulid::Ulid::new()
+        ));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let raw_path = dir.join("raw-io.jsonl");
+        state.raw_io_path = Some(raw_path.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        state.events = Some(tx);
+
+        for request in [as_tenant(client_request(OPUS), "k-1"), client_request(OPUS)] {
+            let response = forward(&state, request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let _ = response_body(response).await;
+        }
+        let now = SystemTime::now();
+        for account in ["lent", "s"] {
+            state.pool.record_429(
+                &AccountId(account.into()),
+                Some(Duration::from_secs(1800)),
+                now,
+            );
+        }
+        let response = forward(&state, as_tenant(client_request(OPUS), "k-1")).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let mut routed = Vec::new();
+        let mut finished = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                ActivityEvent::RequestRouted { account, pool, .. } => {
+                    routed.push((account, pool));
+                }
+                ActivityEvent::RequestFinished { account, pool, .. } => {
+                    finished.push((account, pool));
+                }
+                _ => {}
+            }
+        }
+        let served = |account: &str, pool: &str| (account.to_string(), Some(pool.to_string()));
+        assert_eq!(routed, [served("lent", "key:k-1"), served("s", "shared")]);
+        let served =
+            |account: &str, pool: &str| (Some(account.to_string()), Some(pool.to_string()));
+        assert_eq!(
+            finished,
+            [
+                served("lent", "key:k-1"),
+                served("s", "shared"),
+                (None, None)
+            ]
+        );
+
+        let records = crate::proxy::raw_io::load_all(&raw_path);
+        let pools: Vec<(Option<&str>, Option<&str>)> = records
+            .iter()
+            .map(|r| (r.account.as_deref(), r.pool.as_deref()))
+            .filter(|(account, _)| account.is_some())
+            .collect();
+        assert_eq!(
+            pools,
+            [(Some("lent"), Some("key:k-1")), (Some("s"), Some("shared"))]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Trace T1 3c "all lanes failed": one answer from the walked lanes.
+    #[test]
+    fn a_failed_walk_combines_its_lanes_into_one_answer() {
+        let secs = Duration::from_secs;
+        let window = |retry: Option<u64>, eligible| ExhaustInfo {
+            retry_after: retry.map(secs),
+            kind: select::ExhaustionKind::WindowBlocked,
+            eligible,
+        };
+        let park = |expiry: u64, upstream_mandated, eligible| ExhaustInfo {
+            retry_after: Some(secs(expiry)),
+            kind: select::ExhaustionKind::CooldownBlocked {
+                min_expiry: secs(expiry),
+                upstream_mandated,
+            },
+            eligible,
+        };
+        // One lane: its own answer, unchanged.
+        assert_eq!(
+            combine_exhaustion(&[window(Some(100), 2)]),
+            window(Some(100), 2)
+        );
+        assert_eq!(combine_exhaustion(&[park(3, false, 1)]), park(3, false, 1));
+        // Any lane cooldown-blocked: the soonest park and ITS mandate, even
+        // when a window lane resets sooner; eligible is the sum.
+        assert_eq!(
+            combine_exhaustion(&[window(Some(1), 1), park(600, true, 1), park(2, false, 2)]),
+            park(2, false, 4)
+        );
+        assert_eq!(
+            combine_exhaustion(&[park(2, false, 1), park(1, true, 1)]),
+            park(1, true, 2)
+        );
+        // Windows only: the soonest lane reset; an unknown one hides nothing.
+        assert_eq!(
+            combine_exhaustion(&[window(None, 0), window(Some(100), 1), window(Some(50), 2)]),
+            window(Some(50), 3)
+        );
+    }
+
+    /// The walk-wide sweep check (trace T1 3c): with one lane it is exactly
+    /// the lane's heuristic-degraded mode and candidate count; across lanes a
+    /// lane that serves normally vetoes it, and a lane with no leasable
+    /// candidate (or no member) neither arms nor vetoes it.
+    #[test]
+    fn the_sweep_check_spans_the_walk() {
+        let state = pool_state(
+            "http://127.0.0.1:9",
+            vec![
+                oauth_account("lent", "at-lent"),
+                oauth_account("s", "at-s"),
+                oauth_account("t", "at-t"),
+            ],
+            |c| {
+                c.client_keys.push(live_key("k-1"));
+                assign(c, "lent", "key:k-1");
+                assign(c, "t", "key:k-1");
+            },
+        );
+        let params = state.select_params();
+        let scope = select::RequestScope::NonFable;
+        let claude = Some(BackendGroup::Claude);
+        let key = Lane::new(claude, PoolId::for_key("k-1"));
+        let shared = Lane::shared(claude);
+        let empty = Lane::new(claude, PoolId::for_key("k-9"));
+        let now = SystemTime::now();
+        let check = |lanes: &[Lane]| {
+            walk_sweep_state(
+                &state.pool.snapshot(),
+                &params,
+                lanes,
+                scope,
+                SystemTime::now(),
+            )
+        };
+        state.pool.record_429(&AccountId("lent".into()), None, now);
+        state.pool.record_429(&AccountId("t".into()), None, now);
+        let snapshot = state.pool.snapshot();
+        assert_eq!(
+            check(std::slice::from_ref(&key)),
+            (
+                select::heuristic_degraded_mode_in(&snapshot, &params, &key, now),
+                select::degraded_candidate_count_in(&snapshot, &params, &key, scope, now)
+            )
+        );
+        assert_eq!(check(std::slice::from_ref(&key)), (true, 2));
+        // `shared` serves normally: no lockout, whatever the key lane says.
+        assert_eq!(check(&[key.clone(), shared.clone()]), (false, 3));
+        // `shared` over its ceiling: nothing leasable there, the lockout holds.
+        record_7d(&state, "s", 1.0);
+        assert_eq!(
+            check(&[key.clone(), empty.clone(), shared.clone()]),
+            (true, 2)
+        );
+        // Every lane heuristic-parked: the union of their candidates.
+        record_7d(&state, "s", 0.1);
+        state.pool.record_429(&AccountId("s".into()), None, now);
+        assert_eq!(check(&[key, shared]), (true, 3));
     }
 }

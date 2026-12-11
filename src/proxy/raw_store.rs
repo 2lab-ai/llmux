@@ -1862,6 +1862,7 @@ mod tests {
             group: Some("claude".into()),
             model: Some("claude-opus-5".into()),
             account: Some("acct".into()),
+            pool: None,
             status: Some(200),
             duration_ms: Some(1200),
             request_body: format!(

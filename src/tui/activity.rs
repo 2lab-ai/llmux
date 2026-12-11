@@ -1001,6 +1001,11 @@ pub(crate) struct PersistedRequest {
     #[serde(default)]
     pub endpoint: crate::tui::Endpoint,
     pub account: Option<String>,
+    /// Pool of the lane `account` was leased from (`.prd/28`). Additive:
+    /// omitted when `None`, so pre-routing lines are byte-identical to
+    /// before, and pre-field lines load as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
     pub status: u16,
     pub duration_ms: u64,
     pub tokens: Option<TokenCounts>,
@@ -1077,6 +1082,7 @@ impl PersistedRequest {
             path,
             endpoint,
             account,
+            pool,
             status,
             duration,
             tokens,
@@ -1110,6 +1116,7 @@ impl PersistedRequest {
             path: path.clone(),
             endpoint: *endpoint,
             account: account.clone(),
+            pool: pool.clone(),
             status: *status,
             duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
             tokens: *tokens,
@@ -1140,6 +1147,7 @@ impl PersistedRequest {
             path: self.path,
             endpoint: self.endpoint,
             account: self.account,
+            pool: self.pool,
             status: self.status,
             duration: Duration::from_millis(self.duration_ms),
             tokens: self.tokens,
@@ -2279,6 +2287,9 @@ impl ActivityLog {
                 model,
                 effort,
                 fast,
+                // The in-flight row does not show the pool yet; the
+                // finished request carries and persists it.
+                pool: _,
             } => {
                 if let Some(entry) = self.in_flight.iter_mut().find(|r| r.id == id) {
                     entry.account = Some(account);
@@ -2294,6 +2305,7 @@ impl ActivityLog {
                 path,
                 endpoint,
                 account,
+                pool: _,
                 status,
                 duration,
                 tokens,
@@ -2585,6 +2597,7 @@ mod tests {
                 path: "/v1/messages".into(),
                 endpoint: crate::tui::Endpoint::Anthropic,
                 account: Some("a".into()),
+                pool: None,
                 status: 200,
                 duration: Duration::from_millis(100),
                 tokens: Some(TokenCounts {
@@ -2706,6 +2719,7 @@ mod tests {
             path: "/v1/messages".into(),
             endpoint: crate::tui::Endpoint::Anthropic,
             account: account.map(str::to_string),
+            pool: None,
             status,
             duration: Duration::from_millis(1_400),
             tokens: tokens.map(|(input, output)| TokenCounts {
@@ -2749,6 +2763,7 @@ mod tests {
             path: path.into(),
             endpoint: crate::tui::Endpoint::Anthropic,
             account: account.map(str::to_string),
+            pool: None,
             status,
             duration: Duration::from_millis(1_400),
             tokens,
@@ -2783,6 +2798,7 @@ mod tests {
             path: "/v1/messages".into(),
             endpoint: crate::tui::Endpoint::Anthropic,
             account: None,
+            pool: None,
             status,
             duration: Duration::from_millis(1_400),
             tokens: tokens.map(|(input, output)| TokenCounts {
@@ -2854,6 +2870,7 @@ mod tests {
                 model: Some("claude-sonnet-4-5".into()),
                 effort: Some("low".into()),
                 fast: true,
+                pool: None,
             },
             at(1),
         );
@@ -3515,6 +3532,7 @@ mod tests {
                 path,
                 endpoint,
                 account,
+                pool,
                 status,
                 duration,
                 tokens,
@@ -3538,6 +3556,7 @@ mod tests {
                 path,
                 endpoint,
                 account,
+                pool,
                 status,
                 duration,
                 tokens,
@@ -4328,6 +4347,7 @@ mod tests {
             path: path.into(),
             endpoint: crate::tui::Endpoint::Anthropic,
             account: Some(account.to_string()),
+            pool: None,
             status,
             duration: Duration::from_millis(1_234),
             tokens: Some(TokenCounts {
@@ -4440,6 +4460,7 @@ mod tests {
             path: "/v1/messages".into(),
             endpoint: crate::tui::Endpoint::Anthropic,
             account: Some("acct".into()),
+            pool: None,
             status: 500,
             duration: Duration::from_millis(10),
             tokens: None,
@@ -4768,6 +4789,7 @@ mod tests {
                 path: "/v1/messages".into(),
                 endpoint: crate::tui::Endpoint::Anthropic,
                 account: Some("a".into()),
+                pool: None,
                 status,
                 duration: Duration::from_millis(duration_ms),
                 tokens: Some(TokenCounts {
@@ -4867,6 +4889,7 @@ mod tests {
             path: "/v1/messages".into(),
             endpoint: crate::tui::Endpoint::Anthropic,
             account: Some("a".into()),
+            pool: None,
             status: 200,
             duration: Duration::from_millis(1_000),
             tokens: Some(TokenCounts {
@@ -5455,6 +5478,7 @@ mod tests {
                 model: Some("sonnet".into()),
                 effort: None,
                 fast: false,
+                pool: None,
             },
             at(10),
         );
@@ -5504,5 +5528,30 @@ mod tests {
         assert_eq!(json["endpoint"], "google");
         let replay: PersistedRequest = serde_json::from_value(json).expect("parse");
         assert_eq!(replay.into_event().0, event);
+    }
+
+    /// `.prd/28`: the serving pool persists and replays with its request; a
+    /// record without one omits the key, and pre-field lines load as `None`.
+    #[test]
+    fn the_serving_pool_persists_and_replays() {
+        let mut event = finished(1, Some("a"), None);
+        if let ActivityEvent::RequestFinished { pool, .. } = &mut event {
+            *pool = Some("key:k-1".into());
+        }
+        let record = PersistedRequest::from_event(&event, at(5)).expect("record");
+        let json = serde_json::to_value(&record).expect("serialize");
+        assert_eq!(json["pool"], "key:k-1");
+        let replay: PersistedRequest = serde_json::from_value(json.clone()).expect("parse");
+        assert_eq!(replay.into_event().0, event);
+
+        let mut legacy = json;
+        legacy.as_object_mut().expect("object").remove("pool");
+        let legacy: PersistedRequest = serde_json::from_value(legacy).expect("old record");
+        assert_eq!(legacy.pool, None);
+
+        let unrouted = finished(2, None, None);
+        let record = PersistedRequest::from_event(&unrouted, at(6)).expect("record");
+        let json = serde_json::to_value(&record).expect("serialize");
+        assert!(json.get("pool").is_none(), "omitted when None");
     }
 }

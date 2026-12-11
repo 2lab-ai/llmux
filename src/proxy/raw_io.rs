@@ -114,6 +114,11 @@ pub struct RawIoRecord {
     /// Account name that served the request, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// Pool of the lane `account` was leased from (`.prd/28`), when known.
+    /// Additive: omitted when `None`; records written before the field load
+    /// as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
     /// HTTP status delivered to the client, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
@@ -208,6 +213,7 @@ impl RawIoRecord {
             group,
             model,
             account,
+            pool: None,
             status,
             duration_ms: None,
             request_body: bounded_body(request_body, max_body_bytes),
@@ -288,6 +294,7 @@ pub fn capture(
     group: Option<String>,
     model: Option<String>,
     account: Option<String>,
+    pool: Option<String>,
     status: Option<u16>,
     duration_ms: Option<u64>,
     request_body: &[u8],
@@ -314,6 +321,7 @@ pub fn capture(
         response_headers,
         upstream,
     );
+    record.pool = pool;
     record.duration_ms = duration_ms;
     append(path, &record);
 }
@@ -350,6 +358,7 @@ impl RawIoRecord {
             group,
             model,
             account,
+            pool: None,
             status,
             duration_ms: None,
             request_body: bounded_body(request_body, max_body_bytes),
@@ -373,6 +382,7 @@ pub fn capture_streamed(
     group: Option<String>,
     model: Option<String>,
     account: Option<String>,
+    pool: Option<String>,
     status: Option<u16>,
     duration_ms: Option<u64>,
     request_body: &[u8],
@@ -401,6 +411,7 @@ pub fn capture_streamed(
         response_headers,
         upstream,
     );
+    record.pool = pool;
     record.duration_ms = duration_ms;
     append(path, &record);
 }

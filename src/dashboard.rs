@@ -456,10 +456,12 @@ fn trace_event(event: &ActivityEvent) {
             model,
             effort,
             fast,
+            pool,
         } => {
             tracing::debug!(
                 id,
                 %account,
+                pool = pool.as_deref().unwrap_or("-"),
                 group = group.as_deref().unwrap_or("-"),
                 model = model.as_deref().unwrap_or("-"),
                 effort = effort.as_deref().unwrap_or("-"),
@@ -473,6 +475,7 @@ fn trace_event(event: &ActivityEvent) {
             path,
             endpoint,
             account,
+            pool,
             status,
             duration,
             tokens,
@@ -510,6 +513,7 @@ fn trace_event(event: &ActivityEvent) {
             tracing::info!(
                 id, %method, %path, ?endpoint,
                 account = account.as_deref().unwrap_or("-"),
+                pool = pool.as_deref().unwrap_or("-"),
                 status,
                 duration_ms = duration.as_millis() as u64,
                 tokens = tokens
@@ -2695,6 +2699,7 @@ mod tests {
                 path: "/v1/messages".into(),
                 endpoint: crate::tui::Endpoint::Anthropic,
                 account: Some("a".into()),
+                pool: None,
                 status: 200,
                 duration: Duration::from_millis(1_400),
                 tokens: Some(TokenCounts {
@@ -2745,6 +2750,7 @@ mod tests {
                 model: Some("gpt-5.5".into()),
                 effort: Some("xhigh".into()),
                 fast: true,
+                pool: None,
             },
             now() - Duration::from_secs(2),
         );
@@ -2912,6 +2918,7 @@ mod tests {
                     path: "/v1/messages".into(),
                     endpoint: crate::tui::Endpoint::Anthropic,
                     account: Some("a".into()),
+                    pool: None,
                     status: 200,
                     duration: Duration::from_millis(900),
                     tokens: Some(TokenCounts {
@@ -3011,6 +3018,7 @@ mod tests {
                     path: "/v1/messages".into(),
                     endpoint: crate::tui::Endpoint::Anthropic,
                     account: Some("a".into()),
+                    pool: None,
                     status: 200,
                     duration: Duration::from_millis(900),
                     tokens: None,
@@ -3636,6 +3644,7 @@ mod tests {
                 path: "/v1/messages".into(),
                 endpoint: crate::tui::Endpoint::Anthropic,
                 account: Some("a".into()),
+                pool: None,
                 status: 200,
                 duration: Duration::from_millis(900),
                 tokens: Some(executor),
@@ -3728,6 +3737,7 @@ mod tests {
                 path: "/v1/messages".into(),
                 endpoint: crate::tui::Endpoint::Anthropic,
                 account: Some("a".into()),
+                pool: None,
                 status: 200,
                 duration: Duration::from_millis(900),
                 tokens: Some(tokens),
@@ -3867,6 +3877,7 @@ mod tests {
                 path: "/v1/messages".into(),
                 endpoint: crate::tui::Endpoint::Anthropic,
                 account: Some("a".into()),
+                pool: None,
                 status: 200,
                 duration: Duration::from_millis(900),
                 tokens: Some(tokens),
@@ -4038,6 +4049,7 @@ mod tests {
             path: "/v1/messages".into(),
             endpoint: crate::tui::Endpoint::Anthropic,
             account: Some("a".into()),
+            pool: None,
             status: 200,
             duration: Duration::from_millis(900),
             tokens: Some(TokenCounts {
@@ -4127,6 +4139,7 @@ mod tests {
             path: "/v1/responses".into(),
             endpoint: crate::tui::Endpoint::OpenAi,
             account: Some("a".into()),
+            pool: None,
             status: 200,
             duration: Duration::from_millis(900),
             tokens: Some(TokenCounts {
@@ -4194,6 +4207,7 @@ mod tests {
             path: "/v1/messages".into(),
             endpoint: crate::tui::Endpoint::Anthropic,
             account: Some("a".into()),
+            pool: None,
             status: 200,
             duration: Duration::from_millis(900),
             tokens: Some(TokenCounts {
@@ -4556,6 +4570,7 @@ mod tests {
                     path: format!("/v1/messages/{i}"),
                     endpoint: crate::tui::Endpoint::Anthropic,
                     account: Some("a".into()),
+                    pool: None,
                     status: 200,
                     duration: Duration::from_millis(10),
                     tokens: None,
@@ -4605,6 +4620,7 @@ mod tests {
             path: "/v1/messages".into(),
             endpoint: crate::tui::Endpoint::Anthropic,
             account: Some(account.into()),
+            pool: None,
             status: 200,
             duration: Duration::from_millis(10),
             tokens: Some(TokenCounts {

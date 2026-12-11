@@ -878,6 +878,7 @@ impl Proxy {
                 path: "/v1/messages".into(),
                 endpoint: llmux::tui::Endpoint::Anthropic,
                 account: Some("acct".into()),
+                pool: None,
                 status,
                 duration: Duration::from_millis(5),
                 tokens: Some(TokenCounts {
