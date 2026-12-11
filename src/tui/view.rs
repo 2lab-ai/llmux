@@ -140,6 +140,13 @@ pub(crate) struct DashboardView {
     /// with no entry has no known plan; an entry may carry upstream values
     /// only (no label, no type).
     pub plans: std::collections::BTreeMap<String, crate::proxy::plans::AccountPlan>,
+    /// The pool label per account name (`.prd/28`): `global`, the key's name
+    /// or the pool's name, as the daemon worded it
+    /// ([`crate::scheduler::PoolId::label`]). Empty from an older daemon that
+    /// reports no pools — the accounts table then has no `pool` column. The
+    /// pool itself and the loan's end ride on the snapshot (`pool`,
+    /// `lend_until`).
+    pub pool_labels: std::collections::BTreeMap<String, String>,
     pub auth_history: std::collections::BTreeMap<String, Vec<crate::account_history::AccountEvent>>,
     /// Rolling 5-minute status-class counts for the header health verdict
     /// (glance-triage), carried on the document. `None` from an older daemon
@@ -204,9 +211,14 @@ impl DashboardView {
                 login_expires_at_ms: a.login_expires_at_ms,
                 credential_kind: kind_static(&a.kind),
                 group: crate::routing::BackendGroup::from_kind(kind_static(&a.kind)),
-                // The status document carries no pool yet: every account is
-                // in `shared`, the only lane the doc describes.
-                pool: crate::scheduler::PoolId::shared(),
+                // The pool and the loan's end (`.prd/28`), so the selector's
+                // own lane functions run on the rebuilt snapshot. A doc from an
+                // older daemon has no pool: every account is in `shared`.
+                pool: a
+                    .pool
+                    .clone()
+                    .map_or_else(crate::scheduler::PoolId::shared, crate::scheduler::PoolId),
+                lend_until: a.pool_until.map(secs_time),
                 seven_day: window_from_doc(&a.seven_day),
                 // Scoped (`limits[]`) windows are rebuilt from the document so
                 // the shared renderer's `account.fable_weekly()` resolves in
@@ -246,13 +258,20 @@ impl DashboardView {
                 limits: a.limits.unwrap_or_default(),
             })
             .collect();
-        // Rebuild the per-group current map (the `shared` lane of each group).
-        // A current daemon sends the full per-group map (`current_by_group`),
-        // so each group's sticky slot renders independently (req1). Fall back
-        // to the representative scalar (`current`) — placed into its own
-        // group's slot — for docs from an older daemon that predates the map.
+        // Rebuild the per-lane current map. A current daemon sends every
+        // lane's slot (`current_by_lane`, `.prd/28`), so a key's own lane
+        // renders its current like the `shared` lane does. Older daemons fall
+        // back to the per-group map (`current_by_group`, the `shared` lane of
+        // each group — req1), and the oldest to the representative scalar
+        // (`current`), placed into its own group's slot.
         let mut current = std::collections::BTreeMap::new();
-        if !doc.current_by_group.is_empty() {
+        if !doc.current_by_lane.is_empty() {
+            for (key, name) in &doc.current_by_lane {
+                if let Some(slot) = LaneSlot::from_key(key) {
+                    current.insert(slot, AccountId(name.clone()));
+                }
+            }
+        } else if !doc.current_by_group.is_empty() {
             for (label, name) in &doc.current_by_group {
                 current.insert(
                     LaneSlot::shared(crate::routing::BackendGroup::from_label(label)),
@@ -277,7 +296,17 @@ impl DashboardView {
             // the non-Fable current; the churn fix lives in the daemon).
             fable_current: std::collections::BTreeMap::new(),
             manual_pin: Default::default(),
-            pool_modes: Default::default(),
+            // Each named pool's own mode (`.prd/28` rule 4), so a lane's
+            // display order runs in the mode its selector runs in.
+            pool_modes: doc
+                .pools
+                .iter()
+                .filter(|p| !crate::scheduler::PoolId::is_implicit_name(&p.name))
+                .filter_map(|p| {
+                    p.mode
+                        .map(|mode| (crate::scheduler::PoolId(p.name.clone()), mode))
+                })
+                .collect(),
         };
         let session_totals: HashMap<String, Totals> = doc
             .accounts
@@ -338,6 +367,7 @@ impl DashboardView {
                 tenant: r.tenant.clone(),
                 excerpt: r.excerpt.clone(),
                 client_name: r.client_name.clone(),
+                pool: r.pool.clone(),
                 started_at: ms_time(r.started_at_ms),
             })
             .collect();
@@ -506,6 +536,15 @@ impl DashboardView {
                 .iter()
                 .filter_map(|a| a.plan.as_ref().map(|plan| (a.name.clone(), plan.clone())))
                 .collect(),
+            pool_labels: doc
+                .accounts
+                .iter()
+                .filter_map(|a| {
+                    a.pool_label
+                        .as_ref()
+                        .map(|label| (a.name.clone(), label.clone()))
+                })
+                .collect(),
             health: doc.health.as_ref().map(|h| super::activity::HealthCounts {
                 requests: h.requests,
                 errors: h.errors,
@@ -625,6 +664,31 @@ pub(crate) fn plan_cell(
     }
     plan.and_then(|p| p.label.clone())
         .unwrap_or_else(|| "?".to_string())
+}
+
+/// The accounts-table `pool` cell (`.prd/28` "Where the operator sets and
+/// sees it"): the pool label the daemon sent (`global`, the key's name, a
+/// named pool — [`crate::scheduler::PoolId::label`]), plus ` · until HH:MM`
+/// (local time at `tz_offset`) while the loan has an end time, in at most
+/// `width` cells. A label too long for the column is clipped with `…` and the
+/// end time kept; when not even two cells of the label would be left next to
+/// it, the end time goes (the detail pane and the modal still carry it).
+pub(crate) fn pool_cell(
+    label: &str,
+    until: Option<SystemTime>,
+    tz_offset: i64,
+    width: usize,
+) -> String {
+    use twolab_tui::text as cells;
+    let suffix = until
+        .map(|at| format!(" · until {}", super::format::clock_hm(at, tz_offset)))
+        .unwrap_or_default();
+    let room = width.saturating_sub(cells::width(&suffix));
+    if !suffix.is_empty() && room >= 2.min(cells::width(label)) {
+        format!("{}{suffix}", cells::truncate(label, room))
+    } else {
+        cells::truncate(label, width).into_owned()
+    }
 }
 
 /// The accounts-table `type` cell: `team` for a seat in a team, blank for

@@ -77,6 +77,9 @@ pub(crate) struct InFlight {
     /// `None` — key metadata lives in config, not here — and the doc builder
     /// resolves it, exactly like `CompletedBody::Request::client_name`.
     pub client_name: Option<String>,
+    /// Pool of the lane the request was leased from (`.prd/28`), set at
+    /// routing time with `account`; `None` before routing.
+    pub pool: Option<String>,
     pub started_at: SystemTime,
 }
 
@@ -2277,6 +2280,7 @@ impl ActivityLog {
                     // lives in config, not in the fold (same contract as
                     // `CompletedBody::Request::client_name`).
                     client_name: None,
+                    pool: None,
                     started_at: now,
                 });
             }
@@ -2287,12 +2291,11 @@ impl ActivityLog {
                 model,
                 effort,
                 fast,
-                // The in-flight row does not show the pool yet; the
-                // finished request carries and persists it.
-                pool: _,
+                pool,
             } => {
                 if let Some(entry) = self.in_flight.iter_mut().find(|r| r.id == id) {
                     entry.account = Some(account);
+                    entry.pool = pool;
                     entry.group = group;
                     entry.model = model;
                     entry.effort = effort;
@@ -2870,11 +2873,13 @@ mod tests {
                 model: Some("claude-sonnet-4-5".into()),
                 effort: Some("low".into()),
                 fast: true,
-                pool: None,
+                pool: Some("key:k-1".into()),
             },
             at(1),
         );
         assert_eq!(log.in_flight()[0].account.as_deref(), Some("a@x.com"));
+        // The served lane's pool lands on the running row too (`.prd/28`).
+        assert_eq!(log.in_flight()[0].pool.as_deref(), Some("key:k-1"));
         assert_eq!(log.in_flight()[0].group.as_deref(), Some("claude"));
         assert_eq!(
             log.in_flight()[0].model.as_deref(),

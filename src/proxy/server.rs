@@ -1434,8 +1434,9 @@ impl AppState {
     /// membership into the live pool and re-select every lane (a removed or
     /// moved `current` is cleared by `reload_accounts` / `apply_pools`; the
     /// re-eval picks a replacement). Shared tail of
-    /// [`Self::add_apikey_account`] / [`Self::remove_account`].
-    fn apply_roster(&self, merged: &Config) {
+    /// [`Self::add_apikey_account`] / [`Self::remove_account`], and the local
+    /// TUI's `R` reload.
+    pub(crate) fn apply_roster(&self, merged: &Config) {
         // Identity snapshot BEFORE the swap: a name whose credential changed —
         // or that disappears — must not leave its usage-control state behind
         // for whatever takes that name next
@@ -2181,41 +2182,12 @@ fn raw_store_maintenance(
 
 /// The lanes to evaluate on each scheduler pass (`.prd/28-account-lending-
 /// and-key-pools.md` rule 4: every `(group, pool)` lane keeps its own sticky
-/// state).
-///
-/// The groups: with routing DISABLED a single `None` — the legacy single-slot
-/// path, byte-for-byte the old behavior. With routing ENABLED one
-/// `Some(group)` per distinct backend group that has at least one account in
-/// the pool; groups with no accounts are skipped (nothing to select).
-///
-/// Per group: its `shared` lane always, then one lane per other pool with at
-/// least one member of that group (any group under `None`), in pool order.
-/// With every account in `shared` this is exactly one lane per group.
+/// state): [`PoolSnapshot::lanes`] of the live pool. With routing DISABLED a
+/// single `None` group — the legacy single-slot path, byte-for-byte the old
+/// behavior; with routing ENABLED one group per backend group that has an
+/// account. Per group its `shared` lane, then each other pool with a member.
 pub fn eval_lanes(pool: &AccountPool, routing_enabled: bool) -> Vec<Lane> {
-    let snapshot = pool.snapshot();
-    let groups: Vec<Option<crate::routing::BackendGroup>> = if routing_enabled {
-        let mut groups: Vec<crate::routing::BackendGroup> =
-            snapshot.accounts.iter().map(|a| a.group).collect();
-        groups.sort();
-        groups.dedup();
-        groups.into_iter().map(Some).collect()
-    } else {
-        vec![None]
-    };
-    let mut lanes = Vec::new();
-    for group in groups {
-        lanes.push(Lane::shared(group));
-        let mut pools: Vec<&PoolId> = snapshot
-            .accounts
-            .iter()
-            .filter(|a| !a.pool.is_shared() && group.is_none_or(|g| a.group == g))
-            .map(|a| &a.pool)
-            .collect();
-        pools.sort();
-        pools.dedup();
-        lanes.extend(pools.into_iter().map(|pool| Lane::new(group, pool.clone())));
-    }
-    lanes
+    pool.snapshot().lanes(routing_enabled)
 }
 
 /// One background-refresh pass (A2): refresh every HEALTHY oauth-style
@@ -3084,6 +3056,21 @@ pub struct ServerMeta {
     /// Daemon-learned subscription plan by account name (`.prd/25`). Additive
     /// and per-account OPTIONAL — absent = not (yet) known.
     pub plans: HashMap<String, crate::proxy::plans::AccountPlan>,
+    /// Config `routing.enabled`: which lanes the selector runs, so each
+    /// pool's block of the `accounts` order is the lane it selects in
+    /// ([`crate::scheduler::select::accounts_order`]).
+    pub routing_enabled: bool,
+    /// Client key names by key id, from the live registry — the `pool_label`
+    /// of a key's dedicated pool ([`PoolId::label`]).
+    pub key_names: HashMap<String, String>,
+}
+
+/// Client key names by key id (revoked keys included: a name is still the
+/// best label while a lane winds down) — [`ServerMeta::key_names`].
+pub fn key_names(keys: &[crate::config::ClientKey]) -> HashMap<String, String> {
+    keys.iter()
+        .map(|key| (key.id.clone(), key.name.clone()))
+        .collect()
 }
 
 /// The `auth_failure` object of one status-document account: the classified
@@ -3109,8 +3096,10 @@ pub fn auth_failure_json(account: &crate::scheduler::AccountSnapshot) -> serde_j
 /// unit-testable without a socket. Fields are additive only (the CLI parses
 /// this across versions). The `accounts` array is emitted in the
 /// scheduler's selection order (B1: current → eligible by rank →
-/// ineligible) with a 1-based `order` field and, for ineligible accounts, a
-/// `blocked` reason string.
+/// ineligible) over the `shared` members, then one block per other pool's
+/// lane (`.prd/28` scenario 8, [`crate::scheduler::select::accounts_order`];
+/// without pools exactly the B1 order) with a 1-based `order` field and, for
+/// ineligible accounts, a `blocked` reason string.
 pub fn status_json(
     snapshot: &PoolSnapshot,
     totals: &UsageTotals,
@@ -3131,7 +3120,7 @@ pub fn status_json(
     };
     let headers_only = crate::scheduler::select::headers_only_mode(snapshot, params, None, now);
     let accounts: Vec<serde_json::Value> =
-        crate::scheduler::select::selection_order(snapshot, params, now)
+        crate::scheduler::select::accounts_order(snapshot, params, meta.routing_enabled, now)
             .into_iter()
             .enumerate()
             .map(|(order, idx)| {
@@ -3162,8 +3151,14 @@ pub fn status_json(
                     // Additive: absent in docs written before this existed.
                     "group": account.group.as_str(),
                     // The pool this subscription serves (`.prd/28`, additive):
-                    // `shared`, `key:<id>` or a named pool.
+                    // `shared`, `key:<id>` or a named pool; its label (`global`,
+                    // the key's name, the pool's name) and the loan's end time
+                    // (epoch seconds, null without one).
                     "pool": account.pool.0,
+                    "pool_label": account
+                        .pool
+                        .label(|id| meta.key_names.get(id).map(String::as_str)),
+                    "pool_until": account.lend_until.map(epoch_secs),
                     "status": status,
                     "order": order + 1,
                     "blocked": blocked,
@@ -3226,6 +3221,12 @@ pub fn status_json(
         .current_by_group()
         .map(|(group, id)| (group.as_str().to_string(), serde_json::json!(id.0)))
         .collect();
+    // Every lane's current (`.prd/28`, additive), `shared` lanes included:
+    // `"claude/key:k-1a2b3c4d": "<account>"`.
+    let current_by_lane: serde_json::Map<String, serde_json::Value> = snapshot
+        .current_by_lane()
+        .map(|(lane, id)| (lane, serde_json::json!(id.0)))
+        .collect();
     serde_json::json!({
         "version": crate::build_info::version_string(),
         "pid": meta.pid,
@@ -3238,6 +3239,7 @@ pub fn status_json(
         "email_anonymous": meta.email_anonymous,
         "current": snapshot.representative_current().map(|c| c.0.clone()),
         "current_by_group": current_by_group,
+        "current_by_lane": current_by_lane,
         // Save mode (additive): the cutoff, whether it is ahead, how many
         // accounts it holds — each held account's `blocked` reads "saved …".
         "save_mode": save_mode_json(snapshot, params, now),
@@ -3249,44 +3251,11 @@ pub fn status_json(
 /// `shared` first, then every named pool (members or not), then each key's
 /// dedicated pool that has a member. `mode` is the pool's own mode, `null`
 /// when it follows the global one; `members` are account names in roster
-/// order, from the live membership.
+/// order, from the live membership. The same list as the dashboard document's
+/// `pools` ([`dashboard::pool_docs`]).
 pub fn pools_json(snapshot: &PoolSnapshot, routing: &PoolRouting) -> serde_json::Value {
-    let members = |pool: &str| -> Vec<&str> {
-        snapshot
-            .accounts
-            .iter()
-            .filter(|a| a.pool.0 == pool)
-            .map(|a| a.id.0.as_str())
-            .collect()
-    };
-    let mut pools = vec![serde_json::json!({
-        "name": PoolId::SHARED,
-        "mode": serde_json::Value::Null,
-        "members": members(PoolId::SHARED),
-    })];
-    for (name, pool) in &routing.named {
-        pools.push(serde_json::json!({
-            "name": name,
-            "mode": pool.mode.map(|m| m.label()),
-            "members": members(name),
-        }));
-    }
-    let mut dedicated: Vec<&str> = snapshot
-        .accounts
-        .iter()
-        .filter(|a| a.pool.key_id().is_some())
-        .map(|a| a.pool.0.as_str())
-        .collect();
-    dedicated.sort_unstable();
-    dedicated.dedup();
-    for name in dedicated {
-        pools.push(serde_json::json!({
-            "name": name,
-            "mode": serde_json::Value::Null,
-            "members": members(name),
-        }));
-    }
-    serde_json::Value::Array(pools)
+    serde_json::to_value(dashboard::pool_docs(snapshot, &routing.named))
+        .unwrap_or(serde_json::Value::Null)
 }
 
 /// `GET /llmux/status` — JSON scheduler/account state (pool snapshot,
@@ -3299,6 +3268,8 @@ async fn status(State(state): State<AppState>) -> Response {
         email_anonymous: state.email_anonymous.load(Ordering::Relaxed),
         usage_controls: state.usage_controls.all(),
         plans: state.plans.all(),
+        routing_enabled: state.settings_live.routing_enabled.load(Ordering::Relaxed),
+        key_names: key_names(&state.keys.list()),
     };
     let snapshot = state.pool.snapshot();
     let mut body = status_json(
@@ -5469,6 +5440,8 @@ mod tests {
             email_anonymous: false,
             usage_controls: Default::default(),
             plans: Default::default(),
+            routing_enabled: true,
+            key_names: Default::default(),
         };
         let doc = status_json(&pool.snapshot(), &totals, &params(), now, &meta);
 
@@ -5546,6 +5519,8 @@ mod tests {
             email_anonymous: false,
             usage_controls: Default::default(),
             plans: Default::default(),
+            routing_enabled: true,
+            key_names: Default::default(),
         };
         let doc = status_json(&pool.snapshot(), &totals, &params(), now, &meta);
         let accounts = doc["accounts"].as_array().expect("accounts array");
@@ -5636,6 +5611,8 @@ mod tests {
             email_anonymous: false,
             usage_controls: Default::default(),
             plans,
+            routing_enabled: true,
+            key_names: Default::default(),
         };
         let doc = status_json(
             &pool.snapshot(),
@@ -5684,6 +5661,8 @@ mod tests {
             email_anonymous: false,
             usage_controls: Default::default(),
             plans: Default::default(),
+            routing_enabled: true,
+            key_names: Default::default(),
         };
         let doc = status_json(
             &pool.snapshot(),
@@ -5720,6 +5699,8 @@ mod tests {
             email_anonymous: false,
             usage_controls: Default::default(),
             plans: Default::default(),
+            routing_enabled: true,
+            key_names: Default::default(),
         };
         let doc = status_json(
             &pool.snapshot(),
@@ -5753,6 +5734,8 @@ mod tests {
             email_anonymous: false,
             usage_controls: Default::default(),
             plans: Default::default(),
+            routing_enabled: true,
+            key_names: Default::default(),
         };
         let doc = status_json(
             &pool.snapshot(),
@@ -5820,6 +5803,8 @@ mod tests {
                 email_anonymous: false,
                 usage_controls: Default::default(),
                 plans: Default::default(),
+                routing_enabled: true,
+                key_names: Default::default(),
             },
         );
         let names: Vec<&str> = doc["accounts"]
@@ -7162,6 +7147,8 @@ mod tests {
                 email_anonymous: true,
                 usage_controls: Default::default(),
                 plans: Default::default(),
+                routing_enabled: true,
+                key_names: Default::default(),
             },
         );
         assert_eq!(doc["email_anonymous"], true);
@@ -7716,6 +7703,8 @@ mod tests {
             email_anonymous: false,
             usage_controls: Default::default(),
             plans: Default::default(),
+            routing_enabled: true,
+            key_names: Default::default(),
         };
         let doc = status_json(
             &snapshot,
@@ -7799,6 +7788,8 @@ mod tests {
             email_anonymous: false,
             usage_controls: Default::default(),
             plans: Default::default(),
+            routing_enabled: true,
+            key_names: Default::default(),
         };
         let doc = status_json(
             &snapshot,
@@ -8132,6 +8123,139 @@ mod tests {
             pool_ids(&["lent", "shared"])
         );
         assert_eq!(std::fs::read(&path).expect("read"), before, "no write");
+    }
+
+    /// `.prd/28` W18 status read: each account's pool label (`global`, the
+    /// key's name, the pool's name) and loan end, every lane's current, a key
+    /// lane's current reading `active`; `current` / `current_by_group` stay
+    /// the `shared` lane.
+    #[test]
+    fn status_json_reports_pool_labels_loan_ends_and_lane_currents() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let pool = AccountPool::new(&[oauth_account("a"), oauth_account("k"), oauth_account("t")]);
+        let mut named = std::collections::BTreeMap::new();
+        named.insert("team".to_string(), crate::config::PoolConfig::default());
+        let mut assigned = std::collections::BTreeMap::new();
+        assigned.insert(
+            "k".to_string(),
+            crate::config::AccountPool {
+                pool: "key:k-1".into(),
+                until: Some(1_800_000),
+                until_source: Some("reset".into()),
+            },
+        );
+        assigned.insert("t".to_string(), pool_entry("team"));
+        let live: std::collections::BTreeSet<String> = ["k-1".to_string()].into_iter().collect();
+        pool.apply_pools(&named, &assigned, &live);
+        for lane in eval_lanes(&pool, true) {
+            pool.evaluate_in(
+                &lane,
+                &params(),
+                now,
+                crate::scheduler::select::RequestScope::NonFable,
+            );
+        }
+        let meta = ServerMeta {
+            pid: 1,
+            uptime_secs: 0,
+            port: 0,
+            email_anonymous: false,
+            usage_controls: Default::default(),
+            plans: Default::default(),
+            routing_enabled: true,
+            key_names: [("k-1".to_string(), "Z".to_string())].into_iter().collect(),
+        };
+        let doc = status_json(
+            &pool.snapshot(),
+            &UsageTotals::default(),
+            &params(),
+            now,
+            &meta,
+        );
+        let account = |name: &str| {
+            doc["accounts"]
+                .as_array()
+                .expect("accounts")
+                .iter()
+                .find(|a| a["name"] == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        assert_eq!(account("a")["pool"], "shared");
+        assert_eq!(account("a")["pool_label"], "global");
+        assert_eq!(account("a")["pool_until"], serde_json::Value::Null);
+        assert_eq!(account("k")["pool"], "key:k-1");
+        assert_eq!(account("k")["pool_label"], "Z");
+        assert_eq!(account("k")["pool_until"], 1_800_000);
+        assert_eq!(account("t")["pool_label"], "team");
+        // A subscription serving its key's lane is in use, not idle.
+        assert_eq!(account("k")["status"], "active");
+        assert_eq!(account("t")["status"], "active");
+        assert_eq!(doc["current"], "a");
+        assert_eq!(doc["current_by_group"], serde_json::json!({"claude": "a"}));
+        assert_eq!(
+            doc["current_by_lane"],
+            serde_json::json!({
+                "claude/shared": "a",
+                "claude/key:k-1": "k",
+                "claude/team": "t",
+            })
+        );
+        // Per-lane blocks: shared, then the key's lane, then the named pool.
+        let names: Vec<&str> = doc["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .map(|a| a["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(names, vec!["a", "k", "t"]);
+    }
+
+    /// The local TUI's `R` reload goes through `apply_roster` (W18): a config
+    /// read from disk re-applies the pause set, the ceilings and the pool
+    /// membership with its loan end, not just the roster.
+    #[test]
+    fn apply_roster_re_applies_pause_limits_and_pools() {
+        let config = Config {
+            accounts: vec![oauth_account("a"), oauth_account("k")],
+            client_keys: vec![pool_client_key("k-1")],
+            ..Default::default()
+        };
+        let pool = AccountPool::new(&config.accounts);
+        let state = AppState::new(config.clone(), pool, None, None).expect("state");
+        let mut edited = config;
+        edited.paused_accounts.insert("a".into());
+        edited.account_limits.insert(
+            "k".into(),
+            crate::config::AccountLimits {
+                seven_day_max: Some(0.5),
+                fable_weekly_max: None,
+            },
+        );
+        edited.account_pools.insert(
+            "k".into(),
+            crate::config::AccountPool {
+                pool: "key:k-1".into(),
+                until: Some(1_800_000_000),
+                until_source: None,
+            },
+        );
+        state.apply_roster(&edited);
+        let snapshot = state.pool.snapshot();
+        let get = |name: &str| {
+            snapshot
+                .accounts
+                .iter()
+                .find(|a| a.id.0 == name)
+                .expect("account")
+        };
+        assert!(get("a").paused);
+        assert_eq!(get("k").limits.seven_day_max, Some(0.5));
+        assert_eq!(get("k").pool, PoolId::for_key("k-1"));
+        assert_eq!(
+            get("k").lend_until,
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000))
+        );
     }
 
     /// Rule 6 through the real key handlers: a suspended key keeps its

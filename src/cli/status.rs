@@ -146,7 +146,8 @@ fn accounts_summary(doc: &serde_json::Value) -> String {
 }
 
 /// One indented line per account, in the server's selection order (B1: the
-/// array already arrives ordered current → eligible by rank → ineligible).
+/// array already arrives ordered current → eligible by rank → ineligible,
+/// with each non-global pool's members in a block after — `.prd/28`).
 /// Shows the order number, the state — the concrete `blocked` reason when
 /// the server sent one, the plain status otherwise — and the token summary
 /// ("tok 6h52m ↻3m": expiry countdown + refreshed-ago) when the server
@@ -173,13 +174,16 @@ fn account_lines(doc: &serde_json::Value, now: SystemTime) -> Vec<String> {
                     None => "?",
                 },
             };
+            let pool = pool_summary(account)
+                .map(|p| format!("  {p}"))
+                .unwrap_or_default();
             let quota = quota_summary(account)
                 .map(|q| format!("  {q}"))
                 .unwrap_or_default();
             let token = token_summary(account, now)
                 .map(|t| format!("  {t}"))
                 .unwrap_or_default();
-            format!("    {order}. {name:<width$}  {state}{quota}{token}")
+            format!("    {order}. {name:<width$}  {state}{pool}{quota}{token}")
         })
         .collect()
 }
@@ -305,6 +309,25 @@ fn action_lines(doc: &serde_json::Value, now: SystemTime) -> Vec<String> {
         lines.push(format!("      fix: {}", group.fix));
     }
     lines
+}
+
+/// "pool global", "pool Z until 12/11 09:00" — the pool the subscription
+/// serves (`.prd/28`): the daemon's `pool_label` (`global`, the key's name or
+/// the pool's name) and, while lent with an end time, when the loan ends in
+/// local month-day time. `None` from a daemon that reports no pools.
+fn pool_summary(account: &serde_json::Value) -> Option<String> {
+    let label = account["pool_label"].as_str().filter(|l| !l.is_empty())?;
+    Some(match account["pool_until"].as_u64() {
+        Some(secs) => {
+            let at = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+            let offset = crate::tui::format::local_offset_secs(at);
+            format!(
+                "pool {label} until {}",
+                crate::tui::format::month_day_hm(at, offset)
+            )
+        }
+        None => format!("pool {label}"),
+    })
 }
 
 /// "max20 personal · 7d 66% left" — the account's subscription plan and
@@ -617,6 +640,35 @@ server:
         assert_eq!(lines[1], "    2. codex:b   ready  promax");
         assert_eq!(lines[2], "    3. codex:c   ready  7d 0% left");
         assert_eq!(lines[3], "    4. grok:d    ready");
+    }
+
+    /// `.prd/28`: each line names the pool — `global`, the key's name, a
+    /// named pool — and when a loan ends; an older daemon's lines are
+    /// unchanged.
+    #[test]
+    fn account_lines_show_the_pool_and_the_loan_end() {
+        let until: u64 = 1_800_000_000;
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(until);
+        let local = crate::tui::format::month_day_hm(at, crate::tui::format::local_offset_secs(at));
+        let doc = serde_json::json!({
+            "accounts": [
+                { "name": "claude:a", "status": "active", "order": 1, "pool": "shared",
+                  "pool_label": "global", "pool_until": null },
+                { "name": "claude:k", "status": "active", "order": 2, "pool": "key:k-1",
+                  "pool_label": "Z", "pool_until": until },
+                { "name": "claude:t", "status": "ok", "order": 3, "pool": "team",
+                  "pool_label": "team" },
+                { "name": "claude:o", "status": "ok", "order": 4 },
+            ],
+        });
+        let lines = account_lines(&doc, test_now());
+        assert_eq!(lines[0], "    1. claude:a  active  pool global");
+        assert_eq!(
+            lines[1],
+            format!("    2. claude:k  active  pool Z until {local}")
+        );
+        assert_eq!(lines[2], "    3. claude:t  ready  pool team");
+        assert_eq!(lines[3], "    4. claude:o  ready");
     }
 
     /// `.prd/25` amendment 2026-11-16: the line says whether the plan is a

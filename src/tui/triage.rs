@@ -298,8 +298,8 @@ pub(crate) enum AccountSort {
     /// The default: a name order never moves under live usage.
     #[default]
     Name,
-    /// The scheduler's literal next-pick order for the group
-    /// ([`select::group_selection_order`]).
+    /// The scheduler's literal next-pick order, per lane of the group
+    /// ([`select::lanes_selection_order`]).
     Next,
 }
 
@@ -388,16 +388,22 @@ pub(crate) fn natural_key(name: &str) -> Vec<NatChunk> {
 /// key in both modes, ordered within each block by `sort`. The old
 /// intervention order is retired (it reshuffled rows as usage moved); the `!`
 /// urgency marker ([`urgent`]) carries the "act on this" signal instead.
+///
+/// Next-pick order is per lane (`.prd/28` scenario 8): within a group, the
+/// `shared` lane's block, then one block per other pool with a member of the
+/// group, each the selector's own order for that lane in that lane's mode
+/// ([`select::lanes_selection_order`]). Every account is in exactly one lane,
+/// so every row appears once in both sorts.
 pub(crate) fn display_order(
     snapshot: &PoolSnapshot,
     params: &SelectParams,
     sort: AccountSort,
     now: SystemTime,
 ) -> Vec<usize> {
-    let mut order: Vec<usize> = Vec::with_capacity(snapshot.accounts.len());
-    for &group in BackendGroup::ALL {
-        match sort {
-            AccountSort::Name => {
+    match sort {
+        AccountSort::Name => {
+            let mut order: Vec<usize> = Vec::with_capacity(snapshot.accounts.len());
+            for &group in BackendGroup::ALL {
                 let mut block: Vec<usize> = (0..snapshot.accounts.len())
                     .filter(|&idx| snapshot.accounts[idx].group == group)
                     .collect();
@@ -407,14 +413,13 @@ pub(crate) fn display_order(
                 });
                 order.extend(block);
             }
-            // Delegated to the selector itself, so the table can never
-            // disagree with what the daemon would serve for this group.
-            AccountSort::Next => {
-                order.extend(select::group_selection_order(snapshot, params, group, now));
-            }
+            order
         }
+        // Delegated to the selector itself, so the table can never disagree
+        // with what the daemon would serve for each lane. Group blocks come
+        // first as in the name sort: lanes are enumerated per group.
+        AccountSort::Next => select::lanes_selection_order(snapshot, params, true, now),
     }
-    order
 }
 
 // ---------------------------------------------------------------------------
@@ -556,6 +561,7 @@ mod tests {
             credential_kind: "oauth",
             group: BackendGroup::Claude,
             pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: Some(window(0.10)),
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -855,6 +861,7 @@ mod tests {
             usage_stats: Vec::new(),
             usage_controls: Default::default(),
             plans: Default::default(),
+            pool_labels: Default::default(),
             auth_history: Default::default(),
             version: "llmux test".into(),
             pid: 1,

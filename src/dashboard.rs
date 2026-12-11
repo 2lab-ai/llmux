@@ -590,13 +590,28 @@ pub struct DashboardDoc {
     /// scalar.
     #[serde(default)]
     pub current_by_group: BTreeMap<String, String>,
+    /// Every lane's current account (`.prd/28`): `"<group>/<pool>"` →
+    /// account name, `shared` lanes included (`"claude/shared"`,
+    /// `"claude/key:k-1a2b3c4d"`). `current` / `current_by_group` stay the
+    /// `shared` lane. Additive: omitted while empty, and a doc from an older
+    /// daemon parses it empty — the reader falls back to `current_by_group`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub current_by_lane: BTreeMap<String, String>,
+    /// The pools (`.prd/28`), same list as `/llmux/status` `pools`: `shared`,
+    /// every named pool, then each key pool with a member, with the pool's
+    /// own mode (`null` = the global mode) and its members. Additive: an
+    /// older daemon's doc parses it empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pools: Vec<PoolDoc>,
     pub upstream: String,
     pub config_path: Option<String>,
     pub select_params: SelectParamsDoc,
     pub refresh_ahead_secs: u64,
     pub evaluate_tick_secs: u64,
-    /// Selection order (current → eligible by rank → ineligible), same as
-    /// `/llmux/status`.
+    /// Selection order (current → eligible by rank → ineligible) over the
+    /// `shared` members, then one block per other pool's lane, same as
+    /// `/llmux/status` ([`select::accounts_order`]; without pools exactly the
+    /// single order).
     pub accounts: Vec<AccountDoc>,
     pub scheduler: SchedulerDoc,
     pub poller: Vec<PollerDoc>,
@@ -732,6 +747,62 @@ pub struct DashboardDoc {
     /// client attaching to a newer daemon (and vice versa) is unaffected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<crate::config::EventBanner>,
+}
+
+/// One pool of [`DashboardDoc::pools`] / the `/llmux/status` `pools` array.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolDoc {
+    /// `shared`, `key:<id>` or a named pool.
+    pub name: String,
+    /// The pool's own selection mode; `null` = it follows the global mode.
+    pub mode: Option<crate::config::SchedulerMode>,
+    /// Account names in roster order, from the live membership.
+    pub members: Vec<String>,
+}
+
+/// The pool list (`.prd/28` trace T2 6): `shared` first, then every named
+/// pool (members or not, from `named` — the live routing's named pools),
+/// then each key's dedicated pool that has a member, in pool order.
+pub fn pool_docs(
+    snapshot: &PoolSnapshot,
+    named: &BTreeMap<String, crate::config::PoolConfig>,
+) -> Vec<PoolDoc> {
+    let members = |pool: &str| -> Vec<String> {
+        snapshot
+            .accounts
+            .iter()
+            .filter(|a| a.pool.0 == pool)
+            .map(|a| a.id.0.clone())
+            .collect()
+    };
+    let mut pools = vec![PoolDoc {
+        name: crate::scheduler::PoolId::SHARED.to_string(),
+        mode: None,
+        members: members(crate::scheduler::PoolId::SHARED),
+    }];
+    for (name, pool) in named {
+        pools.push(PoolDoc {
+            name: name.clone(),
+            mode: pool.mode,
+            members: members(name),
+        });
+    }
+    let mut dedicated: Vec<&str> = snapshot
+        .accounts
+        .iter()
+        .filter(|a| a.pool.key_id().is_some())
+        .map(|a| a.pool.0.as_str())
+        .collect();
+    dedicated.sort_unstable();
+    dedicated.dedup();
+    for name in dedicated {
+        pools.push(PoolDoc {
+            name: name.to_string(),
+            mode: None,
+            members: members(name),
+        });
+    }
+    pools
 }
 
 /// `skip_serializing_if` for the additive #278 counters: a zero is omitted, so
@@ -1088,6 +1159,18 @@ pub struct AccountDoc {
     /// the global scheduler ceilings apply. Additive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<crate::config::AccountLimits>,
+    /// The pool this subscription serves (`.prd/28`, status parity):
+    /// `shared`, `key:<id>` or a named pool. Additive: absent from an older
+    /// daemon, which the reader takes as `shared`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// The pool's label ([`crate::scheduler::PoolId::label`]): `global`, the
+    /// key's name or the pool's name. Additive, absent from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_label: Option<String>,
+    /// When the loan into `pool` ends, epoch seconds; absent without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_until: Option<u64>,
     /// Proxy-lifetime relayed totals (status parity).
     pub totals: LifetimeTotalsDoc,
     /// Activity-log totals (ok/err + token split) for the table/detail panes.
@@ -1195,8 +1278,9 @@ pub struct SessionTotalsDoc {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SchedulerDoc {
     pub last_switch: Option<LastSwitchDoc>,
-    /// First eligible non-current account in selection order — what `pick`
-    /// would switch to next.
+    /// First eligible non-current `shared`-lane account in selection order —
+    /// what the global current would switch to next (a key's or a named
+    /// pool's lane is never named here, `.prd/28`).
     pub next_in_line: Option<String>,
     pub next_eval_in_secs: u64,
 }
@@ -1509,6 +1593,11 @@ pub struct InFlightDoc {
     pub excerpt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
+    /// Pool of the lane the request was leased from (`.prd/28`), filled at
+    /// routing time with `account`. Additive: absent before routing and from
+    /// older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
 }
 
 // Request dwarfs Note by design (see `tui::activity::CompletedBody`): almost
@@ -1747,6 +1836,12 @@ pub struct DocMeta {
     /// Daemon-learned subscription plan by account name (`.prd/25`), from the
     /// live [`crate::proxy::server::AppState::plans`] store.
     pub plans: HashMap<String, crate::proxy::plans::AccountPlan>,
+    /// Config `routing.enabled`: which lanes the pool blocks of the
+    /// `accounts` order are built over ([`select::accounts_order`]).
+    pub routing_enabled: bool,
+    /// The named pools of the live routing (`.prd/28`), for
+    /// [`DashboardDoc::pools`].
+    pub named_pools: BTreeMap<String, crate::config::PoolConfig>,
 }
 
 pub(crate) fn epoch_ms(at: SystemTime) -> u64 {
@@ -1998,7 +2093,13 @@ pub(crate) fn dashboard_doc(
     meta: &DocMeta,
 ) -> DashboardDoc {
     let headers_only = select::headers_only_mode(snapshot, params, None, now);
-    let order = select::selection_order(snapshot, params, now);
+    let order = select::accounts_order(snapshot, params, meta.routing_enabled, now);
+    let key_name = |id: &str| -> Option<&str> {
+        meta.client_keys
+            .iter()
+            .find(|k| k.id == id)
+            .map(|k| k.name.as_str())
+    };
     let accounts: Vec<AccountDoc> = order
         .iter()
         .enumerate()
@@ -2048,6 +2149,9 @@ pub(crate) fn dashboard_doc(
                 last_refresh_ms: account.last_refresh_ms,
                 paused: account.paused,
                 limits: (!account.limits.is_empty()).then_some(account.limits),
+                pool: Some(account.pool.0.clone()),
+                pool_label: Some(account.pool.label(key_name)),
+                pool_until: account.lend_until.map(epoch_secs),
                 totals: LifetimeTotalsDoc {
                     requests: lifetime.requests,
                     input_tokens: lifetime.input_tokens,
@@ -2071,10 +2175,13 @@ pub(crate) fn dashboard_doc(
         })
         .collect();
 
-    // First eligible non-current account in selection order.
+    // First eligible non-current account in selection order, in the
+    // `shared` lane: like the scalar `current`, this describes the global
+    // current, never a key's own lane (`.prd/28`; see `is_current`).
     let next_in_line = order
         .iter()
         .map(|&i| &snapshot.accounts[i])
+        .filter(|a| a.pool.is_shared())
         .filter(|a| !snapshot.is_current(&a.id))
         .find(|a| select::eligibility(a, params, now, headers_only).is_none())
         .map(|a| a.id.0.clone());
@@ -2128,6 +2235,7 @@ pub(crate) fn dashboard_doc(
                 tenant: r.tenant.clone(),
                 excerpt: r.excerpt.clone(),
                 client_name: resolve_client_name(r.tenant.as_ref(), &meta.client_keys),
+                pool: r.pool.clone(),
             })
             .collect(),
         completed: hub
@@ -2338,6 +2446,11 @@ pub(crate) fn dashboard_doc(
             .current_by_group()
             .map(|(group, id)| (group.as_str().to_string(), id.0.clone()))
             .collect(),
+        current_by_lane: snapshot
+            .current_by_lane()
+            .map(|(lane, id)| (lane, id.0.clone()))
+            .collect(),
+        pools: pool_docs(snapshot, &meta.named_pools),
         upstream: meta.upstream.clone(),
         config_facts: meta.config_facts.clone(),
         config_path: meta.config_path.clone(),
@@ -2436,17 +2549,20 @@ pub(crate) fn build_doc(state: &AppState, now: SystemTime) -> DashboardDoc {
     let hub = state.hub.view(now);
     let codex_shape = state.codex.shape();
     let grok_shape = state.grok.shape();
+    let routing_enabled = state
+        .settings_live
+        .routing_enabled
+        .load(std::sync::atomic::Ordering::Relaxed);
     let meta = DocMeta {
         pid: std::process::id(),
         client_keys: key_row_docs(state),
+        routing_enabled,
+        named_pools: state.pool_routing.get().named.clone(),
         uptime_secs: state.started.elapsed().as_secs(),
         port: state.bound_port.load(std::sync::atomic::Ordering::Relaxed),
         upstream: state.config.upstream.clone(),
         config_facts: ConfigFactsDoc {
-            routing_enabled: state
-                .settings_live
-                .routing_enabled
-                .load(std::sync::atomic::Ordering::Relaxed),
+            routing_enabled,
             routing_default_group: state.config.routing.default_group.clone(),
             routing_on_empty_group: state.config.routing.on_empty_group.clone(),
             raw_io_enabled: state
@@ -2611,6 +2727,8 @@ mod tests {
     fn meta() -> DocMeta {
         DocMeta {
             client_keys: Vec::new(),
+            routing_enabled: true,
+            named_pools: BTreeMap::new(),
             usage_controls: HashMap::new(),
             plans: HashMap::new(),
             grok: GrokSettingsDoc::default(),
@@ -2803,6 +2921,423 @@ mod tests {
         )
     }
 
+    // ---- pools (`.prd/28` W18 read surfaces) ----
+
+    /// A pool with every pool kind: `a` global and current, `k` and `k2` in
+    /// key `k-1`'s pool (`k` lent until a fixed end), `t1`..`t3` in the
+    /// round-robin pool `team`. Every lane is evaluated (the team lane's
+    /// round-robin starts at `t1`), then `t1` crosses its ceiling, so the
+    /// lane's next pick rotates to `t2` in roster order although `t3` resets
+    /// sooner and ranks first.
+    fn pooled() -> (AccountPool, DocMeta) {
+        let pool = AccountPool::new(&[
+            oauth_account("a"),
+            oauth_account("k"),
+            oauth_account("k2"),
+            oauth_account("t1"),
+            oauth_account("t2"),
+            oauth_account("t3"),
+        ]);
+        let mut named = BTreeMap::new();
+        named.insert(
+            "team".to_string(),
+            crate::config::PoolConfig {
+                mode: Some(crate::config::SchedulerMode::RoundRobin),
+            },
+        );
+        let entry = |pool: &str, until: Option<u64>| crate::config::AccountPool {
+            pool: pool.to_string(),
+            until,
+            until_source: None,
+        };
+        let assigned: BTreeMap<String, crate::config::AccountPool> = [
+            ("k", entry("key:k-1", Some(NOW_SECS + 7_200))),
+            ("k2", entry("key:k-1", None)),
+            ("t1", entry("team", None)),
+            ("t2", entry("team", None)),
+            ("t3", entry("team", None)),
+        ]
+        .into_iter()
+        .map(|(name, entry)| (name.to_string(), entry))
+        .collect();
+        let live: std::collections::BTreeSet<String> = ["k-1".to_string()].into_iter().collect();
+        pool.apply_pools(&named, &assigned, &live);
+        // Readings: in `team`, `t3` resets soonest (rank would pick it).
+        for (name, util, resets_in) in [
+            ("a", 0.2, 400_000),
+            ("k", 0.2, 300_000),
+            ("k2", 0.2, 500_000),
+            ("t1", 0.2, 200_000),
+            ("t2", 0.2, 600_000),
+            ("t3", 0.2, 100_000),
+        ] {
+            pool.record_headers(
+                &AccountId(name.into()),
+                &ParsedRateLimitHeaders {
+                    seven_day: Some(WindowReading {
+                        utilization: util,
+                        resets_at: now() + Duration::from_secs(resets_in),
+                    }),
+                    ..Default::default()
+                },
+                now(),
+            );
+        }
+        let team = crate::scheduler::Lane::new(
+            Some(crate::routing::BackendGroup::Claude),
+            crate::scheduler::PoolId("team".into()),
+        );
+        for lane in pool.snapshot().lanes(true) {
+            pool.evaluate_in(&lane, &params(), now(), select::RequestScope::NonFable);
+        }
+        assert_eq!(
+            pool.snapshot()
+                .current_in(&team, select::RequestScope::NonFable)
+                .map(|id| id.0.as_str()),
+            Some("t1"),
+            "round-robin starts at the roster's first member"
+        );
+        // Spend the team lane's current.
+        pool.record_headers(
+            &AccountId("t1".into()),
+            &ParsedRateLimitHeaders {
+                seven_day: Some(WindowReading {
+                    utilization: 0.995,
+                    resets_at: now() + Duration::from_secs(200_000),
+                }),
+                ..Default::default()
+            },
+            now() + Duration::from_secs(1),
+        );
+        let mut meta = meta();
+        meta.named_pools = named;
+        meta.client_keys = vec![KeyRowDoc {
+            id: "k-1".into(),
+            name: "Z".into(),
+            email: None,
+            kind: "default".into(),
+            key_prefix: "lmk-test".into(),
+            suspended: false,
+            created_at_ms: 1,
+            revoked_at_ms: None,
+            retired_secret: None,
+        }];
+        (pool, meta)
+    }
+
+    fn pooled_doc(pool: &AccountPool, meta: &DocMeta) -> DashboardDoc {
+        dashboard_doc(
+            &pool.snapshot(),
+            &seeded_hub().view(now()),
+            &UsageTotals::default(),
+            &params(),
+            now(),
+            meta,
+        )
+    }
+
+    /// The `accounts` names of both documents for `pool`, plus the live
+    /// snapshot they were built from.
+    fn both_orders(pool: &AccountPool, meta: &DocMeta) -> (Vec<String>, Vec<String>) {
+        let snapshot = pool.snapshot();
+        let doc = dashboard_doc(
+            &snapshot,
+            &seeded_hub().view(now()),
+            &UsageTotals::default(),
+            &params(),
+            now(),
+            meta,
+        );
+        let status = crate::proxy::server::status_json(
+            &snapshot,
+            &UsageTotals::default(),
+            &params(),
+            now(),
+            &crate::proxy::server::ServerMeta {
+                pid: 1,
+                uptime_secs: 0,
+                port: 3456,
+                email_anonymous: false,
+                usage_controls: Default::default(),
+                plans: Default::default(),
+                routing_enabled: true,
+                key_names: Default::default(),
+            },
+        );
+        let doc_names = doc.accounts.iter().map(|a| a.name.clone()).collect();
+        let status_names = status["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .map(|a| a["name"].as_str().expect("name").to_string())
+            .collect();
+        (doc_names, status_names)
+    }
+
+    fn grok_account(name: &str) -> AccountConfig {
+        AccountConfig {
+            name: name.to_string(),
+            credential: AccountCredential::Grok {
+                subject: format!("sub-{name}"),
+                access_token: format!("at-{name}"),
+                refresh_token: format!("rt-{name}"),
+                expires_at_ms: 0,
+                token_endpoint: String::new(),
+                last_refresh_ms: None,
+            },
+        }
+    }
+
+    fn evaluate_every_lane(pool: &AccountPool) {
+        for lane in pool.snapshot().lanes(true) {
+            pool.evaluate_in(&lane, &params(), now(), select::RequestScope::NonFable);
+        }
+    }
+
+    /// Without pools nothing moves: the status and dashboard `accounts`
+    /// order is the single selection order of before (each group's current
+    /// first, then eligible by rank), not per-lane blocks, and the TUI's
+    /// next-pick sort is the per-group order of before.
+    #[test]
+    fn without_pools_the_accounts_order_is_the_legacy_selection_order() {
+        use crate::tui::triage::AccountSort;
+        let pool = AccountPool::new(&[
+            oauth_account("c1"),
+            oauth_account("c2"),
+            codex_account("x1"),
+            grok_account("g1"),
+        ]);
+        evaluate_every_lane(&pool);
+        let live = pool.snapshot();
+        let names = |snapshot: &PoolSnapshot, order: Vec<usize>| -> Vec<String> {
+            order
+                .into_iter()
+                .map(|i| snapshot.accounts[i].id.0.clone())
+                .collect()
+        };
+        let legacy = names(&live, select::selection_order(&live, &params(), now()));
+        assert_eq!(legacy, vec!["c1", "x1", "g1", "c2"], "currents first");
+        let (doc, status) = both_orders(&pool, &meta());
+        assert_eq!(doc, legacy);
+        assert_eq!(status, legacy);
+        // The TUI's next-pick sort: per group, the group's own order.
+        let per_group: Vec<String> = crate::routing::BackendGroup::ALL
+            .iter()
+            .flat_map(|&g| {
+                names(
+                    &live,
+                    select::group_selection_order(&live, &params(), g, now()),
+                )
+            })
+            .collect();
+        let view = crate::tui::view::DashboardView::from_doc(&pooled_doc(&pool, &meta()));
+        assert_eq!(
+            names(&view.snapshot, view.display_order(AccountSort::Next, now())),
+            per_group
+        );
+    }
+
+    /// With a key pool: the `shared` members in the single selection order,
+    /// then the key lane's block, headed by what that lane's selector picks.
+    #[test]
+    fn with_a_key_pool_the_shared_block_keeps_the_legacy_order() {
+        let pool = AccountPool::new(&[
+            oauth_account("k1"),
+            oauth_account("c1"),
+            codex_account("x1"),
+            oauth_account("k2"),
+            oauth_account("c2"),
+        ]);
+        let entry = || crate::config::AccountPool {
+            pool: "key:k-1".into(),
+            until: None,
+            until_source: None,
+        };
+        let assigned: BTreeMap<String, crate::config::AccountPool> =
+            [("k1".to_string(), entry()), ("k2".to_string(), entry())]
+                .into_iter()
+                .collect();
+        let live_keys: std::collections::BTreeSet<String> =
+            ["k-1".to_string()].into_iter().collect();
+        pool.apply_pools(&BTreeMap::new(), &assigned, &live_keys);
+        // k2 resets sooner: the key lane's selector picks it over k1.
+        for (name, resets_in) in [("k1", 600_000), ("k2", 100_000)] {
+            pool.record_headers(
+                &AccountId(name.into()),
+                &ParsedRateLimitHeaders {
+                    seven_day: Some(WindowReading {
+                        utilization: 0.2,
+                        resets_at: now() + Duration::from_secs(resets_in),
+                    }),
+                    ..Default::default()
+                },
+                now(),
+            );
+        }
+        evaluate_every_lane(&pool);
+        let live = pool.snapshot();
+        let shared_legacy: Vec<String> = select::selection_order(&live, &params(), now())
+            .into_iter()
+            .map(|i| &live.accounts[i])
+            .filter(|a| a.pool.is_shared())
+            .map(|a| a.id.0.clone())
+            .collect();
+        assert_eq!(shared_legacy, vec!["c1", "x1", "c2"]);
+        let lane = crate::scheduler::Lane::new(
+            Some(crate::routing::BackendGroup::Claude),
+            crate::scheduler::PoolId::for_key("k-1"),
+        );
+        let head = match select::pick_in(
+            &live,
+            &params(),
+            &lane,
+            now(),
+            select::RequestScope::NonFable,
+        ) {
+            select::Decision::Stay => live
+                .current_in(&lane, select::RequestScope::NonFable)
+                .expect("lane current")
+                .0
+                .clone(),
+            select::Decision::Switch { to } => to.0,
+            select::Decision::Exhausted { .. } => panic!("the key lane can serve"),
+        };
+        assert_eq!(head, "k2");
+        let expected: Vec<String> = shared_legacy
+            .into_iter()
+            .chain([head, "k1".to_string()])
+            .collect();
+        let (doc, status) = both_orders(&pool, &meta());
+        assert_eq!(doc, expected);
+        assert_eq!(status, expected);
+    }
+
+    /// The dashboard document carries what `/llmux/status` does: each
+    /// account's pool, label and loan end, every lane's current and the pool
+    /// list with modes; `current` / `current_by_group` stay the `shared` lane
+    /// and `next_in_line` describes the global current only.
+    #[test]
+    fn dashboard_doc_carries_pools_labels_loan_ends_and_lane_currents() {
+        let (pool, meta) = pooled();
+        let doc = pooled_doc(&pool, &meta);
+        let account = |name: &str| {
+            doc.accounts
+                .iter()
+                .find(|a| a.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        assert_eq!(account("a").pool.as_deref(), Some("shared"));
+        assert_eq!(account("a").pool_label.as_deref(), Some("global"));
+        assert_eq!(account("k").pool.as_deref(), Some("key:k-1"));
+        assert_eq!(account("k").pool_label.as_deref(), Some("Z"));
+        assert_eq!(account("k").pool_until, Some(NOW_SECS + 7_200));
+        assert_eq!(account("k2").pool_until, None);
+        assert_eq!(account("t1").pool_label.as_deref(), Some("team"));
+        assert_eq!(account("k").status, "active", "in use in its own lane");
+        assert_eq!(doc.current.as_deref(), Some("a"));
+        assert_eq!(
+            doc.current_by_group,
+            BTreeMap::from([("claude".to_string(), "a".to_string())])
+        );
+        assert_eq!(
+            doc.current_by_lane.get("claude/shared").map(String::as_str),
+            Some("a")
+        );
+        assert_eq!(
+            doc.current_by_lane
+                .get("claude/key:k-1")
+                .map(String::as_str),
+            Some("k")
+        );
+        assert_eq!(
+            doc.current_by_lane.get("claude/team").map(String::as_str),
+            Some("t1")
+        );
+        let team = doc.pools.iter().find(|p| p.name == "team").expect("team");
+        assert_eq!(team.mode, Some(crate::config::SchedulerMode::RoundRobin));
+        assert_eq!(team.members, vec!["t1", "t2", "t3"]);
+        // `k2` is eligible and not current, but serves a key's lane: it is
+        // never the global "next".
+        assert_eq!(doc.scheduler.next_in_line, None);
+    }
+
+    /// Scenario 8 display agreement through the wire: the TUI rebuilds lane
+    /// slots and pool modes from the document, so its next-pick order — per
+    /// lane, the round-robin pool rotating in roster order — is the daemon's
+    /// own, and every account appears exactly once in both sorts.
+    #[test]
+    fn view_next_order_matches_the_daemons_lane_order_through_the_document() {
+        use crate::tui::triage::AccountSort;
+        let (pool, meta) = pooled();
+        let live = pool.snapshot();
+        let names = |snapshot: &PoolSnapshot, order: Vec<usize>| -> Vec<String> {
+            order
+                .into_iter()
+                .map(|i| snapshot.accounts[i].id.0.clone())
+                .collect()
+        };
+        let daemon = names(
+            &live,
+            select::lanes_selection_order(&live, &params(), true, now()),
+        );
+        // The team lane: round-robin's next after the spent `t1` is `t2`
+        // (rank would have put `t3` first), then `t3`, then the spent one.
+        assert_eq!(daemon, vec!["a", "k", "k2", "t2", "t3", "t1"]);
+        let json = serde_json::to_string(&pooled_doc(&pool, &meta)).expect("serialize");
+        let doc: DashboardDoc = serde_json::from_str(&json).expect("parse");
+        let view = crate::tui::view::DashboardView::from_doc(&doc);
+        assert_eq!(
+            names(&view.snapshot, view.display_order(AccountSort::Next, now())),
+            daemon
+        );
+        let mut by_name = view.display_order(AccountSort::Name, now());
+        by_name.sort_unstable();
+        assert_eq!(by_name, (0..6).collect::<Vec<_>>());
+        assert!(view.snapshot.is_current(&AccountId("k".into())));
+        assert_eq!(view.pool_labels.get("k").map(String::as_str), Some("Z"));
+    }
+
+    /// Additive both ways: a document from an older daemon (no pool fields)
+    /// parses, and its view puts every account in `shared` with no pool
+    /// labels — the TUI shows no `pool` column — and the per-group current.
+    #[test]
+    fn a_doc_without_pool_fields_parses_as_all_shared() {
+        let (pool, meta) = pooled();
+        let mut value = serde_json::to_value(pooled_doc(&pool, &meta)).expect("serialize");
+        let obj = value.as_object_mut().expect("object");
+        assert!(obj.remove("current_by_lane").is_some());
+        assert!(obj.remove("pools").is_some());
+        for account in value["accounts"].as_array_mut().expect("accounts") {
+            let account = account.as_object_mut().expect("account");
+            account.remove("pool");
+            account.remove("pool_label");
+            account.remove("pool_until");
+        }
+        let doc: DashboardDoc = serde_json::from_value(value).expect("older doc parses");
+        assert!(doc.current_by_lane.is_empty() && doc.pools.is_empty());
+        let view = crate::tui::view::DashboardView::from_doc(&doc);
+        assert!(view.pool_labels.is_empty());
+        assert!(view.snapshot.accounts.iter().all(|a| a.pool.is_shared()));
+        assert!(view
+            .snapshot
+            .accounts
+            .iter()
+            .all(|a| a.lend_until.is_none()));
+        assert_eq!(
+            view.snapshot
+                .current_for_group(crate::routing::BackendGroup::Claude)
+                .map(|id| id.0.as_str()),
+            Some("a")
+        );
+        // A current daemon always sends them.
+        let json = serde_json::to_value(pooled_doc(&pool, &meta)).expect("serialize");
+        assert!(json["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .all(|a| a["pool"].is_string() && a["pool_label"].is_string()));
+    }
+
     #[test]
     fn account_state_line_reaches_dashboard_and_status_without_details() {
         for (healthy, paused, code, expected) in [
@@ -2861,6 +3396,8 @@ mod tests {
                     email_anonymous: false,
                     usage_controls: Default::default(),
                     plans: Default::default(),
+                    routing_enabled: true,
+                    key_names: Default::default(),
                 },
             );
             assert_eq!(status["accounts"][0]["blocked"], expected);

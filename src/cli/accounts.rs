@@ -187,10 +187,11 @@ pub async fn list(args: AccountsArgs, remote: Option<String>) -> Result<(), CliE
 /// 1 = not running) rather than the offline config path. The body is the
 /// `/llmux/status` document — the account-centric slice the dashboard is built
 /// from: top-level `current` / `current_by_group` (the selected subscription,
-/// per backend group) plus a per-account array carrying `group`, `status`,
-/// `order`, `seven_day` (`utilization` + `resets_at` /
-/// `resets_in_secs`), `in_flight`, and `token_expires_at_ms` /
-/// `last_refresh_ms`. Pretty-printed (`{:#}`) so it is readable as well as
+/// per backend group, in the `shared` lane) and `current_by_lane` (every
+/// pool's lane), plus a per-account array carrying `group`, `pool` /
+/// `pool_label` / `pool_until`, `status`, `order`, `seven_day`
+/// (`utilization`, `resets_at`, `resets_in_secs`), `in_flight`, and
+/// `token_expires_at_ms` / `last_refresh_ms`. Pretty-printed (`{:#}`) so it is readable as well as
 /// machine-parseable.
 async fn list_live(endpoint: &Endpoint) -> Result<(), CliError> {
     let port = endpoint.port;

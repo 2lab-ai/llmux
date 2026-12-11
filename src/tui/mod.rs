@@ -5604,17 +5604,21 @@ impl App {
         self.set_status(message);
     }
 
-    /// `R` — re-read the config file and swap the roster into the live pool
-    /// (`AccountPool::reload_accounts` keeps window/cooldown state for
-    /// surviving accounts). Local mode only: an attached client must not
-    /// reload the DAEMON's roster from the CLIENT's config file.
+    /// `R` — re-read the config file and apply it to the live pool: the
+    /// roster (`AccountPool::reload_accounts` keeps window/cooldown state for
+    /// surviving accounts), the pause set, the ceilings and the pool
+    /// membership and routing (`.prd/28`), then re-select every lane — the
+    /// same apply a daemon-side roster change runs
+    /// ([`crate::proxy::server::AppState::apply_roster`]). Local mode only: an
+    /// attached client must not reload the DAEMON's roster from the CLIENT's
+    /// config file.
     fn reload(&mut self) {
         let now = SystemTime::now();
         match &self.backend {
             Backend::Local(state) => match crate::config::load() {
                 Ok(config) => {
                     let n = config.accounts.len();
-                    state.pool.reload_accounts(&config.accounts);
+                    state.apply_roster(&config);
                     let msg = format!("config reloaded: {n} account(s)");
                     state.hub.push_note(msg.clone(), false, now);
                     self.set_status(StatusMsg::ok(msg));
@@ -7927,6 +7931,7 @@ mod tests {
             credential_kind: "oauth",
             group: BackendGroup::Claude,
             pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -8003,6 +8008,7 @@ mod tests {
             credential_kind: "oauth",
             group: BackendGroup::Claude,
             pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -11442,6 +11448,7 @@ mod tests {
             credential_kind: "oauth",
             group: BackendGroup::Claude,
             pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -11467,6 +11474,7 @@ mod tests {
             usage_stats: Vec::new(),
             usage_controls: Default::default(),
             plans: Default::default(),
+            pool_labels: Default::default(),
             auth_history: Default::default(),
             health: Default::default(),
             session_labels: Default::default(),
@@ -11532,6 +11540,7 @@ mod tests {
             credential_kind: kind,
             group,
             pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),

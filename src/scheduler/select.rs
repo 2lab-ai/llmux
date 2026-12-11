@@ -986,6 +986,18 @@ pub fn selection_order(
     params: &SelectParams,
     now: SystemTime,
 ) -> Vec<usize> {
+    selection_order_where(snapshot, params, now, |_| true)
+}
+
+/// [`selection_order`] over the accounts `keep` admits, by the same rules
+/// (current first, eligible by rank or the round-robin rotation over the
+/// whole roster, ineligible last in roster order).
+fn selection_order_where(
+    snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    now: SystemTime,
+    keep: impl Fn(&AccountSnapshot) -> bool,
+) -> Vec<usize> {
     // The display lists ALL accounts (across groups), so it ranks with the
     // legacy comparator (codex overflow last) and treats an account as
     // "current" if it is the current pick for ANY group.
@@ -995,6 +1007,9 @@ pub fn selection_order(
     let mut eligible: Vec<usize> = Vec::new();
     let mut ineligible: Vec<usize> = Vec::new();
     for (idx, account) in snapshot.accounts.iter().enumerate() {
+        if !keep(account) {
+            continue;
+        }
         if snapshot.is_current(&account.id) {
             current.push(idx);
         } else if eligibility(account, params, now, headers_only).is_none() {
@@ -1060,6 +1075,52 @@ pub fn group_selection_order(
     now: SystemTime,
 ) -> Vec<usize> {
     lane_selection_order(snapshot, params, &Lane::shared(Some(group)), now)
+}
+
+/// The `accounts` order of `/llmux/status` and the dashboard document
+/// (`.prd/28` scenario 8): the `shared` members in [`selection_order`]'s
+/// order, then one block per other lane of [`PoolSnapshot::lanes`] that has
+/// members, each [`lane_selection_order`] for that lane (headed by
+/// [`pick_in`]'s own decision, in that lane's mode). With no account outside
+/// `shared` this is exactly [`selection_order`], so a setup without pools
+/// lists its accounts as it always did.
+pub fn accounts_order(
+    snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    routing_enabled: bool,
+    now: SystemTime,
+) -> Vec<usize> {
+    let mut order = selection_order_where(snapshot, params, now, |a| a.pool.is_shared());
+    for lane in snapshot
+        .lanes(routing_enabled)
+        .iter()
+        .filter(|lane| !lane.pool.is_shared())
+    {
+        order.extend(lane_selection_order(snapshot, params, lane, now));
+    }
+    order
+}
+
+/// THE display order over every lane (`.prd/28` scenario 8): one block per
+/// lane of [`PoolSnapshot::lanes`] that has members — per backend group its
+/// `shared` lane, then each other pool, in pool order — each block being
+/// [`lane_selection_order`] for that lane, so its head is [`pick_in`]'s own
+/// decision in that lane's mode ([`lane_mode`]). Every account is a member of
+/// exactly one lane, so the result is a permutation of `snapshot.accounts`.
+/// With routing disabled the lanes are group-less (`None`), as the selector
+/// runs them. The TUI's next-pick sort uses it with routing on; the status
+/// and dashboard `accounts` arrays use [`accounts_order`].
+pub fn lanes_selection_order(
+    snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    routing_enabled: bool,
+    now: SystemTime,
+) -> Vec<usize> {
+    snapshot
+        .lanes(routing_enabled)
+        .iter()
+        .flat_map(|lane| lane_selection_order(snapshot, params, lane, now))
+        .collect()
 }
 
 /// Lane-aware [`group_selection_order`]: the same order over `lane`'s members,
@@ -1458,6 +1519,7 @@ mod tests {
             credential_kind: "oauth",
             group: BackendGroup::Claude,
             pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -2987,6 +3049,66 @@ mod tests {
             let order = group_selection_order(&snap, &params(), group, now());
             assert_eq!(snap.accounts[order[0]].id.0, expected, "group {group:?}");
         }
+    }
+
+    /// `.prd/28` scenario 8, display part: the order shown is one block per
+    /// lane, and each block's head is what [`pick_in`] picks for that lane in
+    /// that lane's mode. A `round-robin` pool under the global `default` mode
+    /// takes the roster's next member, not the best-ranked one.
+    #[test]
+    fn lanes_selection_order_heads_each_lane_with_its_own_pick() {
+        let lent = PoolId("lent".into());
+        let member = |id: &str, pool: &PoolId, util: f64, resets_in: u64| {
+            let mut a = account(id);
+            a.pool = pool.clone();
+            a.seven_day = Some(window(util, resets_in));
+            a
+        };
+        let shared = PoolId::shared();
+        let mut snap = pool(
+            vec![
+                member("s1", &shared, 0.30, 500_000),
+                member("l1", &lent, 0.30, 100_000),
+                member("s2", &shared, 0.30, 50_000),
+                // l2 is the lane's current and over its ceiling.
+                member("l2", &lent, 0.995, 200_000),
+                member("l3", &lent, 0.30, 600_000),
+            ],
+            Some("s1"),
+        );
+        let lent_lane = Lane::new(Some(BackendGroup::Claude), lent.clone());
+        snap.current.insert(lent_lane.slot(), id("l2"));
+        snap.pool_modes
+            .insert(lent.clone(), crate::config::SchedulerMode::RoundRobin);
+        let p = params();
+        // The selector itself: round-robin in `lent` takes the member after
+        // the current in roster order (l3), although l1 resets sooner.
+        assert_eq!(
+            pick_in(&snap, &p, &lent_lane, now(), RequestScope::NonFable),
+            Decision::Switch { to: id("l3") }
+        );
+        let names = |order: Vec<usize>| -> Vec<String> {
+            order
+                .into_iter()
+                .map(|i| snap.accounts[i].id.0.clone())
+                .collect()
+        };
+        let order = names(lanes_selection_order(&snap, &p, true, now()));
+        // One block per lane: shared (its own pick heads it), then lent.
+        let shared_lane = Lane::shared(Some(BackendGroup::Claude));
+        let shared_head = match pick_in(&snap, &p, &shared_lane, now(), RequestScope::NonFable) {
+            Decision::Stay => "s1".to_string(),
+            Decision::Switch { to } => to.0,
+            Decision::Exhausted { .. } => panic!("shared has eligible members"),
+        };
+        assert_eq!(order[0], shared_head);
+        assert_eq!(order.len(), 5, "{order:?}");
+        assert!(order[..2].iter().all(|n| n.starts_with('s')), "{order:?}");
+        assert_eq!(
+            &order[2..],
+            ["l3", "l1", "l2"],
+            "rotation, then the spent one"
+        );
     }
 
     /// Assert the parity contract of [`group_selection_order`] for one
