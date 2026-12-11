@@ -175,6 +175,50 @@ fn account_actions_are_semantic_scoped_and_remove_is_confirmation_gated() {
 }
 
 #[test]
+fn account_menu_offers_pool_and_until_next_reset_and_the_card_shows_the_pool() {
+    let qml = read("qml/Usage.qml");
+
+    for marker in [
+        "\"assign_pool_requested\"",
+        "objectName: \"account-pool-menu\"",
+        "title: qsTr(\"Pool\")",
+        "objectName: \"account-pool-until-reset-menu\"",
+        "title: qsTr(\"Until next reset\")",
+        "qsTr(\"Global\")",
+        "usage.keys",
+        "account.pool",
+        "account.pool_label",
+        "account.pool_until_ms",
+        "payload[\"until\"] = \"reset\"",
+        "objectName: \"account-pool-label\"",
+        "\"assign_pool\": true",
+        "case \"assign_pool\":",
+    ] {
+        assert!(qml.contains(marker), "missing pool marker {marker}");
+    }
+    // The style draws the check (no icon theme). A click flips `checked`
+    // locally, so each menu rebinds it to state before dispatching: the mark
+    // moves only when the daemon's next dashboard says so.
+    let pool_menu = qml
+        .split("objectName: \"account-pool-menu\"")
+        .nth(1)
+        .and_then(|rest| rest.split("MenuSeparator").next())
+        .expect("pool menus precede the remove separator");
+    assert_eq!(pool_menu.matches("checkable: true").count(), 2);
+    assert_eq!(
+        pool_menu
+            .matches("checked: modelData.checked === true")
+            .count(),
+        2
+    );
+    assert_eq!(pool_menu.matches("checked = Qt.binding(").count(), 2);
+    assert!(
+        !pool_menu.contains("icon.name"),
+        "no theme-dependent check icon"
+    );
+}
+
+#[test]
 fn add_and_device_login_surfaces_do_not_retain_or_echo_secrets() {
     let qml = read("qml/Usage.qml");
 

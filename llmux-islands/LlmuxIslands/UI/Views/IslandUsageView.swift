@@ -134,9 +134,35 @@ struct IslandUsageView: View {
                     columns: columns,
                     now: now,
                     onRemove: { name in Task { await model.remove(name) } },
-                    onSetPaused: { name, paused in Task { await model.setPaused(name, paused: paused) } }
+                    onSetPaused: { name, paused in Task { await model.setPaused(name, paused: paused) } },
+                    poolKeys: model.poolKeys,
+                    onAssignPool: { name, pool, untilReset in
+                        Task { await model.assignPool(name, pool: pool, untilReset: untilReset) }
+                    }
                 )
                 .padding(.bottom, 4)
+                if let notice = model.poolNotice {
+                    // A refused pool assignment (e.g. "Until next reset" less
+                    // than an hour before the reset): the daemon's reason.
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10))
+                        Text("Pool not changed: \(notice)")
+                            .font(.system(size: 11))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Button {
+                            model.poolNotice = nil
+                        } label: {
+                            Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Dismiss")
+                    }
+                    .foregroundColor(TerminalColors.amber.opacity(0.9))
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 4)
+                }
                 if !attention.bottom.isEmpty {
                     NeedsAttentionSection(
                         items: attention.bottom,

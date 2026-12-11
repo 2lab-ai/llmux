@@ -578,6 +578,12 @@ enum OperationRequestWire {
         account_id: String,
         paused: bool,
     },
+    AssignPool {
+        account_id: String,
+        pool: String,
+        #[serde(default)]
+        until: Option<String>,
+    },
     RemoveAccount {
         account_id: String,
         confirmed: bool,
@@ -622,6 +628,15 @@ impl OperationRequestWire {
             Self::PauseAccount { account_id, paused } => {
                 OperationRequest::PauseAccount { account_id, paused }
             }
+            Self::AssignPool {
+                account_id,
+                pool,
+                until,
+            } => OperationRequest::AssignPool {
+                account_id,
+                pool,
+                until,
+            },
             Self::RemoveAccount {
                 account_id,
                 confirmed,
@@ -812,6 +827,12 @@ enum OperationEffect {
     },
     #[serde(rename = "pause_account")]
     Pause { account_id: String, paused: bool },
+    #[serde(rename = "assign_pool")]
+    AssignPool {
+        account_id: String,
+        pool: String,
+        until: Option<String>,
+    },
     #[serde(rename = "remove_account")]
     Remove { account_id: String, confirmed: bool },
 }
@@ -826,6 +847,15 @@ impl OperationEffect {
             OperationRequest::PauseAccount { account_id, paused } => {
                 Self::Pause { account_id, paused }
             }
+            OperationRequest::AssignPool {
+                account_id,
+                pool,
+                until,
+            } => Self::AssignPool {
+                account_id,
+                pool,
+                until,
+            },
             OperationRequest::RemoveAccount {
                 account_id,
                 confirmed,
@@ -1539,6 +1569,12 @@ mod tests {
                 "kind": "pause_account",
                 "account_id": "account-1",
                 "paused": true
+            }),
+            serde_json::json!({
+                "kind": "assign_pool",
+                "account_id": "account-1",
+                "pool": "key:k-1a2b3c4d",
+                "until": "reset"
             }),
             serde_json::json!({
                 "kind": "remove_account",

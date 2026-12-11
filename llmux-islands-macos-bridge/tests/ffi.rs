@@ -250,6 +250,85 @@ fn opaque_account_mutation_returns_raw_executor_effect_and_receipt_survives_refr
 }
 
 #[test]
+fn assign_pool_round_trips_an_opaque_handle_to_a_raw_effect_and_an_assign_pool_receipt() {
+    let handle = new_bridge(&json!({}));
+    let (_, start_effects) = dispatch(&handle, json!({ "type": "app_started" }));
+    let (hydrated, _) = apply_dashboard(&handle, &fetch_request_id(&start_effects));
+    let account_handle = hydrated["usage"]["accounts"][0]["id"]
+        .as_str()
+        .expect("opaque account handle")
+        .to_string();
+    assert!(account_handle.starts_with("account-"));
+    assert!(
+        hydrated["usage"]["keys"].is_array(),
+        "the key list is part of the canonical state"
+    );
+
+    let (busy, effects) = dispatch(
+        &handle,
+        json!({
+            "type": "operation_started",
+            "id": "pool-1",
+            "request": {
+                "kind": "assign_pool",
+                "account_id": account_handle,
+                "pool": "key:k-0000000z",
+                "until": "reset"
+            },
+            "started_at_ms": 10
+        }),
+    );
+    assert_eq!(busy["operation"]["kind"], "assign_pool");
+    assert_eq!(busy["usage"]["accounts"][0]["busy_action"], "assign_pool");
+    assert_eq!(effects[0]["type"], "run_operation");
+    assert_eq!(
+        effects[0]["request"],
+        json!({
+            "kind": "assign_pool",
+            "account_id": "alice@example.com",
+            "pool": "key:k-0000000z",
+            "until": "reset"
+        })
+    );
+
+    // No end time: `until` may be omitted on input and is null on output.
+    let (_, effects) = dispatch(
+        &handle,
+        json!({
+            "type": "operation_finished",
+            "id": "pool-1",
+            "outcome": "failed",
+            "message": "the weekly reset of \"alice@example.com\" is less than an hour away",
+            "finished_at_ms": 20
+        }),
+    );
+    assert!(effects.as_array().expect("effects").is_empty());
+    let (global, effects) = dispatch(
+        &handle,
+        json!({
+            "type": "operation_started",
+            "id": "pool-2",
+            "request": {
+                "kind": "assign_pool",
+                "account_id": account_handle,
+                "pool": "shared"
+            },
+            "started_at_ms": 30
+        }),
+    );
+    assert_eq!(effects[0]["request"]["pool"], "shared");
+    assert!(effects[0]["request"]["until"].is_null());
+    let receipt = &global["verification_receipts"][0];
+    assert_eq!(receipt["operation"], "assign_pool");
+    assert_eq!(receipt["outcome"], "failed");
+    assert_eq!(
+        receipt["message"],
+        format!("the weekly reset of \"{account_handle}\" is less than an hour away")
+    );
+    assert!(!global.to_string().contains("alice@example.com"));
+}
+
+#[test]
 fn successful_local_setting_effects_update_canonical_state_and_survive_refresh() {
     let handle = new_bridge(&json!({}));
     let (_, start_effects) = dispatch(&handle, json!({ "type": "app_started" }));

@@ -143,10 +143,37 @@ async fn mock_api(State(state): State<MockState>, request: Request<Body>) -> Res
             StatusCode::OK,
             json!({ "ok": true, "name": body["name"], "removed": true }),
         ),
+        (Method::POST, "/llmux/pause-account") if body["account"] == "refused@example.com" => {
+            json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "type": "error", "error": { "type": "proxy_error",
+                    "message": "pause refused for refused@example.com" } }),
+            )
+        }
         (Method::POST, "/llmux/pause-account") => json_response(
             StatusCode::OK,
             json!({ "ok": true, "account": body["account"], "paused": body["paused"] }),
         ),
+        // `POST /llmux/pools/assign` refuses `until: "reset"` less than an hour
+        // before the weekly reset with a 400 `{error:{message}}` (server.rs
+        // relay_error, pool_admin::assign).
+        (Method::POST, "/llmux/pools/assign")
+            if body["account"] == "soon@example.com" && body["until"] == "reset" =>
+        {
+            json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "type": "error", "error": { "type": "proxy_error",
+                    "message": "the weekly reset of \"soon@example.com\" is less than an hour away, so a loan until reset would end at once" } }),
+            )
+        }
+        (Method::POST, "/llmux/pools/assign") => {
+            let mut entry = json!({ "account": body["account"], "pool": body["pool"] });
+            if body["until"] == "reset" {
+                entry["until"] = json!(1_797_033_600_u64);
+                entry["until_source"] = json!("reset");
+            }
+            json_response(StatusCode::OK, json!({ "ok": true, "entry": entry }))
+        }
         (Method::POST, "/llmux/settings") => json_response(
             StatusCode::OK,
             json!({ "ok": true, "email_anonymous": body["email_anonymous"] }),
@@ -525,6 +552,104 @@ async fn add_account_false_is_a_verified_no_change() {
 
     assert_eq!(ack.outcome, OperationOutcome::NoChange);
     assert!(ack.message.contains("already"));
+}
+
+#[tokio::test]
+async fn assign_pool_posts_account_pool_and_until_and_verifies_the_entry() {
+    let (address, seen) = spawn_mock(MockMode::Normal).await;
+    let client = remote_client(address, Duration::from_secs(1));
+
+    let lent = client
+        .run_operation(&OperationRequest::AssignPool {
+            account_id: "claude:alice@example.com".into(),
+            pool: "key:k-0000000z".into(),
+            until: Some("reset".into()),
+        })
+        .await
+        .expect("lend until reset");
+    assert_eq!(lent.outcome, OperationOutcome::Succeeded);
+    assert_eq!(
+        lent.message,
+        "subscription moved to the pool until the next reset"
+    );
+    let global = client
+        .run_operation(&OperationRequest::AssignPool {
+            account_id: "claude:alice@example.com".into(),
+            pool: "shared".into(),
+            until: None,
+        })
+        .await
+        .expect("return to global");
+    assert_eq!(global.message, "subscription returned to global");
+
+    let requests = seen.lock().expect("seen lock");
+    assert_eq!(requests.len(), 2);
+    assert!(requests
+        .iter()
+        .all(|request| request.method == Method::POST && request.uri == "/llmux/pools/assign"));
+    assert_eq!(
+        requests[0].body,
+        json!({ "account": "claude:alice@example.com", "pool": "key:k-0000000z", "until": "reset" })
+    );
+    assert_eq!(
+        requests[1].body,
+        json!({ "account": "claude:alice@example.com", "pool": "shared" }),
+        "no end time sends no until"
+    );
+}
+
+#[tokio::test]
+async fn only_the_assign_pool_refusal_reason_reaches_the_operation_message() {
+    let (address, _) = spawn_mock(MockMode::Normal).await;
+    let client = remote_client(address, Duration::from_secs(1));
+
+    let refused = client
+        .run_operation(&OperationRequest::AssignPool {
+            account_id: "soon@example.com".into(),
+            pool: "key:k-0000000z".into(),
+            until: Some("reset".into()),
+        })
+        .await
+        .expect_err("400 must fail");
+    assert_eq!(refused.kind(), ClientErrorKind::HttpStatus);
+    assert_eq!(refused.status(), Some(400));
+    assert_eq!(
+        refused.to_string(),
+        "the weekly reset of \"soon@example.com\" is less than an hour away, so a loan until reset would end at once"
+    );
+
+    let executed = client
+        .execute(
+            Effect::RunOperation {
+                operation_id: "pool-1".into(),
+                request: OperationRequest::AssignPool {
+                    account_id: "soon@example.com".into(),
+                    pool: "key:k-0000000z".into(),
+                    until: Some("reset".into()),
+                },
+            },
+            10,
+        )
+        .await;
+    assert!(matches!(
+        executed,
+        EffectExecution::Action(Action::OperationFinished {
+            id,
+            outcome: OperationOutcome::Failed,
+            message,
+            ..
+        }) if id == "pool-1" && message.contains("less than an hour away")
+    ));
+
+    // Every other route keeps dropping daemon-controlled 4xx bodies.
+    let pause = client
+        .run_operation(&OperationRequest::PauseAccount {
+            account_id: "refused@example.com".into(),
+            paused: true,
+        })
+        .await
+        .expect_err("pause 400 must fail");
+    assert_eq!(pause.to_string(), "daemon returned HTTP 400");
 }
 
 #[tokio::test]

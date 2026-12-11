@@ -13,14 +13,14 @@ pub use client::{
 };
 pub use contract::{
     AccountTile, Action, ActivityReceipt, ConnectionState, DeriveOptions, Effect, EventDraft,
-    Gauge, GaugeKind, Lifecycle, LocalSettingsChange, LoginPhase, LoginState, LoginStatus,
-    MaintenanceCommand, Navigation, Notice, NoticeLevel, OpenReason, OperationOutcome,
+    Gauge, GaugeKind, KeyOption, Lifecycle, LocalSettingsChange, LoginPhase, LoginState,
+    LoginStatus, MaintenanceCommand, Navigation, Notice, NoticeLevel, OpenReason, OperationOutcome,
     OperationRequest, OperationState, Presentation, Provider, ReceiptCache, ReceiptKind,
     ReceiptTokens, RefreshSource, ReleaseChannel, SecretString, SettingsState, StatisticsState,
     TokenExpiry, UiState, UsageState, VerificationOperation, VerificationReceipt, WarningLevel,
-    WindowState, DASHBOARD_RETRY_BASE_MS, DASHBOARD_RETRY_MAX_MS, LOGIN_TIMEOUT_MS,
-    MAX_CONTENT_HEIGHT, MAX_VERIFICATION_RECEIPTS, MAX_WINDOW_WIDTH, MIN_CONTENT_HEIGHT,
-    MIN_WINDOW_WIDTH, UI_SCHEMA_VERSION,
+    WindowState, ASSIGN_UNTIL_RESET, DASHBOARD_RETRY_BASE_MS, DASHBOARD_RETRY_MAX_MS,
+    LOGIN_TIMEOUT_MS, MAX_CONTENT_HEIGHT, MAX_VERIFICATION_RECEIPTS, MAX_WINDOW_WIDTH,
+    MIN_CONTENT_HEIGHT, MIN_WINDOW_WIDTH, SHARED_POOL, UI_SCHEMA_VERSION,
 };
 pub use derive::derive_ui_state;
 pub use privacy::{

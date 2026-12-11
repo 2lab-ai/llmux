@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 
+import QtQml
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -30,6 +31,7 @@ Kirigami.ScrollablePage {
     readonly property var currentByGroup: objectOrEmpty(usage.current_by_group)
     readonly property var providerInFlight: objectOrEmpty(usage.provider_in_flight)
     readonly property var login: objectOrEmpty(usage.login)
+    readonly property var poolKeys: arrayOrEmpty(usage.keys)
     readonly property var verificationReceipts: usageReceipts(uiState.verification_receipts)
     readonly property string unavailableText: qsTr("Unavailable")
     readonly property bool isOffline: uiState.lifecycle === "offline"
@@ -129,6 +131,83 @@ Kirigami.ScrollablePage {
     function accountDisplay(account) {
         account = objectOrEmpty(account)
         return optionalText(account.display_name)
+    }
+
+    // Subscription pools (.prd/28): the pool id is posted back verbatim; a
+    // tile without `pool` (older daemon) is global.
+    function accountPool(account) {
+        account = objectOrEmpty(account)
+        return hasValue(account.pool) ? String(account.pool) : "shared"
+    }
+
+    // Global, then each live key by name; the current pool is checked. A pool
+    // the menu cannot offer (a named pool, or a key no longer live) is listed
+    // checked and disabled so the current choice stays visible.
+    function poolChoices(account) {
+        account = objectOrEmpty(account)
+        var current = accountPool(account)
+        var rows = [{
+            "pool": "shared",
+            "title": qsTr("Global"),
+            "checked": current === "shared",
+            "enabled": true
+        }]
+        var keyRows = untilResetChoices(account, false)
+        var offered = current === "shared"
+        for (var index = 0; index < keyRows.length; index += 1)
+            offered = offered || keyRows[index].checked
+        if (!offered) {
+            rows.push({
+                "pool": current,
+                "title": hasValue(account.pool_label) ? String(account.pool_label) : current,
+                "checked": true,
+                "enabled": false
+            })
+        }
+        return rows.concat(keyRows)
+    }
+
+    // One row per live key. With `untilReset`, the key the subscription is
+    // lent to with an end time is checked; without it, the current key is.
+    function untilResetChoices(account, untilReset) {
+        account = objectOrEmpty(account)
+        var current = accountPool(account)
+        var lentWithEnd = hasValue(account.pool_until_ms)
+        return poolKeys.map(function(keyValue) {
+            var key = objectOrEmpty(keyValue)
+            var pool = "key:" + String(key.id)
+            return {
+                "pool": pool,
+                "title": optionalText(key.name),
+                "checked": current === pool && (!untilReset || lentWithEnd),
+                "enabled": true
+            }
+        })
+    }
+
+    // The card's pool line: empty while global, else the key or pool name and
+    // the loan's local end time (dated when more than a day away).
+    function poolSummary(account) {
+        account = objectOrEmpty(account)
+        var pool = accountPool(account)
+        if (pool === "shared")
+            return ""
+        var name = hasValue(account.pool_label) ? String(account.pool_label) : pool
+        if (!hasValue(account.pool_until_ms))
+            return name
+        var until = new Date(Number(account.pool_until_ms))
+        if (isNaN(until.getTime()))
+            return name
+        var format = until.getTime() - Date.now() > 24 * 3600 * 1000 ? "M/d hh:mm" : "hh:mm"
+        return qsTr("%1 · until %2").arg(name).arg(Qt.formatDateTime(until, format))
+    }
+
+    function assignPool(account, pool, untilReset) {
+        account = objectOrEmpty(account)
+        var payload = { "account": account.id, "pool": pool }
+        if (untilReset)
+            payload["until"] = "reset"
+        dispatchRequested("assign_pool_requested", JSON.stringify(payload))
     }
 
     function accountIsCurrent(account) {
@@ -303,6 +382,7 @@ Kirigami.ScrollablePage {
             "login": true,
             "add_account": true,
             "pause_account": true,
+            "assign_pool": true,
             "remove_account": true
         }
         return arrayOrEmpty(value).filter(function(receiptValue) {
@@ -325,6 +405,7 @@ Kirigami.ScrollablePage {
         case "login": return qsTr("Login")
         case "add_account": return qsTr("Add account")
         case "pause_account": return qsTr("Pause or resume")
+        case "assign_pool": return qsTr("Pool")
         case "remove_account": return qsTr("Remove account")
         default: return qsTr("Account operation")
         }
@@ -736,6 +817,67 @@ Kirigami.ScrollablePage {
                                             })
                                         )
                                     }
+                                    // .prd/28 scenario 13: Global or a key; the
+                                    // style draws the check on the current choice
+                                    // (no icon theme needed). A click toggles
+                                    // `checked` locally, so the handler rebinds it
+                                    // to state: the mark moves only when the
+                                    // daemon's next dashboard says so.
+                                    Menu {
+                                        id: poolMenu
+                                        objectName: "account-pool-menu"
+                                        title: qsTr("Pool")
+                                        enabled: !accountCard.busy
+
+                                        Instantiator {
+                                            model: usagePage.poolChoices(accountCard.account)
+                                            delegate: MenuItem {
+                                                id: poolItem
+                                                required property var modelData
+                                                text: modelData.title
+                                                checkable: true
+                                                checked: modelData.checked === true
+                                                enabled: modelData.enabled === true
+                                                onTriggered: {
+                                                    poolItem.checked = Qt.binding(function() {
+                                                        return poolItem.modelData.checked === true
+                                                    })
+                                                    usagePage.assignPool(
+                                                        accountCard.account, modelData.pool, false
+                                                    )
+                                                }
+                                            }
+                                            onObjectAdded: function(index, object) { poolMenu.insertItem(index, object) }
+                                            onObjectRemoved: function(index, object) { poolMenu.removeItem(object) }
+                                        }
+                                    }
+                                    Menu {
+                                        id: untilResetMenu
+                                        objectName: "account-pool-until-reset-menu"
+                                        title: qsTr("Until next reset")
+                                        enabled: !accountCard.busy && usagePage.poolKeys.length > 0
+
+                                        Instantiator {
+                                            model: usagePage.untilResetChoices(accountCard.account, true)
+                                            delegate: MenuItem {
+                                                id: untilResetItem
+                                                required property var modelData
+                                                text: modelData.title
+                                                checkable: true
+                                                checked: modelData.checked === true
+                                                onTriggered: {
+                                                    untilResetItem.checked = Qt.binding(function() {
+                                                        return untilResetItem.modelData.checked === true
+                                                    })
+                                                    usagePage.assignPool(
+                                                        accountCard.account, modelData.pool, true
+                                                    )
+                                                }
+                                            }
+                                            onObjectAdded: function(index, object) { untilResetMenu.insertItem(index, object) }
+                                            onObjectRemoved: function(index, object) { untilResetMenu.removeItem(object) }
+                                        }
+                                    }
                                     MenuSeparator {}
                                     MenuItem {
                                         text: qsTr("Remove…")
@@ -777,6 +919,21 @@ Kirigami.ScrollablePage {
                                 visible: accountCard.account.paused === true
                                 text: qsTr("Paused")
                                 font.bold: true
+                            }
+                            Label {
+                                objectName: "account-pool-label"
+                                visible: text !== ""
+                                text: usagePage.poolSummary(accountCard.account)
+                                textFormat: Text.PlainText
+                                color: IslandTheme.primaryText
+                                font.family: IslandTheme.monoFamily
+                                font.bold: true
+                                ToolTip.visible: poolLabelHover.hovered
+                                ToolTip.text: qsTr("Pool: %1").arg(text)
+
+                                HoverHandler {
+                                    id: poolLabelHover
+                                }
                             }
                             Label {
                                 text: accountCard.account.healthy === true

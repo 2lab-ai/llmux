@@ -101,7 +101,9 @@ struct LlmuxClient: Sendable {
         return req
     }
 
-    private func send(_ req: URLRequest) async throws -> Data {
+    /// `refusalReason` is set only for the pool write: its 400 carries the
+    /// daemon's reason, which the operator needs (see `refusalReason(from:)`).
+    private func send(_ req: URLRequest, refusalReason: Bool = false) async throws -> Data {
         let request: URLRequest
         if try isRemoteEndpoint() {
             request = req
@@ -112,6 +114,9 @@ struct LlmuxClient: Sendable {
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             if http.statusCode == 401 || http.statusCode == 403 {
                 await LocalControlAuth.shared.invalidate()
+            }
+            if refusalReason, http.statusCode == 400, let reason = Self.refusalReason(from: data) {
+                throw LlmuxError.refused(reason)
             }
             throw LlmuxError.http(http.statusCode, Self.errorMessage(from: data))
         }
@@ -174,6 +179,26 @@ struct LlmuxClient: Sendable {
         struct Ack: Decodable { let ok: Bool; let paused: Bool }
         let ack = try JSONDecoder().decode(Ack.self, from: data)
         guard ack.ok, ack.paused == paused else { throw LlmuxError.invalidResponse }
+    }
+
+    /// `POST /llmux/pools/assign` — move a subscription into `pool`
+    /// (`shared`, `key:<id>` or a named pool), optionally `until: "reset"`.
+    /// A refused write (400) throws `LlmuxError.refused` with the daemon's
+    /// reason; the Rust core sanitizes it before any receipt.
+    func assignPool(name: String, pool: String, until: String?) async throws {
+        var body: [String: Any] = ["account": name, "pool": pool]
+        if let until { body["until"] = until }
+        let data = try await send(
+            makeRequest("/llmux/pools/assign", method: "POST", json: body),
+            refusalReason: true
+        )
+        struct Ack: Decodable {
+            struct Entry: Decodable { let pool: String }
+            let ok: Bool
+            let entry: Entry
+        }
+        let ack = try JSONDecoder().decode(Ack.self, from: data)
+        guard ack.ok, ack.entry.pool == pool else { throw LlmuxError.invalidResponse }
     }
 
     /// `POST /llmux/settings` — flip the server-owned email-anonymous display
@@ -252,6 +277,20 @@ struct LlmuxClient: Sendable {
         return "request failed"
     }
 
+    /// The one exception to `errorMessage(from:)`: a refused pool write's
+    /// `{"error": {"message": …}}` (llmux `relay_error`), e.g. "less than an
+    /// hour" before the reset. It travels only as the operation-finished
+    /// message into Rust, which redacts secrets and replaces account ids.
+    static func refusalReason(from data: Data) -> String? {
+        struct Body: Decodable {
+            struct Detail: Decodable { let message: String }
+            let error: Detail
+        }
+        guard let body = try? JSONDecoder().decode(Body.self, from: data) else { return nil }
+        let reason = body.error.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        return reason.isEmpty ? nil : String(reason.prefix(512))
+    }
+
     private static func resolveEndpoint(host rawHost: String, port: Int) -> (url: String, error: LlmuxError?) {
         let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, (1...65_535).contains(port) else {
@@ -318,6 +357,8 @@ struct LlmuxClient: Sendable {
 
 enum LlmuxError: LocalizedError {
     case http(Int, String)
+    /// A pool write the daemon refused (400), with its reason.
+    case refused(String)
     case invalidEndpoint
     case insecureRemoteEndpoint
     case missingRemoteApiKey
@@ -326,6 +367,7 @@ enum LlmuxError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case let .http(code, _): return "HTTP \(code): request failed"
+        case let .refused(reason): return reason
         case .invalidEndpoint: return "Invalid llmux endpoint."
         case .insecureRemoteEndpoint:
             return "Remote llmux endpoints must use HTTPS. HTTP is allowed only for loopback."

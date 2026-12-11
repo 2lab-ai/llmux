@@ -691,9 +691,11 @@ impl Core {
                 "operation rejected: another operation is already in progress",
             );
         }
+        let kind = request.kind();
         let (account_raw_id, busy_action) = match &mut request {
             OperationRequest::AddAccount { name, .. } => (name.clone(), None),
-            OperationRequest::PauseAccount { account_id, .. } => {
+            OperationRequest::PauseAccount { account_id, .. }
+            | OperationRequest::AssignPool { account_id, .. } => {
                 let Some(raw_id) = self.account_raw_by_handle.get(account_id).cloned() else {
                     return self.reject_operation(
                         id,
@@ -705,7 +707,7 @@ impl Core {
                 };
                 safe_target = self.account_display_for_handle(account_id);
                 *account_id = raw_id.clone();
-                (Some(raw_id), Some("pause_account".to_string()))
+                (Some(raw_id), Some(kind.to_string()))
             }
             OperationRequest::RemoveAccount { account_id, .. } => {
                 let Some(raw_id) = self.account_raw_by_handle.get(account_id).cloned() else {
@@ -733,7 +735,7 @@ impl Core {
         });
         self.state.operation = Some(OperationState {
             id: id.clone(),
-            kind: request.kind().to_string(),
+            kind: kind.to_string(),
             target_display: safe_target,
             started_at_ms,
         });
@@ -778,6 +780,14 @@ impl Core {
                 handles.insert(raw_id.to_string(), self.private_account_target(raw_id));
                 safe_message = sanitize_account_text(&safe_message, true, &handles);
             }
+        } else if let Some(raw_id) = pending.account_raw_id.as_deref().filter(|raw_id| {
+            pending.operation == VerificationOperation::AssignPool && !raw_id.is_empty()
+        }) {
+            // A pool refusal is the one daemon body a receipt carries, and it
+            // can echo the account: name it as the receipt target does,
+            // whatever the display preference. Other operations' messages are
+            // the executor's own text and keep today's contract.
+            safe_message = safe_message.replace(raw_id, &display_receipt_target(raw_id));
         }
         self.append_receipt(VerificationReceipt {
             id: id.to_string(),
@@ -943,6 +953,7 @@ fn is_account_operation(operation: VerificationOperation) -> bool {
             | VerificationOperation::AddAccount
             | VerificationOperation::RemoveAccount
             | VerificationOperation::PauseAccount
+            | VerificationOperation::AssignPool
     )
 }
 
