@@ -803,14 +803,14 @@ CLI (works with `--remote` like `llmux key`):
 llmux pool assign alice@example.com key:z           # lend to the key named z (or key:<key id>)
 llmux pool assign alice@example.com key:z --until reset
 llmux pool assign alice@example.com global          # back to global use (alias of shared)
-llmux pool new lent --mode round-robin              # named pool; no --mode = global mode
+llmux pool new lent --mode round-robin              # named pool; no --mode = mode: follows scheduler
 llmux key pools z lent                              # z walks key:<z>, lent, shared
 llmux pool default lent                             # keys without their own order: lent, shared
 llmux pool list
 llmux pool rm lent
 ```
 
-`key:<name>` must match exactly one live key (an id always wins); `pool new` on an existing pool replaces its mode, and without `--mode` the pool follows the global mode again.
+`key:<name>` must match exactly one live key (an id always wins); `pool new` on an existing pool replaces its mode, and without `--mode` the pool follows the scheduler's mode again (`mode: follows scheduler`).
 
 TUI (local and `llmux dashboard` alike): in the account switcher (`s`), `d` on a row — or **Pool…** in a row's right-click menu — opens a card titled with that subscription — `Global`, every live (not revoked) key by name with its id beside it, then the named pools — its current pool marked `(current)` and under the cursor. `↑↓`/`j k`, `PgUp`/`PgDn` and `Home`/`End` move; `Enter` assigns the marked pool, `u` assigns it until the next reset (`until: "reset"`), `Esc` closes with no change, and other keys do nothing. It writes through the same assign as `POST /llmux/pools/assign` (in-process locally, over HTTP when attached); taken, the card closes and the row's `pool` column changes on the next refresh; refused, the daemon's reason shows on the status line and the card stays open. The subscription is pinned when the card opens, so rows reordering underneath cannot move another one.
 
@@ -819,14 +819,14 @@ HTTP (admin):
 | Endpoint | Body | `entry` in the `200 {ok: true, entry}` answer |
 |---|---|---|
 | `POST /llmux/pools/assign` | `{account, pool, until?}` — `pool` is `shared`, `key:<live key id>` or a named pool; `until` is `"reset"` or epoch seconds in the future, at most 30 days ahead, and is refused with `shared` | `{account, pool, until?, until_source?}`. `"reset"` is resolved at once to the account's weekly reset minus one hour when it has a 7-day reading (stored as `until` with `until_source: "reset"`); with no reading only `until_source: "reset"` is stored. `shared` removes the account's entry. From the end time the subscription is refused at once (`blocked: "loan ended"`); the next evaluation tick (at most a minute) removes its entry and adds it to `paused_accounts`, so it is back in `shared`, paused until resumed. A pending `until_source: "reset"` is resolved by that tick from the first 7-day reading whose reset is still ahead and stored; later readings never move it. A failed write is retried on the next tick, and the subscription stays refused meanwhile. |
-| `POST /llmux/pools` | `{name, mode?}` — kebab-case, at most 32 characters, not `shared`, `global` or `key:…`; `mode` is `default` or `round-robin`, absent = follow the global mode | `{name, mode, created}` |
+| `POST /llmux/pools` | `{name, mode?}` — kebab-case, at most 32 characters, not `shared`, `global` or `key:…`; `mode` is `default` or `round-robin`, absent = follow the scheduler's mode | `{name, mode, created}` |
 | `POST /llmux/pools/remove` | `{name}` — refused while an account is in the pool, a key's order lists it, or the default order lists it | `{name, removed: true}` |
 | `POST /llmux/pools/default` | `{pools: [...]}` — existing named pools; `[]` clears | `{default_pools}`, as stored: `shared` and repeats dropped |
 | `POST /llmux/keys/pools` | `{id, pools}` — a live (not revoked) key; existing named pools. `[]` = no extra pools; `null` or absent = remove the key's order so it follows the default order | `{id, pools}`, as stored (`[shared, lent]` → `[lent]`) |
 
 Reads:
 
-- `GET /llmux/status`, per account: `pool` (`shared`, `key:<id>` or a named pool), `pool_label` (`global`, the key's name — its id when the key is gone — or the pool's name) and `pool_until` (when the loan ends, epoch seconds; `null` without an end time). Top level: `current_by_lane` — every lane's current account, keyed `<group>/<pool>` (`"claude/shared"`, `"claude/key:k-1a2b3c4d"`); `current` and `current_by_group` stay the `shared` lane, the global current. `pools` — `shared`, every named pool, then each key pool with a member, as `{name, mode, members}` (`mode` `null` = the global mode); `default_pools`.
+- `GET /llmux/status`, per account: `pool` (`shared`, `key:<id>` or a named pool), `pool_label` (`global`, the key's name — its id when the key is gone — or the pool's name) and `pool_until` (when the loan ends, epoch seconds; `null` without an end time). Top level: `current_by_lane` — every lane's current account, keyed `<group>/<pool>` (`"claude/shared"`, `"claude/key:k-1a2b3c4d"`); `current` and `current_by_group` stay the `shared` lane, the global current. `pools` — `shared`, every named pool, then each key pool with a member, as `{name, mode, members}` (`mode` `null` = the scheduler's mode); `default_pools`.
 - `GET /llmux/dashboard` carries the same: `pool`, `pool_label`, `pool_until` on each account, `current_by_lane` and `pools` at the top level (each omitted by a daemon from before pools; a reader then takes every subscription as `shared`). Its `scheduler.next_in_line` names the next account of the `shared` lane only.
 - The `accounts` array of both documents lists the `shared` subscriptions in the usual selection order (current accounts first, then eligible by rank, then blocked), then one block per other pool with a member — per backend group, in pool order — each led by the account that pool's selector would serve now, in that pool's own mode (`round-robin` rotates in roster order). Without pools the order is exactly as before.
 - `GET /llmux/keys`: each key's `pools` — its extra pools in order, `[]` for none, `null` when it follows the default order.

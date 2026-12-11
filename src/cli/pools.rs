@@ -45,7 +45,7 @@ pub async fn run(args: PoolArgs, remote: Option<String>) -> Result<(), CliError>
                 "{} pool {} ({})",
                 if created { "created" } else { "updated" },
                 new.name,
-                mode.unwrap_or("global mode")
+                mode_label(mode)
             );
             Ok(())
         }
@@ -144,6 +144,15 @@ fn describe_assignment(entry: &serde_json::Value) -> String {
     format!("{account} → {pool}{until}")
 }
 
+/// A pool's selection mode as shown to the reader. A pool without its own
+/// mode follows the scheduler's; "global" is reserved for the shared pool.
+fn mode_label(mode: Option<&str>) -> String {
+    match mode {
+        Some(mode) => format!("mode: {mode}"),
+        None => "mode: follows scheduler".into(),
+    }
+}
+
 fn names(value: Option<&serde_json::Value>) -> Vec<String> {
     value
         .and_then(serde_json::Value::as_array)
@@ -199,9 +208,10 @@ pub(super) fn render_pool_list(
             let name = pool["name"].as_str().unwrap_or("?");
             let label = match name.strip_prefix(crate::scheduler::PoolId::KEY_PREFIX) {
                 Some(id) => format!("{name} ({})", key_name(id)),
+                None if name == crate::scheduler::PoolId::SHARED => format!("{name} (global)"),
                 None => name.to_string(),
             };
-            let mode = pool["mode"].as_str().unwrap_or("global").to_string();
+            let mode = mode_label(pool["mode"].as_str());
             let members = names(pool.get("members"));
             let members = if members.is_empty() {
                 "-".to_string()
@@ -409,11 +419,15 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 5, "{out}");
         assert!(
-            lines[0].starts_with("  shared") && lines[0].ends_with("a, b"),
+            lines[0].starts_with("  shared (global)  ") && lines[0].ends_with("a, b"),
             "{out}"
         );
+        // A pool without its own mode follows the scheduler's; "global" is
+        // only ever the shared pool, never a mode.
+        assert!(lines[0].contains("  mode: follows scheduler  "), "{out}");
+        assert!(!out.contains("global  "), "{out}");
         assert!(
-            lines[1].contains("round-robin") && lines[1].contains(" c "),
+            lines[1].contains("  mode: round-robin  ") && lines[1].contains(" c "),
             "{out}"
         );
         assert!(lines[1].ends_with("listed by: z, default order"), "{out}");
@@ -428,5 +442,12 @@ mod tests {
         assert_eq!(lines[4], "default order: lent, then shared");
 
         assert!(render_pool_list(&serde_json::json!({}), &keys_doc()).is_err());
+    }
+
+    /// `llmux pool new` confirms the mode in the same words as `pool list`.
+    #[test]
+    fn pool_mode_label_never_calls_a_mode_global() {
+        assert_eq!(mode_label(None), "mode: follows scheduler");
+        assert_eq!(mode_label(Some("round-robin")), "mode: round-robin");
     }
 }
