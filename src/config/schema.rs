@@ -242,10 +242,23 @@ pub struct AccountPool {
     /// When the loan ends, epoch seconds. `None` = no end time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<u64>,
-    /// Where `until` came from: `"reset"` while it is still to be resolved
-    /// from the account's weekly reset.
+    /// Where `until` came from: `"reset"` = the account's weekly reset minus
+    /// one hour. With no `until` yet, it is still to be resolved from a
+    /// reading ([`Self::awaits_reset_reading`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until_source: Option<String>,
+}
+
+impl AccountPool {
+    /// `until_source` of an end time taken from the account's weekly reset.
+    pub const UNTIL_SOURCE_RESET: &'static str = "reset";
+
+    /// Whether the loan ends at the account's weekly reset but that time is
+    /// still to be resolved from a reading: `until_source: "reset"` with no
+    /// `until`.
+    pub fn awaits_reset_reading(&self) -> bool {
+        self.until.is_none() && self.until_source.as_deref() == Some(Self::UNTIL_SOURCE_RESET)
+    }
 }
 
 /// Normalize one pool order (`key_pools` values, `default_pools`): drop

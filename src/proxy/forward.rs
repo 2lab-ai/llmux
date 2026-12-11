@@ -3991,6 +3991,7 @@ async fn persist_tokens(
     let expected_digest = expected.digest.clone();
     let result = tokio::task::spawn_blocking(move || {
         let mut refused = false;
+        let _config_write = crate::config::write_lock();
         let merged = crate::config::update_path(&path, |config| {
             refused = !config.update_oauth_tokens_if(
                 &ident,

@@ -4625,6 +4625,8 @@ impl App {
                         "grok change failed: persistence unavailable",
                     ));
                 }
+                // Held through the live apply below, like the daemon's writers.
+                let _config_write = crate::config::write_lock();
                 if let Some(path) = &state.config_path {
                     if let Err(err) = crate::config::update_path(path, |c| {
                         c.grok.reasoning_effort = effort.clone();
@@ -4691,6 +4693,8 @@ impl App {
                         "codex change failed: persistence unavailable",
                     ));
                 }
+                // Held through the live apply below, like the daemon's writers.
+                let _config_write = crate::config::write_lock();
                 if let Some(path) = &state.config_path {
                     if let Err(err) = crate::config::update_path(path, |c| {
                         c.codex.default_model = new.model.clone();

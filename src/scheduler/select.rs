@@ -68,6 +68,11 @@ pub enum IneligibleReason {
     /// resets after the cutoff, so its quota is saved for after it. As
     /// absolute as [`Self::Paused`] until the cutoff passes.
     Saved,
+    /// The account's loan to a key or named pool has ended
+    /// (`AccountSnapshot::lend_until` reached; `.prd/28` rule 5). As absolute
+    /// as [`Self::Paused`]: it holds from the end time until the evaluation
+    /// tick has returned the account to `shared` and paused it.
+    LendEnded,
     CoolingDown,
     SevenDayOverThreshold,
     UsageStale,
@@ -83,7 +88,8 @@ pub enum IneligibleReason {
 impl IneligibleReason {
     /// Whether the reason is a REAL failure — one that even a manual
     /// operator pin (issue #122) must respect: auth failure, operator
-    /// pause, an account-wide 429/park, a Fable-scoped 429/park. The
+    /// pause, save mode, an ended loan, an account-wide 429/park, a
+    /// Fable-scoped 429/park. The
     /// remaining reasons (ceiling thresholds, staleness, the preemptive
     /// Fable-weekly exclusion) are ADVISORY: an operator who manually
     /// switched just overrode them ("send it until it actually errors").
@@ -93,6 +99,7 @@ impl IneligibleReason {
             IneligibleReason::AuthUnhealthy
                 | IneligibleReason::Paused
                 | IneligibleReason::Saved
+                | IneligibleReason::LendEnded
                 | IneligibleReason::CoolingDown
                 | IneligibleReason::FableCoolingDown
         )
@@ -171,6 +178,11 @@ pub fn gate(
     if save_held(account, params, now) {
         return Some(IneligibleReason::Saved);
     }
+    // An ended loan is refused from its end time on, ahead of the advisory
+    // reasons, until the tick returns the account to `shared` paused.
+    if lend_ended(account, now) {
+        return Some(IneligibleReason::LendEnded);
+    }
     // A cooldown gates UNLESS we are in heuristic-degraded mode and this park
     // is a Heuristic one — a RetryAfter park is an explicit upstream
     // instruction and always gates.
@@ -232,6 +244,12 @@ pub fn gate_scoped(
         }
     }
     None
+}
+
+/// Whether the account's loan to a key or named pool has ended: its end time
+/// (`lend_until`) is set and `now` has reached it (`.prd/28` rule 5).
+pub fn lend_ended(account: &AccountSnapshot, now: SystemTime) -> bool {
+    account.lend_until.is_some_and(|until| now >= until)
 }
 
 /// Whether the account's plan carries a weekly quota window — every
@@ -558,10 +576,10 @@ pub fn pick_in(
     // scopes stay on the chosen account. Deliberately NOT the full gate —
     // thresholds, staleness and the preemptive Fable-weekly exclusion do
     // not break a pin ("send it until it actually errors"); only a REAL
-    // failure does: auth failure, operator pause, an account-wide cooldown
-    // (a recorded 429 also clears the pin outright), or — for the Fable
-    // lane — a Fable-scoped cooldown. A hard-blocked or lapsed pin falls
-    // through to normal selection.
+    // failure does: auth failure, operator pause, save mode, an ended loan,
+    // an account-wide cooldown (a recorded 429 also clears the pin
+    // outright), or — for the Fable lane — a Fable-scoped cooldown. A
+    // hard-blocked or lapsed pin falls through to normal selection.
     if let Some(pin) = snapshot.manual_pin_in(lane) {
         if pin.until > now {
             if let Some(acct) = snapshot
@@ -572,6 +590,7 @@ pub fn pick_in(
                 let hard_blocked = !acct.healthy
                     || acct.paused
                     || save_held(acct, params, now)
+                    || lend_ended(acct, now)
                     || acct.cooldown_until.is_some_and(|until| until > now)
                     || (scope == RequestScope::Fable && acct.fable_cooldown_active(now));
                 if !hard_blocked {
@@ -1225,6 +1244,7 @@ pub fn blocking_reason(
             }
         }
         IneligibleReason::Paused => "paused".to_string(),
+        IneligibleReason::LendEnded => "loan ended".to_string(),
         IneligibleReason::Saved => {
             match save_reset_at(account, now).and_then(|reset| reset.duration_since(now).ok()) {
                 Some(left) => format!("saved · 7d resets in {}", compact_duration(left)),
@@ -1794,6 +1814,80 @@ mod tests {
             pick(&all_held, &p, None, now()),
             Decision::Exhausted { .. }
         ));
+    }
+
+    // ---- loan end (`.prd/28` rule 5, trace T3) ----
+
+    /// An account lent to `key:k-1` whose loan ends at `until_secs`.
+    fn lent(id: &str, until_secs: u64) -> AccountSnapshot {
+        let mut a = account(id);
+        a.pool = PoolId::for_key("k-1");
+        a.lend_until = Some(at(until_secs));
+        a
+    }
+
+    /// From its end time on, a loan is refused in every mode, and the hard
+    /// reason wins over the advisory ones a lent account near its reset
+    /// usually also has (over its ceiling, stale usage): the lease fast path
+    /// and a pinned commit refuse only hard reasons.
+    #[test]
+    fn a_loan_is_refused_from_its_end_time_ahead_of_advisory_reasons() {
+        assert_eq!(
+            eligibility(&lent("l", NOW_SECS + 1), &params(), now(), false),
+            None,
+            "one second before the end"
+        );
+        for until in [NOW_SECS, NOW_SECS - HOUR] {
+            let ended = lent("l", until);
+            for (headers_only, degraded) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                assert_eq!(
+                    gate(&ended, &params(), now(), headers_only, degraded),
+                    Some(IneligibleReason::LendEnded),
+                    "until={until} headers_only={headers_only} degraded={degraded}"
+                );
+            }
+        }
+        let mut spent = lent("l", NOW_SECS - 1);
+        spent.seven_day = Some(window_fetched(0.995, HOUR, NOW_SECS - 2 * HOUR));
+        assert_eq!(
+            eligibility(&spent, &params(), now(), false),
+            Some(IneligibleReason::LendEnded)
+        );
+        assert!(IneligibleReason::LendEnded.hard_failure());
+        assert_eq!(
+            blocking_reason(&spent, IneligibleReason::LendEnded, &params(), now()),
+            "loan ended"
+        );
+    }
+
+    /// An ended loan breaks a live manual pin on its lane (scenario 6): the
+    /// lane moves to another member. Before the end the pin holds.
+    #[test]
+    fn an_ended_loan_breaks_a_manual_pin() {
+        let lane = Lane::new(Some(BackendGroup::Claude), PoolId::for_key("k-1"));
+        let mut snap = pool(
+            vec![lent("l", NOW_SECS + 1), lent("m", NOW_SECS + HOUR)],
+            None,
+        );
+        snap.current.insert(lane.slot(), id("l"));
+        snap.manual_pin.insert(
+            lane.slot(),
+            crate::scheduler::ManualPin {
+                account: id("l"),
+                until: at(NOW_SECS + 600),
+            },
+        );
+        assert_eq!(
+            pick_in(&snap, &params(), &lane, now(), RequestScope::NonFable),
+            Decision::Stay
+        );
+        snap.accounts[0].lend_until = Some(now());
+        assert_eq!(
+            pick_in(&snap, &params(), &lane, now(), RequestScope::NonFable),
+            Decision::Switch { to: id("m") }
+        );
     }
 
     /// Build a snapshot whose legacy current slot is `current` (the

@@ -21,7 +21,7 @@ pub const MAX_LEND_AHEAD_SECS: u64 = 30 * 86_400;
 pub const RESET_LEAD_SECS: u64 = 3_600;
 
 /// `until_source` of an end time taken from the account's weekly reset.
-pub const UNTIL_SOURCE_RESET: &str = "reset";
+pub const UNTIL_SOURCE_RESET: &str = AccountPool::UNTIL_SOURCE_RESET;
 
 /// Name the CLI accepts as an alias of `shared`; never a named pool, so the
 /// alias can not hide one.
@@ -356,6 +356,67 @@ pub fn release_key(config: &mut Config, id: &str) -> Vec<String> {
         .account_pools
         .retain(|_, entry| entry.pool != dedicated);
     returned
+}
+
+/// What one loan tick wrote (`.prd/28` rule 5, trace T3).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LoansSettled {
+    /// `(account, until)`: a pending `until: "reset"` resolved and stored.
+    pub resolved: Vec<(String, u64)>,
+    /// `(account, pool)`: a loan whose end time had passed, returned to
+    /// `shared` and paused.
+    pub ended: Vec<(String, String)>,
+}
+
+/// The loan tick's config edit, against a fresh read (`.prd/28` rule 5,
+/// trace T3). The live state chose the candidates; each is re-checked here,
+/// so an entry the operator changed in between is left alone.
+///
+/// - `resets`: `(account, weekly reset)` for loans whose end waits on the
+///   reset reading. An entry that still waits on it gets
+///   `until = reset − RESET_LEAD_SECS`, once; an entry that already has an
+///   `until` is never moved.
+/// - `due`: accounts whose loan's end time has passed. Each one, and each
+///   loan just resolved to a time already past, whose stored `until` is at
+///   or before `now` loses its entry (back to `shared`) and is paused.
+pub fn settle_loans(
+    config: &mut Config,
+    resets: &[(String, u64)],
+    due: &[String],
+    now: u64,
+) -> LoansSettled {
+    let mut settled = LoansSettled::default();
+    for (account, reset) in resets {
+        if let Some(entry) = config
+            .account_pools
+            .get_mut(account)
+            .filter(|entry| entry.awaits_reset_reading())
+        {
+            let until = reset.saturating_sub(RESET_LEAD_SECS);
+            entry.until = Some(until);
+            settled.resolved.push((account.clone(), until));
+        }
+    }
+    let candidates: Vec<String> = due
+        .iter()
+        .chain(settled.resolved.iter().map(|(account, _)| account))
+        .cloned()
+        .collect();
+    for account in candidates {
+        let ended = config
+            .account_pools
+            .get(&account)
+            .and_then(|entry| entry.until)
+            .is_some_and(|until| until <= now);
+        if !ended || !config.accounts.iter().any(|a| a.name == account) {
+            continue;
+        }
+        if let Some(entry) = config.account_pools.remove(&account) {
+            config.paused_accounts.insert(account.clone());
+            settled.ended.push((account, entry.pool));
+        }
+    }
+    settled
 }
 
 #[cfg(test)]
@@ -704,5 +765,76 @@ mod tests {
         assert!(!config.key_pools.contains_key("k-1"));
         assert!(!config.account_pools.contains_key("a"));
         assert_eq!(config.account_pools["b"].pool, "lent", "other pools stay");
+    }
+
+    // ---- loan tick (`.prd/28` rule 5, trace T3) ----
+
+    fn lend(config: &mut Config, account: &str, until: Option<u64>, source: Option<&str>) {
+        config.account_pools.insert(
+            account.into(),
+            AccountPool {
+                pool: "key:k-1".into(),
+                until,
+                until_source: source.map(str::to_string),
+            },
+        );
+    }
+
+    /// A pending `until: "reset"` is resolved once from the reset; a later
+    /// reset, and an entry that already has an `until`, never move it.
+    #[test]
+    fn settle_loans_resolves_a_pending_reset_once() {
+        let mut config = config();
+        lend(&mut config, "a", None, Some("reset"));
+        lend(&mut config, "b", Some(NOW + 600), Some("reset"));
+        let reset = NOW + 10 * 3_600;
+        let resets = vec![("a".to_string(), reset), ("b".to_string(), reset)];
+        let done = settle_loans(&mut config, &resets, &[], NOW);
+        assert_eq!(done.resolved, vec![("a".to_string(), reset - 3_600)]);
+        assert!(done.ended.is_empty());
+        assert_eq!(config.account_pools["a"].until, Some(reset - 3_600));
+        assert_eq!(config.account_pools["b"].until, Some(NOW + 600));
+        let next_week = vec![("a".to_string(), reset + 7 * 86_400)];
+        assert_eq!(
+            settle_loans(&mut config, &next_week, &[], NOW),
+            LoansSettled::default()
+        );
+        assert_eq!(config.account_pools["a"].until, Some(reset - 3_600));
+    }
+
+    /// A loan whose stored end has passed returns to `shared` paused; one the
+    /// operator moved later in between, or already returned, is left alone.
+    #[test]
+    fn settle_loans_ends_only_loans_still_due_on_disk() {
+        let mut config = config();
+        lend(&mut config, "a", Some(NOW), None);
+        lend(&mut config, "b", Some(NOW + 1), None);
+        let due = names(&["a", "b", "gone"]);
+        let done = settle_loans(&mut config, &[], &due, NOW);
+        assert_eq!(done.ended, vec![("a".to_string(), "key:k-1".to_string())]);
+        assert!(!config.account_pools.contains_key("a"));
+        assert!(config.paused_accounts.contains("a"));
+        assert_eq!(config.account_pools["b"].until, Some(NOW + 1));
+        assert!(!config.paused_accounts.contains("b"));
+        assert!(!config.paused_accounts.contains("gone"));
+        assert_eq!(
+            settle_loans(&mut config, &[], &due, NOW),
+            LoansSettled::default()
+        );
+    }
+
+    /// A first reading less than an hour before the reset resolves to a time
+    /// already past (rule 5 resolves the reset as it is), and the loan ends
+    /// in the same write.
+    #[test]
+    fn settle_loans_ends_a_loan_resolved_into_the_past_at_once() {
+        let mut config = config();
+        lend(&mut config, "a", None, Some("reset"));
+        let resets = vec![("a".to_string(), NOW + 600)];
+        let done = settle_loans(&mut config, &resets, &[], NOW);
+        assert_eq!(done.resolved, vec![("a".to_string(), NOW + 600 - 3_600)]);
+        assert_eq!(done.ended, vec![("a".to_string(), "key:k-1".to_string())]);
+        assert!(!config.account_pools.contains_key("a"));
+        assert!(config.paused_accounts.contains("a"));
     }
 }

@@ -405,7 +405,24 @@ where
     update_path(&config_path()?, mutate)
 }
 
-/// [`update`] against an explicit path.
+/// The daemon's one config-write lock. Every in-process read-merge-write
+/// (HTTP handlers, the local TUI, background tasks such as the loan tick and
+/// token persists) holds it from the read through the save and the live apply
+/// that follows, so no writer saves over a change another one made in
+/// between. Never hold it across an `.await` that waits on the network.
+static CONFIG_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take [`CONFIG_WRITE`]. A poisoned lock is taken anyway: it guards no data,
+/// only the order of writes.
+pub fn write_lock() -> std::sync::MutexGuard<'static, ()> {
+    CONFIG_WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// [`update`] against an explicit path. Daemon callers hold [`write_lock`];
+/// a write from another process (the CLI) is not covered — there is no
+/// cross-process lock.
 pub fn update_path<F>(path: &Path, mutate: F) -> Result<Config, ConfigError>
 where
     F: FnOnce(&mut Config),

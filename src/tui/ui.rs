@@ -6554,8 +6554,11 @@ impl CompactKind {
             Some(IneligibleReason::CoolingDown | IneligibleReason::FableCoolingDown) => {
                 CompactKind::Cooling
             }
-            // Save mode holds like a pause (its word says `saved`).
-            Some(IneligibleReason::Paused | IneligibleReason::Saved) => CompactKind::Paused,
+            // Save mode and an ended loan hold like a pause (their words say
+            // `saved` / `loan ended`).
+            Some(
+                IneligibleReason::Paused | IneligibleReason::Saved | IneligibleReason::LendEnded,
+            ) => CompactKind::Paused,
             Some(IneligibleReason::UsageStale) => CompactKind::Stale,
         }
     }
@@ -6626,6 +6629,7 @@ fn compact_word(
             None => "cooling".into(),
         },
         (CompactKind::Paused, Some(IneligibleReason::Saved)) => "saved".into(),
+        (CompactKind::Paused, Some(IneligibleReason::LendEnded)) => "loan ended".into(),
         (kind, _) => kind.word().into(),
     }
 }
@@ -7471,7 +7475,9 @@ fn status_span(
             None,
             Style::new().fg(THEME.fail).add_modifier(Modifier::BOLD),
         ),
-        IneligibleReason::Paused | IneligibleReason::Saved => (None, Style::new().fg(THEME.wait)),
+        IneligibleReason::Paused | IneligibleReason::Saved | IneligibleReason::LendEnded => {
+            (None, Style::new().fg(THEME.wait))
+        }
         IneligibleReason::SevenDayOverThreshold => (
             Some(SpinnerKind::Breathe.glyph(frame)),
             Style::new().fg(THEME.crit),
@@ -7999,11 +8005,12 @@ const BOUND_SPANS: [Duration; 3] = [
 /// The statuses the detail line can show: eligible, or one of the reasons
 /// `select::eligibility` returns (select.rs `gate`, 147-193 at 7fddcc2 —
 /// the Fable reasons are scope-gated out of it).
-const DETAIL_GATES: [Option<IneligibleReason>; 7] = [
+const DETAIL_GATES: [Option<IneligibleReason>; 8] = [
     None,
     Some(IneligibleReason::AuthUnhealthy),
     Some(IneligibleReason::Paused),
     Some(IneligibleReason::Saved),
+    Some(IneligibleReason::LendEnded),
     Some(IneligibleReason::CoolingDown),
     Some(IneligibleReason::SevenDayOverThreshold),
     Some(IneligibleReason::UsageStale),
@@ -26058,6 +26065,23 @@ mod tests {
     }
 
     // --- compact account list (twolab-tui agent_list) ----------------------
+
+    /// An ended loan (`.prd/28` scenario 6) sits with the paused accounts,
+    /// is not urgent, and says `loan ended` in the compact list — its own
+    /// word, not the pause's.
+    #[test]
+    fn an_ended_loan_reads_loan_ended_in_the_compact_list() {
+        let (view, _) = live_view();
+        let now = SystemTime::now();
+        let mut account = view.snapshot.accounts[0].clone();
+        account.pool = crate::scheduler::PoolId::for_key("k-1");
+        account.lend_until = Some(now);
+        let gate = Some(IneligibleReason::LendEnded);
+        let kind = CompactKind::of(gate, false);
+        assert_eq!(kind, CompactKind::Paused);
+        assert_eq!(compact_word(&account, gate, kind, now), "loan ended");
+        assert!(!crate::tui::triage::urgent(&account, gate));
+    }
 
     /// [`live_view`] with the fold off and an account in every state the
     /// compact list tells apart: #1 failed auth (401), #8 cooling for 45m,

@@ -555,9 +555,10 @@ pub struct AppState {
     /// tenant's pool order, read from here and never from the boot-time
     /// `config` snapshot. Swapped by [`Self::apply_pool_config`].
     pub pool_routing: Arc<PoolRoutingLive>,
-    /// Serializes client-key mutations end-to-end (read-merge-write on disk +
-    /// registry swap) so concurrent admin calls can't lose updates.
-    key_mutation: Arc<Mutex<()>>,
+    /// Accounts whose loan end could not be written because config
+    /// persistence is disabled, already warned about: the loan tick says so
+    /// once per account, not every tick ([`Self::settle_loans`]).
+    loan_end_unwritable_warned: Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// Graceful-shutdown trigger fired by `POST /llmux/shutdown`.
     pub shutdown: Arc<tokio::sync::Notify>,
     /// GUI-initiated OAuth login registry (FR4, `.prd/11-llmux-islands-spec.md`):
@@ -695,7 +696,7 @@ impl AppState {
             event_banners: Arc::new(RwLock::new(config.events.clone())),
             keys: Arc::new(crate::proxy::keys::KeyRegistry::from_config(&config)),
             pool_routing: Arc::new(PoolRoutingLive::from_config(&config)),
-            key_mutation: Arc::new(Mutex::new(())),
+            loan_end_unwritable_warned: Arc::default(),
             config,
             events: Some(events_tx),
             hub: Arc::new(DashboardHub::default()),
@@ -755,10 +756,7 @@ impl AppState {
         };
         // Persist and publish as one step: two concurrent calls must not leave
         // the file holding one cutoff and the live scheduler the other.
-        static SAVE_MODE_WRITE: Mutex<()> = Mutex::new(());
-        let _serialized = SAVE_MODE_WRITE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _config_write = crate::config::write_lock();
         crate::config::update_path(path, |c| c.scheduler.save_until = until)?;
         self.settings_live
             .save_until
@@ -784,6 +782,7 @@ impl AppState {
         let Some(path) = &self.config_path else {
             return Err(crate::config::ConfigError::PersistenceUnavailable);
         };
+        let _config_write = crate::config::write_lock();
         crate::config::update_path(path, |c| c.scheduler.mode = mode)?;
         self.round_robin.store(
             mode == crate::config::SchedulerMode::RoundRobin,
@@ -891,6 +890,7 @@ impl AppState {
         };
         let mut resolved = String::new();
         let mut outcome = crate::config::Upsert::Added;
+        let _config_write = crate::config::write_lock();
         let merged = crate::config::update_path(path, |c| {
             resolved = match name {
                 Some(n) => n.to_string(),
@@ -935,6 +935,7 @@ impl AppState {
             return Err(crate::config::ConfigError::NoConfigDir);
         };
         let mut known = false;
+        let _config_write = crate::config::write_lock();
         let merged = crate::config::update_path(path, |c| {
             known = c.accounts.iter().any(|a| a.name == name);
             if known {
@@ -956,8 +957,9 @@ impl AppState {
     /// `mutate`, and only if it succeeds write the file back and swap the
     /// live registry snapshot (persist-then-swap; multi-tenant #22 MUST-FIX
     /// 1). A domain error aborts BEFORE the write, so the file really is
-    /// untouched on failure. The whole sequence runs under the key-mutation
-    /// lock so concurrent admin calls can't lose updates.
+    /// untouched on failure. The whole sequence runs under the config-write
+    /// lock ([`crate::config::write_lock`]) so concurrent writers can't lose
+    /// updates.
     ///
     /// Pool membership is re-applied after the swap (`.prd/28` rule 6): a
     /// revoked key's dedicated subscriptions return to `shared`, a suspended
@@ -971,7 +973,7 @@ impl AppState {
                 crate::config::ConfigError::NoConfigDir,
             ));
         };
-        let _guard = self.key_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let _config_write = crate::config::write_lock();
         let mut config = crate::config::load_path(path).map_err(KeyAdminError::Config)?;
         let value = mutate(&mut config)?;
         crate::config::save_path(path, &config).map_err(KeyAdminError::Config)?;
@@ -1151,6 +1153,7 @@ impl AppState {
             return Err(crate::config::ConfigError::NoConfigDir);
         };
         let mut known = false;
+        let _config_write = crate::config::write_lock();
         let merged = crate::config::update_path(path, |c| {
             known = c.accounts.iter().any(|a| a.name == name);
             if known {
@@ -1179,18 +1182,142 @@ impl AppState {
         &self,
         mutate: impl FnOnce(&mut Config) -> Result<T, PoolAdminError>,
     ) -> Result<T, PoolAdminError> {
+        self.write_pool_config(false, mutate)
+    }
+
+    /// [`Self::mutate_pool_config`]; with `pauses` the written pause set
+    /// (`paused_accounts`) is applied live too, BEFORE membership: the two
+    /// applies take the pool lock separately, and an account that leaves a
+    /// pool paused must never be `shared` and unpaused in between.
+    fn write_pool_config<T>(
+        &self,
+        pauses: bool,
+        mutate: impl FnOnce(&mut Config) -> Result<T, PoolAdminError>,
+    ) -> Result<T, PoolAdminError> {
         let Some(path) = &self.config_path else {
             return Err(PoolAdminError::Config(
                 crate::config::ConfigError::NoConfigDir,
             ));
         };
-        let _guard = self.key_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let _config_write = crate::config::write_lock();
         let mut config = crate::config::load_path(path).map_err(PoolAdminError::Config)?;
         let value = mutate(&mut config)?;
         crate::config::save_path(path, &config).map_err(PoolAdminError::Config)?;
+        if pauses {
+            self.pool.apply_paused(&config.paused_accounts);
+        }
         self.apply_pool_config(&config);
         self.evaluate_lanes(&self.select_params(), SystemTime::now());
         Ok(value)
+    }
+
+    /// The loan tick (`.prd/28` rule 5, trace T3), run on every evaluation
+    /// tick before the lanes are re-evaluated. It reads live state only, and
+    /// writes the config only when a loan needs it — both in one
+    /// read-merge-write ([`pool_admin::settle_loans`]):
+    ///
+    /// - a loan whose end waits on the weekly reset, once its account has a
+    ///   7d reading with a reset ahead of `now`, is resolved to that reset
+    ///   minus 1 h and stored; later readings never move it;
+    /// - a loan whose end time has passed
+    ///   ([`crate::scheduler::select::lend_ended`]) loses its
+    ///   `account_pools` entry (back to `shared`) and the account is paused,
+    ///   then both are applied live and the lanes re-evaluated.
+    ///
+    /// A failed write is warned about and retried on the next tick. Until it
+    /// lands the live end time stays set, so the `LendEnded` gate keeps the
+    /// account out of use.
+    pub fn settle_loans(&self, now: SystemTime) {
+        self.settle_loans_with(now, || {});
+    }
+
+    /// [`Self::settle_loans`], running `between` inside the write, after the
+    /// config is read and before it is edited and saved: the interleave
+    /// point of the write-race test.
+    fn settle_loans_with(&self, now: SystemTime, between: impl FnOnce()) {
+        let resets: Vec<(String, u64)> = self
+            .pool
+            .pending_reset_loans(now)
+            .into_iter()
+            .map(|(account, resets_at)| (account.0, epoch_secs(resets_at)))
+            .collect();
+        let due: Vec<String> = self
+            .pool
+            .snapshot()
+            .accounts
+            .iter()
+            .filter(|account| crate::scheduler::select::lend_ended(account, now))
+            .map(|account| account.id.0.clone())
+            .collect();
+        if resets.is_empty() && due.is_empty() {
+            return;
+        }
+        let settled = match self.write_pool_config(true, |config| {
+            between();
+            Ok(pool_admin::settle_loans(
+                config,
+                &resets,
+                &due,
+                epoch_secs(now),
+            ))
+        }) {
+            Ok(settled) => settled,
+            Err(PoolAdminError::Config(crate::config::ConfigError::NoConfigDir)) => {
+                // Persistence is off for good: warn once per account, not
+                // every tick. The account stays refused (`LendEnded`).
+                let accounts: std::collections::BTreeSet<String> = due
+                    .iter()
+                    .cloned()
+                    .chain(resets.iter().map(|(account, _)| account.clone()))
+                    .collect();
+                let fresh: Vec<String> = {
+                    let mut warned = self
+                        .loan_end_unwritable_warned
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    warned.retain(|account| accounts.contains(account));
+                    accounts
+                        .into_iter()
+                        .filter(|account| warned.insert(account.clone()))
+                        .collect()
+                };
+                if !fresh.is_empty() {
+                    tracing::warn!(
+                        accounts = %fresh.join(","),
+                        "pool loan end not written: config persistence is disabled; the subscription stays refused"
+                    );
+                }
+                return;
+            }
+            Err(err) => {
+                let error = match err {
+                    PoolAdminError::Invalid(reason) => reason,
+                    PoolAdminError::Config(err) => err.to_string(),
+                };
+                tracing::warn!(
+                    %error,
+                    due = %due.join(","),
+                    "pool loan end not written; retrying on the next tick"
+                );
+                return;
+            }
+        };
+        for (account, until) in &settled.resolved {
+            tracing::info!(%account, until, "pool lend end resolved");
+        }
+        if settled.ended.is_empty() {
+            return;
+        }
+        let names = key_names(&self.keys.list());
+        for (account, pool) in &settled.ended {
+            tracing::info!(%account, %pool, "pool lend ended");
+            let label = PoolId(pool.clone()).label(|id| names.get(id).map(String::as_str));
+            self.hub.push_note(
+                format!("loan ended: {account} left {label}; paused, back in global"),
+                false,
+                now,
+            );
+        }
     }
 
     /// Move `account` into `pool` (`shared`, `key:<live key id>` or a named
@@ -1319,6 +1446,7 @@ impl AppState {
         let Some(path) = &self.config_path else {
             return Err(crate::config::ConfigError::NoConfigDir);
         };
+        let _config_write = crate::config::write_lock();
         let merged = crate::config::update_path(path, |c| mutate(&mut c.events))?;
         *self
             .event_banners
@@ -1333,6 +1461,7 @@ impl AppState {
             return Err(crate::config::ConfigError::NoConfigDir);
         };
         let mut removed = false;
+        let _config_write = crate::config::write_lock();
         let merged = crate::config::update_path(path, |c| {
             removed = c.remove_account(name);
         })?;
@@ -1386,6 +1515,7 @@ impl AppState {
         let kind = account.credential.kind();
         let mut outcome = crate::config::Upsert::Added;
         let mut name = account.name.clone();
+        let _config_write = crate::config::write_lock();
         let merged = crate::config::update_path(path, |c| {
             let mut account = account.clone();
             if let AccountCredential::OpenRouter { api_key, label } = &account.credential {
@@ -1711,6 +1841,9 @@ pub async fn serve(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
+            // Loan ends first (`.prd/28` trace T3): an ended loan leaves its
+            // lane before the lanes below are re-evaluated.
+            tick_state.settle_loans(SystemTime::now());
             let params = tick_state.select_params();
             for lane in eval_lanes(&tick_pool, tick_routing_enabled) {
                 let non_fable = crate::scheduler::select::RequestScope::NonFable;
@@ -3553,6 +3686,7 @@ async fn codex_config_endpoint(
             "config write failed: no config path — persistence unavailable",
         );
     };
+    let _config_write = crate::config::write_lock();
     if let Err(err) = crate::config::update_path(path, |c| {
         c.codex.default_model = shape.model.clone();
         c.codex.fast = shape.fast;
@@ -3622,6 +3756,7 @@ async fn grok_config_endpoint(
             "config write failed: no config path — persistence unavailable",
         );
     };
+    let _config_write = crate::config::write_lock();
     if let Err(err) = crate::config::update_path(path, |c| {
         c.grok.default_model = shape.model.clone();
         c.grok.reasoning_effort = shape.effort.clone();
@@ -3826,6 +3961,8 @@ pub fn apply_settings(
     // A persistent editor must not pretend: with no config path there is
     // nothing to write, and flipping holders anyway would silently diverge
     // runtime from disk (review MUST-FIX 4).
+    // Held through the live flips below: persist and publish as one step.
+    let _config_write = crate::config::write_lock();
     if state.config_path.is_none() {
         return Err("config write failed: no config path — persistence unavailable".into());
     }
@@ -8804,6 +8941,348 @@ mod tests {
                 PoolId("listed".into()),
                 PoolId::shared()
             ]
+        );
+    }
+
+    // ---- loan end (`.prd/28` rule 5, scenario 6, trace T3) ----
+
+    /// Lend `a` to `key:k-1` on disk with `until` / `until_source`, and apply
+    /// it live as a reload does.
+    fn lend_a(state: &AppState, path: &std::path::Path, until: Option<u64>, source: Option<&str>) {
+        crate::config::update_path(path, |c| {
+            c.account_pools.insert(
+                "a".into(),
+                crate::config::AccountPool {
+                    pool: "key:k-1".into(),
+                    until,
+                    until_source: source.map(str::to_string),
+                },
+            );
+        })
+        .expect("lend a");
+        state.apply_roster(&crate::config::load_path(path).expect("load"));
+    }
+
+    fn account_snapshot(state: &AppState, name: &str) -> crate::scheduler::AccountSnapshot {
+        state
+            .pool
+            .snapshot()
+            .accounts
+            .into_iter()
+            .find(|a| a.id.0 == name)
+            .expect("account exists")
+    }
+
+    fn gate_of(
+        state: &AppState,
+        name: &str,
+        now: SystemTime,
+    ) -> Option<crate::scheduler::select::IneligibleReason> {
+        crate::scheduler::select::eligibility(
+            &account_snapshot(state, name),
+            &state.select_params(),
+            now,
+            false,
+        )
+    }
+
+    /// Record a 7d reading for `name`, fetched at `fetched`.
+    fn weekly_reading(state: &AppState, name: &str, resets_at: SystemTime, fetched: SystemTime) {
+        state.pool.record_headers(
+            &AccountId(name.into()),
+            &ParsedRateLimitHeaders {
+                seven_day: Some(WindowReading {
+                    utilization: 0.2,
+                    resets_at,
+                }),
+                ..Default::default()
+            },
+            fetched,
+        );
+    }
+
+    fn loan_notes(state: &AppState) -> Vec<String> {
+        state
+            .hub
+            .view(SystemTime::now())
+            .completed
+            .iter()
+            .filter_map(|entry| match &entry.body {
+                crate::tui::activity::CompletedBody::Note { text, .. }
+                    if text.contains("loan ended") =>
+                {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A fresh daemon on the config at `path` (a restart).
+    fn restart(path: &std::path::Path) -> AppState {
+        let config = crate::config::load_path(path).expect("load");
+        let pool = AccountPool::new(&config.accounts);
+        let mut state = AppState::new(config, pool, None, None).expect("state");
+        state.config_path = Some(path.to_path_buf());
+        state
+    }
+
+    /// Scenario 6: a loan whose end time has passed is refused at once
+    /// (`LendEnded`, on the status too); the tick returns it to `shared`
+    /// paused in one config write, a manual switch to it is then refused as
+    /// paused, and the dashboard notes it. A tick with nothing due writes
+    /// nothing.
+    #[tokio::test]
+    async fn an_ended_loan_is_refused_then_returned_to_shared_paused() {
+        use crate::scheduler::select::{IneligibleReason, RequestScope};
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let (state, _) = pool_write_state(&path);
+        let now = SystemTime::now();
+        lend_a(&state, &path, Some(epoch_secs(now) - 60), None);
+        let lane = Lane::new(
+            Some(crate::routing::BackendGroup::Claude),
+            PoolId::for_key("k-1"),
+        );
+        assert_eq!(pool_of(&state, "a"), PoolId::for_key("k-1"));
+        assert_eq!(gate_of(&state, "a", now), Some(IneligibleReason::LendEnded));
+        assert!(state
+            .pool
+            .lease_in(&lane, &state.select_params(), RequestScope::NonFable)
+            .is_err());
+        let doc = response_json(status(State(state.clone())).await).await;
+        let row = doc["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .find(|a| a["name"] == "a")
+            .cloned()
+            .expect("a");
+        assert_eq!(row["blocked"], "loan ended");
+
+        state.settle_loans(now);
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert!(!on_disk.account_pools.contains_key("a"));
+        assert!(on_disk.paused_accounts.contains("a"));
+        assert_eq!(on_disk.account_pools["b"].pool, "busy", "other loans stay");
+        assert_eq!(pool_of(&state, "a"), PoolId::shared());
+        let a = account_snapshot(&state, "a");
+        assert!(a.paused);
+        assert_eq!(a.lend_until, None);
+        assert_eq!(gate_of(&state, "a", now), Some(IneligibleReason::Paused));
+        assert_eq!(
+            state
+                .pool
+                .switch_to(&AccountId("a".into()), &state.select_params(), now),
+            Err(crate::scheduler::SwitchError::TargetIneligible {
+                account: AccountId("a".into()),
+                reason: IneligibleReason::Paused,
+            })
+        );
+        assert_eq!(loan_notes(&state).len(), 1, "{:?}", loan_notes(&state));
+
+        let written = std::fs::read(&path).expect("read");
+        state.settle_loans(SystemTime::now());
+        assert_eq!(std::fs::read(&path).expect("read"), written);
+        assert_eq!(loan_notes(&state).len(), 1);
+    }
+
+    /// Scenario 6, a restart after the weekly reset: the config holds the
+    /// absolute end resolved before it, and a fresh reading reports the NEXT
+    /// weekly reset. The stored end does not move, and the loan ends at it.
+    #[tokio::test]
+    async fn a_restart_after_the_reset_does_not_extend_a_resolved_loan() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        drop(pool_write_state(&path));
+        let now = SystemTime::now();
+        let until = epoch_secs(now) + 120;
+        crate::config::update_path(&path, |c| {
+            c.account_pools.insert(
+                "a".into(),
+                crate::config::AccountPool {
+                    pool: "key:k-1".into(),
+                    until: Some(until),
+                    until_source: Some("reset".into()),
+                },
+            );
+        })
+        .expect("resolved before the restart");
+        let state = restart(&path);
+        weekly_reading(&state, "a", now + Duration::from_secs(7 * 86_400), now);
+
+        let written = std::fs::read(&path).expect("read");
+        state.settle_loans(now);
+        assert_eq!(std::fs::read(&path).expect("read"), written, "no write");
+        let at_until = SystemTime::UNIX_EPOCH + Duration::from_secs(until);
+        assert_eq!(account_snapshot(&state, "a").lend_until, Some(at_until));
+        state.settle_loans(at_until - Duration::from_secs(1));
+        assert_eq!(pool_of(&state, "a"), PoolId::for_key("k-1"));
+
+        state.settle_loans(at_until);
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert!(!on_disk.account_pools.contains_key("a"));
+        assert!(on_disk.paused_accounts.contains("a"));
+        assert_eq!(pool_of(&state, "a"), PoolId::shared());
+        assert!(account_snapshot(&state, "a").paused);
+    }
+
+    /// `until: "reset"` stored with no reading: a reading whose reset has
+    /// come does not resolve it; the first reading with a reset ahead
+    /// resolves it once (reset − 1 h) and stores it; a later reading never
+    /// moves it.
+    #[tokio::test]
+    async fn a_pending_reset_end_resolves_once_from_a_reading_ahead() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let (state, _) = pool_write_state(&path);
+        lend_a(&state, &path, None, Some("reset"));
+        let now = SystemTime::now();
+        let resets_at = now + Duration::from_secs(10 * 3_600);
+        weekly_reading(&state, "a", resets_at, now);
+
+        let written = std::fs::read(&path).expect("read");
+        state.settle_loans(resets_at);
+        assert_eq!(
+            std::fs::read(&path).expect("read"),
+            written,
+            "an expired reading resolves nothing"
+        );
+        assert_eq!(account_snapshot(&state, "a").lend_until, None);
+
+        state.settle_loans(now);
+        let until = epoch_secs(resets_at) - 3_600;
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert_eq!(on_disk.account_pools["a"].until, Some(until));
+        assert_eq!(
+            on_disk.account_pools["a"].until_source.as_deref(),
+            Some("reset")
+        );
+        assert_eq!(
+            account_snapshot(&state, "a").lend_until,
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(until))
+        );
+        assert_eq!(pool_of(&state, "a"), PoolId::for_key("k-1"), "still lent");
+
+        let next_week = resets_at + Duration::from_secs(7 * 86_400);
+        weekly_reading(&state, "a", next_week, now + Duration::from_secs(1));
+        let written = std::fs::read(&path).expect("read");
+        state.settle_loans(now + Duration::from_secs(2));
+        assert_eq!(std::fs::read(&path).expect("read"), written);
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert_eq!(on_disk.account_pools["a"].until, Some(until));
+    }
+
+    /// A failed loan-end write changes nothing: the account stays in its
+    /// key's pool, refused (`LendEnded`), with no note; the next tick
+    /// retries and ends the loan.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_loan_end_write_keeps_the_loan_refused_and_retries() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let (state, _) = pool_write_state(&path);
+        let now = SystemTime::now();
+        lend_a(&state, &path, Some(epoch_secs(now) - 60), None);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555))
+            .expect("chmod");
+        if std::fs::write(dir.path().join("probe"), b"").is_ok() {
+            // A superuser ignores the mode; the write cannot be made to fail.
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+                .expect("chmod back");
+            return;
+        }
+        state.settle_loans(now);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+            .expect("chmod back");
+        assert_eq!(pool_of(&state, "a"), PoolId::for_key("k-1"));
+        assert_eq!(
+            gate_of(&state, "a", now),
+            Some(crate::scheduler::select::IneligibleReason::LendEnded)
+        );
+        assert!(!account_snapshot(&state, "a").paused);
+        assert!(loan_notes(&state).is_empty());
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert!(on_disk.account_pools.contains_key("a"));
+
+        state.settle_loans(now);
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert!(!on_disk.account_pools.contains_key("a"));
+        assert!(on_disk.paused_accounts.contains("a"));
+        assert_eq!(pool_of(&state, "a"), PoolId::shared());
+        assert!(account_snapshot(&state, "a").paused);
+        assert_eq!(loan_notes(&state).len(), 1);
+    }
+
+    /// A pause write racing the loan tick loses neither change. The pause is
+    /// sent while the tick holds the config between its read and its save:
+    /// without the shared write lock it would land there and the tick's save
+    /// would drop it; with the lock it waits and lands after.
+    #[tokio::test]
+    async fn a_pause_write_racing_the_loan_tick_loses_neither_change() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let (state, _) = pool_write_state(&path);
+        let now = SystemTime::now();
+        lend_a(&state, &path, Some(epoch_secs(now) - 60), None);
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let state = &state;
+            let pause = scope.spawn(move || {
+                inside_rx.recv().expect("the tick is inside its write");
+                state.set_account_paused("b", true).expect("pause b")
+            });
+            state.settle_loans_with(now, || {
+                inside_tx.send(()).expect("signal the pause writer");
+                // An unserialized pause write completes well inside this.
+                std::thread::sleep(Duration::from_millis(300));
+            });
+            assert!(pause.join().expect("pause writer"), "b exists");
+        });
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert!(!on_disk.account_pools.contains_key("a"), "the loan ended");
+        assert!(on_disk.paused_accounts.contains("a"), "the tick's pause");
+        assert!(
+            on_disk.paused_accounts.contains("b"),
+            "the operator's pause"
+        );
+        assert!(account_snapshot(&state, "a").paused);
+        assert!(account_snapshot(&state, "b").paused);
+        assert_eq!(pool_of(&state, "a"), PoolId::shared());
+    }
+
+    /// With config persistence disabled an ended loan can not be written:
+    /// the warning is logged once per account, not on every tick, and the
+    /// account stays refused (`LendEnded`).
+    #[tokio::test]
+    async fn without_persistence_an_ended_loan_warns_once_and_stays_refused() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let (mut state, _) = pool_write_state(&path);
+        let now = SystemTime::now();
+        lend_a(&state, &path, Some(epoch_secs(now) - 60), None);
+        state.config_path = None;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let subscriber = tracing_subscriber::registry().with(crate::logging::ChannelLayer::new(tx));
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..3 {
+                state.settle_loans(SystemTime::now());
+            }
+        });
+        let mut warnings = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            if line.text.contains("pool loan end not written") {
+                warnings.push(line.text);
+            }
+        }
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("accounts=a"), "{}", warnings[0]);
+        assert_eq!(pool_of(&state, "a"), PoolId::for_key("k-1"));
+        assert_eq!(
+            gate_of(&state, "a", SystemTime::now()),
+            Some(crate::scheduler::select::IneligibleReason::LendEnded)
         );
     }
 }

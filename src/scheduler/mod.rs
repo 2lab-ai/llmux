@@ -381,9 +381,15 @@ pub struct AccountState {
     /// When the loan into [`Self::pool`] ends (config `account_pools[].until`),
     /// set by [`PoolState::apply_pools`]; `None` with no end time, while the
     /// end is still to be resolved from a reading, and always in `shared`.
-    /// Display data for now (`.prd/28` trace T2 3c chain `until` →
-    /// `lend_until`); the `LendEnded` gate reads it from W20 on.
+    /// From this time on the gate refuses the account
+    /// ([`select::IneligibleReason::LendEnded`]) until the evaluation tick
+    /// has returned it to `shared` paused (`.prd/28` trace T3).
     pub lend_until: Option<SystemTime>,
+    /// The loan ends at the next weekly reset, but that time is not known
+    /// yet (config `until_source: "reset"` with no `until`): the evaluation
+    /// tick resolves it from the first 7d reading and stores it once. Set by
+    /// [`PoolState::apply_pools`]; never in `shared`.
+    pub lend_pending_reset: bool,
 }
 
 impl AccountState {
@@ -394,6 +400,7 @@ impl AccountState {
             generation: next_generation(),
             pool: PoolId::shared(),
             lend_until: None,
+            lend_pending_reset: false,
             health: AccountHealth::Healthy,
             auth_failure_status: None,
             auth_failure: None,
@@ -770,6 +777,8 @@ impl PoolState {
                 .and_then(|entry| entry.until)
                 .filter(|_| !account.pool.is_shared())
                 .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+            account.lend_pending_reset = !account.pool.is_shared()
+                && entry.is_some_and(crate::config::AccountPool::awaits_reset_reading);
         }
         self.pool_modes = pools
             .iter()
@@ -2115,6 +2124,23 @@ impl AccountPool {
         self.write()
             .manual_pin
             .retain(|_, pin| !held.contains(&pin.account));
+    }
+
+    /// Every loan whose end waits on the weekly reset
+    /// ([`AccountState::lend_pending_reset`]) and whose account now has a 7d
+    /// reading with a reset ahead of `now`, with that reset. An expired
+    /// reading (`resets_at <= now`) does not count: the next reset is not
+    /// known from it.
+    pub fn pending_reset_loans(&self, now: SystemTime) -> Vec<(AccountId, SystemTime)> {
+        self.read()
+            .accounts
+            .iter()
+            .filter(|a| a.lend_pending_reset)
+            .filter_map(|a| {
+                let resets_at = a.seven_day.as_ref()?.resets_at;
+                (resets_at > now).then(|| (a.id.clone(), resets_at))
+            })
+            .collect()
     }
 
     /// Apply the per-account ceiling overrides (config `account_limits`) to
@@ -4521,6 +4547,128 @@ mod tests {
         // Back to global: the end goes with the assignment.
         pool.apply_pools(&BTreeMap::new(), &BTreeMap::new(), &live_keys(&["k-1"]));
         assert_eq!(until("lent"), None);
+    }
+
+    // ---- loan end (`.prd/28` rule 5, trace T3) ----
+
+    /// Scenario 6, the refusal half: a subscription that is its key lane's
+    /// current AND manually pinned there is refused the moment its loan's
+    /// end time passes — by the lease fast path, a commit, the pin and a new
+    /// manual switch — before any config write moves it.
+    #[test]
+    fn an_ended_loan_is_refused_at_once_by_lease_commit_pin_and_switch() {
+        let non_fable = select::RequestScope::NonFable;
+        let pool = AccountPool::new(&[oauth_account("l"), oauth_account("m")]);
+        let lane = Lane::new(Some(BackendGroup::Claude), PoolId::for_key("k-1"));
+        let lend_l_until = |until: Option<u64>| {
+            let entry = |until| crate::config::AccountPool {
+                pool: "key:k-1".into(),
+                until,
+                until_source: None,
+            };
+            let assigned: BTreeMap<String, crate::config::AccountPool> = [
+                ("l".to_string(), entry(until)),
+                ("m".to_string(), entry(None)),
+            ]
+            .into_iter()
+            .collect();
+            pool.apply_pools(&BTreeMap::new(), &assigned, &live_keys(&["k-1"]));
+        };
+        lend_l_until(None);
+        pool.switch_to(&id("l"), &params(), SystemTime::now())
+            .expect("pin l in its key lane");
+        let lease = pool
+            .lease_in(&lane, &params(), non_fable)
+            .expect("l serves while lent");
+        assert_eq!(lease.id, id("l"));
+        drop(lease);
+
+        // The end time passes; nothing else changes yet.
+        let ended = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_secs()
+            - 1;
+        lend_l_until(Some(ended));
+        let snapshot = pool.snapshot();
+        assert_eq!(snapshot.current_in(&lane, non_fable), Some(&id("l")));
+        assert_eq!(
+            snapshot.manual_pin_in(&lane).map(|pin| &pin.account),
+            Some(&id("l"))
+        );
+
+        assert!(
+            pool.lease_in(&lane, &params(), non_fable).is_err(),
+            "the lease fast path refuses it"
+        );
+        assert_eq!(
+            pool.write().commit_switch_in(
+                &lane,
+                Some(&id("l")),
+                &id("l"),
+                &params(),
+                SystemTime::now(),
+                non_fable,
+            ),
+            Err(SwitchError::TargetIneligible {
+                account: id("l"),
+                reason: IneligibleReason::LendEnded,
+            }),
+            "a commit refuses it, pinned or not"
+        );
+        assert_eq!(
+            pool.evaluate_in(&lane, &params(), SystemTime::now(), non_fable),
+            Decision::Switch { to: id("m") },
+            "the pin no longer holds it"
+        );
+        assert_eq!(
+            pool.switch_to(&id("l"), &params(), SystemTime::now()),
+            Err(SwitchError::TargetIneligible {
+                account: id("l"),
+                reason: IneligibleReason::LendEnded,
+            }),
+            "a manual switch refuses it"
+        );
+    }
+
+    /// The tick's query: a loan whose end waits on the weekly reset is
+    /// offered with its reading's reset while that reset is ahead; an
+    /// expired reading, a resolved end, or `shared` offers nothing.
+    #[test]
+    fn a_pending_reset_loan_is_offered_only_with_a_reset_ahead() {
+        let pool = AccountPool::new(&[
+            oauth_account("pending"),
+            oauth_account("resolved"),
+            oauth_account("cold"),
+        ]);
+        let entry = |until: Option<u64>| crate::config::AccountPool {
+            pool: "key:k-1".into(),
+            until,
+            until_source: Some("reset".into()),
+        };
+        let assigned: BTreeMap<String, crate::config::AccountPool> = [
+            ("pending".to_string(), entry(None)),
+            ("resolved".to_string(), entry(Some(NOW_SECS + 3_600))),
+            ("cold".to_string(), entry(None)),
+        ]
+        .into_iter()
+        .collect();
+        pool.apply_pools(&BTreeMap::new(), &assigned, &live_keys(&["k-1"]));
+        let resets_at = NOW_SECS + 10 * 3_600;
+        for name in ["pending", "resolved"] {
+            pool.record_usage(&id(name), &usage(Some(reading(0.2, resets_at))), now());
+        }
+        assert_eq!(
+            pool.pending_reset_loans(now()),
+            vec![(id("pending"), at(resets_at))]
+        );
+        assert!(
+            pool.pending_reset_loans(at(resets_at)).is_empty(),
+            "a reading whose reset has come is no reading"
+        );
+        // The key is gone: the account is back in `shared`, nothing pends.
+        pool.apply_pools(&BTreeMap::new(), &assigned, &BTreeSet::new());
+        assert!(pool.pending_reset_loans(now()).is_empty());
     }
 
     /// `current_by_lane` lists every lane's current, `shared` lanes included,
