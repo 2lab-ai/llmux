@@ -167,6 +167,20 @@ Files: src/proxy/server.rs (tick), src/scheduler/{select,mod}.rs, src/config/*.
 
 ## Trace Deviations
 
+- **2026-12-11, rev 3 (W17, code):**
+  - MODIFIED T1 3c sweep check (before: "all lanes degraded"; after: the walk is locked out when at
+    least one lane is degraded and no lane can serve normally; a lane with nothing leasable neither
+    triggers nor blocks it). Why: under the literal rule a lent setup whose shared lane is
+    window-blocked hammered without pacing. With one lane it equals today's check. forward.rs:3376.
+  - MODIFIED T1 3c pass 2 (before: the first lane with a degraded candidate; after: the first degraded
+    lane that still has a candidate this request has not 429'd, else the first degraded lane). Why: a
+    burst across lanes otherwise re-hammered the first lane and never paced. forward.rs:3270.
+  - ADDED behaviour with only `shared`: the window-blocked retry-after counts only the lane's own
+    accounts (other groups' resets no longer count), and the save-cutoff cap applies on both lease
+    paths. No existing test changed.
+  - MODIFIED T1 7 (before: `pool` on the `select` log line; after: on the `routing:` line — no
+    `select` line exists).
+
 - **2026-12-11, rev 2 (review, before code):**
   - MODIFIED T1 3b (before: `shared` allowed anywhere; after: always last).
   - MODIFIED T1 3c (before: the walk ended in a plain 429; after: two passes and a combined outcome).

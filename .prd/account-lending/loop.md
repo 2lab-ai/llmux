@@ -22,7 +22,7 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
 |---|---|---|---|
 | W15 | Lane plumbing, no behaviour change: `Lane{Option<BackendGroup>, PoolId}`, `pool` on account state/snapshot (always `shared`), lane-keyed slots, `in_lane`, lane-filtered `soonest_reset`, `lane_mode`, lane on `AccountLease` | 🟡 | done, see R3 progress; row moves at R3 close |
 | W16 | Membership + live state: `apply_pools`, `PoolRouting` Arc, boot + `apply_roster` apply, `eval_lanes` at all sites, key lifecycle | 🟡 | done, see R3 progress; row moves at R3 close |
-| W17 | Forward walk: two passes, combined outcome, served lane through the request, walk-scoped group check, `pool` on activity | 🔴 | depends-on W16; scenarios 2, 3, 3b, 4, 7 + #71/#83 regressions |
+| W17 | Forward walk: two passes, combined outcome, served lane through the request, walk-scoped group check, `pool` on activity | 🟡 | done, see R3 progress; row moves at R3 close |
 | W18 | Read surfaces: status/dashboard fields, `view.rs` rebuild, per-lane order, TUI `pool` column, `llmux status` | 🔴 | depends-on W16; scenario 11 (column), 8 (display) |
 | W19 | Operator writes: endpoints, validation, normalization, CLI `pool` / `key pools`, `remove_account` cleanup, docs | 🔴 | depends-on W16; scenarios 1, 9 |
 | W20 | End time: `reset` resolved once and stored, `LendEnded` hard failure, tick expiry | 🔴 | depends-on W19; scenario 6 |
@@ -47,6 +47,12 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
   - Known race (same as pause/limits today): `apply_roster` from a config read before a concurrent
     key revoke can treat that key as live until the next apply.
 
+- 2026-12-11 W17 done: commit 2a030c6; `just check` exit 0, 2337 passed (+14), 276 s; islands-core check
+  exit 0. Scenarios 2, 3 (ceiling and long retry-after), 3b, 4, 7, pass 2 and the cross-lane sweep were
+  red first; every existing #71/#83 test passes unchanged. Deviations recorded in trace.md (rev 3).
+  Carried: W18 shows `pool` on the in-flight row; docs for `pool` in activity.jsonl/raw-io go with W19.
+  `lease_in`/`pick_in` still use the unfiltered `soonest_reset` internally (forward.rs recomputes per lane).
+
 ## Next
 
-- W17 (forward walk), then W18 and W19.
+- W19 (operator writes: the API Islands and the TUI picker build on), then W18 and W22 in parallel, then W20, W21.
