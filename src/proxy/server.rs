@@ -17,6 +17,7 @@ use http::{header, HeaderValue, StatusCode};
 
 use super::idle_probe::ReqwestProber;
 use super::logging::RequestLogger;
+use super::pool_admin::{self, PoolAdminError};
 use super::{forward, ProxyError};
 use crate::auth::oauth::RefreshCoalescer;
 use crate::config::{AccountConfig, AccountCredential, Config};
@@ -288,6 +289,9 @@ pub struct PoolRouting {
     /// Extra pools of a key without a `key_pools` entry and of the built-in
     /// `local` / `legacy` tenants (config `default_pools`), same filtering.
     pub default_pools: Vec<PoolId>,
+    /// The named pools (config `pools`, implicit names excluded) with their
+    /// settings: the live list `/llmux/status` reports, members or not.
+    pub named: std::collections::BTreeMap<String, crate::config::PoolConfig>,
 }
 
 /// Owner label of `default_pools` in [`PoolRouting::build`]'s dropped list.
@@ -320,10 +324,17 @@ impl PoolRouting {
             .map(|(key_id, order)| (key_id.clone(), resolve(key_id, order)))
             .collect();
         let default_pools = resolve(DEFAULT_POOLS_OWNER, &config.default_pools);
+        let named = config
+            .pools
+            .iter()
+            .filter(|(name, _)| !PoolId::is_implicit_name(name))
+            .map(|(name, pool)| (name.clone(), pool.clone()))
+            .collect();
         (
             Self {
                 key_pools,
                 default_pools,
+                named,
             },
             dropped,
         )
@@ -1068,9 +1079,13 @@ impl AppState {
     /// Soft-revoke an issued key: authentication stops immediately, but the
     /// row (id/name/email) is preserved forever so historical usage keeps its
     /// attribution. Refuses to revoke the last active admin credential.
+    ///
+    /// The same write ends the key's pools (`.prd/28` rule 6): its
+    /// `key_pools` entry is dropped and its dedicated subscriptions return to
+    /// `shared`.
     pub fn revoke_client_key(&self, id: &str) -> Result<crate::config::ClientKey, KeyAdminError> {
         let id = id.to_string();
-        let key = self.mutate_client_keys(move |c| {
+        let (key, returned) = self.mutate_client_keys(move |c| {
             let i = c
                 .client_keys
                 .iter()
@@ -1083,9 +1098,14 @@ impl AppState {
                 return Err(KeyAdminError::LastAdmin);
             }
             c.client_keys[i].revoked_at_ms = Some(now_epoch_ms());
-            Ok(c.client_keys[i].clone())
+            let key = c.client_keys[i].clone();
+            let returned = crate::proxy::pool_admin::release_key(c, &id);
+            Ok((key, returned))
         })?;
         tracing::info!(id = %key.id, name = %key.name, "client key revoked");
+        for account in returned {
+            tracing::info!(%account, pool = PoolId::SHARED, until = "-", key = %key.id, "pool assigned (key revoked)");
+        }
         Ok(key)
     }
 
@@ -1146,6 +1166,114 @@ impl AppState {
             tracing::info!(account = %name, ?limits, "account limits updated");
         }
         Ok(known)
+    }
+
+    /// One pool write (`.prd/28` trace T2 3b-3c), shaped like
+    /// [`Self::mutate_client_keys`] and under the same lock (assignments and
+    /// key orders name live keys, so they serialize with key revokes): read
+    /// the on-disk config, validate and edit it, and only on success write it
+    /// back, then apply membership and routing live and re-evaluate the
+    /// lanes. A validation failure returns before the write, so the file is
+    /// untouched; a failed write leaves the live state as it was.
+    fn mutate_pool_config<T>(
+        &self,
+        mutate: impl FnOnce(&mut Config) -> Result<T, PoolAdminError>,
+    ) -> Result<T, PoolAdminError> {
+        let Some(path) = &self.config_path else {
+            return Err(PoolAdminError::Config(
+                crate::config::ConfigError::NoConfigDir,
+            ));
+        };
+        let _guard = self.key_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let mut config = crate::config::load_path(path).map_err(PoolAdminError::Config)?;
+        let value = mutate(&mut config)?;
+        crate::config::save_path(path, &config).map_err(PoolAdminError::Config)?;
+        self.apply_pool_config(&config);
+        self.evaluate_lanes(&self.select_params(), SystemTime::now());
+        Ok(value)
+    }
+
+    /// Move `account` into `pool` (`shared`, `key:<live key id>` or a named
+    /// pool), optionally until a time (`POST /llmux/pools/assign`). An
+    /// `until: "reset"` resolves against the account's live 7d reading.
+    pub fn assign_pool(
+        &self,
+        account: &str,
+        pool: &str,
+        until: Option<pool_admin::UntilRequest>,
+    ) -> Result<pool_admin::Assigned, PoolAdminError> {
+        let now = SystemTime::now();
+        let weekly_reset = self
+            .pool
+            .snapshot()
+            .accounts
+            .iter()
+            .find(|a| a.id.0 == account)
+            .and_then(|a| a.seven_day.as_ref())
+            .map(|window| epoch_secs(window.resets_at));
+        let assigned = self.mutate_pool_config(|c| {
+            pool_admin::assign(c, account, pool, until, weekly_reset, epoch_secs(now))
+        })?;
+        let until = match (assigned.entry.until, &assigned.entry.until_source) {
+            (Some(at), _) => at.to_string(),
+            (None, Some(source)) => format!("{source} (pending)"),
+            (None, None) => "-".to_string(),
+        };
+        tracing::info!(
+            account = %assigned.account,
+            pool = %assigned.entry.pool,
+            %until,
+            "pool assigned"
+        );
+        Ok(assigned)
+    }
+
+    /// Create a named pool or replace its mode (`POST /llmux/pools`); `None`
+    /// follows the global mode. Returns whether the pool is new.
+    pub fn upsert_pool(
+        &self,
+        name: &str,
+        mode: Option<crate::config::SchedulerMode>,
+    ) -> Result<bool, PoolAdminError> {
+        let created = self.mutate_pool_config(|c| pool_admin::upsert_pool(c, name, mode))?;
+        tracing::info!(
+            pool = %name,
+            mode = mode.map_or("global", |m| m.label()),
+            created,
+            "pool saved"
+        );
+        Ok(created)
+    }
+
+    /// Delete an unused named pool (`POST /llmux/pools/remove`).
+    pub fn remove_pool(&self, name: &str) -> Result<(), PoolAdminError> {
+        self.mutate_pool_config(|c| pool_admin::remove_pool(c, name))?;
+        tracing::info!(pool = %name, "pool removed");
+        Ok(())
+    }
+
+    /// Set `default_pools` (`POST /llmux/pools/default`). Returns the stored
+    /// order.
+    pub fn set_default_pools(&self, pools: &[String]) -> Result<Vec<String>, PoolAdminError> {
+        let order = self.mutate_pool_config(|c| pool_admin::set_default_pools(c, pools))?;
+        tracing::info!(pools = %order.join(","), "default pools set");
+        Ok(order)
+    }
+
+    /// Set (`Some`) or clear (`None`) a live key's extra pools
+    /// (`POST /llmux/keys/pools`). Returns what is stored.
+    pub fn set_key_pools(
+        &self,
+        id: &str,
+        pools: Option<&[String]>,
+    ) -> Result<Option<Vec<String>>, PoolAdminError> {
+        let order = self.mutate_pool_config(|c| pool_admin::set_key_pools(c, id, pools))?;
+        tracing::info!(
+            key = %id,
+            pools = %order.as_ref().map_or_else(|| "(default)".to_string(), |o| o.join(",")),
+            "key pools set"
+        );
+        Ok(order)
     }
 
     /// Upsert one dashboard event banner (config `events`) by `id`: an entry
@@ -2258,6 +2386,11 @@ pub fn router(state: AppState) -> Router {
         .route("/llmux/keys/remove", post(keys_remove_endpoint))
         .route("/llmux/keys/rotate", post(keys_rotate_endpoint))
         .route("/llmux/account-limits", post(account_limits_endpoint))
+        .route("/llmux/pools", post(pools_upsert_endpoint))
+        .route("/llmux/pools/assign", post(pools_assign_endpoint))
+        .route("/llmux/pools/remove", post(pools_remove_endpoint))
+        .route("/llmux/pools/default", post(pools_default_endpoint))
+        .route("/llmux/keys/pools", post(keys_pools_endpoint))
         .route("/llmux/reset-usage", post(reset_usage_endpoint))
         .route("/llmux/refresh-usage", post(refresh_usage_endpoint))
         .route("/llmux/reset-credits", get(reset_credits_endpoint))
@@ -2692,6 +2825,7 @@ async fn keys_new_endpoint(
 /// `GET /llmux/keys` — list issued keys (metadata only; secrets are neither
 /// stored nor returned). Usage summaries join in P2 via the dashboard doc.
 async fn keys_list_endpoint(State(state): State<AppState>) -> Response {
+    let routing = state.pool_routing.get();
     let keys: Vec<serde_json::Value> = state
         .keys
         .list()
@@ -2701,6 +2835,15 @@ async fn keys_list_endpoint(State(state): State<AppState>) -> Response {
             if let Some(used) = state.keys.retired_use(&key.id) {
                 json["retired_secret"] = serde_json::json!(used);
             }
+            // The key's extra pools in walk order (`.prd/28`), from the live
+            // routing; `null` = no order of its own, it follows
+            // `default_pools` (an empty list means no extra pools).
+            json["pools"] = routing
+                .key_pools
+                .get(&key.id)
+                .map_or(serde_json::Value::Null, |order| {
+                    serde_json::json!(order.iter().map(|p| p.0.as_str()).collect::<Vec<_>>())
+                });
             json
         })
         .collect();
@@ -3018,6 +3161,9 @@ pub fn status_json(
                     // group column; also the key space of `current_by_group`.
                     // Additive: absent in docs written before this existed.
                     "group": account.group.as_str(),
+                    // The pool this subscription serves (`.prd/28`, additive):
+                    // `shared`, `key:<id>` or a named pool.
+                    "pool": account.pool.0,
                     "status": status,
                     "order": order + 1,
                     "blocked": blocked,
@@ -3099,6 +3245,50 @@ pub fn status_json(
     })
 }
 
+/// The `pools` array of `/llmux/status` (`.prd/28` trace T2 6, additive):
+/// `shared` first, then every named pool (members or not), then each key's
+/// dedicated pool that has a member. `mode` is the pool's own mode, `null`
+/// when it follows the global one; `members` are account names in roster
+/// order, from the live membership.
+pub fn pools_json(snapshot: &PoolSnapshot, routing: &PoolRouting) -> serde_json::Value {
+    let members = |pool: &str| -> Vec<&str> {
+        snapshot
+            .accounts
+            .iter()
+            .filter(|a| a.pool.0 == pool)
+            .map(|a| a.id.0.as_str())
+            .collect()
+    };
+    let mut pools = vec![serde_json::json!({
+        "name": PoolId::SHARED,
+        "mode": serde_json::Value::Null,
+        "members": members(PoolId::SHARED),
+    })];
+    for (name, pool) in &routing.named {
+        pools.push(serde_json::json!({
+            "name": name,
+            "mode": pool.mode.map(|m| m.label()),
+            "members": members(name),
+        }));
+    }
+    let mut dedicated: Vec<&str> = snapshot
+        .accounts
+        .iter()
+        .filter(|a| a.pool.key_id().is_some())
+        .map(|a| a.pool.0.as_str())
+        .collect();
+    dedicated.sort_unstable();
+    dedicated.dedup();
+    for name in dedicated {
+        pools.push(serde_json::json!({
+            "name": name,
+            "mode": serde_json::Value::Null,
+            "members": members(name),
+        }));
+    }
+    serde_json::Value::Array(pools)
+}
+
 /// `GET /llmux/status` — JSON scheduler/account state (pool snapshot,
 /// current account, cooldowns, build info, pid/uptime/port).
 async fn status(State(state): State<AppState>) -> Response {
@@ -3110,13 +3300,21 @@ async fn status(State(state): State<AppState>) -> Response {
         usage_controls: state.usage_controls.all(),
         plans: state.plans.all(),
     };
-    let body = status_json(
-        &state.pool.snapshot(),
+    let snapshot = state.pool.snapshot();
+    let mut body = status_json(
+        &snapshot,
         &state.totals,
         &state.select_params(),
         SystemTime::now(),
         &meta,
     );
+    let routing = state.pool_routing.get();
+    body["pools"] = pools_json(&snapshot, &routing);
+    body["default_pools"] = serde_json::json!(routing
+        .default_pools
+        .iter()
+        .map(|p| p.0.as_str())
+        .collect::<Vec<_>>());
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
@@ -4397,6 +4595,178 @@ async fn account_limits_endpoint(
     }
 }
 
+/// A pool write's JSON body as extracted, rejection included: a body that
+/// does not parse gets a 400 with a plain reason, not the extractor's own
+/// status (422 for a wrong field type).
+type PoolBody<T> = Result<axum::extract::Json<T>, axum::extract::rejection::JsonRejection>;
+
+/// The parsed body, or the reason it did not parse.
+fn pool_body<T>(body: PoolBody<T>) -> Result<T, String> {
+    body.map(|axum::extract::Json(body)| body)
+        .map_err(|rejection| rejection.body_text())
+}
+
+/// The answer to a pool write: `200 {ok: true, entry}`, or the error.
+fn pool_write_response<T>(
+    result: Result<T, PoolAdminError>,
+    entry: impl FnOnce(T) -> serde_json::Value,
+) -> Response {
+    match result {
+        Ok(value) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            serde_json::json!({ "ok": true, "entry": entry(value) }).to_string(),
+        )
+            .into_response(),
+        Err(PoolAdminError::Invalid(reason)) => relay_error(StatusCode::BAD_REQUEST, &reason),
+        Err(PoolAdminError::Config(crate::config::ConfigError::NoConfigDir)) => relay_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "config persistence disabled; cannot change pools",
+        ),
+        Err(PoolAdminError::Config(err)) => relay_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("config write failed: {err}"),
+        ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct PoolAssignRequest {
+    /// Account name (as in `/llmux/status`).
+    account: String,
+    /// `shared`, `key:<live key id>`, or a named pool.
+    pool: String,
+    /// `"reset"`, epoch seconds, or absent / `null` for no end. Loosely
+    /// typed so a bad value gets a plain 400.
+    #[serde(default)]
+    until: Option<serde_json::Value>,
+}
+
+/// `POST /llmux/pools/assign` `{account, pool, until?}` — move a subscription
+/// into a pool (`.prd/28` trace T2): persisted to config `account_pools`
+/// (`shared` removes the entry) and applied live, no restart.
+async fn pools_assign_endpoint(
+    State(state): State<AppState>,
+    body: PoolBody<PoolAssignRequest>,
+) -> Response {
+    let body = match pool_body(body) {
+        Ok(body) => body,
+        Err(reason) => return relay_error(StatusCode::BAD_REQUEST, &reason),
+    };
+    let (account, pool) = (body.account.trim(), body.pool.trim());
+    if account.is_empty() || pool.is_empty() {
+        return relay_error(StatusCode::BAD_REQUEST, "account and pool are required");
+    }
+    let until = match pool_admin::parse_until(body.until.as_ref()) {
+        Ok(until) => until,
+        Err(reason) => return relay_error(StatusCode::BAD_REQUEST, &reason),
+    };
+    pool_write_response(state.assign_pool(account, pool, until), |assigned| {
+        assigned.to_json()
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct PoolUpsertRequest {
+    name: String,
+    /// `default` / `round-robin`; absent / `null` follows the global mode.
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+/// `POST /llmux/pools` `{name, mode?}` — create a named pool, or replace its
+/// mode. The entry carries `created`.
+async fn pools_upsert_endpoint(
+    State(state): State<AppState>,
+    body: PoolBody<PoolUpsertRequest>,
+) -> Response {
+    let body = match pool_body(body) {
+        Ok(body) => body,
+        Err(reason) => return relay_error(StatusCode::BAD_REQUEST, &reason),
+    };
+    let mode = match pool_admin::parse_mode(body.mode.as_deref()) {
+        Ok(mode) => mode,
+        Err(reason) => return relay_error(StatusCode::BAD_REQUEST, &reason),
+    };
+    let name = body.name.trim();
+    pool_write_response(state.upsert_pool(name, mode), |created| {
+        serde_json::json!({
+            "name": name,
+            "mode": mode.map(|m| m.label()),
+            "created": created,
+        })
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct PoolRemoveRequest {
+    name: String,
+}
+
+/// `POST /llmux/pools/remove` `{name}` — delete a named pool; refused (400)
+/// while an account is in it or a key order or `default_pools` lists it.
+async fn pools_remove_endpoint(
+    State(state): State<AppState>,
+    body: PoolBody<PoolRemoveRequest>,
+) -> Response {
+    let body = match pool_body(body) {
+        Ok(body) => body,
+        Err(reason) => return relay_error(StatusCode::BAD_REQUEST, &reason),
+    };
+    let name = body.name.trim();
+    pool_write_response(
+        state.remove_pool(name),
+        |()| serde_json::json!({ "name": name, "removed": true }),
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct PoolDefaultRequest {
+    pools: Vec<String>,
+}
+
+/// `POST /llmux/pools/default` `{pools: [...]}` — the extra pools of keys
+/// with no order of their own and of keyless / legacy callers. `[]` clears.
+async fn pools_default_endpoint(
+    State(state): State<AppState>,
+    body: PoolBody<PoolDefaultRequest>,
+) -> Response {
+    let body = match pool_body(body) {
+        Ok(body) => body,
+        Err(reason) => return relay_error(StatusCode::BAD_REQUEST, &reason),
+    };
+    pool_write_response(
+        state.set_default_pools(&body.pools),
+        |order| serde_json::json!({ "default_pools": order }),
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct KeyPoolsRequest {
+    id: String,
+    /// The key's extra pools in order; `[]` = none, absent / `null` = remove
+    /// the key's entry so it follows `default_pools`.
+    #[serde(default)]
+    pools: Option<Vec<String>>,
+}
+
+/// `POST /llmux/keys/pools` `{id, pools}` — a live key's extra pools,
+/// walked after its own `key:<id>` pool and before `shared`.
+async fn keys_pools_endpoint(
+    State(state): State<AppState>,
+    body: PoolBody<KeyPoolsRequest>,
+) -> Response {
+    let body = match pool_body(body) {
+        Ok(body) => body,
+        Err(reason) => return relay_error(StatusCode::BAD_REQUEST, &reason),
+    };
+    let id = body.id.trim();
+    pool_write_response(
+        state.set_key_pools(id, body.pools.as_deref()),
+        |order| serde_json::json!({ "id": id, "pools": order }),
+    )
+}
+
 /// The furthest save mode may reach. A weekly window is 7 days, so a cutoff
 /// past a week holds nothing; a month catches an epoch sent in milliseconds.
 const SAVE_MODE_MAX_AHEAD_SECS: u64 = 30 * 86_400;
@@ -5004,6 +5374,16 @@ mod tests {
         assert!(is_control_plane("/llmux/status"));
         assert!(is_control_plane("/llmux/shutdown"));
         assert!(is_control_plane("/llmux/remove-account"));
+        // Pool writes (`.prd/28`) are admin-only like every other mutation.
+        for path in [
+            "/llmux/pools",
+            "/llmux/pools/assign",
+            "/llmux/pools/remove",
+            "/llmux/pools/default",
+            "/llmux/keys/pools",
+        ] {
+            assert!(is_control_plane(path), "{path}");
+        }
         // Data plane = forwarding + the model catalog + the root ping.
         assert!(!is_control_plane("/v1/messages"));
         assert!(!is_control_plane("/models"));
@@ -7822,8 +8202,484 @@ mod tests {
         assert_eq!(pool_of(&state, "k"), PoolId::shared());
         assert_eq!(lane_current(&state), None);
         assert!(!eval_lanes(&state.pool, true).contains(&lane));
-        // The config still names the assignment; nothing was written for it.
+        // The same write drops the key's order and its dedicated assignment
+        // (W19); the named pool itself stays.
         let on_disk = crate::config::load_path(&path).expect("load");
-        assert_eq!(on_disk.account_pools["k"].pool, format!("key:{}", key.id));
+        assert!(!on_disk.account_pools.contains_key("k"));
+        assert!(!on_disk.key_pools.contains_key(&key.id));
+        assert!(on_disk.pools.contains_key("lent"));
+    }
+
+    // ---- pools: operator writes (`.prd/28-account-lending-and-key-pools.md` W19) ----
+
+    fn pool_request<T>(body: T) -> PoolBody<T> {
+        Ok(axum::extract::Json(body))
+    }
+
+    fn assign_request(
+        account: &str,
+        pool: &str,
+        until: serde_json::Value,
+    ) -> PoolBody<PoolAssignRequest> {
+        pool_request(PoolAssignRequest {
+            account: account.into(),
+            pool: pool.into(),
+            until: Some(until),
+        })
+    }
+
+    /// Accounts `a`, `b`, `k`; live key `k-1`, revoked key `k-old`; named
+    /// pools `lent` (unused), `busy` (member `b`), `listed` (in `k-1`'s
+    /// order), `fallback` (in `default_pools`). Written as compact JSON, so
+    /// any rewrite by `save_path` (pretty) changes the bytes.
+    fn pool_write_state(path: &std::path::Path) -> (AppState, Vec<u8>) {
+        let mut config = Config {
+            accounts: vec![oauth_account("a"), oauth_account("b"), oauth_account("k")],
+            ..Default::default()
+        };
+        config.client_keys.push(pool_client_key("k-1"));
+        let mut old = pool_client_key("k-old");
+        old.revoked_at_ms = Some(2);
+        config.client_keys.push(old);
+        for name in ["lent", "busy", "listed", "fallback"] {
+            config
+                .pools
+                .insert(name.into(), crate::config::PoolConfig::default());
+        }
+        config.account_pools.insert("b".into(), pool_entry("busy"));
+        config
+            .key_pools
+            .insert("k-1".into(), pool_names(&["listed"]));
+        config.default_pools = pool_names(&["fallback"]);
+        let text = serde_json::to_vec(&config).expect("json");
+        std::fs::write(path, &text).expect("seed");
+        let config = crate::config::load_path(path).expect("load");
+        let pool = AccountPool::new(&config.accounts);
+        let mut state = AppState::new(config, pool, None, None).expect("state");
+        state.config_path = Some(path.to_path_buf());
+        state.evaluate_lanes(&state.select_params(), SystemTime::now());
+        (state, text)
+    }
+
+    /// Scenario 9: every refused pool write is a 400 with a reason and leaves
+    /// the config file byte-for-byte unchanged; `[shared, listed]` is stored
+    /// as `[listed]`.
+    #[tokio::test]
+    async fn refused_pool_writes_are_400_and_leave_the_config_bytes_unchanged() {
+        use axum::extract::FromRequest as _;
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let (state, before) = pool_write_state(&path);
+        let past = epoch_secs(SystemTime::now()) - 10;
+        let mut refused: Vec<(&str, Response)> = Vec::new();
+        for (label, account, pool, until) in [
+            ("unknown pool", "a", "ghost", serde_json::Value::Null),
+            ("unknown key", "a", "key:k-ghost", serde_json::Value::Null),
+            ("revoked key", "a", "key:k-old", serde_json::Value::Null),
+            ("unknown account", "ghost", "lent", serde_json::Value::Null),
+            ("bad until", "a", "lent", serde_json::json!("tomorrow")),
+            ("past until", "a", "lent", serde_json::json!(past)),
+            (
+                "shared with until",
+                "a",
+                "shared",
+                serde_json::json!("reset"),
+            ),
+        ] {
+            let response =
+                pools_assign_endpoint(State(state.clone()), assign_request(account, pool, until))
+                    .await;
+            refused.push((label, response));
+        }
+        for (label, name, mode) in [
+            ("bad name", "Bad_Name", None),
+            ("reserved name", "shared", None),
+            ("bad mode", "fine", Some("fastest")),
+        ] {
+            let response = pools_upsert_endpoint(
+                State(state.clone()),
+                pool_request(PoolUpsertRequest {
+                    name: name.into(),
+                    mode: mode.map(str::to_string),
+                }),
+            )
+            .await;
+            refused.push((label, response));
+        }
+        for (label, name) in [
+            ("remove non-empty", "busy"),
+            ("remove listed by a key", "listed"),
+            ("remove listed by default_pools", "fallback"),
+            ("remove unknown", "ghost"),
+        ] {
+            let response = pools_remove_endpoint(
+                State(state.clone()),
+                pool_request(PoolRemoveRequest { name: name.into() }),
+            )
+            .await;
+            refused.push((label, response));
+        }
+        for (label, pools) in [
+            ("default unknown", pool_names(&["ghost"])),
+            ("default key pool", pool_names(&["key:k-1"])),
+        ] {
+            let response = pools_default_endpoint(
+                State(state.clone()),
+                pool_request(PoolDefaultRequest { pools }),
+            )
+            .await;
+            refused.push((label, response));
+        }
+        for (label, id, pools) in [
+            (
+                "key order unknown pool",
+                "k-1",
+                Some(pool_names(&["ghost"])),
+            ),
+            (
+                "key order revoked key",
+                "k-old",
+                Some(pool_names(&["lent"])),
+            ),
+            ("key order unknown key", "k-ghost", Some(Vec::new())),
+        ] {
+            let response = keys_pools_endpoint(
+                State(state.clone()),
+                pool_request(KeyPoolsRequest {
+                    id: id.into(),
+                    pools,
+                }),
+            )
+            .await;
+            refused.push((label, response));
+        }
+        let malformed = axum::extract::Request::builder()
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(r#"{"account": "a", "pool": 7}"#))
+            .expect("request");
+        let malformed =
+            axum::extract::Json::<PoolAssignRequest>::from_request(malformed, &()).await;
+        refused.push((
+            "malformed body",
+            pools_assign_endpoint(State(state.clone()), malformed).await,
+        ));
+
+        for (label, response) in refused {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{label}");
+            let body = response_json(response).await;
+            let reason = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(!reason.is_empty(), "{label}: a plain reason");
+            assert_eq!(
+                std::fs::read(&path).expect("read"),
+                before,
+                "{label}: no write"
+            );
+        }
+        assert_eq!(
+            pool_of(&state, "a"),
+            PoolId::shared(),
+            "live state unchanged"
+        );
+
+        // `[shared, listed, listed]` is stored as `[listed]`.
+        let response = keys_pools_endpoint(
+            State(state.clone()),
+            pool_request(KeyPoolsRequest {
+                id: "k-1".into(),
+                pools: Some(pool_names(&["shared", "listed", "listed"])),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(
+            body["entry"],
+            serde_json::json!({"id": "k-1", "pools": ["listed"]})
+        );
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert_eq!(on_disk.key_pools["k-1"], pool_names(&["listed"]));
+    }
+
+    /// The write path end to end, no restart: an assignment moves the
+    /// account into its key's lane at once; pools, key orders and the
+    /// default order read back live from `GET /llmux/keys` and
+    /// `GET /llmux/status`; assigning `shared` removes the entry.
+    #[tokio::test]
+    async fn pool_writes_apply_live_and_read_back() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let (state, _) = pool_write_state(&path);
+        let keys_pools = |doc: &serde_json::Value| {
+            doc["keys"]
+                .as_array()
+                .expect("keys")
+                .iter()
+                .find(|k| k["id"] == "k-1")
+                .expect("k-1")["pools"]
+                .clone()
+        };
+        let keys = response_json(keys_list_endpoint(State(state.clone())).await).await;
+        assert_eq!(keys_pools(&keys), serde_json::json!(["listed"]));
+
+        let response = pools_assign_endpoint(
+            State(state.clone()),
+            assign_request("k", "key:k-1", serde_json::Value::Null),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(
+            body,
+            serde_json::json!({"ok": true, "entry": {"account": "k", "pool": "key:k-1"}})
+        );
+        assert_eq!(pool_of(&state, "k"), PoolId::for_key("k-1"));
+        let lane = Lane::new(
+            Some(crate::routing::BackendGroup::Claude),
+            PoolId::for_key("k-1"),
+        );
+        assert_eq!(
+            state
+                .pool
+                .snapshot()
+                .current_in(&lane, crate::scheduler::select::RequestScope::NonFable)
+                .cloned(),
+            Some(AccountId("k".into())),
+            "the lane is evaluated at once"
+        );
+
+        let response = pools_upsert_endpoint(
+            State(state.clone()),
+            pool_request(PoolUpsertRequest {
+                name: "team".into(),
+                mode: Some("round-robin".into()),
+            }),
+        )
+        .await;
+        assert_eq!(
+            response_json(response).await["entry"],
+            serde_json::json!({"name": "team", "mode": "round-robin", "created": true})
+        );
+        for (pools, expected) in [
+            (Some(pool_names(&["team"])), serde_json::json!(["team"])),
+            (Some(Vec::new()), serde_json::json!([])),
+            (None, serde_json::Value::Null),
+        ] {
+            let response = keys_pools_endpoint(
+                State(state.clone()),
+                pool_request(KeyPoolsRequest {
+                    id: "k-1".into(),
+                    pools,
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let keys = response_json(keys_list_endpoint(State(state.clone())).await).await;
+            assert_eq!(keys_pools(&keys), expected);
+        }
+        let response = pools_default_endpoint(
+            State(state.clone()),
+            pool_request(PoolDefaultRequest {
+                pools: pool_names(&["team", "shared", "team"]),
+            }),
+        )
+        .await;
+        assert_eq!(
+            response_json(response).await["entry"],
+            serde_json::json!({"default_pools": ["team"]})
+        );
+        assert_eq!(
+            state.pool_routing.order_for("k-1"),
+            vec![
+                PoolId::for_key("k-1"),
+                PoolId("team".into()),
+                PoolId::shared()
+            ]
+        );
+
+        let doc = response_json(status(State(state.clone())).await).await;
+        let account_pool = |name: &str| {
+            doc["accounts"]
+                .as_array()
+                .expect("accounts")
+                .iter()
+                .find(|a| a["name"] == name)
+                .expect("account")["pool"]
+                .clone()
+        };
+        assert_eq!(account_pool("k"), "key:k-1");
+        assert_eq!(account_pool("a"), "shared");
+        assert_eq!(account_pool("b"), "busy");
+        assert_eq!(doc["default_pools"], serde_json::json!(["team"]));
+        assert_eq!(
+            doc["pools"],
+            serde_json::json!([
+                {"name": "shared", "mode": null, "members": ["a"]},
+                {"name": "busy", "mode": null, "members": ["b"]},
+                {"name": "fallback", "mode": null, "members": []},
+                {"name": "lent", "mode": null, "members": []},
+                {"name": "listed", "mode": null, "members": []},
+                {"name": "team", "mode": "round-robin", "members": []},
+                {"name": "key:k-1", "mode": null, "members": ["k"]},
+            ])
+        );
+
+        let response = pools_assign_endpoint(
+            State(state.clone()),
+            assign_request("k", "shared", serde_json::Value::Null),
+        )
+        .await;
+        assert_eq!(
+            response_json(response).await["entry"],
+            serde_json::json!({"account": "k", "pool": "shared"})
+        );
+        assert_eq!(pool_of(&state, "k"), PoolId::shared());
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert!(!on_disk.account_pools.contains_key("k"));
+
+        let response = pools_remove_endpoint(
+            State(state.clone()),
+            pool_request(PoolRemoveRequest {
+                name: "lent".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert!(!on_disk.pools.contains_key("lent"));
+    }
+
+    /// `until: "reset"` resolves at assignment to the live 7d reset minus
+    /// 1 h and is stored with its source; with no reading only the source is
+    /// stored (resolved later, W20).
+    #[tokio::test]
+    async fn assign_until_reset_stores_the_resolved_time_or_the_pending_source() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let (state, _) = pool_write_state(&path);
+        let now = SystemTime::now();
+        let resets_at = now + Duration::from_secs(10 * 3_600);
+        state.pool.record_headers(
+            &AccountId("a".into()),
+            &ParsedRateLimitHeaders {
+                seven_day: Some(WindowReading {
+                    utilization: 0.2,
+                    resets_at,
+                }),
+                ..Default::default()
+            },
+            now,
+        );
+        let until = epoch_secs(resets_at) - 3_600;
+        let response = pools_assign_endpoint(
+            State(state.clone()),
+            assign_request("a", "key:k-1", serde_json::json!("reset")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await["entry"],
+            serde_json::json!({
+                "account": "a", "pool": "key:k-1",
+                "until": until, "until_source": "reset",
+            })
+        );
+        let response = pools_assign_endpoint(
+            State(state.clone()),
+            assign_request("k", "key:k-1", serde_json::json!("reset")),
+        )
+        .await;
+        assert_eq!(
+            response_json(response).await["entry"],
+            serde_json::json!({"account": "k", "pool": "key:k-1", "until_source": "reset"})
+        );
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert_eq!(on_disk.account_pools["a"].until, Some(until));
+        assert_eq!(on_disk.account_pools["k"].until, None);
+        assert_eq!(
+            on_disk.account_pools["k"].until_source.as_deref(),
+            Some("reset")
+        );
+    }
+
+    /// Removing an account (the endpoint) drops its pool, pause and limit
+    /// entries in the same write; another account's stay.
+    #[tokio::test]
+    async fn remove_account_endpoint_drops_its_pool_pause_and_limit_entries() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let (state, _) = pool_write_state(&path);
+        let limits = crate::config::AccountLimits {
+            seven_day_max: Some(0.5),
+            fable_weekly_max: None,
+        };
+        crate::config::update_path(&path, |c| {
+            for name in ["a", "b"] {
+                c.paused_accounts.insert(name.into());
+                c.account_limits.insert(name.into(), limits);
+            }
+            c.account_pools.insert("a".into(), pool_entry("lent"));
+        })
+        .expect("seed entries");
+        let response = remove_account_endpoint(
+            State(state.clone()),
+            axum::extract::Json(RemoveAccountRequest {
+                name: "b".into(),
+                confirm: true,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert!(!on_disk.account_pools.contains_key("b"));
+        assert!(!on_disk.paused_accounts.contains("b"));
+        assert!(!on_disk.account_limits.contains_key("b"));
+        assert!(on_disk.account_pools.contains_key("a"));
+        assert!(on_disk.paused_accounts.contains("a"));
+        assert!(on_disk.account_limits.contains_key("a"));
+        // `busy` lost its only member, so it can be removed now.
+        let response = pools_remove_endpoint(
+            State(state.clone()),
+            pool_request(PoolRemoveRequest {
+                name: "busy".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// A failed config write is a 500 and the live state stays as it was.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_pool_write_is_500_and_changes_nothing_live() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let (state, _) = pool_write_state(&path);
+        let read_only = std::fs::Permissions::from_mode(0o555);
+        std::fs::set_permissions(dir.path(), read_only).expect("chmod");
+        if std::fs::write(dir.path().join("probe"), b"").is_ok() {
+            // A superuser ignores the mode; the write cannot be made to fail.
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+                .expect("chmod back");
+            return;
+        }
+        let response = pools_assign_endpoint(
+            State(state.clone()),
+            assign_request("a", "key:k-1", serde_json::Value::Null),
+        )
+        .await;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+            .expect("chmod back");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(pool_of(&state, "a"), PoolId::shared());
+        assert_eq!(
+            state.pool_routing.order_for("k-1"),
+            vec![
+                PoolId::for_key("k-1"),
+                PoolId("listed".into()),
+                PoolId::shared()
+            ]
+        );
     }
 }

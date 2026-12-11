@@ -13,6 +13,7 @@ pub mod import;
 pub mod islands;
 pub mod keys;
 pub mod login;
+pub mod pools;
 pub mod raw_io;
 pub mod run;
 pub mod status;
@@ -121,8 +122,13 @@ pub enum Command {
     /// Exit codes: 0 = server running, 1 = server not running (or error).
     Usage(UsageArgs),
     /// Manage downstream client keys the proxy issues to its callers
-    /// (multi-tenant): issue, list, suspend/resume, revoke, rotate.
+    /// (multi-tenant): issue, list, suspend/resume, revoke, rotate, and each
+    /// key's pool order.
     Key(KeyArgs),
+    /// Subscription pools on the target daemon: lend a subscription to one
+    /// key (or a named pool), create and delete named pools, set the default
+    /// order, list them.
+    Pool(PoolArgs),
     /// Force every account's usage windows and cooldowns back to cold on the
     /// target daemon (POST /llmux/reset-usage) — for when the provider reset
     /// quota server-side and the local gauges overstate usage.
@@ -356,6 +362,81 @@ pub enum KeyCommand {
     Remove(KeySelectArgs),
     /// Replace the secret under the SAME attribution id (usage continuity).
     Rotate(KeySelectArgs),
+    /// Set a key's extra pools, walked after its own pool and before
+    /// `shared`. No pools = clear: the key follows the default order again.
+    Pools(KeyPoolsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct KeyPoolsArgs {
+    /// Key id (`k-…`) or its unique name.
+    pub key: String,
+    /// Named pools in walk order (`shared` is always last and is dropped).
+    pub pools: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct PoolArgs {
+    #[command(subcommand)]
+    pub command: PoolCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PoolCommand {
+    /// Move a subscription into a pool. POOL is `global` (or `shared`),
+    /// `key:<key id or exact name>` for that key's own pool, or a named pool.
+    Assign(PoolAssignArgs),
+    /// Create a named pool, or replace an existing one's mode.
+    New(PoolNewArgs),
+    /// Delete a named pool. Refused while it has a subscription, or a key's
+    /// order or the default order lists it.
+    Rm(PoolNameArgs),
+    /// Set the default order: the extra pools of keys with no order of their
+    /// own and of keyless / legacy callers. No pools = clear.
+    Default(PoolDefaultArgs),
+    /// List the pools with their members and the keys that list them.
+    List,
+}
+
+#[derive(Debug, Args)]
+pub struct PoolAssignArgs {
+    /// Account name as shown by `llmux accounts`.
+    pub account: String,
+    /// `global` / `shared`, `key:<key id or exact name>`, or a named pool.
+    pub pool: String,
+    /// End the loan: `reset` (one hour before the account's weekly reset),
+    /// an RFC3339 time (`2026-12-12T09:00:00+09:00`) or epoch seconds; at
+    /// most 30 days ahead. Not allowed with `global`.
+    #[arg(long, value_name = "reset|TIME")]
+    pub until: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct PoolNewArgs {
+    /// Kebab-case, at most 32 characters (not `shared`, `global` or `key:…`).
+    pub name: String,
+    /// The pool's own selection mode. Omitted = follow the global
+    /// `scheduler.mode` (an existing pool's mode is cleared).
+    #[arg(long, value_enum)]
+    pub mode: Option<PoolMode>,
+}
+
+/// The modes a pool may set (`llmux pool new --mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PoolMode {
+    Default,
+    RoundRobin,
+}
+
+#[derive(Debug, Args)]
+pub struct PoolNameArgs {
+    pub name: String,
+}
+
+#[derive(Debug, Args)]
+pub struct PoolDefaultArgs {
+    /// Named pools in walk order; none clears the default order.
+    pub pools: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -452,6 +533,7 @@ pub async fn dispatch(cli: Cli) -> Result<(), CliError> {
         Command::Accounts(args) => accounts::run(args, remote).await,
         Command::Usage(args) => usage::run(args, remote).await,
         Command::Key(args) => keys::run(args, remote).await,
+        Command::Pool(args) => pools::run(args, remote).await,
         Command::ResetUsage(args) => daemon::reset_usage(args, remote).await,
         Command::Remove(args) => accounts::remove(args).await,
         Command::Api(args) => api::run(args).await,

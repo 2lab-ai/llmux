@@ -9159,6 +9159,66 @@ mod tests {
         assert_eq!(bearers(&shared), ["Bearer at-t"; 3]);
     }
 
+    /// Scenario 1, then the operator write (W19): a subscription added to the
+    /// running daemon has no `account_pools` entry and is in `shared`, so a
+    /// key with no assignments is served from it. Assigning it to another
+    /// key's pool through the admin write takes effect on the very next
+    /// request, with no restart: the first key moves to the remaining
+    /// `shared` subscription, the second is served by the assigned one.
+    #[tokio::test]
+    async fn scenario_1_then_an_assignment_serves_the_key_on_its_next_request() {
+        let shared = MockShared::default();
+        let upstream = spawn_mock(shared.clone()).await;
+        let mut state = pool_state(&upstream, vec![oauth_account("s", "at-s")], |c| {
+            c.client_keys.push(live_key("k-1"));
+            c.client_keys.push(live_key("k-2"));
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "llmux-pool-assign-fwd-{}-{}",
+            std::process::id(),
+            ulid::Ulid::new()
+        ));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("llmux.json");
+        crate::config::save_path(&path, &state.config).expect("seed");
+        state.config_path = Some(path.clone());
+        state
+            .inject_account(oauth_account("new", "at-new"))
+            .expect("add account");
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert!(on_disk.accounts.iter().any(|a| a.name == "new"));
+        assert!(
+            on_disk.account_pools.is_empty(),
+            "no entry for a new account"
+        );
+        record_7d(&state, "new", 0.05);
+        record_7d(&state, "s", 0.6);
+        assert!(state
+            .pool
+            .snapshot()
+            .accounts
+            .iter()
+            .all(|a| a.pool.is_shared()));
+
+        let k = forward(&state, as_tenant(client_request(OPUS), "k-1")).await;
+        assert_eq!(k.status(), StatusCode::OK);
+        assert_eq!(bearers(&shared), ["Bearer at-new"], "scenario 1");
+
+        let assigned = state.assign_pool("new", "key:k-2", None).expect("assign");
+        assert_eq!(assigned.entry.pool, "key:k-2");
+        let k = forward(&state, as_tenant(client_request(OPUS), "k-1")).await;
+        assert_eq!(k.status(), StatusCode::OK);
+        let j = forward(&state, as_tenant(client_request(OPUS), "k-2")).await;
+        assert_eq!(j.status(), StatusCode::OK);
+        assert_eq!(
+            bearers(&shared),
+            ["Bearer at-new", "Bearer at-s", "Bearer at-new"]
+        );
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert_eq!(on_disk.account_pools["new"].pool, "key:k-2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Pass 2: when no lane serves normally, the first lane with a
     /// heuristic-degraded candidate serves through the degraded path rather
     /// than the request ending in a 429.

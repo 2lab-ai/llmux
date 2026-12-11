@@ -1493,10 +1493,20 @@ impl Config {
     }
 
     /// Remove an account by exact name. Returns `true` when one was removed.
+    /// The entries keyed by that name — its pool assignment
+    /// (`account_pools`), pause (`paused_accounts`) and ceilings
+    /// (`account_limits`) — go with it. With no account of that name nothing
+    /// changes.
     pub fn remove_account(&mut self, name: &str) -> bool {
         let before = self.accounts.len();
         self.accounts.retain(|a| a.name != name);
-        self.accounts.len() != before
+        let removed = self.accounts.len() != before;
+        if removed {
+            self.account_pools.remove(name);
+            self.paused_accounts.remove(name);
+            self.account_limits.remove(name);
+        }
+        removed
     }
 
     /// Persist refreshed oauth tokens onto the account identified by

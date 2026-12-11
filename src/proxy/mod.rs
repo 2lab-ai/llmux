@@ -14,6 +14,7 @@ pub mod keys;
 pub mod logging;
 pub mod login;
 pub mod plans;
+pub mod pool_admin;
 pub mod raw_io;
 pub mod raw_store;
 pub mod responses;

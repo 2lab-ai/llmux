@@ -257,11 +257,22 @@ pub fn load_path(path: &Path) -> Result<Config, ConfigError> {
     // surface (dashboard, logs, status) shows the alias. Credentials are keyed
     // by token/uuid, not name, so they keep working.
     if crate::demo::enabled() {
-        for account in &mut config.accounts {
-            account.name = crate::demo::alias(&account.name);
-        }
+        alias_account_names(&mut config, crate::demo::alias_always);
     }
     Ok(config)
+}
+
+/// Demo mode's load-time substitution: every account name through `alias`,
+/// and the `account_pools` keys with them (they are account names, so the
+/// assignments keep matching).
+fn alias_account_names(config: &mut Config, alias: impl Fn(&str) -> String) {
+    for account in &mut config.accounts {
+        account.name = alias(&account.name);
+    }
+    config.account_pools = std::mem::take(&mut config.account_pools)
+        .into_iter()
+        .map(|(name, entry)| (alias(&name), entry))
+        .collect();
 }
 
 /// Load the config, creating it on first run: when the file does not exist,
@@ -1703,6 +1714,63 @@ mod tests {
         assert!(config.remove_account("a@x.com"));
         assert!(!config.remove_account("a@x.com"));
         assert!(config.accounts.is_empty());
+    }
+
+    /// `.prd/28` trace T2 4: removing an account also drops the entries keyed
+    /// by its name — pool assignment, pause and ceilings — and only those.
+    #[test]
+    fn remove_account_drops_its_pool_pause_and_limit_entries() {
+        let mut config = Config::default();
+        config.accounts.push(oauth_account("a@x.com", "uuid-a"));
+        config.accounts.push(oauth_account("b@x.com", "uuid-b"));
+        let limits = AccountLimits {
+            seven_day_max: Some(0.5),
+            fable_weekly_max: None,
+        };
+        for name in ["a@x.com", "b@x.com"] {
+            config.account_pools.insert(
+                name.into(),
+                AccountPool {
+                    pool: "lent".into(),
+                    until: None,
+                    until_source: None,
+                },
+            );
+            config.paused_accounts.insert(name.into());
+            config.account_limits.insert(name.into(), limits);
+        }
+        assert!(config.remove_account("a@x.com"));
+        assert!(!config.account_pools.contains_key("a@x.com"));
+        assert!(!config.paused_accounts.contains("a@x.com"));
+        assert!(!config.account_limits.contains_key("a@x.com"));
+        assert!(config.account_pools.contains_key("b@x.com"));
+        assert!(config.paused_accounts.contains("b@x.com"));
+        assert!(config.account_limits.contains_key("b@x.com"));
+    }
+
+    /// Demo mode aliases account names at load; the `account_pools` keys are
+    /// the same names, so they alias the same way and still match.
+    #[test]
+    fn demo_aliasing_covers_account_pool_keys() {
+        let mut config = Config::default();
+        config.accounts.push(oauth_account("a@x.com", "uuid-a"));
+        config.account_pools.insert(
+            "a@x.com".into(),
+            AccountPool {
+                pool: "lent".into(),
+                until: Some(1),
+                until_source: None,
+            },
+        );
+        alias_account_names(&mut config, crate::demo::alias_always);
+        let alias = crate::demo::alias_always("a@x.com");
+        assert_ne!(alias, "a@x.com");
+        assert_eq!(config.accounts[0].name, alias);
+        assert_eq!(
+            config.account_pools.keys().collect::<Vec<_>>(),
+            vec![&alias]
+        );
+        assert_eq!(config.account_pools[&alias].until, Some(1));
     }
 
     #[test]

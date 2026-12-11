@@ -114,6 +114,23 @@ Each account tracks its 7-day quota window. There is no 5-hour window: no provid
 
 See [the scheduler perishability design](../.prd/09-scheduler-perishability.md) for the derivation and edge cases.
 
+## Subscription pools
+
+Every subscription belongs to exactly one pool, and every client key walks its own list of pools ([schedulers](schedulers.md#pools)). Four top-level keys hold the setup. They are additive and omitted while empty, so a config without pools reads and writes exactly as before. Set them with `llmux pool …` / `llmux key pools …` or the `/llmux/pools*` endpoints ([operational reference](operational-reference.md#subscription-pools)); every write is applied to the running daemon at once, with no restart.
+
+| Key | Default | Meaning |
+|---|---:|---|
+| `pools` | `{}` | Named pools, by name: `{"lent": {"mode": "round-robin"}, "team": {}}`. A name is kebab-case, at most 32 characters, and never `shared`, `global` or `key:…`. `mode` (`default` / `round-robin`) is the pool's own [scheduler](schedulers.md); without it the pool follows `scheduler.mode`. `shared` and each key's own `key:<key id>` pool always exist and are never listed here. |
+| `account_pools` | `{}` | Pool per account name: `{"user@example.com": {"pool": "key:k-1a2b3c4d", "until": 1797033600, "until_source": "reset"}}`. `pool` is `key:<key id>` or a name in `pools`; an account with no entry is in `shared` (global use), which is where a new account lands. `until` (epoch seconds) is when the loan ends; `until_source: "reset"` says it was taken from the account's weekly reset minus one hour, and an entry carrying `until_source` with no `until` is still waiting for the account's first usage reading. |
+| `key_pools` | `{}` | Extra pools per client key id, in walk order: `{"k-1a2b3c4d": ["team"]}`. A key without an entry uses `default_pools`; an entry with an empty list means no extra pools. |
+| `default_pools` | `[]` | Extra pools of keys without a `key_pools` entry and of keyless (`local`) and legacy-key callers. Ships empty. |
+
+- **Order.** A key `K` walks `key:K`, then `key_pools[K]` (or `default_pools`), then `shared`. `shared` is always last, exactly once: a `shared` or a repeated name inside `key_pools` or `default_pools` is dropped on write and on load (`["shared", "lent", "lent"]` is stored as `["lent"]`). A pool an order names that does not exist is skipped, with one warning in the log.
+- **Membership follows its key.** Revoking a key drops its `key_pools` entry and the `account_pools` entries pointing at `key:<id>`, so its subscriptions return to `shared`; a suspended key keeps them. An assignment to a pool that does not exist serves from `shared`, with one warning.
+- **Removing an account** drops its `account_pools`, `paused_accounts` and `account_limits` entries in the same write.
+- **Older binaries.** A binary from before pools ignores the four keys when it loads the config, and drops them when it writes the config (any change it saves: a token refresh, a pause, a key). After a downgrade the subscriptions serve from `shared` and the pool setup must be entered again.
+- **Demo mode** (`LLMUX_DEMO_MODE`) aliases the `account_pools` keys with the account names, so assignments keep matching.
+
 ## Idle probe (cold-account refresh)
 
 The usage poller covers Claude subscription (`oauth`), Grok and Gemini accounts: Claude through `/api/oauth/usage`, Grok through its billing endpoint, Gemini through Cloud Code `fetchAvailableModels` (`src/scheduler/usage.rs`, `refresh_schedule`). Codex
