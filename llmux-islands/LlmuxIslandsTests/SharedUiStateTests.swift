@@ -77,6 +77,32 @@ final class SharedUiStateTests: XCTestCase {
         XCTAssertEqual(state.window.providerInFlight["gemini"], 2)
     }
 
+    func testStateWithoutPoolsDecodesAsGlobalWithNoKeys() throws {
+        // A core state from before pools has no tile pool fields and no keys.
+        let state = try JSONDecoder().decode(SharedUiState.self, from: Data(Self.fixture.utf8))
+        XCTAssertTrue(state.usage.keys.isEmpty)
+        XCTAssertNil(state.usage.accounts.first?.pool)
+        XCTAssertNil(state.usage.accounts.first?.poolUntilMs)
+    }
+
+    func testPoolFieldsAndKeysDecode() throws {
+        let pooled = Self.fixture
+            .replacingOccurrences(
+                of: #""busy_action": null"#,
+                with: #""busy_action": null, "pool": "key:k-0000000z", "pool_label": "Z", "pool_until_ms": 1797033600000"#
+            )
+            .replacingOccurrences(
+                of: #""login": {"phase": "idle"}"#,
+                with: #""login": {"phase": "idle"}, "keys": [{"id": "k-0000000z", "name": "Z"}]"#
+            )
+        let state = try JSONDecoder().decode(SharedUiState.self, from: Data(pooled.utf8))
+        XCTAssertEqual(state.usage.keys, [SharedKeyOption(id: "k-0000000z", name: "Z")])
+        let account = try XCTUnwrap(state.usage.accounts.first)
+        XCTAssertEqual(account.pool, "key:k-0000000z")
+        XCTAssertEqual(account.poolLabel, "Z")
+        XCTAssertEqual(account.poolUntilMs, 1_797_033_600_000)
+    }
+
     func testUnknownSchemaVersionIsRejected() {
         let incompatible = Self.fixture.replacingOccurrences(
             of: #""schema_version": 1"#,

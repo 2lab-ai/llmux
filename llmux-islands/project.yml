@@ -83,6 +83,8 @@ targets:
       # Pure Swift decode mirror of Rust's versioned UiState JSON contract.
       - path: LlmuxIslands/SharedCore/SharedUiState.swift
       - path: LlmuxIslands/SharedCore/SharedCoreEffect.swift
+      # Foundation-only tile Pool menu rows and pool label (`.prd/28`).
+      - path: LlmuxIslands/Dashboard/PoolMenu.swift
       # Foundation-only analytics logic (issue #62 S4): formatting, the
       # health-warning rule, data-quality fallbacks, (group, model) keying.
       - path: LlmuxIslands/Dashboard/DashboardAnalytics.swift

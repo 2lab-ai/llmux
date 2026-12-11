@@ -169,6 +169,20 @@ final class LlmuxClientSecurityTests: XCTestCase {
         XCTAssertFalse(error.localizedDescription.contains("sk-secret"))
     }
 
+    func testOnlyAPoolRefusalReasonIsReadFromADaemonBody() {
+        let body = Data(#"{"type":"error","error":{"type":"proxy_error","message":"  the weekly reset of \"a\" is less than an hour away  "}}"#.utf8)
+        let reason = LlmuxClient.refusalReason(from: body)
+        XCTAssertEqual(reason, #"the weekly reset of "a" is less than an hour away"#)
+        XCTAssertEqual(LlmuxError.refused(reason ?? "").localizedDescription, reason)
+        XCTAssertNil(LlmuxClient.refusalReason(from: Data(#"{"error":{"message":"   "}}"#.utf8)))
+        XCTAssertNil(LlmuxClient.refusalReason(from: Data("<html>bad gateway</html>".utf8)))
+        let long = String(repeating: "x", count: 2_000)
+        XCTAssertEqual(
+            LlmuxClient.refusalReason(from: Data(#"{"error":{"message":"\#(long)"}}"#.utf8))?.count,
+            512
+        )
+    }
+
     func testLegacyStatusFallbackRequiresExplicitUnsupportedDashboardEndpoint() {
         for code in [404, 405, 501] {
             XCTAssertTrue(LlmuxError.http(code, "ignored").isUnsupportedDashboardEndpoint)

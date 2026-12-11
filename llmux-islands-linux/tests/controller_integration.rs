@@ -312,6 +312,58 @@ fn account_settings_event_autostart_and_maintenance_actions_are_typed() {
             ..
         }] if account_id == "alice@example.com" && account_id != &remove_handle
     ));
+    // `.prd/28` scenario 13: the account card's Pool menu dispatches
+    // `assign_pool_requested` with the opaque handle; the effect carries the
+    // raw account id, the pool verbatim and `until` only for "Until next reset".
+    let mut lend = model();
+    let lend_handle = lend
+        .ui_state()
+        .usage
+        .accounts
+        .iter()
+        .find(|account| account.provider == Provider::Claude)
+        .expect("Claude account handle")
+        .id
+        .clone();
+    let lent = lend.dispatch(
+        "assign_pool_requested",
+        &serde_json::json!({ "account": &lend_handle, "pool": "key:k-0000000z", "until": "reset" })
+            .to_string(),
+        3_030,
+    );
+    assert!(matches!(
+        lent.effects.as_slice(),
+        [Effect::RunOperation {
+            request: OperationRequest::AssignPool {
+                account_id,
+                pool,
+                until: Some(until)
+            },
+            ..
+        }] if account_id == "alice@example.com" && pool == "key:k-0000000z" && until == "reset"
+    ));
+    let mut global = model();
+    let global_handle = global.ui_state().usage.accounts[0].id.clone();
+    let returned = global.dispatch(
+        "assign_pool_requested",
+        &serde_json::json!({ "account": &global_handle, "pool": "shared" }).to_string(),
+        3_040,
+    );
+    assert!(matches!(
+        returned.effects.as_slice(),
+        [Effect::RunOperation {
+            request: OperationRequest::AssignPool { pool, until: None, .. },
+            ..
+        }] if pool == "shared"
+    ));
+    assert!(dispatch("assign_pool_requested", r#"{"pool":"shared"}"#)
+        .error
+        .is_some());
+    assert!(
+        dispatch("assign_pool_requested", r#"{"account":"account-1"}"#)
+            .error
+            .is_some()
+    );
     assert!(matches!(
         dispatch("email_anonymous_changed", r#"{"enabled":true}"#)
             .effects

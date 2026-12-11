@@ -1,12 +1,12 @@
-//! `llmux key <new|list|suspend|resume|remove|rotate>` — downstream client-key
-//! management (multi-tenant #22). Every subcommand talks to the daemon's
+//! `llmux key <new|list|suspend|resume|remove|rotate|pools>` — downstream
+//! client-key management (multi-tenant #22). Every subcommand talks to the daemon's
 //! `/llmux/keys*` control endpoints; the control plane requires an ADMIN
 //! credential even on loopback, which the local CLI satisfies automatically by
 //! presenting the config's own `proxy.api_key` (the legacy admin credential).
 //! With `--remote` the same commands manage a remote daemon using
 //! `remote.api_key` — which must then be an admin-kind key.
 
-use super::{resolve_endpoint, CliError, Endpoint, KeyArgs, KeyCommand};
+use super::{resolve_endpoint, CliError, Endpoint, KeyArgs, KeyCommand, KeyPoolsArgs};
 
 pub async fn run(args: KeyArgs, remote: Option<String>) -> Result<(), CliError> {
     let config = crate::config::load_or_init()?;
@@ -118,6 +118,7 @@ pub async fn run(args: KeyArgs, remote: Option<String>) -> Result<(), CliError> 
             println!("revoked {id} — the key no longer authenticates; its usage history keeps its name/email");
             Ok(())
         }
+        KeyCommand::Pools(args) => set_pools(&endpoint, args).await,
         KeyCommand::Rotate(sel) => {
             let id = resolve_id(&endpoint, &sel.key).await?;
             let body = serde_json::json!({ "id": id });
@@ -134,11 +135,40 @@ pub async fn run(args: KeyArgs, remote: Option<String>) -> Result<(), CliError> 
     }
 }
 
+/// `llmux key pools <key> [pool…]` — the key's extra pools in walk order
+/// (`POST /llmux/keys/pools`); none = drop the key's own order so it follows
+/// the default order again.
+async fn set_pools(endpoint: &Endpoint, args: KeyPoolsArgs) -> Result<(), CliError> {
+    let id = resolve_id(endpoint, &args.key).await?;
+    let pools = (!args.pools.is_empty()).then_some(args.pools);
+    let body = serde_json::json!({ "id": id, "pools": pools });
+    let doc = post(endpoint, "/llmux/keys/pools", &body).await?;
+    match doc
+        .pointer("/entry/pools")
+        .and_then(serde_json::Value::as_array)
+    {
+        Some(order) if order.is_empty() => {
+            println!("{id}: no extra pools — its own pool, then shared");
+        }
+        Some(order) => {
+            let names: Vec<&str> = order.iter().filter_map(serde_json::Value::as_str).collect();
+            println!("{id}: its own pool, then {}, then shared", names.join(", "));
+        }
+        None => println!("{id}: follows the default order (`llmux pool list` shows it)"),
+    }
+    Ok(())
+}
+
 /// Resolve a `<id|name>` selector to a key id: an exact id match wins;
 /// otherwise the name must match exactly ONE non-revoked key (0 or 2+ → a
 /// loud error — mutations are id-only on the wire).
 async fn resolve_id(endpoint: &Endpoint, selector: &str) -> Result<String, CliError> {
     let doc = get(endpoint, "/llmux/keys").await?;
+    resolve_id_in(&doc, selector)
+}
+
+/// [`resolve_id`] over an already fetched `GET /llmux/keys` document.
+pub(super) fn resolve_id_in(doc: &serde_json::Value, selector: &str) -> Result<String, CliError> {
     let empty = Vec::new();
     let keys = doc
         .get("keys")
@@ -185,7 +215,7 @@ fn client() -> Result<reqwest::Client, CliError> {
         .map_err(|err| CliError::Message(format!("http client init failed: {err}")))
 }
 
-async fn get(endpoint: &Endpoint, path: &str) -> Result<serde_json::Value, CliError> {
+pub(super) async fn get(endpoint: &Endpoint, path: &str) -> Result<serde_json::Value, CliError> {
     let mut request = client()?.get(format!("{}{path}", endpoint.base_url));
     if let Some(key) = &endpoint.api_key {
         request = request.header("x-api-key", key);
@@ -193,7 +223,7 @@ async fn get(endpoint: &Endpoint, path: &str) -> Result<serde_json::Value, CliEr
     decode(request.send().await, endpoint, path).await
 }
 
-async fn post(
+pub(super) async fn post(
     endpoint: &Endpoint,
     path: &str,
     body: &serde_json::Value,
@@ -235,7 +265,7 @@ async fn decode(
             })
             .unwrap_or(body);
         let hint = if status.as_u16() == 401 || status.as_u16() == 403 {
-            " (key management needs an admin credential — locally that is proxy.api_key in llmux.json; remotely set remote.api_key to an admin key)"
+            " (key and pool management need an admin credential — locally that is proxy.api_key in llmux.json; remotely set remote.api_key to an admin key)"
         } else {
             ""
         };

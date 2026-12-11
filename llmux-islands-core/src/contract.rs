@@ -15,6 +15,11 @@ pub const MIN_WINDOW_WIDTH: u32 = 240;
 pub const MAX_WINDOW_WIDTH: u32 = 3_840;
 pub const MIN_CONTENT_HEIGHT: u32 = 44;
 pub const MAX_CONTENT_HEIGHT: u32 = 2_160;
+/// The global pool every subscription starts in (`.prd/28`); `Global` in menus.
+pub const SHARED_POOL: &str = "shared";
+/// `AssignPool.until` for "until the next weekly reset", the only end time
+/// the shells offer.
+pub const ASSIGN_UNTIL_RESET: &str = "reset";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -180,6 +185,19 @@ pub struct UsageState {
     pub current_by_group: BTreeMap<String, String>,
     pub provider_in_flight: BTreeMap<String, u32>,
     pub login: LoginState,
+    /// The live client keys a subscription can be lent to (`.prd/28`): the
+    /// dashboard's `client_keys` without revoked keys, sorted by name.
+    /// Additive: absent from older serialized states.
+    #[serde(default)]
+    pub keys: Vec<KeyOption>,
+}
+
+/// One client key a pool menu offers. Never carries the key's email or
+/// secret; `id` builds the pool id `key:<id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyOption {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -198,6 +216,17 @@ pub struct AccountTile {
     pub gauges: Vec<Gauge>,
     pub warning_level: WarningLevel,
     pub busy_action: Option<String>,
+    /// The pool this subscription serves (`.prd/28`): `shared`, `key:<id>` or
+    /// a named pool, exactly as the daemon reports it so a menu can post it
+    /// back. `None` from a daemon that predates pools (read as `shared`).
+    #[serde(default)]
+    pub pool: Option<String>,
+    /// The pool's display label: `global`, the key's name or the pool's name.
+    #[serde(default)]
+    pub pool_label: Option<String>,
+    /// When the loan into `pool` ends, epoch milliseconds; `None` without one.
+    #[serde(default)]
+    pub pool_until_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,6 +466,7 @@ pub enum VerificationOperation {
     AddAccount,
     RemoveAccount,
     PauseAccount,
+    AssignPool,
     Settings,
     Event,
     Maintenance,
@@ -606,6 +636,14 @@ pub enum OperationRequest {
         account_id: String,
         paused: bool,
     },
+    /// Move a subscription into a pool (`POST /llmux/pools/assign`): `pool`
+    /// is `shared`, `key:<key id>` or a named pool; `until` is `"reset"` (the
+    /// next weekly reset) or `None` for no end time.
+    AssignPool {
+        account_id: String,
+        pool: String,
+        until: Option<String>,
+    },
     RemoveAccount {
         account_id: String,
         confirmed: bool,
@@ -635,6 +673,7 @@ impl OperationRequest {
         match self {
             Self::AddAccount { .. } => VerificationOperation::AddAccount,
             Self::PauseAccount { .. } => VerificationOperation::PauseAccount,
+            Self::AssignPool { .. } => VerificationOperation::AssignPool,
             Self::RemoveAccount { .. } => VerificationOperation::RemoveAccount,
             Self::UpdateSettings { .. } => VerificationOperation::Settings,
             Self::PersistLocalSettings { .. } => VerificationOperation::Settings,
@@ -648,6 +687,7 @@ impl OperationRequest {
         match self {
             Self::AddAccount { .. } => "add_account",
             Self::PauseAccount { .. } => "pause_account",
+            Self::AssignPool { .. } => "assign_pool",
             Self::RemoveAccount { .. } => "remove_account",
             Self::UpdateSettings { .. } => "settings",
             Self::PersistLocalSettings { .. } => "settings",
@@ -661,10 +701,23 @@ impl OperationRequest {
     pub(crate) fn validation_error(&self) -> Option<&'static str> {
         match self {
             Self::AddAccount { api_key, .. } if api_key.is_empty() => Some("API key is required"),
-            Self::PauseAccount { account_id, .. } | Self::RemoveAccount { account_id, .. }
+            Self::PauseAccount { account_id, .. }
+            | Self::RemoveAccount { account_id, .. }
+            | Self::AssignPool { account_id, .. }
                 if account_id.trim().is_empty() =>
             {
                 Some("account id is required")
+            }
+            Self::AssignPool { pool, .. } if pool.trim().is_empty() => Some("pool is required"),
+            Self::AssignPool {
+                until: Some(until), ..
+            } if until != ASSIGN_UNTIL_RESET => Some("until must be \"reset\" or absent"),
+            Self::AssignPool {
+                pool,
+                until: Some(_),
+                ..
+            } if pool == SHARED_POOL => {
+                Some("until needs a key or named pool: shared is global use and has no end")
             }
             Self::RemoveAccount {
                 confirmed: false, ..

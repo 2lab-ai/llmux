@@ -72,6 +72,7 @@ Operation requests are tagged by nested `kind`:
 ```json
 {"kind":"add_account","name":"work","has_api_key":true}
 {"kind":"pause_account","account_id":"account-1","paused":true}
+{"kind":"assign_pool","account_id":"account-1","pool":"key:k-1a2b3c4d","until":"reset"}
 {"kind":"remove_account","account_id":"account-1","confirmed":true}
 {"kind":"update_settings","email_anonymous":true}
 {"kind":"upsert_event","event":{"id":"e1","from":"...","to":"...","content":"..."}}
@@ -86,6 +87,13 @@ Operation requests are tagged by nested `kind`:
 
 `operation_finished.outcome` is `succeeded`, `failed`, `cancelled`, or
 `no_change`.
+
+`assign_pool.pool` is `shared` (Global), `key:<key id>` from `usage.keys`, or
+the tile's current `pool`, posted back verbatim; `until` is `"reset"` or
+omitted/`null` for no end time. A 400 from `POST /llmux/pools/assign` is the
+one daemon error whose `error.message` the executor passes back as the
+`operation_finished.message`; Rust sanitizes it and replaces raw account ids
+with their handles before it reaches a receipt.
 
 The API key remains in Swift, keyed by operation id. Only its presence crosses
 the ABI. The executor uses its retained value when an add-account effect says
@@ -107,7 +115,7 @@ Effects are an executor-only array. Each element has top-level `type`:
 - `persist_settings` (nested `change` tagged by `kind`)
 - `set_autostart`, `run_maintenance`, `update_tray`
 
-For pause/remove, the input account id is the opaque id from `UiState`; the
+For pause/assign-pool/remove, the input account id is the opaque id from `UiState`; the
 `run_operation` effect contains the daemon's raw account id. This effect is the
 only authorized mapping boundary. Effects may contain raw account ids or OAuth
 state and therefore must be consumed immediately, never rendered, logged, or

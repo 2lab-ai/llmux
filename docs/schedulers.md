@@ -12,6 +12,7 @@ this lifecycle; see [SDK error mapping](provider-compatibility.md#claude-agent-s
 - **`round-robin` never switches proactively.** Fewest switches and best cache locality, at the cost of letting other accounts' quota expire.
 - **You can pin or pause an account manually** (`p` in the TUI switcher; context menu in llmux-islands). Paused accounts are never selected.
 - **You can save next week's quota.** Save mode holds every account whose weekly quota would still be there after a time you choose, so only quota that would be lost by then is spent. See [Save mode](#save-mode).
+- **You can lend a subscription to one key.** Pools give a key its own subscriptions, used before the global ones. See [Pools](#pools).
 
 ## How selection works
 
@@ -54,6 +55,23 @@ Save mode spends only the weekly quota that would be lost before a time you choo
 - **Accounts with no weekly reading:** a Grok account on a monthly plan reports no 7-day window, so it is held while save mode lasts. A Codex account learns its window only from traffic or an idle probe, so an account held only because its reset is unknown is still probed — the probe may show its week ends before the cutoff and release it. With `proxy.idle_probe.enabled = false` such an account stays held until the cutoff. An account held with a known reset — a 7-day reading after the cutoff, or a week that already reset (the next one ends a full week from now) — is never probed: a probe would spend the quota save mode keeps and could not release it.
 - **When nothing can serve:** the 429 `retry-after` is never later than the cutoff, because the held accounts serve again then.
 - **Where you see it:** a held account's status reads `saved · 7d resets in 3d4h`. `/llmux/status` carries `save_mode: {until, active, held}`. The TUI config tab shows `save mode` under scheduler.
+
+## Pools
+
+Every subscription is in exactly one pool: `shared` (global use, where a new account lands), one client key's own pool `key:<key id>`, or a named pool ([configuration](configuration.md#subscription-pools)). Every request walks the pools of the key that sent it, in a fixed order:
+
+1. the key's own pool `key:<key id>`;
+2. its extra pools (`key_pools`), or the default order (`default_pools`) when it has none of its own;
+3. `shared`, always last.
+
+Keyless loopback and legacy-key requests start at step 2 with the default order. A subscription in `key:K` or in a named pool serves only the keys whose walk reaches that pool; moving it out of `shared` takes it out of global use.
+
+- **Walking the order.** A pool with no account of the request's provider group is skipped. A pool whose accounts are all parked by a 429 with no `retry-after` is skipped on the first pass; on the second, such a pool serves a subscription this request has not yet had a 429 from while it has one. A pool with nothing eligible (ceiling, cooldown, pause, save mode) hands the request to the next pool — so a lent subscription at its weekly ceiling sends its key to `shared` with no 429. A ceiling seen in response headers moves the pool's current at once; one seen only by the usage poll moves it at the next evaluation tick (at most a minute), as for `shared`. Every request starts again at the first pool, so a subscription that recovers is used again at once. Only when every pool in the walk fails does the request get the usual outcome, computed over all of them: a short park then 502, or 429 whose `retry-after` is the soonest honest recovery of any pool in the walk (an upstream-mandated park or a weekly reset). A wait of 5 s or less stays on the same subscription.
+- **Each pool schedules on its own.** Each (provider group, pool) keeps its own sticky current, Fable current and manual pin, so two keys on different pools never move each other's current. A named pool or a key's own pool may set its own `mode` (`default` / `round-robin`, `llmux pool mode`); without one it follows the scheduler's mode, and `shared` always does. Weekly ceilings, save mode and idle probes stay global.
+- **When a loan ends.** From its end time the subscription is refused at once — by new requests, its pool's current and a manual pin or switch alike — and its status reads `loan ended`. Within a minute it is paused and back in global use (`shared`), and it stays paused until resumed. An end of `reset` given while the subscription has no weekly reading is resolved from the first reading whose reset is still ahead and stored; later readings and restarts never move a stored end.
+- **Strict order, not least waste.** The walk always prefers the key's own pools, even while a `shared` subscription that resets sooner could expire unused.
+- **Seeing it.** The TUI's `pool` column, `llmux status` and `/llmux/status` show each subscription's pool (`global`, the key's name, or the pool's name), and the next-pick order is shown per pool, each led by what that pool's scheduler would serve now, in its own mode ([operational reference](operational-reference.md#subscription-pools)).
+- **Setting it.** A subscription's pool is set four ways, all through the same assign: the TUI (`d` in the account switcher, or **Pool…** in a row's right-click menu — `Global` or a key, `u` until the next reset); llmux Islands (right-click a tile → **Pool**, or the card's menu on Linux — [llmux Islands](llmux-islands.md#lend-a-subscription-to-a-key-pools)); the CLI (`llmux pool assign <account> key:<key name>`, `--until reset` ending the loan one hour before its weekly reset, `--until <time>` at that time, `llmux pool assign <account> global` to return it); and HTTP (`POST /llmux/pools/assign`). Named pools, key orders and the default order are set from the CLI or HTTP ([operational reference](operational-reference.md#subscription-pools)).
 
 ## Adding a scheduler
 

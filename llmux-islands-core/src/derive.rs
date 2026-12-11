@@ -4,10 +4,12 @@ use llmux::dashboard::{AccountDoc, DashboardDoc, ScopedWindowDoc, WindowDoc};
 use serde_json::{json, Value};
 
 use crate::contract::{
-    AccountTile, DeriveOptions, Gauge, GaugeKind, Lifecycle, Provider, TokenExpiry, UiState,
-    WarningLevel,
+    AccountTile, DeriveOptions, Gauge, GaugeKind, KeyOption, Lifecycle, Provider, TokenExpiry,
+    UiState, WarningLevel,
 };
-use crate::privacy::{display_account, sanitize_endpoint, sanitize_json_strings, sanitize_text};
+use crate::privacy::{
+    display_account, sanitize_account_text, sanitize_endpoint, sanitize_json_strings, sanitize_text,
+};
 use crate::receipts::from_activity_with_account_privacy;
 
 /// Pure DashboardDoc -> semantic UI projection. Platform-only values enter
@@ -33,8 +35,14 @@ pub(crate) fn derive_ui_state_with_account_handles(
     state.connection.error = None;
 
     let raw_current_by_group = effective_current_by_group(document);
-    let current_accounts: BTreeSet<&str> =
-        raw_current_by_group.values().map(String::as_str).collect();
+    // A lent subscription its key is using is the current account of its
+    // own lane (`current_by_lane`, `.prd/28`); `current_by_group` stays the
+    // `shared` lane.
+    let current_accounts: BTreeSet<&str> = raw_current_by_group
+        .values()
+        .chain(document.current_by_lane.values())
+        .map(String::as_str)
+        .collect();
     let mut provider_in_flight = BTreeMap::new();
     state.usage.accounts = document
         .accounts
@@ -45,14 +53,19 @@ pub(crate) fn derive_ui_state_with_account_handles(
                 .entry(provider.key().to_string())
                 .or_insert(0_u32);
             *count = count.saturating_add(account.in_flight);
-            account_tile(
+            let mut tile = account_tile(
                 account,
                 exposed_account_id(account_handles, &account.name),
                 provider,
                 current_accounts.contains(account.name.as_str()),
                 document,
                 now_ms,
-            )
+            );
+            tile.pool_label = account
+                .pool_label
+                .as_deref()
+                .map(|label| pool_text(label, document, account_handles));
+            tile
         })
         .collect();
     state.usage.current_by_group = raw_current_by_group
@@ -69,6 +82,7 @@ pub(crate) fn derive_ui_state_with_account_handles(
         .provider_in_flight
         .clone_from(&provider_in_flight);
     state.window.provider_in_flight = provider_in_flight;
+    state.usage.keys = key_options(document, account_handles);
 
     state.statistics.overview = json!({
         "requests": document.totals.requests,
@@ -208,7 +222,50 @@ fn account_tile(
         gauges,
         warning_level,
         busy_action: None,
+        // The id is posted back verbatim (`assign_pool`); the label is set
+        // by the caller with the privacy policy applied.
+        pool: account.pool.clone(),
+        pool_label: None,
+        pool_until_ms: account
+            .pool_until
+            .map(|seconds| seconds.saturating_mul(1_000)),
     }
+}
+
+/// The keys a pool menu offers: live (not revoked; suspended keys keep their
+/// pool, `.prd/28` rule 6) and sorted by name, case-insensitively, then id.
+/// The key's email never leaves the daemon document.
+fn key_options(
+    document: &DashboardDoc,
+    account_handles: &BTreeMap<String, String>,
+) -> Vec<KeyOption> {
+    let mut keys: Vec<KeyOption> = document
+        .client_keys
+        .iter()
+        .filter(|key| key.revoked_at_ms.is_none())
+        .map(|key| KeyOption {
+            id: key.id.clone(),
+            name: pool_text(&key.name, document, account_handles),
+        })
+        .collect();
+    keys.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    keys
+}
+
+/// Key and pool names are operator text: sanitized always, and with email
+/// anonymity on, account ids and email addresses in them are masked like
+/// every other free text.
+fn pool_text(
+    text: &str,
+    document: &DashboardDoc,
+    account_handles: &BTreeMap<String, String>,
+) -> String {
+    sanitize_account_text(text, document.email_anonymous, account_handles)
 }
 
 fn window_gauge(kind: GaugeKind, window: Option<&WindowDoc>, limit: f64) -> Gauge {

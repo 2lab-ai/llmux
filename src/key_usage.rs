@@ -1713,6 +1713,7 @@ mod tests {
             path: "/v1/messages".into(),
             endpoint: crate::tui::Endpoint::Anthropic,
             account: Some("a".into()),
+            pool: None,
             status: 200,
             duration: std::time::Duration::from_millis(5),
             tokens: Some(TokenCounts {

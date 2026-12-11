@@ -677,6 +677,8 @@ pub struct Capture {
     pub group: Option<String>,
     pub model: Option<String>,
     pub account: Option<String>,
+    /// Pool of the lane `account` was leased from (`.prd/28`).
+    pub pool: Option<String>,
     pub started: std::time::Instant,
     pub request: Bytes,
     pub request_headers: Vec<(String, String)>,
@@ -704,6 +706,7 @@ impl Capture {
             self.group,
             self.model,
             self.account,
+            self.pool,
             Some(status.as_u16()),
             Some(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)),
             &self.request,

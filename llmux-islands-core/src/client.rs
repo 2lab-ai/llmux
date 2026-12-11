@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::contract::{
     Action, Effect, EventDraft, LoginStatus, OperationOutcome, OperationRequest, Provider,
-    SecretString,
+    SecretString, SHARED_POOL,
 };
 use crate::privacy::{sanitize_endpoint, sanitize_text};
 
@@ -52,6 +52,18 @@ impl ClientError {
             // names or arbitrary credentials. Keep only the typed status
             // diagnostic in production errors.
             message: format!("daemon returned HTTP {}", status.as_u16()),
+        }
+    }
+
+    /// A pool write the daemon refused (400 `{error:{message}}`). This is the
+    /// one daemon body Islands shows: the reason is what the operator acts on
+    /// (e.g. "less than an hour" before the reset). It is sanitized here and
+    /// again, with account handles, by the reducer before any receipt.
+    fn refused(status: StatusCode, reason: &str) -> Self {
+        Self {
+            kind: ClientErrorKind::HttpStatus,
+            status: Some(status.as_u16()),
+            message: sanitize_text(reason),
         }
     }
 
@@ -287,6 +299,29 @@ impl DaemonClient {
                         "account resumed"
                     },
                 )
+            }
+            OperationRequest::AssignPool {
+                account_id,
+                pool,
+                until,
+            } => {
+                let mut body = json!({ "account": account_id, "pool": pool });
+                if let Some(until) = until {
+                    body["until"] = json!(until);
+                }
+                let response: Value = self
+                    .post_json_with_refusal_reason("/llmux/pools/assign", &body)
+                    .await?;
+                require_true(&response, "ok")?;
+                if response
+                    .get("entry")
+                    .and_then(|entry| entry.get("pool"))
+                    .and_then(Value::as_str)
+                    != Some(pool.as_str())
+                {
+                    return Err(invalid_response());
+                }
+                (response, assign_pool_message(pool, until.is_some()))
             }
             OperationRequest::UpdateSettings { email_anonymous } => {
                 let body = json!({ "email_anonymous": email_anonymous });
@@ -573,6 +608,34 @@ impl DaemonClient {
         self.send_json(request).await
     }
 
+    /// [`Self::post_json`] for the pool writes: a 400 carries the daemon's
+    /// `error.message` (see [`ClientError::refused`]); every other failure
+    /// keeps the status-only error.
+    async fn post_json_with_refusal_reason<T: DeserializeOwned, B: Serialize + ?Sized>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ClientError> {
+        let request = self.request(Method::POST, path)?.json(body);
+        let response = request
+            .send()
+            .await
+            .map_err(|error| ClientError::from_reqwest(&error))?;
+        let status = response.status();
+        if status == StatusCode::BAD_REQUEST {
+            let reason = response
+                .bytes()
+                .await
+                .ok()
+                .and_then(|body| refusal_reason(&body));
+            return Err(reason.map_or_else(
+                || ClientError::http(status),
+                |reason| ClientError::refused(status, &reason),
+            ));
+        }
+        Self::decode_success(response).await
+    }
+
     fn request(&self, method: Method, path: &str) -> Result<reqwest::RequestBuilder, ClientError> {
         let url = self.endpoint.join(path).map_err(|_| {
             ClientError::new(ClientErrorKind::InvalidEndpoint, "invalid daemon endpoint")
@@ -606,6 +669,12 @@ impl DaemonClient {
             .send()
             .await
             .map_err(|error| ClientError::from_reqwest(&error))?;
+        Self::decode_success(response).await
+    }
+
+    async fn decode_success<T: DeserializeOwned>(
+        response: reqwest::Response,
+    ) -> Result<T, ClientError> {
         let status = response.status();
         if !status.is_success() {
             return Err(ClientError::http(status));
@@ -725,6 +794,26 @@ fn require_array<'a>(value: &'a Value, field: &str) -> Result<&'a [Value], Clien
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .ok_or_else(invalid_response)
+}
+
+/// The receipt message of a successful `assign_pool`. The Swift executor
+/// (IslandUsageModel.swift) returns the same sentences.
+fn assign_pool_message(pool: &str, until_reset: bool) -> &'static str {
+    if pool == SHARED_POOL {
+        "subscription returned to global"
+    } else if until_reset {
+        "subscription moved to the pool until the next reset"
+    } else {
+        "subscription moved to the pool"
+    }
+}
+
+/// The daemon's refusal reason from a `relay_error` body
+/// (`{"error": {"message": "…"}}`); `None` for any other shape.
+fn refusal_reason(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let reason = value.get("error")?.get("message")?.as_str()?.trim();
+    (!reason.is_empty()).then(|| reason.to_string())
 }
 
 fn invalid_response() -> ClientError {

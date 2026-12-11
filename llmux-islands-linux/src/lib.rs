@@ -389,6 +389,7 @@ impl ControllerModel {
             "login_cancelled" => self.cancel_login(),
             "add_api_key_submitted" => self.add_api_key(&payload, now_ms),
             "pause_account_requested" => self.pause_account(&payload, now_ms),
+            "assign_pool_requested" => self.assign_pool(&payload, now_ms),
             "remove_account_confirmed" => self.remove_account(&payload, now_ms),
             "email_anonymous_changed" => self.update_email_anonymity(&payload, now_ms),
             "show_fable_changed" => match payload.get("enabled").and_then(Value::as_bool) {
@@ -537,6 +538,30 @@ impl ControllerModel {
             request: OperationRequest::PauseAccount {
                 account_id: account_id.to_string(),
                 paused,
+            },
+            target_display: Some(account_id.to_string()),
+            started_at_ms: now_ms,
+        }))
+    }
+
+    /// The account card's Pool / Until-next-reset menus (`.prd/28`):
+    /// `{account, pool, until?}` with `pool` posted back verbatim and
+    /// `until: "reset"` only for "Until next reset".
+    fn assign_pool(&mut self, payload: &Value, now_ms: u64) -> DispatchOutcome {
+        let Some(account_id) = string_field(payload, &["account", "account_id"]) else {
+            return DispatchOutcome::error("account id is required");
+        };
+        let Some(pool) = string_field(payload, &["pool"]) else {
+            return DispatchOutcome::error("pool is required");
+        };
+        let until = string_field(payload, &["until"]).map(ToString::to_string);
+        let operation_id = self.operation_id("assign-pool", payload);
+        DispatchOutcome::effects(self.apply(Action::OperationStarted {
+            id: operation_id,
+            request: OperationRequest::AssignPool {
+                account_id: account_id.to_string(),
+                pool: pool.to_string(),
+                until,
             },
             target_display: Some(account_id.to_string()),
             started_at_ms: now_ms,

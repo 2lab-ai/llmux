@@ -214,6 +214,10 @@ pub enum ActivityEvent {
         /// Whether codex fast mode is in effect for this request (always
         /// `false` for claude). Mirrors the eventual `RequestFinished.fast`.
         fast: bool,
+        /// Pool of the lane the account was leased from (`shared`,
+        /// `key:<id>` or a named pool; `.prd/28`). Mirrors the eventual
+        /// `RequestFinished.pool`.
+        pool: Option<String>,
     },
     /// Request `id` completed (any status, including upstream errors).
     RequestFinished {
@@ -223,6 +227,10 @@ pub enum ActivityEvent {
         endpoint: Endpoint,
         /// Account that served it; `None` if it failed before routing.
         account: Option<String>,
+        /// Pool of the lane `account` was leased from (`shared`, `key:<id>`
+        /// or a named pool; `.prd/28`). `None` whenever `account` is, and on
+        /// replayed history persisted before the field existed.
+        pool: Option<String>,
         /// HTTP status returned to the client.
         status: u16,
         duration: Duration,

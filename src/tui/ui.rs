@@ -78,6 +78,11 @@ const PLAN_COL_MIN: u16 = 4;
 /// Width of the `type` column: the header word `type` and its only value,
 /// `team` (every other row is blank — owner 2026-11-17).
 const TYPE_COL_WIDTH: u16 = 4;
+/// Cap of the `pool` column (`.prd/28`): `Z · until 09:00` fits whole, and a
+/// longer key or pool name is clipped with `…` before the end time.
+const POOL_COL_MAX: u16 = 22;
+/// Floor of the `pool` column: the header word `pool`.
+const POOL_COL_MIN: u16 = 4;
 /// Width of the reset-inventory column (.prd/16): 3 columns hold the header
 /// (`rst`) and every realistic cell — `?`, `—`, `3`, `3*`, `12` — so the
 /// column survives the narrow layout, where the width budget is tight.
@@ -605,6 +610,7 @@ pub(crate) fn draw(
     // stands on the footer, over whichever surface opened it.
     draw_gate(frame, view, &ctx, chrome, &mut main.hits);
     draw_login_picker(frame, chrome, &mut main.hits);
+    draw_pool_picker(frame, view, &ctx, chrome, &mut main.hits);
 
     // The footer keybar is part of the chrome and reflects the active overlay /
     // mode; drawn last so it sits above everything.
@@ -3681,6 +3687,14 @@ fn config_rows(view: &DashboardView, chrome: &Chrome) -> Vec<CfgRow> {
             note: "CLI-only; api_key is secret",
             action: None,
         },
+        CfgRow {
+            section: "scheduler",
+            label: "pools",
+            value: "config file".into(),
+            state: CfgState::ReadOnly,
+            note: "pools · account_pools · key_pools · default_pools",
+            action: None,
+        },
     ]
 }
 
@@ -4026,7 +4040,8 @@ pub(crate) fn menu_target<'a>(
 }
 
 /// The context menu's entries, in the order `App::run_menu_item` runs
-/// them: switch now, pause/resume, set limit, delete — each with the key
+/// them: switch now, pause/resume, set limit, Pool… (the switcher's pool
+/// picker, `.prd/28`), delete — each with the key
 /// that runs the same flow in the account switcher (typed while the menu is
 /// open, it runs the item too). What cannot run is shown dim and skipped:
 /// everything when there is no account to act on, and `switch now` on a
@@ -4047,6 +4062,7 @@ pub(crate) fn account_menu_items(
             .key("p")
             .disabled(none),
         MenuItem::new("set limit").key("L").disabled(none),
+        MenuItem::new("Pool…").key("d").disabled(none),
         MenuItem::new("delete")
             .key("r")
             .destructive(true)
@@ -4351,6 +4367,20 @@ fn account_modal_lines(
             },
         ));
     }
+    // Pool (`.prd/28`): the label, the pool it names when that differs
+    // (`Z · key:k-1a2b3c4d`), and when the loan ends.
+    if let Some(label) = view.pool_labels.get(&account.id.0) {
+        let label = masked_text(label, ctx.mask);
+        let mut text = if label == account.pool.0 {
+            label
+        } else {
+            format!("{label} · {}", account.pool)
+        };
+        if let Some(at) = account.lend_until {
+            text.push_str(&format!(" · until {}", until(at)));
+        }
+        rows.push(ModalRow::field("pool", text));
+    }
     rows.push(ModalRow::field(
         "order",
         match pos {
@@ -4409,24 +4439,27 @@ fn account_modal_lines(
             "group heuristic lockout — cooldown gate dropped for this group".to_string(),
         ));
     }
-    let groups_for =
-        |map: &std::collections::BTreeMap<BackendGroup, crate::scheduler::AccountId>| {
-            let names: Vec<&str> = map
-                .iter()
-                .filter(|(_, id)| **id == account.id)
-                .map(|(group, _)| group.as_str())
-                .collect();
-            if names.is_empty() {
-                dash.clone()
-            } else {
-                names.join("+")
-            }
-        };
+    // An account serves one pool, so its lanes differ by group only.
+    let groups_for = |map: &std::collections::BTreeMap<
+        crate::scheduler::LaneSlot,
+        crate::scheduler::AccountId,
+    >| {
+        let names: Vec<&str> = map
+            .iter()
+            .filter(|(_, id)| **id == account.id)
+            .map(|(slot, _)| slot.group.as_str())
+            .collect();
+        if names.is_empty() {
+            dash.clone()
+        } else {
+            names.join("+")
+        }
+    };
     let pin = snapshot
         .manual_pin
         .iter()
         .find(|(_, pin)| pin.account == account.id)
-        .map(|(group, pin)| format!("{} {}", group.as_str(), until(pin.until)))
+        .map(|(slot, pin)| format!("{} {}", slot.group.as_str(), until(pin.until)))
         .unwrap_or_else(|| dash.clone());
     rows.push(ModalRow::field(
         "current",
@@ -6042,6 +6075,10 @@ struct TableLayout {
     plan_width: u16,
     /// The `type` column (team seats only; personal rows are blank).
     show_type: bool,
+    /// The `pool` column and its width (`.prd/28`: `global`, the key's name
+    /// or the pool's name, plus ` · until HH:MM` while lent).
+    show_pool: bool,
+    pool_width: u16,
     name_width: u16,
     status_width: u16,
     /// Each stretchy gauge's bar width, and its whole cell's width.
@@ -6106,6 +6143,19 @@ fn table_layout(view: &DashboardView, ctx: &FrameCtx, width: u16) -> TableLayout
         .max()
         .unwrap_or(0) as u16)
         .clamp(PLAN_COL_MIN, PLAN_COL_MAX);
+    // `pool` (`.prd/28`, owner 2026-12-11: the first dashboard shows whether
+    // each subscription is global or a key's own): shown whenever the daemon
+    // reports pools — every row, `global` included — and absent for an older
+    // daemon, whose table is unchanged. As wide as the widest cell on screen.
+    let pool_wanted = !view.pool_labels.is_empty();
+    let pool_width = (ctx
+        .order
+        .iter()
+        .filter_map(|&idx| pool_text(view, &snapshot.accounts[idx], ctx, usize::MAX))
+        .map(|text| cells::width(&text))
+        .max()
+        .unwrap_or(0) as u16)
+        .clamp(POOL_COL_MIN, POOL_COL_MAX);
     // Minimum width of the whole row (.prd/18): every column at its floor —
     // the stretchy gauges at QUOTA_CELL_WIDTH, `status` and `account` at
     // whatever width is being tried — plus the one-column gap between each
@@ -6122,26 +6172,29 @@ fn table_layout(view: &DashboardView, ctx: &FrameCtx, width: u16) -> TableLayout
     // never gives way (.prd/18 rule 3 — the old compact `F 22h!` marker and
     // its narrow drop are gone).
     let n_gauges = 1 + show_fable as usize;
-    // `plan` / `type` widths when shown, each with its inter-column gap.
-    let plan_cols = |plan: bool, kind: bool| -> usize {
+    // `plan` / `type` / `pool` widths when shown, each with its inter-column
+    // gap.
+    let plan_cols = |plan: bool, kind: bool, pool: bool| -> usize {
         let plan = if plan { plan_width as usize + 1 } else { 0 };
         let kind = if kind { TYPE_COL_WIDTH as usize + 1 } else { 0 };
-        plan + kind
+        let pool = if pool { pool_width as usize + 1 } else { 0 };
+        plan + kind + pool
     };
-    let row_min_with = |wide: bool, status_w: usize, name_w: usize, plan: bool, kind: bool| {
-        let (fixed, base_cols) = if wide { (27, 8) } else { (14, 6) };
-        let width = fixed
-            + status_w
-            + name_w
-            + n_gauges * QUOTA_CELL_WIDTH
-            + if show_resets {
-                RESET_COL_WIDTH as usize
-            } else {
-                0
-            };
-        let ncols = base_cols + n_gauges + show_resets as usize;
-        width + (ncols - 1) + plan_cols(plan, kind)
-    };
+    let row_min_with =
+        |wide: bool, status_w: usize, name_w: usize, plan: bool, kind: bool, pool: bool| {
+            let (fixed, base_cols) = if wide { (27, 8) } else { (14, 6) };
+            let width = fixed
+                + status_w
+                + name_w
+                + n_gauges * QUOTA_CELL_WIDTH
+                + if show_resets {
+                    RESET_COL_WIDTH as usize
+                } else {
+                    0
+                };
+            let ncols = base_cols + n_gauges + show_resets as usize;
+            width + (ncols - 1) + plan_cols(plan, kind, pool)
+        };
     let avail = width as usize;
     // The wide column set is used whenever it actually FITS (Z 2026-07-13:
     // the fixed 150 threshold predated the NAME_COL_MAX cap — at ~149 cols it
@@ -6151,32 +6204,39 @@ fn table_layout(view: &DashboardView, ctx: &FrameCtx, width: u16) -> TableLayout
     // genuinely have no room, and the wide set never buys itself room by
     // clipping names. WIDE_TABLE_AT now governs only the models table.
     //
-    // `plan` / `type` count toward that fit: the operator asked for them
-    // (2026-11-16), so they outrank `req` / `tok`.
+    // `plan` / `type` / `pool` count toward that fit: the operator asked for
+    // them (2026-11-16, 2026-12-11), so they outrank `req` / `tok`.
     let wide = row_min_with(
         true,
         STATUS_COL_MIN,
         name_wanted as usize,
         plan_wanted,
         type_wanted,
+        pool_wanted,
     ) <= avail;
-    // Then, in the chosen set, `type` gives way before `plan`, and both
-    // before the `account` column shrinks: each is kept only while the row
-    // fits with `status` at its floor and the name at its full width.
+    // Then, in the chosen set, `type` gives way before `plan`, `plan` before
+    // `pool`, and all three before the `account` column shrinks: each is kept
+    // only while the row fits with `status` at its floor and the name at its
+    // full width. `pool` goes last of the three — it is what tells a
+    // subscription lent to a key from a global one.
+    let name_full = name_wanted as usize;
+    let show_pool =
+        pool_wanted && row_min_with(wide, STATUS_COL_MIN, name_full, false, false, true) <= avail;
     let show_plan = plan_wanted
-        && row_min_with(wide, STATUS_COL_MIN, name_wanted as usize, true, false) <= avail;
+        && row_min_with(wide, STATUS_COL_MIN, name_full, true, false, show_pool) <= avail;
     let show_type = type_wanted
         && show_plan
-        && row_min_with(wide, STATUS_COL_MIN, name_wanted as usize, true, true) <= avail;
+        && row_min_with(wide, STATUS_COL_MIN, name_full, true, true, show_pool) <= avail;
     let row_min = |wide: bool, status_w: usize, name_w: usize| {
-        row_min_with(wide, status_w, name_w, show_plan, show_type)
+        row_min_with(wide, status_w, name_w, show_plan, show_type, show_pool)
     };
     // Give-way order (.prd/18 rule 4, owner 2026-09-18 "status 창부터 줄여줘
     // (최소칸 8칸)"; the `5h` stub that dropped second is gone, owner
     // 2026-11-04; `type` / `plan` added 2026-11-16), each step taken only when
     // the one before it was not enough:
     //   1. `status` shrinks 20 → 8,
-    //   2. `type` drops, then `plan` drops (the detail pane keeps both),
+    //   2. `type` drops, then `plan`, then `pool` (the detail pane keeps
+    //      all three),
     //   3. the `account` column shrinks to NAME_COL_MIN (names clip; the full
     //      id stays in the detail pane),
     //   4. below that the table clips as it always did — ratatui shaves the
@@ -6210,11 +6270,32 @@ fn table_layout(view: &DashboardView, ctx: &FrameCtx, width: u16) -> TableLayout
         show_plan,
         plan_width,
         show_type,
+        show_pool,
+        pool_width,
         name_width,
         status_width,
         bar_width,
         gauge_cell,
     }
+}
+
+/// One account's `pool` cell text in at most `width` cells
+/// ([`super::view::pool_cell`]), the label masked like every other name
+/// under `email_anonymous` (a key may be named after a person's email).
+/// `None` when the daemon reported no pool for the account.
+fn pool_text(
+    view: &DashboardView,
+    account: &AccountSnapshot,
+    ctx: &FrameCtx,
+    width: usize,
+) -> Option<String> {
+    let label = view.pool_labels.get(&account.id.0)?;
+    Some(super::view::pool_cell(
+        &masked_text(label, ctx.mask),
+        account.lend_until,
+        ctx.tz_offset,
+        width,
+    ))
 }
 
 /// The display position the account cursor is on, in the modes that have
@@ -6225,6 +6306,7 @@ fn cursor_pos(chrome: &Chrome, len: usize) -> Option<usize> {
         | Mode::ConfirmRemove { idx }
         | Mode::ConfirmReset { idx }
         | Mode::EditLimits { idx }
+        | Mode::PoolPicker { idx, .. }
         | Mode::ContextMenu { idx, .. } => Some(idx.min(len.saturating_sub(1))),
         // NewLogin is a provider picker, not an account-row cursor; the
         // config-editor modes live in the Config overlay.
@@ -6359,6 +6441,10 @@ fn draw_accounts_with(
             header.push(Cell::from("type"));
             constraints.push(Constraint::Length(TYPE_COL_WIDTH));
         }
+        if layout.show_pool {
+            header.push(Cell::from("pool"));
+            constraints.push(Constraint::Length(layout.pool_width));
+        }
         header.push(Cell::from("status"));
         constraints.push(Constraint::Length(layout.status_width));
         for title in ["7d RESET", "7d Fbl RESET"].into_iter().take(n_gauges) {
@@ -6472,8 +6558,14 @@ impl CompactKind {
             Some(IneligibleReason::CoolingDown | IneligibleReason::FableCoolingDown) => {
                 CompactKind::Cooling
             }
-            // Save mode holds like a pause (its word says `saved`).
-            Some(IneligibleReason::Paused | IneligibleReason::Saved) => CompactKind::Paused,
+            // Save mode and an ended loan hold like a pause (their words say
+            // `saved` / `loan ended`); the gate never says `NotInLane`.
+            Some(
+                IneligibleReason::Paused
+                | IneligibleReason::Saved
+                | IneligibleReason::LendEnded
+                | IneligibleReason::NotInLane,
+            ) => CompactKind::Paused,
             Some(IneligibleReason::UsageStale) => CompactKind::Stale,
         }
     }
@@ -6544,6 +6636,7 @@ fn compact_word(
             None => "cooling".into(),
         },
         (CompactKind::Paused, Some(IneligibleReason::Saved)) => "saved".into(),
+        (CompactKind::Paused, Some(IneligibleReason::LendEnded)) => "loan ended".into(),
         (kind, _) => kind.word().into(),
     }
 }
@@ -6771,6 +6864,8 @@ struct RowParts {
     plan: Option<Span<'static>>,
     /// Present when the `type` column is shown.
     kind: Option<Span<'static>>,
+    /// Present when the `pool` column is shown.
+    pool: Option<Span<'static>>,
     status: Span<'static>,
     seven: GaugeParts,
     /// Present when the `7d Fbl` column is on.
@@ -6915,6 +7010,19 @@ fn account_row_parts(
             Style::new().fg(THEME.accent).add_modifier(Modifier::BOLD),
         )
     });
+    // Pool (`.prd/28`), in the slot the header/constraints reserve: `global`
+    // is dimmed — the default — while a key's or a named pool stands out in
+    // the accent color, since that subscription is out of global use.
+    let pool = layout.show_pool.then(|| {
+        let text =
+            pool_text(view, account, ctx, usize::from(layout.pool_width)).unwrap_or_default();
+        let style = if account.pool.is_shared() {
+            dim()
+        } else {
+            Style::new().fg(THEME.accent)
+        };
+        Span::styled(text, style)
+    });
     RowParts {
         marker,
         group: Span::styled(
@@ -6925,6 +7033,7 @@ fn account_row_parts(
         name,
         plan,
         kind,
+        pool,
         status: status_span(account, gate, is_current, params, now, ctx.frame),
         seven,
         fable,
@@ -6950,6 +7059,7 @@ fn account_row(parts: RowParts, bar_width: usize) -> Row<'static> {
     ];
     cells.extend(parts.plan.map(Cell::from));
     cells.extend(parts.kind.map(Cell::from));
+    cells.extend(parts.pool.map(Cell::from));
     cells.push(Cell::from(parts.status));
     cells.push(parts.seven.cell(bar_width));
     cells.extend(parts.fable.map(|fable| fable.cell(bar_width)));
@@ -7115,7 +7225,8 @@ impl FoldBounds {
 /// colors kept, only the fill bar goes), and the status field is left out
 /// when the label column shows the status every member shares. The `plan` /
 /// `type` cells stay out: the fold packs spent accounts by their windows, and
-/// the detail pane names the plan of whichever one is selected.
+/// the detail pane names the plan of whichever one is selected. The `pool`
+/// cell stays in (`.prd/28`: every subscription row says global or lent).
 fn fold_fields(parts: RowParts, with_status: bool, bounds: &FoldBounds) -> Vec<FoldField> {
     let field = |header: &'static str, right: bool, spans: Vec<Span<'static>>| {
         let field = packed_grid::Field::new(spans);
@@ -7137,6 +7248,9 @@ fn fold_fields(parts: RowParts, with_status: bool, bounds: &FoldBounds) -> Vec<F
         field("#", true, vec![parts.number]),
         field("account", false, vec![parts.name]),
     ];
+    // The pool stays with the account (`.prd/28`: every row says whether it
+    // is global or lent), unlike `plan` / `type`.
+    fields.extend(parts.pool.map(|pool| field("pool", false, vec![pool])));
     if with_status {
         fields.push(field("status", false, vec![parts.status]));
     }
@@ -7368,7 +7482,10 @@ fn status_span(
             None,
             Style::new().fg(THEME.fail).add_modifier(Modifier::BOLD),
         ),
-        IneligibleReason::Paused | IneligibleReason::Saved => (None, Style::new().fg(THEME.wait)),
+        IneligibleReason::Paused
+        | IneligibleReason::Saved
+        | IneligibleReason::LendEnded
+        | IneligibleReason::NotInLane => (None, Style::new().fg(THEME.wait)),
         IneligibleReason::SevenDayOverThreshold => (
             Some(SpinnerKind::Breathe.glyph(frame)),
             Style::new().fg(THEME.crit),
@@ -7896,11 +8013,12 @@ const BOUND_SPANS: [Duration; 3] = [
 /// The statuses the detail line can show: eligible, or one of the reasons
 /// `select::eligibility` returns (select.rs `gate`, 147-193 at 7fddcc2 —
 /// the Fable reasons are scope-gated out of it).
-const DETAIL_GATES: [Option<IneligibleReason>; 7] = [
+const DETAIL_GATES: [Option<IneligibleReason>; 8] = [
     None,
     Some(IneligibleReason::AuthUnhealthy),
     Some(IneligibleReason::Paused),
     Some(IneligibleReason::Saved),
+    Some(IneligibleReason::LendEnded),
     Some(IneligibleReason::CoolingDown),
     Some(IneligibleReason::SevenDayOverThreshold),
     Some(IneligibleReason::UsageStale),
@@ -8102,6 +8220,8 @@ fn band_width_bounds(view: &DashboardView, rows: usize) -> BandWidths {
                     .get(&a.id.0)
                     .and_then(super::view::plan_summary)
                     .as_deref(),
+                // The end time's width does not depend on the zone.
+                detail_pool(view, a, mask, 0).as_deref(),
             );
             spans.push(Span::raw(order.clone()));
             Line::from(spans).width() + status
@@ -8915,6 +9035,7 @@ fn detail_parts(view: &DashboardView, ctx: &FrameCtx, chrome: &Chrome) -> Option
         | Mode::ConfirmRemove { idx }
         | Mode::ConfirmReset { idx }
         | Mode::EditLimits { idx }
+        | Mode::PoolPicker { idx, .. }
         | Mode::ContextMenu { idx, .. } => idx.min(ctx.order.len().saturating_sub(1)),
         // NewLogin keeps the detail pane on the current account.
         Mode::Normal
@@ -8950,6 +9071,7 @@ fn detail_parts_at(view: &DashboardView, ctx: &FrameCtx, pos: usize) -> Option<D
             .get(&account.id.0)
             .and_then(super::view::plan_summary)
             .as_deref(),
+        detail_pool(view, account, ctx.mask, ctx.tz_offset).as_deref(),
     );
     let status = status_span(account, gate, is_current, params, now, ctx.frame);
     let token = detail_token_line(account, view.refresh_ahead, now, ctx.tz_offset);
@@ -9051,8 +9173,14 @@ fn history_failure_lines(
 
 /// ` {id}` bold + ` · {kind}` dim, then ` · {plan}` when the daemon knows the
 /// account's subscription plan (`.prd/25`; `max20`, `max5 team` —
-/// [`super::view::plan_summary`]) — the detail pane's first line.
-fn detail_name_spans(name: String, kind: &str, plan: Option<&str>) -> Vec<Span<'static>> {
+/// [`super::view::plan_summary`]), then ` · {pool}` when the daemon reports
+/// pools ([`detail_pool`]) — the detail pane's first line.
+fn detail_name_spans(
+    name: String,
+    kind: &str,
+    plan: Option<&str>,
+    pool: Option<&str>,
+) -> Vec<Span<'static>> {
     let mut spans = vec![
         Span::styled(
             format!(" {name}"),
@@ -9066,7 +9194,30 @@ fn detail_name_spans(name: String, kind: &str, plan: Option<&str>) -> Vec<Span<'
             Style::new().fg(THEME.accent),
         ));
     }
+    if let Some(pool) = pool {
+        spans.push(Span::styled(format!(" · {pool}"), dim()));
+    }
     spans
+}
+
+/// The detail pane's pool phrase (`.prd/28`): `pool global`, `pool Z`, and
+/// with an end time `pool Z until 12/11 09:00` — dated, since a loan can run
+/// for up to 30 days. The label is masked like the table's `pool` cell.
+/// `None` when the daemon reports no pool for the account.
+fn detail_pool(
+    view: &DashboardView,
+    account: &AccountSnapshot,
+    mask: bool,
+    tz_offset: i64,
+) -> Option<String> {
+    let label = masked_text(view.pool_labels.get(&account.id.0)?, mask);
+    Some(match account.lend_until {
+        Some(until) => format!(
+            "pool {label} until {}",
+            format::month_day_hm(until, tz_offset)
+        ),
+        None => format!("pool {label}"),
+    })
 }
 
 /// ` token {expiry · refreshed · refresh due}`.
@@ -9844,6 +9995,26 @@ fn draw_activity(
                 " {}",
                 pad_cells_left(PENDING_CELL, metrics.cost_w)
             )));
+            // The pool the request was leased from (`.prd/28`), once routed
+            // and only when it is not `shared`: a lent subscription serving
+            // its key reads `pool Z`. After the aligned columns, so nothing
+            // shifts; the key name is masked like the Name column.
+            if let Some(pool) = request
+                .pool
+                .as_deref()
+                .filter(|p| *p != crate::scheduler::PoolId::SHARED)
+            {
+                let label = crate::scheduler::PoolId(pool.to_string()).label(|id| {
+                    view.client_keys
+                        .iter()
+                        .find(|k| k.id == id)
+                        .map(|k| k.name.as_str())
+                });
+                spans.push(Span::styled(
+                    format!(" pool {}", masked_text(&label, view.email_anonymous)),
+                    Style::new().fg(THEME.accent),
+                ));
+            }
             // Derived session title (U2) — seeded at START time for exactly
             // this reason, so it does not pop into existence at the finish.
             if let Some(label) = request
@@ -12279,12 +12450,98 @@ fn draw_login_picker(frame: &mut Frame, chrome: &Chrome, hits: &mut Hits) {
     }
 }
 
+/// Rows the pool picker shows before it scrolls.
+pub(crate) const POOL_PICKER_ROWS: usize = 10;
+
+/// The switcher's pool picker (`d`, `.prd/28`; twolab-tui `select_list`)
+/// over `choices` ([`DashboardView::pool_choices`]) with its cursor on
+/// `item`: `Global`, the live keys by name, then the named pools, the
+/// account's own pool marked `(current)`. Names are operator text, masked
+/// like every other name under `email_anonymous`. Rows are not numbered: only
+/// Enter and `u` assign. Built fresh from `Mode::PoolPicker` for every draw,
+/// so the mode stays the one source of truth.
+fn pool_list(
+    choices: &[super::view::PoolChoice],
+    item: usize,
+    mask: bool,
+) -> twolab_tui::select_list::SelectList {
+    use twolab_tui::select_list::{RowDisplay, SelectItem, SelectList};
+    use twolab_tui::{Key, KeyInput};
+    let items = choices
+        .iter()
+        .map(|choice| {
+            let row = SelectItem::new(masked_text(&choice.label, mask))
+                .description(masked_text(&choice.note, mask));
+            if choice.current {
+                row.current()
+            } else {
+                row
+            }
+        })
+        .collect();
+    let mut list = SelectList::new(items)
+        .numbered(false)
+        .row_display(RowDisplay::SingleLine)
+        .max_rows(POOL_PICKER_ROWS)
+        .footer(Line::styled(
+            "a key's pool takes the subscription out of global use; u ends the loan 1 h \
+             before its weekly reset",
+            dim(),
+        ))
+        .theme(THEME);
+    // The list opens on its `(current)` row; walk from the top instead, so
+    // the cursor drawn is the row Enter assigns.
+    list.key(KeyInput::new(Key::Home));
+    select_at(&mut list, item);
+    list
+}
+
+/// Draw the pool picker as a card standing on the footer, titled with the
+/// account it moves (pinned when it opened, like the context menu); the
+/// footer row lists its keys.
+fn draw_pool_picker(
+    frame: &mut Frame,
+    view: &DashboardView,
+    ctx: &FrameCtx,
+    chrome: &Chrome,
+    hits: &mut Hits,
+) {
+    use twolab_tui::render::Renderable;
+    let Mode::PoolPicker { idx, item } = chrome.mode else {
+        return;
+    };
+    let target = menu_target(view, chrome.pool_account.as_deref(), &ctx.order, idx);
+    let name = match target {
+        Err(pinned) => format!(
+            "{} — gone",
+            row_account_name(pinned, ctx.mask, &view.domain_abbrev)
+        ),
+        Ok(Some(a)) => row_account_name(&a.id.0, ctx.mask, &view.domain_abbrev),
+        Ok(None) => "?".into(),
+    };
+    let list = pool_list(&view.pool_choices(target.ok().flatten()), item, ctx.mask);
+    let body = list.desired_height(card_width(frame.area()).saturating_sub(2));
+    let title = format!("pool · {name}");
+    if let Some(inner) = footer_card(frame, hits, body, &title, THEME.accent) {
+        frame.render_widget(&list, inner);
+    }
+}
+
+/// The pool picker's keys (its footer and the `?` help).
+const POOL_PICKER_KEYS: [(&str, &str); 4] = [
+    ("↑/k ↓/j", "move"),
+    ("Enter", "assign"),
+    ("u", "until reset"),
+    ("Esc", "close"),
+];
+
 /// The account switcher's keys (`s`; its footer and the `?` help).
-const SELECT_KEYS: [(&str, &str); 6] = [
+const SELECT_KEYS: [(&str, &str); 7] = [
     ("↑/k ↓/j", "move"),
     ("Enter", "switch"),
     ("p", "pause"),
     ("L", "limits"),
+    ("d", "pool"),
     ("n", "new login"),
     ("Esc", "cancel"),
 ];
@@ -12338,6 +12595,7 @@ fn help_groups(chrome: &Chrome) -> Vec<twolab_tui::key_hints::HintGroup<'static>
         groups.push(group(title, &overlay_hints(overlay, chrome, true).1));
     }
     groups.push(group("switcher (s)", &SELECT_KEYS));
+    groups.push(group("pool picker (d)", &POOL_PICKER_KEYS));
     groups.push(group(
         "text fields (add key · limits · config)",
         &field_keys("apply"),
@@ -12652,6 +12910,8 @@ fn draw_footer(frame: &mut Frame, area: Rect, chrome: &Chrome, mask: bool) -> Op
             keybar(title, &hints, area.width)
         }
         Mode::Select { .. } => keybar(None, &SELECT_KEYS, area.width),
+        // Pool picker: the rows are the card above (`draw_pool_picker`).
+        Mode::PoolPicker { .. } => keybar(Some("pool"), &POOL_PICKER_KEYS, area.width),
         Mode::EditLimits { .. } => {
             let (bar, width) = field_bar(
                 " limits (7d,fbl %)",
@@ -12907,6 +13167,8 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: kind,
             group,
+            pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -12946,6 +13208,8 @@ mod tests {
             usage_stats: Vec::new(),
             usage_controls: Default::default(),
             plans: Default::default(),
+            pool_labels: Default::default(),
+            named_pools: Vec::new(),
             auth_history: Default::default(),
             health: Default::default(),
             session_labels: Default::default(),
@@ -12968,6 +13232,7 @@ mod tests {
                 current: BTreeMap::new(),
                 fable_current: BTreeMap::new(),
                 manual_pin: Default::default(),
+                pool_modes: Default::default(),
             },
             last_switch: None,
             poll_health: HashMap::new(),
@@ -13781,6 +14046,8 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: kind,
             group,
+            pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -14149,6 +14416,161 @@ mod tests {
             saw_plan_drop_at.expect("plan drops"),
         );
         assert!(t > p, "type ({t}) gives way before plan ({p})");
+    }
+
+    /// `usage_control_view` with pools (`.prd/28`): the Codex account global,
+    /// the Claude account lent to key `k-1` (named `Z`) until `until` and the
+    /// current of that key's lane.
+    fn pool_view(until: SystemTime) -> DashboardView {
+        let mut view = usage_control_view();
+        let mut lane_current = None;
+        for account in &mut view.snapshot.accounts {
+            let label = if account.credential_kind == "oauth" {
+                account.pool = crate::scheduler::PoolId::for_key("k-1");
+                account.lend_until = Some(until);
+                lane_current = Some(account.id.clone());
+                "Z"
+            } else {
+                "global"
+            };
+            view.pool_labels
+                .insert(account.id.0.clone(), label.to_string());
+        }
+        let slot = crate::scheduler::LaneSlot {
+            group: crate::routing::BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::for_key("k-1"),
+        };
+        view.snapshot
+            .current
+            .insert(slot, lane_current.expect("an oauth account"));
+        view
+    }
+
+    /// Scenario 11 (owner 2026-12-11: "첫 대시보드에서 각각의 구독이 global인지
+    /// 특정 key의 dedicated pool인지 확인할수 있어야함"): the MAIN accounts
+    /// table at the receipts' 200x45 has a `pool` column reading `global` or
+    /// the key's name, with the loan's end in local time.
+    #[test]
+    fn main_accounts_table_shows_global_or_the_key_name_in_a_pool_column() {
+        let until = SystemTime::now() + Duration::from_secs(3 * 3600);
+        let view = pool_view(until);
+        let rows = render_rows(&view, &chrome_overlay(Overlay::None), 200, 45);
+        let frame = rows.join("\n");
+        let header = rows
+            .iter()
+            .find(|r| r.contains("account") && r.contains("status"))
+            .unwrap_or_else(|| panic!("header row:\n{frame}"));
+        // Columns in cells (the `►` marker is one cell, several bytes).
+        let cell = |row: &str, needle: &str| row.find(needle).map(|b| row[..b].chars().count());
+        let col = |word: &str| cell(header, word).unwrap_or_else(|| panic!("{word}: {header}"));
+        assert!(
+            col("account") < col("pool") && col("pool") < col("status"),
+            "{header}"
+        );
+        let hm = format::clock_hm(until, format::local_offset_secs(until));
+        let lent = rows
+            .iter()
+            .find(|r| r.contains("me@ex") && r.contains(&format!("Z · until {hm}")))
+            .unwrap_or_else(|| panic!("lent row:\n{frame}"));
+        assert_eq!(
+            cell(lent, "Z · until"),
+            Some(col("pool")),
+            "{lent}\n{header}"
+        );
+        // The key lane's current is in use: marked like the global current.
+        assert!(lent.trim_start().starts_with('►'), "{lent}");
+        let global = rows
+            .iter()
+            .find(|r| r.contains(" global "))
+            .unwrap_or_else(|| panic!("global row:\n{frame}"));
+        assert!(!global.contains('►'), "{global}");
+        assert_eq!(
+            cell(global, "global"),
+            Some(col("pool")),
+            "{global}\n{header}"
+        );
+        // An older daemon reports no pools: no column at all.
+        let plain = render_rows(
+            &usage_control_view(),
+            &chrome_overlay(Overlay::None),
+            200,
+            45,
+        );
+        assert!(
+            !plain
+                .iter()
+                .any(|r| r.contains("account") && r.contains(" pool ")),
+            "{}",
+            plain.join("\n")
+        );
+    }
+
+    /// Give-way (`.prd/18` + `.prd/28`): as the pane narrows, `status`
+    /// shrinks first, then `type`, then `plan` drop, then `pool`, and only
+    /// then does the `account` column clip.
+    #[test]
+    fn the_pool_column_gives_way_after_plan_and_before_the_account_name() {
+        let mut view = plan_view();
+        for account in &view.snapshot.accounts.clone() {
+            view.pool_labels
+                .insert(account.id.0.clone(), "global".to_string());
+        }
+        let ctx = frame_ctx(&view, &chrome_overlay(Overlay::None));
+        let layout_at = |w: u16| table_layout(&view, &ctx, w);
+        let full = layout_at(220);
+        assert!(full.show_pool && full.show_plan && full.show_type, "220");
+        let mut pool_drop = None;
+        let mut plan_drop = None;
+        let mut prev = full;
+        for w in (50..220).rev() {
+            let now = layout_at(w);
+            if prev.show_plan && !now.show_plan {
+                assert!(now.show_pool, "plan dropped at {w} after pool");
+                plan_drop.get_or_insert(w);
+            }
+            if prev.show_pool && !now.show_pool {
+                assert!(!prev.show_plan, "pool dropped at {w} while plan was shown");
+                assert_eq!(usize::from(prev.status_width), STATUS_COL_MIN, "{w}");
+                pool_drop.get_or_insert(w);
+            }
+            if now.name_width < prev.name_width {
+                assert!(!now.show_pool, "account shrank at {w} while pool shown");
+            }
+            prev = now;
+        }
+        assert!(plan_drop.expect("plan drops") > pool_drop.expect("pool drops"));
+    }
+
+    /// The pool cell keeps the end time and clips a long name with `…`.
+    #[test]
+    fn pool_cell_clips_the_name_and_keeps_the_end_time() {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(9 * 3600);
+        assert_eq!(
+            super::super::view::pool_cell("global", None, 0, 22),
+            "global"
+        );
+        assert_eq!(
+            super::super::view::pool_cell("Z", Some(at), 0, 22),
+            "Z · until 09:00"
+        );
+        assert_eq!(
+            super::super::view::pool_cell("Z", Some(at), 3600, 22),
+            "Z · until 10:00",
+            "local time"
+        );
+        assert_eq!(
+            super::super::view::pool_cell("alice-laptop-key", Some(at), 0, 22),
+            "alice-l… · until 09:00"
+        );
+        assert_eq!(
+            super::super::view::pool_cell("alice-laptop-key", None, 0, 10),
+            "alice-lap…"
+        );
+        // No room for two cells of the name next to the time: the time goes.
+        assert_eq!(
+            super::super::view::pool_cell("alice", Some(at), 0, 15),
+            "alice"
+        );
     }
 
     /// Review P2: a plan the daemon knows only by its upstream values (a tier
@@ -14871,6 +15293,7 @@ mod tests {
             pane_heights: Default::default(),
             menu_anchor: None,
             menu_account: None,
+            pool_account: None,
             chart_days: 14,
             perf_days: 14,
             perf_cursor: 0,
@@ -15317,6 +15740,7 @@ mod tests {
             tenant: None,
             excerpt: None,
             client_name: None,
+            pool: None,
             started_at: std::time::SystemTime::UNIX_EPOCH,
         }];
         let text = render(&view, &chrome_overlay(Overlay::None), 160, 30);
@@ -17715,6 +18139,7 @@ mod tests {
             tenant: None,
             excerpt: None,
             client_name: None,
+            pool: None,
             started_at: std::time::SystemTime::UNIX_EPOCH,
         }];
         let text = render(&view, &chrome_overlay(Overlay::None), 160, 30);
@@ -17748,6 +18173,7 @@ mod tests {
             tenant: None,
             excerpt: None,
             client_name: None,
+            pool: None,
             started_at: std::time::SystemTime::UNIX_EPOCH,
         }];
         let text = render(&view, &chrome_overlay(Overlay::None), 160, 30);
@@ -17783,6 +18209,7 @@ mod tests {
             tenant: None,
             excerpt: None,
             client_name: None,
+            pool: None,
             started_at: std::time::SystemTime::UNIX_EPOCH,
         }];
         let rows = render_rows(&view, &chrome_overlay(Overlay::None), 160, 30);
@@ -17795,6 +18222,57 @@ mod tests {
                 < row.find("[opus-4-8]").unwrap_or(usize::MAX),
             "kind → badge order on the in-flight row: {row}"
         );
+    }
+
+    /// `.prd/28` W18: a running request served from a key's pool names the
+    /// pool (the key's name) after the aligned columns; one served from
+    /// `shared` adds nothing, and the column positions do not move.
+    #[test]
+    fn in_flight_row_names_the_key_pool_it_was_leased_from() {
+        let mut view = view_with(Vec::new());
+        view.client_keys = vec![crate::dashboard::KeyRowDoc {
+            id: "k-1".into(),
+            name: "Z".into(),
+            email: None,
+            kind: "default".into(),
+            key_prefix: "lmk-test".into(),
+            suspended: false,
+            created_at_ms: 1,
+            revoked_at_ms: None,
+            retired_secret: None,
+        }];
+        let running = |id: u64, pool: Option<&str>| super::super::activity::InFlight {
+            id,
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            endpoint: crate::tui::Endpoint::Anthropic,
+            account: Some(format!("claude:a{id}@example.com")),
+            group: Some("claude".into()),
+            model: Some("claude-opus-4-8".into()),
+            effort: None,
+            fast: false,
+            kind: None,
+            user_id: None,
+            tenant: None,
+            excerpt: None,
+            client_name: None,
+            pool: pool.map(str::to_string),
+            started_at: std::time::SystemTime::UNIX_EPOCH,
+        };
+        view.in_flight = vec![running(1, Some("shared")), running(2, Some("key:k-1"))];
+        let rows = render_rows(&view, &chrome_overlay(Overlay::None), 160, 30);
+        let row = |needle: &str| {
+            rows.iter()
+                .find(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle}:\n{}", rows.join("\n")))
+                .clone()
+        };
+        let lent = row("a2@ex");
+        let shared = row("a1@ex");
+        assert!(lent.contains(" pool Z"), "{lent}");
+        assert!(!shared.contains("pool"), "{shared}");
+        assert_eq!(lent.find("[opus-4-8]"), shared.find("[opus-4-8]"));
+        assert_eq!(lent.find(" → "), shared.find(" → "));
     }
 
     /// activity in-flight identity: a RUNNING row shows WHO is asking and
@@ -17821,6 +18299,7 @@ mod tests {
             tenant: Some("k-t1".into()),
             excerpt: Some("hello world".into()),
             client_name: Some("Z (U0TESTUSER1)".into()),
+            pool: None,
             started_at: std::time::SystemTime::now(),
         }];
         let rows = render_rows(&view, &chrome_overlay(Overlay::None), 160, 30);
@@ -17917,6 +18396,7 @@ mod tests {
             tenant: Some("k-t1".into()),
             excerpt: Some("hello world".into()),
             client_name: Some(client_name.into()),
+            pool: None,
             started_at: std::time::SystemTime::now() - running_for,
         }];
         view.completed = vec![Completed {
@@ -18977,6 +19457,8 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: Some(QuotaWindow {
                 utilization: 0.61,
                 resets_at: now + Duration::from_secs(400_000),
@@ -19011,14 +19493,16 @@ mod tests {
                 fable_weekly_max: None,
             },
         }];
-        view.snapshot
-            .current
-            .insert(BackendGroup::Claude, AccountId(name.clone()));
-        view.snapshot
-            .fable_current
-            .insert(BackendGroup::Claude, AccountId(name.clone()));
+        view.snapshot.current.insert(
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
+            AccountId(name.clone()),
+        );
+        view.snapshot.fable_current.insert(
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
+            AccountId(name.clone()),
+        );
         view.snapshot.manual_pin.insert(
-            BackendGroup::Claude,
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
             ManualPin {
                 account: AccountId(name.clone()),
                 until: now + Duration::from_secs(240),
@@ -19205,6 +19689,8 @@ mod tests {
                 login_expires_at_ms: None,
                 credential_kind: kind,
                 group,
+                pool: crate::scheduler::PoolId::shared(),
+                lend_until: None,
                 seven_day: seven,
                 scoped_limits: Vec::new(),
                 scoped_cooldowns: Vec::new(),
@@ -19313,6 +19799,8 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: kind,
             group,
+            pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -20125,6 +20613,8 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "gemini",
             group: BackendGroup::Gemini,
+            pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -20170,6 +20660,8 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -20225,6 +20717,8 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -20258,13 +20752,14 @@ mod tests {
         };
         assert_eq!(
             row("┌ b@x.com "),
-            14,
+            13,
             "titled with the pinned account:\n{frame}"
         );
         for (label, key) in [
             ("switch now", "⏎"),
             ("resume", "p"),
             ("set limit", "L"),
+            ("Pool…", "d"),
             ("delete", "r"),
         ] {
             let line = &rows[row(label)];
@@ -20283,7 +20778,7 @@ mod tests {
         // The dim item has no rect; the selection settled on `resume`.
         assert_eq!(menu.hit(menu.area.x + 2, switch), None);
         assert_eq!(menu.hit(menu.area.x + 2, row("resume") as u16), Some(1));
-        assert_eq!(menu.hit(menu.area.x + 2, delete), Some(3));
+        assert_eq!(menu.hit(menu.area.x + 2, delete), Some(4));
         let resume = row("resume") as u16;
         assert!(buf[(menu.area.x + 2, resume)]
             .modifier
@@ -20448,6 +20943,24 @@ mod tests {
             created_at_ms: 1,
             revoked_at_ms: Some(2),
         });
+        config.pools.insert(
+            "lent".into(),
+            crate::config::PoolConfig {
+                mode: Some(crate::config::SchedulerMode::RoundRobin),
+            },
+        );
+        config.account_pools.insert(
+            "a@x.com".into(),
+            crate::config::AccountPool {
+                pool: "lent".into(),
+                until: Some(1_800_000_000),
+                until_source: Some("reset".into()),
+            },
+        );
+        config
+            .key_pools
+            .insert("k-00000001".into(), vec!["lent".into()]);
+        config.default_pools.push("lent".into());
         // Compile-time exhaustiveness: destructure every schema struct with
         // NO `..` rest pattern, so adding a field anywhere in the config
         // schema fails to COMPILE here — forcing this fixture (fill new
@@ -20482,8 +20995,22 @@ mod tests {
                 events: _,
                 remote,
                 client_keys: _,
+                pools,
+                account_pools,
+                key_pools: _,
+                default_pools: _,
                 accounts: _,
             } = &config;
+            for pool in pools.values() {
+                let crate::config::PoolConfig { mode: _ } = pool;
+            }
+            for entry in account_pools.values() {
+                let crate::config::AccountPool {
+                    pool: _,
+                    until: _,
+                    until_source: _,
+                } = entry;
+            }
             let crate::config::schema::ClaudeCodeConfig {
                 gpt_model_mapping,
                 auto_classifier_model: _,
@@ -20659,12 +21186,20 @@ mod tests {
             "remote.port",
             "remote.api_key",
             "client_keys",
+            "default_pools",
             "accounts",
         ];
         // Collections whose leaf paths embed RUNTIME keys (`pricing.<model>.
         // input`…). The trailing dot bounds the match: `pricing.` can never
         // absorb a future sibling like `pricing_mode`.
-        const COVERED_PREFIX: &[&str] = &["pricing.", "domain_abbrev.", "account_limits."];
+        const COVERED_PREFIX: &[&str] = &[
+            "pricing.",
+            "domain_abbrev.",
+            "account_limits.",
+            "pools.",
+            "account_pools.",
+            "key_pools.",
+        ];
         for path in &paths {
             assert!(
                 COVERED_EXACT.iter().any(|c| path == c)
@@ -20924,6 +21459,8 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: None,
             // Test helpers default `scoped_limits` empty; this one carries a
             // live, engaged Fable weekly bucket at 97%.
@@ -20962,7 +21499,7 @@ mod tests {
         let mut view = view_with(Vec::new());
         view.snapshot.accounts = vec![fable_account()];
         view.snapshot.current.insert(
-            BackendGroup::Claude,
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
             AccountId("claude:me@example.com".into()),
         );
 
@@ -21169,6 +21706,8 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: kind,
             group,
+            pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: Some(window(0.20)),
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -21423,7 +21962,7 @@ mod tests {
         let mut view = view_with(Vec::new());
         view.snapshot.accounts = vec![fable_account()];
         view.snapshot.current.insert(
-            BackendGroup::Claude,
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
             AccountId("claude:me@example.com".into()),
         );
 
@@ -21513,6 +22052,8 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             // 7d populated, so the only cold cell in the row is the
             // absent Fable one — the assertion below is then attributable to it.
             seven_day: Some(QuotaWindow {
@@ -21532,7 +22073,7 @@ mod tests {
             limits: crate::config::AccountLimits::default(),
         }];
         view.snapshot.current.insert(
-            BackendGroup::Claude,
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
             AccountId("claude:cold@example.com".into()),
         );
         view.show_fable_weekly = true;
@@ -21571,6 +22112,8 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: None,
             // 76% util, warning severity, is_active=true → the real headroom
             // case that must NOT read red.
@@ -21595,7 +22138,7 @@ mod tests {
             limits: crate::config::AccountLimits::default(),
         }];
         view.snapshot.current.insert(
-            BackendGroup::Claude,
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
             AccountId("claude:icedac@example.com".into()),
         );
         view.show_fable_weekly = true;
@@ -21640,6 +22183,8 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: None,
             // EXPIRED Fable weekly (resets_at in the past) whose `severity` is
             // still a stale `Critical`: util is 0 after reset but severity has
@@ -21665,7 +22210,7 @@ mod tests {
             limits: crate::config::AccountLimits::default(),
         }];
         view.snapshot.current.insert(
-            BackendGroup::Claude,
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
             AccountId("claude:icedac@example.com".into()),
         );
         view.show_fable_weekly = true;
@@ -21736,6 +22281,8 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
+            lend_until: None,
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -21747,9 +22294,10 @@ mod tests {
             paused: false,
             limits: crate::config::AccountLimits::default(),
         }];
-        view.snapshot
-            .current
-            .insert(BackendGroup::Claude, AccountId(LEAK.into()));
+        view.snapshot.current.insert(
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
+            AccountId(LEAK.into()),
+        );
         view.last_switch = Some(LastSwitch {
             from: Some(LEAK.into()),
             to: LEAK.into(),
@@ -21780,6 +22328,7 @@ mod tests {
             tenant: None,
             excerpt: None,
             client_name: None,
+            pool: None,
             started_at: UNIX_EPOCH,
         }];
         view.completed = vec![
@@ -21935,7 +22484,7 @@ mod tests {
         });
         view.snapshot.accounts = vec![account];
         view.snapshot.current.insert(
-            BackendGroup::Claude,
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
             AccountId("claude:me@example.com".into()),
         );
         view.show_fable_weekly = true;
@@ -21982,7 +22531,7 @@ mod tests {
         let mut view = view_with(Vec::new());
         view.snapshot.accounts = vec![fable_account()];
         view.snapshot.current.insert(
-            BackendGroup::Claude,
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
             AccountId("claude:me@example.com".into()),
         );
         let rows = render_rows(&view, &chrome_overlay(Overlay::None), 70, 30);
@@ -22023,6 +22572,7 @@ mod tests {
             tenant: None,
             excerpt: None,
             client_name: None,
+            pool: None,
             started_at: UNIX_EPOCH,
         });
         let mut chrome = chrome_overlay(Overlay::None);
@@ -22206,6 +22756,8 @@ mod tests {
                     login_expires_at_ms: None,
                     credential_kind: kind,
                     group,
+                    pool: crate::scheduler::PoolId::shared(),
+                    lend_until: None,
                     // Instants sit 30 s inside their rendered unit (2h56m,
                     // 2d3h) so the pinned text never depends on how many
                     // milliseconds pass before the frame renders.
@@ -22236,12 +22788,14 @@ mod tests {
             }
         }
         let current = rid("claude", 13);
-        view.snapshot
-            .current
-            .insert(BackendGroup::Claude, AccountId(current.clone()));
-        view.snapshot
-            .current
-            .insert(BackendGroup::Codex, AccountId(rid("codex", 18)));
+        view.snapshot.current.insert(
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
+            AccountId(current.clone()),
+        );
+        view.snapshot.current.insert(
+            crate::scheduler::LaneSlot::shared(BackendGroup::Codex),
+            AccountId(rid("codex", 18)),
+        );
         view.last_switch = Some(super::super::LastSwitch {
             from: Some(rid("claude", 12)),
             to: current.clone(),
@@ -22341,6 +22895,7 @@ mod tests {
             tenant: None,
             excerpt: None,
             client_name: None,
+            pool: None,
             started_at: now - Duration::from_secs(age),
         };
         view.in_flight = vec![in_flight(1, 8), in_flight(2, 6)];
@@ -23082,8 +23637,12 @@ mod tests {
         let current = view
             .snapshot
             .current
-            .get(&crate::routing::BackendGroup::from_kind(
-                if group == "claude" { "oauth" } else { group },
+            .get(&crate::scheduler::LaneSlot::shared(
+                crate::routing::BackendGroup::from_kind(if group == "claude" {
+                    "oauth"
+                } else {
+                    group
+                }),
             ))
             .expect("group current")
             .0
@@ -23399,9 +23958,9 @@ mod tests {
         view.snapshot
             .accounts
             .retain(|a| a.group == crate::routing::BackendGroup::Claude);
-        view.snapshot
-            .current
-            .retain(|g, _| *g == crate::routing::BackendGroup::Claude);
+        view.snapshot.current.retain(|g, _| {
+            *g == crate::scheduler::LaneSlot::shared(crate::routing::BackendGroup::Claude)
+        });
         view.codex.available = false;
         let rows = render_rows(&view, &chrome, band_bound(&view, &chrome), 43);
         let frame = rows.join("\n");
@@ -24312,6 +24871,7 @@ mod tests {
                     tenant: None,
                     excerpt: None,
                     client_name: None,
+                    pool: None,
                     started_at: now,
                 }
             })
@@ -25352,6 +25912,7 @@ mod tests {
                 pending_settings: None,
                 pending_pause: None,
                 pending_limits: None,
+                pending_pool: None,
                 pending_mode: None,
                 pending_add: None,
                 pending_remove: None,
@@ -25493,6 +26054,8 @@ mod tests {
                     login_expires_at_ms: None,
                     credential_kind: kind,
                     group,
+                    pool: crate::scheduler::PoolId::shared(),
+                    lend_until: None,
                     seven_day: window(if spent { 1.0 } else { 0.31 }),
                     scoped_limits: Vec::new(),
                     scoped_cooldowns: Vec::new(),
@@ -25604,6 +26167,23 @@ mod tests {
     }
 
     // --- compact account list (twolab-tui agent_list) ----------------------
+
+    /// An ended loan (`.prd/28` scenario 6) sits with the paused accounts,
+    /// is not urgent, and says `loan ended` in the compact list — its own
+    /// word, not the pause's.
+    #[test]
+    fn an_ended_loan_reads_loan_ended_in_the_compact_list() {
+        let (view, _) = live_view();
+        let now = SystemTime::now();
+        let mut account = view.snapshot.accounts[0].clone();
+        account.pool = crate::scheduler::PoolId::for_key("k-1");
+        account.lend_until = Some(now);
+        let gate = Some(IneligibleReason::LendEnded);
+        let kind = CompactKind::of(gate, false);
+        assert_eq!(kind, CompactKind::Paused);
+        assert_eq!(compact_word(&account, gate, kind, now), "loan ended");
+        assert!(!crate::tui::triage::urgent(&account, gate));
+    }
 
     /// [`live_view`] with the fold off and an account in every state the
     /// compact list tells apart: #1 failed auth (401), #8 cooling for 45m,
@@ -26002,7 +26582,7 @@ mod tests {
         let frame = drawn.join("\n");
         let delete = hits
             .hits
-            .area_of(&ClickTarget::MenuItem(3))
+            .area_of(&ClickTarget::MenuItem(4))
             .expect("delete has a rect");
         let (x, y) = (delete.x + 1, delete.y);
         assert!(
@@ -26011,7 +26591,7 @@ mod tests {
             }),
             "delete lies over an account row recorded beneath it:\n{frame}"
         );
-        assert_eq!(hits.hits.hit_test(x, y), Some(&ClickTarget::MenuItem(3)));
+        assert_eq!(hits.hits.hit_test(x, y), Some(&ClickTarget::MenuItem(4)));
         let mut app = fold_app();
         app.hits = hits.hits.clone();
         app.mode = chrome.mode;

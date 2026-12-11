@@ -9,12 +9,12 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 pub use schema::{
-    default_domain_abbrev, default_fable_weekly_max, AccountConfig, AccountCredential,
-    AccountLimits, AgyConfig, ClientKey, ClientKeyKind, CodexConfig, Config, EventBanner,
-    GeminiConfig, GrokConfig, IdleProbeConfig, OpenRouterConfig, ProxyConfig, QuotaDisplay,
-    RawIoConfig, RemoteConfig, RetiredDigest, RoutingConfig, SchedulerConfig, SchedulerMode,
-    TuiGradient, Upsert, DEFAULT_CODEX_TOKEN_URL, DEFAULT_MAX_REQUEST_BYTES, DEFAULT_PORT,
-    DEFAULT_UPSTREAM,
+    default_domain_abbrev, default_fable_weekly_max, normalize_pool_order, AccountConfig,
+    AccountCredential, AccountLimits, AccountPool, AgyConfig, ClientKey, ClientKeyKind,
+    CodexConfig, Config, EventBanner, GeminiConfig, GrokConfig, IdleProbeConfig, OpenRouterConfig,
+    PoolConfig, ProxyConfig, QuotaDisplay, RawIoConfig, RemoteConfig, RetiredDigest, RoutingConfig,
+    SchedulerConfig, SchedulerMode, TuiGradient, Upsert, DEFAULT_CODEX_TOKEN_URL,
+    DEFAULT_MAX_REQUEST_BYTES, DEFAULT_PORT, DEFAULT_UPSTREAM,
 };
 
 /// Environment variable overriding the config file location.
@@ -167,6 +167,18 @@ fn heal_retired_codex_models(config: &mut Config) {
     }
 }
 
+/// Pool orders (`.prd/28-account-lending-and-key-pools.md` rule 2): `shared`
+/// is always walked last, exactly once, so a hand-edited `shared` or a
+/// duplicate in `default_pools` / a `key_pools` value is dropped on load. A key
+/// whose list normalizes to empty keeps its (empty) entry: that still means
+/// "no extra pools", not "use `default_pools`".
+fn normalize_pool_orders(config: &mut Config) {
+    config.default_pools = normalize_pool_order(&config.default_pools);
+    for order in config.key_pools.values_mut() {
+        *order = normalize_pool_order(order);
+    }
+}
+
 /// [`load`] against an explicit path.
 pub fn load_path(path: &Path) -> Result<Config, ConfigError> {
     let raw = match fs::read_to_string(path) {
@@ -185,6 +197,7 @@ pub fn load_path(path: &Path) -> Result<Config, ConfigError> {
     if config.version != 1 {
         return Err(ConfigError::UnsupportedVersion(config.version));
     }
+    normalize_pool_orders(&mut config);
     // Idle-probe always-on migration (#45). Pre-#45 builds serialized the OLD
     // conservative default triple — enabled=false, cooldown=3600, sweep=0 — for
     // every user who never touched the block, so a live config carrying EXACTLY
@@ -244,11 +257,22 @@ pub fn load_path(path: &Path) -> Result<Config, ConfigError> {
     // surface (dashboard, logs, status) shows the alias. Credentials are keyed
     // by token/uuid, not name, so they keep working.
     if crate::demo::enabled() {
-        for account in &mut config.accounts {
-            account.name = crate::demo::alias(&account.name);
-        }
+        alias_account_names(&mut config, crate::demo::alias_always);
     }
     Ok(config)
+}
+
+/// Demo mode's load-time substitution: every account name through `alias`,
+/// and the `account_pools` keys with them (they are account names, so the
+/// assignments keep matching).
+fn alias_account_names(config: &mut Config, alias: impl Fn(&str) -> String) {
+    for account in &mut config.accounts {
+        account.name = alias(&account.name);
+    }
+    config.account_pools = std::mem::take(&mut config.account_pools)
+        .into_iter()
+        .map(|(name, entry)| (alias(&name), entry))
+        .collect();
 }
 
 /// Load the config, creating it on first run: when the file does not exist,
@@ -381,7 +405,24 @@ where
     update_path(&config_path()?, mutate)
 }
 
-/// [`update`] against an explicit path.
+/// The daemon's one config-write lock. Every in-process read-merge-write
+/// (HTTP handlers, the local TUI, background tasks such as the loan tick and
+/// token persists) holds it from the read through the save and the live apply
+/// that follows, so no writer saves over a change another one made in
+/// between. Never hold it across an `.await` that waits on the network.
+static CONFIG_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take [`CONFIG_WRITE`]. A poisoned lock is taken anyway: it guards no data,
+/// only the order of writes.
+pub fn write_lock() -> std::sync::MutexGuard<'static, ()> {
+    CONFIG_WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// [`update`] against an explicit path. Daemon callers hold [`write_lock`];
+/// a write from another process (the CLI) is not covered — there is no
+/// cross-process lock.
 pub fn update_path<F>(path: &Path, mutate: F) -> Result<Config, ConfigError>
 where
     F: FnOnce(&mut Config),
@@ -1490,6 +1531,89 @@ mod tests {
         assert_eq!(loaded, config);
     }
 
+    /// `.prd/28` rule 2: `shared` and duplicates are dropped from a pool
+    /// order, everything else keeps its order.
+    #[test]
+    fn pool_order_normalization_drops_shared_and_duplicates() {
+        let order = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            normalize_pool_order(&order(&["shared", "lent", "lent"])),
+            order(&["lent"])
+        );
+        assert_eq!(
+            normalize_pool_order(&order(&["b", "shared", "a", "b", "shared"])),
+            order(&["b", "a"])
+        );
+        assert!(normalize_pool_order(&order(&["shared"])).is_empty());
+    }
+
+    /// The four pool maps are additive: an older config loads with them
+    /// empty and writes back byte-identical, with none of the new keys.
+    #[test]
+    fn pool_maps_are_omitted_from_an_untouched_config() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let mut config = Config::default();
+        config.accounts.push(oauth_account("a@x.com", "uuid-a"));
+        config.paused_accounts.insert("a@x.com".into());
+        save_path(&path, &config).expect("save");
+        let before = fs::read(&path).expect("read");
+        let text = String::from_utf8(before.clone()).expect("utf8");
+        for key in [
+            "\"pools\"",
+            "\"account_pools\"",
+            "\"key_pools\"",
+            "\"default_pools\"",
+        ] {
+            assert!(!text.contains(key), "{key} written for an untouched config");
+        }
+        let loaded = load_path(&path).expect("load");
+        assert!(loaded.pools.is_empty() && loaded.account_pools.is_empty());
+        assert!(loaded.key_pools.is_empty() && loaded.default_pools.is_empty());
+        save_path(&path, &loaded).expect("save again");
+        assert_eq!(fs::read(&path).expect("read"), before, "byte-identical");
+    }
+
+    /// A config carrying pools round-trips, and its orders are normalized on
+    /// load (a hand-written `shared` or duplicate is dropped); a key whose
+    /// order normalizes to empty keeps its entry.
+    #[test]
+    fn pool_maps_round_trip_and_orders_normalize_on_load() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        fs::write(
+            &path,
+            r#"{
+                "version": 1,
+                "pools": { "lent": { "mode": "round-robin" }, "team": {} },
+                "account_pools": {
+                    "a@x.com": { "pool": "key:k-1", "until": 1800000000 },
+                    "b@x.com": { "pool": "lent", "until_source": "reset" }
+                },
+                "key_pools": { "k-1": ["shared", "team", "team"], "k-2": ["shared"] },
+                "default_pools": ["shared", "lent", "lent"]
+            }"#,
+        )
+        .expect("write");
+        let config = load_path(&path).expect("load");
+        assert_eq!(
+            config.pools["lent"].mode,
+            Some(schema::SchedulerMode::RoundRobin)
+        );
+        assert_eq!(config.pools["team"].mode, None);
+        assert_eq!(config.account_pools["a@x.com"].pool, "key:k-1");
+        assert_eq!(config.account_pools["a@x.com"].until, Some(1_800_000_000));
+        assert_eq!(
+            config.account_pools["b@x.com"].until_source.as_deref(),
+            Some("reset")
+        );
+        assert_eq!(config.key_pools["k-1"], vec!["team".to_string()]);
+        assert_eq!(config.key_pools["k-2"], Vec::<String>::new());
+        assert_eq!(config.default_pools, vec!["lent".to_string()]);
+        save_path(&path, &config).expect("save");
+        assert_eq!(load_path(&path).expect("reload"), config);
+    }
+
     #[test]
     fn unsupported_version_is_rejected() {
         let dir = TempDir::new();
@@ -1607,6 +1731,63 @@ mod tests {
         assert!(config.remove_account("a@x.com"));
         assert!(!config.remove_account("a@x.com"));
         assert!(config.accounts.is_empty());
+    }
+
+    /// `.prd/28` trace T2 4: removing an account also drops the entries keyed
+    /// by its name — pool assignment, pause and ceilings — and only those.
+    #[test]
+    fn remove_account_drops_its_pool_pause_and_limit_entries() {
+        let mut config = Config::default();
+        config.accounts.push(oauth_account("a@x.com", "uuid-a"));
+        config.accounts.push(oauth_account("b@x.com", "uuid-b"));
+        let limits = AccountLimits {
+            seven_day_max: Some(0.5),
+            fable_weekly_max: None,
+        };
+        for name in ["a@x.com", "b@x.com"] {
+            config.account_pools.insert(
+                name.into(),
+                AccountPool {
+                    pool: "lent".into(),
+                    until: None,
+                    until_source: None,
+                },
+            );
+            config.paused_accounts.insert(name.into());
+            config.account_limits.insert(name.into(), limits);
+        }
+        assert!(config.remove_account("a@x.com"));
+        assert!(!config.account_pools.contains_key("a@x.com"));
+        assert!(!config.paused_accounts.contains("a@x.com"));
+        assert!(!config.account_limits.contains_key("a@x.com"));
+        assert!(config.account_pools.contains_key("b@x.com"));
+        assert!(config.paused_accounts.contains("b@x.com"));
+        assert!(config.account_limits.contains_key("b@x.com"));
+    }
+
+    /// Demo mode aliases account names at load; the `account_pools` keys are
+    /// the same names, so they alias the same way and still match.
+    #[test]
+    fn demo_aliasing_covers_account_pool_keys() {
+        let mut config = Config::default();
+        config.accounts.push(oauth_account("a@x.com", "uuid-a"));
+        config.account_pools.insert(
+            "a@x.com".into(),
+            AccountPool {
+                pool: "lent".into(),
+                until: Some(1),
+                until_source: None,
+            },
+        );
+        alias_account_names(&mut config, crate::demo::alias_always);
+        let alias = crate::demo::alias_always("a@x.com");
+        assert_ne!(alias, "a@x.com");
+        assert_eq!(config.accounts[0].name, alias);
+        assert_eq!(
+            config.account_pools.keys().collect::<Vec<_>>(),
+            vec![&alias]
+        );
+        assert_eq!(config.account_pools[&alias].until, Some(1));
     }
 
     #[test]

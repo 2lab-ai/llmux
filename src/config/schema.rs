@@ -199,8 +199,80 @@ pub struct Config {
     /// older configs load with no client keys.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_keys: Vec<ClientKey>,
+    /// Named subscription pools (`.prd/28-account-lending-and-key-pools.md`),
+    /// keyed by pool name. `shared` and every key's dedicated `key:<id>` pool
+    /// are implicit and never stored here. Additive and omitted while empty:
+    /// older configs load (and save) unchanged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pools: BTreeMap<String, PoolConfig>,
+    /// Pool membership per account name. An account without an entry is in
+    /// `shared` (global use). Additive and omitted while empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub account_pools: BTreeMap<String, AccountPool>,
+    /// Extra pools per client key id, walked after the key's own `key:<id>`
+    /// pool and before `shared`. A key without an entry uses
+    /// [`Self::default_pools`]. Normalized on load ([`normalize_pool_order`]).
+    /// Additive and omitted while empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub key_pools: BTreeMap<String, Vec<String>>,
+    /// Extra pools for a key without a `key_pools` entry and for the built-in
+    /// `local` / `legacy` tenants, walked before `shared`. Ships empty.
+    /// Normalized on load. Additive and omitted while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_pools: Vec<String>,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
+}
+
+/// One named pool (an element of config `pools`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolConfig {
+    /// The pool's own selection mode; `None` follows the global
+    /// `scheduler.mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SchedulerMode>,
+}
+
+/// One account's pool assignment (an element of config `account_pools`).
+/// Not to be confused with the scheduler's live `crate::scheduler::AccountPool`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountPool {
+    /// `shared`, `key:<client key id>`, or a name in config `pools`.
+    pub pool: String,
+    /// When the loan ends, epoch seconds. `None` = no end time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+    /// Where `until` came from: `"reset"` = the account's weekly reset minus
+    /// one hour. With no `until` yet, it is still to be resolved from a
+    /// reading ([`Self::awaits_reset_reading`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_source: Option<String>,
+}
+
+impl AccountPool {
+    /// `until_source` of an end time taken from the account's weekly reset.
+    pub const UNTIL_SOURCE_RESET: &'static str = "reset";
+
+    /// Whether the loan ends at the account's weekly reset but that time is
+    /// still to be resolved from a reading: `until_source: "reset"` with no
+    /// `until`.
+    pub fn awaits_reset_reading(&self) -> bool {
+        self.until.is_none() && self.until_source.as_deref() == Some(Self::UNTIL_SOURCE_RESET)
+    }
+}
+
+/// Normalize one pool order (`key_pools` values, `default_pools`): drop
+/// `shared` (it is always walked last, exactly once) and duplicates, keeping
+/// the first occurrence of everything else in order. Applied on load.
+pub fn normalize_pool_order(order: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(order.len());
+    for name in order {
+        if name == crate::scheduler::PoolId::SHARED || out.contains(name) {
+            continue;
+        }
+        out.push(name.clone());
+    }
+    out
 }
 
 /// The Antigravity CLI frontend (`llmux run --agy`, docs/agy-frontend/README.md).
@@ -492,6 +564,10 @@ impl Default for Config {
             events: Vec::new(),
             remote: RemoteConfig::default(),
             client_keys: Vec::new(),
+            pools: BTreeMap::new(),
+            account_pools: BTreeMap::new(),
+            key_pools: BTreeMap::new(),
+            default_pools: Vec::new(),
             accounts: Vec::new(),
         }
     }
@@ -1430,10 +1506,20 @@ impl Config {
     }
 
     /// Remove an account by exact name. Returns `true` when one was removed.
+    /// The entries keyed by that name — its pool assignment
+    /// (`account_pools`), pause (`paused_accounts`) and ceilings
+    /// (`account_limits`) — go with it. With no account of that name nothing
+    /// changes.
     pub fn remove_account(&mut self, name: &str) -> bool {
         let before = self.accounts.len();
         self.accounts.retain(|a| a.name != name);
-        self.accounts.len() != before
+        let removed = self.accounts.len() != before;
+        if removed {
+            self.account_pools.remove(name);
+            self.paused_accounts.remove(name);
+            self.account_limits.remove(name);
+        }
+        removed
     }
 
     /// Persist refreshed oauth tokens onto the account identified by

@@ -39,9 +39,12 @@ struct SharedCoreOperationRequest: Decodable {
     let paused: Bool?
     let confirmed: Bool?
     let apiKeyRequired: Bool?
+    /// `assign_pool`: the pool posted verbatim and `"reset"` or nil.
+    let pool: String?
+    let until: String?
 
     enum CodingKeys: String, CodingKey {
-        case kind, name, paused, confirmed
+        case kind, name, paused, confirmed, pool, until
         case accountID = "account_id"
         case apiKeyRequired = "api_key_required"
     }

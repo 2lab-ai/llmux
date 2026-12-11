@@ -260,7 +260,16 @@ enum SnapshotMode {
         let tall = CGSize(width: viewModel.openedSize.width, height: viewModel.openedSize.height + 260)
         try writeHosted(view: IslandUsageView(model: model, viewModel: viewModel), size: tall, to: minimizedURL)
         model.attention = []
-        return [url.path, minimizedURL.path]
+
+        // Pools (`.prd/28`): lent fixture tiles name their key or pool, and a
+        // refused assignment's daemon reason sits under the tiles — as Rust
+        // returns it with anonymity on (the account id replaced by its handle).
+        model.poolNotice = "the weekly reset of \"account-1\" is less than an hour away, "
+            + "so a loan until reset would end at once"
+        let poolURL = dir.appendingPathComponent("usage-pool.png")
+        try writeHosted(view: IslandUsageView(model: model, viewModel: viewModel), size: tall, to: poolURL)
+        model.poolNotice = nil
+        return [url.path, minimizedURL.path, poolURL.path]
     }
 
     /// Production views, deterministic state, no live settings or executors.
@@ -591,12 +600,22 @@ enum SnapshotMode {
             )
         }
 
+        // Pools (`.prd/28`): one subscription lent to the key "Z" until ten
+        // hours from now, one in a named pool; the rest are global (no line).
+        var lent = tile(index: 1, provider: .claude, tier: "max5", sevenDay: 42, fable: 10)
+        lent.pool = "key:k-0000000z"
+        lent.poolLabel = "Z"
+        lent.poolUntil = now.addingTimeInterval(10 * 3600)
+        var pooled = tile(index: 2, provider: .codex, tier: nil, sevenDay: 27)
+        pooled.pool = "lent"
+        pooled.poolLabel = "lent"
+
         return [
             // Fable folded into the 7d row: less Fable left than 7d …
             tile(index: 0, provider: .claude, tier: "max20", sevenDay: 40, fable: 60),
             // … more Fable left than 7d (the bar behind runs past the fill) …
-            tile(index: 1, provider: .claude, tier: "max5", sevenDay: 42, fable: 10),
-            tile(index: 2, provider: .codex, tier: nil, sevenDay: 27),
+            lent,
+            pooled,
             // … and a limiting Fable (red bar behind and number). 7d ≥ 90% also
             // exercises the compact rows' warning color (#68).
             tile(index: 3, provider: .claude, tier: "pro", sevenDay: 96, fable: 99, fableLimiting: true),

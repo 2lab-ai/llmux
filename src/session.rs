@@ -355,6 +355,7 @@ mod tests {
             group: Some("claude".into()),
             model: Some(model.into()),
             account: Some(account.into()),
+            pool: None,
             status: Some(200),
             duration_ms: Some(1_000),
             request_body,
