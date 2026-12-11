@@ -167,6 +167,10 @@ Files: src/proxy/server.rs (tick), src/scheduler/{select,mod}.rs, src/config/*.
 
 ## Trace Deviations
 
+- **2026-12-11, rev 8 (W21, code):** MODIFIED T2 0 TUI (before: `Global` then live keys; after: also
+  named pools, plus a `Pool…` item in the right-click account menu that opens the same picker). Key
+  names come from the dashboard document's `client_keys`, as in Islands (rev 7).
+
 - **2026-12-11, rev 7 (W22, code):**
   - MODIFIED T2 0 Islands: the key list comes from the dashboard document's `client_keys` (built from
     the same key list as `GET /llmux/keys`), so no new fetch; tile field `pool_until_ms` (ms, like the

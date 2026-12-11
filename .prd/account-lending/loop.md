@@ -26,7 +26,7 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
 | W18 | Read surfaces: status/dashboard fields, `view.rs` rebuild, per-lane order, TUI `pool` column, `llmux status` | 🟡 | done, see R3 progress; row moves at R3 close |
 | W19 | Operator writes: endpoints, validation, normalization, CLI `pool` / `key pools`, `remove_account` cleanup, docs | 🟡 | done, see R3 progress; row moves at R3 close |
 | W20 | End time: `reset` resolved once and stored, `LendEnded` hard failure, tick expiry | 🔴 | depends-on W19; scenario 6 |
-| W21 | TUI switcher picker (`d`, `Enter`, `u`) | 🔴 | depends-on W18, W19; scenario 11 (picker), tmux capture |
+| W21 | TUI switcher picker (`d`, `Enter`, `u`) | 🟡 | done, see R3 progress; row moves at R3 close |
 | W22 | Islands: core `AssignPool` op + macOS bridge + Swift menu + Linux menu | 🟡 | done, see R3 progress; row moves at R3 close |
 | W12 | Per-key view `GET /llmux/me` | 🚪 | Later phase; #248 allowlist + security review; separate PR |
 | W13 | soma-work: "my pools" on the `auth` card, admin pool column, separate bot and personal keys | 🚪 | soma-work repo; after this ships |
@@ -85,7 +85,13 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
   links only without `-fatal_warnings` (local Homebrew rustc builtins target macOS 26.0; CI toolchain
   differs).
 
+- 2026-12-11 W21 done: commit 6e664b3; `just check` exit 0, 2398 passed (+7); release build 115 s.
+  `d` in the switcher and `Pool…` in the right-click account menu open the picker (Global, live keys,
+  named pools); local end-to-end test moves a row from `global` to `Z`. Islands debug build shares the
+  installed app's bundle id (`ai.2lab.LlmuxIslands`, installed app running) — its live right-click
+  check waits for the preview install instead of a side-by-side debug run.
+
 ## Next
 
-- W21 (TUI picker); then live receipts on a scratch daemon (TUI tmux capture, Islands right-click
-  capture, scenario 14 dry run against a copy of the config).
+- Live receipts on a scratch daemon (port 39456, fake apikey subscriptions, recording mock upstream):
+  requests by key served from the right pool; TUI first dashboard and picker captures.
