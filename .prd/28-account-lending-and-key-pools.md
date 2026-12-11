@@ -1,8 +1,8 @@
 # 28 — Explicit pools: subscriptions in pools, keys choose pool order
 
-Status: **planned** — design fixed by the owner on 2026-12-11; waiting for the owner's confirm of
-[How this plan reads the owner's words](#how-this-plan-reads-the-owners-words), then an external
-spec review, then code. No code yet.
+Status: **planned** — design fixed by the owner on 2026-12-11, and the readings in
+[How this plan reads the owner's words](#how-this-plan-reads-the-owners-words) confirmed the same day.
+Next: external spec review, then code.
 Original requests and frozen scope: [account-lending/ssot.md](account-lending/ssot.md).
 Scenario traces (written before code): [account-lending/trace.md](account-lending/trace.md).
 Work units: [account-lending/loop.md](account-lending/loop.md).
@@ -45,7 +45,7 @@ Rules:
 
 ## How this plan reads the owner's words
 
-These are readings, not quotes. The owner's confirm is needed on each.
+These are readings, not quotes. The owner confirmed all seven on 2026-12-11 (ssot entry 4).
 
 | # | Owner's words | Reading in this plan | Why |
 |---|---|---|---|

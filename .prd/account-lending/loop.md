@@ -4,8 +4,7 @@ SSOT: ./ssot.md (frozen, entry 3 = owner's design) · Spec: ../28-account-lendin
 Traces: ./trace.md · Evidence: ../research/key-account-binding-2026-12-10.md · Repo: 2lab-ai/llmux ·
 Started: 2026-12-10
 
-Status: R1 (owner's pool model) written 2026-12-11; waiting for the owner's confirm of readings
-R1–R7 in the spec. No code.
+Status: R1 — readings R1–R7 confirmed by the owner 2026-12-11 (ssot entry 4); external spec review next. No code yet.
 
 ## Build facts (measured)
 
@@ -20,7 +19,7 @@ R1–R7 in the spec. No code.
 
 | ID | Work unit | Status | Gate / note |
 |---|---|---|---|
-| W6 | Owner confirms readings R1–R7 | 🚪 | Report page + one question |
+| W6 | Owner confirms readings R1–R7 | ✅ | 2026-12-11 "All seven as written" (ssot entry 4); report served locally, sha256 995faaaa… |
 | W7 | External review of 28 + trace.md (two engines) | 🔴 | After W6; fix findings in the spec first |
 | W8 | Scheduler lanes: `(group, pool)` slots for `current` / `fable_current` / `manual_pin`, `in_lane`, per-pool mode, membership on the snapshot | 🔴 | Contract tests from trace T1, red first; `just check` |
 | W9 | Forward: pool order per tenant, walk lanes, retry-after over walked lanes, post-lease pool invariant | 🔴 | depends-on W8; scenarios 2–5, 7 |

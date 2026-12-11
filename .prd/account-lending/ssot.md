@@ -3,7 +3,7 @@
 - Repo: `2lab-ai/llmux`.
 - Redaction (public repo): the Slack link is `[Slack DM link]`, the team bot's name is `[team bot]`.
   The unredacted text is kept in the owner's private notes.
-- Frozen: 2026-12-10, appended 2026-12-11 (entry 3). Changes only by an explicit owner message → append it below, then re-plan.
+- Frozen: 2026-12-10, appended 2026-12-11 (entries 3, 4). Changes only by an explicit owner message → append it below, then re-plan.
 
 ## Verbatim dictation (oldest first)
 
@@ -53,6 +53,10 @@
 
      일단 이거 dotprd로 만들고 나서 나에게 human-readable한 리포트를 만들어서 보여주고 나에게 컨펌 받고 작업 ㄱ"
    - Product scope (free text): "여기에는 누가 누구인지 한명인지는 중요하지 않고, 그냥 키별로 pool을 다르게 쓸수 있다는것임. 키에는 한명인지 여려명인지라는 판단과 중립적임. 용도별로 키를 다르게 쓰니까 "
+
+4. 2026-12-11 — owner's confirm of the plan's readings R1–R7 (multiple choice): "All seven as
+   written (Recommended)" — option text: "Next: two-engine review of the spec, then the per-pool
+   scheduler. Nothing is pushed or deployed until that review and the gates pass."
 
 ## Fixed scope (from 1 and 2)
 
