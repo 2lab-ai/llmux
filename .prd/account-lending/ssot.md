@@ -3,7 +3,7 @@
 - Repo: `2lab-ai/llmux`.
 - Redaction (public repo): the Slack link is `[Slack DM link]`, the team bot's name is `[team bot]`.
   The unredacted text is kept in the owner's private notes.
-- Frozen: 2026-12-10, appended 2026-12-11 (entries 3, 4). Changes only by an explicit owner message → append it below, then re-plan.
+- Frozen: 2026-12-10, appended 2026-12-11 (entries 3–5). Changes only by an explicit owner message → append it below, then re-plan.
 
 ## Verbatim dictation (oldest first)
 
@@ -58,6 +58,11 @@
    written (Recommended)" — option text: "Next: two-engine review of the spec, then the per-pool
    scheduler. Nothing is pushed or deployed until that review and the gates pass."
 
+5. 2026-12-11 — owner, after the confirm page:
+
+   "저 리포트대로라면 10시간 남은 구독 두개는 "Z"의 dedicated pool로 할당되야하는 것임. 이걸 쉽게 설정할수 있어야함 llmux islands에서는 구독 우클릭으로 global일지 혹은 specific key일지 선택할수 있어야함
+   그리고 llmux tui에서도 설정할수 있고 첫 대시보드에서 각각의 구독이 global인지 특정 key의 dedicated pool인지 확인할수 있어야함"
+
 ## Fixed scope (from 1 and 2)
 
 - Research and plan only. No code change in this round.
@@ -80,3 +85,13 @@
   subscriptions.
 - Keys are neutral about who holds them (one person, many, or a service); keys are per purpose.
 - Order of work: update this `.prd` → a human-readable report to the owner → owner confirms → build.
+
+## Fixed scope (from 5, adds to the scope above)
+
+- Every key has its own dedicated pool. A subscription is either global (the shared pool) or in one
+  key's dedicated pool.
+- llmux Islands: right-clicking a subscription chooses global or a specific key.
+- TUI: the same choice can be made, and the first dashboard shows for every subscription whether it
+  is global or which key's dedicated pool it is in.
+- Worked example to verify: the two subscriptions that reset in about 10 hours go to the dedicated
+  pool of the key "Z".

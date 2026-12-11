@@ -1,33 +1,38 @@
 # account-lending — convergence loop
 
-SSOT: ./ssot.md (frozen, entry 3 = owner's design) · Spec: ../28-account-lending-and-key-pools.md ·
-Traces: ./trace.md · Evidence: ../research/key-account-binding-2026-12-10.md · Repo: 2lab-ai/llmux ·
-Started: 2026-12-10
+SSOT: ./ssot.md (frozen; entries 1–5) · Spec: ../28-account-lending-and-key-pools.md ·
+Traces: ./trace.md (rev 2) · Evidence: ../research/key-account-binding-2026-12-10.md ·
+Repo: 2lab-ai/llmux · Branch: feat/key-pools · Started: 2026-12-10
 
-Status: R2 — R1 (plan + owner confirm) closed 2026-12-11, see loop.done.md. External spec review next. No code yet.
+Status: R3 — build. R0–R2 closed, see loop.done.md.
 
 ## Build facts (measured)
 
-- Code read at `origin/main` 334e9f7 (preview 2026-11-27-0748-334e9f74c91c), the build both
-  daemons run (`llmux status`, 2026-12-10 and 2026-12-11).
-- The team's shared daemon runs `scheduler.mode = default` with save mode off. On 2026-12-11 it holds
-  13 accounts, 7 of them Claude; two new Claude subscriptions (0–1% used, reset in 10.3 h) are being
-  served first.
-- Rust gate for build rounds: `just check` (fmt + clippy -D warnings + tests).
+- Gate: `just check` (fmt + clippy -D warnings + tests). Baseline on this branch before code:
+  exit 0, 2301 passed, 107 s (2026-12-11).
+- Code base: `origin/main` 334e9f7 (preview 2026-11-27-0748-334e9f74c91c), the build both daemons run.
+- Islands gates: macOS = the Xcode project in llmux-islands (project.yml); Linux = cargo in
+  llmux-islands-linux; shared core = cargo in llmux-islands-core. Measure each before its unit.
 
-## R2 — build (spec review, then code)
+## R3 — build
+
+Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19's contract is fixed.
 
 | ID | Work unit | Status | Gate / note |
 |---|---|---|---|
-| W7 | External review of 28 + trace.md (two engines) | 🔴 | After W6; fix findings in the spec first |
-| W8 | Scheduler lanes: `(group, pool)` slots for `current` / `fable_current` / `manual_pin`, `in_lane`, per-pool mode, membership on the snapshot | 🔴 | Contract tests from trace T1, red first; `just check` |
-| W9 | Forward: pool order per tenant, walk lanes, retry-after over walked lanes, post-lease pool invariant | 🔴 | depends-on W8; scenarios 2–5, 7 |
-| W10 | Config + operator endpoints + CLI + TUI column + docs; `remove_account` drops its per-account entries | 🔴 | depends-on W8; trace T2; scenarios 1, 9 |
-| W11 | End time (`until`, `reset`) on the tick | 🔴 | depends-on W10; trace T3; scenario 6 |
+| W15 | Lane plumbing, no behaviour change: `Lane{Option<BackendGroup>, PoolId}`, `pool` on account state/snapshot (always `shared`), lane-keyed slots, `in_lane`, lane-filtered `soonest_reset`, `lane_mode`, lane on `AccountLease` | 🔴 | Existing suite passes untouched (incl. current_by_group assertions) |
+| W16 | Membership + live state: `apply_pools`, `PoolRouting` Arc, boot + `apply_roster` apply, `eval_lanes` at all sites, key lifecycle | 🔴 | depends-on W15; scenarios 5, 8 (scheduler level), 10 |
+| W17 | Forward walk: two passes, combined outcome, served lane through the request, walk-scoped group check, `pool` on activity | 🔴 | depends-on W16; scenarios 2, 3, 3b, 4, 7 + #71/#83 regressions |
+| W18 | Read surfaces: status/dashboard fields, `view.rs` rebuild, per-lane order, TUI `pool` column, `llmux status` | 🔴 | depends-on W16; scenario 11 (column), 8 (display) |
+| W19 | Operator writes: endpoints, validation, normalization, CLI `pool` / `key pools`, `remove_account` cleanup, docs | 🔴 | depends-on W16; scenarios 1, 9 |
+| W20 | End time: `reset` resolved once and stored, `LendEnded` hard failure, tick expiry | 🔴 | depends-on W19; scenario 6 |
+| W21 | TUI switcher picker (`d`, `Enter`, `u`) | 🔴 | depends-on W18, W19; scenario 11 (picker), tmux capture |
+| W22 | Islands: core `AssignPool` op + macOS bridge + Swift menu + Linux menu | 🔴 | depends-on W19 contract; scenarios 12, 13 with captures |
 | W12 | Per-key view `GET /llmux/me` | 🚪 | Later phase; #248 allowlist + security review; separate PR |
-| W13 | soma-work: "my pools" on the `auth` card, admin pool column, separate keys for bot work and local Claude Code | 🚪 | soma-work repo; after W10 ships |
-| W14 | Delete orphan `paused_accounts` names on both daemons | 🔴 | Operator step after W10; config only |
+| W13 | soma-work: "my pools" on the `auth` card, admin pool column, separate bot and personal keys | 🚪 | soma-work repo; after this ships |
+| W14 | Delete orphan `paused_accounts` names on both daemons | 🔴 | Operator step after W19 ships |
+| W23 | Worked example on the team's daemon: two subscriptions resetting ~10 h → `key:Z` | 🚪 | Needs the build on that daemon; restarting it is the owner's call |
 
 ## Next
 
-- W7 → W8.
+- W15.

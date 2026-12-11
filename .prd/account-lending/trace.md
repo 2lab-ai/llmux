@@ -1,103 +1,175 @@
 # account-lending — vertical traces (written before code)
 
-Spec: [../28-account-lending-and-key-pools.md](../28-account-lending-and-key-pools.md). Code is
-written only to these traces; a reason to differ updates this file first (Trace Deviations at the end).
-Line references are to `origin/main` 334e9f7 and mark today's code that the change starts from.
+Spec: [../28-account-lending-and-key-pools.md](../28-account-lending-and-key-pools.md). Code follows
+these traces. If there is a reason to differ, update this file first (Trace Deviations, at the end).
+Line references point to `origin/main` 334e9f7 and mark the code each change starts from.
+Revision 2 (2026-12-11) adds both engines' review findings and the UI surfaces from ssot entry 5.
 
-## T1 — A request is served from its key's pools (scenarios 1–5, 7, 8)
+## T1 — A request is served from its key's pools (scenarios 1–5, 7, 8, 10)
 
-0. **Client surface.** None new. Claude Code, Codex or soma-work send the key exactly as today
-   (`x-api-key`, or Bearer on OpenAI/Gemini paths). The only client-visible differences are which
-   subscription serves the request and the activity row's new `pool` field.
-1. **API entry.** Any data-plane path (`/v1/*` fallback → `forward_any`, proxy/server.rs:2110;
-   Gemini `genai_post`, proxy/server.rs:2357). Auth: `client_auth` (proxy/server.rs:2163), unchanged.
-2. **Input.** The key, the model in the body, and the Fable scope from the model. No new client input.
+0. **Client surface.** Nothing new for callers: the key is sent as today. Activity rows gain `pool`.
+1. **API entry.** Every data-plane path: the `/v1/*` fallback → `forward_any` (proxy/server.rs:2110),
+   and Gemini `genai_post` (proxy/server.rs:2357). `client_auth` is unchanged.
+2. **Input.** The key, the model in the body, and the Fable scope. No new client input.
 3. **Layer flow.**
-   - 3a auth: `x-api-key` → `KeyRegistry::resolve_at` → `Tenant.id` (`k-…`, `local`, `legacy`).
-     Unchanged (proxy/keys.rs:205-249).
-   - 3b forward: `Tenant.id` → `ForwardContext.tenant` (forward.rs:1393-1396, unchanged) →
-     **new** `PoolOrder::for_tenant(&config, tenant)`: `key_pools[id]`, else `default_pools`, then
-     `shared` appended if absent → `Vec<PoolId>`.
-   - 3c scheduler: for each `PoolId p` in order: `Lane { group, pool: p }` →
-     `acquire_lease(state, lane, &params, scope)` (today forward.rs:1858 with `group`) →
-     `lease_for_scoped(lane)` reads `current[(group, p)]` or `fable_current[(group, p)]` →
-     on a miss, `evaluate_scoped(lane)` → `pick_scoped(snapshot, params, lane, now, scope)`, where
-     `in_lane(a, lane) = a.group == lane.group && a.pool == lane.pool`, and the mode is
-     `pools[p].mode` or the global `scheduler.mode` → CAS commit into the `(group, p)` slot.
-     `Ok(lease)` → serve. `Exhausted` → next `p`.
-   - Transformation chain: `x-api-key` → `Tenant.id` → `key_pools[Tenant.id]: [PoolId]` →
-     `Lane(group, PoolId)` → `AccountId` (member of `PoolId`) → upstream credential.
-4. **Side effects.** In memory: the `(group, pool)` sticky slot can change, as today's per-group slot
-   does. Activity and metering events gain `pool`. No config write.
+   - **3a auth:** unchanged → `Tenant.id` (proxy/keys.rs:205-249).
+   - **3b order:** `Tenant.id` → `PoolRouting::order_for(tenant)`, read from the live `Arc` holder in
+     `AppState` (not `AppState.config`). The result is `[key:<id>] ++ (key_pools[id] | default_pools)
+     ++ [shared]`, normalized: no `shared` in the middle, no duplicates.
+     - `local` and `legacy` start at `default_pools`.
+     - A pool the order names that no longer exists is dropped, with one warning per key.
+   - **3c walk:** `Lane { group: Option<BackendGroup>, pool: PoolId }` per order entry.
+     - **Group scope.** `resolve_group` (forward.rs:3254-3280) counts members over the walk's lanes,
+       not the whole pool. With none, today's 404 / `on_empty_group` path runs.
+     - **Pass 1.** For each lane, skip it when it has no member of `group`, or when
+       `heuristic_degraded_mode(lane)` holds. Otherwise `acquire_lease(state, lane, &params, scope)`:
+       - It goes through `lease_for_scoped(lane)` → slot `(group.unwrap_or(LEGACY_GROUP), pool)`.
+       - On a miss, it calls `evaluate_scoped(lane)` → `pick_scoped(snapshot, params, lane, now, scope)`.
+       - `in_lane(a, lane) = in_group(a, lane.group) && a.pool == lane.pool`.
+       - The mode is `lane_mode(snapshot, params, pool)`: the pool's mode, else `params.mode`.
+       - Commit is a CAS into the lane's slot.
+       - `Ok` serves the request. `Exhausted` moves to the next lane.
+     - **Pass 2** runs only when pass 1 served nothing. The first lane that has a heuristic-degraded
+       candidate serves, through today's degraded path. The sweep's degraded check and
+       `degraded_candidate_count` (forward.rs:2899-2928) become walk-wide: all lanes degraded, and
+       candidates = the union of the lanes' candidates.
+     - **All lanes failed.** One `ExhaustInfo` is built from the walked lanes:
+       - If any lane is `CooldownBlocked`, the result is `CooldownBlocked` with the minimum
+         `min_expiry`, and `upstream_mandated` taken from that minimum.
+       - Otherwise it is `WindowBlocked`, with retry-after = the minimum over lanes of a lane-filtered
+         `soonest_reset`. Today `soonest_reset` has no group filter (select.rs:1180-1193).
+       - `eligible` is the sum over the walked lanes.
+       - Then the two existing outcomes run unchanged (forward.rs:1875-1932): a grace park then 502,
+         or 429. After a grace park the walk restarts at the first lane.
+     - **R3.** A wait of 5 s or less stays on the same subscription (forward.rs:2807-2816).
+   - **3d after the lease:** the served lane travels with the request.
+     - `AccountLease` records the lane, captured under the same lock as the lease.
+     - The routing invariant (forward.rs:1941-1960) compares that lane: a mismatch is a 500, as today.
+     - Every later call uses that lane: `reevaluate_if_current_ineligible` (forward.rs:2729,
+       3145-3172), the retry-after exit (2835-2841) and the sweep (2899-2928).
+   - **Transformation chain:** `x-api-key` → `Tenant.id` → `PoolRouting.order_for` → `[PoolId]` →
+     `Lane(group, PoolId)` → `AccountId ∈ PoolId` → upstream credential.
+4. **Side effects.** In memory only: the lane's sticky slot can change. `RequestRouted` and the
+   finished-request events gain `pool` (tui/event.rs:201; tui/activity.rs:2275, 2850, 5451).
 5. **Error paths.**
-   - Every lane `Exhausted` → 429 with `retry-after` = the soonest over the walked lanes. Today this
-     comes from `classify_exhaustion` per lane.
-   - A key whose order lists a deleted pool: the order is filtered on read, `shared` remains, and one
-     warning is logged per key.
-   - A 429 with `retry-after` of 5 s or less waits on the same subscription; it does not fall to the
-     next lane (forward.rs:63).
-   - The routing check after the lease (next to forward.rs:1943) also asserts the leased subscription
-     is in the lane's pool → 502 on violation (an invariant, not expected).
-6. **Output.** Unchanged response. The `x-llmux-*` headers are unchanged in this build.
-7. **Observability.** The activity row and raw-io metadata gain `pool`. The `select` log line gains
-   `pool`.
+   - All lanes failed: the combined outcome described in 3c.
+   - No lane in the walk has a member of the group: 404, or the `on_empty_group` fallback.
+   - Lease-lane invariant mismatch: 500.
+6. **Output.** The response is unchanged.
+7. **Observability.** The `select` log line gains `pool`, and so does raw-io metadata.
 
-Files: src/proxy/forward.rs, src/scheduler/select.rs, src/scheduler/mod.rs, src/proxy/server.rs
-(tick over lanes, `trigger_idle_probes`), src/config/schema.rs.
+Files: src/proxy/forward.rs, src/scheduler/{select,mod}.rs, src/proxy/server.rs, src/tui/event.rs,
+src/tui/activity.rs.
 
-## T2 — An operator moves a subscription and orders a key (scenarios 2, 9)
+## T2 — An operator moves a subscription or orders a key (scenarios 9–14)
 
-0. **Client surface.** TUI accounts tab gains a `pool` column; `llmux pool …` and `llmux key pools …`
-   CLI commands; the soma-work admin UI is later (W13).
-1. **API entry.** `POST /llmux/pools`, `/llmux/pools/remove`, `/llmux/pools/assign`,
-   `/llmux/pools/default`, `/llmux/keys/pools`. Admin gate (proxy/server.rs:2228), unchanged.
+0. **Client surfaces.**
+   - **TUI first dashboard:** a `pool` column. Its label is `global`, the key name (from
+     `GET /llmux/keys`), or the pool name, with ` · until HH:MM` when lent.
+   - **TUI switcher:**
+     - `d` opens a picker: `Global` first, then live keys sorted by name.
+     - `Enter` calls `POST /llmux/pools/assign {account, pool}`.
+     - `u` calls the same with `until: "reset"`.
+     - The row's label changes on the next status refresh. A failed write shows the server's
+       message in the status line.
+   - **Islands macOS:**
+     - The tile's `.contextMenu` (llmux-islands/LlmuxIslands/Dashboard/UsageTiles.swift:147)
+       gains a **Pool** submenu: `Global`, each key, and **Until next reset** → each key.
+     - The current choice carries a check mark.
+     - The action is an `assign_pool` operation through `IslandUsageModel.performOperation`
+       (IslandUsageModel.swift:665) → `LlmuxClient.assignPool` → `POST /llmux/pools/assign`.
+     - Keys come from `GET /llmux/keys` (admin key, as pause already uses).
+   - **Islands Linux:**
+     - The same submenu on the account card. The handler is `assign_pool_requested` next to
+       `pause_account_requested` (llmux-islands-linux/src/lib.rs:391).
+     - The shared operation is `OperationRequest::AssignPool` in llmux-islands-core
+       (contract.rs:605 area, client.rs:275 area, reducer.rs:696 area), plus the macOS bridge
+       (llmux-islands-macos-bridge/src/lib.rs:577 area).
+   - **CLI:** `llmux pool …`, `llmux key pools …`.
+1. **API entry.**
+   - Writes: `POST /llmux/pools/assign`, `/llmux/pools`, `/llmux/pools/remove`, `/llmux/pools/default`,
+     `/llmux/keys/pools`.
+   - Reads: `GET /llmux/status`, `GET /llmux/keys`.
+   - Auth: the admin gate (proxy/server.rs:2228), unchanged.
 2. **Input + validation.**
-   - `assign {account, pool, until?}`: the account exists; the pool exists or is `shared`; `until` is
-     `"reset"` or epoch seconds in the future, at most 30 days away.
-   - `keys/pools {id, pools[]}`: a live key id; each pool exists; no duplicates; `shared` allowed
-     anywhere (it is appended if absent).
-   - `pools {name, mode?}`: kebab-case, at most 32 characters; not `shared`; mode is `default` or
-     `round-robin`.
-   - `pools/remove {name}`: the pool is empty and no key lists it.
+   - `assign {account, pool, until?}`:
+     - The account exists.
+     - `pool` is `shared`, `key:<live key id>`, or an existing named pool.
+     - `until` is `"reset"` or epoch seconds in the future, at most 30 days away.
+   - `keys/pools {id, pools[]}`: a live key; each entry is an existing named pool. `shared` entries
+     and duplicates are dropped before storing.
+   - `pools {name, mode?}`:
+     - The name is kebab-case, at most 32 characters, not `shared`, and not starting with `key:`.
+     - The mode is `default` or `round-robin`.
+   - `pools/remove {name}`: no member, no key lists it, and `default_pools` does not list it.
 3. **Layer flow.**
-   - 3a handler: JSON → command struct.
-   - 3b service: validate against a fresh config read → `config::update_path` (read-merge-write,
-     config/mod.rs) → write `pools` / `account_pools` / `key_pools` / `default_pools`.
-   - 3c apply: `apply_roster`-style live apply (today proxy/server.rs:1160-1183). **New**
-     `pool.apply_pools(&account_pools)` sets `AccountState.pool`; slots and pins whose subscription
-     left a pool are dropped (as `reload_accounts` does, scheduler/mod.rs:1675-1684); then each lane
-     is re-evaluated. `KeyPools` is swapped into `AppState` for `forward`.
-   - Transformation chain: `Request.account` → `account_pools[name].pool` →
-     `AccountState.pool` → `AccountSnapshot.pool` → `in_lane`.
-4. **Side effects.** One atomic config write (tmp + rename). Live state: pool membership and the key
-   order table. No restart.
-5. **Error paths.** Any validation failure → 400 with the reason, and no config write. A config write
-   failure → 500, and live state is unchanged (apply runs only after a successful write).
-6. **Output.** 200 `{ok: true, ...the stored entry}`. `GET /llmux/status` shows the new `pool`.
-7. **Observability.** One info log per change: `pool assigned account=… pool=… until=…`.
+   - **3a handler:** JSON → command.
+   - **3b validate** against a fresh config read → `config::update_path` (read-merge-write).
+     - `account_pools[name] = {pool, until?, until_source?}`.
+     - `"reset"` is resolved here to `resets_at − 1 h` when a reading exists. Without one it is
+       stored as `until_source: "reset"` with no `until`, and the first reading resolves and persists it.
+   - **3c apply:** `pool.apply_pools(&pools, &account_pools)` → `AccountState.pool` and the pool modes.
+     - Slots and pins whose subscription left a lane are dropped.
+     - The `PoolRouting` `Arc` is swapped, then the lanes are re-evaluated.
+     - The same apply runs at boot (proxy/server.rs:450-451) and in `apply_roster`
+       (proxy/server.rs:1176-1183).
+     - `eval_groups` becomes `eval_lanes` at boot, at the save-mode toggle (614-616), in
+       `apply_roster`, at startup (1324-1335) and on the tick (1419-1448).
+   - **Transformation chain:** `Request.account` → `account_pools[name].pool` → `AccountState.pool`
+     → `AccountSnapshot.pool` → `in_lane`. `Request.until` → resolved epoch → `AccountState.lend_until`
+     → the gate reason `LendEnded`.
+4. **Side effects.** One atomic config write, then a live apply with no restart.
+   - Removing an account drops its `account_pools`, `paused_accounts` and `account_limits` entries
+     (schema.rs:1433).
+   - Revoking or removing a key returns its `key:<id>` members to `shared`.
+5. **Error paths.** A validation failure is a 400 with the reason, and nothing is written. A write
+   failure is a 500, and live state is unchanged.
+6. **Output.** 200 `{ok: true, entry}`.
+   - Status adds per account: `pool`, `pool_label`, `pool_until`.
+   - Status adds `current_by_lane` (e.g. `"claude/key:k-1a2b3c4d": "<account>"`) and
+     `pools[]` `{name, mode, members}`.
+   - `current` and `current_by_group` stay the `shared` lane.
+   - `GET /llmux/keys` adds `pools`.
+7. **Observability.** Each change logs one info line: `pool assigned account=… pool=… until=…`.
 
-Files: src/proxy/server.rs (routes + handlers), src/config/schema.rs, src/config/mod.rs,
-src/scheduler/mod.rs (`apply_pools`), src/cli/ (new `pool` command, `key pools`), src/tui/ (column),
-docs/configuration.md, docs/schedulers.md, docs/operational-reference.md.
+Display agreement (scenario 8):
+- `tui/view.rs:246-276` rebuilds lane slots and pool modes from `current_by_lane` and `pools[]`.
+- The order the TUI, status and dashboard show is per-lane blocks, each from
+  `group_selection_order(lane)`. Readers: tui/triage.rs:100, 413; tui/ui.rs:4426-4436, 7981, 8522,
+  8567; dashboard.rs:452, 1775, 1996-1997, 2074, 2332-2337, 2742.
+- Manual switch (usage_controls.rs:1759-1762, `switch_to_checked` scheduler/mod.rs:1370-1428)
+  pins the target's own lane, `(group, target.pool)`.
 
-## T3 — An end time passes (scenario 6)
+Files: src/proxy/server.rs, src/config/{schema,mod}.rs, src/scheduler/mod.rs, src/cli/ (new
+`pool`, `key pools`; cli/accounts.rs:189 status), src/tui/{view,triage,ui,mod}.rs, src/dashboard.rs,
+src/proxy/usage_controls.rs, llmux-islands/…, llmux-islands-core/…, llmux-islands-linux/…,
+llmux-islands-macos-bridge/…, docs/{configuration,schedulers,operational-reference}.md.
 
-0. **Client surface.** `llmux status` and the TUI show `lent · until <t>`, then `paused`.
-1. **Entry.** The existing 60 s scheduler tick (proxy/server.rs:1414-1420); no HTTP entry.
-2. **Input.** `account_pools[name].until`; `"reset"` resolves to the subscription's live weekly
-   `resets_at` − 1 h each tick. With no live reading, `"reset"` does not fire, and the status says
-   `until reset (no reading)`.
-3. **Layer flow.** tick → for each entry whose resolved end time has passed → one read-merge-write
-   moves it: `account_pools` entry removed (back to `shared`) and the name added to
-   `paused_accounts` → live apply (`apply_pools` + `apply_paused`) → lanes re-evaluated.
-4. **Side effects.** A config write and live state change. Requests already in flight finish.
-5. **Error paths.** A config write failure → retry next tick, with a warning log. The subscription
-   stays ineligible meanwhile, because the gate also checks `until` directly.
+## T3 — A loan's end time passes (scenario 6)
+
+0. **Client surface.** The status, TUI and Islands show `until HH:MM`, then `paused · global`.
+1. **Entry.** The 60 s tick (proxy/server.rs:1414-1420). No HTTP entry.
+2. **Input.** `AccountState.lend_until`, the stored absolute epoch. A pending `until_source: "reset"`
+   resolves on the first reading and is persisted once; after that, readings never move it.
+3. **Layer flow.**
+   - From `now >= lend_until`, the gate returns `LendEnded`. It is a hard failure, added to
+     `hard_failure()` (select.rs:90-98) and the pin path's `hard_blocked` (select.rs:501-505). The
+     lease fast path, commits and pins all refuse the subscription.
+   - Next, the tick runs one read-merge-write: remove the `account_pools` entry and add the name to
+     `paused_accounts`. Then the live apply runs, and the lanes are re-evaluated.
+4. **Side effects.** A config write and a live state change. In-flight requests finish.
+5. **Error paths.** A failed write is retried on the next tick with a warning. `LendEnded` keeps the
+   subscription out of use meanwhile.
 6. **Output.** None (background).
-7. **Observability.** Info log `pool lend ended account=… pool=…`, and an activity/event entry.
+7. **Observability.** Info log `pool lend ended account=… pool=…` and a dashboard event.
 
-Files: src/proxy/server.rs (tick), src/scheduler/select.rs (gate checks `until`), src/config/*.
+Files: src/proxy/server.rs (tick), src/scheduler/{select,mod}.rs, src/config/*.
 
 ## Trace Deviations
 
-None yet.
+- **2026-12-11, rev 2 (review, before code):**
+  - MODIFIED T1 3b (before: `shared` allowed anywhere; after: always last).
+  - MODIFIED T1 3c (before: the walk ended in a plain 429; after: two passes and a combined outcome).
+  - MODIFIED T1 5 (before: invariant → 502; after: 500).
+  - MODIFIED T3 (before: `reset` recomputed every tick; after: resolved once and stored).
+  - ADDED T1 3d, the T2 UI surfaces, key lifecycle, and display agreement.
