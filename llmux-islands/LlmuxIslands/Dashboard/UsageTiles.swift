@@ -95,6 +95,11 @@ struct UsageAccountTile: Identifiable {
     var healthy: Bool = true
     var status: String = "active"
     var inFlight: Int = 0
+    /// Subscription pool (`.prd/28`): `shared`, `key:<id>` or a named pool
+    /// (nil from a daemon without pools), its label, and the loan's end.
+    var pool: String? = nil
+    var poolLabel: String? = nil
+    var poolUntil: Date? = nil
 }
 
 private struct UsageAccountTileRowHeightsPreferenceKey: PreferenceKey {
@@ -117,6 +122,10 @@ struct UsageAccountTileGrid: View {
     var onSetClaudeCodeTokenEnabled: ((String, Bool) -> Void)? = nil
     var onRemove: ((String) -> Void)? = nil
     var onSetPaused: ((String, Bool) -> Void)? = nil
+    /// Keys the Pool menus offer, and the action: (account handle, pool id,
+    /// until next reset).
+    var poolKeys: [SharedKeyOption] = []
+    var onAssignPool: ((String, String, Bool) -> Void)? = nil
 
     @State private var rowHeights: [Int: CGFloat] = [:]
 
@@ -150,6 +159,9 @@ struct UsageAccountTileGrid: View {
                             onSetPaused(indexed.tile.accountId, !indexed.tile.paused)
                         }
                     }
+                    if let onAssignPool {
+                        poolMenus(for: indexed.tile, assign: onAssignPool)
+                    }
                     if let onRemove {
                         Button("Remove \(indexed.tile.label)", role: .destructive) {
                             onRemove(indexed.tile.accountId)
@@ -168,6 +180,39 @@ struct UsageAccountTileGrid: View {
     private func rowIndex(for tileIndex: Int) -> Int {
         guard !columns.isEmpty else { return 0 }
         return tileIndex / columns.count
+    }
+
+    /// `.prd/28` scenario 12: **Pool** → Global or a key, **Until next
+    /// reset** → a key. A menu `Toggle` draws the check mark; its binding
+    /// reads the canonical pool, so a click only dispatches the assignment
+    /// and the mark moves when the next dashboard says so.
+    @ViewBuilder
+    private func poolMenus(
+        for tile: UsageAccountTile,
+        assign: @escaping (String, String, Bool) -> Void
+    ) -> some View {
+        Menu("Pool") {
+            ForEach(PoolMenu.poolChoices(currentPool: tile.pool, currentLabel: tile.poolLabel, keys: poolKeys)) { choice in
+                Toggle(choice.title, isOn: Binding(
+                    get: { choice.checked },
+                    set: { _ in assign(tile.accountId, choice.pool, false) }
+                ))
+                .disabled(!choice.enabled)
+            }
+        }
+        Menu("Until next reset") {
+            ForEach(PoolMenu.untilResetChoices(
+                currentPool: tile.pool,
+                hasEndTime: tile.poolUntil != nil,
+                keys: poolKeys
+            )) { choice in
+                Toggle(choice.title, isOn: Binding(
+                    get: { choice.checked },
+                    set: { _ in assign(tile.accountId, choice.pool, true) }
+                ))
+            }
+        }
+        .disabled(poolKeys.isEmpty)
     }
 }
 
@@ -239,6 +284,26 @@ private struct UsageAccountTileCard: View {
                 claudeCodeTokenStatus: claudeCodeTokenStatus,
                 onSetClaudeCodeTokenEnabled: onSetClaudeCodeTokenEnabled
             )
+
+            // A subscription that is not global names its key or pool (and
+            // the loan's end), so the pool is visible without the menu.
+            if let poolLine = PoolMenu.tileLabel(
+                pool: tile.pool,
+                label: tile.poolLabel,
+                until: tile.poolUntil,
+                now: now
+            ) {
+                HStack(spacing: 5) {
+                    Image(systemName: PoolMenu.isKeyPool(tile.pool) ? "key.fill" : "square.stack.3d.up.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text(poolLine)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .foregroundColor(TerminalColors.cyan.opacity(0.9))
+                .help("Pool: \(poolLine)")
+            }
 
             if let issue = tile.issue {
                 UsageIssueInlineView(issue: issue)

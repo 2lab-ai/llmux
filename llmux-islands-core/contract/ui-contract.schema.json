@@ -133,7 +133,11 @@
             "minimum": 0
           }
         },
-        "login": { "$ref": "#/$defs/login" }
+        "login": { "$ref": "#/$defs/login" },
+        "keys": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/keyOption" }
+        }
       },
       "additionalProperties": true
     },
@@ -171,7 +175,26 @@
         "warning_level": {
           "enum": ["normal", "warning", "critical"]
         },
-        "busy_action": { "type": ["string", "null"] }
+        "busy_action": { "type": ["string", "null"] },
+        "pool": {
+          "type": ["string", "null"],
+          "description": "shared, key:<key id> or a named pool; null from a daemon without pools"
+        },
+        "pool_label": { "type": ["string", "null"] },
+        "pool_until_ms": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Loan end as Unix epoch milliseconds"
+        }
+      },
+      "additionalProperties": true
+    },
+    "keyOption": {
+      "type": "object",
+      "required": ["id", "name"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" }
       },
       "additionalProperties": true
     },
@@ -709,6 +732,7 @@
             "add_account",
             "remove_account",
             "pause_account",
+            "assign_pool",
             "settings",
             "event",
             "maintenance",

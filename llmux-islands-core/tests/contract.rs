@@ -1,7 +1,7 @@
 use llmux::dashboard::DashboardDoc;
 use llmux_islands_core::{
-    derive_ui_state, Action, Core, DeriveOptions, Effect, OperationRequest, Presentation,
-    RefreshSource, SecretString,
+    derive_ui_state, Action, Core, DeriveOptions, Effect, OperationOutcome, OperationRequest,
+    Presentation, RefreshSource, SecretString,
 };
 use serde_json::Value;
 
@@ -201,6 +201,73 @@ fn gemini_account_and_receipt_providers_validate_against_the_checked_in_schema()
     assert_eq!(
         state["statistics"]["activity_receipts"][0]["provider"],
         "gemini"
+    );
+    let errors = schema_errors(&schema, &state);
+    assert!(errors.is_empty(), "schema errors:\n{}", errors.join("\n"));
+}
+
+#[test]
+fn pool_fields_keys_and_assign_pool_receipts_validate_against_the_checked_in_schema() {
+    let schema: Value = serde_json::from_str(include_str!("../contract/ui-contract.schema.json"))
+        .expect("schema JSON");
+    let tile = &schema["$defs"]["accountTile"]["properties"];
+    for field in ["pool", "pool_label", "pool_until_ms"] {
+        assert!(
+            tile.get(field).is_some(),
+            "accountTile must declare {field}"
+        );
+    }
+    assert!(schema["$defs"]["usage"]["properties"].get("keys").is_some());
+
+    let mut value: Value =
+        serde_json::from_str(include_str!("../fixtures/dashboard-current.json")).expect("fixture");
+    value["accounts"][0]["pool"] = serde_json::json!("key:k-0000000z");
+    value["accounts"][0]["pool_label"] = serde_json::json!("Z");
+    value["accounts"][0]["pool_until"] = serde_json::json!(1_797_033_600_u64);
+    value["client_keys"] = serde_json::json!([{
+        "id": "k-0000000z", "name": "Z", "kind": "default", "key_prefix": "ta-0000",
+        "suspended": false, "created_at_ms": 1
+    }]);
+    let doc: DashboardDoc = serde_json::from_value(value).expect("pooled fixture");
+    let mut core = Core::new(DeriveOptions::default());
+    let request_id = match core
+        .reduce(Action::RefreshRequested {
+            source: RefreshSource::Startup,
+        })
+        .as_slice()
+    {
+        [Effect::FetchDashboard { request_id }] => request_id.clone(),
+        other => panic!("expected one dashboard effect, got {other:?}"),
+    };
+    core.reduce(Action::DashboardReceived {
+        request_id,
+        document: Box::new(doc),
+        received_at_ms: 1_700_000_003_000,
+    });
+    let handle = core.state().usage.accounts[0].id.clone();
+    core.reduce(Action::OperationStarted {
+        id: "pool-1".into(),
+        request: OperationRequest::AssignPool {
+            account_id: handle,
+            pool: "shared".into(),
+            until: None,
+        },
+        target_display: None,
+        started_at_ms: 10,
+    });
+    core.reduce(Action::OperationFinished {
+        id: "pool-1".into(),
+        outcome: OperationOutcome::Succeeded,
+        message: "subscription returned to global".into(),
+        finished_at_ms: 20,
+    });
+
+    let state = serde_json::to_value(core.state()).expect("state JSON");
+    assert_eq!(state["usage"]["accounts"][0]["pool_label"], "Z");
+    assert_eq!(state["usage"]["keys"][0]["name"], "Z");
+    assert_eq!(
+        state["verification_receipts"][0]["operation"],
+        "assign_pool"
     );
     let errors = schema_errors(&schema, &state);
     assert!(errors.is_empty(), "schema errors:\n{}", errors.join("\n"));

@@ -142,12 +142,30 @@ struct SharedUsageState: Decodable, Equatable {
     let currentByGroup: [String: String]
     let providerInFlight: [String: UInt32]
     let login: SharedLoginState
+    /// Live client keys a subscription can be lent to (`.prd/28`), sorted by
+    /// name. Additive: absent from older core states → empty.
+    let keys: [SharedKeyOption]
 
     enum CodingKeys: String, CodingKey {
-        case accounts, login
+        case accounts, login, keys
         case currentByGroup = "current_by_group"
         case providerInFlight = "provider_in_flight"
     }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        accounts = try container.decode([SharedAccountTile].self, forKey: .accounts)
+        currentByGroup = try container.decode([String: String].self, forKey: .currentByGroup)
+        providerInFlight = try container.decode([String: UInt32].self, forKey: .providerInFlight)
+        login = try container.decode(SharedLoginState.self, forKey: .login)
+        keys = try container.decodeIfPresent([SharedKeyOption].self, forKey: .keys) ?? []
+    }
+}
+
+/// One client key a pool menu offers; `id` builds the pool id `key:<id>`.
+struct SharedKeyOption: Decodable, Equatable, Identifiable {
+    let id: String
+    let name: String
 }
 
 struct SharedAccountTile: Decodable, Equatable {
@@ -164,15 +182,23 @@ struct SharedAccountTile: Decodable, Equatable {
     let gauges: [SharedGauge]
     let warningLevel: String
     let busyAction: String?
+    /// `shared`, `key:<id>` or a named pool, posted back verbatim by the
+    /// pool menu; label and end time (epoch ms) for the tile. All absent
+    /// from a daemon without pools.
+    let pool: String?
+    let poolLabel: String?
+    let poolUntilMs: UInt64?
 
     enum CodingKeys: String, CodingKey {
-        case id, provider, current, paused, healthy, status, gauges
+        case id, provider, current, paused, healthy, status, gauges, pool
         case displayName = "display_name"
         case blockedReason = "blocked_reason"
         case inFlight = "in_flight"
         case tokenExpiry = "token_expiry"
         case warningLevel = "warning_level"
         case busyAction = "busy_action"
+        case poolLabel = "pool_label"
+        case poolUntilMs = "pool_until_ms"
     }
 
     func gauge(_ kind: SharedGauge.Kind) -> SharedGauge? {

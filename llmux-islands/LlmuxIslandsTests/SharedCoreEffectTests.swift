@@ -24,6 +24,23 @@ final class SharedCoreEffectTests: XCTestCase {
         XCTAssertEqual(effect.request?.paused, true)
     }
 
+    func testAssignPoolEffectCarriesTheRawAccountPoolAndUntil() throws {
+        let data = Data(#"""
+        [
+          {"type":"run_operation","operation_id":"pool-1","request":{"kind":"assign_pool","account_id":"alice@example.com","pool":"key:k-0000000z","until":"reset"}},
+          {"type":"run_operation","operation_id":"pool-2","request":{"kind":"assign_pool","account_id":"alice@example.com","pool":"shared","until":null}}
+        ]
+        """#.utf8)
+
+        let effects = try JSONDecoder().decode([SharedCoreEffect].self, from: data)
+        XCTAssertEqual(effects[0].request?.kind, "assign_pool")
+        XCTAssertEqual(effects[0].request?.accountID, "alice@example.com")
+        XCTAssertEqual(effects[0].request?.pool, "key:k-0000000z")
+        XCTAssertEqual(effects[0].request?.until, "reset")
+        XCTAssertEqual(effects[1].request?.pool, "shared")
+        XCTAssertNil(effects[1].request?.until)
+    }
+
     func testAddEffectCarriesRequirementButNeverSecret() throws {
         let data = Data(#"""
         [

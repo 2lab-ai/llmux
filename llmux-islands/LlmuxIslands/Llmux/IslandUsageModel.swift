@@ -26,6 +26,12 @@ final class IslandUsageModel: ObservableObject {
     @Published private(set) var canonicalState: SharedUiState?
     @Published private(set) var activityReceipts: [SharedActivityReceipt] = []
     @Published private(set) var verificationReceipts: [SharedVerificationReceipt] = []
+    /// Live client keys the tile Pool menus offer (`.prd/28`), from Rust.
+    @Published var poolKeys: [SharedKeyOption] = []
+    /// The last failed pool assignment's reason (e.g. the daemon's "less
+    /// than an hour" refusal), shown under the tiles until dismissed or the
+    /// next assignment succeeds. Verification receipts keep the history.
+    @Published var poolNotice: String?
 
     /// Per-provider Σ of `in_flight` over the daemon's accounts, feeding the
     /// closed-island label (`[claude]{n} [codex]{m}`) and the mascot jump speed.
@@ -212,6 +218,7 @@ final class IslandUsageModel: ObservableObject {
     private func apply(_ state: SharedUiState) {
         canonicalState = state
         current = state.usage.currentByGroup["claude"] ?? state.usage.currentByGroup.values.first
+        poolKeys = state.usage.keys
         tiles = state.usage.accounts.enumerated().map { index, account in
             let tile = account.usageTile
             return DemoMode.isActive ? Self.demoMasked(tile, index: index, preservingActionID: true) : tile
@@ -594,7 +601,10 @@ final class IslandUsageModel: ObservableObject {
             paused: tile.paused,
             healthy: tile.healthy,
             status: tile.status,
-            inFlight: tile.inFlight
+            inFlight: tile.inFlight,
+            pool: tile.pool,
+            poolLabel: tile.poolLabel,
+            poolUntil: tile.poolUntil
         )
     }
 
@@ -673,6 +683,22 @@ final class IslandUsageModel: ObservableObject {
             ],
             targetDisplay: display
         )
+    }
+
+    /// Lend a subscription to a key, or return it to Global (tile context
+    /// menu, `.prd/28`): `POST /llmux/pools/assign` through the shared core.
+    /// `pool` is posted verbatim; `untilReset` ends the loan before the next
+    /// weekly reset. A refusal's reason is kept in `poolNotice`.
+    func assignPool(_ accountHandle: String, pool: String, untilReset: Bool) async {
+        let display = tiles.first { $0.accountId == accountHandle }?.label
+        var request: [String: Any] = [
+            "kind": "assign_pool",
+            "account_id": accountHandle,
+            "pool": pool,
+        ]
+        if untilReset { request["until"] = "reset" }
+        let result = await performOperation(prefix: "pool", request: request, targetDisplay: display)
+        poolNotice = result.outcome == "failed" ? result.message : nil
     }
 
     @discardableResult
@@ -944,6 +970,16 @@ final class IslandUsageModel: ObservableObject {
                 }
                 try await client.setPaused(name: rawAccountID, paused: paused)
                 return .succeeded(paused ? "account paused" : "account resumed")
+            case "assign_pool":
+                guard let rawAccountID = request.accountID, let pool = request.pool else {
+                    throw LlmuxError.invalidResponse
+                }
+                try await client.assignPool(name: rawAccountID, pool: pool, until: request.until)
+                // Same sentences as the Rust executor (client.rs).
+                if pool == PoolMenu.global { return .succeeded("subscription returned to global") }
+                return .succeeded(request.until == nil
+                    ? "subscription moved to the pool"
+                    : "subscription moved to the pool until the next reset")
             case "remove_account":
                 guard let rawAccountID = request.accountID, request.confirmed == true else {
                     throw LlmuxError.invalidResponse

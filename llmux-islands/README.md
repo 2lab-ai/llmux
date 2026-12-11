@@ -76,6 +76,7 @@ hide it.
 | Remove an account | `POST /llmux/remove-account` |
 | Add a Claude / Codex / Gemini subscription (OAuth) | `POST /llmux/login/start` → `GET /llmux/login/status` (+ `POST /llmux/login/cancel`) |
 | Pause/resume an account | `POST /llmux/pause-account` |
+| Lend a subscription to a key, or return it to Global (tile menu **Pool** / **Until next reset**); keys come from the dashboard's `client_keys` | `POST /llmux/pools/assign` |
 | Email anonymity and operator events | `POST /llmux/settings`, `POST /llmux/events` |
 
 Remote daemons require HTTPS and an `x-api-key`; redirects are denied. llmux itself does not terminate TLS; put an HTTPS reverse proxy in front of a remote daemon. Loopback may use HTTP and authenticates through the private `llmux islands-connection --port N` handoff. The CLI reads only its owned config; the native executor receives only a matching local endpoint/control key through bounded Process pipes. It never receives provider credentials, persists the key, or sends a configured remote key to loopback. HTTP 401/403 prevents daemon spawning. Remote-key reuse is restricted to the same endpoint.

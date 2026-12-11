@@ -107,7 +107,10 @@ extension SharedAccountTile {
             paused: paused,
             healthy: healthy,
             status: status,
-            inFlight: Int(inFlight)
+            inFlight: Int(inFlight),
+            pool: pool,
+            poolLabel: poolLabel,
+            poolUntil: poolUntilMs.map { Date(timeIntervalSince1970: Double($0) / 1_000) }
         )
     }
 }

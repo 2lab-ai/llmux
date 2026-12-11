@@ -62,6 +62,34 @@ before you connect one.
 
 Recent-activity rows use a dark gray background for requests received through the OpenAI Responses endpoint, including when served by a Claude model. Anthropic endpoint requests retain their existing background, regardless of backend. This distinction is shared by macOS and Linux; historical records without endpoint metadata retain the original background.
 
+## Lend a subscription to a key (pools)
+
+Each subscription serves either every key (**Global**) or one client key first
+([subscription pools](operational-reference.md#subscription-pools)). Choose it from the
+account's menu: right-click the tile on macOS, or open the card's **⋯** menu on KDE
+(shown with **Advanced**).
+
+- **Pool → Global** returns the subscription to global use (the default).
+- **Pool → a key's name** lends it to that key: the key uses it before the global
+  subscriptions, and no other key can use it.
+- **Until next reset → a key's name** lends it the same way, with an end time one hour
+  before the subscription's weekly reset. The daemon refuses this less than an hour
+  before the reset; Islands shows the daemon's reason under the tiles on macOS and in
+  the operation receipts on KDE.
+
+The current choice has a check mark. A subscription in a named pool (set with
+`llmux pool assign`) shows that pool checked and greyed out; named pools are set from
+the CLI or HTTP. Revoked keys are not offered; suspended keys are. A subscription that
+is not global shows its key or pool name on the tile (the card on KDE), plus
+`until HH:MM` (local time, with the date when the end is more than a day away) when
+the loan has an end time, so you can see it without opening the menu. A lent subscription that its key is using is marked current like the
+global current (the card's **Current** label on KDE; macOS tiles have no current marker).
+
+The menu needs a daemon with pools (not on a stable release yet; see
+[release availability](operational-reference.md#release-availability)). An older daemon
+reports no pools, so every tile reads as global and a choice fails with the daemon's
+HTTP status.
+
 ## Native presentation boundaries
 
 The shells share semantic state and behavior, not a cross-platform widget tree.
