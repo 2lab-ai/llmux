@@ -11489,6 +11489,7 @@ mod tests {
                 current: std::collections::BTreeMap::new(),
                 fable_current: std::collections::BTreeMap::new(),
                 manual_pin: Default::default(),
+                pool_modes: Default::default(),
             },
             last_switch: None,
             poll_health: std::collections::HashMap::new(),

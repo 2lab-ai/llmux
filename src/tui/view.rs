@@ -277,6 +277,7 @@ impl DashboardView {
             // the non-Fable current; the churn fix lives in the daemon).
             fable_current: std::collections::BTreeMap::new(),
             manual_pin: Default::default(),
+            pool_modes: Default::default(),
         };
         let session_totals: HashMap<String, Totals> = doc
             .accounts

@@ -477,15 +477,20 @@ pub fn in_lane(account: &AccountSnapshot, lane: &Lane) -> bool {
     in_group(account, lane.group) && account.pool == lane.pool
 }
 
-/// The selection mode of `pool`'s lanes. Every pool uses the global
-/// `params.mode` for now; a per-pool mode arrives with pool membership. Every
-/// mode read in this module goes through here.
+/// The selection mode of `pool`'s lanes: the pool's own mode (config
+/// `pools[].mode`, carried on the snapshot), else the global `params.mode`.
+/// `shared` and `key:*` pools never carry one. Every mode read in this module
+/// goes through here.
 pub fn lane_mode(
-    _snapshot: &PoolSnapshot,
+    snapshot: &PoolSnapshot,
     params: &SelectParams,
-    _pool: &PoolId,
+    pool: &PoolId,
 ) -> crate::config::SchedulerMode {
-    params.mode
+    snapshot
+        .pool_modes
+        .get(pool)
+        .copied()
+        .unwrap_or(params.mode)
 }
 
 /// THE selection algorithm (FR3): gate, then rank eligible accounts by
@@ -1744,6 +1749,7 @@ mod tests {
             current: map,
             fable_current: std::collections::BTreeMap::new(),
             manual_pin: std::collections::BTreeMap::new(),
+            pool_modes: Default::default(),
         }
     }
 
@@ -1995,6 +2001,7 @@ mod tests {
             current: map,
             fable_current: std::collections::BTreeMap::new(),
             manual_pin: std::collections::BTreeMap::new(),
+            pool_modes: Default::default(),
         }
     }
 
@@ -2102,6 +2109,7 @@ mod tests {
             current,
             fable_current: std::collections::BTreeMap::new(),
             manual_pin: std::collections::BTreeMap::new(),
+            pool_modes: Default::default(),
         }
     }
 

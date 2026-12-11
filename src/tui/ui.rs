@@ -3681,6 +3681,14 @@ fn config_rows(view: &DashboardView, chrome: &Chrome) -> Vec<CfgRow> {
             note: "CLI-only; api_key is secret",
             action: None,
         },
+        CfgRow {
+            section: "scheduler",
+            label: "pools",
+            value: "config file".into(),
+            state: CfgState::ReadOnly,
+            note: "pools · account_pools · key_pools · default_pools",
+            action: None,
+        },
     ]
 }
 
@@ -12972,6 +12980,7 @@ mod tests {
                 current: BTreeMap::new(),
                 fable_current: BTreeMap::new(),
                 manual_pin: Default::default(),
+                pool_modes: Default::default(),
             },
             last_switch: None,
             poll_health: HashMap::new(),
@@ -20461,6 +20470,24 @@ mod tests {
             created_at_ms: 1,
             revoked_at_ms: Some(2),
         });
+        config.pools.insert(
+            "lent".into(),
+            crate::config::PoolConfig {
+                mode: Some(crate::config::SchedulerMode::RoundRobin),
+            },
+        );
+        config.account_pools.insert(
+            "a@x.com".into(),
+            crate::config::AccountPool {
+                pool: "lent".into(),
+                until: Some(1_800_000_000),
+                until_source: Some("reset".into()),
+            },
+        );
+        config
+            .key_pools
+            .insert("k-00000001".into(), vec!["lent".into()]);
+        config.default_pools.push("lent".into());
         // Compile-time exhaustiveness: destructure every schema struct with
         // NO `..` rest pattern, so adding a field anywhere in the config
         // schema fails to COMPILE here — forcing this fixture (fill new
@@ -20495,8 +20522,22 @@ mod tests {
                 events: _,
                 remote,
                 client_keys: _,
+                pools,
+                account_pools,
+                key_pools: _,
+                default_pools: _,
                 accounts: _,
             } = &config;
+            for pool in pools.values() {
+                let crate::config::PoolConfig { mode: _ } = pool;
+            }
+            for entry in account_pools.values() {
+                let crate::config::AccountPool {
+                    pool: _,
+                    until: _,
+                    until_source: _,
+                } = entry;
+            }
             let crate::config::schema::ClaudeCodeConfig {
                 gpt_model_mapping,
                 auto_classifier_model: _,
@@ -20672,12 +20713,20 @@ mod tests {
             "remote.port",
             "remote.api_key",
             "client_keys",
+            "default_pools",
             "accounts",
         ];
         // Collections whose leaf paths embed RUNTIME keys (`pricing.<model>.
         // input`…). The trailing dot bounds the match: `pricing.` can never
         // absorb a future sibling like `pricing_mode`.
-        const COVERED_PREFIX: &[&str] = &["pricing.", "domain_abbrev.", "account_limits."];
+        const COVERED_PREFIX: &[&str] = &[
+            "pricing.",
+            "domain_abbrev.",
+            "account_limits.",
+            "pools.",
+            "account_pools.",
+            "key_pools.",
+        ];
         for path in &paths {
             assert!(
                 COVERED_EXACT.iter().any(|c| path == c)

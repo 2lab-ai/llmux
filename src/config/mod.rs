@@ -9,12 +9,12 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 pub use schema::{
-    default_domain_abbrev, default_fable_weekly_max, AccountConfig, AccountCredential,
-    AccountLimits, AgyConfig, ClientKey, ClientKeyKind, CodexConfig, Config, EventBanner,
-    GeminiConfig, GrokConfig, IdleProbeConfig, OpenRouterConfig, ProxyConfig, QuotaDisplay,
-    RawIoConfig, RemoteConfig, RetiredDigest, RoutingConfig, SchedulerConfig, SchedulerMode,
-    TuiGradient, Upsert, DEFAULT_CODEX_TOKEN_URL, DEFAULT_MAX_REQUEST_BYTES, DEFAULT_PORT,
-    DEFAULT_UPSTREAM,
+    default_domain_abbrev, default_fable_weekly_max, normalize_pool_order, AccountConfig,
+    AccountCredential, AccountLimits, AccountPool, AgyConfig, ClientKey, ClientKeyKind,
+    CodexConfig, Config, EventBanner, GeminiConfig, GrokConfig, IdleProbeConfig, OpenRouterConfig,
+    PoolConfig, ProxyConfig, QuotaDisplay, RawIoConfig, RemoteConfig, RetiredDigest, RoutingConfig,
+    SchedulerConfig, SchedulerMode, TuiGradient, Upsert, DEFAULT_CODEX_TOKEN_URL,
+    DEFAULT_MAX_REQUEST_BYTES, DEFAULT_PORT, DEFAULT_UPSTREAM,
 };
 
 /// Environment variable overriding the config file location.
@@ -167,6 +167,18 @@ fn heal_retired_codex_models(config: &mut Config) {
     }
 }
 
+/// Pool orders (`.prd/28-account-lending-and-key-pools.md` rule 2): `shared`
+/// is always walked last, exactly once, so a hand-edited `shared` or a
+/// duplicate in `default_pools` / a `key_pools` value is dropped on load. A key
+/// whose list normalizes to empty keeps its (empty) entry: that still means
+/// "no extra pools", not "use `default_pools`".
+fn normalize_pool_orders(config: &mut Config) {
+    config.default_pools = normalize_pool_order(&config.default_pools);
+    for order in config.key_pools.values_mut() {
+        *order = normalize_pool_order(order);
+    }
+}
+
 /// [`load`] against an explicit path.
 pub fn load_path(path: &Path) -> Result<Config, ConfigError> {
     let raw = match fs::read_to_string(path) {
@@ -185,6 +197,7 @@ pub fn load_path(path: &Path) -> Result<Config, ConfigError> {
     if config.version != 1 {
         return Err(ConfigError::UnsupportedVersion(config.version));
     }
+    normalize_pool_orders(&mut config);
     // Idle-probe always-on migration (#45). Pre-#45 builds serialized the OLD
     // conservative default triple — enabled=false, cooldown=3600, sweep=0 — for
     // every user who never touched the block, so a live config carrying EXACTLY
@@ -1488,6 +1501,89 @@ mod tests {
         let loaded = load_path(&path).expect("load");
         assert_eq!(loaded.accounts[0].credential.last_refresh_ms(), Some(88));
         assert_eq!(loaded, config);
+    }
+
+    /// `.prd/28` rule 2: `shared` and duplicates are dropped from a pool
+    /// order, everything else keeps its order.
+    #[test]
+    fn pool_order_normalization_drops_shared_and_duplicates() {
+        let order = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            normalize_pool_order(&order(&["shared", "lent", "lent"])),
+            order(&["lent"])
+        );
+        assert_eq!(
+            normalize_pool_order(&order(&["b", "shared", "a", "b", "shared"])),
+            order(&["b", "a"])
+        );
+        assert!(normalize_pool_order(&order(&["shared"])).is_empty());
+    }
+
+    /// The four pool maps are additive: an older config loads with them
+    /// empty and writes back byte-identical, with none of the new keys.
+    #[test]
+    fn pool_maps_are_omitted_from_an_untouched_config() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let mut config = Config::default();
+        config.accounts.push(oauth_account("a@x.com", "uuid-a"));
+        config.paused_accounts.insert("a@x.com".into());
+        save_path(&path, &config).expect("save");
+        let before = fs::read(&path).expect("read");
+        let text = String::from_utf8(before.clone()).expect("utf8");
+        for key in [
+            "\"pools\"",
+            "\"account_pools\"",
+            "\"key_pools\"",
+            "\"default_pools\"",
+        ] {
+            assert!(!text.contains(key), "{key} written for an untouched config");
+        }
+        let loaded = load_path(&path).expect("load");
+        assert!(loaded.pools.is_empty() && loaded.account_pools.is_empty());
+        assert!(loaded.key_pools.is_empty() && loaded.default_pools.is_empty());
+        save_path(&path, &loaded).expect("save again");
+        assert_eq!(fs::read(&path).expect("read"), before, "byte-identical");
+    }
+
+    /// A config carrying pools round-trips, and its orders are normalized on
+    /// load (a hand-written `shared` or duplicate is dropped); a key whose
+    /// order normalizes to empty keeps its entry.
+    #[test]
+    fn pool_maps_round_trip_and_orders_normalize_on_load() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        fs::write(
+            &path,
+            r#"{
+                "version": 1,
+                "pools": { "lent": { "mode": "round-robin" }, "team": {} },
+                "account_pools": {
+                    "a@x.com": { "pool": "key:k-1", "until": 1800000000 },
+                    "b@x.com": { "pool": "lent", "until_source": "reset" }
+                },
+                "key_pools": { "k-1": ["shared", "team", "team"], "k-2": ["shared"] },
+                "default_pools": ["shared", "lent", "lent"]
+            }"#,
+        )
+        .expect("write");
+        let config = load_path(&path).expect("load");
+        assert_eq!(
+            config.pools["lent"].mode,
+            Some(schema::SchedulerMode::RoundRobin)
+        );
+        assert_eq!(config.pools["team"].mode, None);
+        assert_eq!(config.account_pools["a@x.com"].pool, "key:k-1");
+        assert_eq!(config.account_pools["a@x.com"].until, Some(1_800_000_000));
+        assert_eq!(
+            config.account_pools["b@x.com"].until_source.as_deref(),
+            Some("reset")
+        );
+        assert_eq!(config.key_pools["k-1"], vec!["team".to_string()]);
+        assert_eq!(config.key_pools["k-2"], Vec::<String>::new());
+        assert_eq!(config.default_pools, vec!["lent".to_string()]);
+        save_path(&path, &config).expect("save");
+        assert_eq!(load_path(&path).expect("reload"), config);
     }
 
     #[test]

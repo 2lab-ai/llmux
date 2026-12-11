@@ -26,7 +26,7 @@ use crate::provider::anthropic::AnthropicPassthrough;
 use crate::scheduler::idle_probe::IdleProber;
 use crate::scheduler::select::SelectParams;
 use crate::scheduler::usage::UsagePoller;
-use crate::scheduler::{AccountId, AccountPool, PoolSnapshot};
+use crate::scheduler::{AccountId, AccountPool, Lane, PoolId, PoolSnapshot};
 use crate::tui::{ActivityEvent, ACTIVITY_CHANNEL_CAP};
 
 /// Periodic scheduler re-evaluation (FR3: selection runs on a tick, never
@@ -276,6 +276,143 @@ impl SettingsLive {
     }
 }
 
+/// Which pools a tenant walks, in order (`.prd/28-account-lending-and-key-
+/// pools.md` rule 2, trace T1 3b). Built from config by [`PoolRoutingLive`];
+/// names of pools that do not exist are already dropped, so
+/// [`Self::order_for`] is a plain lookup on the request path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PoolRouting {
+    /// Extra pools per client key id (config `key_pools`): normalized, only
+    /// existing named pools.
+    pub key_pools: std::collections::BTreeMap<String, Vec<PoolId>>,
+    /// Extra pools of a key without a `key_pools` entry and of the built-in
+    /// `local` / `legacy` tenants (config `default_pools`), same filtering.
+    pub default_pools: Vec<PoolId>,
+}
+
+/// Owner label of `default_pools` in [`PoolRouting::build`]'s dropped list.
+const DEFAULT_POOLS_OWNER: &str = "default_pools";
+
+impl PoolRouting {
+    /// Build from config. Each order is normalized
+    /// ([`crate::config::normalize_pool_order`]) and keeps only names in
+    /// config `pools`: `shared` is always last, and a `key:*` entry is never
+    /// an extra pool. Also returns the `(owner, pool)` pairs dropped because
+    /// the pool does not exist; the owner is a key id or `default_pools`.
+    pub fn build(config: &Config) -> (Self, std::collections::BTreeSet<(String, String)>) {
+        let mut dropped = std::collections::BTreeSet::new();
+        let mut resolve = |owner: &str, order: &[String]| -> Vec<PoolId> {
+            crate::config::normalize_pool_order(order)
+                .into_iter()
+                .filter_map(|name| {
+                    if config.pools.contains_key(&name) && !PoolId::is_implicit_name(&name) {
+                        Some(PoolId(name))
+                    } else {
+                        dropped.insert((owner.to_string(), name));
+                        None
+                    }
+                })
+                .collect()
+        };
+        let key_pools = config
+            .key_pools
+            .iter()
+            .map(|(key_id, order)| (key_id.clone(), resolve(key_id, order)))
+            .collect();
+        let default_pools = resolve(DEFAULT_POOLS_OWNER, &config.default_pools);
+        (
+            Self {
+                key_pools,
+                default_pools,
+            },
+            dropped,
+        )
+    }
+
+    /// The pool order of tenant `tenant_id`: for a client key `K`,
+    /// `[key:K] ++ (key_pools[K] or default_pools) ++ [shared]`; for the
+    /// built-in `local` and `legacy` tenants, `default_pools ++ [shared]`.
+    pub fn order_for(&self, tenant_id: &str) -> Vec<PoolId> {
+        let mut order = Vec::new();
+        let extras = match tenant_id {
+            "local" | "legacy" => &self.default_pools,
+            key_id => {
+                order.push(PoolId::for_key(key_id));
+                self.key_pools.get(key_id).unwrap_or(&self.default_pools)
+            }
+        };
+        order.extend(extras.iter().cloned());
+        order.push(PoolId::shared());
+        order
+    }
+}
+
+/// LIVE pool routing, same live-holder convention as [`SettingsLive`] /
+/// `event_banners`: seeded from config in [`AppState::new`] and swapped
+/// whenever the config is re-applied (`apply_roster`, every client-key
+/// mutation), because `AppState.config` is a per-clone boot snapshot. The
+/// lock is only held for a pointer clone or store, never across an await.
+#[derive(Debug, Default)]
+pub struct PoolRoutingLive {
+    routing: RwLock<Arc<PoolRouting>>,
+    /// Dropped `(owner, pool)` pairs already warned about: each warns once,
+    /// and again only after it resolved in between.
+    warned: Mutex<std::collections::BTreeSet<(String, String)>>,
+}
+
+impl PoolRoutingLive {
+    fn from_config(config: &Config) -> Self {
+        let live = Self::default();
+        live.swap(config);
+        live
+    }
+
+    /// The routing in force now.
+    pub fn get(&self) -> Arc<PoolRouting> {
+        self.routing
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// [`PoolRouting::order_for`] on the routing in force now.
+    pub fn order_for(&self, tenant_id: &str) -> Vec<PoolId> {
+        self.get().order_for(tenant_id)
+    }
+
+    /// Rebuild from `config` and swap it in.
+    pub fn swap(&self, config: &Config) {
+        let (routing, dropped) = PoolRouting::build(config);
+        *self
+            .routing
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(routing);
+        let newly: Vec<(String, String)> = {
+            let mut warned = self
+                .warned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let newly = dropped.difference(&warned).cloned().collect();
+            *warned = dropped;
+            newly
+        };
+        for (owner, pool) in newly {
+            tracing::warn!(%owner, %pool, "pool order names a pool that does not exist; it is skipped");
+        }
+    }
+}
+
+/// Client key ids whose dedicated `key:<id>` pool is live: every key not
+/// revoked. A suspended key keeps its pool (`.prd/28` rule 6).
+fn live_key_ids(config: &Config) -> std::collections::BTreeSet<String> {
+    config
+        .client_keys
+        .iter()
+        .filter(|key| key.revoked_at_ms.is_none())
+        .map(|key| key.id.clone())
+        .collect()
+}
+
 /// Shared per-request state. Cloning is cheap (`Arc` inside the pool,
 /// `reqwest::Client` is internally reference-counted).
 #[derive(Clone)]
@@ -403,6 +540,10 @@ pub struct AppState {
     /// Mutations persist to disk first, then [`crate::proxy::keys::KeyRegistry::reload`]
     /// swaps the snapshot (persist-then-swap).
     pub keys: Arc<crate::proxy::keys::KeyRegistry>,
+    /// LIVE pool routing (`.prd/28-account-lending-and-key-pools.md`): each
+    /// tenant's pool order, read from here and never from the boot-time
+    /// `config` snapshot. Swapped by [`Self::apply_pool_config`].
+    pub pool_routing: Arc<PoolRoutingLive>,
     /// Serializes client-key mutations end-to-end (read-merge-write on disk +
     /// registry swap) so concurrent admin calls can't lose updates.
     key_mutation: Arc<Mutex<()>>,
@@ -449,6 +590,9 @@ impl AppState {
         // boot (post-boot changes flow through `apply_roster`).
         pool.apply_paused(&config.paused_accounts);
         pool.apply_limits(&config.account_limits);
+        // Pool membership too, so the boot evaluation already fills each
+        // lane from its real members (`.prd/28` scenario 10: no write).
+        pool.apply_pools(&config.pools, &config.account_pools, &live_key_ids(&config));
         // `connect_timeout` bounds the connect phase; `read_timeout` bounds
         // post-connect silence — a silent upstream that connects then stalls
         // would otherwise hang the session and pin the account. This is an
@@ -539,6 +683,7 @@ impl AppState {
             )),
             event_banners: Arc::new(RwLock::new(config.events.clone())),
             keys: Arc::new(crate::proxy::keys::KeyRegistry::from_config(&config)),
+            pool_routing: Arc::new(PoolRoutingLive::from_config(&config)),
             key_mutation: Arc::new(Mutex::new(())),
             config,
             events: Some(events_tx),
@@ -611,9 +756,7 @@ impl AppState {
         let now = SystemTime::now();
         // A pin on a held account ends, as a pause ends it.
         self.pool.end_pins_held_by_save(&params, now);
-        for group in eval_groups(&self.pool, self.config.routing.enabled) {
-            self.pool.evaluate(group, &params, now);
-        }
+        self.evaluate_lanes(&params, now);
         tracing::info!(save_until = ?until, "save mode updated");
         Ok(())
     }
@@ -804,6 +947,10 @@ impl AppState {
     /// 1). A domain error aborts BEFORE the write, so the file really is
     /// untouched on failure. The whole sequence runs under the key-mutation
     /// lock so concurrent admin calls can't lose updates.
+    ///
+    /// Pool membership is re-applied after the swap (`.prd/28` rule 6): a
+    /// revoked key's dedicated subscriptions return to `shared`, a suspended
+    /// key keeps them; then the lanes are re-evaluated.
     fn mutate_client_keys<T, F>(&self, mutate: F) -> Result<T, KeyAdminError>
     where
         F: FnOnce(&mut Config) -> Result<T, KeyAdminError>,
@@ -818,6 +965,8 @@ impl AppState {
         let value = mutate(&mut config)?;
         crate::config::save_path(path, &config).map_err(KeyAdminError::Config)?;
         self.keys.reload(&config);
+        self.apply_pool_config(&config);
+        self.evaluate_lanes(&self.select_params(), SystemTime::now());
         Ok(value)
     }
 
@@ -1153,9 +1302,10 @@ impl AppState {
         Ok((name, outcome))
     }
 
-    /// Swap a freshly-merged config's roster into the live pool and re-select
-    /// every backend group (a removed `current` is cleared by
-    /// `reload_accounts`; the re-eval picks a replacement). Shared tail of
+    /// Swap a freshly-merged config's roster, pause set, ceilings and pool
+    /// membership into the live pool and re-select every lane (a removed or
+    /// moved `current` is cleared by `reload_accounts` / `apply_pools`; the
+    /// re-eval picks a replacement). Shared tail of
     /// [`Self::add_apikey_account`] / [`Self::remove_account`].
     fn apply_roster(&self, merged: &Config) {
         // Identity snapshot BEFORE the swap: a name whose credential changed —
@@ -1177,10 +1327,28 @@ impl AppState {
         self.invalidate_roster_changes(&before, merged);
         self.pool.apply_paused(&merged.paused_accounts);
         self.pool.apply_limits(&merged.account_limits);
-        let params = self.select_params();
-        let now = SystemTime::now();
-        for group in eval_groups(&self.pool, self.config.routing.enabled) {
-            self.pool.evaluate(group, &params, now);
+        self.apply_pool_config(merged);
+        self.evaluate_lanes(&self.select_params(), SystemTime::now());
+    }
+
+    /// Apply pool membership and modes from `config` to the live pool, then
+    /// swap the live [`PoolRouting`] (`.prd/28` trace T2 3c). Callers
+    /// re-evaluate the lanes afterwards ([`Self::evaluate_lanes`]).
+    fn apply_pool_config(&self, config: &Config) {
+        self.pool
+            .apply_pools(&config.pools, &config.account_pools, &live_key_ids(config));
+        self.pool_routing.swap(config);
+    }
+
+    /// Re-select every lane ([`eval_lanes`]) for non-Fable requests.
+    fn evaluate_lanes(&self, params: &SelectParams, now: SystemTime) {
+        for lane in eval_lanes(&self.pool, self.config.routing.enabled) {
+            self.pool.evaluate_in(
+                &lane,
+                params,
+                now,
+                crate::scheduler::select::RequestScope::NonFable,
+            );
         }
     }
 }
@@ -1319,14 +1487,13 @@ pub async fn serve(
     poller.prime(SystemTime::now()).await;
 
     // Initial selection so the first request doesn't pay for it. Evaluate
-    // every backend group that has at least one account (with routing
-    // disabled this is just the legacy slot — `evaluate(None, ..)`).
-    for group in eval_groups(&state.pool, state.config.routing.enabled) {
-        state.pool.evaluate(group, &params, SystemTime::now());
-    }
+    // every lane that has a member: each backend group's `shared` lane plus
+    // its pool lanes (with routing disabled the group is the legacy `None`).
+    state.evaluate_lanes(&params, SystemTime::now());
     // Announce each group's initial selection (req1 symmetry): claude and codex
-    // both surface in the activity log, not just the representative slot.
-    for current in state.pool.snapshot().current.values() {
+    // both surface in the activity log, not just the representative slot. The
+    // `shared` lanes only: the feed's switch row describes the global current.
+    for (_, current) in state.pool.snapshot().current_by_group() {
         state.emit(ActivityEvent::AccountSwitched {
             from: None,
             to: current.0.clone(),
@@ -1416,18 +1583,31 @@ pub async fn serve(
         loop {
             interval.tick().await;
             let params = tick_state.select_params();
-            for group in eval_groups(&tick_pool, tick_routing_enabled) {
-                let slot = group.unwrap_or(crate::routing::BackendGroup::Claude);
-                let before = tick_pool.snapshot().current_for_group(slot).cloned();
-                let decision = tick_pool.evaluate(group, &params, SystemTime::now());
-                tracing::debug!(?group, ?decision, "evaluation tick");
+            for lane in eval_lanes(&tick_pool, tick_routing_enabled) {
+                let non_fable = crate::scheduler::select::RequestScope::NonFable;
+                let before = tick_pool.snapshot().current_in(&lane, non_fable).cloned();
+                let decision = tick_pool.evaluate_in(&lane, &params, SystemTime::now(), non_fable);
+                tracing::debug!(?lane, ?decision, "evaluation tick");
                 if let crate::scheduler::select::Decision::Switch { to } = decision {
-                    if let Some(events) = &tick_events {
-                        let _ = events.try_send(ActivityEvent::AccountSwitched {
-                            from: before.map(|id| id.0),
-                            to: to.0,
-                            reason: Some("re-evaluation".into()),
-                        });
+                    // The feed's switch row (and the dashboard's last switch)
+                    // describes the global current, so only `shared` lanes
+                    // emit it; a pool lane's move is logged.
+                    if lane.pool.is_shared() {
+                        if let Some(events) = &tick_events {
+                            let _ = events.try_send(ActivityEvent::AccountSwitched {
+                                from: before.map(|id| id.0),
+                                to: to.0,
+                                reason: Some("re-evaluation".into()),
+                            });
+                        }
+                    } else {
+                        tracing::info!(
+                            pool = %lane.pool,
+                            group = ?lane.group,
+                            from = before.as_ref().map_or("(none)", |id| id.0.as_str()),
+                            %to,
+                            "pool lane re-evaluated"
+                        );
                     }
                 }
                 // The Fable slot heals on the same cadence (issue #121):
@@ -1435,17 +1615,17 @@ pub async fn serve(
                 // `fable_current` slot was NEVER re-evaluated — a paused or
                 // otherwise ineligible fable sticky current kept its pin
                 // forever while the account-wide slot moved off within one
-                // tick. Claude slot only (fable models route there); moves
+                // tick. Claude lanes only (fable models route there); moves
                 // are logged, not event-emitted: the AccountSwitched feed
                 // row describes the primary current.
-                if slot == crate::routing::BackendGroup::Claude {
-                    let fable_decision = tick_pool.evaluate_scoped(
-                        group,
+                if lane.slot().group == crate::routing::BackendGroup::Claude {
+                    let fable_decision = tick_pool.evaluate_in(
+                        &lane,
                         &params,
                         SystemTime::now(),
                         crate::scheduler::select::RequestScope::Fable,
                     );
-                    tracing::debug!(?group, ?fable_decision, "fable evaluation tick");
+                    tracing::debug!(?lane, ?fable_decision, "fable evaluation tick");
                 }
             }
         }
@@ -1871,24 +2051,43 @@ fn raw_store_maintenance(
     notes
 }
 
-/// The set of group filters to evaluate on each scheduler tick. With routing
-/// DISABLED this is a single `[None]` — the legacy single-slot path, byte-for
-/// -byte the old behavior. With routing ENABLED it is one `Some(group)` per
-/// distinct backend group that has at least one account in the pool, so each
-/// group's sticky slot is kept current independently. Groups with no accounts
-/// are skipped (nothing to select).
-pub fn eval_groups(
-    pool: &AccountPool,
-    routing_enabled: bool,
-) -> Vec<Option<crate::routing::BackendGroup>> {
-    if !routing_enabled {
-        return vec![None];
+/// The lanes to evaluate on each scheduler pass (`.prd/28-account-lending-
+/// and-key-pools.md` rule 4: every `(group, pool)` lane keeps its own sticky
+/// state).
+///
+/// The groups: with routing DISABLED a single `None` — the legacy single-slot
+/// path, byte-for-byte the old behavior. With routing ENABLED one
+/// `Some(group)` per distinct backend group that has at least one account in
+/// the pool; groups with no accounts are skipped (nothing to select).
+///
+/// Per group: its `shared` lane always, then one lane per other pool with at
+/// least one member of that group (any group under `None`), in pool order.
+/// With every account in `shared` this is exactly one lane per group.
+pub fn eval_lanes(pool: &AccountPool, routing_enabled: bool) -> Vec<Lane> {
+    let snapshot = pool.snapshot();
+    let groups: Vec<Option<crate::routing::BackendGroup>> = if routing_enabled {
+        let mut groups: Vec<crate::routing::BackendGroup> =
+            snapshot.accounts.iter().map(|a| a.group).collect();
+        groups.sort();
+        groups.dedup();
+        groups.into_iter().map(Some).collect()
+    } else {
+        vec![None]
+    };
+    let mut lanes = Vec::new();
+    for group in groups {
+        lanes.push(Lane::shared(group));
+        let mut pools: Vec<&PoolId> = snapshot
+            .accounts
+            .iter()
+            .filter(|a| !a.pool.is_shared() && group.is_none_or(|g| a.group == g))
+            .map(|a| &a.pool)
+            .collect();
+        pools.sort();
+        pools.dedup();
+        lanes.extend(pools.into_iter().map(|pool| Lane::new(group, pool.clone())));
     }
-    let mut groups: Vec<crate::routing::BackendGroup> =
-        pool.snapshot().accounts.iter().map(|a| a.group).collect();
-    groups.sort();
-    groups.dedup();
-    groups.into_iter().map(Some).collect()
+    lanes
 }
 
 /// One background-refresh pass (A2): refresh every HEALTHY oauth-style
@@ -7323,5 +7522,308 @@ mod tests {
             "the gemini account is left as it was"
         );
         assert!(pool.snapshot().accounts.iter().all(|a| a.healthy));
+    }
+
+    // ---- pools: membership + live routing (`.prd/28-account-lending-and-key-pools.md` W16) ----
+
+    fn pool_entry(pool: &str) -> crate::config::AccountPool {
+        crate::config::AccountPool {
+            pool: pool.to_string(),
+            until: None,
+            until_source: None,
+        }
+    }
+
+    fn pool_client_key(id: &str) -> crate::config::ClientKey {
+        crate::config::ClientKey {
+            id: id.to_string(),
+            name: format!("name-{id}"),
+            email: None,
+            kind: crate::config::ClientKeyKind::Default,
+            key_prefix: "lmk-test".into(),
+            key_digest: format!("sha256:{id}"),
+            retired_digests: Vec::new(),
+            suspended: false,
+            created_at_ms: 1,
+            revoked_at_ms: None,
+        }
+    }
+
+    fn pool_names(order: &[&str]) -> Vec<String> {
+        order.iter().map(|n| n.to_string()).collect()
+    }
+
+    fn pool_ids(order: &[&str]) -> Vec<PoolId> {
+        order.iter().map(|n| PoolId(n.to_string())).collect()
+    }
+
+    fn pool_of(state: &AppState, account: &str) -> PoolId {
+        state
+            .pool
+            .snapshot()
+            .accounts
+            .iter()
+            .find(|a| a.id.0 == account)
+            .map(|a| a.pool.clone())
+            .expect("account exists")
+    }
+
+    #[test]
+    fn order_for_a_key_and_the_builtin_tenants() {
+        let mut config = Config::default();
+        config
+            .pools
+            .insert("lent".into(), crate::config::PoolConfig::default());
+        config
+            .pools
+            .insert("team".into(), crate::config::PoolConfig::default());
+        // Not normalized (a test literal never passes through load): the
+        // routing normalizes and drops pools that do not exist itself.
+        config.key_pools.insert(
+            "k-1".into(),
+            pool_names(&["shared", "team", "team", "ghost", "key:k-2", "lent"]),
+        );
+        config.key_pools.insert("k-3".into(), Vec::new());
+        config.default_pools = pool_names(&["shared", "lent", "lent"]);
+        let (routing, dropped) = PoolRouting::build(&config);
+        assert_eq!(
+            routing.order_for("k-1"),
+            pool_ids(&["key:k-1", "team", "lent", "shared"])
+        );
+        // No entry: default_pools.
+        assert_eq!(
+            routing.order_for("k-2"),
+            pool_ids(&["key:k-2", "lent", "shared"])
+        );
+        // An empty entry: no extras, not default_pools.
+        assert_eq!(routing.order_for("k-3"), pool_ids(&["key:k-3", "shared"]));
+        assert_eq!(routing.order_for("legacy"), pool_ids(&["lent", "shared"]));
+        assert_eq!(routing.order_for("local"), pool_ids(&["lent", "shared"]));
+        assert_eq!(
+            dropped,
+            [("k-1", "ghost"), ("k-1", "key:k-2")]
+                .into_iter()
+                .map(|(o, p)| (o.to_string(), p.to_string()))
+                .collect()
+        );
+
+        // Shipped defaults: every tenant ends at shared.
+        let (routing, dropped) = PoolRouting::build(&Config::default());
+        assert!(dropped.is_empty());
+        assert_eq!(routing.order_for("legacy"), pool_ids(&["shared"]));
+        assert_eq!(routing.order_for("local"), pool_ids(&["shared"]));
+        assert_eq!(routing.order_for("k-9"), pool_ids(&["key:k-9", "shared"]));
+    }
+
+    #[test]
+    fn eval_lanes_covers_every_lane_with_a_member() {
+        let pool = AccountPool::new(&[
+            oauth_account("a"),
+            oauth_account("k"),
+            oauth_account("t"),
+            codex_account("cx", "acct-cx"),
+        ]);
+        let mut config = Config::default();
+        config
+            .pools
+            .insert("team".into(), crate::config::PoolConfig::default());
+        config
+            .account_pools
+            .insert("k".into(), pool_entry("key:k-1"));
+        config.account_pools.insert("t".into(), pool_entry("team"));
+        config.client_keys.push(pool_client_key("k-1"));
+        pool.apply_pools(&config.pools, &config.account_pools, &live_key_ids(&config));
+        let claude = Some(crate::routing::BackendGroup::Claude);
+        let codex = Some(crate::routing::BackendGroup::Codex);
+        assert_eq!(
+            eval_lanes(&pool, true),
+            vec![
+                Lane::shared(claude),
+                Lane::new(claude, PoolId::for_key("k-1")),
+                Lane::new(claude, PoolId("team".into())),
+                Lane::shared(codex),
+            ]
+        );
+        assert_eq!(
+            eval_lanes(&pool, false),
+            vec![
+                Lane::shared(None),
+                Lane::new(None, PoolId::for_key("k-1")),
+                Lane::new(None, PoolId("team".into())),
+            ]
+        );
+        // A group's shared lane is evaluated even when every member is lent.
+        let pool = AccountPool::new(&[oauth_account("k")]);
+        pool.apply_pools(
+            &std::collections::BTreeMap::new(),
+            &config.account_pools,
+            &live_key_ids(&config),
+        );
+        assert_eq!(
+            eval_lanes(&pool, true),
+            vec![
+                Lane::shared(claude),
+                Lane::new(claude, PoolId::for_key("k-1"))
+            ]
+        );
+    }
+
+    /// Scenario 10: a config carrying `account_pools` / `key_pools` /
+    /// `default_pools`, applied at boot, puts every member in its lane and
+    /// the routing in force — with no config write.
+    #[test]
+    fn scenario_10_pools_apply_at_boot_without_a_write() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let mut config = Config {
+            accounts: vec![
+                oauth_account("a"),
+                oauth_account("k"),
+                oauth_account("t"),
+                oauth_account("x"),
+            ],
+            ..Default::default()
+        };
+        config.client_keys.push(pool_client_key("k-1"));
+        config.pools.insert(
+            "lent".into(),
+            crate::config::PoolConfig {
+                mode: Some(crate::config::SchedulerMode::RoundRobin),
+            },
+        );
+        config
+            .account_pools
+            .insert("k".into(), pool_entry("key:k-1"));
+        config.account_pools.insert("t".into(), pool_entry("lent"));
+        config
+            .account_pools
+            .insert("x".into(), pool_entry("key:k-revoked"));
+        config.key_pools.insert("k-1".into(), pool_names(&["lent"]));
+        config.default_pools = pool_names(&["lent"]);
+        crate::config::save_path(&path, &config).expect("seed");
+        let before = std::fs::read(&path).expect("read");
+
+        // Boot: load, build the state, run the boot evaluation.
+        let config = crate::config::load_path(&path).expect("load");
+        let pool = AccountPool::new(&config.accounts);
+        let mut state = AppState::new(config, pool, None, None).expect("state");
+        state.config_path = Some(path.clone());
+        state.evaluate_lanes(&state.select_params(), SystemTime::now());
+
+        assert_eq!(pool_of(&state, "a"), PoolId::shared());
+        assert_eq!(pool_of(&state, "k"), PoolId::for_key("k-1"));
+        assert_eq!(pool_of(&state, "t"), PoolId("lent".into()));
+        assert_eq!(pool_of(&state, "x"), PoolId::shared(), "unknown key");
+        let snapshot = state.pool.snapshot();
+        let claude = Some(crate::routing::BackendGroup::Claude);
+        let current = |lane: &Lane| {
+            snapshot
+                .current_in(lane, crate::scheduler::select::RequestScope::NonFable)
+                .cloned()
+        };
+        assert_eq!(
+            current(&Lane::new(claude, PoolId::for_key("k-1"))),
+            Some(AccountId("k".into()))
+        );
+        assert_eq!(
+            current(&Lane::new(claude, PoolId("lent".into()))),
+            Some(AccountId("t".into()))
+        );
+        let shared = current(&Lane::shared(claude)).expect("shared current");
+        assert!(["a", "x"].contains(&shared.0.as_str()));
+        assert_eq!(
+            crate::scheduler::select::lane_mode(
+                &snapshot,
+                &state.select_params(),
+                &PoolId("lent".into())
+            ),
+            crate::config::SchedulerMode::RoundRobin
+        );
+        assert_eq!(
+            state.pool_routing.order_for("k-1"),
+            pool_ids(&["key:k-1", "lent", "shared"])
+        );
+        assert_eq!(
+            state.pool_routing.order_for("legacy"),
+            pool_ids(&["lent", "shared"])
+        );
+        assert_eq!(
+            state.pool_routing.order_for("local"),
+            pool_ids(&["lent", "shared"])
+        );
+        assert_eq!(std::fs::read(&path).expect("read"), before, "no write");
+    }
+
+    /// Rule 6 through the real key handlers: a suspended key keeps its
+    /// dedicated subscription; a revoked key's returns to `shared` and the
+    /// dead lane's current is dropped. The membership itself is applied by
+    /// `apply_roster` (here through a pause toggle), and the routing holder
+    /// follows every key mutation.
+    #[test]
+    fn key_lifecycle_moves_dedicated_members_back_to_shared() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let config = Config {
+            accounts: vec![oauth_account("a"), oauth_account("k")],
+            ..Default::default()
+        };
+        crate::config::save_path(&path, &config).expect("seed");
+        let pool = AccountPool::new(&config.accounts);
+        let mut state = AppState::new(config, pool, None, None).expect("state");
+        state.config_path = Some(path.clone());
+        let (key, _secret) = state
+            .issue_client_key("pc-k", None, crate::config::ClientKeyKind::Default)
+            .expect("issue");
+        let lane = Lane::new(
+            Some(crate::routing::BackendGroup::Claude),
+            PoolId::for_key(&key.id),
+        );
+        crate::config::update_path(&path, |c| {
+            c.pools
+                .insert("lent".into(), crate::config::PoolConfig::default());
+            c.account_pools
+                .insert("k".into(), pool_entry(&format!("key:{}", key.id)));
+            c.key_pools.insert(key.id.clone(), pool_names(&["lent"]));
+        })
+        .expect("assign");
+        // A roster re-apply picks the assignment up and evaluates the lane.
+        assert!(state.set_account_paused("a", false).expect("apply roster"));
+        assert_eq!(pool_of(&state, "k"), PoolId::for_key(&key.id));
+        let lane_current = |state: &AppState| {
+            state
+                .pool
+                .snapshot()
+                .current_in(&lane, crate::scheduler::select::RequestScope::NonFable)
+                .cloned()
+        };
+        assert_eq!(lane_current(&state), Some(AccountId("k".into())));
+        assert_eq!(
+            state.pool_routing.order_for(&key.id),
+            vec![
+                PoolId::for_key(&key.id),
+                PoolId("lent".into()),
+                PoolId::shared()
+            ]
+        );
+
+        // Suspended: still live — the member and its lane stay.
+        state
+            .set_client_key_suspended(&key.id, true)
+            .expect("suspend");
+        assert_eq!(pool_of(&state, "k"), PoolId::for_key(&key.id));
+        assert_eq!(lane_current(&state), Some(AccountId("k".into())));
+        state
+            .set_client_key_suspended(&key.id, false)
+            .expect("resume");
+
+        // Revoked (keys/remove): back to shared, the key lane's slot is gone,
+        // and the subscription serves the shared lane again.
+        state.revoke_client_key(&key.id).expect("revoke");
+        assert_eq!(pool_of(&state, "k"), PoolId::shared());
+        assert_eq!(lane_current(&state), None);
+        assert!(!eval_lanes(&state.pool, true).contains(&lane));
+        // The config still names the assignment; nothing was written for it.
+        let on_disk = crate::config::load_path(&path).expect("load");
+        assert_eq!(on_disk.account_pools["k"].pool, format!("key:{}", key.id));
     }
 }

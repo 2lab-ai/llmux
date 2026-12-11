@@ -575,6 +575,7 @@ mod tests {
             current: BTreeMap::new(),
             fable_current: BTreeMap::new(),
             manual_pin: Default::default(),
+            pool_modes: Default::default(),
         }
     }
 
