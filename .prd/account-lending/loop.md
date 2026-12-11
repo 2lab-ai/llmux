@@ -27,7 +27,7 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
 | W19 | Operator writes: endpoints, validation, normalization, CLI `pool` / `key pools`, `remove_account` cleanup, docs | 🟡 | done, see R3 progress; row moves at R3 close |
 | W20 | End time: `reset` resolved once and stored, `LendEnded` hard failure, tick expiry | 🔴 | depends-on W19; scenario 6 |
 | W21 | TUI switcher picker (`d`, `Enter`, `u`) | 🔴 | depends-on W18, W19; scenario 11 (picker), tmux capture |
-| W22 | Islands: core `AssignPool` op + macOS bridge + Swift menu + Linux menu | 🔴 | depends-on W19 contract; scenarios 12, 13 with captures |
+| W22 | Islands: core `AssignPool` op + macOS bridge + Swift menu + Linux menu | 🟡 | done, see R3 progress; row moves at R3 close |
 | W12 | Per-key view `GET /llmux/me` | 🚪 | Later phase; #248 allowlist + security review; separate PR |
 | W13 | soma-work: "my pools" on the `auth` card, admin pool column, separate bot and personal keys | 🚪 | soma-work repo; after this ships |
 | W14 | Delete orphan `paused_accounts` names on both daemons | 🔴 | Operator step after W19 ships |
@@ -77,6 +77,15 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
   racing test (red first); NoConfigDir warns once per account. Main thread checked the locked
   sections for re-entry: none takes the lock again.
 
+- 2026-12-11 W22 done: commit e39b39b (merged 36887d7). Islands core 66 passed (+12), macOS bridge 14
+  (+1), Linux `--no-default-features` 98 (+1), macOS app `xcodebuild test` 166 (+10), build succeeded;
+  snapshot `usage-pool.png` (main thread looked: a tile reads `Z · until 05:16`, another `lent`, the
+  refusal line under the tiles). Not verified locally: KDE menus (no Qt6 here; CI Arch job), the
+  context menu itself (snapshot mode cannot draw it) — both go to the live receipt round. C ABI smoke
+  links only without `-fatal_warnings` (local Homebrew rustc builtins target macOS 26.0; CI toolchain
+  differs).
+
 ## Next
 
-- W22 (Islands, own worktree) → merge; W21 (TUI picker); then live receipts on a scratch daemon.
+- W21 (TUI picker); then live receipts on a scratch daemon (TUI tmux capture, Islands right-click
+  capture, scenario 14 dry run against a copy of the config).

@@ -167,6 +167,15 @@ Files: src/proxy/server.rs (tick), src/scheduler/{select,mod}.rs, src/config/*.
 
 ## Trace Deviations
 
+- **2026-12-11, rev 7 (W22, code):**
+  - MODIFIED T2 0 Islands: the key list comes from the dashboard document's `client_keys` (built from
+    the same key list as `GET /llmux/keys`), so no new fetch; tile field `pool_until_ms` (ms, like the
+    other UI times).
+  - ADDED: a refused `/llmux/pools/assign` shows the daemon's `error.message` (sanitized in Rust; the
+    account name masked for this operation even with anonymity off) — the one exception to "daemon
+    error bodies never reach the screen".
+  - ADDED: a named-pool member shows that pool as a checked, disabled row in the menu.
+
 - **2026-12-11, rev 6 (W20, code):**
   - MODIFIED T3 2: a pending `reset` resolves on the tick (within ~60 s of a reading), in the same
     config write as expiry; a first reading less than 1 h before the reset ends the loan in that write.
