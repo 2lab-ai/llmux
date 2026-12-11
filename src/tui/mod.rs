@@ -7926,6 +7926,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -8001,6 +8002,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -11439,6 +11441,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -11527,6 +11530,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: kind,
             group,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -11725,7 +11729,7 @@ mod tests {
         // Already active: still queued (refresh-then-reselect), with a status
         // that says so rather than "already active".
         view.snapshot.current.insert(
-            crate::routing::BackendGroup::Codex,
+            crate::scheduler::LaneSlot::shared(crate::routing::BackendGroup::Codex),
             crate::scheduler::AccountId("codex:c@x.com".into()),
         );
         let order = view.display_order(Default::default(), now);

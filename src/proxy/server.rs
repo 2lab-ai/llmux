@@ -1418,7 +1418,7 @@ pub async fn serve(
             let params = tick_state.select_params();
             for group in eval_groups(&tick_pool, tick_routing_enabled) {
                 let slot = group.unwrap_or(crate::routing::BackendGroup::Claude);
-                let before = tick_pool.snapshot().current.get(&slot).cloned();
+                let before = tick_pool.snapshot().current_for_group(slot).cloned();
                 let decision = tick_pool.evaluate(group, &params, SystemTime::now());
                 tracing::debug!(?group, ?decision, "evaluation tick");
                 if let crate::scheduler::select::Decision::Switch { to } = decision {
@@ -2878,8 +2878,7 @@ pub fn status_json(
     // present, else codex) for back-compat with older CLI parsers; the new
     // `current_by_group` object exposes the per-group sticky slots.
     let current_by_group: serde_json::Map<String, serde_json::Value> = snapshot
-        .current
-        .iter()
+        .current_by_group()
         .map(|(group, id)| (group.as_str().to_string(), serde_json::json!(id.0)))
         .collect();
     serde_json::json!({

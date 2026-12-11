@@ -2331,8 +2331,7 @@ pub(crate) fn dashboard_doc(
         port: meta.port,
         current: snapshot.representative_current().map(|c| c.0.clone()),
         current_by_group: snapshot
-            .current
-            .iter()
+            .current_by_group()
             .map(|(group, id)| (group.as_str().to_string(), id.0.clone()))
             .collect(),
         upstream: meta.upstream.clone(),

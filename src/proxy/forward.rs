@@ -3151,7 +3151,7 @@ fn reevaluate_if_current_ineligible(
 ) {
     let slot = group.unwrap_or(BackendGroup::Claude);
     let snapshot = state.pool.snapshot();
-    if snapshot.current.get(&slot) != Some(account) {
+    if snapshot.current_for_group(slot) != Some(account) {
         return;
     }
     let Some(target) = snapshot.accounts.iter().find(|a| &a.id == account) else {
@@ -3161,7 +3161,7 @@ fn reevaluate_if_current_ineligible(
     let Some(reason) = select::eligibility(target, params, now, headers_only) else {
         return; // still eligible — session stickiness holds
     };
-    let before = snapshot.current.get(&slot).cloned();
+    let before = snapshot.current_for_group(slot).cloned();
     if let Decision::Switch { to } = state.pool.evaluate(group, params, now) {
         tracing::info!(from = %account, to = %to, ?reason, "current account became ineligible; switched");
         state.emit(ActivityEvent::AccountSwitched {

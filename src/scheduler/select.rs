@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{AccountId, AccountSnapshot, CooldownSource, PoolSnapshot};
+use super::{AccountId, AccountSnapshot, CooldownSource, Lane, PoolId, PoolSnapshot};
 use crate::config::SchedulerConfig;
 use crate::routing::BackendGroup;
 
@@ -339,10 +339,20 @@ pub fn headers_only_mode(
     group: Option<BackendGroup>,
     now: SystemTime,
 ) -> bool {
+    headers_only_mode_in(snapshot, params, &Lane::shared(group), now)
+}
+
+/// Lane-aware [`headers_only_mode`]: only `lane`'s members are considered.
+pub fn headers_only_mode_in(
+    snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    lane: &Lane,
+    now: SystemTime,
+) -> bool {
     let mut any_eligible = false;
     let mut any_stale_only = false;
     for account in &snapshot.accounts {
-        if !in_group(account, group) {
+        if !in_lane(account, lane) {
             continue;
         }
         match eligibility(account, params, now, false) {
@@ -377,11 +387,22 @@ pub fn heuristic_degraded_mode(
     group: Option<BackendGroup>,
     now: SystemTime,
 ) -> bool {
-    let headers_only = headers_only_mode(snapshot, params, group, now);
+    heuristic_degraded_mode_in(snapshot, params, &Lane::shared(group), now)
+}
+
+/// Lane-aware [`heuristic_degraded_mode`]: a heuristic lockout in one lane
+/// must not flip another lane into degraded mode.
+pub fn heuristic_degraded_mode_in(
+    snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    lane: &Lane,
+    now: SystemTime,
+) -> bool {
+    let headers_only = headers_only_mode_in(snapshot, params, lane, now);
     let mut any_eligible = false;
     let mut any_heuristic_only = false;
     for account in &snapshot.accounts {
-        if !in_group(account, group) {
+        if !in_lane(account, lane) {
             continue;
         }
         if eligibility(account, params, now, headers_only).is_none() {
@@ -423,19 +444,48 @@ pub fn degraded_candidate_count(
     scope: RequestScope,
     now: SystemTime,
 ) -> usize {
-    let headers_only = headers_only_mode(snapshot, params, group, now);
+    degraded_candidate_count_in(snapshot, params, &Lane::shared(group), scope, now)
+}
+
+/// Lane-aware [`degraded_candidate_count`]: counts `lane`'s members only.
+pub fn degraded_candidate_count_in(
+    snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    lane: &Lane,
+    scope: RequestScope,
+    now: SystemTime,
+) -> usize {
+    let headers_only = headers_only_mode_in(snapshot, params, lane, now);
     snapshot
         .accounts
         .iter()
-        .filter(|account| in_group(account, group))
+        .filter(|account| in_lane(account, lane))
         .filter(|account| gate_scoped(account, params, now, headers_only, true, scope).is_none())
         .count()
 }
 
-/// Whether an account is in the selection scope: every account when `group`
+/// Whether an account is in the group scope: every account when `group`
 /// is `None` (routing off), only same-group accounts when `Some`.
 fn in_group(account: &AccountSnapshot, group: Option<BackendGroup>) -> bool {
     group.is_none_or(|g| account.group == g)
+}
+
+/// Whether an account is a member of `lane`: in the lane's group scope (see
+/// `in_group`; a `None` group matches every group) AND in the lane's pool.
+/// Every candidate filter in this module goes through this.
+pub fn in_lane(account: &AccountSnapshot, lane: &Lane) -> bool {
+    in_group(account, lane.group) && account.pool == lane.pool
+}
+
+/// The selection mode of `pool`'s lanes. Every pool uses the global
+/// `params.mode` for now; a per-pool mode arrives with pool membership. Every
+/// mode read in this module goes through here.
+pub fn lane_mode(
+    _snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    _pool: &PoolId,
+) -> crate::config::SchedulerMode {
+    params.mode
 }
 
 /// THE selection algorithm (FR3): gate, then rank eligible accounts by
@@ -473,12 +523,28 @@ pub fn pick_scoped(
     now: SystemTime,
     scope: RequestScope,
 ) -> Decision {
-    let headers_only = headers_only_mode(snapshot, params, group, now);
-    let heuristic_degraded = heuristic_degraded_mode(snapshot, params, group, now);
+    pick_in(snapshot, params, &Lane::shared(group), now, scope)
+}
+
+/// Lane-aware [`pick_scoped`]: only `lane`'s members are candidates,
+/// stickiness and the manual pin key off the lane's own slot, and the mode is
+/// [`lane_mode`] for the lane's pool. The codex tier rule still reads the
+/// lane's group.
+pub fn pick_in(
+    snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    lane: &Lane,
+    now: SystemTime,
+    scope: RequestScope,
+) -> Decision {
+    let group = lane.group;
+    let mode = lane_mode(snapshot, params, &lane.pool);
+    let headers_only = headers_only_mode_in(snapshot, params, lane, now);
+    let heuristic_degraded = heuristic_degraded_mode_in(snapshot, params, lane, now);
     let eligible: Vec<&AccountSnapshot> = snapshot
         .accounts
         .iter()
-        .filter(|a| in_group(a, group))
+        .filter(|a| in_lane(a, lane))
         .filter(|a| gate_scoped(a, params, now, headers_only, heuristic_degraded, scope).is_none())
         .collect();
 
@@ -491,12 +557,12 @@ pub fn pick_scoped(
     // (a recorded 429 also clears the pin outright), or — for the Fable
     // lane — a Fable-scoped cooldown. A hard-blocked or lapsed pin falls
     // through to normal selection.
-    if let Some(pin) = snapshot.manual_pin_for(group) {
+    if let Some(pin) = snapshot.manual_pin_in(lane) {
         if pin.until > now {
             if let Some(acct) = snapshot
                 .accounts
                 .iter()
-                .find(|a| a.id == pin.account && in_group(a, group))
+                .find(|a| a.id == pin.account && in_lane(a, lane))
             {
                 let hard_blocked = !acct.healthy
                     || acct.paused
@@ -504,7 +570,7 @@ pub fn pick_scoped(
                     || acct.cooldown_until.is_some_and(|until| until > now)
                     || (scope == RequestScope::Fable && acct.fable_cooldown_active(now));
                 if !hard_blocked {
-                    return if group_current(snapshot, group, scope) == Some(&pin.account) {
+                    return if snapshot.current_in(lane, scope) == Some(&pin.account) {
                         Decision::Stay
                     } else {
                         Decision::Switch {
@@ -529,8 +595,9 @@ pub fn pick_scoped(
     // prompt-cache locality across subscriptions. Round-robin keeps its
     // absolute-stickiness contract: an eligible anchor is never abandoned.
     if scope == RequestScope::Fable && !heuristic_degraded {
-        let anchor_id = group_current(snapshot, group, RequestScope::Fable)
-            .or_else(|| group_current(snapshot, group, RequestScope::NonFable));
+        let anchor_id = snapshot
+            .current_in(lane, RequestScope::Fable)
+            .or_else(|| snapshot.current_in(lane, RequestScope::NonFable));
         let anchor = anchor_id.and_then(|id| eligible.iter().copied().find(|a| &a.id == id));
         let best = eligible
             .iter()
@@ -547,7 +614,7 @@ pub fn pick_scoped(
                 // ineligible, but a proactive switch requires live evidence.
                 let best_has_live_evidence =
                     live_reset(&best.fable_weekly().map(|s| s.window), now).is_some();
-                let clearly_better = params.mode != crate::config::SchedulerMode::RoundRobin
+                let clearly_better = mode != crate::config::SchedulerMode::RoundRobin
                     && best.id != anchor.id
                     && best_has_live_evidence
                     && fable_score(best, params, now)
@@ -568,7 +635,7 @@ pub fn pick_scoped(
         // `Stay` only when the FABLE slot itself already points at the
         // choice — a seeded/fallback anchor must materialize as a Switch so
         // the commit writes `fable_current` and the lease fast-path works.
-        return if group_current(snapshot, group, RequestScope::Fable) == Some(&chosen.id) {
+        return if snapshot.current_in(lane, RequestScope::Fable) == Some(&chosen.id) {
             Decision::Stay
         } else {
             Decision::Switch {
@@ -582,8 +649,8 @@ pub fn pick_scoped(
     // account. Otherwise use the mode's comparator: round-robin picks the next
     // ROSTER-order account after the current (wrapping) — deterministic,
     // score-free — while default uses the perishability comparator.
-    let best = if params.mode == crate::config::SchedulerMode::RoundRobin && !heuristic_degraded {
-        round_robin_next(snapshot, &eligible, group_current(snapshot, group, scope))
+    let best = if mode == crate::config::SchedulerMode::RoundRobin && !heuristic_degraded {
+        round_robin_next(snapshot, &eligible, snapshot.current_in(lane, scope))
     } else {
         eligible
             .iter()
@@ -603,13 +670,13 @@ pub fn pick_scoped(
     // soonest-`cooldown_until` choice instead of camping the (also-parked)
     // current.
     if !heuristic_degraded {
-        if let Some(current_id) = group_current(snapshot, group, scope) {
+        if let Some(current_id) = snapshot.current_in(lane, scope) {
             if eligible.iter().any(|a| &a.id == current_id) {
                 // Round-robin stickiness is ABSOLUTE: an eligible current is
                 // never proactively abandoned — the whole point of the mode is
                 // to preserve upstream prompt-cache locality until the account
                 // is hard ineligible.
-                if params.mode == crate::config::SchedulerMode::RoundRobin {
+                if mode == crate::config::SchedulerMode::RoundRobin {
                     return Decision::Stay;
                 }
                 let current = eligible
@@ -661,19 +728,6 @@ fn round_robin_next<'a>(
         .find(|a| is_eligible(&a.id))
 }
 
-/// The current account for the active selection scope: the group's slot when
-/// `Some`, the legacy slot when `None`.
-fn group_current(
-    snapshot: &PoolSnapshot,
-    group: Option<BackendGroup>,
-    scope: RequestScope,
-) -> Option<&AccountId> {
-    match group {
-        Some(g) => snapshot.current_for_scope(g, scope),
-        None => snapshot.legacy_current_scoped(scope),
-    }
-}
-
 /// THE next-in-line account for a scope: the one `pick` would switch to if the
 /// scope's current became ineligible — the best eligible candidate that is NOT
 /// the current slot. `None` when the scope has no other eligible account. Pure,
@@ -686,14 +740,24 @@ pub fn next_in_line(
     now: SystemTime,
     group: Option<BackendGroup>,
 ) -> Option<AccountId> {
-    let headers_only = headers_only_mode(snapshot, params, group, now);
+    next_in_line_in(snapshot, params, now, &Lane::shared(group))
+}
+
+/// Lane-aware [`next_in_line`]: the next account among `lane`'s members.
+pub fn next_in_line_in(
+    snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    now: SystemTime,
+    lane: &Lane,
+) -> Option<AccountId> {
+    let headers_only = headers_only_mode_in(snapshot, params, lane, now);
     // The per-group "next" line is a display reader over the non-Fable current.
-    let current = group_current(snapshot, group, RequestScope::NonFable);
-    if params.mode == crate::config::SchedulerMode::RoundRobin {
+    let current = snapshot.current_in(lane, RequestScope::NonFable);
+    if lane_mode(snapshot, params, &lane.pool) == crate::config::SchedulerMode::RoundRobin {
         let eligible: Vec<&AccountSnapshot> = snapshot
             .accounts
             .iter()
-            .filter(|a| in_group(a, group))
+            .filter(|a| in_lane(a, lane))
             .filter(|a| Some(&a.id) != current)
             .filter(|a| eligibility(a, params, now, headers_only).is_none())
             .collect();
@@ -702,10 +766,10 @@ pub fn next_in_line(
     snapshot
         .accounts
         .iter()
-        .filter(|a| in_group(a, group))
+        .filter(|a| in_lane(a, lane))
         .filter(|a| Some(&a.id) != current)
         .filter(|a| eligibility(a, params, now, headers_only).is_none())
-        .min_by(|a, b| rank(a, b, params, group, now))
+        .min_by(|a, b| rank(a, b, params, lane.group, now))
         .map(|a| a.id.clone())
 }
 
@@ -934,7 +998,7 @@ pub fn selection_order(
             ineligible.push(idx);
         }
     }
-    if params.mode == crate::config::SchedulerMode::RoundRobin {
+    if lane_mode(snapshot, params, &PoolId::shared()) == crate::config::SchedulerMode::RoundRobin {
         // Display the literal rotation: roster order starting after the
         // current account (wrapping) — the order round_robin_next serves.
         let start = current.first().map(|&i| i + 1).unwrap_or(0);
@@ -990,14 +1054,24 @@ pub fn group_selection_order(
     group: BackendGroup,
     now: SystemTime,
 ) -> Vec<usize> {
-    let scope = Some(group);
+    lane_selection_order(snapshot, params, &Lane::shared(Some(group)), now)
+}
+
+/// Lane-aware [`group_selection_order`]: the same order over `lane`'s members,
+/// headed by [`pick_in`]'s own decision for the lane.
+pub fn lane_selection_order(
+    snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    lane: &Lane,
+    now: SystemTime,
+) -> Vec<usize> {
     let request_scope = RequestScope::NonFable;
-    // The selector's own flags, recomputed exactly as `pick_scoped` does.
-    let headers_only = headers_only_mode(snapshot, params, scope, now);
-    let heuristic_degraded = heuristic_degraded_mode(snapshot, params, scope, now);
+    // The selector's own flags, recomputed exactly as `pick_in` does.
+    let headers_only = headers_only_mode_in(snapshot, params, lane, now);
+    let heuristic_degraded = heuristic_degraded_mode_in(snapshot, params, lane, now);
     // ...and the selector's own decision, so the head is its literal choice.
-    let head_id = match pick_scoped(snapshot, params, scope, now, request_scope) {
-        Decision::Stay => group_current(snapshot, scope, request_scope).cloned(),
+    let head_id = match pick_in(snapshot, params, lane, now, request_scope) {
+        Decision::Stay => snapshot.current_in(lane, request_scope).cloned(),
         Decision::Switch { to } => Some(to),
         Decision::Exhausted { .. } => None,
     };
@@ -1011,7 +1085,7 @@ pub fn group_selection_order(
     let mut eligible: Vec<usize> = Vec::new();
     let mut ineligible: Vec<usize> = Vec::new();
     for (idx, account) in snapshot.accounts.iter().enumerate() {
-        if !in_group(account, scope) {
+        if !in_lane(account, lane) {
             continue;
         }
         members.push(idx);
@@ -1032,7 +1106,9 @@ pub fn group_selection_order(
             ineligible.push(idx);
         }
     }
-    if params.mode == crate::config::SchedulerMode::RoundRobin && !heuristic_degraded {
+    if lane_mode(snapshot, params, &lane.pool) == crate::config::SchedulerMode::RoundRobin
+        && !heuristic_degraded
+    {
         // Display the literal rotation: group-roster order starting after the
         // head (wrapping) — what round_robin_next serves next.
         let position = |idx: usize| members.iter().position(|&m| m == idx).unwrap_or(0);
@@ -1045,7 +1121,7 @@ pub fn group_selection_order(
                 &snapshot.accounts[a],
                 &snapshot.accounts[b],
                 params,
-                scope,
+                lane.group,
                 now,
                 heuristic_degraded,
             )
@@ -1193,6 +1269,24 @@ pub fn soonest_reset(snapshot: &PoolSnapshot, now: SystemTime) -> Option<Duratio
         .min()
 }
 
+/// Lane-filtered [`soonest_reset`]: the same minimum, over `lane`'s members
+/// only — the honest `retry-after` for one lane of a key's walk.
+pub fn soonest_reset_in(snapshot: &PoolSnapshot, lane: &Lane, now: SystemTime) -> Option<Duration> {
+    snapshot
+        .accounts
+        .iter()
+        .filter(|a| a.healthy && in_lane(a, lane))
+        .flat_map(|a| {
+            a.seven_day
+                .map(|w| w.resets_at)
+                .into_iter()
+                .chain(a.cooldown_until)
+        })
+        .filter_map(|t| t.duration_since(now).ok())
+        .filter(|d| *d > Duration::ZERO)
+        .min()
+}
+
 /// Why a (group, scope) pool has no eligible account (issue #71). Every
 /// blocker being a cooldown means the pool recovers in seconds — the proxy
 /// must answer with a prompt-retry signal, never a window-reset-scale
@@ -1234,13 +1328,24 @@ pub fn classify_exhaustion(
     scope: RequestScope,
     now: SystemTime,
 ) -> (ExhaustionKind, usize) {
-    let headers_only = headers_only_mode(snapshot, params, group, now);
-    let heuristic_degraded = heuristic_degraded_mode(snapshot, params, group, now);
+    classify_exhaustion_in(snapshot, params, &Lane::shared(group), scope, now)
+}
+
+/// Lane-aware [`classify_exhaustion`]: classifies and counts `lane`'s members.
+pub fn classify_exhaustion_in(
+    snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    lane: &Lane,
+    scope: RequestScope,
+    now: SystemTime,
+) -> (ExhaustionKind, usize) {
+    let headers_only = headers_only_mode_in(snapshot, params, lane, now);
+    let heuristic_degraded = heuristic_degraded_mode_in(snapshot, params, lane, now);
     let mut in_group_total = 0usize;
     let mut cooldown_blocked = 0usize;
     // (expiry, came-from-upstream-retry-after) of the soonest park seen.
     let mut min_park: Option<(Duration, bool)> = None;
-    for a in snapshot.accounts.iter().filter(|a| in_group(a, group)) {
+    for a in snapshot.accounts.iter().filter(|a| in_lane(a, lane)) {
         in_group_total += 1;
         match gate_scoped(a, params, now, headers_only, heuristic_degraded, scope) {
             Some(IneligibleReason::CoolingDown) | Some(IneligibleReason::FableCoolingDown) => {
@@ -1299,7 +1404,9 @@ pub fn classify_exhaustion(
 mod tests {
     use super::*;
     use crate::scheduler::window::{LimitSeverity, QuotaWindow, ScopedQuotaWindow, WindowSource};
-    use crate::scheduler::{Cooldown429Reason, CooldownScope, CooldownSource, ModelScopedCooldown};
+    use crate::scheduler::{
+        Cooldown429Reason, CooldownScope, CooldownSource, LaneSlot, ModelScopedCooldown,
+    };
 
     const HOUR: u64 = 3600;
     const NOW_SECS: u64 = 1_000_000;
@@ -1345,6 +1452,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -1600,7 +1708,7 @@ mod tests {
         // A manual pin on a held account does not survive save mode.
         let mut pinned = snap.clone();
         pinned.manual_pin.insert(
-            BackendGroup::Claude,
+            LaneSlot::shared(BackendGroup::Claude),
             crate::scheduler::ManualPin {
                 account: id("monday"),
                 until: at(NOW_SECS + 600),
@@ -1626,7 +1734,10 @@ mod tests {
     fn pool(accounts: Vec<AccountSnapshot>, current: Option<&str>) -> PoolSnapshot {
         let mut map = std::collections::BTreeMap::new();
         if let Some(c) = current {
-            map.insert(BackendGroup::Claude, AccountId(c.to_string()));
+            map.insert(
+                LaneSlot::shared(BackendGroup::Claude),
+                AccountId(c.to_string()),
+            );
         }
         PoolSnapshot {
             accounts,
@@ -1877,7 +1988,7 @@ mod tests {
     ) -> PoolSnapshot {
         let mut map = std::collections::BTreeMap::new();
         for (g, c) in currents {
-            map.insert(*g, AccountId(c.to_string()));
+            map.insert(LaneSlot::shared(*g), AccountId(c.to_string()));
         }
         PoolSnapshot {
             accounts,
@@ -1984,7 +2095,7 @@ mod tests {
     ) -> PoolSnapshot {
         let mut current = std::collections::BTreeMap::new();
         for (g, c) in slots {
-            current.insert(*g, AccountId(c.to_string()));
+            current.insert(LaneSlot::shared(*g), AccountId(c.to_string()));
         }
         PoolSnapshot {
             accounts,
@@ -2892,7 +3003,7 @@ mod tests {
         match pick_scoped(snap, p, Some(group), now(), RequestScope::NonFable) {
             Decision::Stay => assert_eq!(
                 Some(&snap.accounts[order[0]].id),
-                snap.current.get(&group),
+                snap.current.get(&LaneSlot::shared(group)),
                 "{label}: Stay ⇒ the head is the group's current"
             ),
             Decision::Switch { to } => assert_eq!(
@@ -3019,7 +3130,7 @@ mod tests {
             &[],
         );
         snap.manual_pin.insert(
-            claude,
+            LaneSlot::shared(claude),
             crate::scheduler::ManualPin {
                 account: id("pinned"),
                 until: at(NOW_SECS + 120),
@@ -3340,7 +3451,8 @@ mod tests {
         let soon = fable_bucket("soon", 0.0, 3 * HOUR);
         // `far` is the account current AND the sticky fable current.
         let mut snap = pool(vec![far, soon], Some("far"));
-        snap.fable_current.insert(BackendGroup::Claude, id("far"));
+        snap.fable_current
+            .insert(LaneSlot::shared(BackendGroup::Claude), id("far"));
         assert_eq!(
             pick_scoped(&snap, &params(), None, now(), RequestScope::Fable),
             Decision::Switch { to: id("soon") },
@@ -3369,7 +3481,8 @@ mod tests {
         );
         // Once the slot points at the anchor, the lane stays.
         let mut snap = pool(vec![account("a"), account("b")], Some("b"));
-        snap.fable_current.insert(BackendGroup::Claude, id("b"));
+        snap.fable_current
+            .insert(LaneSlot::shared(BackendGroup::Claude), id("b"));
         assert_eq!(
             pick_scoped(&snap, &params(), None, now(), RequestScope::Fable),
             Decision::Stay
@@ -3387,7 +3500,7 @@ mod tests {
         let cold = account("cold");
         let mut snap = pool(vec![anchor, cold], Some("anchor"));
         snap.fable_current
-            .insert(BackendGroup::Claude, id("anchor"));
+            .insert(LaneSlot::shared(BackendGroup::Claude), id("anchor"));
         assert_eq!(
             pick_scoped(&snap, &params(), None, now(), RequestScope::Fable),
             Decision::Stay,
@@ -3399,7 +3512,7 @@ mod tests {
         let soon = fable_bucket("soon", 0.0, 3 * HOUR);
         let mut snap = pool(vec![anchor, soon], Some("anchor"));
         snap.fable_current
-            .insert(BackendGroup::Claude, id("anchor"));
+            .insert(LaneSlot::shared(BackendGroup::Claude), id("anchor"));
         assert_eq!(
             pick_scoped(&snap, &params(), None, now(), RequestScope::Fable),
             Decision::Switch { to: id("soon") }
@@ -3415,7 +3528,8 @@ mod tests {
         a.paused = true;
         let b = account("b");
         let mut snap = pool(vec![a, b], Some("a"));
-        snap.fable_current.insert(BackendGroup::Claude, id("a"));
+        snap.fable_current
+            .insert(LaneSlot::shared(BackendGroup::Claude), id("a"));
         assert_eq!(
             pick_scoped(&snap, &params(), None, now(), RequestScope::Fable),
             Decision::Switch { to: id("b") },
@@ -3534,5 +3648,148 @@ mod tests {
             }
             other => panic!("expected CooldownBlocked, got {other:?}"),
         }
+    }
+
+    // ---- lanes (group × pool) ----
+
+    /// An account moved out of `shared` into another pool.
+    fn in_pool(mut account: AccountSnapshot, pool: &str) -> AccountSnapshot {
+        account.pool = PoolId(pool.to_string());
+        account
+    }
+
+    #[test]
+    fn in_lane_needs_both_the_group_and_the_pool() {
+        let claude = account("c");
+        let codex = codex_account("x");
+        let lent = in_pool(account("l"), "key:k-1");
+        let shared_claude = Lane::shared(Some(BackendGroup::Claude));
+        let key_claude = Lane::new(Some(BackendGroup::Claude), PoolId("key:k-1".into()));
+        assert!(in_lane(&claude, &shared_claude));
+        assert!(!in_lane(&codex, &shared_claude), "other group");
+        assert!(!in_lane(&lent, &shared_claude), "other pool");
+        assert!(in_lane(&lent, &key_claude));
+        assert!(
+            !in_lane(&claude, &key_claude),
+            "a shared account is not a key member"
+        );
+        // Routing off (`None` group): every group of the lane's pool, still
+        // nothing from another pool.
+        let shared_all = Lane::shared(None);
+        assert!(in_lane(&claude, &shared_all));
+        assert!(in_lane(&codex, &shared_all));
+        assert!(!in_lane(&lent, &shared_all));
+        assert!(in_lane(&lent, &Lane::new(None, PoolId("key:k-1".into()))));
+    }
+
+    #[test]
+    fn lane_mode_is_the_global_mode_for_every_pool() {
+        let snap = pool(vec![account("a")], None);
+        let mut p = params();
+        for mode in [
+            crate::config::SchedulerMode::Default,
+            crate::config::SchedulerMode::RoundRobin,
+        ] {
+            p.mode = mode;
+            assert_eq!(lane_mode(&snap, &p, &PoolId::shared()), mode);
+            assert_eq!(lane_mode(&snap, &p, &PoolId("key:k-1".into())), mode);
+        }
+    }
+
+    #[test]
+    fn pick_in_only_selects_lane_members() {
+        // `soon` would win on perishability, but it sits in a key's pool.
+        let mut far = account("far");
+        far.seven_day = Some(window(0.2, 150 * HOUR));
+        let mut soon = in_pool(account("soon"), "key:k-1");
+        soon.seven_day = Some(window(0.2, 3 * HOUR));
+        let snap = pool(vec![far, soon], None);
+        let group = Some(BackendGroup::Claude);
+        assert_eq!(
+            pick(&snap, &params(), group, now()),
+            Decision::Switch { to: id("far") },
+            "the group-only entry point is the shared lane"
+        );
+        assert_eq!(
+            pick_in(
+                &snap,
+                &params(),
+                &Lane::new(group, PoolId("key:k-1".into())),
+                now(),
+                RequestScope::NonFable
+            ),
+            Decision::Switch { to: id("soon") }
+        );
+        // A lane with no member is exhausted, never served from another pool.
+        assert!(matches!(
+            pick_in(
+                &snap,
+                &params(),
+                &Lane::new(group, PoolId("team".into())),
+                now(),
+                RequestScope::NonFable
+            ),
+            Decision::Exhausted { .. }
+        ));
+    }
+
+    #[test]
+    fn lane_variants_count_and_classify_only_lane_members() {
+        let mut parked = in_pool(account("parked"), "key:k-1");
+        parked.cooldown_until = Some(at(NOW_SECS + 30));
+        parked.cooldown_source = Some(CooldownSource::RetryAfter);
+        let snap = pool(vec![account("a"), account("b"), parked], None);
+        let group = Some(BackendGroup::Claude);
+        let key = Lane::new(group, PoolId("key:k-1".into()));
+        assert_eq!(
+            classify_exhaustion(&snap, &params(), group, RequestScope::NonFable, now()),
+            (ExhaustionKind::WindowBlocked, 2),
+            "the shared lane counts its own two members"
+        );
+        assert_eq!(
+            classify_exhaustion_in(&snap, &params(), &key, RequestScope::NonFable, now()),
+            (
+                ExhaustionKind::CooldownBlocked {
+                    min_expiry: Duration::from_secs(30),
+                    upstream_mandated: true,
+                },
+                1
+            )
+        );
+        assert_eq!(
+            degraded_candidate_count(&snap, &params(), group, RequestScope::NonFable, now()),
+            2
+        );
+        assert_eq!(
+            degraded_candidate_count_in(&snap, &params(), &key, RequestScope::NonFable, now()),
+            0
+        );
+    }
+
+    #[test]
+    fn soonest_reset_in_reads_only_the_lane() {
+        let mut shared = account("shared");
+        shared.seven_day = Some(window(0.5, 10 * HOUR));
+        let mut lent = in_pool(account("lent"), "key:k-1");
+        lent.seven_day = Some(window(0.5, HOUR));
+        let snap = pool(vec![shared, lent], None);
+        let group = Some(BackendGroup::Claude);
+        assert_eq!(
+            soonest_reset(&snap, now()),
+            Some(Duration::from_secs(HOUR)),
+            "the unfiltered answer spans every pool"
+        );
+        assert_eq!(
+            soonest_reset_in(&snap, &Lane::shared(group), now()),
+            Some(Duration::from_secs(10 * HOUR))
+        );
+        assert_eq!(
+            soonest_reset_in(&snap, &Lane::new(group, PoolId("key:k-1".into())), now()),
+            Some(Duration::from_secs(HOUR))
+        );
+        assert_eq!(
+            soonest_reset_in(&snap, &Lane::new(group, PoolId("team".into())), now()),
+            None
+        );
     }
 }

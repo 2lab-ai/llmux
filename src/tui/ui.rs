@@ -4409,24 +4409,27 @@ fn account_modal_lines(
             "group heuristic lockout — cooldown gate dropped for this group".to_string(),
         ));
     }
-    let groups_for =
-        |map: &std::collections::BTreeMap<BackendGroup, crate::scheduler::AccountId>| {
-            let names: Vec<&str> = map
-                .iter()
-                .filter(|(_, id)| **id == account.id)
-                .map(|(group, _)| group.as_str())
-                .collect();
-            if names.is_empty() {
-                dash.clone()
-            } else {
-                names.join("+")
-            }
-        };
+    // An account serves one pool, so its lanes differ by group only.
+    let groups_for = |map: &std::collections::BTreeMap<
+        crate::scheduler::LaneSlot,
+        crate::scheduler::AccountId,
+    >| {
+        let names: Vec<&str> = map
+            .iter()
+            .filter(|(_, id)| **id == account.id)
+            .map(|(slot, _)| slot.group.as_str())
+            .collect();
+        if names.is_empty() {
+            dash.clone()
+        } else {
+            names.join("+")
+        }
+    };
     let pin = snapshot
         .manual_pin
         .iter()
         .find(|(_, pin)| pin.account == account.id)
-        .map(|(group, pin)| format!("{} {}", group.as_str(), until(pin.until)))
+        .map(|(slot, pin)| format!("{} {}", slot.group.as_str(), until(pin.until)))
         .unwrap_or_else(|| dash.clone());
     rows.push(ModalRow::field(
         "current",
@@ -12907,6 +12910,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: kind,
             group,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -13781,6 +13785,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: kind,
             group,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -18977,6 +18982,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: Some(QuotaWindow {
                 utilization: 0.61,
                 resets_at: now + Duration::from_secs(400_000),
@@ -19011,14 +19017,16 @@ mod tests {
                 fable_weekly_max: None,
             },
         }];
-        view.snapshot
-            .current
-            .insert(BackendGroup::Claude, AccountId(name.clone()));
-        view.snapshot
-            .fable_current
-            .insert(BackendGroup::Claude, AccountId(name.clone()));
+        view.snapshot.current.insert(
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
+            AccountId(name.clone()),
+        );
+        view.snapshot.fable_current.insert(
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
+            AccountId(name.clone()),
+        );
         view.snapshot.manual_pin.insert(
-            BackendGroup::Claude,
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
             ManualPin {
                 account: AccountId(name.clone()),
                 until: now + Duration::from_secs(240),
@@ -19205,6 +19213,7 @@ mod tests {
                 login_expires_at_ms: None,
                 credential_kind: kind,
                 group,
+                pool: crate::scheduler::PoolId::shared(),
                 seven_day: seven,
                 scoped_limits: Vec::new(),
                 scoped_cooldowns: Vec::new(),
@@ -19313,6 +19322,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: kind,
             group,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -20125,6 +20135,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "gemini",
             group: BackendGroup::Gemini,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -20170,6 +20181,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -20225,6 +20237,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -20924,6 +20937,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: None,
             // Test helpers default `scoped_limits` empty; this one carries a
             // live, engaged Fable weekly bucket at 97%.
@@ -20962,7 +20976,7 @@ mod tests {
         let mut view = view_with(Vec::new());
         view.snapshot.accounts = vec![fable_account()];
         view.snapshot.current.insert(
-            BackendGroup::Claude,
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
             AccountId("claude:me@example.com".into()),
         );
 
@@ -21169,6 +21183,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: kind,
             group,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: Some(window(0.20)),
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -21423,7 +21438,7 @@ mod tests {
         let mut view = view_with(Vec::new());
         view.snapshot.accounts = vec![fable_account()];
         view.snapshot.current.insert(
-            BackendGroup::Claude,
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
             AccountId("claude:me@example.com".into()),
         );
 
@@ -21513,6 +21528,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
             // 7d populated, so the only cold cell in the row is the
             // absent Fable one — the assertion below is then attributable to it.
             seven_day: Some(QuotaWindow {
@@ -21532,7 +21548,7 @@ mod tests {
             limits: crate::config::AccountLimits::default(),
         }];
         view.snapshot.current.insert(
-            BackendGroup::Claude,
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
             AccountId("claude:cold@example.com".into()),
         );
         view.show_fable_weekly = true;
@@ -21571,6 +21587,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: None,
             // 76% util, warning severity, is_active=true → the real headroom
             // case that must NOT read red.
@@ -21595,7 +21612,7 @@ mod tests {
             limits: crate::config::AccountLimits::default(),
         }];
         view.snapshot.current.insert(
-            BackendGroup::Claude,
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
             AccountId("claude:icedac@example.com".into()),
         );
         view.show_fable_weekly = true;
@@ -21640,6 +21657,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: None,
             // EXPIRED Fable weekly (resets_at in the past) whose `severity` is
             // still a stale `Critical`: util is 0 after reset but severity has
@@ -21665,7 +21683,7 @@ mod tests {
             limits: crate::config::AccountLimits::default(),
         }];
         view.snapshot.current.insert(
-            BackendGroup::Claude,
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
             AccountId("claude:icedac@example.com".into()),
         );
         view.show_fable_weekly = true;
@@ -21736,6 +21754,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: None,
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -21747,9 +21766,10 @@ mod tests {
             paused: false,
             limits: crate::config::AccountLimits::default(),
         }];
-        view.snapshot
-            .current
-            .insert(BackendGroup::Claude, AccountId(LEAK.into()));
+        view.snapshot.current.insert(
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
+            AccountId(LEAK.into()),
+        );
         view.last_switch = Some(LastSwitch {
             from: Some(LEAK.into()),
             to: LEAK.into(),
@@ -21935,7 +21955,7 @@ mod tests {
         });
         view.snapshot.accounts = vec![account];
         view.snapshot.current.insert(
-            BackendGroup::Claude,
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
             AccountId("claude:me@example.com".into()),
         );
         view.show_fable_weekly = true;
@@ -21982,7 +22002,7 @@ mod tests {
         let mut view = view_with(Vec::new());
         view.snapshot.accounts = vec![fable_account()];
         view.snapshot.current.insert(
-            BackendGroup::Claude,
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
             AccountId("claude:me@example.com".into()),
         );
         let rows = render_rows(&view, &chrome_overlay(Overlay::None), 70, 30);
@@ -22206,6 +22226,7 @@ mod tests {
                     login_expires_at_ms: None,
                     credential_kind: kind,
                     group,
+                    pool: crate::scheduler::PoolId::shared(),
                     // Instants sit 30 s inside their rendered unit (2h56m,
                     // 2d3h) so the pinned text never depends on how many
                     // milliseconds pass before the frame renders.
@@ -22236,12 +22257,14 @@ mod tests {
             }
         }
         let current = rid("claude", 13);
-        view.snapshot
-            .current
-            .insert(BackendGroup::Claude, AccountId(current.clone()));
-        view.snapshot
-            .current
-            .insert(BackendGroup::Codex, AccountId(rid("codex", 18)));
+        view.snapshot.current.insert(
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
+            AccountId(current.clone()),
+        );
+        view.snapshot.current.insert(
+            crate::scheduler::LaneSlot::shared(BackendGroup::Codex),
+            AccountId(rid("codex", 18)),
+        );
         view.last_switch = Some(super::super::LastSwitch {
             from: Some(rid("claude", 12)),
             to: current.clone(),
@@ -23082,8 +23105,12 @@ mod tests {
         let current = view
             .snapshot
             .current
-            .get(&crate::routing::BackendGroup::from_kind(
-                if group == "claude" { "oauth" } else { group },
+            .get(&crate::scheduler::LaneSlot::shared(
+                crate::routing::BackendGroup::from_kind(if group == "claude" {
+                    "oauth"
+                } else {
+                    group
+                }),
             ))
             .expect("group current")
             .0
@@ -23399,9 +23426,9 @@ mod tests {
         view.snapshot
             .accounts
             .retain(|a| a.group == crate::routing::BackendGroup::Claude);
-        view.snapshot
-            .current
-            .retain(|g, _| *g == crate::routing::BackendGroup::Claude);
+        view.snapshot.current.retain(|g, _| {
+            *g == crate::scheduler::LaneSlot::shared(crate::routing::BackendGroup::Claude)
+        });
         view.codex.available = false;
         let rows = render_rows(&view, &chrome, band_bound(&view, &chrome), 43);
         let frame = rows.join("\n");
@@ -25493,6 +25520,7 @@ mod tests {
                     login_expires_at_ms: None,
                     credential_kind: kind,
                     group,
+                    pool: crate::scheduler::PoolId::shared(),
                     seven_day: window(if spent { 1.0 } else { 0.31 }),
                     scoped_limits: Vec::new(),
                     scoped_cooldowns: Vec::new(),

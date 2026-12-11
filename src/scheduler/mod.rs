@@ -71,6 +71,88 @@ impl std::fmt::Display for AccountId {
     }
 }
 
+/// The pool a subscription belongs to (`.prd/28-account-lending-and-key-pools.md`).
+/// Every account is in exactly one pool; [`PoolId::shared`] (global) always
+/// exists and is where every account sits until membership is applied.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PoolId(pub String);
+
+impl PoolId {
+    /// Name of the global pool.
+    pub const SHARED: &'static str = "shared";
+
+    /// The global pool every key falls back to last.
+    pub fn shared() -> Self {
+        Self(Self::SHARED.to_string())
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.0 == Self::SHARED
+    }
+}
+
+impl std::fmt::Display for PoolId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// One selection lane: a backend group (`None` = routing off, every group)
+/// inside one pool. The selector only considers the lane's members, and each
+/// lane keeps its own sticky current, Fable current and manual pin, keyed by
+/// [`Lane::slot`]. A group-only caller means the `shared` lane, which is
+/// exactly the per-group pool of before.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Lane {
+    pub group: Option<BackendGroup>,
+    pub pool: PoolId,
+}
+
+impl Lane {
+    pub fn new(group: Option<BackendGroup>, pool: PoolId) -> Self {
+        Self { group, pool }
+    }
+
+    /// The `shared` lane of `group` — what every group-only entry point uses.
+    pub fn shared(group: Option<BackendGroup>) -> Self {
+        Self::new(group, PoolId::shared())
+    }
+
+    /// The key of this lane's sticky state: the routing-off `None` group maps
+    /// to the [`LEGACY_GROUP`] slot, as the group-keyed slots did before.
+    pub fn slot(&self) -> LaneSlot {
+        LaneSlot {
+            group: self.group.unwrap_or(LEGACY_GROUP),
+            pool: self.pool.clone(),
+        }
+    }
+}
+
+impl From<Option<BackendGroup>> for Lane {
+    fn from(group: Option<BackendGroup>) -> Self {
+        Self::shared(group)
+    }
+}
+
+/// Key of one lane's sticky state in [`PoolState`] / [`PoolSnapshot`]:
+/// `(group, pool)`. Ordered group first, so the `shared`-only maps iterate in
+/// the same order as the group-keyed maps they replace.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LaneSlot {
+    pub group: BackendGroup,
+    pub pool: PoolId,
+}
+
+impl LaneSlot {
+    /// The `shared` lane's slot for `group`.
+    pub fn shared(group: BackendGroup) -> Self {
+        Self {
+            group,
+            pool: PoolId::shared(),
+        }
+    }
+}
+
 /// Auth-level health, distinct from quota state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountHealth {
@@ -210,6 +292,9 @@ pub struct AccountState {
     /// write lock) so a removed-and-re-added account cannot receive its
     /// predecessor's result. See [`AccountFingerprint`].
     pub generation: u64,
+    /// The pool this subscription belongs to. Always [`PoolId::shared`] until
+    /// pool membership is applied.
+    pub pool: PoolId,
 }
 
 impl AccountState {
@@ -218,6 +303,7 @@ impl AccountState {
             id: AccountId(config.name.clone()),
             credential: config.credential.clone(),
             generation: next_generation(),
+            pool: PoolId::shared(),
             health: AccountHealth::Healthy,
             auth_failure_status: None,
             auth_failure: None,
@@ -402,31 +488,32 @@ impl AccountState {
 #[derive(Debug, Clone, Default)]
 pub struct PoolState {
     pub accounts: Vec<AccountState>,
-    /// Currently selected account PER backend group (session stickiness,
-    /// independent per group). A group is absent until its first selection
-    /// and removed when its accounts are all exhausted. With routing
-    /// disabled only the [`LEGACY_GROUP`] slot is ever populated, so the map
+    /// Currently selected account PER lane — `(backend group, pool)`, see
+    /// [`Lane::slot`] (session stickiness, independent per lane). A lane is
+    /// absent until its first selection and removed when its accounts are
+    /// all exhausted. With routing disabled only the [`LEGACY_GROUP`] slots
+    /// are ever populated, so with every account in `shared` the map
     /// degenerates to the single-current-slot behavior of before.
     ///
     /// This is the NonFable / representative slot: every display, status, and
     /// legacy reader keys off it, and it is what a non-Fable request pins.
-    pub current: BTreeMap<BackendGroup, AccountId>,
-    /// Separate sticky current PER backend group for [`select::RequestScope::
+    pub current: BTreeMap<LaneSlot, AccountId>,
+    /// Separate sticky current PER lane for [`select::RequestScope::
     /// Fable`] requests (fable-usage: fable-head isolation). A Fable request
     /// pins and moves ONLY this slot, so its account rotation never disturbs
-    /// the non-Fable `current` above (and vice versa). Same lifecycle: a group
+    /// the non-Fable `current` above (and vice versa). Same lifecycle: a lane
     /// is absent until its first Fable selection, removed when Fable is
-    /// exhausted for that group. Draws from the same account pool as `current`
+    /// exhausted for that lane. Draws from the same accounts as `current`
     /// — this isolates stickiness, not inventory.
-    pub fable_current: BTreeMap<BackendGroup, AccountId>,
-    /// Manual operator pin PER backend group (issue #122): a manual switch is
+    pub fable_current: BTreeMap<LaneSlot, AccountId>,
+    /// Manual operator pin PER lane (issue #122): a manual switch is
     /// an informed operator decision, so for [`MANUAL_PIN_DURATION`] the
-    /// selector keeps EVERY request of the group — Fable lane included — on
+    /// selector keeps EVERY request of the lane — Fable lane included — on
     /// the chosen account. Thresholds, staleness and preemptive Fable
     /// exclusion do not break the pin; only a real failure does (auth
     /// failure, a recorded 429 park, operator pause) or expiry. Cleared on
     /// the pinned account's 429.
-    pub manual_pin: BTreeMap<BackendGroup, ManualPin>,
+    pub manual_pin: BTreeMap<LaneSlot, ManualPin>,
 }
 
 /// One manual operator pin (issue #122): the chosen account and when the
@@ -837,7 +924,29 @@ impl PoolState {
         now: SystemTime,
         scope: select::RequestScope,
     ) -> Result<(), SwitchError> {
-        let slot = group.unwrap_or(LEGACY_GROUP);
+        self.commit_switch_in(
+            &Lane::shared(group),
+            expected_current,
+            target,
+            params,
+            now,
+            scope,
+        )
+    }
+
+    /// Lane-aware [`Self::commit_switch_scoped`]: the CAS reads and writes the
+    /// lane's own slot, and the target is re-validated with the lane's
+    /// headers-only / heuristic-degraded flags.
+    pub fn commit_switch_in(
+        &mut self,
+        lane: &Lane,
+        expected_current: Option<&AccountId>,
+        target: &AccountId,
+        params: &select::SelectParams,
+        now: SystemTime,
+        scope: select::RequestScope,
+    ) -> Result<(), SwitchError> {
+        let slot = lane.slot();
         // CAS against the scope's OWN slot: a Fable commit compares/writes
         // `fable_current`, a non-Fable commit `current` — so the two scopes'
         // sticky currents never clobber each other. `observed`'s borrow ends
@@ -857,8 +966,8 @@ impl PoolState {
             .iter()
             .find(|a| &a.id == target)
             .ok_or_else(|| SwitchError::UnknownAccount(target.clone()))?;
-        let headers_only = select::headers_only_mode(&snapshot, params, group, now);
-        let heuristic_degraded = select::heuristic_degraded_mode(&snapshot, params, group, now);
+        let headers_only = select::headers_only_mode_in(&snapshot, params, lane, now);
+        let heuristic_degraded = select::heuristic_degraded_mode_in(&snapshot, params, lane, now);
         // The selector may legitimately pick a Heuristic-parked account in
         // heuristic-degraded mode (transient-429 lockout recovery); the commit
         // re-validation must use the SAME gate so it does not reject what
@@ -907,6 +1016,7 @@ impl PoolState {
                     login_expires_at_ms: a.credential.login_expires_at_ms(),
                     credential_kind: a.credential.kind(),
                     group: BackendGroup::from_kind(a.credential.kind()),
+                    pool: a.pool.clone(),
                     seven_day: a.seven_day,
                     scoped_limits: a.scoped_limits.clone(),
                     scoped_cooldowns: a.scoped_cooldowns.clone(),
@@ -943,31 +1053,45 @@ impl PoolState {
 }
 
 impl PoolSnapshot {
-    /// The current account for one backend group, if any.
+    /// The current account for one backend group's `shared` lane, if any.
     pub fn current_for_group(&self, group: BackendGroup) -> Option<&AccountId> {
-        self.current.get(&group)
+        self.current.get(&LaneSlot::shared(group))
+    }
+
+    /// The `shared` lane's current per backend group, in group order — the
+    /// source of the status / dashboard `current_by_group` map. Other lanes
+    /// are left out, so a key's own lane never shadows the global one.
+    pub fn current_by_group(&self) -> impl Iterator<Item = (BackendGroup, &AccountId)> {
+        self.current
+            .iter()
+            .filter(|(slot, _)| slot.pool.is_shared())
+            .map(|(slot, id)| (slot.group, id))
     }
 
     /// The manual operator pin for a (possibly legacy / group-less) slot
     /// (issue #122) — same slot resolution as the current-slot readers.
     pub fn manual_pin_for(&self, group: Option<BackendGroup>) -> Option<&ManualPin> {
-        self.manual_pin.get(&group.unwrap_or(LEGACY_GROUP))
+        self.manual_pin_in(&Lane::shared(group))
+    }
+
+    /// Lane-aware [`Self::manual_pin_for`].
+    pub fn manual_pin_in(&self, lane: &Lane) -> Option<&ManualPin> {
+        self.manual_pin.get(&lane.slot())
     }
 
     /// The current account for the legacy / group-less path (routing
-    /// disabled): the [`LEGACY_GROUP`] slot.
+    /// disabled): the [`LEGACY_GROUP`] slot of the `shared` lane.
     pub fn legacy_current(&self) -> Option<&AccountId> {
-        self.current.get(&LEGACY_GROUP)
+        self.current.get(&LaneSlot::shared(LEGACY_GROUP))
     }
 
     /// A single representative current account for scalar status output and
     /// for the many display readers that show "the" active account: the
-    /// claude-group slot if present, else the codex-group slot. With routing
-    /// disabled this is exactly the legacy current.
+    /// claude-group slot if present, else the codex-group slot, both of the
+    /// `shared` lane. With routing disabled this is exactly the legacy current.
     pub fn representative_current(&self) -> Option<&AccountId> {
-        self.current
-            .get(&BackendGroup::Claude)
-            .or_else(|| self.current.get(&BackendGroup::Codex))
+        self.current_for_group(BackendGroup::Claude)
+            .or_else(|| self.current_for_group(BackendGroup::Codex))
     }
 
     /// Whether `id` is the current account in ANY group, in EITHER scope
@@ -988,18 +1112,23 @@ impl PoolSnapshot {
         group: BackendGroup,
         scope: select::RequestScope,
     ) -> Option<&AccountId> {
-        match scope {
-            select::RequestScope::Fable => self.fable_current.get(&group),
-            _ => self.current.get(&group),
-        }
+        self.current_in(&Lane::shared(Some(group)), scope)
     }
 
     /// Scope-aware [`Self::legacy_current`]: the [`LEGACY_GROUP`] slot in the
     /// scope's own map (routing-disabled path).
     pub fn legacy_current_scoped(&self, scope: select::RequestScope) -> Option<&AccountId> {
+        self.current_in(&Lane::shared(None), scope)
+    }
+
+    /// The current account of one lane in a given request scope (the lane's
+    /// `fable_current` slot for [`select::RequestScope::Fable`], its `current`
+    /// slot otherwise). A `None`-group lane reads the [`LEGACY_GROUP`] slot.
+    pub fn current_in(&self, lane: &Lane, scope: select::RequestScope) -> Option<&AccountId> {
+        let slot = lane.slot();
         match scope {
-            select::RequestScope::Fable => self.fable_current.get(&LEGACY_GROUP),
-            _ => self.current.get(&LEGACY_GROUP),
+            select::RequestScope::Fable => self.fable_current.get(&slot),
+            _ => self.current.get(&slot),
         }
     }
 }
@@ -1021,6 +1150,9 @@ pub struct AccountSnapshot {
     /// (codex credential → Codex, oauth/apikey → Claude). The selector's
     /// group filter and per-group stickiness key off this.
     pub group: BackendGroup,
+    /// The pool this subscription belongs to (see [`AccountState::pool`]);
+    /// with `group` it decides which [`Lane`] the account serves.
+    pub pool: PoolId,
     pub seven_day: Option<QuotaWindow>,
     /// Model-scoped weekly limits (`limits[]` weekly_scoped rows from the
     /// usage poll), e.g. the "Fable" weekly gauge. Empty when never seen.
@@ -1104,12 +1236,12 @@ impl AccountSnapshot {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PoolSnapshot {
     pub accounts: Vec<AccountSnapshot>,
-    /// Current account per backend group (see [`PoolState::current`]).
-    pub current: BTreeMap<BackendGroup, AccountId>,
-    /// Fable-scope current per backend group (see [`PoolState::fable_current`]).
-    pub fable_current: BTreeMap<BackendGroup, AccountId>,
-    /// Manual operator pin per backend group (see [`PoolState::manual_pin`]).
-    pub manual_pin: BTreeMap<BackendGroup, ManualPin>,
+    /// Current account per lane (see [`PoolState::current`]).
+    pub current: BTreeMap<LaneSlot, AccountId>,
+    /// Fable-scope current per lane (see [`PoolState::fable_current`]).
+    pub fable_current: BTreeMap<LaneSlot, AccountId>,
+    /// Manual operator pin per lane (see [`PoolState::manual_pin`]).
+    pub manual_pin: BTreeMap<LaneSlot, ManualPin>,
 }
 
 /// Shared handle around `PoolState`. Cheap to clone; every method takes the
@@ -1194,13 +1326,25 @@ impl AccountPool {
         params: &select::SelectParams,
         scope: select::RequestScope,
     ) -> Result<AccountLease, NoAccountAvailable> {
-        let slot = group.unwrap_or(LEGACY_GROUP);
+        self.lease_in(&Lane::shared(group), params, scope)
+    }
+
+    /// Lane-aware [`Self::lease_for_scoped`]: leases the sticky current of
+    /// `lane`'s own slot, and the lease records that lane (taken under the
+    /// same write lock as the lease itself).
+    pub fn lease_in(
+        &self,
+        lane: &Lane,
+        params: &select::SelectParams,
+        scope: select::RequestScope,
+    ) -> Result<AccountLease, NoAccountAvailable> {
+        let slot = lane.slot();
         let now = SystemTime::now();
         let mut state = self.write();
         let no_account = |state: &PoolState| {
             let snapshot = state.snapshot();
             let (kind, eligible) =
-                select::classify_exhaustion(&snapshot, params, group, scope, now);
+                select::classify_exhaustion_in(&snapshot, params, lane, scope, now);
             let retry_after = match kind {
                 select::ExhaustionKind::CooldownBlocked { min_expiry, .. } => Some(min_expiry),
                 select::ExhaustionKind::WindowBlocked => select::soonest_reset(&snapshot, now),
@@ -1228,8 +1372,8 @@ impl AccountPool {
             .get(&slot)
             .is_some_and(|pin| pin.account == current && pin.until > now);
         let snapshot = state.snapshot();
-        let headers_only = select::headers_only_mode(&snapshot, params, group, now);
-        let heuristic_degraded = select::heuristic_degraded_mode(&snapshot, params, group, now);
+        let headers_only = select::headers_only_mode_in(&snapshot, params, lane, now);
+        let heuristic_degraded = select::heuristic_degraded_mode_in(&snapshot, params, lane, now);
         let unusable = match snapshot.accounts.iter().find(|a| a.id == current) {
             // Reuse the pure gate so the lease agrees with what the selector
             // chose. Auth failure, operator pause and a RetryAfter cooldown
@@ -1279,6 +1423,8 @@ impl AccountPool {
             // describe a different credential than the one this request will
             // send, which is exactly the race the guards exist to refuse.
             fingerprint: AccountFingerprint::of(acct),
+            // The lane this lease was served from, under the same lock.
+            lane: lane.clone(),
         };
         Ok(lease)
     }
@@ -1310,15 +1456,27 @@ impl AccountPool {
         now: SystemTime,
         scope: select::RequestScope,
     ) -> select::Decision {
-        let slot = group.unwrap_or(LEGACY_GROUP);
+        self.evaluate_in(&Lane::shared(group), params, now, scope)
+    }
+
+    /// Lane-aware [`Self::evaluate_scoped`]: selects among `lane`'s members
+    /// and commits into the lane's own slot.
+    pub fn evaluate_in(
+        &self,
+        lane: &Lane,
+        params: &select::SelectParams,
+        now: SystemTime,
+        scope: select::RequestScope,
+    ) -> select::Decision {
+        let slot = lane.slot();
         let mut state = self.write();
         let snapshot = state.snapshot();
-        let decision = select::pick_scoped(&snapshot, params, group, now, scope);
+        let decision = select::pick_in(&snapshot, params, lane, now, scope);
         match &decision {
             select::Decision::Stay => decision,
             select::Decision::Switch { to } => {
-                let expected = snapshot.current_for_scope(slot, scope);
-                match state.commit_switch_scoped(group, expected, to, params, now, scope) {
+                let expected = snapshot.current_in(lane, scope);
+                match state.commit_switch_in(lane, expected, to, params, now, scope) {
                     Ok(()) => decision,
                     // Unreachable while the write lock is held (pick and
                     // commit see the same state) — degrade honestly anyway.
@@ -1385,21 +1543,23 @@ impl AccountPool {
                 return Err(SwitchError::UnknownAccount(target.clone()));
             }
         }
-        // A manual switch lands the target into ITS OWN group's slot (derived
-        // from the target's credential kind) — so switching a codex account
-        // never displaces the claude slot and vice versa. An unknown target
-        // is reported by commit_switch.
-        let group = state
-            .accounts
-            .iter()
-            .find(|a| &a.id == target)
-            .map(|a| BackendGroup::from_kind(a.credential.kind()));
-        let Some(group) = group else {
+        // A manual switch lands the target into ITS OWN lane's slot: its
+        // group (derived from the credential kind) inside its own pool — so
+        // switching a codex account never displaces the claude slot and vice
+        // versa, and a pool member never displaces another pool's current.
+        let lane = state.accounts.iter().find(|a| &a.id == target).map(|a| {
+            Lane::new(
+                Some(BackendGroup::from_kind(a.credential.kind())),
+                a.pool.clone(),
+            )
+        });
+        let Some(lane) = lane else {
             return Err(SwitchError::UnknownAccount(target.clone()));
         };
-        let expected = state.current.get(&group).cloned();
+        let slot = lane.slot();
+        let expected = state.current.get(&slot).cloned();
         // A manual switch is an informed operator decision (issue #122):
-        // pin the group — Fable lane included — for MANUAL_PIN_DURATION, so
+        // pin the lane — Fable slot included — for MANUAL_PIN_DURATION, so
         // the evaluation ticks cannot immediately override it. Only a real
         // failure (429 park / auth failure / pause) or expiry releases it.
         // The pin is inserted BEFORE the commit on purpose: the commit's
@@ -1409,7 +1569,7 @@ impl AccountPool {
         // errors"), while auth-dead / paused / parked targets still refuse.
         // A refused commit rolls the pin back.
         state.manual_pin.insert(
-            group,
+            slot.clone(),
             ManualPin {
                 account: target.clone(),
                 until: now
@@ -1417,14 +1577,21 @@ impl AccountPool {
                     .unwrap_or(SystemTime::UNIX_EPOCH),
             },
         );
-        if let Err(err) = state.commit_switch(Some(group), expected.as_ref(), target, params, now) {
-            state.manual_pin.remove(&group);
+        if let Err(err) = state.commit_switch_in(
+            &lane,
+            expected.as_ref(),
+            target,
+            params,
+            now,
+            select::RequestScope::NonFable,
+        ) {
+            state.manual_pin.remove(&slot);
             return Err(err);
         }
         // The fable slot follows the operator's choice at once, so the very
         // next fable request lands on the chosen account rather than
         // waiting a tick.
-        state.fable_current.insert(group, target.clone());
+        state.fable_current.insert(slot, target.clone());
         Ok(())
     }
 
@@ -1746,6 +1913,7 @@ pub struct AccountLease {
     id: AccountId,
     credential: AccountCredential,
     fingerprint: AccountFingerprint,
+    lane: Lane,
 }
 
 /// Manual impl: never print the pinned credential (it holds live secrets).
@@ -1753,6 +1921,7 @@ impl std::fmt::Debug for AccountLease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AccountLease")
             .field("id", &self.id)
+            .field("lane", &self.lane)
             .finish_non_exhaustive()
     }
 }
@@ -1772,6 +1941,12 @@ impl AccountLease {
     /// THIS credential cannot land on the credential that replaced it.
     pub fn fingerprint(&self) -> &AccountFingerprint {
         &self.fingerprint
+    }
+
+    /// The lane this lease was served from, recorded under the same lock as
+    /// the lease — the lane every later call for the request must use.
+    pub fn lane(&self) -> &Lane {
+        &self.lane
     }
 }
 
@@ -2787,7 +2962,7 @@ mod tests {
     /// Legacy (routing-disabled) current — these tests drive the `None`
     /// group, so the single legacy slot holds the selection.
     fn legacy(state: &PoolState) -> Option<AccountId> {
-        state.current.get(&LEGACY_GROUP).cloned()
+        state.current.get(&LaneSlot::shared(LEGACY_GROUP)).cloned()
     }
 
     fn snap_legacy(pool: &AccountPool) -> Option<AccountId> {
@@ -2797,7 +2972,9 @@ mod tests {
     #[test]
     fn commit_switch_cas_aborts_on_changed_current() {
         let mut state = PoolState::from_accounts(&[oauth_account("a"), oauth_account("b")]);
-        state.current.insert(LEGACY_GROUP, id("a"));
+        state
+            .current
+            .insert(LaneSlot::shared(LEGACY_GROUP), id("a"));
         let err = state
             .commit_switch(None, None, &id("b"), &params(), now())
             .unwrap_err();
@@ -2840,7 +3017,9 @@ mod tests {
     #[test]
     fn commit_switch_applies_on_clean_cas() {
         let mut state = PoolState::from_accounts(&[oauth_account("a"), oauth_account("b")]);
-        state.current.insert(LEGACY_GROUP, id("a"));
+        state
+            .current
+            .insert(LaneSlot::shared(LEGACY_GROUP), id("a"));
         let current = legacy(&state);
         state
             .commit_switch(None, current.as_ref(), &id("b"), &params(), now())
@@ -2855,7 +3034,9 @@ mod tests {
         // non-Fable current. Non-Fable current is "a"; a Fable commit switches
         // to "b" — "a" must stay put while the fable slot becomes "b".
         let mut state = PoolState::from_accounts(&[oauth_account("a"), oauth_account("b")]);
-        state.current.insert(LEGACY_GROUP, id("a"));
+        state
+            .current
+            .insert(LaneSlot::shared(LEGACY_GROUP), id("a"));
         // The fable slot starts empty, so the Fable CAS expects None (NOT "a") —
         // the non-Fable current does not block a first Fable pick.
         state
@@ -2874,7 +3055,7 @@ mod tests {
             "non-Fable current is untouched by a Fable switch"
         );
         assert_eq!(
-            state.fable_current.get(&LEGACY_GROUP),
+            state.fable_current.get(&LaneSlot::shared(LEGACY_GROUP)),
             Some(&id("b")),
             "the Fable switch pinned its own slot"
         );
@@ -2884,7 +3065,9 @@ mod tests {
     fn nonfable_commit_does_not_move_fable_current() {
         // The mirror invariant: a non-Fable switch never disturbs the fable slot.
         let mut state = PoolState::from_accounts(&[oauth_account("a"), oauth_account("b")]);
-        state.fable_current.insert(LEGACY_GROUP, id("a"));
+        state
+            .fable_current
+            .insert(LaneSlot::shared(LEGACY_GROUP), id("a"));
         state
             .commit_switch(None, None, &id("b"), &params(), now())
             .expect("non-Fable commit succeeds against the empty non-Fable slot");
@@ -2894,7 +3077,7 @@ mod tests {
             "non-Fable switch pinned the non-Fable slot"
         );
         assert_eq!(
-            state.fable_current.get(&LEGACY_GROUP),
+            state.fable_current.get(&LaneSlot::shared(LEGACY_GROUP)),
             Some(&id("a")),
             "fable current is untouched by a non-Fable switch"
         );
@@ -3681,5 +3864,169 @@ mod tests {
             snapshot.current_for_group(BackendGroup::Codex),
             Some(&id("cx"))
         );
+    }
+
+    // ---- lanes (group × pool) ----
+
+    fn key_pool() -> PoolId {
+        PoolId("key:k-1".into())
+    }
+
+    /// Move `account` out of `shared` into `pool` (what pool membership will
+    /// do; nothing applies it yet).
+    fn move_to(pool: &AccountPool, account: &str, to: PoolId) {
+        let mut state = pool.write();
+        let acct = state
+            .accounts
+            .iter_mut()
+            .find(|a| a.id.0 == account)
+            .expect("account exists");
+        acct.pool = to;
+    }
+
+    #[test]
+    fn lane_and_pool_id_map_onto_the_group_slots() {
+        assert!(PoolId::shared().is_shared());
+        assert_eq!(PoolId::shared().to_string(), "shared");
+        assert!(!key_pool().is_shared());
+        // A group-only caller is the shared lane of that group.
+        let legacy = Lane::from(None);
+        assert_eq!(legacy, Lane::shared(None));
+        assert_eq!(legacy.pool, PoolId::shared());
+        assert_eq!(legacy.slot(), LaneSlot::shared(LEGACY_GROUP));
+        assert_eq!(
+            Lane::from(Some(BackendGroup::Codex)).slot(),
+            LaneSlot::shared(BackendGroup::Codex)
+        );
+        assert_eq!(
+            Lane::new(Some(BackendGroup::Codex), key_pool()).slot(),
+            LaneSlot {
+                group: BackendGroup::Codex,
+                pool: key_pool(),
+            }
+        );
+        // Slots sort group first, so shared-only maps keep the group order.
+        assert!(
+            LaneSlot {
+                group: BackendGroup::Claude,
+                pool: key_pool(),
+            } < LaneSlot::shared(BackendGroup::Codex)
+        );
+    }
+
+    #[test]
+    fn every_account_starts_in_the_shared_pool() {
+        let pool = AccountPool::new(&[oauth_account("a"), codex_account("cx")]);
+        assert!(pool.read().accounts.iter().all(|a| a.pool.is_shared()));
+        assert!(pool.snapshot().accounts.iter().all(|a| a.pool.is_shared()));
+    }
+
+    #[test]
+    fn two_lanes_of_one_group_keep_separate_currents() {
+        let pool = AccountPool::new(&[oauth_account("a"), oauth_account("b"), oauth_account("k")]);
+        move_to(&pool, "k", key_pool());
+        let shared = Lane::shared(Some(BackendGroup::Claude));
+        let lent = Lane::new(Some(BackendGroup::Claude), key_pool());
+        let non_fable = select::RequestScope::NonFable;
+        assert_eq!(
+            pool.evaluate_in(&shared, &params(), now(), non_fable),
+            Decision::Switch { to: id("a") }
+        );
+        assert_eq!(
+            pool.evaluate_in(&lent, &params(), now(), non_fable),
+            Decision::Switch { to: id("k") }
+        );
+        let snapshot = pool.snapshot();
+        assert_eq!(snapshot.current_in(&shared, non_fable), Some(&id("a")));
+        assert_eq!(snapshot.current_in(&lent, non_fable), Some(&id("k")));
+        // Group-only readers (status, dashboard) see the shared lane only.
+        assert_eq!(
+            snapshot.current_for_group(BackendGroup::Claude),
+            Some(&id("a"))
+        );
+        assert_eq!(snapshot.representative_current(), Some(&id("a")));
+        assert_eq!(
+            snapshot.current_by_group().collect::<Vec<_>>(),
+            vec![(BackendGroup::Claude, &id("a"))]
+        );
+
+        // A lease records the lane it was served from.
+        let lease = pool
+            .lease_in(&lent, &params(), non_fable)
+            .expect("the key lane leases its current");
+        assert_eq!(lease.account_id(), &id("k"));
+        assert_eq!(lease.lane(), &lent);
+        drop(lease);
+        let lease = pool
+            .lease_for(Some(BackendGroup::Claude), &params())
+            .expect("the shared lane leases its current");
+        assert_eq!(lease.account_id(), &id("a"));
+        assert_eq!(lease.lane(), &shared);
+        drop(lease);
+
+        // Exhausting one lane clears only that lane's slot.
+        pool.record_429(&id("k"), Some(Duration::from_secs(600)), now());
+        assert!(matches!(
+            pool.evaluate_in(&lent, &params(), now(), non_fable),
+            Decision::Exhausted { .. }
+        ));
+        let snapshot = pool.snapshot();
+        assert_eq!(snapshot.current_in(&lent, non_fable), None);
+        assert_eq!(snapshot.current_in(&shared, non_fable), Some(&id("a")));
+    }
+
+    #[test]
+    fn commit_into_one_lane_leaves_the_other_lane_alone() {
+        let mut state = PoolState::from_accounts(&[oauth_account("a"), oauth_account("k")]);
+        state.accounts[1].pool = key_pool();
+        let shared = Lane::shared(None);
+        let lent = Lane::new(None, key_pool());
+        state
+            .commit_switch(None, None, &id("a"), &params(), now())
+            .expect("shared lane commit");
+        state
+            .commit_switch_in(
+                &lent,
+                None,
+                &id("k"),
+                &params(),
+                now(),
+                select::RequestScope::NonFable,
+            )
+            .expect("key lane commit: its slot was empty, not the shared current");
+        assert_eq!(state.current.get(&shared.slot()), Some(&id("a")));
+        assert_eq!(state.current.get(&lent.slot()), Some(&id("k")));
+        assert_eq!(state.current.len(), 2);
+    }
+
+    #[test]
+    fn manual_switch_pins_the_targets_own_lane() {
+        let pool = AccountPool::new(&[oauth_account("a"), oauth_account("k")]);
+        move_to(&pool, "k", key_pool());
+        pool.evaluate(Some(BackendGroup::Claude), &params(), now());
+        pool.switch_to(&id("k"), &params(), now())
+            .expect("switch to a key-pool account");
+        let snapshot = pool.snapshot();
+        let lent = Lane::new(Some(BackendGroup::Claude), key_pool());
+        assert_eq!(
+            snapshot.current_in(&lent, select::RequestScope::NonFable),
+            Some(&id("k"))
+        );
+        assert_eq!(
+            snapshot.current_in(&lent, select::RequestScope::Fable),
+            Some(&id("k"))
+        );
+        assert_eq!(
+            snapshot.manual_pin_in(&lent).map(|pin| &pin.account),
+            Some(&id("k"))
+        );
+        // The shared lane keeps its own current and carries no pin.
+        assert_eq!(
+            snapshot.current_for_group(BackendGroup::Claude),
+            Some(&id("a"))
+        );
+        assert!(snapshot
+            .manual_pin_for(Some(BackendGroup::Claude))
+            .is_none());
     }
 }

@@ -12,7 +12,7 @@ use crate::dashboard::{CompletedDoc, DashboardDoc, WindowDoc};
 use crate::logging::LogLine;
 use crate::scheduler::select::SelectParams;
 use crate::scheduler::window::{LimitSeverity, QuotaWindow, ScopedQuotaWindow, WindowSource};
-use crate::scheduler::{AccountId, AccountSnapshot, CooldownSource, PoolSnapshot};
+use crate::scheduler::{AccountId, AccountSnapshot, CooldownSource, LaneSlot, PoolSnapshot};
 
 use super::activity::{Completed, CompletedBody, InFlight, Totals};
 use super::triage::AccountSort;
@@ -204,6 +204,9 @@ impl DashboardView {
                 login_expires_at_ms: a.login_expires_at_ms,
                 credential_kind: kind_static(&a.kind),
                 group: crate::routing::BackendGroup::from_kind(kind_static(&a.kind)),
+                // The status document carries no pool yet: every account is
+                // in `shared`, the only lane the doc describes.
+                pool: crate::scheduler::PoolId::shared(),
                 seven_day: window_from_doc(&a.seven_day),
                 // Scoped (`limits[]`) windows are rebuilt from the document so
                 // the shared renderer's `account.fable_weekly()` resolves in
@@ -243,16 +246,16 @@ impl DashboardView {
                 limits: a.limits.unwrap_or_default(),
             })
             .collect();
-        // Rebuild the per-group current map. A current daemon sends the full
-        // per-group map (`current_by_group`), so each group's sticky slot
-        // renders independently (req1). Fall back to the representative scalar
-        // (`current`) — placed into its own group's slot — for docs from an
-        // older daemon that predates the map.
+        // Rebuild the per-group current map (the `shared` lane of each group).
+        // A current daemon sends the full per-group map (`current_by_group`),
+        // so each group's sticky slot renders independently (req1). Fall back
+        // to the representative scalar (`current`) — placed into its own
+        // group's slot — for docs from an older daemon that predates the map.
         let mut current = std::collections::BTreeMap::new();
         if !doc.current_by_group.is_empty() {
             for (label, name) in &doc.current_by_group {
                 current.insert(
-                    crate::routing::BackendGroup::from_label(label),
+                    LaneSlot::shared(crate::routing::BackendGroup::from_label(label)),
                     AccountId(name.clone()),
                 );
             }
@@ -263,7 +266,7 @@ impl DashboardView {
                 .find(|a| a.id == id)
                 .map(|a| a.group)
                 .unwrap_or(crate::routing::BackendGroup::Claude);
-            current.insert(group, id);
+            current.insert(LaneSlot::shared(group), id);
         }
         let snapshot = PoolSnapshot {
             accounts,

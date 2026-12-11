@@ -555,6 +555,7 @@ mod tests {
             login_expires_at_ms: None,
             credential_kind: "oauth",
             group: BackendGroup::Claude,
+            pool: crate::scheduler::PoolId::shared(),
             seven_day: Some(window(0.10)),
             scoped_limits: Vec::new(),
             scoped_cooldowns: Vec::new(),
@@ -772,9 +773,10 @@ mod tests {
             current,
             grouped("cx", BackendGroup::Codex),
         ]);
-        snapshot
-            .current
-            .insert(BackendGroup::Claude, AccountId("z-current".into()));
+        snapshot.current.insert(
+            crate::scheduler::LaneSlot::shared(BackendGroup::Claude),
+            AccountId("z-current".into()),
+        );
         assert_eq!(
             ordered_ids(&snapshot, AccountSort::Next),
             vec!["z-current", "a-ready", "m-exhausted", "cx"],
