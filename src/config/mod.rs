@@ -967,10 +967,22 @@ mod tests {
             );
             fs::write(&path, raw).expect("write config");
         };
+        // The 2026-12-13 retirements (`or-dots-3-note`, `or-north-mini-code`)
+        // take the same path, in either spelling.
         let spellings = crate::catalog::RETIRED_OPENROUTER_SLUGS
             .iter()
             .map(|s| s.to_string())
-            .chain(["or-ox-alpha".to_string(), " Stealth/Ox-Alpha ".to_string()]);
+            .chain(
+                [
+                    "or-ox-alpha",
+                    " Stealth/Ox-Alpha ",
+                    "dots-studio/dots-3-note-preview:free",
+                    "or-dots-3-note",
+                    "cohere/north-mini-code:free",
+                    " OR-North-Mini-Code ",
+                ]
+                .map(str::to_string),
+            );
         for retired in spellings {
             write(&retired);
             assert_eq!(

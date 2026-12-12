@@ -13,8 +13,10 @@
 //! its prompt size (long-context tiers: OpenAI `> 272,000`, xAI `>= 200,000`,
 //! Anthropic Haiku 5.5 `> 100,000` prompt tokens bill the WHOLE request at
 //! the long rates), the codex Fast service tier, the UTC day it ran on (dated
-//! rate changes: Gemini 4 Argon and Gemini 4 Carbon from 2026-12-01, Gemini
-//! 3.8 Flash from 2027-01-01) and whether it was an Anthropic refusal that is
+//! rate changes: Gemini 4 Argon and Gemini 4 Carbon from 2026-12-01, the end
+//! of the gpt-5.6-sol promotion from 2026-12-01, Gemini 3.8 Flash from
+//! 2027-01-01, Gemini 4 cache writes from 2027-01-12) and whether it was an
+//! Anthropic refusal that is
 //! not billed. A request's [`PriceClass`] is resolved ONCE, when the request is recorded
 //! ([`PriceClass::resolve`]), from those facts and built-in data only (the
 //! boundaries and the change dates are not configurable), and travels with
@@ -46,6 +48,11 @@
 //! https://aistudio.google.com/docs/pricing, all read 2026-11-18 (see the
 //! rows). Gemini 4 Neon from the same page and `grok-4.7-build-fast` from
 //! https://docs.x.ai/developers/pricing, both read 2026-11-21 (see the rows).
+//! gpt-6.3-astra and the post-promotion gpt-5.6-sol rates from
+//! https://developers.openai.com/api/docs/pricing and the model pages, and
+//! the Gemini 4 cache-write charge from
+//! https://aistudio.google.com/docs/caching, all read 2026-12-13 (see the
+//! rows).
 
 use std::collections::HashMap;
 
@@ -755,8 +762,8 @@ const GPT_5_5_FLAT: ModelPrice = ModelPrice::new(5.0, 30.0, 0.5, 5.0);
 /// gpt-5.6-sol (flagship, 2026-07-09 launch). developers.openai.com pricing,
 /// read 2026-10-06: $4 in / $0.40 cached / $5 cache write / $20 out
 /// ("promotional pricing … at least through November 21, 2026"; the page
-/// read 2026-11-10 says "until November 30, 2026", post-promo price not
-/// published). Corrected
+/// read 2026-11-10 says "until November 30, 2026"). These promotional rates
+/// are history from 2026-12-01 ([`GPT_5_6_SOL_DEC_2026`]). Corrected
 /// from the launch-era $5/$30 row; OpenAI now lists a cache-write rate, so
 /// the "codex has no cache-creation charge" convention no longer holds for
 /// the rows re-read on 2026-10-06.
@@ -774,6 +781,24 @@ const GPT_5_5_FLAT: ModelPrice = ModelPrice::new(5.0, 30.0, 0.5, 5.0);
 const GPT_5_6_SOL: ModelPrice = ModelPrice::new(4.0, 20.0, 0.40, 5.0)
     .with_extended(10.0)
     .with_long(OPENAI_LONG, tier(8.0, 30.0, 0.80, 10.0, Some(20.0)))
+    .with_fast(OPENAI_FAST)
+    .with_changes(&[RateChange {
+        from: RateDay::ymd(2026, 12, 1),
+        price: GPT_5_6_SOL_DEC_2026,
+    }]);
+/// gpt-5.6-sol after the promotion, from 2026-12-01: $5.00 in / $0.50 cached
+/// / $6.25 cache write (30m) / $12.50 (12h) / $30.00 out; long ([`OPENAI_LONG`])
+/// $10 / $1.00 / $12.50 / $25 / $45; Fast 2x ([`OPENAI_FAST`]) at the same
+/// context length. https://developers.openai.com/api/docs/pricing (Standard
+/// and Fast tables) and
+/// https://developers.openai.com/api/docs/models/gpt-5.6-sol, read
+/// 2026-12-13, no promo text left. The effective time is not published: the
+/// Wayback snapshot of 2026-11-29 10:41 UTC still shows "$4 • $20" and
+/// "promotional pricing is available until November 30, 2026", the one of
+/// 2026-12-01 11:11 UTC "$5 • $30" — so the UTC day boundary of 2026-12-01.
+const GPT_5_6_SOL_DEC_2026: ModelPrice = ModelPrice::new(5.0, 30.0, 0.50, 6.25)
+    .with_extended(12.5)
+    .with_long(OPENAI_LONG, tier(10.0, 45.0, 1.0, 12.5, Some(25.0)))
     .with_fast(OPENAI_FAST);
 /// gpt-5.6-terra (mid tier). developers.openai.com/api/docs/models/gpt-5.6-terra,
 /// read 2026-10-23: $2 in / $0.20 cached / $12 out. Corrected from the
@@ -844,6 +869,21 @@ const GPT_6_2_SOL: ModelPrice = ModelPrice::new(2.0, 10.0, 0.10, 2.5)
 /// Fast 2x; Ultrafast and Batch are not modeled. Before this row it took the
 /// codex group fallback, like sol.
 const GPT_6_2_ASTRA: ModelPrice = ModelPrice::new(8.0, 40.0, 0.40, 10.0)
+    .with_extended(20.0)
+    .with_long(OPENAI_LONG, tier(16.0, 60.0, 0.80, 20.0, Some(40.0)))
+    .with_fast(OPENAI_FAST);
+/// gpt-6.3-astra (released 2026-12-11; models.json @ 219674a priority 1, the
+/// new bundled Codex default). https://developers.openai.com/api/docs/pricing
+/// and https://developers.openai.com/api/docs/models/gpt-6.3-astra, read
+/// 2026-12-13 (standard, ≤272k input): $8 in / $0.40 cached / $10 cache
+/// write (30m) / $20 (12h) / $40 out — gpt-6.2-astra's card, kept as its own
+/// row so either can move alone. Long, "Above 272,000 input tokens, … the
+/// entire request" ([`OPENAI_LONG`]): $16 / $0.80 / $20 / $40 / $60. Fast 2x
+/// at the same context length ([`OPENAI_FAST`]); "GPT-6.3 Astra supports
+/// Fast mode but doesn't support Ultrafast mode" (llmux models no Ultrafast
+/// anyway); Batch is not modeled. Before this row the id matched no prefix
+/// and took the codex group fallback (gpt-5.5's $5 / $30).
+const GPT_6_3_ASTRA: ModelPrice = ModelPrice::new(8.0, 40.0, 0.40, 10.0)
     .with_extended(20.0)
     .with_long(OPENAI_LONG, tier(16.0, 60.0, 0.80, 20.0, Some(40.0)))
     .with_fast(OPENAI_FAST);
@@ -931,20 +971,39 @@ const GEMINI_3_8_FLASH: ModelPrice =
     }]);
 /// Gemini 3.8 Flash from 2027-01-01 (see [`GEMINI_3_8_FLASH`]).
 const GEMINI_3_8_FLASH_2027: ModelPrice = ModelPrice::new(1.50, 7.50, 0.15, 0.0);
+/// The day Gemini 4 cache writes start to cost 1.25x the tier's base input
+/// rate: "Starting January 12, 2027" (changelog entry of 2026-12-11, the
+/// pricing page banner and
+/// https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes,
+/// read 2026-12-13). Every Gemini 4 model (Neon $3.75, Carbon $5.00,
+/// Hydrogen $1.875; Argon is served by Carbon at Carbon's rates, $5.00);
+/// cached reads are unchanged; Gemini 3 and earlier — Flash included — are
+/// not affected. No time zone is named: the UTC day boundary.
+const GEMINI_4_CACHE_WRITE_FROM: RateDay = RateDay::ymd(2027, 1, 12);
 /// Gemini 4 Argon (same page, updated 2026-10-14): $2 in / $10 out / $0.10
 /// cached input, no cache-write rate — "through November 30, 2026". From
 /// 2026-12-01 ("starting December 1, 2026") $4 in / $20 out / $0.20 cached
 /// ([`GEMINI_4_ARGON_DEC_2026`], https://aistudio.google.com/docs/pricing,
 /// re-read 2026-11-11; no time zone named, so the UTC day boundary). A
-/// request is priced at the rates of its own UTC day.
+/// request is priced at the rates of its own UTC day. Argon is deprecated
+/// since 2026-12-01 and from 2026-12-15 the API routes it to Carbon at
+/// Carbon's rates (the same card); cache writes $5.00 from 2027-01-12
+/// ([`GEMINI_4_CACHE_WRITE_FROM`]).
 /// API-list-price-equivalent estimate, like the Flash row.
-const GEMINI_4_ARGON: ModelPrice =
-    ModelPrice::new(2.0, 10.0, 0.10, 0.0).with_changes(&[RateChange {
+const GEMINI_4_ARGON: ModelPrice = ModelPrice::new(2.0, 10.0, 0.10, 0.0).with_changes(&[
+    RateChange {
         from: RateDay::ymd(2026, 12, 1),
         price: GEMINI_4_ARGON_DEC_2026,
-    }]);
+    },
+    RateChange {
+        from: GEMINI_4_CACHE_WRITE_FROM,
+        price: GEMINI_4_ARGON_JAN_2027,
+    },
+]);
 /// Gemini 4 Argon from 2026-12-01 (see [`GEMINI_4_ARGON`]).
 const GEMINI_4_ARGON_DEC_2026: ModelPrice = ModelPrice::new(4.0, 20.0, 0.20, 0.0);
+/// Gemini 4 Argon from 2027-01-12: cache writes $5.00 (Carbon's).
+const GEMINI_4_ARGON_JAN_2027: ModelPrice = ModelPrice::new(4.0, 20.0, 0.20, 5.0);
 /// Gemini 4 Carbon (GA 2026-11-10 as `gemini-4-carbon`;
 /// https://aistudio.google.com/docs/pricing and
 /// https://aistudio.google.com/docs/models/gemini-4-carbon, read 2026-11-18):
@@ -954,32 +1013,50 @@ const GEMINI_4_ARGON_DEC_2026: ModelPrice = ModelPrice::new(4.0, 20.0, 0.20, 0.0
 /// (implicit caching only). Priced since 2026-11-18, when it had no catalog
 /// row and fell to the Flash fallback; its row pair (alias `carbon`) landed
 /// 2026-11-21. Antigravity serves it as `gemini-4-carbon-<level>`, which the
-/// prefix branch catches. API-list-price-equivalent estimate, like the Flash
-/// row.
-const GEMINI_4_CARBON: ModelPrice =
-    ModelPrice::new(2.0, 10.0, 0.10, 0.0).with_changes(&[RateChange {
+/// prefix branch catches. Cache writes $5.00 (1.25x $4) from 2027-01-12
+/// ([`GEMINI_4_CACHE_WRITE_FROM`]). API-list-price-equivalent estimate, like
+/// the Flash row.
+const GEMINI_4_CARBON: ModelPrice = ModelPrice::new(2.0, 10.0, 0.10, 0.0).with_changes(&[
+    RateChange {
         from: RateDay::ymd(2026, 12, 1),
         price: GEMINI_4_CARBON_DEC_2026,
-    }]);
+    },
+    RateChange {
+        from: GEMINI_4_CACHE_WRITE_FROM,
+        price: GEMINI_4_CARBON_JAN_2027,
+    },
+]);
 /// Gemini 4 Carbon from 2026-12-01 (see [`GEMINI_4_CARBON`]).
 const GEMINI_4_CARBON_DEC_2026: ModelPrice = ModelPrice::new(4.0, 20.0, 0.20, 0.0);
+/// Gemini 4 Carbon from 2027-01-12: cache writes $5.00.
+const GEMINI_4_CARBON_JAN_2027: ModelPrice = ModelPrice::new(4.0, 20.0, 0.20, 5.0);
 /// Gemini 4 Hydrogen (GA 2026-11-12 as `gemini-4-hydrogen`; same pricing page
 /// and https://aistudio.google.com/docs/models/gemini-4-hydrogen, read
 /// 2026-11-18): $1.50 in / $7.50 out / $0.075 cached, flat — "flat across its
-/// entire 1 million-token context window", no dated change, no cache-write
-/// rate. Priced since 2026-11-18 for the same reason as Carbon (the Flash
+/// entire 1 million-token context window", no dated change to these rates,
+/// no cache-write rate before 2027-01-12. Priced since 2026-11-18 for the same reason as Carbon (the Flash
 /// fallback is half these rates); row pair and alias `hydrogen` since
-/// 2026-11-21.
-const GEMINI_4_HYDROGEN: ModelPrice = ModelPrice::new(1.50, 7.50, 0.075, 0.0);
+/// 2026-11-21. Cache writes $1.875 (1.25x $1.50) from 2027-01-12
+/// ([`GEMINI_4_CACHE_WRITE_FROM`]); the other rates do not move.
+const GEMINI_4_HYDROGEN: ModelPrice =
+    ModelPrice::new(1.50, 7.50, 0.075, 0.0).with_changes(&[RateChange {
+        from: GEMINI_4_CACHE_WRITE_FROM,
+        price: ModelPrice::new(1.50, 7.50, 0.075, 1.875),
+    }]);
 /// Gemini 4 Neon (GA 2026-11-18 as `gemini-4-neon`;
 /// https://aistudio.google.com/docs/pricing and
 /// https://aistudio.google.com/docs/models/gemini-4-neon, read 2026-11-21):
-/// $3 in / $15 out / $0.15 cached, flat — no dated change, no >200k tier, no
-/// cache-write rate (implicit caching only), no API free tier. Pricier than
+/// $3 in / $15 out / $0.15 cached, flat — no dated change to these rates, no
+/// tier above 200k, no cache-write rate before 2027-01-12, no API free tier. Pricier than
 /// Carbon and Argon until their 2026-12-01 rise; the Flash fallback would
-/// price it 4x too low. API-list-price-equivalent estimate, like the Flash
-/// row.
-const GEMINI_4_NEON: ModelPrice = ModelPrice::new(3.0, 15.0, 0.15, 0.0);
+/// price it 4x too low. Cache writes $3.75 (1.25x $3) from 2027-01-12
+/// ([`GEMINI_4_CACHE_WRITE_FROM`]); the other rates do not move.
+/// API-list-price-equivalent estimate, like the Flash row.
+const GEMINI_4_NEON: ModelPrice =
+    ModelPrice::new(3.0, 15.0, 0.15, 0.0).with_changes(&[RateChange {
+        from: GEMINI_4_CACHE_WRITE_FROM,
+        price: ModelPrice::new(3.0, 15.0, 0.15, 3.75),
+    }]);
 
 /// Look up the built-in default price for a *normalized*, lowercased model
 /// slug. Exact matches first, then a sensible prefix fallback (so e.g.
@@ -1016,6 +1093,8 @@ fn builtin_price(model_norm_lower: &str) -> Option<ModelPrice> {
         "gpt-6.1-terra" => Some(GPT_6_1_TERRA),
         "gpt-6.2" | "gpt-6.2-sol" => Some(GPT_6_2_SOL),
         "gpt-6.2-astra" => Some(GPT_6_2_ASTRA),
+        // 6.3 ships only Astra, so the bare generation id is astra.
+        "gpt-6.3" | "gpt-6.3-astra" => Some(GPT_6_3_ASTRA),
         "grok-4.5" => Some(GROK_4_5),
         // `grok-4.7-build`: Grok Build's name for standard Grok 4.7 traffic,
         // served for a `grok` request on 2026-11-21 (no docs.x.ai page; usage
@@ -1128,6 +1207,13 @@ fn builtin_price(model_norm_lower: &str) -> Option<ModelPrice> {
         // future dated `gpt-5.6-sol-*` snapshot resolve here. Same generation
         // boundary: `gpt-5.60-*` must NOT take 5.6 rates.
         Some(GPT_5_6_SOL)
+    } else if model_norm_lower.starts_with("gpt-6.3-astra-") {
+        // A dated / suffixed gpt-6.3-astra id, caught ahead of every broader
+        // gpt-6 branch. The trailing `-` is the variant boundary
+        // (`gpt-6.3-astrax` misses); there is no `gpt-6.3-` default, because
+        // 6.3 has no other tier to price (`gpt-6.3-sol` takes the codex
+        // group fallback, and `gpt-6.30-*` is not 6.3 at all).
+        Some(GPT_6_3_ASTRA)
     } else if model_norm_lower.starts_with("gpt-6.2-astra-") {
         // Astra is four times sol's price, so a dated / suffixed astra id
         // must be caught before the `gpt-6.2-` branch below underprices it.
@@ -1622,6 +1708,21 @@ mod tests {
                 "{slug}"
             );
         }
+        // The rows retired on 2026-12-13 keep theirs too.
+        for slug in [
+            "dots-studio/dots-3-note-preview:free",
+            "cohere/north-mini-code:free",
+        ] {
+            assert!(
+                crate::catalog::RETIRED_OPENROUTER_SLUGS.contains(&slug),
+                "{slug} is retired"
+            );
+            assert_eq!(
+                price_for("openrouter", slug, &empty()),
+                Some(OPENROUTER_FREE),
+                "{slug}"
+            );
+        }
         // The paid twins of two of them are different slugs: still unknown.
         for paid in ["z-ai/glm-5.2", "openai/gpt-oss-20b"] {
             assert_eq!(price_for("openrouter", paid, &empty()), None, "{paid}");
@@ -1894,7 +1995,21 @@ mod tests {
                 (3.0, 15.0, 0.15, 0.0),
                 "{model}"
             );
-            assert!(p.rate_changes.is_empty(), "{model}: flat");
+            // Flat token rates; the one dated change (2027-01-12) only adds
+            // the Gemini 4 cache-write charge.
+            assert_eq!(p.rate_changes.len(), 1, "{model}");
+            let change = p.rate_changes[0];
+            assert_eq!(change.from, RateDay::ymd(2027, 1, 12), "{model}");
+            assert_eq!(
+                (
+                    change.price.input,
+                    change.price.output,
+                    change.price.cache_read,
+                    change.price.cache_creation
+                ),
+                (3.0, 15.0, 0.15, 3.75),
+                "{model}"
+            );
             assert!(p.long_context.is_none(), "{model}: no long tier");
         }
         approx(
@@ -2185,7 +2300,7 @@ mod tests {
         );
         approx(creation, 12.50);
         // The bare ALIAS is deliberately absent from the price table: the
-        // codex provider resolves `astra` to `gpt-6.2-astra` BEFORE the request
+        // codex provider resolves `astra` to `gpt-6.3-astra` BEFORE the request
         // (and the recorded model) leaves llmux, so pricing only ever sees the
         // resolved slug. Pricing the alias too would be a second source of
         // truth that could silently disagree with the wire model.
@@ -2582,6 +2697,209 @@ mod tests {
         assert_eq!(builtin_price("gpt-6.1-sol"), Some(GPT_6_1_SOL));
         assert_eq!(builtin_price("gpt-6.1"), Some(GPT_6_1_SOL));
         assert_eq!(builtin_price("gpt-6.1-terra"), Some(GPT_6_1_TERRA));
+    }
+
+    #[test]
+    fn gpt_6_3_astra_takes_its_own_rates() {
+        // https://developers.openai.com/api/docs/pricing and
+        // https://developers.openai.com/api/docs/models/gpt-6.3-astra, read
+        // 2026-12-13 (standard, ≤272k input): $8 in / $0.40 cached / $10
+        // write (30m) / $20 write (12h) / $40 out — gpt-6.2-astra's card.
+        // The exact id, the bare `gpt-6.3` generation id (6.3 ships only
+        // Astra), the `[1m]` spelling, any case and a dated snapshot all price
+        // here. Before this row every one of them took the codex group
+        // fallback (gpt-5.5's $5 / $30), under-pricing it.
+        for model in [
+            "gpt-6.3-astra",
+            "gpt-6.3",
+            "gpt-6.3-astra[1m]",
+            "gpt-6.3[1m]",
+            "GPT-6.3-Astra",
+            "gpt-6.3-astra-20261211",
+        ] {
+            assert_eq!(
+                price_for("codex", model, &empty()),
+                Some(GPT_6_3_ASTRA),
+                "{model}"
+            );
+            assert_ne!(
+                price_for("codex", model, &empty()),
+                Some(GPT_5_5_FLAT),
+                "{model}"
+            );
+        }
+        for (tokens, expected) in [
+            (tc(1_000_000, 0, None, None), 8.0),
+            (tc(0, 1_000_000, None, None), 40.0),
+            (tc(0, 0, Some(1_000_000), None), 0.40),
+            (tc(0, 0, None, Some(1_000_000)), 10.0),
+        ] {
+            approx(
+                cost_usd("codex", "gpt-6.3-astra", &tokens, &empty()),
+                expected,
+            );
+        }
+        let price = price_for("codex", "gpt-6.3-astra", &empty()).expect("priced");
+        assert_eq!(price.extended_write_rate(), 20.0, "12h write");
+        // Boundaries: the variant needs its `-` (`gpt-6.3-astrax` is not
+        // astra), a wider `gpt-6.30-` generation is not 6.3, and there is no
+        // 6.3 sol / terra / luna to default to — those take the codex group
+        // fallback rather than a borrowed rate. Generation 6.2's astra keeps
+        // its own row, and generation 6's astra prefix never reaches 6.3.
+        for unknown in [
+            "gpt-6.3-astrax",
+            "gpt-6.3-sol",
+            "gpt-6.30-astra",
+            "gpt-6.30",
+        ] {
+            assert_eq!(builtin_price(unknown), None, "{unknown}");
+        }
+        assert_eq!(builtin_price("gpt-6.2-astra"), Some(GPT_6_2_ASTRA));
+        assert_eq!(builtin_price("gpt-6.2"), Some(GPT_6_2_SOL));
+        assert_eq!(builtin_price("gpt-6-astra-20260903"), Some(GPT_6_ASTRA));
+    }
+
+    #[test]
+    fn gpt_6_3_astra_long_context_and_fast_tiers() {
+        // Long context: "Above 272,000 input tokens, long-context rates apply
+        // to the entire request" — $16 / $0.80 / $20 (30m) / $40 (12h) / $60.
+        // Fast is 2x Standard at the same context length. GPT-6.3 Astra has
+        // no Ultrafast (llmux models none anyway). Pricing page, read
+        // 2026-12-13.
+        let is_long = |model: &str, t: TokenCounts| {
+            PriceClass::STANDARD
+                .resolve("codex", model, &t, false, RateDay::ymd(2026, 12, 13))
+                .long_context
+        };
+        for model in ["gpt-6.3-astra", "gpt-6.3-astra[1m]", "gpt-6.3"] {
+            assert!(!is_long(model, prompt(272_000, 0, 0)), "{model}");
+            assert!(is_long(model, prompt(272_001, 0, 0)), "{model}");
+            assert!(is_long(model, prompt(1, 200_000, 72_000)), "{model}");
+        }
+        let price = price_for("codex", "gpt-6.3-astra", &empty()).expect("priced");
+        assert_eq!(
+            price.rates(long()),
+            rates(16.0, 60.0, 0.80, 20.0, Some(40.0))
+        );
+        assert_eq!(
+            price.rates(fast()),
+            rates(16.0, 80.0, 0.80, 20.0, Some(40.0))
+        );
+        let fast_long = PriceClass {
+            long_context: true,
+            fast: true,
+            ..PriceClass::STANDARD
+        };
+        assert_eq!(
+            price.rates(fast_long),
+            rates(32.0, 120.0, 1.60, 40.0, Some(80.0))
+        );
+        // The whole request bills long: 300k fresh input is 300k x $16.
+        approx(
+            class_cost(
+                "codex",
+                "gpt-6.3-astra",
+                long(),
+                &prompt(300_000, 0, 0),
+                &empty(),
+            )
+            .expect("priced"),
+            4.8,
+        );
+        // No dated change on this row.
+        assert!(price.rate_changes.is_empty());
+    }
+
+    #[test]
+    fn gpt_5_6_sol_promotion_ends_on_2026_12_01() {
+        // The gpt-5.6-sol promotion ran "until November 30, 2026" (Wayback
+        // 2026-11-29 10:41 UTC: "$4 • $20"); from 2026-12-01 the pricing page
+        // and the model page list $5.00 in / $0.50 cached / $6.25 write
+        // (30m) / $12.50 write (12h) / $30.00 out, long $10 / $1.00 / $12.50
+        // / $25 / $45, Fast 2x (read 2026-12-13; Wayback 2026-12-01 11:11
+        // UTC shows "$5 • $30"). No effective time is published, so the
+        // change is at the UTC day boundary; earlier days keep the promo.
+        let cost_on = |model: &str, day: RateDay, t: TokenCounts| {
+            let class = PriceClass::STANDARD.resolve("codex", model, &t, false, day);
+            class_cost("codex", model, class, &t, &empty()).expect("priced")
+        };
+        // A short-context request (prompt 200k ≤ 272k).
+        let mixed = TokenCounts {
+            input: 100_000,
+            output: 100_000,
+            cache_read: Some(50_000),
+            cache_creation: Some(50_000),
+            ..Default::default()
+        };
+        let at = |input: f64, output: f64, cached: f64, write: f64| {
+            (100_000.0 * input + 100_000.0 * output + 50_000.0 * cached + 50_000.0 * write) / 1e6
+        };
+        let nov_30 = RateDay::ymd(2026, 11, 30);
+        let dec_1 = RateDay::ymd(2026, 12, 1);
+        for model in [
+            "gpt-5.6-sol",
+            "gpt-5.6",
+            "gpt-5.6-sol[1m]",
+            "gpt-5.6-sol-20260709",
+        ] {
+            approx(cost_on(model, nov_30, mixed), at(4.0, 20.0, 0.40, 5.0));
+            approx(cost_on(model, dec_1, mixed), at(5.0, 30.0, 0.50, 6.25));
+            approx(
+                cost_on(model, RateDay::ymd(2026, 12, 13), mixed),
+                at(5.0, 30.0, 0.50, 6.25),
+            );
+        }
+        let price = price_for("codex", "gpt-5.6-sol", &empty()).expect("priced");
+        let after = PriceClass {
+            rates_from: Some(dec_1),
+            ..PriceClass::STANDARD
+        };
+        assert_eq!(price.rates(after), rates(5.0, 30.0, 0.50, 6.25, Some(12.5)));
+        assert_eq!(
+            price.rates(PriceClass {
+                long_context: true,
+                ..after
+            }),
+            rates(10.0, 45.0, 1.0, 12.5, Some(25.0))
+        );
+        assert_eq!(
+            price.rates(PriceClass {
+                fast: true,
+                ..after
+            }),
+            rates(10.0, 60.0, 1.0, 12.5, Some(25.0))
+        );
+        // Before the change the promo card, tiers included, is history.
+        assert_eq!(
+            price.rates(PriceClass::STANDARD),
+            rates(4.0, 20.0, 0.40, 5.0, Some(10.0))
+        );
+        assert_eq!(
+            price.rates(long()),
+            rates(8.0, 30.0, 0.80, 10.0, Some(20.0))
+        );
+        // The class records the change in force, and the post-promo card
+        // keeps OpenAI's > 272K boundary.
+        let class = PriceClass::STANDARD.resolve(
+            "codex",
+            "gpt-5.6-sol",
+            &prompt(272_001, 0, 0),
+            false,
+            RateDay::ymd(2026, 12, 2),
+        );
+        assert_eq!(class.rates_from, Some(dec_1));
+        assert!(class.long_context);
+        assert_eq!(
+            PriceClass::STANDARD
+                .resolve("codex", "gpt-5.6-sol", &prompt(1, 0, 0), false, nov_30)
+                .rates_from,
+            None
+        );
+        // Terra and luna were never promotional: no dated change.
+        for model in ["gpt-5.6-terra", "gpt-5.6-luna"] {
+            let p = price_for("codex", model, &empty()).expect("priced");
+            assert!(p.rate_changes.is_empty(), "{model}");
+        }
     }
 
     #[test]
@@ -3070,6 +3388,9 @@ mod tests {
         // (developers.openai.com/api/docs/pricing, read 2026-11-11). The
         // prompt counts fresh input, cache reads and cache writes.
         for model in [
+            "gpt-6.3-astra",
+            "gpt-6.3",
+            "gpt-6.3-astra-20261211",
             "gpt-6.2-sol",
             "gpt-6.2",
             "gpt-6.2-astra",
@@ -3151,6 +3472,12 @@ mod tests {
         // write). OpenAI long rows of the Standard table, xAI "≥ 200k" rows,
         // the Haiku 5.5 "over 100,000" row — all read 2026-11-11.
         for (group, model, want) in [
+            // gpt-6.3-astra long row, read 2026-12-13.
+            (
+                "codex",
+                "gpt-6.3-astra",
+                rates(16.0, 60.0, 0.80, 20.0, Some(40.0)),
+            ),
             // gpt-6.2 long rows, read 2026-11-18.
             (
                 "codex",
@@ -3263,6 +3590,7 @@ mod tests {
             ..PriceClass::STANDARD
         };
         for model in [
+            "gpt-6.3-astra",
             "gpt-6.2-sol",
             "gpt-6.2-astra",
             "gpt-6.1-terra",
@@ -3368,7 +3696,8 @@ mod tests {
                 1.50 + 7.50 + 0.15,
             );
         }
-        // Gemini 4 Hydrogen is flat: no dated change, no Flash 2027 rise.
+        // Gemini 4 Hydrogen's token rates are flat: no Flash 2027 rise (its
+        // only dated change, 2027-01-12, adds the cache-write charge).
         for day in [NOV_11, RateDay::ymd(2026, 12, 1), RateDay::ymd(2027, 1, 1)] {
             approx(
                 cost_on("gemini", "gemini-4-hydrogen", day),
@@ -3409,6 +3738,97 @@ mod tests {
                 .rates_from,
             None
         );
+    }
+
+    #[test]
+    fn gemini_4_cache_writes_are_charged_from_2027_01_12() {
+        // https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes,
+        // the pricing banner and the changelog entry of 2026-12-11 (read
+        // 2026-12-13): from 2027-01-12 cache writes on every Gemini 4 model
+        // cost 1.25x the tier's base input rate — Neon $3.75, Carbon $5.00,
+        // Hydrogen $1.875, Argon (served by Carbon at Carbon's rates) $5.00.
+        // Cached reads are unchanged, Gemini 3.8 Flash is unaffected. No
+        // time zone is named: the UTC day boundary.
+        let write_on = |model: &str, day: RateDay| {
+            let t = TokenCounts {
+                cache_creation: Some(1_000_000),
+                ..Default::default()
+            };
+            let class = PriceClass::STANDARD.resolve("gemini", model, &t, false, day);
+            class_cost("gemini", model, class, &t, &empty()).expect("priced")
+        };
+        let rest_on = |model: &str, day: RateDay| {
+            let t = TokenCounts {
+                input: 1_000_000,
+                output: 1_000_000,
+                cache_read: Some(1_000_000),
+                ..Default::default()
+            };
+            let class = PriceClass::STANDARD.resolve("gemini", model, &t, false, day);
+            class_cost("gemini", model, class, &t, &empty()).expect("priced")
+        };
+        let jan_11 = RateDay::ymd(2027, 1, 11);
+        let jan_12 = RateDay::ymd(2027, 1, 12);
+        for (models, write, rest) in [
+            (
+                ["gemini-4-neon", "neon", "gemini-4-neon-xhigh"],
+                3.75,
+                3.0 + 15.0 + 0.15,
+            ),
+            (
+                ["gemini-4-carbon", "carbon", "gemini-4-carbon-high"],
+                5.0,
+                4.0 + 20.0 + 0.20,
+            ),
+            (
+                ["gemini-4-hydrogen", "hydrogen", "gemini-4-hydrogen-low"],
+                1.875,
+                1.50 + 7.50 + 0.075,
+            ),
+            (
+                ["gemini-4-argon", "argon", "gemini-4-argon-medium"],
+                5.0,
+                4.0 + 20.0 + 0.20,
+            ),
+        ] {
+            for model in models {
+                approx(write_on(model, jan_11), 0.0);
+                approx(write_on(model, jan_12), write);
+                approx(write_on(model, RateDay::ymd(2027, 6, 1)), write);
+                // Input, output and cached reads do not move on 2027-01-12.
+                approx(rest_on(model, jan_11), rest);
+                approx(rest_on(model, jan_12), rest);
+            }
+        }
+        // Carbon and Argon keep their 2026-12-01 step before it: the second
+        // change chains after the first.
+        for model in ["gemini-4-carbon", "argon"] {
+            approx(
+                rest_on(model, RateDay::ymd(2026, 11, 30)),
+                2.0 + 10.0 + 0.10,
+            );
+            assert_eq!(
+                PriceClass::STANDARD
+                    .resolve("gemini", model, &prompt(1, 0, 0), false, jan_11)
+                    .rates_from,
+                Some(RateDay::ymd(2026, 12, 1)),
+                "{model}"
+            );
+        }
+        for model in ["gemini-4-neon", "gemini-4-carbon", "hydrogen", "argon"] {
+            assert_eq!(
+                PriceClass::STANDARD
+                    .resolve("gemini", model, &prompt(1, 0, 0), false, jan_12)
+                    .rates_from,
+                Some(jan_12),
+                "{model}"
+            );
+        }
+        // Gemini 3.8 Flash (and the gemini fallback) never charges a write.
+        for model in ["gemini-3.8-flash-high", "gemini", "gemini-9-mystery"] {
+            approx(write_on(model, jan_12), 0.0);
+            approx(rest_on(model, jan_12), 1.50 + 7.50 + 0.15);
+        }
     }
 
     #[test]

@@ -400,7 +400,17 @@ mod tests {
             json.contains(r#"{"model":"claude-fable-5-1[1m]","label":"Claude Fable 5.1","description":"claude · efforts low…max · ctx 1000000"}"#),
             "{json}"
         );
-        // The gpt-6.2 rows (2026-11-18) lead the codex block, each id verbatim.
+        // The gpt-6.3-astra rows (2026-12-13) lead the codex block, then the
+        // gpt-6.2 rows (2026-11-18), each id verbatim.
+        assert!(
+            json.contains(r#"{"model":"gpt-6.3-astra[1m]","label":"GPT-6.3-Astra [1M]","description":"codex · efforts low…ultra · ctx 1000000"},{"model":"gpt-6.3-astra","label":"GPT-6.3-Astra","description":"codex · efforts low…ultra · ctx 272000"},{"model":"gpt-6.2-sol[1m]""#),
+            "{json}"
+        );
+        // The bare Opus / Sonnet rows advertise 1M since 2026-12-13.
+        assert!(
+            json.contains(r#"{"model":"claude-opus-5-5","label":"Claude Opus 5.5","description":"claude · efforts low…max · ctx 1000000"}"#),
+            "{json}"
+        );
         for option in [
             r#"{"model":"gpt-6.2-sol[1m]","label":"GPT-6.2-Sol [1M]","description":"codex · efforts low…ultra · ctx 1000000"}"#,
             r#"{"model":"gpt-6.2-sol","label":"GPT-6.2-Sol","description":"codex · efforts low…ultra · ctx 500000"}"#,
@@ -410,8 +420,11 @@ mod tests {
         ] {
             assert!(json.contains(option), "{option} in {json}");
         }
-        // The retired openrouter rows (#243) are gone from the picker.
-        assert!(!json.contains("or-ox-alpha"), "{json}");
+        // The retired openrouter rows (#243; 2026-12-13) are gone from the
+        // picker.
+        for gone in ["or-ox-alpha", "or-dots-3-note", "or-north-mini-code"] {
+            assert!(!json.contains(gone), "{gone} in {json}");
+        }
         let gemini_rows = rows.iter().filter(|row| row.group == "gemini").count();
         assert!(gemini_rows > 0, "the real catalog carries gemini rows");
         assert_eq!(

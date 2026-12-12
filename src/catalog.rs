@@ -20,7 +20,9 @@
 //! 4.6's effort menu corrected and the dead OpenRouter rows retired on
 //! 2026-11-18; the Gemini 4 Neon / Carbon / Hydrogen rows and their
 //! `neon` / `carbon` / `hydrogen` aliases added, and Argon given an effort
-//! menu, on 2026-11-21):
+//! menu, on 2026-11-21; the `gpt-6.3-astra` pair added and `astra` rolled
+//! onto it, the four bare Opus / Sonnet rows raised to 1M and two dead
+//! OpenRouter rows retired on 2026-12-13):
 //! - Fable 5.2: platform.claude.com/docs/en/models/fable-5-2/overview and
 //!   the pricing page, read 2026-11-10: `claude-fable-5-2` released
 //!   2026-11-09, 1,000,000 context (the default and the maximum; no 200K
@@ -51,15 +53,16 @@
 //!   2026-09-07 for generation 6, 2026-10-06 (commit d63a9b83) for
 //!   `gpt-6.1-sol` / `gpt-6-sol` / `gpt-6-luna`, 2026-11-10 (HEAD
 //!   caae161dd0c8; the entry landed in commit 126a0ee92ed2) for
-//!   `gpt-6.1-terra` and 2026-11-18 (commit 6c0cee502d21, 2026-11-17) for
-//!   `gpt-6.2-sol` / `gpt-6.2-astra`. `gpt-6.2-sol/astra`,
+//!   `gpt-6.1-terra`, 2026-11-18 (commit 6c0cee502d21, 2026-11-17) for
+//!   `gpt-6.2-sol` / `gpt-6.2-astra` and 2026-12-13 (commit 219674a394f6,
+//!   2026-12-11) for `gpt-6.3-astra`. `gpt-6.3-astra`, `gpt-6.2-sol/astra`,
 //!   `gpt-6.1-sol/terra`, `gpt-6-astra`, `gpt-6-sol` and `gpt-5.6-sol/terra`
 //!   support low..ultra; `gpt-6-luna` and `gpt-5.6-luna` low..max (`gpt-5.5`,
 //!   low..xhigh, left the catalog on 2026-11-19, #309). The base rows carry the models.json `context_window`:
 //!   500,000 on `gpt-6.2-sol`, `gpt-6.1-terra` and (since 6c0cee502d21
-//!   raised it from 272,000) `gpt-6.1-sol`; 272,000 on `gpt-6.2-astra` and
-//!   every generation-6 row (astra was the only gen-6 tier until
-//!   2026-09-22). The `[1m]` rows are the codex side of the `[1m]` opt-in
+//!   raised it from 272,000) `gpt-6.1-sol`; 272,000 on `gpt-6.3-astra`,
+//!   `gpt-6.2-astra` and every generation-6 row (astra was the only gen-6
+//!   tier until 2026-09-22). The `[1m]` rows are the codex side of the `[1m]` opt-in
 //!   and carry OpenAI's published ~1,050,000-token window rather than the
 //!   catalog figure; live probes 2026-08-21 against the ChatGPT-account
 //!   backend corroborate it on SOL specifically (910,229 accepted, ~936k
@@ -149,8 +152,10 @@ fn claude_efforts(id: &str) -> &'static [&'static str] {
 
 // ---- codex effort menus (openai/codex models.json, 2026-07-14;
 //      gpt-6-astra added from the 2026-09-07 fetch) ----
-/// The full six-level menu, shared by `gpt-6.2-sol/astra`,
+/// The full six-level menu, shared by `gpt-6.3-astra`, `gpt-6.2-sol/astra`,
 /// `gpt-6.1-sol/terra`, `gpt-6-astra`, `gpt-6-sol` and `gpt-5.6-sol/terra`.
+/// models.json @ 219674a also lists `persistent` for `gpt-6.3-astra` (wire
+/// effort `"disabled"`); llmux does not model it yet (#349).
 const CODEX_EFFORTS_FULL: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
 const CODEX_EFFORTS_LUNA: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
@@ -160,6 +165,19 @@ const CODEX_EFFORTS_LUNA: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// (a bare `opus` was forwarded verbatim and 404'd at api.anthropic.com).
 /// Adding a model = one row here; the alias follows automatically.
 /// Tuple = (id, aliases, display name, max_context).
+///
+/// Every row advertises 1,000,000. The bare Opus 5.5 / Opus 5 / Sonnet 5.5 /
+/// Sonnet 5 rows carried 200,000 until 2026-12-13 — the window Claude Code
+/// 2.1.283 used for them behind a custom `ANTHROPIC_BASE_URL` (measured
+/// 2026-09-28). Anthropic publishes 1M for all four
+/// (platform.claude.com/docs/en/models/overview, read 2026-12-13), and Claude
+/// Code 2.1.285 "Changed sessions behind a custom ANTHROPIC_BASE_URL to use
+/// the 1M context window of models that have one (Opus 4.7+, Sonnet 5+,
+/// Fable)"; the model-config page: "Fable models, Sonnet 5 and later, Haiku
+/// 5.5, and Opus 4.7 and later get the 1M window with no `[1m]` variant". So
+/// the bare/`[1M]` split is display-only for these families on current
+/// clients; the rows and names stay. Opus 4.6 reaches 1M only through the
+/// suffix, so it stays a single `[1m]` row.
 pub(crate) const CLAUDE_MODELS: &[(&str, &[&str], &str, u64)] = &[
     // Fable 5.2 (released 2026-11-09): native 1M, so one `[1m]` row and no
     // bare twin, the Fable 5.1 pattern. Owns the floating `fable` alias since
@@ -184,14 +202,14 @@ pub(crate) const CLAUDE_MODELS: &[(&str, &[&str], &str, u64)] = &[
         "Claude Opus 5.5 [1M]",
         1_000_000,
     ),
-    ("claude-opus-5-5", &[], "Claude Opus 5.5", 200_000),
+    ("claude-opus-5-5", &[], "Claude Opus 5.5", 1_000_000),
     (
         "claude-opus-5[1m]",
         &["opus-5"],
         "Claude Opus 5 [1M]",
         1_000_000,
     ),
-    ("claude-opus-5", &[], "Claude Opus 5", 200_000),
+    ("claude-opus-5", &[], "Claude Opus 5", 1_000_000),
     ("claude-opus-4-8[1m]", &[], "Claude Opus 4.8", 1_000_000),
     ("claude-opus-4-6[1m]", &[], "Claude Opus 4.6", 1_000_000),
     (
@@ -200,14 +218,14 @@ pub(crate) const CLAUDE_MODELS: &[(&str, &[&str], &str, u64)] = &[
         "Claude Sonnet 5.5 [1M]",
         1_000_000,
     ),
-    ("claude-sonnet-5-5", &[], "Claude Sonnet 5.5", 200_000),
+    ("claude-sonnet-5-5", &[], "Claude Sonnet 5.5", 1_000_000),
     (
         "claude-sonnet-5[1m]",
         &["sonnet-5"],
         "Claude Sonnet 5 [1M]",
         1_000_000,
     ),
-    ("claude-sonnet-5", &[], "Claude Sonnet 5", 200_000),
+    ("claude-sonnet-5", &[], "Claude Sonnet 5", 1_000_000),
     // Anthropic model page, read 2026-10-08: native 1M context on both ids.
     // The suffix also selects Claude Code's 1M context display.
     (
@@ -313,9 +331,11 @@ const OR_EFFORTS_NONE: &[&str] = &[];
 /// default pin), `or-glm-5.2` (`z-ai/glm-5.2:free`), `or-laguna-s-2.1`
 /// (`poolside/laguna-s-2.1:free`) and `or-gpt-oss-20b`
 /// (`openai/gpt-oss-20b:free`) had 0 endpoints on 2026-11-10 and were gone
-/// from `GET /api/v1/models` on 2026-11-18. The other six rows were live and
-/// free that day, context unchanged (`or-dots-3-note` carries an
-/// `expiration_date` of 2026-12-31).
+/// from `GET /api/v1/models` on 2026-11-18. Retired 2026-12-13:
+/// `or-dots-3-note` (`dots-studio/dots-3-note-preview:free`, gone before its
+/// 2026-12-31 `expiration_date`) and `or-north-mini-code`
+/// (`cohere/north-mini-code:free`) — neither listed in `GET /api/v1/models`,
+/// 0 endpoints. The other four rows were live and free that day.
 pub(crate) const OPENROUTER_MODELS: &[(&str, &str, &str, u64, &[&str])] = &[
     (
         "or-free",
@@ -336,20 +356,6 @@ pub(crate) const OPENROUTER_MODELS: &[(&str, &str, &str, u64, &[&str])] = &[
         "nvidia/nemotron-3.5-lightning:free",
         "NVIDIA Nemotron 3.5 Lightning (free)",
         1_000_000,
-        OR_EFFORTS_NONE,
-    ),
-    (
-        "or-dots-3-note",
-        "dots-studio/dots-3-note-preview:free",
-        "Dots3-Note Preview (free)",
-        512_000,
-        OR_EFFORTS_NONE,
-    ),
-    (
-        "or-north-mini-code",
-        "cohere/north-mini-code:free",
-        "Cohere North Mini Code (free)",
-        256_000,
         OR_EFFORTS_NONE,
     ),
     (
@@ -576,8 +582,8 @@ pub(crate) fn is_gemini_row(id: &str) -> bool {
 pub(crate) const OPENROUTER_DEFAULT_PIN: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
 
 /// Upstream slugs of the curated free rows retired from
-/// [`OPENROUTER_MODELS`] on 2026-11-18 (#243: 0 endpoints, gone from
-/// `GET /api/v1/models`). Two readers: pricing keeps them at $0, because
+/// [`OPENROUTER_MODELS`]: four on 2026-11-18 (#243: 0 endpoints, gone from
+/// `GET /api/v1/models`) and two on 2026-12-13 (same finding). Two readers: pricing keeps them at $0, because
 /// requests recorded while they were served were free and accounting never
 /// follows a catalog change; config load moves a persisted
 /// `openrouter.default_model` naming one of them to [`OPENROUTER_DEFAULT_PIN`].
@@ -586,6 +592,8 @@ pub(crate) const RETIRED_OPENROUTER_SLUGS: &[&str] = &[
     "z-ai/glm-5.2:free",
     "poolside/laguna-s-2.1:free",
     "openai/gpt-oss-20b:free",
+    "dots-studio/dots-3-note-preview:free",
+    "cohere/north-mini-code:free",
 ];
 
 /// The advertised ids of the retired rows, in [`RETIRED_OPENROUTER_SLUGS`]
@@ -596,6 +604,8 @@ const RETIRED_OPENROUTER_IDS: &[&str] = &[
     "or-glm-5.2",
     "or-laguna-s-2.1",
     "or-gpt-oss-20b",
+    "or-dots-3-note",
+    "or-north-mini-code",
 ];
 
 /// Whether a persisted `openrouter.default_model` names a retired row, read
@@ -709,7 +719,7 @@ fn is_superseded_spelling(needle: &str, id: &str) -> bool {
 /// The curated grok set is [`GROK_MODELS`] (`grok-4.7`, its opt-in
 /// `grok-4.7[1m]` twin, `grok-4.6`, `grok-4.5`); when
 /// `grok_pin` matches NO curated id (a config can pin ANY `grok-*` slug,
-/// e.g. `grok-code-fast-1`), a synthesized row is appended after the curated
+/// e.g. `grok-4.3`), a synthesized row is appended after the curated
 /// grok entries so the `"grok"` alias always has an owner: id = the pin, name =
 /// the pin verbatim, efforts from the thinking-level lookup (else empty),
 /// context null. `codex_pin` is unused for aliasing (a model-less codex request
@@ -736,20 +746,21 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
     // gpt-6-sol/terra/luna — so it owned the bare `astra` and owns the bare
     // `gpt-6` alias the way gpt-5.6-sol owns `gpt-5.6`. Deliberate asymmetry
     // with the sol/terra/luna rows: on astra those bare aliases sit on the
-    // `[1m]` TWIN rather than the base row, so `astra` (on
-    // `gpt-6.2-astra[1m]` since 2026-11-18) and `gpt-6` (on `gpt-6-astra[1m]`)
-    // RESOLVE to a 1M row — i.e. to that row's upstream slug and to the
+    // `[1m]` TWIN rather than the base row, so `astra` and `gpt-6.3` (on
+    // `gpt-6.3-astra[1m]` since 2026-12-13) and `gpt-6` (on
+    // `gpt-6-astra[1m]`) RESOLVE to a 1M row — i.e. to that row's upstream slug and to the
     // 1_000_000 this catalog advertises for it (OpenAI's published
     // ~1,050,000) — while the explicit base ids (no aliases) pick the
     // openai/codex catalog's 272,000. That is a catalog fact, NOT a
     // client-window fact: Claude Code sizes its own readout off the SUBMITTED
-    // id, and an id it does not know (a bare `astra` / `gpt-6`) gets its 200k
-    // assumption. Only a `[1m]`-suffixed submission (`astra[1m]`, or picking
-    // the `[1M]` picker row) moves the client-side denominator. The provider
-    // strips one trailing `[1m]` before the request leaves llmux, so bare and
-    // suffixed aliases reach the codex backend as the same upstream slug
-    // (`gpt-6.2-astra` / `gpt-6-astra`) — the split is a client-side context
-    // denominator, not two upstream models.
+    // id, and an id it does not know (a bare `astra` / `gpt-6`) gets its
+    // unknown-id assumption (200k before Claude Code 2.1.323, 1M since). On
+    // an older client only a `[1m]`-suffixed submission (`astra[1m]`, or
+    // picking the `[1M]` picker row) moves the client-side denominator. The
+    // provider strips one trailing `[1m]` before the request leaves llmux, so
+    // bare and suffixed aliases reach the codex backend as the same upstream
+    // slug (`gpt-6.3-astra` / `gpt-6-astra`) — the split is a client-side
+    // context denominator, not two upstream models.
     //
     // The `[1m]` rows mirror the claude convention: a client-side
     // context-denominator opt-in that the provider strips before the request
@@ -763,24 +774,59 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
     // with no upper bound found; terra rides the family figure. The base rows
     // keep the openai/codex catalog's `context_window` (272,000 on most rows,
     // re-read 2026-10-08; 500,000 where models.json says so), client
-    // metadata rather than a measured backend limit; legacy Claude base rows
-    // keep 200,000 next to their `[1m]` twins. No `gpt-5.6-luna[1m]` (luna still 404s upstream). For the sol/terra/luna rows aliases stay
+    // metadata rather than a measured backend limit (the Claude base rows
+    // advertise 1,000,000 like their `[1m]` twins since 2026-12-13, see
+    // [`CLAUDE_MODELS`]). No `gpt-5.6-luna[1m]` (luna still 404s upstream).
+    // For the sol/terra/luna rows aliases stay
     // on the base row — a suffix is an explicit opt-in, never something an
     // alias silently picks; astra is the exception noted above.
     // The astra `[1m]` rows ride OpenAI's published 1,050,000 window; unlike
-    // the 5.6 rows they have NOT been probed through the daemon.
+    // the 5.6 rows they have NOT been probed through the daemon. The Codex
+    // models page caps `model_context_window` at 872,000 in Codex ("The
+    // setting supports up to 872,000 tokens for either model" — 6.3 Astra
+    // and 6.2 Sol, read 2026-12-13; it said "up to 1 million tokens" for the
+    // 6.2 pair on 2026-12-08); the twins keep the API's 1,050,000 as
+    // 1_000_000.
     //
+    // Generation 6.3 (openai/codex models.json @ 219674a394f6, "Add GPT-6.3
+    // Astra to the Codex model catalogs", committed 2026-12-11, fetched
+    // 2026-12-13; released 2026-12-11, minimal client 0.177.0, low..ultra
+    // plus `persistent` (not modelled, #349), default low, priority 1 — the
+    // new bundled Codex default; ChatGPT sign-in rolls out in stages to
+    // Plus / Pro / Business / Enterprise / Edu). It ships ONLY Astra, so
+    // `astra` MOVED here from `gpt-6.2-astra[1m]` on 2026-12-13 and the bare
+    // `gpt-6.3` generation id sits beside it on the twin (the `gpt-6` /
+    // `gpt-6-astra[1m]` arrangement). `sol`, `terra` and `luna` have no 6.3
+    // tier and stay put. models.json gives context_window 272000
+    // (max_context_window 872000): the base row carries 272000, the twin
+    // OpenAI's published 1,050,000 as 1_000_000. Not probed through the
+    // daemon (sweep 2026-12-13).
+    entries.push(codex_entry(
+        "gpt-6.3-astra[1m]",
+        "GPT-6.3-Astra [1M]",
+        CODEX_EFFORTS_FULL,
+        Some(1_000_000),
+        vec!["astra".into(), "gpt-6.3".into()],
+    ));
+    entries.push(codex_entry(
+        "gpt-6.3-astra",
+        "GPT-6.3-Astra",
+        CODEX_EFFORTS_FULL,
+        Some(272_000),
+        Vec::new(),
+    ));
     // Generation 6.2 (openai/codex models.json @ 6c0cee502d21, "Add GPT-6.2
     // Sol and Astra", committed 2026-11-17, fetched 2026-11-18; both released
     // 2026-11-17, minimal client 0.166.0, low..ultra, default low). Sol is
-    // catalog priority 1, astra priority 2. `sol` MOVED here from
-    // `gpt-6.1-sol` and `astra` from `gpt-6-astra[1m]` on 2026-11-18 — the
-    // family aliases float to the newest generation of the variant; the bare
-    // `gpt-6.2` generation id resolves to its flagship, sol. Generation 6.2
-    // has no terra or luna tier, so `terra` / `luna` stay put. models.json
-    // gives context_window 500000 for sol and 272000 for astra (both
-    // max_context_window 872000); the Codex models page says both reach 1M
-    // through `model_context_window`. Base rows carry the models.json figure,
+    // catalog priority 1, astra priority 2 (2 and 3 since 219674a). `sol`
+    // MOVED here from `gpt-6.1-sol` and `astra` from `gpt-6-astra[1m]` on
+    // 2026-11-18 (`astra` moved on to `gpt-6.3-astra[1m]` on 2026-12-13) —
+    // the family aliases float to the newest generation of the variant; the
+    // bare `gpt-6.2` generation id resolves to its flagship, sol. Generation
+    // 6.2 has no terra or luna tier, so `terra` / `luna` stay put.
+    // models.json gives context_window 500000 for sol and 272000 for astra
+    // (both max_context_window 872000); the Codex models page caps
+    // `model_context_window` at 872,000 (see above). Base rows carry the models.json figure,
     // twins OpenAI's published 1,050,000 as 1_000_000. Before these rows the
     // ids were not passthrough slugs: a 2026-11-18 probe through the daemon
     // asked for `gpt-6.2-sol` and was served by the pin, `gpt-6-astra`.
@@ -803,7 +849,8 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
         "GPT-6.2-Astra [1M]",
         CODEX_EFFORTS_FULL,
         Some(1_000_000),
-        vec!["astra".into()],
+        // `astra` moved to gpt-6.3-astra[1m] (2026-12-13).
+        Vec::new(),
     ));
     entries.push(codex_entry(
         "gpt-6.2-astra",
@@ -863,8 +910,9 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
         "GPT-6-Astra [1M]",
         CODEX_EFFORTS_FULL,
         Some(1_000_000),
-        // `astra` moved to gpt-6.2-astra[1m] (2026-11-18); the bare gpt-6
-        // generation id still names this flagship.
+        // `astra` moved to gpt-6.2-astra[1m] (2026-11-18), then to
+        // gpt-6.3-astra[1m] (2026-12-13); the bare gpt-6 generation id still
+        // names this flagship.
         vec!["gpt-6".into()],
     ));
     entries.push(codex_entry(
@@ -1125,7 +1173,9 @@ mod tests {
         // 52 after the gpt-5.5 row was retired (2026-11-19, #309); 58 after
         // the Gemini 4 Neon / Carbon / Hydrogen pairs landed (2026-11-21); 64
         // after the eight Gemini 4 rows became fourteen level-id rows the same
-        // day (owner instruction: the effort choice is the model id).
+        // day (owner instruction: the effort choice is the model id); still 64
+        // after the gpt-6.3-astra pair landed (+2) and `or-dots-3-note` /
+        // `or-north-mini-code` were retired (-2) on 2026-12-13.
         let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
         assert_eq!(entries.len(), 64);
         let claude_ids: Vec<&str> = entries
@@ -1510,25 +1560,44 @@ mod tests {
             find(&entries, "claude-opus-5-5[1m]").max_context,
             Some(1_000_000)
         );
-        assert_eq!(find(&entries, "claude-opus-5-5").max_context, Some(200_000));
         assert_eq!(
             find(&entries, "claude-opus-5[1m]").max_context,
             Some(1_000_000)
         );
-        assert_eq!(find(&entries, "claude-opus-5").max_context, Some(200_000));
         assert_eq!(
             find(&entries, "claude-sonnet-5[1m]").max_context,
             Some(1_000_000)
         );
-        assert_eq!(find(&entries, "claude-sonnet-5").max_context, Some(200_000));
         assert_eq!(
             find(&entries, "claude-sonnet-5-5[1m]").max_context,
             Some(1_000_000)
         );
-        assert_eq!(
-            find(&entries, "claude-sonnet-5-5").max_context,
-            Some(200_000)
+        // The four bare Opus / Sonnet rows advertise 1M since 2026-12-13
+        // (were 200000, measured on Claude Code 2.1.283): Anthropic publishes
+        // 1M for all four, and Claude Code 2.1.285+ behind a custom
+        // ANTHROPIC_BASE_URL runs them at 1M with no `[1m]` variant. The rows
+        // and their display names stay; only Opus 4.6 is `[1m]`-only.
+        for bare in [
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+        ] {
+            let e = find(&entries, bare);
+            assert_eq!(e.max_context, Some(1_000_000), "{bare}");
+            assert!(e.aliases.is_empty(), "{bare} carries no alias");
+        }
+        assert_eq!(find(&entries, "claude-opus-5-5").name, "Claude Opus 5.5");
+        assert_eq!(find(&entries, "claude-sonnet-5").name, "Claude Sonnet 5");
+        assert!(
+            entries.iter().all(|e| e.id != "claude-opus-4-6"),
+            "Opus 4.6 reaches 1M only through the suffix: no bare row"
         );
+        // Every claude row now advertises 1M.
+        assert!(entries
+            .iter()
+            .filter(|e| e.group == "claude")
+            .all(|e| e.max_context == Some(1_000_000)));
     }
 
     /// Opus 4.6 has no `xhigh` level: the Claude Code 2.1.327 binary gives
@@ -1992,7 +2061,7 @@ mod tests {
             find(&entries, "gpt-6.1-terra").aliases,
             vec!["terra".to_string()]
         );
-        for alias in ["sol", "terra", "luna", "gpt-6.1", "gpt-6.2"] {
+        for alias in ["sol", "terra", "luna", "gpt-6.1", "gpt-6.2", "gpt-6.3"] {
             let owners: Vec<&str> = entries
                 .iter()
                 .filter(|e| e.aliases.iter().any(|a| a == alias))
@@ -2036,7 +2105,7 @@ mod tests {
             .map(|e| e.id.as_ref())
             .collect();
         assert_eq!(
-            &codex_ids[4..8],
+            &codex_ids[6..10],
             &[
                 "gpt-6.1-sol[1m]",
                 "gpt-6.1-sol",
@@ -2044,8 +2113,9 @@ mod tests {
                 "gpt-6.1-terra"
             ]
         );
-        // 19 since the gpt-5.5 row left (2026-11-19, #309).
-        assert_eq!(codex_ids.len(), 19);
+        // 19 since the gpt-5.5 row left (2026-11-19, #309); 21 since the
+        // gpt-6.3-astra pair landed (2026-12-13).
+        assert_eq!(codex_ids.len(), 21);
         // Every codex alias has exactly one owner.
         let mut aliases: Vec<&str> = entries
             .iter()
@@ -2066,7 +2136,8 @@ mod tests {
         // both). Base rows carry those figures, the `[1m]` twins OpenAI's
         // published 1,050,000 as 1_000_000. `sol` moved here from
         // gpt-6.1-sol and `astra` from gpt-6-astra[1m]; the new bare
-        // `gpt-6.2` generation id names the flagship, sol.
+        // `gpt-6.2` generation id names the flagship, sol. `astra` moved on
+        // to gpt-6.3-astra[1m] on 2026-12-13; sol stays (6.3 has no sol).
         let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
         for (id, name, ctx, aliases) in [
             (
@@ -2077,12 +2148,7 @@ mod tests {
             ),
             ("gpt-6.2-sol[1m]", "GPT-6.2-Sol [1M]", 1_000_000, vec![]),
             ("gpt-6.2-astra", "GPT-6.2-Astra", 272_000, vec![]),
-            (
-                "gpt-6.2-astra[1m]",
-                "GPT-6.2-Astra [1M]",
-                1_000_000,
-                vec!["astra"],
-            ),
+            ("gpt-6.2-astra[1m]", "GPT-6.2-Astra [1M]", 1_000_000, vec![]),
         ] {
             let e = find(&entries, id);
             assert_eq!(e.name, name, "{id}");
@@ -2091,7 +2157,7 @@ mod tests {
             assert_eq!(e.group, "codex", "{id}");
             assert_eq!(e.aliases, aliases, "{id}");
         }
-        // The newest generation is listed first, sol pair then astra pair,
+        // Generation 6.2 follows the 6.3 pair, sol pair then astra pair,
         // twin first in each.
         let codex_ids: Vec<&str> = entries
             .iter()
@@ -2099,7 +2165,7 @@ mod tests {
             .map(|e| e.id.as_ref())
             .collect();
         assert_eq!(
-            &codex_ids[..4],
+            &codex_ids[2..6],
             &[
                 "gpt-6.2-sol[1m]",
                 "gpt-6.2-sol",
@@ -2112,7 +2178,7 @@ mod tests {
         // generation ids keep naming their own generation's flagship).
         for (alias, owner) in [
             ("sol", "gpt-6.2-sol"),
-            ("astra", "gpt-6.2-astra[1m]"),
+            ("astra", "gpt-6.3-astra[1m]"),
             ("gpt-6.2", "gpt-6.2-sol"),
             ("gpt-6.1", "gpt-6.1-sol"),
             ("gpt-6", "gpt-6-astra[1m]"),
@@ -2129,6 +2195,65 @@ mod tests {
     }
 
     #[test]
+    fn gpt_6_3_astra_owns_astra_and_its_generation_id() {
+        // openai/codex models.json @ 219674a ("Add GPT-6.3 Astra to the Codex
+        // model catalogs", 2026-12-11; fetched 2026-12-13): context_window
+        // 272000 (max_context_window 872000), low..ultra (+ `persistent`,
+        // not modelled, #349), priority 1. The base row carries 272000, the
+        // `[1m]` twin OpenAI's published 1,050,000 as 1_000_000. Generation
+        // 6.3 ships only Astra, so `astra` moved here from gpt-6.2-astra[1m]
+        // and the bare `gpt-6.3` sits beside it on the twin — the astra
+        // arrangement `gpt-6` follows on gpt-6-astra[1m].
+        let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        for (id, name, ctx, aliases) in [
+            (
+                "gpt-6.3-astra[1m]",
+                "GPT-6.3-Astra [1M]",
+                1_000_000,
+                vec!["astra", "gpt-6.3"],
+            ),
+            ("gpt-6.3-astra", "GPT-6.3-Astra", 272_000, vec![]),
+        ] {
+            let e = find(&entries, id);
+            assert_eq!(e.name, name, "{id}");
+            assert_eq!(e.max_context, Some(ctx), "{id}");
+            assert_eq!(e.efforts, CODEX_EFFORTS_FULL, "{id}");
+            assert_eq!(e.group, "codex", "{id}");
+            assert_eq!(e.aliases, aliases, "{id}");
+        }
+        // The newest generation (models.json priority 1) leads the codex
+        // block, twin first.
+        let codex_ids: Vec<&str> = entries
+            .iter()
+            .filter(|e| e.group == "codex")
+            .map(|e| e.id.as_ref())
+            .collect();
+        assert_eq!(&codex_ids[..2], &["gpt-6.3-astra[1m]", "gpt-6.3-astra"]);
+        // `astra` and `gpt-6.3` have one owner each; sol, terra, luna and the
+        // other generation ids stay put (6.3 has no sol / terra / luna tier).
+        for (alias, owner) in [
+            ("astra", "gpt-6.3-astra[1m]"),
+            ("gpt-6.3", "gpt-6.3-astra[1m]"),
+            ("sol", "gpt-6.2-sol"),
+            ("gpt-6.2", "gpt-6.2-sol"),
+            ("terra", "gpt-6.1-terra"),
+            ("luna", "gpt-6-luna"),
+            ("gpt-6", "gpt-6-astra[1m]"),
+        ] {
+            let owners: Vec<&str> = entries
+                .iter()
+                .filter(|e| e.aliases.iter().any(|a| a == alias))
+                .map(|e| e.id.as_ref())
+                .collect();
+            assert_eq!(owners, vec![owner], "alias {alias:?}");
+        }
+        // No 6.3 tier other than astra is invented.
+        for absent in ["gpt-6.3-sol", "gpt-6.3-terra", "gpt-6.3-luna", "gpt-6.3"] {
+            assert!(entries.iter().all(|e| e.id != absent), "{absent}");
+        }
+    }
+
+    #[test]
     fn gpt_6_astra_aliases_context_and_effort_count() {
         // Astra alias ownership contract (fix-astra-alias-1m): unlike the
         // sol/terra/luna pattern where the base row owns the bare variant
@@ -2138,12 +2263,13 @@ mod tests {
         // Code still gives a BARE `astra` its 200k assumption (it sizes off
         // the submitted id), so the client-side 1M denominator needs
         // `astra[1m]` or the `[1M]` picker row. `astra` moved to
-        // gpt-6.2-astra[1m] on 2026-11-18; the bare generation id `gpt-6`
-        // stays on gpt-6-astra[1m]. The base rows keep their openai/codex
+        // gpt-6.2-astra[1m] on 2026-11-18 and to gpt-6.3-astra[1m] on
+        // 2026-12-13; the bare generation ids `gpt-6` / `gpt-6.3` sit on
+        // their own generation's twin. The base rows keep their openai/codex
         // catalog window (272_000) and advertise NO aliases; six efforts on
         // every row.
         let entries = catalog("grok-4.6", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
-        for base in ["gpt-6-astra", "gpt-6.2-astra"] {
+        for base in ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.3-astra"] {
             let astra = find(&entries, base);
             assert!(
                 astra.aliases.is_empty(),
@@ -2168,14 +2294,22 @@ mod tests {
             "gpt-6-astra[1m] keeps only the gpt-6 generation alias"
         );
         assert_eq!(
-            find(&entries, "gpt-6.2-astra[1m]").aliases,
-            vec!["astra".to_string()],
-            "gpt-6.2-astra[1m] owns the astra alias"
+            find(&entries, "gpt-6.3-astra[1m]").aliases,
+            vec!["astra".to_string(), "gpt-6.3".to_string()],
+            "gpt-6.3-astra[1m] owns the astra alias and its generation id"
+        );
+        assert!(
+            find(&entries, "gpt-6.2-astra[1m]").aliases.is_empty(),
+            "gpt-6.2-astra[1m] gave astra up on 2026-12-13"
         );
         // Catalog-wide uniqueness: without this scan, the base-row emptiness
         // above would still pass if some unrelated row silently grabbed the
         // same alias.
-        for (alias, owner) in [("astra", "gpt-6.2-astra[1m]"), ("gpt-6", "gpt-6-astra[1m]")] {
+        for (alias, owner) in [
+            ("astra", "gpt-6.3-astra[1m]"),
+            ("gpt-6.3", "gpt-6.3-astra[1m]"),
+            ("gpt-6", "gpt-6-astra[1m]"),
+        ] {
             let owners: Vec<&str> = entries
                 .iter()
                 .filter(|e| e.aliases.iter().any(|a| a == alias))
@@ -2244,12 +2378,17 @@ mod tests {
     fn openrouter_dead_rows_are_retired_and_or_lands_on_nemotron_ultra() {
         // #243: 0 endpoints on 2026-11-10, absent from `GET /api/v1/models`
         // on 2026-11-18 — retired from the curated set and its resolver.
+        // `or-dots-3-note` and `or-north-mini-code` followed on 2026-12-13
+        // (not listed, 0 endpoints; dots was gone before its 2026-12-31
+        // expiration date).
         let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
         for (gone, slug) in [
             ("or-ox-alpha", "stealth/ox-alpha"),
             ("or-glm-5.2", "z-ai/glm-5.2:free"),
             ("or-laguna-s-2.1", "poolside/laguna-s-2.1:free"),
             ("or-gpt-oss-20b", "openai/gpt-oss-20b:free"),
+            ("or-dots-3-note", "dots-studio/dots-3-note-preview:free"),
+            ("or-north-mini-code", "cohere/north-mini-code:free"),
         ] {
             assert!(
                 !entries.iter().any(|e| e.id == gone),
@@ -2260,6 +2399,17 @@ mod tests {
                 OPENROUTER_MODELS.iter().all(|&(_, s, ..)| s != slug),
                 "{slug} must not be curated"
             );
+            // A persisted pin naming it, in either spelling, is healed at
+            // config load, and its recorded usage keeps the $0 price.
+            assert!(is_retired_openrouter_pin(gone), "{gone}");
+            assert!(is_retired_openrouter_pin(slug), "{slug}");
+            assert!(RETIRED_OPENROUTER_SLUGS.contains(&slug), "{slug}");
+        }
+        // The two lists stay index-aligned (id i retires slug i).
+        assert_eq!(RETIRED_OPENROUTER_IDS.len(), RETIRED_OPENROUTER_SLUGS.len());
+        // Live rows are not retired.
+        for (_, live, ..) in OPENROUTER_MODELS {
+            assert!(!is_retired_openrouter_pin(live), "{live}");
         }
         let or_ids: Vec<&str> = entries
             .iter()
@@ -2272,8 +2422,6 @@ mod tests {
                 "or-free",
                 "or-nemotron-3-ultra",
                 "or-nemotron-3.5-lightning",
-                "or-dots-3-note",
-                "or-north-mini-code",
                 "or-gemma-4-31b",
             ]
         );

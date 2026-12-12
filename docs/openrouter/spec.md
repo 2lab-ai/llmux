@@ -86,7 +86,12 @@ Update 2026-11-18 ([#243](https://github.com/2lab-ai/llmux/issues/243)): `stealt
 `z-ai/glm-5.2:free`, `poolside/laguna-s-2.1:free` and `openai/gpt-oss-20b:free` had 0
 endpoints from 2026-11-10 and were gone from `GET /api/v1/models` on 2026-11-18, so their
 rows (`or-ox-alpha`, `or-glm-5.2`, `or-laguna-s-2.1`, `or-gpt-oss-20b`) were retired. The
-default pin moved to `nvidia/nemotron-3-ultra-550b-a55b:free` (`or-nemotron-3-ultra`). The
+default pin moved to `nvidia/nemotron-3-ultra-550b-a55b:free` (`or-nemotron-3-ultra`).
+
+Update 2026-12-13: `dots-studio/dots-3-note-preview:free` (before its 2026-12-31
+`expiration_date`) and `cohere/north-mini-code:free` were not listed in `GET /api/v1/models`
+and had 0 endpoints, so `or-dots-3-note` and `or-north-mini-code` were retired the same way
+(config-load migration of a persisted pin, $0 price kept for history). The
 current curated set is in [models.md](../models.md#alias-semantics).
 
 ## Requirements → design

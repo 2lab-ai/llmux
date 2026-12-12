@@ -516,6 +516,9 @@ mod tests {
         assert_eq!(upstream_model("or-glm-5.2"), "glm-5.2");
         assert_eq!(upstream_model("or-laguna-s-2.1"), "laguna-s-2.1");
         assert_eq!(upstream_model("or-gpt-oss-20b"), "gpt-oss-20b");
+        // Same for the two retired on 2026-12-13 (not listed, 0 endpoints).
+        assert_eq!(upstream_model("or-dots-3-note"), "dots-3-note");
+        assert_eq!(upstream_model("or-north-mini-code"), "north-mini-code");
     }
 
     /// The escape hatch for the ~400 non-curated models: anything with a `/`
