@@ -93,8 +93,9 @@ fn model_picker_settings(models: &[CatalogRow]) -> Option<String> {
 /// These four vars are the ONLY mechanism that changes what a bare NATIVE
 /// alias means. They do not generalize: for an id Claude Code does not know
 /// (`astra`, `grok`, `or-…`) there is no such var, the id is submitted
-/// verbatim, and the client applies its 200k assumption unless the SUBMITTED
-/// id ends in `[1m]` — catalog alias ownership decides the upstream slug, not
+/// verbatim, and the client applied its 200k assumption (before Claude Code
+/// 2.1.323, which assumes 1M for an unknown id) unless the SUBMITTED id ends
+/// in `[1m]` — catalog alias ownership decides the upstream slug, not
 /// the client's window.
 const ALIAS_ENV: &[(&str, &str)] = &[
     ("opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"),
@@ -500,7 +501,8 @@ mod tests {
 
     /// The whole point of the export: each Claude Code family var gets the
     /// catalog's OWN id for that alias — the `[1m]` row where one exists, so
-    /// `/model opus` stops resolving to the client's 200k `claude-opus-5-5`.
+    /// `/model opus` stops resolving to the bare `claude-opus-5-5` (200k on
+    /// Claude Code before 2.1.285; 1M since, behind `ANTHROPIC_BASE_URL`).
     /// Order follows `ALIAS_ENV`, not catalog order.
     #[test]
     fn alias_env_exports_the_catalog_alias_owners() {
@@ -559,7 +561,7 @@ mod tests {
     /// document must parse into [`CatalogRow`] *with its aliases* and yield all
     /// four exports. This is what fails if a future re-curation moves an alias
     /// off a `[1m]` row (or drops one), which would silently restore Claude
-    /// Code's 200k denominator.
+    /// Code's 200k denominator on clients older than 2.1.285.
     #[test]
     fn alias_env_covers_every_family_of_the_real_catalog() {
         let entries = crate::catalog::catalog(

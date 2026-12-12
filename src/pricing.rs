@@ -2818,7 +2818,8 @@ mod tests {
         // (30m) / $12.50 write (12h) / $30.00 out, long $10 / $1.00 / $12.50
         // / $25 / $45, Fast 2x (read 2026-12-13; Wayback 2026-12-01 11:11
         // UTC shows "$5 • $30"). No effective time is published, so the
-        // change is at the UTC day boundary; earlier days keep the promo.
+        // change is at the UTC day boundary; earlier days keep the promo (and so do
+        // requests a pre-sweep daemon recorded without the dated class).
         let cost_on = |model: &str, day: RateDay, t: TokenCounts| {
             let class = PriceClass::STANDARD.resolve("codex", model, &t, false, day);
             class_cost("codex", model, class, &t, &empty()).expect("priced")

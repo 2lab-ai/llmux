@@ -296,8 +296,9 @@ xAI `>= 200,000`, Claude Haiku 5.5 `> 100,000` prompt tokens; see
 `long_context` rates apply to the requests the model's built-in boundary
 classifies as long, and never on a model with no built-in boundary. A
 `threshold` (or any other unknown key) inside a tier object is rejected when
-the config loads. Built-in dated rate changes (Gemini 4 Argon from
-2026-12-01, Gemini 3.8 Flash from 2027-01-01) do not apply to an entry: it
+the config loads. Built-in dated rate changes (Gemini 4 Argon and Carbon
+and `gpt-5.6-sol` from 2026-12-01, Gemini 3.8 Flash from 2027-01-01, Gemini 4
+cache writes from 2027-01-12) do not apply to an entry: it
 prices every day at its own rates. Each request's class is recorded with it,
 so changing an entry reprices history consistently: aggregates still equal
 the sum of their requests.
