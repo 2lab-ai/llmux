@@ -188,3 +188,45 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
   unpaused (the old `remove_account` left pause entries behind; the old TUI `R` reload re-added
   accounts without re-applying pauses — both fixed in #347). The owner chose to handle it by hand;
   by 2026-12-14 the shared pool serves again.
+
+## R4 — closed 2026-12-14
+
+- measured 2✅ 0🟡 0🔴 1🚪 0⚫ · result: a key holder sees its own pools — llmux#353 merged (`a0a47e3571c2`), preview `preview-2026-12-14-0745-a0a47e3571c2`, owner's local daemon on it (`llmux me` live; keyless 403; `no-store` on control-plane answers; a default key's view on a scratch daemon carried no `@` and no account name); soma-work#1659 merged (`b7d0014a99db`), not deployed (deploy.yml runs on deploy/dev|prod). Shared host: the owner chose "Neither for now" for its llmux restart and soma-work deploy · closed rows: W12, W13, W14 · PRs #353, soma-work#1659
+
+### Closed rows
+
+| ID | Source | Universe Item | Observable Acceptance | AS-IS Evidence | Status | Gap | Dispatch | Verification Evidence | Last Measured |
+|---|---|---|---|---|---|---|---|---|---|
+| W12 | ssot 1 | `GET /llmux/me` + `llmux me` | a key holder reads its own pools, masked | trace T4 | ✅ | — | opus-coder | trinity R2 unanimous; review-of-legends findings fixed; CI 8/8; live on the owner's daemon + scratch | 2026-12-14 |
+| W13 | ssot 1 | soma-work "내 구독 풀" | the auth card (own DM only) and key DM show the view | trace T5 | ✅ | — | opus-coder | GPT + Opus APPROVE; CI 5/5; merged | 2026-12-14 |
+| W14 | research | stale `paused_accounts` names | — | — | 🚪 | owner handles by hand (2026-12-12) | owner | — | 2026-12-14 |
+
+### Round section (as it was in loop.md)
+
+## R4 — the key holder sees their pools (ssot 1: "각각의 키 … 논리적 구조와 물리적 구조를 이해할수 있고")
+
+| ID | Work unit | Status | Gate / note |
+|---|---|---|---|
+| W12 | `GET /llmux/me` (trace T4) + `llmux me` CLI | 🟡 | widens what a non-admin key reads → PR is merged by the owner after review |
+| W13 | soma-work: the `auth` card and the `key` DM show "my pools" from `/llmux/me` (trace T5) | 🟡 | depends-on W12 contract; soma-work repo |
+| W14 | Stale `paused_accounts` names on both daemons | 🚪 | owner handles by hand (2026-12-12 answer "Leave paused, I'll handle it") |
+
+## R4 progress
+
+- 2026-12-14 W12 built: `just check` exit 0, 2427 passed (+14); islands core 66. Gate change =
+  `client_auth` admits exactly `GET /llmux/me` for a live non-admin key; keyless → 403; every other
+  `/llmux/*` path keeps the admin gate (e2e `me_refuses_keyless_and_dead_keys_and_opens_nothing_else`).
+  A default key's view carries no account name or `@` (e2e). Deviations: trace rev 10.
+- 2026-12-14 W12 review: trinity R1 grok APPROVE, fable APPROVE, gpt REJECT (last_served read a pool
+  the key no longer walks); all MUST-FIX and SHOULD fixed (3 tests red first; gate 2430 passed);
+  R2 unanimous APPROVE, no blockers. Trace rev 11.
+- 2026-12-14 W12 PR 2lab-ai/llmux#353 open, CI 8/8 green; left for the owner to merge.
+- 2026-12-14 W13 merged: 2lab-ai/soma-work#1659 (`b7d0014a99db`). Review GPT + Opus APPROVE, no
+  blockers; SHOULDs fixed (null pool label, ephemeral pin, DM cap, 2 s timeout). CI 5/5 green
+  (quality-gates full suite, lean-verify, sanitize, two required reviews). Merging does not deploy;
+  until a daemon runs #353 the card shows the "not supported" line. Trace rev 12.
+
+- 2026-12-14 #353 review-of-legends (required check) found P1s — the CLI followed redirects with
+  `x-api-key`; control-plane answers lacked `no-store`; the TUI reload read the config before taking
+  the write lock — plus P2/P3s. All fixed or refuted in commits e955521 and 9100f2c (gate 2446 passed);
+  the owner asked for the merge ("You merge it").
