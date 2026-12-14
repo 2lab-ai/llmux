@@ -9075,9 +9075,20 @@ async fn me_shows_a_default_key_its_own_pools_without_account_names() {
     )
     .await;
 
-    let response = get_me(&proxy, Some(&z_secret)).await;
-    assert_eq!(response.status(), 200);
-    let text = response.text().await.expect("body");
+    // The plan comes from the daemon's first profile read (the mock answers
+    // Max x20 with an email in it): wait for it, so the byte checks below
+    // cover the plan too.
+    let mut text = String::new();
+    for _ in 0..300 {
+        let response = get_me(&proxy, Some(&z_secret)).await;
+        assert_eq!(response.status(), 200);
+        text = response.text().await.expect("body");
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("json");
+        if doc["order"][0]["members"][0]["plan"] == "max20" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let doc: serde_json::Value = serde_json::from_str(&text).expect("json");
     assert_eq!(doc["key"], serde_json::json!({ "id": z, "name": "zed" }));
     let order = doc["order"].as_array().expect("order");
@@ -9124,6 +9135,7 @@ async fn me_shows_a_default_key_its_own_pools_without_account_names() {
         assert!(member.get(field).is_some(), "{field}: {member}");
     }
     assert_eq!(member["group"], "claude");
+    assert_eq!(member["plan"], "max20", "{text}");
     assert!(member["current"].is_boolean(), "{member}");
     assert_eq!(doc["last_served"], serde_json::Value::Null);
     // Nothing that names an account, and nothing of the other key.

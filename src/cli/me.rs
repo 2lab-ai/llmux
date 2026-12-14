@@ -91,8 +91,8 @@ fn refusal(status: u16, detail: &str, has_key: bool, remote: bool) -> String {
 
 /// The human-readable view (pure over the document and an explicit `now`):
 /// the key, each pool in walk order with its subscriptions — `►` on the one
-/// its lane is using, then label, state, weekly use, time to reset and the
-/// loan's end — and the last-served line.
+/// its lane is using, then label, state, plan, weekly use, time to reset and
+/// the loan's end — and the last-served line.
 pub(super) fn render(doc: &serde_json::Value, now: SystemTime) -> String {
     let mut out = String::new();
     let name = doc["key"]["name"].as_str().unwrap_or("?");
@@ -136,7 +136,8 @@ pub(super) fn render(doc: &serde_json::Value, now: SystemTime) -> String {
             let label = member["label"].as_str().unwrap_or("?");
             let state = member["state"].as_str().unwrap_or("?");
             let mut line = format!("     {marker} {label:<label_w$}  {state:<state_w$}");
-            for part in [used(member), reset_in(member, now), until(member)]
+            let plan = member["plan"].as_str().map(str::to_string);
+            for part in [plan, used(member), reset_in(member, now), until(member)]
                 .into_iter()
                 .flatten()
             {
@@ -186,7 +187,13 @@ fn last_served(served: &serde_json::Value) -> String {
     if let Some(group) = served["group"].as_str() {
         parts.push(group.to_string());
     }
-    parts.push(served["pool_label"].as_str().unwrap_or("?").to_string());
+    // No pool label: served from a pool the key no longer walks, which the
+    // daemon does not describe any more.
+    let Some(pool) = served["pool_label"].as_str() else {
+        parts.push("a pool your key no longer walks".to_string());
+        return format!("last served: {}", parts.join(" · "));
+    };
+    parts.push(pool.to_string());
     parts.push(
         served["member"]
             .as_str()
@@ -248,12 +255,14 @@ mod tests {
                 "key: Z (k-1a2b3c4d)",
                 "pools, in the order your requests try them:",
                 "  1. Z  (mode: default)",
-                &format!("     ► claude #1  active        used 42%  reset in 2d3h  until {until}"),
+                &format!(
+                    "     ► claude #1  active        max20  used 42%  reset in 2d3h  until {until}"
+                ),
                 "       claude #2  login failed",
                 "  2. lent  (mode: round-robin)",
                 "       no subscriptions",
                 "  3. global  (mode: default)",
-                "       codex #1   ready         used 0%  reset in 10m00s",
+                "       codex #1   ready         pro  used 0%  reset in 10m00s",
                 &format!("last served: {served} · claude · Z · claude #1"),
             ],
             "{out}"
@@ -283,6 +292,15 @@ mod tests {
         assert!(
             out.trim_end()
                 .ends_with("global · a subscription no longer in that pool"),
+            "{out}"
+        );
+        doc["last_served"] = serde_json::json!({
+            "at": 1_800_000_000u64, "group": "claude", "pool_label": null, "member": null,
+        });
+        let out = render(&doc, now);
+        assert!(
+            out.trim_end()
+                .ends_with("· claude · a pool your key no longer walks"),
             "{out}"
         );
     }

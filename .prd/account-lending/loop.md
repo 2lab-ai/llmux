@@ -26,7 +26,10 @@ Status: R4 — the key holder's own view. R0–R3 closed, see loop.done.md (firs
   `client_auth` admits exactly `GET /llmux/me` for a live non-admin key; keyless → 403; every other
   `/llmux/*` path keeps the admin gate (e2e `me_refuses_keyless_and_dead_keys_and_opens_nothing_else`).
   A default key's view carries no account name or `@` (e2e). Deviations: trace rev 10.
+- 2026-12-14 W12 review: trinity R1 grok APPROVE, fable APPROVE, gpt REJECT (last_served read a pool
+  the key no longer walks); all MUST-FIX and SHOULD fixed (3 tests red first; gate 2430 passed);
+  R2 unanimous APPROVE, no blockers. Trace rev 11.
 
 ## Next
 
-- W12 review → PR (owner merges: widens what a non-admin key reads) → W13 in soma-work.
+- W12 PR (owner merges: widens what a non-admin key reads) → release → W13 in soma-work.

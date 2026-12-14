@@ -861,12 +861,12 @@ $ llmux me
 key: Z (k-1a2b3c4d)
 pools, in the order your requests try them:
   1. Z  (mode: default)
-     ► claude #1  active        used 42%  reset in 2d3h  until 12/11 09:00
+     ► claude #1  active        max20  used 42%  reset in 2d3h  until 12/11 09:00
        claude #2  login failed
   2. lent  (mode: round-robin)
        no subscriptions
   3. global  (mode: default)
-       codex #1   ready         used 0%  reset in 10m00s
+       codex #1   ready         pro  used 0%  reset in 10m00s
 last served: 12/14 10:03 · claude · Z · claude #1
 ```
 
@@ -879,13 +879,14 @@ last served: 12/14 10:03 · claude · Z · claude #1
 | `key` | `{id, name}` of the caller; the daemon's `proxy.api_key` is `{"id": "legacy", "name": "legacy"}` |
 | `order[]` | The pools the key walks, in walk order — its own pool (`key:<id>`), its extra pools or the default order, then `shared` — each `{pool, label, mode, members}`. `label` is the pool's label as in `/llmux/status` (`global`, the key's name, the pool's name); `mode` is the mode the pool selects in (its own, else `scheduler.mode`) |
 | `members[]` | The pool's subscriptions, grouped by backend group, config order within a group: `label`, `group`, `plan` (short plan label, `null` when not known), `used` (weekly used fraction 0–1, `null` without a reading, `0` once the window has reset), `resets_at` (epoch seconds, `null` without a reset ahead), `state`, `current` (the subscription its lane is using), `until` (when the loan ends, epoch seconds, or `null`) |
-| `last_served` | The key's most recent request that a subscription served since the daemon started (status below 400) — `{at, group, pool_label, member}`, `at` in epoch seconds — or `null` |
+| `last_served` | The key's most recent request that a subscription served since the daemon started (status below 400) — `{at, group, pool_label, member}`, `at` in epoch seconds — or `null`. For a default key, `pool_label` and `member` are `null` once that pool is no longer in its order |
 
 `state` is `ready`, `active`, `paused` (paused, or held by save mode), `cooling down`, `loan ended`, `login failed`, `spent` (over its weekly ceiling) or `stale` (usage too old to trust).
 
 What each credential sees:
 
-- **A default key:** its own walk order only — no other key's pool, no account name, no email. A subscription reads `<group> #<n>`, `n` its position in that pool's list as shown (`claude #2`). `last_served.member` uses the same label, and is `null` when that subscription has since left the pool.
+- **A default key:** its own walk order only — no other key's pool or name, no account name, no email. A subscription reads `<group> #<n>`, `n` its position in that pool's list as shown (`claude #2`). `last_served.member` uses the same label, and is `null` when that subscription has since left the pool. `plan` is shown only as a known plan word (`max20`, `max5`, `pro`, `team`, `plus`, …), otherwise `null`.
+- **Names the key holder does see:** its own key name and the names of the pools in its order, both chosen by the operator — name pools with that in mind.
 - **An admin key or `proxy.api_key`:** the same view with account names as labels. `proxy.api_key` walks the default order, then `shared`.
 - **No key, or a key the daemon does not know, from the daemon's own machine:** `403` — there is no key to describe. A revoked, suspended or rotated-out key gets `401`.
 - Everything else under `/llmux/` still needs an admin credential. A default key gets `403` on `/llmux/status`, `/llmux/keys`, `POST /llmux/me` and any `/llmux/me/…` path; an admin gets `405` for that `POST` and `404` under `/llmux/me/`.

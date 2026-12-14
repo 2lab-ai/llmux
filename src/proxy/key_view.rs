@@ -6,8 +6,9 @@
 //! Masking: an admin credential reads account names; any other key reads
 //! each subscription as `<group> #<n>`, `n` its 1-based position in that
 //! pool's member list as shown (grouped by backend group, config order within
-//! a group). Nothing else in the view names an account, and the view never
-//! holds another key's pool.
+//! a group). Nothing else in the view names an account. A non-admin key also
+//! reads no other key's name, a plan only as a known plan word, and nothing of
+//! where it was last served once that pool has left its order.
 
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -30,7 +31,8 @@ pub struct ViewInput<'a> {
     pub routing_enabled: bool,
     /// Subscription plans by account name (`AppState::plans`).
     pub plans: &'a HashMap<String, AccountPlan>,
-    /// Client key names by key id — the label of a key's own pool.
+    /// Client key names by key id — the label of a key's own pool. For a
+    /// non-admin caller only its own entry is read.
     pub key_names: &'a HashMap<String, String>,
     pub last_served: Option<&'a LastServed>,
     pub now: SystemTime,
@@ -41,8 +43,22 @@ pub struct ViewInput<'a> {
 /// plan, used, resets_at, state, current, until}]}], last_served: {at, group,
 /// pool_label, member} | null}`. Times are epoch seconds and `used` is the
 /// weekly used fraction (0–1), as in `/llmux/status`.
+///
+/// For a non-admin key: member labels are `<group> #<n>`; `plan` is a known
+/// plan word or null; only the caller's own key name is resolved; and a
+/// `last_served` from a pool no longer in the caller's order keeps `at` and
+/// `group` with `pool_label` and `member` null.
 pub fn me_json(view: &ViewInput<'_>) -> serde_json::Value {
-    let pool_label = |pool: &PoolId| pool.label(|id| view.key_names.get(id).map(String::as_str));
+    let admin = view.tenant.admin;
+    // A non-admin caller's labels can name only itself: another key's pool
+    // (which its order never holds) would read that key's id, not its name.
+    let pool_label = |pool: &PoolId| {
+        pool.label(|id| {
+            (admin || id == view.tenant.id)
+                .then(|| view.key_names.get(id).map(String::as_str))
+                .flatten()
+        })
+    };
     let order: Vec<serde_json::Value> = view
         .order
         .iter()
@@ -64,22 +80,28 @@ pub fn me_json(view: &ViewInput<'_>) -> serde_json::Value {
         .collect();
     let last_served = view.last_served.map(|served| {
         let pool = PoolId(served.pool.clone());
+        // A non-admin key reads nothing of a pool it no longer walks: its
+        // members are no longer its business, and their positions move with
+        // no request of its own.
+        let walked = admin || view.order.contains(&pool);
         // The member by the same rule as the pool rows. A subscription that
         // has since left that pool has no position in it: `null` for a
         // non-admin key, never its name.
-        let member = if view.tenant.admin {
+        let member = if admin {
             Some(served.account.clone())
-        } else {
+        } else if walked {
             members_of(view.snapshot, &pool)
                 .into_iter()
                 .enumerate()
                 .find(|(_, account)| account.id.0 == served.account)
                 .map(|(i, account)| masked_label(account, i + 1))
+        } else {
+            None
         };
         serde_json::json!({
             "at": crate::proxy::server::epoch_secs(served.at),
             "group": served.group,
-            "pool_label": pool_label(&pool),
+            "pool_label": walked.then(|| pool_label(&pool)),
             "member": member,
         })
     });
@@ -133,7 +155,11 @@ fn member_json(
     serde_json::json!({
         "label": label,
         "group": account.group.as_str(),
-        "plan": view.plans.get(&account.id.0).and_then(|plan| plan.label.clone()),
+        "plan": view
+            .plans
+            .get(&account.id.0)
+            .and_then(|plan| plan.label.as_deref())
+            .filter(|label| view.tenant.admin || PLAN_WORDS.contains(label)),
         // Null without a weekly reading; 0 once the window has reset.
         "used": week.map(|w| w.effective_utilization(now)),
         // Null without a reading and once it has passed.
@@ -145,6 +171,26 @@ fn member_json(
         "until": account.lend_until.map(crate::proxy::server::epoch_secs),
     })
 }
+
+/// The plan labels a non-admin key may read: the fixed Claude words
+/// ([`crate::auth::plan::claude_plan_label`]) and the ChatGPT plan words
+/// ([`crate::auth::plan::codex_account_type`]). A Codex label is the token's
+/// plan claim passed through, so any other value reads `null` there.
+const PLAN_WORDS: &[&str] = &[
+    "max20",
+    "max5",
+    "max",
+    "pro",
+    "team",
+    "enterprise",
+    "free",
+    "go",
+    "plus",
+    "promax",
+    "business",
+    "edu",
+    "k12",
+];
 
 /// The member's state in one word, from the selection gate. T4 names six
 /// (`ready`, `active`, `paused`, `cooling down`, `loan ended`,
@@ -285,21 +331,36 @@ mod tests {
         last_served: Option<&LastServed>,
         snapshot: &PoolSnapshot,
     ) -> serde_json::Value {
-        let tenant = tenant(admin);
         let order = [key_pool(), PoolId("lent".into()), PoolId::shared()];
+        view_json_in(admin, last_served, snapshot, &order, None)
+    }
+
+    fn plan(label: &str) -> AccountPlan {
+        AccountPlan {
+            label: Some(label.into()),
+            rate_limit_tier: None,
+            plan_type: None,
+            account_type: None,
+            organization_type: None,
+            plan_name: None,
+            seat_tier: None,
+        }
+    }
+
+    /// [`view_json`] over `order`; `cx_plan` is the plan label of `cx@x`.
+    fn view_json_in(
+        admin: bool,
+        last_served: Option<&LastServed>,
+        snapshot: &PoolSnapshot,
+        order: &[PoolId],
+        cx_plan: Option<&str>,
+    ) -> serde_json::Value {
+        let tenant = tenant(admin);
         let mut plans = HashMap::new();
-        plans.insert(
-            "a@x".to_string(),
-            AccountPlan {
-                label: Some("max20".into()),
-                rate_limit_tier: Some("default_claude_max_20x".into()),
-                plan_type: None,
-                account_type: None,
-                organization_type: None,
-                plan_name: None,
-                seat_tier: None,
-            },
-        );
+        plans.insert("a@x".to_string(), plan("max20"));
+        if let Some(label) = cx_plan {
+            plans.insert("cx@x".to_string(), plan(label));
+        }
         let key_names: HashMap<String, String> = [
             ("k-1".to_string(), "Z".to_string()),
             ("k-2".to_string(), "Other".to_string()),
@@ -308,7 +369,7 @@ mod tests {
         .collect();
         me_json(&ViewInput {
             tenant: &tenant,
-            order: &order,
+            order,
             snapshot,
             params: &params(),
             routing_enabled: true,
@@ -453,6 +514,87 @@ mod tests {
         assert_eq!(members[0]["resets_at"], serde_json::Value::Null);
         assert_eq!(members[2]["used"], 0.0);
         assert_eq!(members[2]["resets_at"], serde_json::Value::Null);
+    }
+
+    /// Review W12-1: `last_served` from a pool the key no longer walks
+    /// names neither the pool nor a member, and later moves in that pool
+    /// never change it. Served by `lent`'s 2nd member; `lent` leaves the
+    /// order; then `lent`'s 1st member moves out (which would make the server
+    /// `claude #1`).
+    #[test]
+    fn last_served_from_a_pool_no_longer_walked_names_neither() {
+        let mut snapshot = snapshot();
+        let move_to = |snapshot: &mut PoolSnapshot, name: &str, pool: PoolId| {
+            if let Some(account) = snapshot.accounts.iter_mut().find(|a| a.id.0 == name) {
+                account.pool = pool;
+            }
+        };
+        move_to(&mut snapshot, "e@x", PoolId("lent".into()));
+        let served = LastServed {
+            pool: "lent".into(),
+            ..served("e@x")
+        };
+        let walked = [key_pool(), PoolId("lent".into()), PoolId::shared()];
+        let doc = view_json_in(false, Some(&served), &snapshot, &walked, None);
+        assert_eq!(doc["last_served"]["pool_label"], "lent");
+        assert_eq!(doc["last_served"]["member"], "claude #2");
+
+        let unlisted = [key_pool(), PoolId::shared()];
+        let before = view_json_in(false, Some(&served), &snapshot, &unlisted, None);
+        let secs = crate::proxy::server::epoch_secs;
+        assert_eq!(
+            before["last_served"],
+            serde_json::json!({
+                "at": secs(now() - Duration::from_secs(30)),
+                "group": "claude",
+                "pool_label": null,
+                "member": null,
+            })
+        );
+        move_to(&mut snapshot, "c@x", PoolId::shared());
+        let after = view_json_in(false, Some(&served), &snapshot, &unlisted, None);
+        assert_eq!(after["last_served"], before["last_served"]);
+        // An admin still reads where it was served, by name.
+        let admin = view_json_in(true, Some(&served), &snapshot, &unlisted, None);
+        assert_eq!(admin["last_served"]["pool_label"], "lent");
+        assert_eq!(admin["last_served"]["member"], "e@x");
+    }
+
+    /// Review W12-2: a non-admin view never names another key, even when its
+    /// order or `last_served` holds that key's pool; an admin view does.
+    #[test]
+    fn a_default_key_never_reads_another_keys_name() {
+        let snapshot = snapshot();
+        let other = PoolId::for_key("k-2");
+        let served = LastServed {
+            pool: other.0.clone(),
+            ..served("d@x")
+        };
+        let order = [key_pool(), other.clone(), PoolId::shared()];
+        let doc = view_json_in(false, Some(&served), &snapshot, &order, None);
+        let text = doc.to_string();
+        assert!(!text.contains("Other"), "{text}");
+        assert_eq!(doc["order"][0]["label"], "Z", "its own name stays");
+        let admin = view_json_in(true, Some(&served), &snapshot, &order, None);
+        assert_eq!(admin["order"][1]["label"], "Other");
+        assert_eq!(admin["last_served"]["pool_label"], "Other");
+    }
+
+    /// Review W12-3: a non-admin key reads `plan` only as a known plan word;
+    /// any other label (a pass-through upstream value) reads null there.
+    /// An admin reads the label as is.
+    #[test]
+    fn a_default_key_reads_only_known_plan_words() {
+        let snapshot = snapshot();
+        let order = [key_pool()];
+        let cx = |doc: &serde_json::Value| doc["order"][0]["members"][2]["plan"].clone();
+        let doc = view_json_in(false, None, &snapshot, &order, Some("promax"));
+        assert_eq!(doc["order"][0]["members"][0]["plan"], "max20");
+        assert_eq!(cx(&doc), "promax");
+        let doc = view_json_in(false, None, &snapshot, &order, Some("acmeworkspace"));
+        assert_eq!(cx(&doc), serde_json::Value::Null);
+        let admin = view_json_in(true, None, &snapshot, &order, Some("acmeworkspace"));
+        assert_eq!(cx(&admin), "acmeworkspace");
     }
 
     /// One word per gate reason: T4's six, plus `spent` and `stale`.

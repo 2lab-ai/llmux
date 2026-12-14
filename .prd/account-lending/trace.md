@@ -194,6 +194,9 @@ Files: src/proxy/server.rs (tick), src/scheduler/{select,mod}.rs, src/config/*.
 6. **Output.** 200 `{key: {id, name}, order: [{pool, label, mode, members: [{label, group, plan,
    used, resets_at, state, current, until}]}], last_served: {at, group, pool_label, member} | null}`.
    Never: tokens, emails (non-admin), other keys, other pools, account names (non-admin).
+   For a non-admin key: `plan` is a known plan word or null; only the caller's own key name is
+   resolved; a `last_served` from a pool no longer in the caller's order keeps `at` and `group`
+   with `pool_label` and `member` null (rev 11).
 7. **Observability.** None beyond the existing request log line.
 
 Files: src/proxy/server.rs (route, gate carve-out, handler), src/cli/ (`me`), docs
@@ -222,6 +225,12 @@ src/slack/auth/builder.ts, src/auth/llmux-key-info.ts, packages/common/src/i18n-
 tests.
 
 ## Trace Deviations
+
+- **2026-12-14, rev 11 (W12 review, trinity R2 unanimous):** MODIFIED T4 6 — a non-admin key's
+  `last_served` from a pool no longer in its order nulls `pool_label` and `member` (the member number
+  would otherwise track a pool it can no longer read); `plan` limited to known plan words; only the
+  caller's own key name resolved. Tests: `last_served_from_a_pool_no_longer_walked_names_neither`,
+  `a_default_key_never_reads_another_keys_name`, `a_default_key_reads_only_known_plan_words`.
 
 - **2026-12-14, rev 10 (W12, code):**
   - ADDED files beyond T4's list: src/proxy/key_view.rs (pure view), src/dashboard.rs (a per-tenant
