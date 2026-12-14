@@ -3,7 +3,7 @@
 - Repo: `2lab-ai/llmux`.
 - Redaction (public repo): the Slack link is `[Slack DM link]`, the team bot's name is `[team bot]`.
   The unredacted text is kept in the owner's private notes.
-- Frozen: 2026-12-10, appended 2026-12-11 (entries 3–5). Changes only by an explicit owner message → append it below, then re-plan.
+- Frozen: 2026-12-10, appended 2026-12-11 (entries 3–6). Changes only by an explicit owner message → append it below, then re-plan.
 
 ## Verbatim dictation (oldest first)
 
@@ -62,6 +62,8 @@
 
    "저 리포트대로라면 10시간 남은 구독 두개는 "Z"의 dedicated pool로 할당되야하는 것임. 이걸 쉽게 설정할수 있어야함 llmux islands에서는 구독 우클릭으로 global일지 혹은 specific key일지 선택할수 있어야함
    그리고 llmux tui에서도 설정할수 있고 첫 대시보드에서 각각의 구독이 global인지 특정 key의 dedicated pool인지 확인할수 있어야함"
+
+6. 2026-12-14 — owner: "작업 이어서 진행해줘"
 
 ## Fixed scope (from 1 and 2)
 

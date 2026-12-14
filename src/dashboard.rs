@@ -67,6 +67,25 @@ struct HubState {
     /// rule as `persist_path`: a hub built with `default()` opens no database,
     /// so unit tests can never touch the user's real `usage.sqlite3`.
     usage_store: Option<std::sync::Arc<crate::key_usage::KeyUsageStore>>,
+    /// Each tenant's most recent served request, by tenant id — the
+    /// `last_served` of `GET /llmux/me` (`.prd/28` trace T4 3d). Live folds
+    /// only: hydrated history never passes [`DashboardHub::apply_classified`],
+    /// so this holds nothing from before the daemon started. One entry per
+    /// tenant the auth gate resolved (issued keys, `local`, `legacy`).
+    last_served: HashMap<String, LastServed>,
+}
+
+/// A tenant's most recent request that a subscription served (status below
+/// 400) — [`DashboardHub::last_served`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastServed {
+    pub at: SystemTime,
+    /// Backend group (`claude` / `codex` / …), when the request knew it.
+    pub group: Option<String>,
+    /// The pool of the lane the request was leased from.
+    pub pool: String,
+    /// The account that served it. Never shown to a non-admin key as is.
+    pub account: String,
 }
 
 impl Default for DashboardHub {
@@ -84,6 +103,7 @@ impl Default for DashboardHub {
                 console: LogConsole::new(crate::tui::logs::LOG_CONSOLE_CAPACITY),
                 persist_path: None,
                 usage_store: None,
+                last_served: HashMap::new(),
             }),
             account_history: crate::account_history::AccountHistory::default(),
         }
@@ -187,6 +207,13 @@ impl DashboardHub {
         self.lock().usage_store.clone()
     }
 
+    /// The most recent request of tenant `tenant` that a subscription served
+    /// since the daemon started (`GET /llmux/me` `last_served`); `None`
+    /// when there is none.
+    pub fn last_served(&self, tenant: &str) -> Option<LastServed> {
+        self.lock().last_served.get(tenant).cloned()
+    }
+
     pub fn reset_poll_health(&self, account: &str, generation: u64, now: SystemTime) {
         let mut state = self.lock();
         if state
@@ -229,6 +256,27 @@ impl DashboardHub {
                     reason: reason.clone(),
                     at: now,
                 });
+            }
+            // A request a subscription served: the tenant's `last_served`.
+            // Pre-routing failures (no account) and error answers do not
+            // count — they were not served.
+            ActivityEvent::RequestFinished {
+                tenant: Some(tenant),
+                account: Some(account),
+                pool: Some(pool),
+                group,
+                status,
+                ..
+            } if *status < 400 => {
+                state.last_served.insert(
+                    tenant.clone(),
+                    LastServed {
+                        at: now,
+                        group: group.clone(),
+                        pool: pool.clone(),
+                        account: account.clone(),
+                    },
+                );
             }
             ActivityEvent::UsagePolled {
                 account,
@@ -5292,6 +5340,115 @@ mod tests {
             "live row stays in front, history behind"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// `.prd/28` T4 3d: `last_served` is each tenant's newest request a
+    /// subscription served, from live folds only — an error answer, a request
+    /// no subscription served and hydrated history never set it, and one
+    /// tenant's request never shows as another's.
+    #[test]
+    fn last_served_is_per_tenant_live_and_served_only() {
+        let finished = |id: u64, tenant: &str, account: Option<&str>, status: u16| {
+            let mut event = finished_for(id, account.unwrap_or("-"));
+            if let ActivityEvent::RequestFinished {
+                tenant: t,
+                account: a,
+                pool,
+                status: s,
+                ..
+            } = &mut event
+            {
+                *t = Some(tenant.into());
+                *a = account.map(str::to_string);
+                *pool = account.map(|_| "key:k-1".to_string());
+                *s = status;
+            }
+            event
+        };
+        let path = hydrate_tmp("last-served");
+        crate::tui::activity::persist_request(
+            Some(&path),
+            &finished(1, "k-old", Some("hist"), 200),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+        );
+        let hub = DashboardHub::default();
+        let cut = hub.arm_persistence(Some(path.clone()));
+        hub.hydrate_persisted(Some(&path), cut);
+        assert_eq!(hub.last_served("k-old"), None, "history is not live");
+
+        let t0 = now();
+        hub.apply_event(finished(2, "k-1", Some("a"), 200), t0);
+        hub.apply_event(
+            finished(3, "k-1", Some("b"), 429),
+            t0 + Duration::from_secs(1),
+        );
+        hub.apply_event(finished(4, "k-1", None, 200), t0 + Duration::from_secs(2));
+        hub.apply_event(
+            finished(5, "k-2", Some("c"), 200),
+            t0 + Duration::from_secs(3),
+        );
+        assert_eq!(
+            hub.last_served("k-1"),
+            Some(LastServed {
+                at: t0,
+                group: Some("claude".into()),
+                pool: "key:k-1".into(),
+                account: "a".into(),
+            })
+        );
+        assert_eq!(
+            hub.last_served("k-2").map(|served| served.account),
+            Some("c".into())
+        );
+        assert_eq!(hub.last_served("k-3"), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Review P2-e: a later served request of the same tenant replaces its
+    /// `last_served` — time, pool and account.
+    #[test]
+    fn a_later_served_request_replaces_last_served() {
+        let finished = |id: u64, tenant: &str, account: &str, pool: &str, status: u16| {
+            let mut event = finished_for(id, account);
+            if let ActivityEvent::RequestFinished {
+                tenant: t,
+                pool: p,
+                status: s,
+                ..
+            } = &mut event
+            {
+                *t = Some(tenant.into());
+                *p = Some(pool.into());
+                *s = status;
+            }
+            event
+        };
+        let hub = DashboardHub::default();
+        let t0 = now();
+        let later = t0 + Duration::from_secs(5);
+        hub.apply_event(finished(1, "k-1", "a", "key:k-1", 200), t0);
+        hub.apply_event(finished(2, "k-2", "c", "shared", 200), t0);
+        hub.apply_event(finished(3, "k-1", "b", "shared", 200), later);
+        // A later failure of the same key changes nothing.
+        hub.apply_event(
+            finished(4, "k-1", "a", "key:k-1", 429),
+            later + Duration::from_secs(1),
+        );
+        assert_eq!(
+            hub.last_served("k-1"),
+            Some(LastServed {
+                at: later,
+                group: Some("claude".into()),
+                pool: "shared".into(),
+                account: "b".into(),
+            })
+        );
+        assert_eq!(
+            hub.last_served("k-2")
+                .map(|served| (served.at, served.account)),
+            Some((t0, "c".to_string())),
+            "another key's entry is untouched"
+        );
     }
 
     /// A failed history read degrades to an empty history + a visible warning

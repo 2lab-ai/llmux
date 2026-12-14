@@ -2553,6 +2553,11 @@ pub fn router(state: AppState) -> Router {
         .route("/llmux/pools/remove", post(pools_remove_endpoint))
         .route("/llmux/pools/default", post(pools_default_endpoint))
         .route("/llmux/keys/pools", post(keys_pools_endpoint))
+        .route(KEY_HOLDER_VIEW_PATH, get(me_endpoint))
+        // Under `/llmux/me/` nothing exists: 404 here, never upstream. The
+        // catch-all needs a non-empty tail, so the bare slash is its own route.
+        .route("/llmux/me/", axum::routing::any(me_unknown_endpoint))
+        .route("/llmux/me/{*rest}", axum::routing::any(me_unknown_endpoint))
         .route("/llmux/reset-usage", post(reset_usage_endpoint))
         .route("/llmux/refresh-usage", post(refresh_usage_endpoint))
         .route("/llmux/reset-credits", get(reset_credits_endpoint))
@@ -2606,7 +2611,29 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             client_auth,
         ))
+        // Outermost, so the gate's own refusals are covered too.
+        .layer(axum::middleware::from_fn(control_plane_never_cached))
         .with_state(state)
+}
+
+/// Every control-plane answer ([`is_control_plane`]: `/llmux/*` but the
+/// model catalog) — the gate's refusals included — is private to the
+/// credential that asked: never stored by a cache, and varying by the
+/// credential headers. A shared cache keyed by URL could otherwise replay an
+/// admin's `/llmux/status` to a caller that never passes [`client_auth`].
+/// The data plane is untouched.
+async fn control_plane_never_cached(req: axum::extract::Request, next: Next) -> Response {
+    let control = is_control_plane(req.uri().path());
+    let mut response = next.run(req).await;
+    if control {
+        let headers = response.headers_mut();
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(
+            header::VARY,
+            HeaderValue::from_static("x-api-key, authorization"),
+        );
+    }
+    response
 }
 
 /// `HEAD|GET /` → 200 "llmux", answered locally (never forwarded, never
@@ -2625,8 +2652,36 @@ async fn root_ping() -> &'static str {
 /// account mutation, shutdown, AND the dashboard/status reads (the dashboard
 /// document contains every tenant's data). Everything else — the `/v1/*`
 /// forwarding fallback, `/models`, the root ping — is the data plane.
+/// `/llmux/me` is control plane too; the gate opens only its `GET` to a
+/// non-admin key ([`is_key_holder_view`]).
 pub fn is_control_plane(path: &str) -> bool {
     path == "/llmux" || (path.starts_with("/llmux/") && path != "/llmux/models")
+}
+
+/// The key holder's own view (`.prd/28` trace T4).
+pub const KEY_HOLDER_VIEW_PATH: &str = "/llmux/me";
+
+/// The one control-plane request a non-admin key may make: exactly
+/// `GET /llmux/me`, which reads only the caller's own pools
+/// ([`crate::proxy::key_view`]). Any other method or path under `/llmux/`
+/// keeps the admin gate.
+pub fn is_key_holder_view(method: &http::Method, path: &str) -> bool {
+    method == http::Method::GET && path == KEY_HOLDER_VIEW_PATH
+}
+
+/// The 403 of `GET /llmux/me` without a client key: keyless loopback (and an
+/// unknown key, which loopback treats as keyless) resolves to `local`, which
+/// has no key to describe. Refusing it also keeps a browser page on the
+/// keyless local port from reading the view (#247).
+const KEY_HOLDER_VIEW_KEYLESS: &str =
+    "GET /llmux/me describes a client key; send an issued key (x-api-key) — \
+     a keyless or unknown-key request has none";
+
+/// Whether `tenant` is the keyless loopback bucket ([`Tenant::local`]).
+///
+/// [`Tenant::local`]: crate::proxy::keys::Tenant::local
+fn is_keyless(tenant: &crate::proxy::keys::Tenant) -> bool {
+    tenant.id == "local"
 }
 
 fn auth_error(status: StatusCode, message: &str) -> Response {
@@ -2652,7 +2707,9 @@ fn auth_error(status: StatusCode, message: &str) -> Response {
 /// - Privilege: control-plane routes (see [`is_control_plane`]) require an
 ///   ADMIN credential even from loopback — network position is not privilege
 ///   (an `ssh -L` peer looks loopback). Local CLI/TUI clients present the
-///   config's own key automatically, so operator friction is zero.
+///   config's own key automatically, so operator friction is zero. The one
+///   exception is `GET /llmux/me` ([`is_key_holder_view`]): any live issued
+///   key reads its own pools there; keyless `local` still gets 403.
 ///
 /// The resolved [`Tenant`] rides the request as an extension; the forward
 /// path records its `id` on the activity event, which is what makes
@@ -2720,10 +2777,17 @@ async fn client_auth(
                 }
             }
             if control && !tenant.admin {
-                return auth_error(
-                    StatusCode::FORBIDDEN,
-                    "admin credential required for llmux control endpoints",
-                );
+                // The one opening (`.prd/28` T4): a live issued key reads its
+                // own view. Keyless `local` has no key to describe.
+                if !is_key_holder_view(req.method(), req.uri().path()) {
+                    return auth_error(
+                        StatusCode::FORBIDDEN,
+                        "admin credential required for llmux control endpoints",
+                    );
+                }
+                if is_keyless(&tenant) {
+                    return auth_error(StatusCode::FORBIDDEN, KEY_HOLDER_VIEW_KEYLESS);
+                }
             }
             req.extensions_mut().insert(tenant);
             next.run(req).await
@@ -3183,7 +3247,7 @@ async fn keys_rotate_endpoint(
     }
 }
 
-fn epoch_secs(at: SystemTime) -> u64 {
+pub(crate) fn epoch_secs(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
@@ -3482,6 +3546,86 @@ async fn status(State(state): State<AppState>) -> Response {
         format!("{body:#}"),
     )
         .into_response()
+}
+
+/// `GET /llmux/me` — the caller's own pools (`.prd/28` trace T4): its walk
+/// order, each pool's subscriptions, and which one served it last
+/// ([`crate::proxy::key_view::me_json`]). Read-only, one pool snapshot paired
+/// with the routing it was read under; never cached
+/// ([`control_plane_never_cached`]). The
+/// gate admits any live issued key and the legacy key here
+/// ([`is_key_holder_view`]); the tenant is re-checked so a request that
+/// bypassed the gate never reads a view.
+async fn me_endpoint(State(state): State<AppState>, req: axum::extract::Request) -> Response {
+    let Some(tenant) = req
+        .extensions()
+        .get::<crate::proxy::keys::Tenant>()
+        .filter(|tenant| !is_keyless(tenant))
+    else {
+        return auth_error(StatusCode::FORBIDDEN, KEY_HOLDER_VIEW_KEYLESS);
+    };
+    // The lock waits for a config write's disk IO: on the blocking pool, so a
+    // stalled save never holds an async worker (model traffic runs there).
+    let (routing_live, pool) = (state.pool_routing.clone(), state.pool.clone());
+    let read =
+        tokio::task::spawn_blocking(move || read_locked(|| routing_live.get(), || pool.snapshot()))
+            .await;
+    let Ok((routing, snapshot)) = read else {
+        return relay_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "reading the pools failed; try again",
+        );
+    };
+    let order = routing.order_for(&tenant.id);
+    let last_served = state.hub.last_served(&tenant.id);
+    let body = crate::proxy::key_view::me_json(&crate::proxy::key_view::ViewInput {
+        tenant,
+        order: &order,
+        snapshot: &snapshot,
+        params: &state.select_params(),
+        routing_enabled: state.settings_live.routing_enabled.load(Ordering::Relaxed),
+        plans: &state.plans.all(),
+        key_names: &key_names(&state.keys.list()),
+        last_served: last_served.as_ref(),
+        now: SystemTime::now(),
+    });
+    axum::Json(body).into_response()
+}
+
+/// The routing and the pool snapshot `GET /llmux/me` reads, as one pair: the
+/// routing, the snapshot, then the routing again. A pool write applies the
+/// membership and then swaps the routing ([`AppState::apply_pool_config`]).
+/// The handler reads under the config write lock, which every in-process
+/// write holds through that apply; the re-read is the second line, for an
+/// apply outside the lock (boot): a swap between the two routing reads means
+/// the snapshot is taken once more, paired with the routing read after it.
+fn routing_and_snapshot<R, S>(
+    mut routing: impl FnMut() -> Arc<R>,
+    mut snapshot: impl FnMut() -> S,
+) -> (Arc<R>, S) {
+    let before = routing();
+    let taken = snapshot();
+    let after = routing();
+    if Arc::ptr_eq(&before, &after) {
+        return (after, taken);
+    }
+    let taken = snapshot();
+    (routing(), taken)
+}
+
+/// [`routing_and_snapshot`] under the config write lock. Every in-process
+/// pool write holds that lock from its read through the live apply
+/// (membership, then the routing swap), so the pair holds all of a write or
+/// none of it. Blocks while a write runs: call it off the async workers.
+fn read_locked<R, S>(routing: impl FnMut() -> Arc<R>, snapshot: impl FnMut() -> S) -> (Arc<R>, S) {
+    let _config_write = crate::config::write_lock();
+    routing_and_snapshot(routing, snapshot)
+}
+
+/// Any path under `/llmux/me/` (admin only — the gate refuses everyone
+/// else): 404, answered here rather than forwarded upstream.
+async fn me_unknown_endpoint() -> Response {
+    relay_error(StatusCode::NOT_FOUND, "no such llmux endpoint")
 }
 
 /// `GET /llmux/dashboard` — the [`crate::dashboard::DashboardDoc`]: a
@@ -5589,6 +5733,96 @@ mod tests {
         assert!(!is_control_plane("/models"));
         assert!(!is_control_plane("/llmux/models"));
         assert!(!is_control_plane("/"));
+    }
+
+    /// Review P2-a: the view never pairs a pool snapshot with a routing it
+    /// was not read under — a routing swap between the two reads makes the
+    /// snapshot be read again, after it.
+    #[test]
+    fn me_rereads_the_snapshot_after_a_routing_swap() {
+        let (before, after) = (Arc::new("old order"), Arc::new("new order"));
+        let routing_reads = std::cell::Cell::new(0);
+        let snapshot_reads = std::cell::Cell::new(0);
+        // The routing swaps after its first read (a pool write lands between
+        // the reads); snapshot `n` is the n-th one taken.
+        let (routing, snapshot) = routing_and_snapshot(
+            || {
+                routing_reads.set(routing_reads.get() + 1);
+                if routing_reads.get() == 1 {
+                    before.clone()
+                } else {
+                    after.clone()
+                }
+            },
+            || {
+                snapshot_reads.set(snapshot_reads.get() + 1);
+                snapshot_reads.get()
+            },
+        );
+        assert!(Arc::ptr_eq(&routing, &after));
+        assert_eq!(snapshot, 2, "taken again under the new routing");
+        // No swap: one snapshot.
+        snapshot_reads.set(0);
+        let (routing, snapshot) = routing_and_snapshot(
+            || before.clone(),
+            || {
+                snapshot_reads.set(snapshot_reads.get() + 1);
+                snapshot_reads.get()
+            },
+        );
+        assert!(Arc::ptr_eq(&routing, &before));
+        assert_eq!(snapshot, 1);
+    }
+
+    /// Review (consistency): `/llmux/me` takes the routing and the pool
+    /// snapshot while holding the config write lock, which every in-process
+    /// pool write holds from its read through the live apply (membership,
+    /// then the routing swap) — so the pair is all of a write or none of it.
+    /// Each read asserts the lock from inside: no threads, no sleeps.
+    #[test]
+    fn me_reads_routing_and_snapshot_under_the_config_write_lock() {
+        let routing = Arc::new("order");
+        let mut held = Vec::new();
+        let held_cell = std::cell::RefCell::new(&mut held);
+        let (_, snapshot) = read_locked(
+            || {
+                held_cell
+                    .borrow_mut()
+                    .push(crate::config::write_lock_is_held());
+                routing.clone()
+            },
+            || {
+                held_cell
+                    .borrow_mut()
+                    .push(crate::config::write_lock_is_held());
+                "snapshot"
+            },
+        );
+        assert_eq!(snapshot, "snapshot");
+        assert_eq!(held, [true, true, true], "routing, snapshot, routing");
+    }
+
+    /// `.prd/28` T4: `/llmux/me` stays control plane (a retired secret is
+    /// refused there like everywhere on it), and only its exact `GET` is the
+    /// key holder's view — no other method, no sub-path, no prefix match.
+    #[test]
+    fn key_holder_view_is_exactly_get_llmux_me() {
+        use http::Method;
+        assert!(is_control_plane("/llmux/me"));
+        assert!(is_key_holder_view(&Method::GET, "/llmux/me"));
+        for method in [Method::POST, Method::PUT, Method::DELETE, Method::HEAD] {
+            assert!(!is_key_holder_view(&method, "/llmux/me"), "{method}");
+        }
+        for path in [
+            "/llmux/me/",
+            "/llmux/me/x",
+            "/llmux/meta",
+            "/llmux/status",
+            "/llmux/keys",
+            "/llmux",
+        ] {
+            assert!(!is_key_holder_view(&Method::GET, path), "{path}");
+        }
     }
 
     #[test]

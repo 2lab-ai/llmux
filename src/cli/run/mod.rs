@@ -164,7 +164,7 @@ fn row_description(row: &CatalogRow) -> String {
 /// The error is a SANITIZED reason for a warning line: never the api key, never
 /// the response body, never a raw transport error that could carry either.
 async fn fetch_catalog(base_url: &str, api_key: Option<&str>) -> Result<Vec<CatalogRow>, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::cli::daemon_client()
         .connect_timeout(CATALOG_TIMEOUT)
         .timeout(CATALOG_TIMEOUT)
         .build()

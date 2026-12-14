@@ -207,8 +207,10 @@ fn field<'a>(doc: &'a serde_json::Value, name: &str) -> &'a str {
         .unwrap_or("-")
 }
 
-fn client() -> Result<reqwest::Client, CliError> {
-    reqwest::Client::builder()
+/// The bounded client of the daemon-key commands (`llmux key`, `llmux pool`,
+/// `llmux me`): 5 s to connect, 10 s in all, redirects never followed.
+pub(super) fn client() -> Result<reqwest::Client, CliError> {
+    super::daemon_client()
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(10))
         .build()

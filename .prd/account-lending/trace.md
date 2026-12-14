@@ -165,7 +165,98 @@ llmux-islands-macos-bridge/…, docs/{configuration,schedulers,operational-refer
 
 Files: src/proxy/server.rs (tick), src/scheduler/{select,mod}.rs, src/config/*.
 
+## T4 — A key holder reads their own pools (`GET /llmux/me`, W12)
+
+0. **Client surface.** `llmux me` (CLI; in remote mode it sends the configured remote key), and
+   soma-work (T5). Output: the key's name, then each pool in walk order with its subscriptions.
+1. **API entry.** `GET /llmux/me`. Auth: any live issued key (`default` or `admin`) or the legacy
+   proxy key. Keyless loopback (`local`) → 403 (no identity; also keeps a browser page on the
+   keyless port from reading it, #247). `client_auth` (proxy/server.rs, `is_control_plane`) admits
+   exactly `GET /llmux/me` for a non-admin key; every other `/llmux/*` path keeps the admin gate.
+2. **Input.** None beyond the key. No query parameters (a key can never ask about another key).
+3. **Layer flow.**
+   - 3a auth: `x-api-key` / Bearer → `Tenant` (unchanged).
+   - 3b order: `PoolRouting::order_for(tenant.id)` → `[key:<id>, …extras, shared]` (W16, unchanged).
+   - 3c view: one pool snapshot read; for each pool in the order, its members (accounts with
+     `pool == p`), grouped by backend group, in config order. Per member: a label (admin key: the
+     account name; non-admin key: `<group> #<n>`, n = position in that pool's member list, so no
+     email or account name reaches a non-admin key), plan tier, weekly used fraction and reset time,
+     state (`ready` / `active` / `paused` / `cooling down` / `loan ended` / `login failed`), whether
+     it is that lane's current, and the loan end time when set. Pool label as elsewhere (`global`,
+     the key's name, the pool name) and its mode.
+   - 3d last served: the most recent finished request of this tenant (activity hub, in memory):
+     time, model group, pool label, and the member label by the same rule as 3c.
+   - Transformation chain: `x-api-key` → `Tenant.id` → `order_for` → `[PoolId]` →
+     members (`AccountSnapshot.pool == PoolId`) → masked member rows → JSON.
+4. **Side effects.** None (read-only).
+5. **Error paths.** Keyless → 403. Revoked/suspended key → 401 (existing). Unknown path under
+   `/llmux/me/*` → 404 with the admin gate unchanged.
+6. **Output.** 200 `{key: {id, name}, order: [{pool, label, mode, members: [{label, group, plan,
+   used, resets_at, state, current, until}]}], last_served: {at, group, pool_label, member} | null}`.
+   Never: tokens, emails (non-admin), other keys, other pools, account names (non-admin).
+   For a non-admin key: `plan` is a known plan word or null; only the caller's own key name is
+   resolved; a `last_served` from a pool no longer in the caller's order keeps `at` and `group`
+   with `pool_label` and `member` null (rev 11).
+7. **Observability.** None beyond the existing request log line.
+
+Files: src/proxy/server.rs (route, gate carve-out, handler), src/cli/ (`me`), docs
+(operational-reference.md, remote.md), tests.
+
+## T5 — soma-work shows a person their pools (W13)
+
+0. **Client surface.** Slack `auth` card, read-only overview: a "내 구독 풀" section for the viewer —
+   pool order, each pool's subscriptions with remaining and reset, which one served last. The
+   `key` DM adds the same summary under the key details. Nothing for admins changes.
+1. **Entry.** The existing `auth` topic (src/slack/z/topics/auth-topic.ts) and `key` DM
+   (src/auth/llmux-key-info.ts), in llmux mode only.
+2. **Input.** The viewing Slack user's id → `userTenantKey(userId)` (existing).
+3. **Layer flow.** user id → tenant key (existing) → `GET {baseUrl}/llmux/me` with that key
+   (new client call next to the existing ones in src/auth/llmux-client.ts) → render rows
+   (Block Kit, Korean source strings + en catalog entries).
+4. **Side effects.** None.
+5. **Error paths.** Not llmux mode, no key, or a daemon without `/llmux/me` (404) → the section is
+   left out with one plain line ("이 llmux는 풀 보기를 지원하지 않습니다" / key missing). Never falls back
+   to the admin key.
+6. **Output.** The card/DM sections. 
+7. **Observability.** Existing logging; the tenant key stays redacted.
+
+Files (soma-work): src/auth/llmux-client.ts, src/slack/z/topics/auth-topic.ts,
+src/slack/auth/builder.ts, src/auth/llmux-key-info.ts, packages/common/src/i18n-catalog/en-text.json,
+tests.
+
 ## Trace Deviations
+
+- **2026-12-14, rev 12 (W13, soma-work, code + review):**
+  - MODIFIED T5 0: the "내 구독 풀" section renders only on an `auth` card in the viewer's own DM with
+    the bot (and in the `key` DM); anywhere else one pointer line. Why: a card in a channel would show
+    one person's pools to everyone there, and Refresh by another person would swap in theirs. A slash
+    `/z auth` in a two-person DM is safe because slash replies are always ephemeral (pinned by a test).
+  - MODIFIED T5 2: input is `storedTenantKey(userId)` — reads the store only; viewing never issues,
+    rotates or retires a key. With no key yet: one line, no section. The `key` DM keeps its own path.
+  - MODIFIED T5 5: 401/403 from the key → a "rejected" line; an older daemon's admin-gate 403 or a 404
+    → "이 llmux는 풀 보기를 지원하지 않습니다"; a null `last_served.pool_label` → "지금 순서에 없는 풀".
+    The `key` DM summary is capped like the card and its read times out after ~2 s.
+  - ADDED files beyond T5's list: src/auth/user-tenant-key.ts, src/auth/llmux-tenant-keys.ts,
+    src/slack/commands/auth-handler.ts, src/slack/auth/capacity.ts, src/slack/auth/actions.ts,
+    src/slack/z-settings-actions.ts, docs/commands{,.ko}.md.
+
+- **2026-12-14, rev 11 (W12 review, trinity R2 unanimous):** MODIFIED T4 6 — a non-admin key's
+  `last_served` from a pool no longer in its order nulls `pool_label` and `member` (the member number
+  would otherwise track a pool it can no longer read); `plan` limited to known plan words; only the
+  caller's own key name resolved. Tests: `last_served_from_a_pool_no_longer_walked_names_neither`,
+  `a_default_key_never_reads_another_keys_name`, `a_default_key_reads_only_known_plan_words`.
+
+- **2026-12-14, rev 10 (W12, code):**
+  - ADDED files beyond T4's list: src/proxy/key_view.rs (pure view), src/dashboard.rs (a per-tenant
+    last-served record in the hub — the activity fold drops `pool`, and its ring is shared by all keys).
+  - MODIFIED T4 3d: `last_served` counts only requests a subscription served with status < 400;
+    `member` is null when that subscription has since left the pool.
+  - MODIFIED T4 3c states: added `spent` (weekly or Fable ceiling) and `stale`; save mode reads `paused`.
+  - MODIFIED T4 3c labels: `#n` numbers the whole pool list after grouping (`claude #1, #2, codex #3`).
+  - ADDED T4 5: explicit 404 routes under `/llmux/me/` (an admin request there used to fall through
+    to the upstream forward).
+  - MODIFIED T4 1: the key travels as `x-api-key` only (Bearer is limited to Responses, `/v1/models`
+    and Gemini paths, ingress.rs:68). T5 sends `x-api-key`.
 
 - **2026-12-11, rev 9 (merge-gate review, code):**
   - ADDED T1 3c/3d: the lease fast path and the commit refuse an account that is not a member of the

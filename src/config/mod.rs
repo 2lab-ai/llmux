@@ -420,6 +420,14 @@ pub fn write_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether [`CONFIG_WRITE`] is held right now (tests: a read that must run
+/// under the lock asserts it from inside). Another test holding it can only
+/// make this read `true`, never hide a missing lock as `false`.
+#[cfg(test)]
+pub(crate) fn write_lock_is_held() -> bool {
+    CONFIG_WRITE.try_lock().is_err()
+}
+
 /// [`update`] against an explicit path. Daemon callers hold [`write_lock`];
 /// a write from another process (the CLI) is not covered — there is no
 /// cross-process lock.
