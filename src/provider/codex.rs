@@ -757,7 +757,8 @@ fn translate_request_at(
     let agent_turn = body
         .get("tools")
         .and_then(Value::as_array)
-        .is_some_and(|tools| !tools.is_empty());
+        .is_some_and(|tools| !tools.is_empty())
+        && body.pointer("/tool_choice/type").and_then(Value::as_str) != Some("none");
     let persistent = effort.as_deref() == Some(PERSISTENT_EFFORT) && agent_turn;
     let (mut upstream, client_stream) = responses_request::build_responses_body(
         body,
@@ -3233,5 +3234,17 @@ mod tests {
             let body: Value = serde_json::from_slice(&request.body).expect("json");
             assert_eq!(body["reasoning"]["effort"], wire, "{model}");
         }
+    }
+
+    #[test]
+    fn tool_choice_none_is_not_an_agent_turn() {
+        // Tools kept but calls switched off: a one-shot answer gets the effort,
+        // not the 24-hour instructions.
+        let mut body = agent_body("gpt-6.3-astra", "persistent");
+        body["tool_choice"] = json!({"type": "none"});
+        let (upstream, _) = translate_request_at(&body, "s", &CodexShape::default(), DEC_14_0920)
+            .expect("translate");
+        assert_eq!(upstream["reasoning"]["effort"], "disabled");
+        assert!(developer_texts(&upstream).is_empty());
     }
 }
