@@ -654,7 +654,10 @@ usage is recorded per tenant (name + email) instead of one anonymous pool.
   reads. Loopback is NOT a privilege: control
   calls need an admin credential even from localhost (the local CLI presents
   `proxy.api_key` automatically). Keyless requests are loopback-only and are
-  metered as the `local` tenant; keyless remote is refused.
+  metered as the `local` tenant; keyless remote is refused. Every `/llmux/*`
+  answer except `/llmux/models` — refusals included — carries
+  `Cache-Control: no-store` and `Vary: x-api-key, authorization`, so a cache
+  in front of the daemon never replays one credential's answer to another.
 - `suspend`/`remove`/`rotate` bite on the next request without a restart
   (the daemon keeps a live key registry; disk and memory update together).
 - After `rotate`, a client on the daemon's own machine that still sends the
@@ -872,7 +875,7 @@ last served: 12/14 10:03 · claude · Z · claude #1
 
 `►` marks the subscription its lane is using now; times are local.
 
-`GET /llmux/me` answers `200` with `{key, order, last_served}`:
+`GET /llmux/me` answers `200` with `{key, order, last_served}`, marked `Cache-Control: no-store` and `Vary: x-api-key, authorization` so no cache keeps one key's view:
 
 | Field | Meaning |
 |---|---|

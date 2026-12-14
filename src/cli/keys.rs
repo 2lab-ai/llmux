@@ -208,7 +208,7 @@ fn field<'a>(doc: &'a serde_json::Value, name: &str) -> &'a str {
 }
 
 fn client() -> Result<reqwest::Client, CliError> {
-    reqwest::Client::builder()
+    super::daemon_client()
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(10))
         .build()

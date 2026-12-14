@@ -134,7 +134,7 @@ pub enum Command {
     /// pool's subscriptions (state, weekly use, reset, loan end) and which
     /// one served you last (`GET /llmux/me`). Any live client key works —
     /// `remote.api_key` in remote mode, `proxy.api_key` locally.
-    Me(MeArgs),
+    Me,
     /// Force every account's usage windows and cooldowns back to cold on the
     /// target daemon (POST /llmux/reset-usage) — for when the provider reset
     /// quota server-side and the local gauges overstate usage.
@@ -382,9 +382,6 @@ pub struct KeyPoolsArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct MeArgs {}
-
-#[derive(Debug, Args)]
 pub struct PoolArgs {
     #[command(subcommand)]
     pub command: PoolCommand,
@@ -564,7 +561,7 @@ pub async fn dispatch(cli: Cli) -> Result<(), CliError> {
         Command::Usage(args) => usage::run(args, remote).await,
         Command::Key(args) => keys::run(args, remote).await,
         Command::Pool(args) => pools::run(args, remote).await,
-        Command::Me(args) => me::run(args, remote).await,
+        Command::Me => me::run(remote).await,
         Command::ResetUsage(args) => daemon::reset_usage(args, remote).await,
         Command::Remove(args) => accounts::remove(args).await,
         Command::Api(args) => api::run(args).await,
@@ -767,6 +764,16 @@ async fn attach(
     };
     crate::tui::run_remote(opts).await?;
     Ok(())
+}
+
+/// The HTTP client builder for every request that carries a daemon key
+/// (`x-api-key`): redirects are never followed. reqwest keeps custom headers
+/// across a cross-origin redirect (it drops only `authorization`, cookies and
+/// proxy credentials), so following one would hand the key to whatever host
+/// the answer names. A 3xx comes back as the answer, and each caller treats it
+/// as a failure.
+pub(crate) fn daemon_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
 }
 
 /// `http://localhost:<port>` — the whole Claude Code integration contract for
@@ -1099,7 +1106,7 @@ mod tests {
             "reset-usage targets the daemon, so remote mode must allow it"
         );
         assert_eq!(
-            remote_refused_command(&Command::Me(MeArgs {})),
+            remote_refused_command(&Command::Me),
             None,
             "me reads the remote daemon's view of this machine's key"
         );

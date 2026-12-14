@@ -75,7 +75,7 @@ pub enum EnsureOutcome {
 /// Probe `base_url` (e.g. `http://localhost:3456` or a remote host) for a
 /// running llmux server.
 pub async fn probe_server(base_url: &str, api_key: Option<&str>) -> Result<ServerProbe, CliError> {
-    let client = reqwest::Client::builder()
+    let client = super::daemon_client()
         .connect_timeout(PROBE_TIMEOUT)
         .timeout(PROBE_TIMEOUT)
         .build()
@@ -421,7 +421,7 @@ async fn shutdown_and_wait(
     timeout: Duration,
     old_pid: Option<u32>,
 ) -> Result<(), CliError> {
-    let client = reqwest::Client::builder()
+    let client = super::daemon_client()
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(5))
         .build()
@@ -561,7 +561,7 @@ pub async fn reset_usage(_args: ResetUsageArgs, remote: Option<String>) -> Resul
         }
         ServerProbe::Running { .. } => {}
     }
-    let client = reqwest::Client::builder()
+    let client = super::daemon_client()
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(5))
         .build()

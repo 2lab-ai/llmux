@@ -9082,6 +9082,9 @@ async fn me_shows_a_default_key_its_own_pools_without_account_names() {
     for _ in 0..300 {
         let response = get_me(&proxy, Some(&z_secret)).await;
         assert_eq!(response.status(), 200);
+        // Private to this key: never cached.
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.headers()["vary"], "x-api-key, authorization");
         text = response.text().await.expect("body");
         let doc: serde_json::Value = serde_json::from_str(&text).expect("json");
         if doc["order"][0]["members"][0]["plan"] == "max20" {
@@ -9247,6 +9250,13 @@ async fn me_refuses_keyless_and_dead_keys_and_opens_nothing_else() {
             .expect("reachable");
         assert_eq!(unknown.status(), 404, "{path}");
     }
+    let forwarded: Vec<String> = mock
+        .seen()
+        .into_iter()
+        .map(|request| request.path)
+        .filter(|path| path.starts_with("/llmux/me"))
+        .collect();
+    assert!(forwarded.is_empty(), "reached the upstream: {forwarded:?}");
     let unknown = client
         .get(proxy.url("/llmux/me/"))
         .header("x-api-key", &secret)
@@ -9332,5 +9342,73 @@ async fn me_last_served_is_the_keys_own_last_request() {
         me_doc(&proxy, &other_secret).await["last_served"],
         serde_json::Value::Null,
         "another key's request never shows"
+    );
+}
+
+/// Review P1 (cache): every `/llmux/*` control-plane answer — an admin's
+/// status, a refusal, the key's own view — is marked never-cache and varying
+/// by the credential, so a shared cache cannot replay one key's answer to
+/// another. `/llmux/models` and the data plane are unchanged.
+#[tokio::test]
+async fn control_plane_answers_are_never_cached() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::ok(
+        r#"{"id":"m","type":"message","usage":{"input_tokens":3,"output_tokens":2}}"#,
+    ));
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let (_, secret) = issue_key(&proxy, "zed", "default").await;
+    let client = reqwest::Client::new();
+    let get = |path: &str, key: Option<&str>| {
+        let mut request = client.get(proxy.url(path));
+        if let Some(key) = key {
+            request = request.header("x-api-key", key.to_string());
+        }
+        request.send()
+    };
+    let private = |response: &reqwest::Response| {
+        (
+            response
+                .headers()
+                .get("cache-control")
+                .map(|v| v.to_str().unwrap_or("?").to_string()),
+            response
+                .headers()
+                .get("vary")
+                .map(|v| v.to_str().unwrap_or("?").to_string()),
+        )
+    };
+    let marked = (
+        Some("no-store".to_string()),
+        Some("x-api-key, authorization".to_string()),
+    );
+    for (path, key, status) in [
+        ("/llmux/status", Some(E2E_ADMIN_KEY), 200),
+        ("/llmux/dashboard", Some(E2E_ADMIN_KEY), 200),
+        ("/llmux/status", Some(secret.as_str()), 403),
+        ("/llmux/me", Some(secret.as_str()), 200),
+        ("/llmux/me", None, 403),
+        ("/llmux/me/x", Some(E2E_ADMIN_KEY), 404),
+    ] {
+        let response = get(path, key).await.expect("reachable");
+        assert_eq!(response.status(), status, "{path}");
+        assert_eq!(private(&response), marked, "{path} {status}");
+    }
+    let models = get("/llmux/models", None).await.expect("reachable");
+    assert_eq!(models.status(), 200);
+    assert_eq!(private(&models), (None, None), "/llmux/models is unchanged");
+    let response = client
+        .post(proxy.url("/v1/messages"))
+        .header("content-type", "application/json")
+        .header("x-api-key", &secret)
+        .header("anthropic-version", "2023-06-01")
+        .body(r#"{"model":"claude-opus-5-5","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#)
+        .send()
+        .await
+        .expect("proxy reachable");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        private(&response),
+        (None, None),
+        "the data plane is unchanged"
     );
 }

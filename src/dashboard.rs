@@ -5404,6 +5404,36 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Review P2-e: a later served request of the same tenant replaces its
+    /// `last_served` — time, pool and account.
+    #[test]
+    fn a_later_served_request_replaces_last_served() {
+        let finished = |id: u64, account: &str, pool: &str| {
+            let mut event = finished_for(id, account);
+            if let ActivityEvent::RequestFinished {
+                tenant: t, pool: p, ..
+            } = &mut event
+            {
+                *t = Some("k-1".into());
+                *p = Some(pool.into());
+            }
+            event
+        };
+        let hub = DashboardHub::default();
+        let t0 = now();
+        hub.apply_event(finished(1, "a", "key:k-1"), t0);
+        hub.apply_event(finished(2, "b", "shared"), t0 + Duration::from_secs(5));
+        assert_eq!(
+            hub.last_served("k-1"),
+            Some(LastServed {
+                at: t0 + Duration::from_secs(5),
+                group: Some("claude".into()),
+                pool: "shared".into(),
+                account: "b".into(),
+            })
+        );
+    }
+
     /// A failed history read degrades to an empty history + a visible warning
     /// note — never a crash, and live state is untouched.
     #[test]

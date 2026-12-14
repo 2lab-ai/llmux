@@ -8,11 +8,11 @@
 use std::fmt::Write as _;
 use std::time::{Duration, SystemTime};
 
-use super::{resolve_endpoint, CliError, Endpoint, MeArgs};
+use super::{resolve_endpoint, CliError, Endpoint};
 
 const PATH: &str = "/llmux/me";
 
-pub async fn run(_args: MeArgs, remote: Option<String>) -> Result<(), CliError> {
+pub async fn run(remote: Option<String>) -> Result<(), CliError> {
     let config = crate::config::load_or_init()?;
     let endpoint = resolve_endpoint(remote.as_deref(), &config)?;
     let doc = fetch(&endpoint).await?;
@@ -21,7 +21,7 @@ pub async fn run(_args: MeArgs, remote: Option<String>) -> Result<(), CliError> 
 }
 
 async fn fetch(endpoint: &Endpoint) -> Result<serde_json::Value, CliError> {
-    let client = reqwest::Client::builder()
+    let client = super::daemon_client()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .build()
@@ -40,11 +40,28 @@ async fn fetch(endpoint: &Endpoint) -> Result<serde_json::Value, CliError> {
             CliError::Message(format!("request to {PATH} failed: {err}"))
         }
     })?;
-    let status = response.status().as_u16();
-    let body = response.text().await.unwrap_or_default();
-    if (200..300).contains(&status) {
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(CliError::Message(redirected(endpoint, &response)));
+    }
+    // A body that times out or is cut off is a transport failure, not a
+    // malformed answer.
+    let body = response.text().await.map_err(|err| {
+        CliError::Message(format!(
+            "reading the answer to {PATH} from {} failed: {err}",
+            endpoint.base_url
+        ))
+    })?;
+    if status.is_success() {
         return serde_json::from_str(&body)
-            .map_err(|err| CliError::Message(format!("{PATH} returned unparseable JSON: {err}")));
+            .ok()
+            .filter(is_me_document)
+            .ok_or_else(|| {
+                CliError::Message(format!(
+                    "{PATH} returned {status} but not a `llmux me` answer — is {} a llmux daemon?",
+                    endpoint.base_url
+                ))
+            });
     }
     let detail = serde_json::from_str::<serde_json::Value>(&body)
         .ok()
@@ -55,11 +72,46 @@ async fn fetch(endpoint: &Endpoint) -> Result<serde_json::Value, CliError> {
         })
         .unwrap_or(body);
     Err(CliError::Message(refusal(
-        status,
-        &detail,
+        status.as_u16(),
+        &clean(&detail),
         endpoint.api_key.is_some(),
         endpoint.remote,
     )))
+}
+
+/// The shape every `GET /llmux/me` answer has: the key's id and the order.
+fn is_me_document(doc: &serde_json::Value) -> bool {
+    doc["key"]["id"].is_string() && doc["order"].is_array()
+}
+
+/// The error for a 3xx: it is not followed (the key would go with it), and
+/// the host it names is shown so a misconfigured or hijacked address shows.
+fn redirected(endpoint: &Endpoint, response: &reqwest::Response) -> String {
+    let target = response
+        .headers()
+        .get(http::header::LOCATION)
+        .and_then(|location| location.to_str().ok())
+        .and_then(|location| {
+            reqwest::Url::parse(&endpoint.base_url)
+                .ok()?
+                .join(location)
+                .ok()
+        })
+        .and_then(|url| {
+            let host = url.host_str()?.to_string();
+            Some(match url.port_or_known_default() {
+                Some(port) => format!("{host}:{port}"),
+                None => host,
+            })
+        })
+        .unwrap_or_else(|| "an unnamed location".to_string());
+    format!(
+        "{PATH} at {} answered {} with a redirect to {} — not followed, so the key was not \
+         sent there; check the daemon address",
+        endpoint.base_url,
+        response.status(),
+        clean(&target)
+    )
 }
 
 /// The error line for a refused `GET /llmux/me`: the daemon's own message,
@@ -95,8 +147,8 @@ fn refusal(status: u16, detail: &str, has_key: bool, remote: bool) -> String {
 /// the loan's end — and the last-served line.
 pub(super) fn render(doc: &serde_json::Value, now: SystemTime) -> String {
     let mut out = String::new();
-    let name = doc["key"]["name"].as_str().unwrap_or("?");
-    let id = doc["key"]["id"].as_str().unwrap_or("?");
+    let name = text(&doc["key"]["name"]).unwrap_or_else(|| "?".into());
+    let id = text(&doc["key"]["id"]).unwrap_or_else(|| "?".into());
     // Writing to a String cannot fail.
     if name == id {
         let _ = writeln!(out, "key: {name}");
@@ -114,14 +166,14 @@ pub(super) fn render(doc: &serde_json::Value, now: SystemTime) -> String {
     let width = |field: &str| {
         members
             .iter()
-            .map(|member| member[field].as_str().unwrap_or("?").chars().count())
+            .map(|member| text(&member[field]).map_or(1, |text| text.chars().count()))
             .max()
             .unwrap_or(0)
     };
     let (label_w, state_w) = (width("label"), width("state"));
     for (i, pool) in order.iter().enumerate() {
-        let label = pool["label"].as_str().unwrap_or("?");
-        let mode = pool["mode"].as_str().unwrap_or("?");
+        let label = text(&pool["label"]).unwrap_or_else(|| "?".into());
+        let mode = text(&pool["mode"]).unwrap_or_else(|| "?".into());
         let _ = writeln!(out, "  {}. {label}  (mode: {mode})", i + 1);
         let rows = pool["members"].as_array().unwrap_or(&empty);
         if rows.is_empty() {
@@ -133,13 +185,17 @@ pub(super) fn render(doc: &serde_json::Value, now: SystemTime) -> String {
             } else {
                 " "
             };
-            let label = member["label"].as_str().unwrap_or("?");
-            let state = member["state"].as_str().unwrap_or("?");
+            let label = text(&member["label"]).unwrap_or_else(|| "?".into());
+            let state = text(&member["state"]).unwrap_or_else(|| "?".into());
             let mut line = format!("     {marker} {label:<label_w$}  {state:<state_w$}");
-            let plan = member["plan"].as_str().map(str::to_string);
-            for part in [plan, used(member), reset_in(member, now), until(member)]
-                .into_iter()
-                .flatten()
+            for part in [
+                text(&member["plan"]),
+                used(member),
+                reset_in(member, now),
+                until(member),
+            ]
+            .into_iter()
+            .flatten()
             {
                 line.push_str("  ");
                 line.push_str(&part);
@@ -180,31 +236,54 @@ fn local_time(secs: u64) -> String {
 
 /// `last served: 12/14 10:03 · claude · Z · claude #1`.
 fn last_served(served: &serde_json::Value) -> String {
-    let Some(at) = served["at"].as_u64() else {
-        return "last served: nothing since the daemon started".to_string();
+    let what = match served["at"].as_u64() {
+        None => "nothing since the daemon started".to_string(),
+        Some(at) => {
+            let mut parts = vec![local_time(at)];
+            parts.extend(text(&served["group"]));
+            match text(&served["pool_label"]) {
+                // No pool label: served from a pool the key no longer walks,
+                // which the daemon does not describe any more.
+                None => parts.push("a pool your key no longer walks".to_string()),
+                Some(pool) => {
+                    parts.push(pool);
+                    parts.push(
+                        text(&served["member"])
+                            .unwrap_or_else(|| "a subscription no longer in that pool".into()),
+                    );
+                }
+            }
+            parts.join(" · ")
+        }
     };
-    let mut parts = vec![local_time(at)];
-    if let Some(group) = served["group"].as_str() {
-        parts.push(group.to_string());
-    }
-    // No pool label: served from a pool the key no longer walks, which the
-    // daemon does not describe any more.
-    let Some(pool) = served["pool_label"].as_str() else {
-        parts.push("a pool your key no longer walks".to_string());
-        return format!("last served: {}", parts.join(" · "));
-    };
-    parts.push(pool.to_string());
-    parts.push(
-        served["member"]
-            .as_str()
-            .unwrap_or("a subscription no longer in that pool")
-            .to_string(),
-    );
-    format!("last served: {}", parts.join(" · "))
+    format!("last served: {what}")
+}
+
+/// A daemon-provided string, ready to print ([`clean`]).
+fn text(value: &serde_json::Value) -> Option<String> {
+    value.as_str().map(clean)
+}
+
+/// `text` with every control character escaped (`\u{1b}`), so a string the
+/// daemon sends — a pool or key named by the operator, an error message —
+/// cannot drive the terminal (no escape or OSC sequences reach it).
+fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
     use super::*;
     use crate::cli::{Cli, Command};
     use clap::Parser as _;
@@ -213,11 +292,11 @@ mod tests {
     fn me_parses_with_and_without_remote() {
         assert!(matches!(
             Cli::try_parse_from(["llmux", "me"]).expect("parse").command,
-            Command::Me(_)
+            Command::Me
         ));
         let cli = Cli::try_parse_from(["llmux", "--remote", "llmux-host", "me"]).expect("parse");
         assert_eq!(cli.remote.as_deref(), Some("llmux-host"));
-        assert!(matches!(cli.command, Command::Me(_)));
+        assert!(matches!(cli.command, Command::Me));
     }
 
     /// The key, each pool in walk order with its members aligned (`►` on the
@@ -305,33 +384,189 @@ mod tests {
         );
     }
 
-    /// Each refusal names what to fix: no key, an unknown key, a dead key, or
-    /// a daemon from before `/llmux/me`.
-    #[test]
-    fn refusals_say_what_to_fix() {
-        let keyless = refusal(403, "GET /llmux/me describes a client key", false, false);
-        assert!(keyless.contains("set proxy.api_key"), "{keyless}");
-        let unknown = refusal(403, "GET /llmux/me describes a client key", true, true);
-        assert!(unknown.contains("check remote.api_key"), "{unknown}");
-        let old = refusal(
-            403,
-            "admin credential required for llmux control endpoints",
-            true,
-            true,
-        );
-        assert!(old.contains("predates `llmux me`"), "{old}");
-        // A 401 keeps the daemon's own cause and points at the setting; with
-        // no key at all (a remote daemon refuses keyless) it says to set one.
-        let dead = refusal(401, "client key revoked", true, true);
+    /// A minimal valid `GET /llmux/me` answer.
+    const ME_DOC: &str = r#"{"key":{"id":"k-1","name":"z"},"order":[],"last_served":null}"#;
+
+    /// A loopback HTTP stub: every connection gets `answer` (raw bytes) and
+    /// is counted. Returns an endpoint that presents a key, and the count.
+    async fn stub(answer: String) -> (Endpoint, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let _ = socket.read(&mut request).await;
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        let endpoint = Endpoint {
+            base_url: format!("http://127.0.0.1:{port}"),
+            api_key: Some("lmk-test-secret".into()),
+            remote: true,
+            host: "127.0.0.1".into(),
+            port,
+        };
+        (endpoint, hits)
+    }
+
+    /// A whole HTTP/1.1 answer; each header line ends in `\r\n`.
+    fn http(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn message(err: CliError) -> String {
+        match err {
+            CliError::Message(message) => message,
+            other => panic!("expected a message, got {other:?}"),
+        }
+    }
+
+    /// Review P1-a: a 3xx is never followed, so the key never reaches the
+    /// host it names; the error names that host. The same holds for the
+    /// shared client of `llmux key` / `llmux pool`.
+    #[tokio::test]
+    async fn a_redirect_is_not_followed_and_the_key_is_not_sent_on() {
+        let json = "Content-Type: application/json\r\n";
+        let (elsewhere, reached) = stub(http("200 OK", json, ME_DOC)).await;
+        let location = format!("Location: {}/llmux/me\r\n", elsewhere.base_url);
+        let (daemon, _) = stub(http("302 Found", &location, "")).await;
+        let refused = message(fetch(&daemon).await.expect_err("a redirect is refused"));
+        let host = format!("127.0.0.1:{}", elsewhere.port);
+        assert!(refused.contains(&host), "{refused}");
         assert_eq!(
-            dead,
+            reached.load(Ordering::SeqCst),
+            0,
+            "the other origin got nothing"
+        );
+        assert!(super::super::keys::get(&daemon, "/llmux/keys")
+            .await
+            .is_err());
+        assert_eq!(reached.load(Ordering::SeqCst), 0, "nor from `llmux key`");
+    }
+
+    /// Review P2-b: an answer cut off mid-body is a transport failure, not
+    /// malformed JSON.
+    #[tokio::test]
+    async fn an_answer_cut_short_is_a_transport_error() {
+        let (daemon, _) = stub(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\
+             Connection: close\r\n\r\n{\"key\":"
+                .to_string(),
+        )
+        .await;
+        let failed = message(fetch(&daemon).await.expect_err("cut short"));
+        assert!(failed.contains("reading the answer"), "{failed}");
+        assert!(!failed.contains("unparseable"), "{failed}");
+    }
+
+    /// Review P2-c: a 200 that is not a `/llmux/me` document fails instead
+    /// of printing an empty view.
+    #[tokio::test]
+    async fn a_200_that_is_not_a_me_document_fails() {
+        for body in [
+            r#"{"type":"error","error":{"message":"nope"}}"#,
+            "[]",
+            r#"{"key":{"name":"z"},"order":[]}"#,
+            r#"{"key":{"id":"k-1","name":"z"}}"#,
+        ] {
+            let (daemon, _) = stub(http("200 OK", "", body)).await;
+            let failed = message(fetch(&daemon).await.expect_err(body));
+            assert!(
+                failed.contains("not a `llmux me` answer"),
+                "{body}: {failed}"
+            );
+        }
+        let (daemon, _) = stub(http("200 OK", "", ME_DOC)).await;
+        assert_eq!(fetch(&daemon).await.expect("valid")["key"]["id"], "k-1");
+    }
+
+    /// Each refusal, read from a real HTTP answer, names what to fix: no key,
+    /// an unknown key, a dead key, or a daemon from before `/llmux/me`.
+    #[tokio::test]
+    async fn refusals_say_what_to_fix() {
+        let error = |text: &str| {
+            format!(
+                r#"{{"type":"error","error":{{"type":"authentication_error","message":"{text}"}}}}"#
+            )
+        };
+        let cases = [
+            (
+                "403 Forbidden",
+                error("GET /llmux/me describes a client key"),
+                false,
+                "no key is configured: set remote.api_key",
+            ),
+            (
+                "403 Forbidden",
+                error("GET /llmux/me describes a client key"),
+                true,
+                "the daemon does not know this key; check remote.api_key",
+            ),
+            (
+                "403 Forbidden",
+                error("admin credential required for llmux control endpoints"),
+                true,
+                "predates `llmux me`",
+            ),
+            (
+                "401 Unauthorized",
+                error("Invalid proxy API key"),
+                false,
+                "no key is configured: set remote.api_key",
+            ),
+            (
+                "404 Not Found",
+                "not found".to_string(),
+                true,
+                "predates `llmux me`",
+            ),
+        ];
+        for (status, body, keyed, expected) in cases {
+            let (mut daemon, _) = stub(http(status, "", &body)).await;
+            if !keyed {
+                daemon.api_key = None;
+            }
+            let refused = message(fetch(&daemon).await.expect_err(status));
+            assert!(refused.contains(expected), "{status}: {refused}");
+        }
+        let (daemon, _) = stub(http("401 Unauthorized", "", &error("client key revoked"))).await;
+        assert_eq!(
+            message(fetch(&daemon).await.expect_err("401")),
             "/llmux/me returned 401: client key revoked — check remote.api_key in llmux.json"
         );
-        let remote_keyless = refusal(401, "Invalid proxy API key", false, true);
-        assert!(
-            remote_keyless.contains("no key is configured: set remote.api_key"),
-            "{remote_keyless}"
+    }
+
+    /// Review P2-d: operator-named strings are printed with their control
+    /// characters escaped, so a pool name cannot drive the terminal.
+    #[test]
+    fn render_escapes_control_characters() {
+        let hostile = "lent\u{1b}]52;c;aGk=\u{7}";
+        let doc = serde_json::json!({
+            "key": {"id": "k-1", "name": hostile},
+            "order": [{"pool": "lent", "label": hostile, "mode": hostile, "members": [
+                {"label": hostile, "group": "claude", "plan": hostile, "used": null,
+                 "resets_at": null, "state": hostile, "current": false, "until": null},
+            ]}],
+            "last_served": {"at": 1_800_000_000u64, "group": hostile, "pool_label": hostile, "member": hostile},
+        });
+        let out = render(
+            &doc,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
         );
-        assert!(refusal(404, "not found", true, false).contains("predates"));
+        assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
+        assert!(out.contains(r"lent\u{1b}]52;c;aGk=\u{7}"), "{out}");
     }
 }

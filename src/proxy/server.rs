@@ -2611,7 +2611,25 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             client_auth,
         ))
+        // Outermost, so the gate's own refusals are covered too.
+        .layer(axum::middleware::from_fn(control_plane_never_cached))
         .with_state(state)
+}
+
+/// Every control-plane answer ([`is_control_plane`]: `/llmux/*` but the
+/// model catalog) — the gate's refusals included — is private to the
+/// credential that asked: never stored by a cache, and varying by the
+/// credential headers. A shared cache keyed by URL could otherwise replay an
+/// admin's `/llmux/status` to a caller that never passes [`client_auth`].
+/// The data plane is untouched.
+async fn control_plane_never_cached(req: axum::extract::Request, next: Next) -> Response {
+    let control = is_control_plane(req.uri().path());
+    let response = next.run(req).await;
+    if control {
+        private_answer(response)
+    } else {
+        response
+    }
 }
 
 /// `HEAD|GET /` → 200 "llmux", answered locally (never forwarded, never
@@ -3528,7 +3546,9 @@ async fn status(State(state): State<AppState>) -> Response {
 
 /// `GET /llmux/me` — the caller's own pools (`.prd/28` trace T4): its walk
 /// order, each pool's subscriptions, and which one served it last
-/// ([`crate::proxy::key_view::me_json`]). Read-only, one pool snapshot. The
+/// ([`crate::proxy::key_view::me_json`]). Read-only, one pool snapshot paired
+/// with the routing it was read under; never cached
+/// ([`control_plane_never_cached`]). The
 /// gate admits any live issued key and the legacy key here
 /// ([`is_key_holder_view`]); the tenant is re-checked so a request that
 /// bypassed the gate never reads a view.
@@ -3540,8 +3560,14 @@ async fn me_endpoint(State(state): State<AppState>, req: axum::extract::Request)
     else {
         return auth_error(StatusCode::FORBIDDEN, KEY_HOLDER_VIEW_KEYLESS);
     };
-    let snapshot = state.pool.snapshot();
-    let routing = state.pool_routing.get();
+    // Pool writes hold the config write lock from their read through the live
+    // apply (membership, then the routing swap), so under it the two reads
+    // see either all of a write or none of it. Sync section: no `.await`
+    // while the guard lives.
+    let (routing, snapshot) = {
+        let _config_write = crate::config::write_lock();
+        routing_and_snapshot(|| state.pool_routing.get(), || state.pool.snapshot())
+    };
     let order = routing.order_for(&tenant.id);
     let last_served = state.hub.last_served(&tenant.id);
     let body = crate::proxy::key_view::me_json(&crate::proxy::key_view::ViewInput {
@@ -3555,12 +3581,40 @@ async fn me_endpoint(State(state): State<AppState>, req: axum::extract::Request)
         last_served: last_served.as_ref(),
         now: SystemTime::now(),
     });
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        format!("{body:#}"),
-    )
-        .into_response()
+    axum::Json(body).into_response()
+}
+
+/// The routing and the pool snapshot `GET /llmux/me` reads, as one pair: the
+/// routing, the snapshot, then the routing again. A pool write applies the
+/// membership and then swaps the routing ([`AppState::apply_pool_config`]).
+/// The handler reads under the config write lock, which every in-process
+/// write holds through that apply; the re-read is the second line, for an
+/// apply outside the lock (boot): a swap between the two routing reads means
+/// the snapshot is taken once more, paired with the routing read after it.
+fn routing_and_snapshot<R, S>(
+    mut routing: impl FnMut() -> Arc<R>,
+    mut snapshot: impl FnMut() -> S,
+) -> (Arc<R>, S) {
+    let before = routing();
+    let taken = snapshot();
+    let after = routing();
+    if Arc::ptr_eq(&before, &after) {
+        return (after, taken);
+    }
+    let taken = snapshot();
+    (routing(), taken)
+}
+
+/// Mark an answer as private to the credential that asked: never stored by a
+/// cache, and varying by the credential headers.
+fn private_answer(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::VARY,
+        HeaderValue::from_static("x-api-key, authorization"),
+    );
+    response
 }
 
 /// Any path under `/llmux/me/` (admin only — the gate refuses everyone
@@ -5674,6 +5728,112 @@ mod tests {
         assert!(!is_control_plane("/models"));
         assert!(!is_control_plane("/llmux/models"));
         assert!(!is_control_plane("/"));
+    }
+
+    /// Review P2-a: the view never pairs a pool snapshot with a routing it
+    /// was not read under — a routing swap between the two reads makes the
+    /// snapshot be read again, after it.
+    #[test]
+    fn me_rereads_the_snapshot_after_a_routing_swap() {
+        let (before, after) = (Arc::new("old order"), Arc::new("new order"));
+        let routing_reads = std::cell::Cell::new(0);
+        let snapshot_reads = std::cell::Cell::new(0);
+        // The routing swaps after its first read (a pool write lands between
+        // the reads); snapshot `n` is the n-th one taken.
+        let (routing, snapshot) = routing_and_snapshot(
+            || {
+                routing_reads.set(routing_reads.get() + 1);
+                if routing_reads.get() == 1 {
+                    before.clone()
+                } else {
+                    after.clone()
+                }
+            },
+            || {
+                snapshot_reads.set(snapshot_reads.get() + 1);
+                snapshot_reads.get()
+            },
+        );
+        assert!(Arc::ptr_eq(&routing, &after));
+        assert_eq!(snapshot, 2, "taken again under the new routing");
+        // No swap: one snapshot.
+        snapshot_reads.set(0);
+        let (routing, snapshot) = routing_and_snapshot(
+            || before.clone(),
+            || {
+                snapshot_reads.set(snapshot_reads.get() + 1);
+                snapshot_reads.get()
+            },
+        );
+        assert!(Arc::ptr_eq(&routing, &before));
+        assert_eq!(snapshot, 1);
+    }
+
+    /// Review (consistency): a `/llmux/me` read waits for a pool write in
+    /// progress — the write holds the config write lock from its read through
+    /// the live apply — so it never returns the half-applied state between
+    /// "membership applied" and "routing swapped".
+    #[test]
+    fn me_waits_for_a_pool_write_in_progress() {
+        let mut config = Config {
+            accounts: vec![oauth_account("a"), oauth_account("b")],
+            ..Default::default()
+        };
+        config.client_keys.push(pool_client_key("k-1"));
+        let pool = AccountPool::new(&config.accounts);
+        let state = AppState::new(config.clone(), pool, None, None).expect("state");
+        // The write: `a` joins a new pool `lent`, which k-1 then walks.
+        let mut written = config;
+        written
+            .pools
+            .insert("lent".into(), crate::config::PoolConfig::default());
+        written.account_pools.insert("a".into(), pool_entry("lent"));
+        written
+            .key_pools
+            .insert("k-1".into(), pool_names(&["lent"]));
+
+        let guard = crate::config::write_lock();
+        // Its first half: the membership, not yet the routing.
+        state.pool.apply_pools(
+            &written.pools,
+            &written.account_pools,
+            &live_key_ids(&written),
+        );
+        let reader = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("runtime");
+                runtime.block_on(async move {
+                    let mut request = axum::extract::Request::new(axum::body::Body::empty());
+                    request.extensions_mut().insert(crate::proxy::keys::Tenant {
+                        id: "k-1".into(),
+                        name: "name-k-1".into(),
+                        admin: true,
+                        retired_secret: false,
+                    });
+                    let response = me_endpoint(State(state), request).await;
+                    axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .expect("body")
+                })
+            })
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!reader.is_finished(), "the read waits for the write");
+        state.pool_routing.swap(&written);
+        drop(guard);
+        let body: serde_json::Value =
+            serde_json::from_slice(&reader.join().expect("reader")).expect("json");
+        let order: Vec<&str> = body["order"]
+            .as_array()
+            .expect("order")
+            .iter()
+            .map(|pool| pool["pool"].as_str().expect("pool"))
+            .collect();
+        assert_eq!(order, ["key:k-1", "lent", "shared"], "{body}");
+        assert_eq!(body["order"][1]["members"][0]["label"], "a", "{body}");
     }
 
     /// `.prd/28` T4: `/llmux/me` stays control plane (a retired secret is

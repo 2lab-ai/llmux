@@ -5877,7 +5877,12 @@ impl App {
             Backend::Local(state) => match crate::config::load() {
                 Ok(config) => {
                     let n = config.accounts.len();
-                    state.apply_roster(&config);
+                    // Like every in-process config apply: under the write
+                    // lock, so a `/llmux/me` read never sees half of it.
+                    {
+                        let _config_write = crate::config::write_lock();
+                        state.apply_roster(&config);
+                    }
                     let msg = format!("config reloaded: {n} account(s)");
                     state.hub.push_note(msg.clone(), false, now);
                     self.set_status(StatusMsg::ok(msg));
@@ -6649,7 +6654,9 @@ pub async fn run_local(state: crate::proxy::server::AppState) -> std::io::Result
 /// lost connection shows a reconnect banner and keeps retrying — never
 /// crashes the client.
 pub async fn run_remote(opts: RemoteOptions) -> std::io::Result<()> {
-    let client = reqwest::Client::builder()
+    // Every attach-mode request carries the daemon key: never follow a
+    // redirect with it ([`crate::cli::daemon_client`]).
+    let client = crate::cli::daemon_client()
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(3))
         .build()

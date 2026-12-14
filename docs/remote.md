@@ -80,7 +80,8 @@ requests require a valid key. See [Codex frontend](codex-frontend/README.md).
 ## Transport security
 
 Endpoints are plain `http://` and carry the api_key plus prompt traffic in the
-clear. Use remote mode **only over a trusted, encrypted overlay (Tailscale /
+clear. The CLI never follows a redirect from the daemon address: the key would
+travel with it, so a `3xx` is an error that names the host it pointed to. Use remote mode **only over a trusted, encrypted overlay (Tailscale /
 WireGuard)** — ownership is not encryption, so a LAN alone is not enough.
 llmux does not terminate TLS.
 

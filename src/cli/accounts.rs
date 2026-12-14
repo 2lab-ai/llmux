@@ -224,7 +224,7 @@ async fn list_live(endpoint: &Endpoint) -> Result<(), CliError> {
 
 /// A bounded HTTP client for the control calls.
 fn control_client() -> Result<reqwest::Client, CliError> {
-    reqwest::Client::builder()
+    super::daemon_client()
         .connect_timeout(CONTROL_CONNECT_TIMEOUT)
         .timeout(CONTROL_READ_TIMEOUT)
         .build()
