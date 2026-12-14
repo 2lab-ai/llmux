@@ -749,8 +749,16 @@ fn translate_request_at(
         }
     }
     let effort = resolve_reasoning_effort(body, shape.effort.as_deref(), &upstream_model);
-    // `persistent` survives the clamp only on a model with the mode.
-    let persistent = effort.as_deref() == Some(PERSISTENT_EFFORT);
+    // `persistent` survives the clamp only on a model with the mode. The turn
+    // instructions are for agent turns — a request with tools. A tool-less
+    // request (compaction, a summary, a title) is one generation: telling it to
+    // use a 24-hour budget and keep going would only slow it, whether the
+    // effort came from the request or from a configured override.
+    let agent_turn = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty());
+    let persistent = effort.as_deref() == Some(PERSISTENT_EFFORT) && agent_turn;
     let (mut upstream, client_stream) = responses_request::build_responses_body(
         body,
         &RequestPlan {
@@ -2937,6 +2945,14 @@ mod tests {
         })
     }
 
+    /// An agent turn: the same request with a tool, as Claude Code sends it.
+    fn agent_body(model: &str, effort: &str) -> Value {
+        let mut body = effort_body(model, effort);
+        body["tools"] =
+            json!([{"name":"Bash","description":"run","input_schema":{"type":"object"}}]);
+        body
+    }
+
     #[test]
     fn persistent_goes_on_the_wire_as_disabled_on_generation_6_3() {
         // openai/codex protocol/src/openai_models/reasoning_effort.rs: "Keep
@@ -3100,7 +3116,7 @@ mod tests {
 
     #[test]
     fn a_persistent_turn_carries_the_codex_budget_instructions_last() {
-        let body = effort_body("gpt-6.3-astra[1m]", "persistent");
+        let body = agent_body("gpt-6.3-astra[1m]", "persistent");
         let (upstream, _) = translate_request_at(&body, "s", &CodexShape::default(), DEC_14_0920)
             .expect("translate");
         let last = upstream["input"]
@@ -3137,7 +3153,7 @@ mod tests {
             ("gpt-6.2-astra", "persistent"),
             ("gpt-5.6-sol", "persistent"),
         ] {
-            let body = effort_body(model, effort);
+            let body = agent_body(model, effort);
             let (upstream, _) =
                 translate_request_at(&body, "s", &CodexShape::default(), DEC_14_0920)
                     .expect("translate");
@@ -3174,5 +3190,48 @@ mod tests {
             .expect("build");
         let body: Value = serde_json::from_slice(&request.body).expect("json");
         assert_eq!(body["input"], own);
+    }
+
+    #[test]
+    fn persistent_instructions_keep_the_conversation_and_add_one_item() {
+        let plain = agent_body("gpt-6.3-astra", "max");
+        let persistent = agent_body("gpt-6.3-astra", "persistent");
+        let (a, _) = translate_request_at(&plain, "s", &CodexShape::default(), DEC_14_0920)
+            .expect("translate");
+        let (b, _) = translate_request_at(&persistent, "s", &CodexShape::default(), DEC_14_0920)
+            .expect("translate");
+        let a = a["input"].as_array().expect("input").clone();
+        let b = b["input"].as_array().expect("input").clone();
+        assert_eq!(b.len(), a.len() + 1);
+        assert_eq!(&b[..a.len()], &a[..]);
+    }
+
+    #[test]
+    fn a_tool_less_persistent_request_gets_no_turn_instructions() {
+        // Compaction, a summary or a title is one generation, even when the
+        // operator configured persistent for every codex request.
+        let pinned = CodexShape {
+            effort: Some("persistent".into()),
+            ..CodexShape::default()
+        };
+        let body = effort_body("gpt-6.3-astra", "low");
+        let (upstream, _) =
+            translate_request_at(&body, "s", &pinned, DEC_14_0920).expect("translate");
+        assert_eq!(upstream["reasoning"]["effort"], "disabled");
+        assert!(developer_texts(&upstream).is_empty());
+    }
+
+    #[test]
+    fn native_disabled_on_a_model_without_the_mode_runs_its_strongest_level() {
+        let provider = CodexProvider::new("https://chatgpt.com/backend-api/codex");
+        for (model, wire) in [("gpt-6.2-astra", "max"), ("gpt-5.5", "xhigh")] {
+            let input =
+                json!({ "model": model, "input": "hi", "reasoning": {"effort": "disabled"} });
+            let request = provider
+                .build_responses_request(&input, &codex_credential())
+                .expect("build");
+            let body: Value = serde_json::from_slice(&request.body).expect("json");
+            assert_eq!(body["reasoning"]["effort"], wire, "{model}");
+        }
     }
 }

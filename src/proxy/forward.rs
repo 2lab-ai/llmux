@@ -193,8 +193,8 @@ pub fn classify_send_error(_err: &reqwest::Error) -> UpstreamSignal {
 /// ingress (a native client sends its own effort; `body` is only its metadata
 /// summary there), or an llmux-internal request — a title, status, quota or
 /// helper turn (subagent, compaction, summary) keeps its own effort, so a
-/// persistent session never turns them into 24-hour turns. Built once at
-/// entry: the header is the only reason to re-serialize the body.
+/// persistent session never turns them into 24-hour turns. Built at most once
+/// per request, and only when a codex arm needs the body.
 fn effort_header_body(
     headers: &HeaderMap,
     body: &Bytes,
@@ -411,9 +411,10 @@ struct ForwardContext {
     headers: HeaderMap,
     body: Bytes,
     /// `body` with `output_config.effort` set from the `x-llmux-effort`
-    /// header, built once at entry ([`effort_header_body`]); `None` when the
-    /// header does not apply. Only the codex arms read it ([`Self::codex_body`]).
-    codex_effort_body: Option<Bytes>,
+    /// header ([`effort_header_body`]), built the first time a codex arm asks
+    /// ([`Self::codex_body`]) — a request routed elsewhere never pays for it;
+    /// `None` inside when the header does not apply.
+    codex_effort_body: std::sync::OnceLock<Option<Bytes>>,
     request_id: u64,
     log_enabled: bool,
     sections: Vec<String>,
@@ -487,7 +488,18 @@ impl ForwardContext {
     /// arms read it — the header never changes what an anthropic, grok, gemini
     /// or openrouter backend gets.
     fn codex_body(&self) -> &[u8] {
-        self.codex_effort_body.as_deref().unwrap_or(&self.body)
+        self.codex_effort_body
+            .get_or_init(|| {
+                let messages = self.path_query.split('?').next() == Some("/v1/messages");
+                effort_header_body(
+                    &self.headers,
+                    &self.body,
+                    self.native.is_some() || !messages,
+                    self.kind.as_deref().unwrap_or(""),
+                )
+            })
+            .as_deref()
+            .unwrap_or(&self.body)
     }
 
     /// The Responses request body, on the Responses ingress only.
@@ -1698,12 +1710,6 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         tenant: tenant.clone(),
         excerpt: classified.excerpt.clone(),
     });
-    let codex_effort_body = effort_header_body(
-        &parts.headers,
-        &body,
-        native.is_some() || parts.uri.path() != "/v1/messages",
-        classified.kind,
-    );
     let mut ctx = ForwardContext {
         endpoint_origin,
         native: native.clone(),
@@ -1714,7 +1720,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         path_query,
         headers: parts.headers,
         body,
-        codex_effort_body,
+        codex_effort_body: std::sync::OnceLock::new(),
         request_id: state
             .logger
             .as_ref()
@@ -5800,7 +5806,7 @@ mod tests {
             path_query: "/v1/messages".to_string(),
             headers: HeaderMap::new(),
             body: Bytes::from(format!(r#"{{"model":"{model}","messages":[]}}"#)),
-            codex_effort_body: None,
+            codex_effort_body: std::sync::OnceLock::new(),
             request_id: 0,
             log_enabled: false,
             sections: Vec::new(),
@@ -5830,7 +5836,6 @@ mod tests {
             crate::provider::codex::EFFORT_HEADER,
             http::HeaderValue::from_static("persistent"),
         );
-        ctx.codex_effort_body = effort_header_body(&ctx.headers, &ctx.body, false, "main");
         let codex: serde_json::Value =
             serde_json::from_slice(ctx.codex_body()).expect("codex body is json");
         assert_eq!(codex["output_config"]["effort"], "persistent");

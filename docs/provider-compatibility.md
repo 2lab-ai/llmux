@@ -396,7 +396,10 @@ tool-call thought signatures are the one form of carried reasoning; see
   check before ending the turn — and a deadline. On incoming Messages llmux adds the same
   developer message as the last input item, with the deadline 24 hours after the start of the
   current 12-hour UTC window (Codex renews a 24-hour deadline every 12 hours of a turn; a proxy
-  sees requests, not turns). The same problem then took 2,039 tokens and checked its answer.
+  sees requests, not turns). Only agent turns — requests with tools — get it; a tool-less
+  request (compaction, a summary, a title) is one generation and keeps no budget, even when the
+  effort comes from a configured override. The same problem then took 2,039 tokens and checked
+  its answer.
   Codex's sentence about its `clock.curr_time` tool names a shell command instead. Codex's
   longer `persistent_instructions` are not sent: they direct Codex-only tools. The Responses
   ingress adds nothing — a native Codex client sends its own.
