@@ -402,9 +402,16 @@ tool-call thought signatures are the one form of carried reasoning; see
   ingress adds nothing — a native Codex client sends its own.
 - **Choosing it from Claude Code.** Claude Code accepts only `low`..`max` for `--effort`. A
   Claude Code client asks for `persistent` with the `x-llmux-effort` request header, for example
-  `ANTHROPIC_CUSTOM_HEADERS="x-llmux-effort: persistent"`. The header sets the effort of codex
-  requests on incoming Messages only; Claude, Grok, Gemini and OpenRouter requests are sent
-  unchanged. A configured `codex.reasoning_effort` still wins over the header.
+  `ANTHROPIC_CUSTOM_HEADERS="x-llmux-effort: persistent"`. The header sets the effort of the
+  session's own codex requests on incoming Messages. It does not apply to llmux-internal requests
+  — titles, status lines, quota checks and helper turns (subagents, compaction, summaries) keep
+  their own effort, so they never become 24-hour turns — nor to the Responses or Gemini API
+  ingress, where a native client sends its own effort. Claude, Grok, Gemini and OpenRouter
+  requests are sent unchanged, and the header itself is not forwarded to Anthropic or OpenRouter.
+  A configured `codex.reasoning_effort` still wins over the header.
+- **On other backends.** A Responses request with `persistent` or `disabled` that a non-codex
+  backend serves (Claude, OpenRouter, Grok, Gemini) runs `max`, and the response reports the
+  change in its compatibility warnings.
 
 ## How to check any request yourself
 

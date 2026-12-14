@@ -368,6 +368,13 @@ pub fn messages_request(v: &Value) -> Result<Value, String> {
         result["_llmux_output_format"] = format.clone();
     }
     if let Some(effort) = v.pointer("/reasoning/effort") {
+        // Codex's persistent mode (`persistent`, wire `disabled`) exists only
+        // on the codex backend, whose native leg never takes this path; every
+        // backend that does runs its strongest level instead (#349).
+        let effort = match effort.as_str() {
+            Some("persistent" | "disabled") => json!("max"),
+            _ => effort.clone(),
+        };
         result["output_config"] = json!({"effort":effort});
     }
     if definitions.iter().any(|t| {
@@ -930,6 +937,21 @@ mod tests {
         }
         assert!(
             validate(br#"{"model":"sol","input":"hi","reasoning":{"effort":"forever"}}"#).is_err()
+        );
+    }
+    #[test]
+    fn persistent_becomes_max_for_backends_reached_through_messages() {
+        // Claude, OpenRouter, Grok and Gemini on the Responses ingress go
+        // through this translation; none has Codex's persistent mode.
+        for effort in ["persistent", "disabled"] {
+            let v = json!({"model":"opus","input":"hi","reasoning":{"effort":effort}});
+            let m = messages_request(&v).unwrap();
+            assert_eq!(m["output_config"]["effort"], "max", "{effort}");
+        }
+        let v = json!({"model":"opus","input":"hi","reasoning":{"effort":"high"}});
+        assert_eq!(
+            messages_request(&v).unwrap()["output_config"]["effort"],
+            "high"
         );
     }
     #[test]

@@ -562,16 +562,12 @@ const PERSISTENT_REFRESH_SECS: u64 = 43_200;
 /// twice a day (it rides the tail of the input, after the cached prefix).
 /// Codex's format: `%Y-%m-%d %H:%M:%S UTC`.
 fn persistent_deadline(now_secs: u64) -> String {
+    // On a 12-hour boundary: the hour is 00 or 12, minutes and seconds zero.
     let deadline = now_secs - now_secs % PERSISTENT_REFRESH_SECS + PERSISTENT_BUDGET_SECS;
     let days = i64::try_from(deadline / 86_400).unwrap_or(0);
     let (year, month, day) = crate::tui::format::civil_from_days(days);
-    let secs = deadline % 86_400;
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
-        secs / 3600,
-        secs % 3600 / 60,
-        secs % 60
-    )
+    let hour = deadline % 86_400 / 3600;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:00:00 UTC")
 }
 
 /// The developer message a persistent turn ends its input with.
@@ -2986,7 +2982,6 @@ mod tests {
             let (upstream, _) =
                 translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
             assert_eq!(upstream["reasoning"]["effort"], wire, "{model}");
-            assert_ne!(upstream["reasoning"]["effort"], "disabled", "{model}");
         }
     }
 
@@ -3112,8 +3107,15 @@ mod tests {
             .as_array()
             .and_then(|a| a.last())
             .expect("input");
+        // A well-formed Responses input item: a developer message of input_text.
+        assert_eq!(last["type"], "message");
         assert_eq!(last["role"], "developer");
-        let text = developer_texts(&upstream).join("\n");
+        assert_eq!(last["content"][0]["type"], "input_text");
+        let text = last["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_string();
+        assert_eq!(developer_texts(&upstream).len(), 1);
         assert!(text.starts_with("<developer_instructions>"), "{text}");
         assert!(text.contains("Be extremely persistent."), "{text}");
         assert!(text.contains("keep going"), "{text}");
@@ -3161,5 +3163,16 @@ mod tests {
         let body: Value = serde_json::from_slice(&request.body).expect("json");
         assert_eq!(body["reasoning"]["effort"], "disabled");
         assert!(developer_texts(&body).is_empty());
+        // A client that already sent its own budget instructions keeps exactly them.
+        let own = json!([
+            {"type":"message","role":"developer","content":[{"type":"input_text","text":"<developer_instructions>client budget</developer_instructions>"}]},
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
+        ]);
+        let input = json!({ "model": "gpt-6.3-astra", "input": own.clone(), "reasoning": {"effort": "disabled"} });
+        let request = provider
+            .build_responses_request(&input, &codex_credential())
+            .expect("build");
+        let body: Value = serde_json::from_slice(&request.body).expect("json");
+        assert_eq!(body["input"], own);
     }
 }
