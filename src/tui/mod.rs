@@ -136,8 +136,18 @@ const CODEX_MODELS: &[&str] = &[
 /// "" = BYPASS — the client's `output_config.effort` rides through (UI-3
 /// U12). A concrete value OVERRIDES every request. `max` is native on the
 /// gpt-5.6 / gpt-6 / gpt-6.1 / gpt-6.2 / gpt-6.3 families, and clamps to `xhigh` on
-/// older models.
-const CODEX_EFFORTS: &[&str] = &["", "minimal", "low", "medium", "high", "xhigh", "max"];
+/// older models. `persistent` is Codex's persistent mode on generation 6.3
+/// (sent as `disabled`); other models run it as their strongest level.
+const CODEX_EFFORTS: &[&str] = &[
+    "",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 /// Grok effort rotation for the group-settings bar (UI-3 U12); "" = bypass.
 /// Values are the config superset (`none|low|medium|high|xhigh`) — per-model
 /// clamping happens at request time in the provider (`grok-4.6` keeps

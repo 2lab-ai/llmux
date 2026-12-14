@@ -402,9 +402,10 @@ mod tests {
             "{json}"
         );
         // The gpt-6.3-astra rows (2026-12-13) lead the codex block, then the
-        // gpt-6.2 rows (2026-11-18), each id verbatim.
+        // gpt-6.2 rows (2026-11-18), each id verbatim. Their menu ends at
+        // `persistent` (#349).
         assert!(
-            json.contains(r#"{"model":"gpt-6.3-astra[1m]","label":"GPT-6.3-Astra [1M]","description":"codex · efforts low…ultra · ctx 1000000"},{"model":"gpt-6.3-astra","label":"GPT-6.3-Astra","description":"codex · efforts low…ultra · ctx 272000"},{"model":"gpt-6.2-sol[1m]""#),
+            json.contains(r#"{"model":"gpt-6.3-astra[1m]","label":"GPT-6.3-Astra [1M]","description":"codex · efforts low…persistent · ctx 1000000"},{"model":"gpt-6.3-astra","label":"GPT-6.3-Astra","description":"codex · efforts low…persistent · ctx 272000"},{"model":"gpt-6.2-sol[1m]""#),
             "{json}"
         );
         // The bare Opus / Sonnet rows advertise 1M since 2026-12-13.

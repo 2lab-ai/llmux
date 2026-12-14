@@ -188,12 +188,41 @@ pub fn classify_send_error(_err: &reqwest::Error) -> UpstreamSignal {
     UpstreamSignal::Transient
 }
 
+/// The Messages body with the `x-llmux-effort` header applied (#349), or
+/// `None` when it does not apply: no header, an unknown value, a non-Messages
+/// ingress (a native client sends its own effort; `body` is only its metadata
+/// summary there), or an llmux-internal request — a title, status, quota or
+/// helper turn (subagent, compaction, summary) keeps its own effort, so a
+/// persistent session never turns them into 24-hour turns. Built at most once
+/// per request, and only when a codex arm needs the body.
+fn effort_header_body(
+    headers: &HeaderMap,
+    body: &Bytes,
+    not_messages: bool,
+    kind: &str,
+) -> Option<Bytes> {
+    if not_messages || !headers.contains_key(crate::provider::codex::EFFORT_HEADER) {
+        return None;
+    }
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    if super::internal_requests::task(&value, kind).is_some() {
+        return None;
+    }
+    match crate::provider::codex::apply_effort_header(body, headers) {
+        std::borrow::Cow::Owned(rewritten) => Some(Bytes::from(rewritten)),
+        std::borrow::Cow::Borrowed(_) => None,
+    }
+}
+
 /// Strip hop-by-hop headers, `accept-encoding` (avoid decompression
 /// mismatch) and `content-length` (recomputed by reqwest from the buffered
 /// body) from an outgoing request.
 pub fn strip_hop_by_hop(headers: &mut HeaderMap) {
     headers.remove(super::internal_requests::LAUNCH_MODEL_HEADER);
     headers.remove(super::internal_requests::LAUNCH_TIME_HEADER);
+    // llmux's own per-request effort (#349): read into the codex body, never
+    // sent on to Anthropic or OpenRouter.
+    headers.remove(crate::provider::codex::EFFORT_HEADER);
     for name in HOP_BY_HOP_HEADERS {
         headers.remove(name);
     }
@@ -381,6 +410,11 @@ struct ForwardContext {
     path_query: String,
     headers: HeaderMap,
     body: Bytes,
+    /// `body` with `output_config.effort` set from the `x-llmux-effort`
+    /// header ([`effort_header_body`]), built the first time a codex arm asks
+    /// ([`Self::codex_body`]) — a request routed elsewhere never pays for it;
+    /// `None` inside when the header does not apply.
+    codex_effort_body: std::sync::OnceLock<Option<Bytes>>,
     request_id: u64,
     log_enabled: bool,
     sections: Vec<String>,
@@ -448,6 +482,26 @@ struct ForwardContext {
 }
 
 impl ForwardContext {
+    /// The Messages body the codex provider translates and Activity reads:
+    /// the client's body with the `x-llmux-effort` header applied when it
+    /// applies ([`effort_header_body`]), else the body itself. Only the codex
+    /// arms read it — the header never changes what an anthropic, grok, gemini
+    /// or openrouter backend gets.
+    fn codex_body(&self) -> &[u8] {
+        self.codex_effort_body
+            .get_or_init(|| {
+                let messages = self.path_query.split('?').next() == Some("/v1/messages");
+                effort_header_body(
+                    &self.headers,
+                    &self.body,
+                    self.native.is_some() || !messages,
+                    self.kind.as_deref().unwrap_or(""),
+                )
+            })
+            .as_deref()
+            .unwrap_or(&self.body)
+    }
+
     /// The Responses request body, on the Responses ingress only.
     fn responses_input(&self) -> Option<&serde_json::Value> {
         self.native
@@ -460,7 +514,7 @@ impl ForwardContext {
             .as_ref()
             .filter(|r| r.group() == BackendGroup::Codex)
             .map(|r| r.meta())
-            .unwrap_or_else(|| state.codex.request_meta(&self.body))
+            .unwrap_or_else(|| state.codex.request_meta(self.codex_body()))
     }
 
     fn grok_meta(&self, state: &AppState) -> (String, Option<String>) {
@@ -1666,6 +1720,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         path_query,
         headers: parts.headers,
         body,
+        codex_effort_body: std::sync::OnceLock::new(),
         request_id: state
             .logger
             .as_ref()
@@ -2151,7 +2206,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                         input
                             .pointer("/reasoning/effort")
                             .and_then(serde_json::Value::as_str),
-                        Some("minimal" | "ultra")
+                        Some("minimal" | "ultra" | "persistent" | "disabled")
                     ) {
                         report.warnings.push("reasoning.effort");
                     }
@@ -2589,7 +2644,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                             .codex
                             .build_request_with_shape(&route.body, &credential, shape)
                             .and_then(|out| with_title_format(route, out)),
-                        _ => state.codex.build_request(&ctx.body, &credential),
+                        _ => state.codex.build_request(ctx.codex_body(), &credential),
                     };
                     request.map(|out| (out, state.codex.endpoint().to_string()))
                 }
@@ -5751,6 +5806,7 @@ mod tests {
             path_query: "/v1/messages".to_string(),
             headers: HeaderMap::new(),
             body: Bytes::from(format!(r#"{{"model":"{model}","messages":[]}}"#)),
+            codex_effort_body: std::sync::OnceLock::new(),
             request_id: 0,
             log_enabled: false,
             sections: Vec::new(),
@@ -5770,6 +5826,80 @@ mod tests {
             auto_classifier: None,
             gemini_converter: None,
         }
+    }
+
+    // ---- #349: x-llmux-effort reaches the codex body only ----
+    #[test]
+    fn effort_header_sets_the_codex_body_and_leaves_the_client_body_alone() {
+        let mut ctx = ctx_for_group("gpt-6.3-astra[1m]", BackendGroup::Codex);
+        ctx.headers.insert(
+            crate::provider::codex::EFFORT_HEADER,
+            http::HeaderValue::from_static("persistent"),
+        );
+        let codex: serde_json::Value =
+            serde_json::from_slice(ctx.codex_body()).expect("codex body is json");
+        assert_eq!(codex["output_config"]["effort"], "persistent");
+        // `body` is what every other backend (anthropic passthrough, grok,
+        // gemini, openrouter) reads: the header never rewrites it.
+        let client: serde_json::Value = serde_json::from_slice(&ctx.body).expect("json");
+        assert!(client.get("output_config").is_none());
+        // Activity and the wire read the same body: the recorded effort is the
+        // one that goes up (as `disabled`).
+        let codex_provider = crate::provider::codex::CodexProvider::new("http://codex.invalid");
+        let (_, effort, _) = codex_provider.request_meta(ctx.codex_body());
+        assert_eq!(effort.as_deref(), Some("persistent"));
+        let credential = AccountCredential::Codex {
+            account_id: "acct".into(),
+            access_token: "at".into(),
+            refresh_token: "rt".into(),
+            expires_at_ms: u64::MAX,
+            last_refresh_ms: None,
+        };
+        let (request, _) = codex_provider
+            .build_request(ctx.codex_body(), &credential)
+            .expect("build");
+        let wire: serde_json::Value = serde_json::from_slice(&request.body).expect("json");
+        assert_eq!(wire["reasoning"]["effort"], "disabled");
+    }
+
+    fn header_persistent() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            crate::provider::codex::EFFORT_HEADER,
+            http::HeaderValue::from_static("persistent"),
+        );
+        headers
+    }
+
+    #[test]
+    fn effort_header_skips_native_ingress_and_llmux_internal_requests() {
+        let headers = header_persistent();
+        let main = Bytes::from_static(
+            br#"{"model":"gpt-6.3-astra","output_config":{"effort":"low"},"tools":[{"name":"Bash","input_schema":{}}],"messages":[{"role":"user","content":"go"}]}"#,
+        );
+        assert!(effort_header_body(&headers, &main, false, "main").is_some());
+        // No header, or a non-Messages ingress (a native client's metadata summary).
+        assert!(effort_header_body(&HeaderMap::new(), &main, false, "main").is_none());
+        assert!(effort_header_body(&headers, &main, true, "main").is_none());
+        // A title, and a helper turn (subagent / compaction), keep their own effort.
+        let title = serde_json::json!({
+            "model": "gpt-6.3-astra",
+            "system": [{"type": "text", "text": super::super::internal_requests::TITLE_SYSTEM}],
+            "messages": [{"role": "user", "content": "x"}],
+        })
+        .to_string();
+        assert!(effort_header_body(&headers, &Bytes::from(title), false, "title").is_none());
+        let compact = Bytes::from_static(
+            br#"{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"summarize"}]}"#,
+        );
+        assert!(effort_header_body(&headers, &compact, false, "compact").is_none());
+    }
+
+    #[test]
+    fn the_effort_header_is_not_sent_on_to_other_backends() {
+        let mut headers = header_persistent();
+        strip_hop_by_hop(&mut headers);
+        assert!(headers.get(crate::provider::codex::EFFORT_HEADER).is_none());
     }
 
     // ---- C9: grok free-usage-exhausted marker ----

@@ -379,6 +379,43 @@ level, `max`, whether `ultra` comes from the request or from the configured effo
 tool-call thought signatures are the one form of carried reasoning; see
 [Gemini](#gemini-no-cap-sent-thought-signatures-replayed).
 
+### Codex persistent effort
+
+`persistent` is Codex's persistent mode, listed only for `gpt-6.3-astra` (openai/codex
+`models.json` @ 219674a). It is on that row's effort menu and in the TUI `e` cycle.
+
+- **Wire value.** llmux sends it as `reasoning.effort: "disabled"`, the value the Codex client
+  sends (openai/codex `reasoning_effort.rs`: "the Responses API calls it 'disabled'"). A request
+  that already says `disabled` — a native Codex client on the Responses ingress — is read as
+  `persistent`. Activity records `persistent`.
+- **Other models.** A model without the mode runs `persistent` as its strongest level, like
+  `ultra`: `max`, or `xhigh` below the gpt-5.6 family. `disabled` never reaches them.
+- **Turn instructions.** The effort alone changes little: on 2026-12-14 a counting problem took
+  1,256 output tokens with it and 1,034 at `high`. The Codex client adds per-turn instructions
+  from the model catalog's `persistent_turn_budget` — work persistently, use the 24-hour budget,
+  check before ending the turn — and a deadline. On incoming Messages llmux adds the same
+  developer message as the last input item, with the deadline 24 hours after the start of the
+  current 12-hour UTC window (Codex renews a 24-hour deadline every 12 hours of a turn; a proxy
+  sees requests, not turns). Only agent turns — requests with tools — get it; a tool-less
+  request (compaction, a summary, a title) is one generation and keeps no budget, even when the
+  effort comes from a configured override. The same problem then took 2,039 tokens and checked
+  its answer.
+  Codex's sentence about its `clock.curr_time` tool names a shell command instead. Codex's
+  longer `persistent_instructions` are not sent: they direct Codex-only tools. The Responses
+  ingress adds nothing — a native Codex client sends its own.
+- **Choosing it from Claude Code.** Claude Code accepts only `low`..`max` for `--effort`. A
+  Claude Code client asks for `persistent` with the `x-llmux-effort` request header, for example
+  `ANTHROPIC_CUSTOM_HEADERS="x-llmux-effort: persistent"`. The header sets the effort of the
+  session's own codex requests on incoming Messages. It does not apply to llmux-internal requests
+  — titles, status lines, quota checks and helper turns (subagents, compaction, summaries) keep
+  their own effort, so they never become 24-hour turns — nor to the Responses or Gemini API
+  ingress, where a native client sends its own effort. Claude, Grok, Gemini and OpenRouter
+  requests are sent unchanged, and the header itself is not forwarded to Anthropic or OpenRouter.
+  A configured `codex.reasoning_effort` still wins over the header.
+- **On other backends.** A Responses request with `persistent` or `disabled` that a non-codex
+  backend serves (Claude, OpenRouter, Grok, Gemini) runs `max`, and the response reports the
+  change in its compatibility warnings.
+
 ## How to check any request yourself
 
 When a translated request (Codex, Grok, or Gemini on incoming Messages) loses something, the
