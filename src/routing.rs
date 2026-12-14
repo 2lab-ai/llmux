@@ -179,8 +179,10 @@ impl Rule {
 /// rules), and the bare variant aliases `sol` / `terra` / `luna` / `astra`,
 /// which carry NO `gpt-` prefix and therefore NEED their exact rules. The
 /// codex provider resolves each alias to a concrete slug, the latest gpt
-/// generation of that variant (`sol` / `astra` → `gpt-6.2-sol` /
-/// `gpt-6.2-astra` since 2026-11-18) — see [`crate::provider::codex`].
+/// generation of that variant (`sol` → `gpt-6.2-sol` since 2026-11-18,
+/// `astra` → `gpt-6.3-astra` since 2026-12-13) — see
+/// [`crate::provider::codex`]. `gpt-6.3*` needs no rule of its own: the
+/// `gpt-` prefix routes it.
 fn builtin_codex_rules() -> Vec<Rule> {
     vec![
         Rule::Prefix("gpt-".to_string()),
@@ -579,14 +581,15 @@ mod tests {
         assert_eq!(builtin().classify(Some("sol")), BackendGroup::Codex);
         assert_eq!(builtin().classify(Some("terra")), BackendGroup::Codex);
         assert_eq!(builtin().classify(Some("luna")), BackendGroup::Codex);
-        // `astra` is the astra-variant alias (gpt-6.2-astra since
-        // 2026-11-18, gpt-6-astra before).
+        // `astra` is the astra-variant alias (gpt-6.3-astra since
+        // 2026-12-13, gpt-6.2-astra from 2026-11-18, gpt-6-astra before).
         assert_eq!(builtin().classify(Some("astra")), BackendGroup::Codex);
         assert_eq!(builtin().classify(Some("gpt-6-astra")), BackendGroup::Codex);
         assert_eq!(builtin().classify(Some("gpt-6")), BackendGroup::Codex);
-        // `terra`'s owner since 2026-11-10 and the `sol` / `astra` owners
-        // since 2026-11-18 ride the `gpt-` prefix, `[1m]` twins and the bare
-        // `gpt-6.2` generation id included — no per-id rule needed.
+        // `terra`'s owner since 2026-11-10, `sol`'s since 2026-11-18 and
+        // `astra`'s since 2026-12-13 ride the `gpt-` prefix, `[1m]` twins and
+        // the bare `gpt-6.2` / `gpt-6.3` generation ids included — no per-id
+        // rule needed.
         for model in [
             "gpt-6.1-terra",
             "gpt-6.1-terra[1m]",
@@ -595,6 +598,11 @@ mod tests {
             "gpt-6.2-sol[1m]",
             "gpt-6.2-astra",
             "gpt-6.2-astra[1m]",
+            "gpt-6.3",
+            "gpt-6.3[1m]",
+            "gpt-6.3-astra",
+            "gpt-6.3-astra[1m]",
+            "GPT-6.3-ASTRA",
         ] {
             assert_eq!(
                 builtin().classify(Some(model)),

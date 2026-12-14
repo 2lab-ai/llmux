@@ -337,7 +337,10 @@ pub fn translate_request(body: &Value, session_id: &str) -> Result<(Value, bool)
 /// 2026-11-18 names both for a ChatGPT account. Before they were listed, a
 /// 2026-11-18 probe through the daemon asked for `gpt-6.2-sol` and was served
 /// by the configured pin (`gpt-6-astra`) — the silent substitution this list
-/// exists to prevent.
+/// exists to prevent. `gpt-6.3-astra` (released 2026-12-11, models.json @
+/// 219674a394f6, priority 1; ChatGPT sign-in rolls out in stages) joined on
+/// 2026-12-13 for the same reason: until then a request naming it was
+/// silently served by the pin.
 /// Requests naming one of these are forwarded VERBATIM; the bare generation
 /// ids map to their flagship ([`GENERATION_ALIASES`]; the backend rejects
 /// bare generation ids); any other requested model keeps the configured pin.
@@ -362,32 +365,38 @@ const PASSTHROUGH_MODELS: &[&str] = &[
     // a live probe follows the preview deploy.
     "gpt-6.2-sol",
     "gpt-6.2-astra",
+    // Not probed through the daemon (sweep 2026-12-13).
+    "gpt-6.3-astra",
 ];
 
 /// Bare variant aliases → the NEWEST generation that ships that variant.
 /// Routing classifies these to codex (see [`crate::routing`]); this table is
 /// the ONE place to move an alias when a new generation ships the variant.
-/// Per openai/codex models.json @ 6c0cee502d21 (2026-11-17): `sol` →
-/// `gpt-6.2-sol` and `astra` → `gpt-6.2-astra` since 2026-11-18 (both released
-/// 2026-11-17; before that `sol` → `gpt-6.1-sol` from 2026-10-06 and `astra`
-/// → `gpt-6-astra`), `luna` → `gpt-6-luna` (2026-09-22). `terra` →
-/// `gpt-6.1-terra` since 2026-11-10 (models.json @ caae161dd0c8, released
-/// 2026-10-26); generations 6 and 6.2 ship no terra tier, so it stays there.
-/// Mirrors the alias ownership advertised by [`crate::catalog`].
+/// Per openai/codex models.json @ 219674a394f6 (2026-12-11): `astra` →
+/// `gpt-6.3-astra` since 2026-12-13 (released 2026-12-11; `gpt-6.2-astra`
+/// from 2026-11-18, `gpt-6-astra` before). Per models.json @ 6c0cee502d21
+/// (2026-11-17): `sol` → `gpt-6.2-sol` since 2026-11-18 (`gpt-6.1-sol` from
+/// 2026-10-06); generation 6.3 ships no sol. `luna` → `gpt-6-luna`
+/// (2026-09-22). `terra` → `gpt-6.1-terra` since 2026-11-10 (models.json @
+/// caae161dd0c8, released 2026-10-26); generations 6, 6.2 and 6.3 ship no
+/// terra tier, so it stays there. Mirrors the alias ownership advertised by
+/// [`crate::catalog`].
 const VARIANT_ALIASES: &[(&str, &str)] = &[
     ("sol", "gpt-6.2-sol"),
     ("terra", "gpt-6.1-terra"),
     ("luna", "gpt-6-luna"),
-    ("astra", "gpt-6.2-astra"),
+    ("astra", "gpt-6.3-astra"),
 ];
 
 /// Bare generation ids are rejected upstream ("model not available for this
-/// account"), so each resolves to that generation's flagship tier.
+/// account"), so each resolves to that generation's flagship tier. Like
+/// generation 6, generation 6.3 ships only Astra, so `gpt-6.3` names it.
 const GENERATION_ALIASES: &[(&str, &str)] = &[
     ("gpt-5.6", "gpt-5.6-sol"),
     ("gpt-6", "gpt-6-astra"),
     ("gpt-6.1", "gpt-6.1-sol"),
     ("gpt-6.2", "gpt-6.2-sol"),
+    ("gpt-6.3", "gpt-6.3-astra"),
 ];
 
 /// The bare generation-6 id (kept named for [`supports_extended_efforts`]).
@@ -405,7 +414,7 @@ const CLIENT_CONTEXT_SUFFIX: &str = "[1m]";
 /// [`CLIENT_CONTEXT_SUFFIX`] is stripped first, so every rule below sees the
 /// base slug; the bare variant aliases (`sol`/`terra`/`luna`/`astra`) map to
 /// the newest generation of that variant ([`VARIANT_ALIASES`]); bare
-/// generation ids (`gpt-5.6`/`gpt-6`/`gpt-6.1`/`gpt-6.2`) map to that generation's
+/// generation ids (`gpt-5.6`/`gpt-6`/`gpt-6.1`/`gpt-6.2`/`gpt-6.3`) map to that generation's
 /// flagship ([`GENERATION_ALIASES`]); known-valid slugs pass through (the
 /// client's choice is honored — soma-work exposes sol/terra as distinct
 /// user-selectable models); everything else (unknown ids, model-less requests)
@@ -448,14 +457,17 @@ const CODEX_EFFORT_VALUES: &[&str] = &[
 /// family, generation 6 (`gpt-6-astra` / `-sol` list low..ultra, `gpt-6-luna`
 /// low..max), generation 6.1 (`gpt-6.1-sol`, low..ultra, catalog fetched
 /// 2026-10-06; `gpt-6.1-terra`, low..ultra, fetched 2026-11-10) and
-/// generation 6.2 (`gpt-6.2-sol` / `-astra`, low..ultra, fetched 2026-11-18).
+/// generation 6.2 (`gpt-6.2-sol` / `-astra`, low..ultra, fetched 2026-11-18)
+/// and generation 6.3 (`gpt-6.3-astra`, low..ultra plus `persistent`, which
+/// llmux does not model yet — #349; fetched 2026-12-13).
 /// Luna's missing `ultra` is enforced by the catalog's effort menu, not here:
 /// this gate only decides whether `max`/`ultra` clamp.
 /// The boundary is exact-generation: `gpt-5.6` / `gpt-6` / `gpt-6.1` /
-/// `gpt-6.2` themselves or a `gpt-5.6-` / `gpt-6-` / `gpt-6.1-` / `gpt-6.2-`
-/// variant. A bare `starts_with("gpt-5.6")` / `starts_with("gpt-6")` would
-/// wrongly match hypothetical future `gpt-5.60-...` / `gpt-60-...` /
-/// `gpt-6.20-...` / `gpt-6.5-...` ids, whose effort support is unknown.
+/// `gpt-6.2` / `gpt-6.3` themselves or a `gpt-5.6-` / `gpt-6-` / `gpt-6.1-` /
+/// `gpt-6.2-` / `gpt-6.3-` variant. A bare `starts_with("gpt-5.6")` /
+/// `starts_with("gpt-6")` would wrongly match hypothetical future
+/// `gpt-5.60-...` / `gpt-60-...` / `gpt-6.20-...` / `gpt-6.30-...` /
+/// `gpt-6.5-...` ids, whose effort support is unknown.
 fn supports_extended_efforts(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
     m == "gpt-5.6"
@@ -466,6 +478,8 @@ fn supports_extended_efforts(model: &str) -> bool {
         || m.starts_with("gpt-6.1-")
         || m == "gpt-6.2"
         || m.starts_with("gpt-6.2-")
+        || m == "gpt-6.3"
+        || m.starts_with("gpt-6.3-")
 }
 
 /// Per-request reasoning effort: a CONFIGURED shape effort (dashboard `e`
@@ -718,12 +732,12 @@ mod tests {
     #[test]
     fn bare_variant_aliases_resolve_to_latest_generation() {
         // Variant aliases map to the NEWEST generation shipping that variant
-        // (models.json @ 6c0cee502d21, 2026-11-17): `sol` → gpt-6.2-sol and
-        // `astra` → gpt-6.2-astra since 2026-11-18, `luna` → gpt-6-luna;
-        // `terra` → gpt-6.1-terra since 2026-11-10 (models.json @
-        // caae161dd0c8; 6.2 has no terra). Bare generation ids name their own
-        // generation's flagship. Case-insensitive, regardless of the
-        // configured pin.
+        // (models.json @ 219674a, 2026-12-11): `astra` → gpt-6.3-astra since
+        // 2026-12-13, `sol` → gpt-6.2-sol since 2026-11-18, `luna` →
+        // gpt-6-luna; `terra` → gpt-6.1-terra since 2026-11-10 (models.json @
+        // caae161dd0c8; 6.2 and 6.3 have no terra). Bare generation ids name
+        // their own generation's flagship. Case-insensitive, regardless of
+        // the configured pin.
         for (alias, expected) in [
             ("sol", "gpt-6.2-sol"),
             ("SOL", "gpt-6.2-sol"),
@@ -731,12 +745,15 @@ mod tests {
             ("TERRA", "gpt-6.1-terra"),
             ("luna", "gpt-6-luna"),
             ("LUNA", "gpt-6-luna"),
-            ("astra", "gpt-6.2-astra"),
-            ("ASTRA", "gpt-6.2-astra"),
+            ("astra", "gpt-6.3-astra"),
+            ("ASTRA", "gpt-6.3-astra"),
             ("gpt-6", "gpt-6-astra"),
             ("gpt-6.1", "gpt-6.1-sol"),
             ("gpt-6.2", "gpt-6.2-sol"),
             ("GPT-6.2", "gpt-6.2-sol"),
+            ("gpt-6.3", "gpt-6.3-astra"),
+            ("GPT-6.3", "gpt-6.3-astra"),
+            ("gpt-6.3-astra", "gpt-6.3-astra"),
             ("gpt-5.6", "gpt-5.6-sol"),
             ("gpt-6-sol", "gpt-6-sol"),
             ("gpt-6-luna", "gpt-6-luna"),
@@ -820,13 +837,14 @@ mod tests {
 
     #[test]
     fn gpt_6_2_sol_and_astra_resolve_and_keep_the_extended_effort_menu() {
-        // `sol` → gpt-6.2-sol and `astra` → gpt-6.2-astra since 2026-11-18;
-        // the bare `gpt-6.2` generation id names sol. Every spelling a client
-        // may send — alias, generation id, full id, with or without the
-        // `[1m]` context suffix — reaches upstream as the 6.2 slug and is
-        // RECORDED as it (accounting prices off it), whatever the pin. Before
-        // the slugs were passthrough, a probe through the daemon asked for
-        // `gpt-6.2-sol` and was served by the pin `gpt-6-astra`.
+        // `sol` → gpt-6.2-sol since 2026-11-18 (`astra` named gpt-6.2-astra
+        // from then until 2026-12-13, now gpt-6.3-astra); the bare `gpt-6.2`
+        // generation id names sol. Every spelling a client may send — alias,
+        // generation id, full id, with or without the `[1m]` context suffix
+        // — reaches upstream as the 6.2 slug and is RECORDED as it
+        // (accounting prices off it), whatever the pin. Before the slugs were
+        // passthrough, a probe through the daemon asked for `gpt-6.2-sol` and
+        // was served by the pin `gpt-6-astra`.
         let provider = CodexProvider::with_shape(
             "https://chatgpt.com/backend-api/codex",
             CodexShape {
@@ -844,10 +862,9 @@ mod tests {
             ("gpt-6.2-sol", "gpt-6.2-sol"),
             ("gpt-6.2-sol[1m]", "gpt-6.2-sol"),
             ("  GPT-6.2-Sol[1M] ", "gpt-6.2-sol"),
-            ("astra", "gpt-6.2-astra"),
-            ("astra[1m]", "gpt-6.2-astra"),
             ("gpt-6.2-astra", "gpt-6.2-astra"),
             ("gpt-6.2-astra[1m]", "gpt-6.2-astra"),
+            ("  GPT-6.2-Astra[1M] ", "gpt-6.2-astra"),
         ] {
             assert_eq!(
                 resolve_upstream_model(Some(requested), "gpt-6-astra"),
@@ -881,7 +898,97 @@ mod tests {
             assert!(supports_extended_efforts(model), "{model}");
         }
         for (sent, wire) in [("max", "max"), ("ultra", "max"), ("xhigh", "xhigh")] {
-            for model in ["sol", "astra", "gpt-6.2-astra[1m]"] {
+            for model in ["sol", "gpt-6.2-astra", "gpt-6.2-astra[1m]"] {
+                let body = json!({
+                    "model": model,
+                    "output_config": { "effort": sent },
+                    "messages": [{"role":"user","content":"hi"}],
+                });
+                let (upstream, _) =
+                    translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+                assert_eq!(upstream["reasoning"]["effort"], wire, "{sent} on {model}");
+            }
+            let shape = CodexShape {
+                model: CODEX_MODEL.to_string(),
+                client_model: None,
+                fast: false,
+                effort: Some(sent.to_string()),
+            };
+            let body =
+                json!({ "model": "gpt-6.2-astra", "messages": [{"role":"user","content":"hi"}] });
+            let (model, effort, _) = effective_request_meta(&body, &shape);
+            assert_eq!(model, "gpt-6.2-astra");
+            assert_eq!(effort.as_deref(), Some(wire), "configured {sent}");
+        }
+    }
+
+    #[test]
+    fn gpt_6_3_astra_resolves_and_keeps_the_extended_effort_menu() {
+        // `astra` → gpt-6.3-astra since 2026-12-13 (models.json @ 219674a,
+        // released 2026-12-11); the bare `gpt-6.3` generation id names it too
+        // (6.3 ships only Astra). Every spelling reaches upstream as
+        // `gpt-6.3-astra` and is RECORDED as it, whatever the pin. Before the
+        // slug was passthrough it was silently served by the codex pin — the
+        // 2026-11-18 failure the 6.2 slugs had.
+        let provider = CodexProvider::with_shape(
+            "https://chatgpt.com/backend-api/codex",
+            CodexShape {
+                model: "gpt-6.2-sol".to_string(),
+                client_model: None,
+                fast: false,
+                effort: None,
+            },
+        );
+        for requested in [
+            "astra",
+            "astra[1m]",
+            "ASTRA",
+            "gpt-6.3",
+            "gpt-6.3[1m]",
+            "gpt-6.3-astra",
+            "gpt-6.3-astra[1m]",
+            "  GPT-6.3-Astra[1M] ",
+        ] {
+            assert_eq!(
+                resolve_upstream_model(Some(requested), "gpt-6.2-sol"),
+                "gpt-6.3-astra",
+                "{requested}"
+            );
+            let body = json!({ "model": requested, "messages": [{"role":"user","content":"hi"}] });
+            let (upstream, _) =
+                translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+            assert_eq!(upstream["model"], "gpt-6.3-astra", "{requested}");
+            let (model, _, _) = provider.request_meta(body.to_string().as_bytes());
+            assert_eq!(model, "gpt-6.3-astra", "{requested} recorded");
+            // What is recorded prices at the 6.3 Astra row ($8 / $40), not
+            // the codex group fallback ($5 / $30).
+            let price =
+                crate::pricing::price_for("codex", &model, &std::collections::HashMap::new())
+                    .expect("priced");
+            assert_eq!((price.input, price.output), (8.0, 40.0), "{requested}");
+        }
+        // Look-alikes and tiers 6.3 does not ship are unknown ids: the pin.
+        for unknown in [
+            "gpt-6.3-sol",
+            "gpt-6.3-terra",
+            "gpt-6.3-luna",
+            "gpt-6.30-astra",
+            "gpt-6.3-astrax",
+        ] {
+            assert_eq!(
+                resolve_upstream_model(Some(unknown), "gpt-6.2-sol"),
+                "gpt-6.2-sol",
+                "{unknown}"
+            );
+        }
+        // models.json lists low..ultra (+ `persistent`, not modelled, #349):
+        // `max` passes unclamped and `ultra` lands as `max` — from the
+        // request and from a configured effort alike.
+        for model in ["gpt-6.3", "gpt-6.3-astra", "GPT-6.3-ASTRA"] {
+            assert!(supports_extended_efforts(model), "{model}");
+        }
+        for (sent, wire) in [("max", "max"), ("ultra", "max"), ("xhigh", "xhigh")] {
+            for model in ["astra", "gpt-6.3", "gpt-6.3-astra[1m]"] {
                 let body = json!({
                     "model": model,
                     "output_config": { "effort": sent },
@@ -899,7 +1006,7 @@ mod tests {
             };
             let body = json!({ "model": "astra", "messages": [{"role":"user","content":"hi"}] });
             let (model, effort, _) = effective_request_meta(&body, &shape);
-            assert_eq!(model, "gpt-6.2-astra");
+            assert_eq!(model, "gpt-6.3-astra");
             assert_eq!(effort.as_deref(), Some(wire), "configured {sent}");
         }
     }
@@ -921,7 +1028,9 @@ mod tests {
             ("gpt-5.5[1m]", "gpt-5.5"),
             ("  GPT-5.6-Sol[1M]  ", "gpt-5.6-sol"),
             ("gpt-6-astra[1m]", "gpt-6-astra"),
-            ("astra[1m]", "gpt-6.2-astra"),
+            ("astra[1m]", "gpt-6.3-astra"),
+            ("gpt-6.3-astra[1m]", "gpt-6.3-astra"),
+            ("gpt-6.3[1m]", "gpt-6.3-astra"),
             ("gpt-6.2-astra[1m]", "gpt-6.2-astra"),
             ("gpt-6[1m]", "gpt-6-astra"),
         ] {
@@ -1041,9 +1150,9 @@ mod tests {
         // string) is the slug that actually went upstream. An alias must never
         // be recorded verbatim: `astra` has no price row, and the pin must
         // never be recorded as astra either (that would invent a $10/$50
-        // charge for a $4/$20 request). Since 2026-11-18 the bare `astra`
-        // names gpt-6.2-astra; the generation id and the full ids keep
-        // gpt-6-astra.
+        // charge for a $4/$20 request). The bare `astra` named gpt-6.2-astra
+        // from 2026-11-18 and names gpt-6.3-astra since 2026-12-13; the
+        // generation id and the full ids keep gpt-6-astra.
         let provider = CodexProvider::with_shape(
             "https://chatgpt.com/backend-api/codex",
             CodexShape {
@@ -1054,8 +1163,8 @@ mod tests {
             },
         );
         for (requested, expected) in [
-            ("astra", "gpt-6.2-astra"),
-            ("ASTRA", "gpt-6.2-astra"),
+            ("astra", "gpt-6.3-astra"),
+            ("ASTRA", "gpt-6.3-astra"),
             ("gpt-6", "gpt-6-astra"),
             ("gpt-6-astra", "gpt-6-astra"),
             ("gpt-6-astra[1m]", "gpt-6-astra"),
@@ -1112,6 +1221,7 @@ mod tests {
         // On the tiers that list it, `ultra` lands as `max` too: the backend
         // rejects `ultra` on the wire (probe 2026-11-02).
         for m in [
+            "gpt-6.3-astra",
             "gpt-6.2-sol",
             "gpt-6.2-astra",
             "gpt-6.1-sol",
@@ -1236,6 +1346,11 @@ mod tests {
         assert!(supports_extended_efforts("GPT-6.2-ASTRA"));
         assert!(!supports_extended_efforts("gpt-6.20"));
         assert!(!supports_extended_efforts("gpt-6.20-sol"));
+        // Generation 6.3 (2026-12-11) likewise; `gpt-6.30` does not.
+        assert!(supports_extended_efforts("gpt-6.3"));
+        assert!(supports_extended_efforts("GPT-6.3-ASTRA"));
+        assert!(!supports_extended_efforts("gpt-6.30"));
+        assert!(!supports_extended_efforts("gpt-6.30-astra"));
         let effort = resolve_reasoning_effort(
             &json!({ "output_config": { "effort": "max" } }),
             None,

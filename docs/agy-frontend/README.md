@@ -132,9 +132,10 @@ measured list (`AGY_KNOWN_IDS`), never derived from the provider's families;
 2. **Every measured known id, and at most 32 of the other entries.** Over that cap: the
    start model, then every model a catalog alias points at (each family's current
    pick), then the rest; within each tier the groups take turns, so no group crowds
-   another out. The catalog after the Gemini 4 reshape (2026-11-21) gives 46 entries,
-   29 ids agy does not know and 17 Gemini level ids, so none is left out (before the
-   known-id rule, 36 candidates of the same day lost four).
+   another out. The catalog after the 2026-12-13 sweep gives 45 entries, 28 ids agy
+   does not know and 17 Gemini level ids, so none is left out (46 and 29 after the
+   Gemini 4 reshape of 2026-11-21; before the known-id rule, 36 candidates of that day
+   lost four).
 3. **The start model first**, the rest in catalog order.
 4. **`thinking`** is true when the row has an effort menu, and for a gemini id that
    names its level — every gemini row (`gemini-3.8-flash-low`, `gemini-4-neon-xhigh`).

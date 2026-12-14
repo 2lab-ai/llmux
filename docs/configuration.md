@@ -217,7 +217,7 @@ Codex settings are configurable in the config file and adjustable live from the 
 |---|---|
 | `codex.default_model` | Upstream Codex model slug; default `gpt-5.6-sol`. |
 | `codex.fast` | Sends `service_tier: "priority"` when true. |
-| `codex.reasoning_effort` | Optional: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` (`ultra` on `gpt-6.2-sol`/`-astra`, `gpt-6.1-sol`/`-terra`, `gpt-6-astra`, `gpt-6-sol` and `gpt-5.6-sol`/`-terra`). `max`/`ultra` clamp to `xhigh` on models below the gpt-5.6 family. |
+| `codex.reasoning_effort` | Optional: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` (`ultra` on `gpt-6.3-astra`, `gpt-6.2-sol`/`-astra`, `gpt-6.1-sol`/`-terra`, `gpt-6-astra`, `gpt-6-sol` and `gpt-5.6-sol`/`-terra`). `max`/`ultra` clamp to `xhigh` on models below the gpt-5.6 family. |
 
 For Claude Code model-selection details, including `gpt-6.2-sol[1m]` and the long-context compaction workaround, see [operational-reference.md](operational-reference.md#selecting-the-codex-model-from-claude-code) and [faq.md](faq.md#gpt-55-stops-around-265k-context-what-should-i-do).
 
@@ -296,8 +296,9 @@ xAI `>= 200,000`, Claude Haiku 5.5 `> 100,000` prompt tokens; see
 `long_context` rates apply to the requests the model's built-in boundary
 classifies as long, and never on a model with no built-in boundary. A
 `threshold` (or any other unknown key) inside a tier object is rejected when
-the config loads. Built-in dated rate changes (Gemini 4 Argon from
-2026-12-01, Gemini 3.8 Flash from 2027-01-01) do not apply to an entry: it
+the config loads. Built-in dated rate changes (Gemini 4 Argon and Carbon
+and `gpt-5.6-sol` from 2026-12-01, Gemini 3.8 Flash from 2027-01-01, Gemini 4
+cache writes from 2027-01-12) do not apply to an entry: it
 prices every day at its own rates. Each request's class is recorded with it,
 so changing an entry reprices history consistently: aggregates still equal
 the sum of their requests.

@@ -358,7 +358,8 @@ mod tests {
         // Catalog order after the default.
         let position = |id: &str| ids.iter().position(|x| x == id).unwrap();
         assert!(position("claude-fable-5-2") < position("claude-opus-5-5"));
-        assert!(position("claude-opus-5-5") < position("gpt-6.2-sol"));
+        assert!(position("claude-opus-5-5") < position("gpt-6.3-astra"));
+        assert!(position("gpt-6.3-astra") < position("gpt-6.2-sol"));
         assert!(position("gpt-6.2-sol") < position("grok-4.7"));
         assert!(position("grok-4.7") < position("gemini-3.8-flash-high"));
         // The 2026-11-21 catalog fits: 29 ids agy does not know plus the 17
@@ -368,8 +369,10 @@ mod tests {
         for base in &bases {
             assert!(ids.iter().any(|id| id == base), "{base} listed: {ids:?}");
         }
-        assert_eq!(ids.len(), 46);
-        assert_eq!(unknown, 29);
+        // The 2026-12-13 sweep: +1 (gpt-6.3-astra) and -2 (the retired
+        // or-dots-3-note / or-north-mini-code) → 45 entries, 28 unknown.
+        assert_eq!(ids.len(), 45);
+        assert_eq!(unknown, 28);
         // Every group is represented.
         for group in ["claude", "codex", "grok", "openrouter", "gemini"] {
             assert!(
@@ -388,7 +391,8 @@ mod tests {
         let opus = &models[0];
         assert_eq!(opus["name"], "models/claude-opus-5-5");
         assert_eq!(opus["displayName"], "Claude Opus 5.5");
-        assert_eq!(opus["inputTokenLimit"], 200_000, "the base row's window");
+        // The bare Opus 5.5 row advertises 1M since 2026-12-13, like its twin.
+        assert_eq!(opus["inputTokenLimit"], 1_000_000);
         assert_eq!(opus["outputTokenLimit"], 64_000);
         assert_eq!(opus["thinking"], true, "claude rows have an effort menu");
         assert_eq!(
@@ -405,6 +409,9 @@ mod tests {
         // A `[1m]`-only row is listed under its base id with its own window.
         let opus48 = find("claude-opus-4-8");
         assert_eq!(opus48["inputTokenLimit"], 1_000_000);
+        // Where a base row and its twin differ, the base row's window wins.
+        assert_eq!(find("gpt-6.3-astra")["inputTokenLimit"], 272_000);
+        assert_eq!(find("gpt-6.2-sol")["inputTokenLimit"], 500_000);
         // A gemini id that names its level says `thinking`, so agy carries
         // the level it strips from the URL (`…/models/gemini-4-neon:…` +
         // `thinkingLevel: XHIGH`, live 2026-11-21) and the ingress recombines

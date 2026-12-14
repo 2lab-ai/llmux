@@ -66,23 +66,25 @@ not that it is zero.
   metadata on both sides.
 - **codex variant aliases** — `sol` / `terra` / `luna` / `astra` resolve to the
   NEWEST gpt generation that ships that variant (openai/codex `models.json`,
-  read 2026-10-06, 2026-11-10 and 2026-11-18): `sol` → `gpt-6.2-sol` and
-  `astra` → `gpt-6.2-astra` (both released 2026-11-17), `terra` →
-  `gpt-6.1-terra` (2026-10-26) and `luna` → `gpt-6-luna` (2026-09-22).
-  Generation 6.2 ships no terra or luna tier, and generation 6 shipped no terra
-  tier, so `terra` stayed on `gpt-5.6-terra` until generation 6.1 shipped one.
+  read 2026-10-06, 2026-11-10, 2026-11-18 and 2026-12-13): `astra` →
+  `gpt-6.3-astra` (released 2026-12-11), `sol` → `gpt-6.2-sol` (2026-11-17),
+  `terra` → `gpt-6.1-terra` (2026-10-26) and `luna` → `gpt-6-luna` (2026-09-22).
+  Generation 6.3 ships only Astra, generation 6.2 no terra or luna tier, and
+  generation 6 shipped no terra tier, so `terra` stayed on `gpt-5.6-terra`
+  until generation 6.1 shipped one.
   The bare generation ids resolve to that generation's flagship: `gpt-5.6` →
   `gpt-5.6-sol`, `gpt-6` → `gpt-6-astra`, `gpt-6.1` → `gpt-6.1-sol`, `gpt-6.2`
-  → `gpt-6.2-sol`. `sol` moved from `gpt-5.6-sol` and `luna` from
-  `gpt-5.6-luna` on 2026-10-06, `terra` from `gpt-5.6-terra` on 2026-11-10, and
-  `sol` from `gpt-6.1-sol` and `astra` from `gpt-6-astra` on 2026-11-18 — the
-  older rows stay in the catalog and remain addressable by full id.
-  `astra` advertises on `gpt-6.2-astra[1m]` and the bare `gpt-6` id on
-  `gpt-6-astra[1m]` — a deliberate asymmetry: on astra the bare aliases
-  advertise the 1M row, so `astra` / `gpt-6` resolve to that row's upstream slug
-  and to the ~1,050,000-token window this catalog publishes for it, while the
-  explicit base ids `gpt-6.2-astra` / `gpt-6-astra` are the way to pick the
-  openai/codex catalog's 272000. The 6.2-sol / 6.1-sol / 6.1-terra / 6-sol /
+  → `gpt-6.2-sol`, `gpt-6.3` → `gpt-6.3-astra`. `sol` moved from `gpt-5.6-sol` and `luna` from
+  `gpt-5.6-luna` on 2026-10-06, `terra` from `gpt-5.6-terra` on 2026-11-10,
+  `sol` from `gpt-6.1-sol` and `astra` from `gpt-6-astra` on 2026-11-18, and
+  `astra` from `gpt-6.2-astra` on 2026-12-13 — the older rows stay in the
+  catalog and remain addressable by full id.
+  `astra` and the bare `gpt-6.3` advertise on `gpt-6.3-astra[1m]` and the bare
+  `gpt-6` id on `gpt-6-astra[1m]` — a deliberate asymmetry: on astra the bare
+  aliases advertise the 1M row, so `astra` / `gpt-6.3` / `gpt-6` resolve to that
+  row's upstream slug and to the ~1,050,000-token window this catalog publishes
+  for it, while the explicit base ids `gpt-6.3-astra` / `gpt-6.2-astra` /
+  `gpt-6-astra` are the way to pick the openai/codex catalog's 272000. The 6.2-sol / 6.1-sol / 6.1-terra / 6-sol /
   6-luna pairs follow the 5.6 convention instead (aliases on the base row; the `[1m]`
   twin is an explicit opt-in). That is catalog resolution, **not** a client-side
   window: Claude Code sizes its readout off the id you submit, and a bare alias
@@ -147,15 +149,17 @@ not that it is zero.
   | `or-free`                   | `openrouter/free`                        |
   | `or-nemotron-3-ultra`       | `nvidia/nemotron-3-ultra-550b-a55b:free` |
   | `or-nemotron-3.5-lightning` | `nvidia/nemotron-3.5-lightning:free`     |
-  | `or-dots-3-note`            | `dots-studio/dots-3-note-preview:free`   |
-  | `or-north-mini-code`        | `cohere/north-mini-code:free`            |
   | `or-gemma-4-31b`            | `google/gemma-4-31b-it:free`             |
 
   `or-ox-alpha`, `or-glm-5.2`, `or-laguna-s-2.1` and `or-gpt-oss-20b` were
-  retired on 2026-11-18 ([#243](https://github.com/2lab-ai/llmux/issues/243)):
+  retired on 2026-11-18 ([#243](https://github.com/2lab-ai/llmux/issues/243)),
+  and `or-dots-3-note` (`dots-studio/dots-3-note-preview:free`) and
+  `or-north-mini-code` (`cohere/north-mini-code:free`) on 2026-12-13:
   OpenRouter no longer serves their slugs. Sent today, they are uncurated: the
   `or-` selector is dropped and the rest (`ox-alpha`, …) is forwarded, so
-  OpenRouter's own error reaches the client (see the last rule below).
+  OpenRouter's own error reaches the client (see the last rule below). A
+  config whose `openrouter.default_model` names a retired row (slug or `or-`
+  id) is moved to the default pin at load.
 
   Three rules sit around that table, and the table is a convenience layer, not
   a gate:
@@ -219,9 +223,11 @@ not that it is zero.
   `gpt-6.1-sol` to `gpt-6.2-sol` and `astra` from `gpt-6-astra[1m]` to
   `gpt-6.2-astra[1m]` (both released 2026-11-17). On 2026-11-21 the
   new `neon`, `carbon` and `hydrogen` aliases joined `argon` (no alias moved).
+  On 2026-12-13 `astra` moved from `gpt-6.2-astra[1m]` to `gpt-6.3-astra[1m]`
+  (released 2026-12-11), where the new bare `gpt-6.3` joined it.
   The version
   aliases `opus-5` / `sonnet-5` / `fable-5-1` and the bare generation ids
-  `gpt-5.6` / `gpt-6` / `gpt-6.1` did NOT move — they stay on their generation, because floating a version-pinned
+  `gpt-5.6` / `gpt-6` / `gpt-6.1` / `gpt-6.2` did NOT move — they stay on their generation, because floating a version-pinned
   alias onto a new model would be silent substitution. Anyone who needs one specific model must send
   its full catalog id — that is the stable handle. On 2026-10-08, `haiku`
   moved from `claude-haiku-4-5` to `claude-haiku-5-5[1m]`; the explicit 4.5 id
@@ -258,7 +264,7 @@ The curated grok set is `grok-4.7` (the default pin, plus its opt-in
 `grok-4.7[1m]` twin), `grok-4.6` and `grok-4.5`.
 `config.grok.default_model` may pin ANY
 `grok-*` slug — including ids not in the curated table below (e.g.
-`grok-4.3`, `grok-code-fast-1`). Because the provider forwards such ids
+`grok-4.3`). Because the provider forwards such ids
 verbatim, the pin is real and routable, so the `"grok"` family alias must have
 an owner. When the pin matches no curated id, the catalog appends a
 **synthesized** grok row: `id` = the pin, `name` = the pin verbatim, `aliases`
@@ -286,20 +292,22 @@ model it does not curate.
 | claude-fable-5-1[1m] | fable-5-1   | Claude Fable 5.1    | low, medium, high, xhigh, max        | 1000000     | claude |
 | claude-fable-5[1m]  | —            | Claude Fable 5      | low, medium, high, xhigh, max        | 1000000     | claude |
 | claude-opus-5-5[1m] | opus, opus-5-5 | Claude Opus 5.5 [1M] | low, medium, high, xhigh, max      | 1000000     | claude |
-| claude-opus-5-5     | —            | Claude Opus 5.5     | low, medium, high, xhigh, max        | 200000      | claude |
+| claude-opus-5-5     | —            | Claude Opus 5.5     | low, medium, high, xhigh, max        | 1000000     | claude |
 | claude-opus-5[1m]   | opus-5       | Claude Opus 5 [1M]  | low, medium, high, xhigh, max        | 1000000     | claude |
-| claude-opus-5       | —            | Claude Opus 5       | low, medium, high, xhigh, max        | 200000      | claude |
+| claude-opus-5       | —            | Claude Opus 5       | low, medium, high, xhigh, max        | 1000000     | claude |
 | claude-opus-4-8[1m] | —            | Claude Opus 4.8     | low, medium, high, xhigh, max        | 1000000     | claude |
 | claude-opus-4-6[1m] | —            | Claude Opus 4.6     | low, medium, high, max               | 1000000     | claude |
 | claude-sonnet-5-5[1m] | sonnet, sonnet-5-5 | Claude Sonnet 5.5 [1M] | low, medium, high, xhigh, max | 1000000     | claude |
-| claude-sonnet-5-5   | —            | Claude Sonnet 5.5   | low, medium, high, xhigh, max        | 200000      | claude |
+| claude-sonnet-5-5   | —            | Claude Sonnet 5.5   | low, medium, high, xhigh, max        | 1000000     | claude |
 | claude-sonnet-5[1m] | sonnet-5     | Claude Sonnet 5 [1M]| low, medium, high, xhigh, max        | 1000000     | claude |
-| claude-sonnet-5     | —            | Claude Sonnet 5     | low, medium, high, xhigh, max        | 200000      | claude |
+| claude-sonnet-5     | —            | Claude Sonnet 5     | low, medium, high, xhigh, max        | 1000000     | claude |
 | claude-haiku-5-5[1m] | haiku, haiku-5-5 | Claude Haiku 5.5 [1M] | low, medium, high, xhigh, max | 1000000 | claude |
 | claude-haiku-5-5 | — | Claude Haiku 5.5 | low, medium, high, xhigh, max | 1000000 | claude |
+| gpt-6.3-astra[1m]   | astra, gpt-6.3 | GPT-6.3-Astra [1M] | low, medium, high, xhigh, max, ultra | 1000000     | codex  |
+| gpt-6.3-astra       | —            | GPT-6.3-Astra       | low, medium, high, xhigh, max, ultra | 272000      | codex  |
 | gpt-6.2-sol[1m]     | —            | GPT-6.2-Sol [1M]    | low, medium, high, xhigh, max, ultra | 1000000     | codex  |
 | gpt-6.2-sol         | sol, gpt-6.2 | GPT-6.2-Sol         | low, medium, high, xhigh, max, ultra | 500000      | codex  |
-| gpt-6.2-astra[1m]   | astra        | GPT-6.2-Astra [1M]  | low, medium, high, xhigh, max, ultra | 1000000     | codex  |
+| gpt-6.2-astra[1m]   | —            | GPT-6.2-Astra [1M]  | low, medium, high, xhigh, max, ultra | 1000000     | codex  |
 | gpt-6.2-astra       | —            | GPT-6.2-Astra       | low, medium, high, xhigh, max, ultra | 272000      | codex  |
 | gpt-6.1-sol[1m]     | —            | GPT-6.1-Sol [1M]    | low, medium, high, xhigh, max, ultra | 1000000     | codex  |
 | gpt-6.1-sol         | gpt-6.1      | GPT-6.1-Sol         | low, medium, high, xhigh, max, ultra | 500000      | codex  |
@@ -323,8 +331,6 @@ model it does not curate.
 | or-free             | —            | OpenRouter Free Models Router | —                          | 200000      | openrouter |
 | or-nemotron-3-ultra | or (pinned)  | NVIDIA Nemotron 3 Ultra (free) | medium, high              | 1000000     | openrouter |
 | or-nemotron-3.5-lightning | —      | NVIDIA Nemotron 3.5 Lightning (free) | —                   | 1000000     | openrouter |
-| or-dots-3-note      | —            | Dots3-Note Preview (free) | —                              | 512000      | openrouter |
-| or-north-mini-code  | —            | Cohere North Mini Code (free) | —                          | 256000      | openrouter |
 | or-gemma-4-31b      | —            | Google Gemma 4 31B (free) | —                              | 262144      | openrouter |
 | gemini-3.8-flash-high[1m] | gemini, gemini-3.8-flash | Gemini 3.8 Flash (High) [1M] | — | 1048576  | gemini |
 | gemini-3.8-flash-high | —          | Gemini 3.8 Flash (High) | —                                | 1048576     | gemini |
@@ -346,6 +352,15 @@ model it does not curate.
 | gemini-4-carbon-high | carbon      | Gemini 4 Carbon (High) | —                                 | 1048576     | gemini |
 | gemini-4-carbon-medium | —         | Gemini 4 Carbon (Medium) | —                               | 1048576     | gemini |
 | gemini-4-carbon-low | —            | Gemini 4 Carbon (Low) | —                                  | 1048576     | gemini |
+
+Every claude row advertises 1000000. The bare `claude-opus-5-5`,
+`claude-opus-5`, `claude-sonnet-5-5` and `claude-sonnet-5` rows carried 200000
+until 2026-12-13, the window Claude Code 2.1.283 used for them behind a custom
+`ANTHROPIC_BASE_URL`; Anthropic publishes 1M for all four, and Claude Code
+2.1.285 and later run them at 1M there with no `[1m]` variant (see
+[Model sweep: 2026-12-13](#model-sweep-2026-12-13)). The bare and `[1M]` rows
+of these families now differ only in name. Opus 4.6 reaches 1M only through the
+suffix, so it keeps a single `[1m]` row.
 
 "grok (pinned)" means the `grok` alias appears on that row only while
 `grok-4.7` is the live grok pin; any other pinned `grok-*` id takes the alias
@@ -440,11 +455,12 @@ published 1,050,000-token window for Astra — it has **not** been probed throug
 the daemon, unlike the 5.6 rows above (the only astra probe so far is the
 2026-09-07 acceptance check, which confirms the backend takes the slug, not its
 ceiling). On astra the bare aliases sit on the `[1m]` row — `gpt-6` on
-`gpt-6-astra[1m]`, and `astra` on `gpt-6.2-astra[1m]` since 2026-11-18 —
+`gpt-6-astra[1m]`, and `astra` and `gpt-6.3` on `gpt-6.3-astra[1m]` since
+2026-12-13 (`astra` was on `gpt-6.2-astra[1m]` from 2026-11-18) —
 opposite the 5.6 convention, so the ergonomic name resolves to the 1M row's
 slug and advertised window; the explicit base ids `gpt-6-astra` /
-`gpt-6.2-astra` keep the openai/codex catalog's 272000 and advertise no
-aliases. Note this is the
+`gpt-6.2-astra` / `gpt-6.3-astra` keep the openai/codex catalog's 272000 and
+advertise no aliases. Note this is the
 CATALOG window, not Claude Code's: the client sizes off the submitted id, so a
 bare `astra` was a 200k session before Claude Code 2.1.323 (type `astra[1m]` or
 pick the `[1M]` picker row for the 1M denominator) and is a 1M one since
@@ -473,15 +489,27 @@ Neither row has been probed through the daemon yet; a live probe follows the
 preview deploy.
 
 `gpt-6.2-sol[1m]` and `gpt-6.2-astra[1m]` (added 2026-11-18) advertise 1000000
-on the same basis (OpenAI's published 1,050,000 window, 128K output; the Codex
-models page says both reach 1M through `model_context_window`). Their base rows
+on the same basis (OpenAI's published 1,050,000 window, 128K output). The
+Codex models page no longer says they reach 1M in Codex: read 2026-12-13, it
+caps `model_context_window` at 872,000 ("The setting supports up to 872,000
+tokens for either model" — GPT-6.3 Astra and GPT-6.2 Sol); on 2026-12-08 it
+still said "up to 1 million tokens" for the 6.2 pair. The twins keep the API's 1,050,000 as 1000000; llmux has not probed
+either ceiling. Their base rows
 carry the models.json context_window: **500000** for `gpt-6.2-sol`, 272000 for
 `gpt-6.2-astra` (max_context_window 872000 on both). `sol` and the bare
-`gpt-6.2` sit on the `gpt-6.2-sol` base row; `astra` sits on the
-`gpt-6.2-astra[1m]` twin, the astra arrangement. Neither slug has been probed as
+`gpt-6.2` sit on the `gpt-6.2-sol` base row; `astra` sat on the
+`gpt-6.2-astra[1m]` twin until 2026-12-13. Neither slug has been probed as
 a passthrough slug through the daemon yet; before they were passthrough slugs, a
 2026-11-18 probe asked for `gpt-6.2-sol` and was served by the codex pin
 (`gpt-6-astra`).
+
+`gpt-6.3-astra[1m]` (added 2026-12-13) advertises 1000000 on the same basis
+(OpenAI's published 1,050,000 window, 922,000 max input, 128K output; Codex
+caps it at 872,000 as above). Its base row carries the models.json
+context_window, 272000 (max_context_window 872000). Generation 6.3 ships only
+Astra, so `astra` and the bare `gpt-6.3` sit on the twin, the astra
+arrangement. The slug has not been probed through the daemon; before it was a
+passthrough slug, a request naming it was silently served by the codex pin.
 
 ### Gemini
 
@@ -529,6 +557,12 @@ not by the public Gemini API. Google decides per account which ids it may use:
   | Gemini 4 Neon | ✗ | ✗ | ✓ (paid Pro, or a trial on eligible premium devices) | ✓ | ✓ |
   | Gemini 4 Argon | ✗ | ✗ | ✓ (paid Pro, or a trial on eligible premium devices) | ✓ | ✓ |
   | Gemini 4 Carbon | ✗ | ✗ | ✗ | ✓ | ✓ |
+
+  The 2026-12-13 sweep read a different matrix on the same page — Gemini 3.8
+  Flash on Enterprise only, Hydrogen on every plan (the Free / Plus default),
+  Carbon on paid Pro, Argon deprecated and Enterprise only — with no dated
+  announcement. Not yet acted on: it needs a `fetchAvailableModels` probe on
+  the daemon's account ([#348](https://github.com/2lab-ai/llmux/issues/348)).
 
   On an account without the model Cloud Code answers 404 NOT_FOUND (measured
   for Argon on Google AI Plus, 2026-10-15 and again 2026-11-21), and llmux
@@ -626,8 +660,8 @@ for rows with an effort menu (agy refuses `--effort` otherwise) and for every ge
 row, since each names its level: agy strips the suffix from the URL and sends the level
 as `thinkingLevel` (`gemini-4-neon-xhigh` → `…/models/gemini-4-neon:…` + `XHIGH`, live
 2026-11-21), and the ingress recombines it into the same id. The start model is
-`agy.default_model`, else `codex.default_model`; the catalog after the Gemini 4 reshape
-gives 46 entries (29 ids agy does not know, 17 Gemini level ids), so none is left out.
+`agy.default_model`, else `codex.default_model`; the catalog after the 2026-12-13 sweep
+gives 45 entries (28 ids agy does not know, 17 Gemini level ids), so none is left out.
 See
 [agy frontend](agy-frontend/README.md#discovery-and-limits).
 
@@ -696,7 +730,10 @@ means. Measured 2026-09-28 with Claude Code 2.1.283: `sonnet`, `opus`, `haiku`,
 `opusplan`) are NATIVE aliases the client resolves against its OWN model
 records before a request is built — `/model opus` reaches llmux as
 `claude-opus-5-5`, with the client's 200k compaction window, so the catalog's
-promise that `opus` is `claude-opus-5-5[1m]` never applies.
+promise that `opus` is `claude-opus-5-5[1m]` never applies. (Claude Code
+2.1.285 and later run the bare Opus 5+ / Sonnet 5+ ids at 1M behind a custom
+`ANTHROPIC_BASE_URL`, so on a current client the export mostly decides the
+id and label, not the window; not re-measured through the daemon.)
 
 So the same fetch that builds the lineup also exports, for the same launch:
 
@@ -737,12 +774,64 @@ until Claude Code 2.1.323 and is 1M since (measured 2026-11-21 with Claude Code
 2.1.330 through the daemon: `grok`, `astra` and `grok[1m]` all report
 `modelUsage.contextWindow` 1000000; `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` restores
 200k). Catalog alias ownership decides the UPSTREAM slug, never the client's
-window — bare `astra` resolves to `gpt-6.2-astra[1m]`'s slug upstream either
+window — bare `astra` resolves to `gpt-6.3-astra[1m]`'s slug upstream either
 way. On an older client the SUBMITTED id has to end in `[1m]` to move the
 client-side denominator: pick the `[1M]` row in the picker, or type
 `/model astra[1m]` / `/model grok[1m]`. On a current one, mind the upstream
 ceiling a 1M session can overrun: xAI cuts grok off at
 [500k](#the-grok-1m-twin).
+
+## Model sweep: 2026-12-13
+
+Checked all four providers and OpenRouter against their current primary sources for
+2026-11-21 → 2026-12-13 (all fetched 2026-12-13). One new text model shipped, `gpt-6.3-astra`,
+and joined with its `[1m]` twin; `astra` moved to it and the new bare `gpt-6.3` resolves to it.
+The four bare Opus / Sonnet rows now advertise 1M, `gpt-5.6-sol`'s promotional price ended on
+2026-11-30, Gemini 4 cache writes get a price from 2027-01-12, and two dead OpenRouter rows were
+retired. Catalog size: 64 curated rows, unchanged (2 codex rows added, 2 openrouter rows
+removed). soma-work follows in 2lab-ai/soma-work#1654 (`astra` and `gpt-6.3`); its `gpt` / `gpt-5.6` shorthand retirement is 2lab-ai/soma-work#1653.
+
+| Provider | Result | Sources checked |
+| --- | --- | --- |
+| Claude | No new model id, and no price, max-output or effort change on any of the 15 rows. **Context:** the bare `claude-opus-5-5`, `claude-opus-5`, `claude-sonnet-5-5` and `claude-sonnet-5` rows move from 200000 to **1000000**. Anthropic publishes 1M for all four, and Claude Code 2.1.285 "Changed sessions behind a custom `ANTHROPIC_BASE_URL` to use the 1M context window of models that have one (Opus 4.7+, Sonnet 5+, Fable)". The model-config page says "Fable models, Sonnet 5 and later, Haiku 5.5, and Opus 4.7 and later get the 1M window with no `[1m]` variant. A model that reaches 1M only through its `[1m]` variant, such as Opus 4.6, runs at 200K without it". llmux's 200k was measured on 2.1.283 (2026-09-28), before that change. The rows and display names stay; `claude-opus-4-6[1m]` stays the only Opus 4.6 row. Claude Code 2.1.346 (npm `latest`, 2026-12-11) and Agent SDK 0.3.346 carry no unknown `claude-*` id, and the aliases are unchanged (`fable` → `claude-fable-5-2`, `opus` → `claude-opus-5-5`, `sonnet` → `claude-sonnet-5-5`, `haiku` → `claude-haiku-5-5`). No gate requires an SDK bump: the highest per-model minimum is still Fable 5.2's v2.1.321, which the 0.3.321 bridge pin meets. | [models overview](https://platform.claude.com/docs/en/models/overview), [pricing](https://platform.claude.com/docs/en/about-claude/pricing), [release notes](https://platform.claude.com/docs/en/release-notes/overview), [deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations), [news](https://www.anthropic.com/news), [Claude Code model config](https://code.claude.com/docs/en/model-config), [Claude Code changelog](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md), [Claude Code model catalog](https://downloads.claude.ai/model-catalog/v1/catalog.json) (version 7628), npm `@anthropic-ai/claude-code-darwin-arm64@2.1.346`, npm `@anthropic-ai/claude-agent-sdk@0.3.346` |
+| Codex / OpenAI | Added `gpt-6.3-astra` (GPT-6.3-Astra, released 2026-12-11) and its `[1m]` twin. `models.json` @ `219674a394f6` ("Add GPT-6.3 Astra to the Codex model catalogs", 2026-12-11) is the only commit to touch the file since the last sweep. It gives context_window 272000, max_context_window 872000, efforts low…ultra plus `persistent`, default low, minimal client 0.177.0 and priority 1: the new bundled Codex default. With ChatGPT sign-in it "rolls out in stages to eligible Plus, Pro, Business, Enterprise, and Edu accounts". The base row carries 272000; the twin carries OpenAI's published 1,050,000 as 1000000. Reference prices (Standard, ≤272K input): $8.00 in / $0.40 cached / $10.00 cache write 30m / $20.00 cache write 12h / $40.00 out, gpt-6.2-astra's card. Above 272,000 input tokens the whole request bills at $16 / $0.80 / $20 / $40 / $60; Fast is 2× Standard at the same context length; there is no Ultrafast. Before this change the slug was not a passthrough slug (a request naming it was silently served by the codex pin), it priced at the codex group fallback (gpt-5.5's $5 / $30), and `max` / `ultra` clamped to `xhigh`. `astra` moved from `gpt-6.2-astra[1m]` to `gpt-6.3-astra[1m]`, and the new bare `gpt-6.3` sits on the same row and resolves to `gpt-6.3-astra` (6.3 ships only Astra). `sol`, `terra`, `luna` and `gpt-6.2` are unchanged. The slug joined the passthrough list, the extended-effort gate and the TUI `m` quick-pick. **`gpt-5.6-sol` price:** the promotion ended on 2026-11-30. From 2026-12-01 it is $5.00 / $0.50 / $6.25 / $12.50 / $30.00, long $10 / $1.00 / $12.50 / $25 / $45, Fast 2×; requests recorded before keep the promotional rates, and so do requests from 2026-12-01 that a daemon older than this sweep recorded (it stored them without the dated class). **Codex context:** the Codex models page now caps `model_context_window` at 872,000 ("The setting supports up to 872,000 tokens for either model": GPT-6.3 Astra and GPT-6.2 Sol); on 2026-12-08 it said "up to 1 million tokens". The `[1m]` twins keep the API's 1,050,000 as 1000000. No other row's price, context or efforts changed. | [models.json @ 219674a](https://github.com/openai/codex/blob/219674a394f68f29af6b2a10225c5bd176c9b74c/codex-rs/models-manager/models.json), [commit 219674a](https://github.com/openai/codex/commit/219674a394f68f29af6b2a10225c5bd176c9b74c), [gpt-6.3-astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra), [pricing](https://developers.openai.com/api/docs/pricing), [latest-model guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.3-astra), [API changelog](https://developers.openai.com/api/docs/changelog), [ChatGPT & Codex changelog](https://learn.chatgpt.com/docs/changelog), [Codex models](https://learn.chatgpt.com/docs/models) ([archived 2026-12-08](https://web.archive.org/web/20261208002108/https://learn.chatgpt.com/docs/models)), [gpt-5.6-sol](https://developers.openai.com/api/docs/models/gpt-5.6-sol) ([2026-11-29](https://web.archive.org/web/20261129104111/https://developers.openai.com/api/docs/models/gpt-5.6-sol), [2026-12-01](https://web.archive.org/web/20261201111106/https://developers.openai.com/api/docs/models/gpt-5.6-sol)), [ChatGPT release notes](https://help.openai.com/en/articles/6825453-chatgpt-release-notes), [model release notes](https://help.openai.com/en/articles/9624314-model-release-notes) |
+| Grok / xAI | No new text model id and no drift: `grok-4.7`, `grok-4.6`, `grok-4.5`, `grok-4.7-build` and `grok-4.7-build-fast` keep their prices, 500k context and efforts, and `grok` stays on `grok-4.7`. docs.x.ai now redirects (301) to docs.grok.com; the links below use the new host, and older links on this page still resolve. `grok-code-fast-1` (an alias of `grok-build-0.1`, end of life 2026-11-19) is no longer a usable out-of-catalog pin, so the example is now `grok-4.3`. | [release notes](https://docs.grok.com/developers/release-notes), [models](https://docs.grok.com/developers/models), [pricing](https://docs.grok.com/developers/pricing), [grok-4.7](https://docs.grok.com/developers/models/grok-4.7), [grok-4.6](https://docs.grok.com/developers/models/grok-4.6), [grok-4.5](https://docs.grok.com/developers/models/grok-4.5), [May 15 retirement guide](https://docs.grok.com/developers/migration/may-15-retirement) |
+| Gemini / Google (Antigravity) | No new text model id, and no row change. **Cache writes:** from 2027-01-12 cache writes on every Gemini 4 model cost 1.25× the base input rate: Neon $3.75, Carbon $5.00, Hydrogen $1.875, and Argon (routed to Carbon) $5.00. Cached reads are unchanged, Gemini 3.8 Flash is not affected, and Batch is excluded "for now". These are now dated rate changes; Carbon and Argon chain them after their 2026-12-01 step. | [Gemini API changelog](https://aistudio.google.com/docs/changelog), [models](https://aistudio.google.com/docs/models), [pricing](https://aistudio.google.com/docs/pricing), [caching](https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes), [deprecations](https://aistudio.google.com/docs/deprecations#gemini-4-models), [Antigravity models](https://antigravity.google/docs/models), [Antigravity plans](https://antigravity.google/docs/plans), [Antigravity changelog](https://antigravity.google/docs/changelog), [Antigravity headless CLI](https://antigravity.google/docs/cli/headless/) |
+| OpenRouter | Retired `or-dots-3-note` (`dots-studio/dots-3-note-preview:free`) and `or-north-mini-code` (`cohere/north-mini-code:free`). On 2026-12-13 neither was listed in `/api/v1/models`, and both had 0 endpoints; dots left before its 2026-12-31 `expiration_date`. The mechanism is the same as for [#243](https://github.com/2lab-ai/llmux/issues/243): a persisted `openrouter.default_model` naming either one (slug or `or-` id) moves to the default pin at load, and usage recorded under the slugs keeps its $0 price. The default `or` pin (`nvidia/nemotron-3-ultra-550b-a55b:free`, 1 endpoint) and the other three rows are live. No new row. | [`GET /api/v1/models`](https://openrouter.ai/api/v1/models), `GET /api/v1/models/<slug>/endpoints` for every curated slug |
+
+Not changed, recorded:
+
+- **Gemini.** No new text model: Gemini 4 Live and Live Translate (Live API only),
+  `gemini-transcribe-1` and `gemini-nano-banana-3` are not text rows. The Antigravity orchestrator
+  slugs `gemini-pro-orchestrator` and `gemini-pro-orchestrator-neon` are planner + executor pairs,
+  not models. Argon was deprecated on 2026-12-01; from 2026-12-15 the API routes it to Carbon at
+  Carbon's rates, and Antigravity lists it for Enterprise only. The rows stay, because Antigravity
+  still serves Argon on Enterprise. The Antigravity plan matrix changed: Gemini 3.8 Flash is
+  listed for Enterprise only (this would hit the `gemini` alias and `gemini.default_model`),
+  Hydrogen is on every plan and is the Free / Plus default, and Carbon is on paid Pro. All of this
+  waits for a `fetchAvailableModels` probe on the daemon's account
+  ([#348](https://github.com/2lab-ai/llmux/issues/348)). Google now publishes the Gemini 4
+  thinking-level ids itself, in its `agy models` sample. The hub manifest is at 2.40.0
+  (2026-12-11); the default User-Agent stays 2.34.0, because no published gate requires a move.
+- **Codex.** GPT-5.6 Sol and Terra left the Codex picker on 2026-12-02. From 2026-12-23 Codex
+  switches affected threads automatically (Sol → 6.2 Sol, Terra → 6.1 Terra); 5.6 Luna stays.
+  The rows stay until a probe after 2026-12-23 ([#350](https://github.com/2lab-ai/llmux/issues/350)).
+  `gpt-reserve` is still hidden and unpriced. GPT-6.3 Astra's `persistent` effort (the Codex wire
+  value `"disabled"`) is not in llmux's effort tables ([#349](https://github.com/2lab-ai/llmux/issues/349)).
+  GPT-6.3 Astra does not support Ultrafast; llmux never requests Ultrafast anyway.
+- **Claude.** Claude Code 2.1.346 and Agent SDK 0.3.346 add no model, so the SDK pin stays.
+  Sonnet 4.5 retired on 2026-11-30, and Opus 4.5 was deprecated on 2026-11-23 and retires on
+  2027-01-22; neither is a row. Opus 4.8 fast mode was removed on 2026-11-30; its price row keeps
+  the fast tier for history. Claude Code 2.1.345 switches Fable 5.2 → 5.1 and Opus 5.5 → Opus 5 on
+  messages its safeguards flag as cryptanalysis; both targets are priced rows, so the usage books
+  under the model that served it.
+- **Grok.** No new id. Grok 4.8 and Grok 5 have no API id. The upstream aliases
+  `grok-4.7-latest` and `grok-4.6-latest` exist but are not curated.
+- **OpenRouter candidates, not added:** `meta/muse-ember-1.1:free` (1,048,576 context, created
+  2026-12-08) and `recursive/flint-v1.1:free` (262,144, created 2026-12-02).
+- **Evidence:** no probe through the daemon was run in this sweep (see the PR). `gpt-6.3-astra`
+  as a passthrough slug, the 1M window of the bare Claude rows and the Gemini plan matrix are
+  unmeasured through llmux.
 
 ## Model sweep: 2026-11-21
 
@@ -1015,12 +1104,14 @@ The web-search fee is not a token rate and is not overridden.
 
 USD per million tokens, the "30m write" and "12h write" columns of the
 [OpenAI pricing page](https://developers.openai.com/api/docs/pricing) (standard
-tier, ≤272K input), read 2026-11-11 (the gpt-6.2 rows 2026-11-18). Writes are a part of input; the 12-hour
+tier, ≤272K input), read 2026-11-11 (the gpt-6.2 rows 2026-11-18, the gpt-6.3-astra and
+gpt-5.6-sol rows 2026-12-13). Writes are a part of input; the 12-hour
 part is the one a response reports in
 `input_tokens_details.cache_write_tokens_details.ttl_12h_tokens`.
 
 | Model | Input | Cache write, 30m | Cache write, 12h |
 | --- | --- | --- | --- |
+| gpt-6.3-astra | $8.00 | $10.00 | $20.00 |
 | gpt-6.2-sol | $2.00 | $2.50 | $5.00 |
 | gpt-6.2-astra | $8.00 | $10.00 | $20.00 |
 | gpt-6-astra | $10.00 | $12.50 | $25.00 |
@@ -1028,7 +1119,8 @@ part is the one a response reports in
 | gpt-6.1-terra | $1.00 | $1.25 | $2.50 |
 | gpt-6-sol | $2.00 | $2.50 | $5.00 |
 | gpt-6-luna | $0.10 | $0.125 | $0.25 |
-| gpt-5.6-sol | $4.00 | $5.00 | $10.00 |
+| gpt-5.6-sol (from 2026-12-01) | $5.00 | $6.25 | $12.50 |
+| gpt-5.6-sol (promotion, through 2026-11-30) | $4.00 | $5.00 | $10.00 |
 | gpt-5.6-terra | $2.00 | $2.50 | $5.00 |
 | gpt-5.6-luna | $0.20 | $0.25 | $0.50 |
 | gpt-5.5 | $5.00 | $5.00 (input rate) | $5.00 (input rate) |
@@ -1037,7 +1129,9 @@ part is the one a response reports in
 ([prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)):
 a written token bills as ordinary input, so its write rate at either TTL is the
 input rate. grok rows likewise carry the input rate as the write rate (xAI
-lists no cache-write price); Gemini rows have no write rate.
+lists no cache-write price); Gemini rows have no write rate until 2027-01-12,
+when Gemini 4 cache writes start to cost 1.25× input (see the dated rates
+below; Flash stays without one).
 
 ### Per-request price classes
 
@@ -1078,6 +1172,7 @@ pages:
 
 | Model | Boundary | Long rates | Fast | Fast + long |
 | --- | --- | --- | --- | --- |
+| gpt-6.3-astra (read 2026-12-13; no Ultrafast) | > 272,000 | $16 / $0.80 / $20 / $40 / $60 | 2× Standard | 2× long |
 | gpt-6.2-sol (read 2026-11-18) | > 272,000 | $4 / $0.20 / $5 / $10 / $15 | 2× Standard | 2× long |
 | gpt-6.2-astra (read 2026-11-18) | > 272,000 | $16 / $0.80 / $20 / $40 / $60 | 2× Standard | 2× long |
 | gpt-6-astra | > 272,000 | $20 / $2 / $25 / $50 / $75 | 2× Standard | 2× long |
@@ -1085,7 +1180,8 @@ pages:
 | gpt-6.1-terra | > 272,000 | $2 / $0.10 / $2.50 / $5 / $7.50 | 2× Standard | 2× long |
 | gpt-6-sol | > 272,000 | $4 / $0.40 / $5 / $10 / $15 | 2× Standard | 2× long |
 | gpt-6-luna | > 272,000 | $0.20 / $0.02 / $0.25 / $0.50 / $0.75 | 2× Standard | 2× long |
-| gpt-5.6-sol | > 272,000 | $8 / $0.80 / $10 / $20 / $30 | 2× Standard | 2× long |
+| gpt-5.6-sol (from 2026-12-01, read 2026-12-13) | > 272,000 | $10 / $1.00 / $12.50 / $25 / $45 | 2× Standard | 2× long |
+| gpt-5.6-sol (promotion, through 2026-11-30) | > 272,000 | $8 / $0.80 / $10 / $20 / $30 | 2× Standard | 2× long |
 | gpt-5.6-terra | > 272,000 | $4 / $0.40 / $5 / $10 / $18 | 2× Standard | 2× long |
 | gpt-5.6-luna | > 272,000 | $0.40 / $0.04 / $0.50 / $1 / $1.80 | 2× Standard | 2× long |
 | gpt-5.5 | > 272,000 | $10 / $1 / $10 (input rate) / $10 / $45 | $12.50 / $1.25 / $75 (2.5×) | long rates (none published) |
@@ -1103,10 +1199,27 @@ Read 2026-11-18: `gemini-4-carbon` (and `gemini-4-carbon-*`) carries Argon's
 card, $2.00 / $10.00 / $0.10 through 2026-11-30 and $4.00 / $20.00 / $0.20 from
 2026-12-01; `gemini-4-hydrogen` (and `gemini-4-hydrogen-*`) is a flat $1.50 /
 $7.50 / $0.075. Read 2026-11-21: `gemini-4-neon` (and `neon`,
-`gemini-4-neon-*`) is a flat $3.00 / $15.00 / $0.15, no dated change. Since
+`gemini-4-neon-*`) is a flat $3.00 / $15.00 / $0.15 (its only dated change is
+the 2027-01-12 cache-write charge below). Since
 2026-11-21 `carbon` and `hydrogen` price like their families too, and every
 Gemini 4 thinking-level id the provider sends (`gemini-4-neon-high`, …) takes
-its family's rate.
+its family's rate. Read 2026-12-13
+([Gemini 4 caching](https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes)):
+from 2027-01-12 cache writes on every Gemini 4 model cost 1.25× its base input
+rate — Neon $3.75, Carbon $5.00, Hydrogen $1.875, Argon (served by Carbon at
+Carbon's rates) $5.00; input, output and cached reads do not move, and Gemini
+3.8 Flash is unaffected. Carbon and Argon chain this after their 2026-12-01
+step.
+
+`gpt-5.6-sol` (and `gpt-5.6`, `gpt-5.6-sol-*`) is $4.00 / $0.40 / $5.00 /
+$10.00 / $20.00 (long $8 / $0.80 / $10 / $20 / $30) through 2026-11-30, the
+promotion, and $5.00 / $0.50 / $6.25 / $12.50 / $30.00 (long $10 / $1.00 /
+$12.50 / $25 / $45) from 2026-12-01, Fast 2× on both
+([pricing](https://developers.openai.com/api/docs/pricing),
+[gpt-5.6-sol](https://developers.openai.com/api/docs/models/gpt-5.6-sol),
+read 2026-12-13). OpenAI published no effective time; Wayback snapshots show
+the promo price on 2026-11-29 and the new one on 2026-12-01, so the change is
+at the UTC day boundary of 2026-12-01.
 
 Claude fast mode ([fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode),
 read 2026-11-12) "is priced at a multiplier on standard rates across the full
@@ -1128,8 +1241,11 @@ priority requests (the OpenAI API documents an echo of the served tier, the
 ChatGPT codex backend does not give one). llmux never requests flex or
 Ultrafast.
 
-`gpt-5.6-sol`'s rates are promotional "until November 30, 2026"; OpenAI has not
-published the later price, so the row keeps the current one.
+`gpt-5.6-sol`'s promotional rates ended on 2026-11-30; requests recorded through
+that day keep them, later ones price at the post-promotion card above. A request
+recorded from 2026-12-01 by a daemon older than the 2026-12-13 sweep was stored
+without the dated class (the class is resolved once, when the request is
+recorded), so it keeps the promotional price.
 
 Haiku 5.5's published API limits are metadata, not a new live subscription
 compatibility claim. See the [provider contract](provider-compatibility.md#haiku-55-catalog-update).
@@ -1153,7 +1269,17 @@ rows were re-probed 2026-08-26 (unchanged) and again 2026-09-23 (the new
   2026-11-18) lists low, medium, high, max for Opus 4.6, with `xhigh` falling
   back to `high`. The claude
   rows now live as the `CLAUDE_MODELS` const in `src/catalog.rs`, which is also
-  the source for alias→id resolution in `src/provider/anthropic.rs`.
+  the source for alias→id resolution in `src/provider/anthropic.rs`. The bare
+  `claude-opus-5-5`, `claude-opus-5`, `claude-sonnet-5-5` and
+  `claude-sonnet-5` rows advertise 1000000 since 2026-12-13 (200000 before,
+  measured with Claude Code 2.1.283):
+  [models overview](https://platform.claude.com/docs/en/models/overview) gives
+  1M for all four, [model config](https://code.claude.com/docs/en/model-config)
+  gives Sonnet 5+ and Opus 4.7+ the 1M window "with no `[1m]` variant" behind
+  an LLM gateway, and the Claude Code 2.1.285
+  [changelog](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md)
+  entry made sessions behind a custom `ANTHROPIC_BASE_URL` use it, all read
+  2026-12-13.
 - **claude-opus-5-5** — Anthropic announcement 2026-09-22
   (`claude-opus-5-5`, 1M context, 128k max output, $4/M input, $20/M output,
   cache read $0.20/M, cache write $5/M); the Claude Code 2.1.280 binary model
@@ -1215,6 +1341,35 @@ rows were re-probed 2026-08-26 (unchanged) and again 2026-09-23 (the new
   write, $10.00/M output; astra $8.00 / $0.40 / $10.00 / $20.00 / $40.00; above
   272K input the request bills at 2× input and cache rates and 1.5× output;
   Fast 2×. Not probed as passthrough slugs through the daemon yet.
+- **gpt-6.3-astra** — openai/codex
+  [models.json @ 219674a](https://github.com/openai/codex/blob/219674a394f68f29af6b2a10225c5bd176c9b74c/codex-rs/models-manager/models.json)
+  ([commit 219674a](https://github.com/openai/codex/commit/219674a394f68f29af6b2a10225c5bd176c9b74c),
+  "Add GPT-6.3 Astra to the Codex model catalogs", 2026-12-11), read
+  2026-12-13: context_window 272000, max_context_window 872000, efforts
+  low…ultra plus `persistent` (not modelled,
+  [#349](https://github.com/2lab-ai/llmux/issues/349)), default low, minimal
+  client version 0.177.0, picker priority 1. The
+  [model page](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+  and [pricing page](https://developers.openai.com/api/docs/pricing), read the
+  same day: released 2026-12-11, 1,050,000 context, 922,000 max input, 128K
+  max output; $8.00/M input, $0.40/M cached, $10.00/M 30-minute write,
+  $20.00/M 12-hour write, $40.00/M output; above 272K input the request bills
+  at $16 / $0.80 / $20 / $40 / $60; Fast 2×; no Ultrafast. ChatGPT sign-in
+  rollout: [ChatGPT release notes](https://help.openai.com/en/articles/6825453-chatgpt-release-notes)
+  (2026-12-11). Not probed through the daemon.
+- **Codex `model_context_window` cap** — [Codex models](https://learn.chatgpt.com/docs/models),
+  read 2026-12-13: "The setting supports up to 872,000 tokens for either
+  model" (GPT-6.3 Astra and GPT-6.2 Sol);
+  [archived 2026-12-08](https://web.archive.org/web/20261208002108/https://learn.chatgpt.com/docs/models):
+  "up to 1 million tokens". The `[1m]` twins keep the API's 1,050,000.
+- **gpt-5.6-sol after the promotion** — [pricing](https://developers.openai.com/api/docs/pricing)
+  and [model page](https://developers.openai.com/api/docs/models/gpt-5.6-sol),
+  read 2026-12-13: $5.00 / $0.50 / $6.25 / $12.50 / $30.00, long $10 / $1.00 /
+  $12.50 / $25 / $45. Wayback:
+  [2026-11-29](https://web.archive.org/web/20261129104111/https://developers.openai.com/api/docs/models/gpt-5.6-sol)
+  ("$4 • $20", promotion "until November 30, 2026") and
+  [2026-12-01](https://web.archive.org/web/20261201111106/https://developers.openai.com/api/docs/models/gpt-5.6-sol)
+  ("$5 • $30").
 - **Codex `[1m]` context window** — live probes through the daemon against the
   ChatGPT-account codex backend, 2026-08-21: `gpt-5.6-sol` accepted 910,229
   input tokens and was rejected at ~936k (`Your input exceeds the context window
@@ -1227,8 +1382,9 @@ rows were re-probed 2026-08-26 (unchanged) and again 2026-09-23 (the new
   response. Ten rows were curated then; four were retired on 2026-11-18, when
   the same endpoint (478 models) no longer listed their slugs and
   `/api/v1/models/<slug>/endpoints` returned none
-  ([#243](https://github.com/2lab-ai/llmux/issues/243)). The six that remain
-  were live and free that day, context unchanged. They are the `OPENROUTER_MODELS` const in `src/catalog.rs`, which
+  ([#243](https://github.com/2lab-ai/llmux/issues/243)), and two more
+  (`or-dots-3-note`, `or-north-mini-code`) on 2026-12-13 on the same finding
+  (466 models listed). The four that remain were live and free that day. They are the `OPENROUTER_MODELS` const in `src/catalog.rs`, which
   is also the source for `or-…` → slug resolution in
   `src/provider/openrouter.rs`. The design record, including the probe evidence
   that OpenRouter serves a NATIVE Anthropic Messages endpoint, is
@@ -1272,7 +1428,9 @@ rows were re-probed 2026-08-26 (unchanged) and again 2026-09-23 (the new
   Fast" — the `grok-4.7-build-fast` id — is $4.00 / $12.00 / $1.00 cached
   below 200k and $6.00 / $18.00 / $1.50 at or above it, and `grok-4.7-build`
   (no docs.x.ai page; the id the proxy reported serving a `grok` request) is
-  priced as `grok-4.7`.
+  priced as `grok-4.7`. Re-read 2026-12-13 on docs.grok.com, where docs.x.ai
+  now redirects ([models](https://docs.grok.com/developers/models),
+  [pricing](https://docs.grok.com/developers/pricing)): unchanged.
 - **Gemini rows** — added 2026-10-15 as the `GEMINI_MODELS` const in
   `src/catalog.rs`. Ids, context and output: the live `fetchAvailableModels`
   read on 2026-10-15 (`gemini-3.8-flash-high`, `-medium`, `-low`; ctx
@@ -1305,5 +1463,9 @@ rows were re-probed 2026-08-26 (unchanged) and again 2026-09-23 (the new
   read 2026-11-18 (see the dated rates above). Gemini 4 Neon:
   [pricing](https://aistudio.google.com/docs/pricing) and
   [Gemini 4 Neon](https://aistudio.google.com/docs/models/gemini-4-neon), read
-  2026-11-21. llmux uses these for cost display only;
+  2026-11-21. Gemini 4 cache writes from 2027-01-12:
+  [caching](https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes),
+  the [pricing](https://aistudio.google.com/docs/pricing) banner and the
+  [changelog](https://aistudio.google.com/docs/changelog) entry of 2026-12-11,
+  read 2026-12-13. llmux uses these for cost display only;
   Antigravity subscription traffic is not billed per token.

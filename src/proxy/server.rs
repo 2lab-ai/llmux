@@ -6355,7 +6355,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = response_json(response).await;
         let models = body["models"].as_array().expect("models array");
-        // 64 curated (15 claude + 19 codex + 4 grok + 6 openrouter + 20
+        // 64 curated (15 claude + 21 codex + 4 grok + 4 openrouter + 20
         // gemini) + 1 synthesized (grok-4.3 is out-of-catalog now).
         assert_eq!(models.len(), 65);
 
@@ -6387,18 +6387,25 @@ mod tests {
             serde_json::json!(["gpt-5.6"])
         );
         // `sol` moved to gpt-6.2-sol and `astra` to gpt-6.2-astra[1m] on
-        // 2026-11-18; the bare generation ids stay with their generation.
-        // gpt-6.1-sol's base row follows models.json from 272000 to 500000.
+        // 2026-11-18, then `astra` to gpt-6.3-astra[1m] (with the new bare
+        // `gpt-6.3`) on 2026-12-13; the bare generation ids stay with their
+        // generation. gpt-6.1-sol's base row follows models.json from 272000
+        // to 500000.
+        assert_eq!(
+            by_id("gpt-6.3-astra[1m]")["aliases"],
+            serde_json::json!(["astra", "gpt-6.3"])
+        );
+        assert_eq!(by_id("gpt-6.3-astra[1m]")["max_context"], 1_000_000);
+        assert_eq!(by_id("gpt-6.3-astra[1m]")["name"], "GPT-6.3-Astra [1M]");
+        assert_eq!(by_id("gpt-6.3-astra")["aliases"], serde_json::json!([]));
+        assert_eq!(by_id("gpt-6.3-astra")["max_context"], 272_000);
         assert_eq!(
             by_id("gpt-6.2-sol")["aliases"],
             serde_json::json!(["sol", "gpt-6.2"])
         );
         assert_eq!(by_id("gpt-6.2-sol")["max_context"], 500_000);
         assert_eq!(by_id("gpt-6.2-sol[1m]")["max_context"], 1_000_000);
-        assert_eq!(
-            by_id("gpt-6.2-astra[1m]")["aliases"],
-            serde_json::json!(["astra"])
-        );
+        assert_eq!(by_id("gpt-6.2-astra[1m]")["aliases"], serde_json::json!([]));
         assert_eq!(by_id("gpt-6.2-astra[1m]")["max_context"], 1_000_000);
         assert_eq!(by_id("gpt-6.2-astra")["aliases"], serde_json::json!([]));
         assert_eq!(by_id("gpt-6.2-astra")["max_context"], 272_000);
@@ -6417,13 +6424,24 @@ mod tests {
             by_id("claude-opus-4-6[1m]")["efforts"],
             serde_json::json!(["low", "medium", "high", "max"])
         );
-        // The four dead openrouter rows are retired (#243); bare `or` lands
-        // on the Nemotron 3 Ultra row.
+        // The four bare Opus / Sonnet rows advertise 1M since 2026-12-13.
+        for id in [
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+        ] {
+            assert_eq!(by_id(id)["max_context"], 1_000_000, "{id}");
+        }
+        // The four dead openrouter rows are retired (#243), and two more on
+        // 2026-12-13; bare `or` lands on the Nemotron 3 Ultra row.
         for gone in [
             "or-ox-alpha",
             "or-glm-5.2",
             "or-laguna-s-2.1",
             "or-gpt-oss-20b",
+            "or-dots-3-note",
+            "or-north-mini-code",
         ] {
             assert!(models.iter().all(|m| m["id"] != gone), "{gone} retired");
         }

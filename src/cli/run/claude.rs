@@ -93,8 +93,9 @@ fn model_picker_settings(models: &[CatalogRow]) -> Option<String> {
 /// These four vars are the ONLY mechanism that changes what a bare NATIVE
 /// alias means. They do not generalize: for an id Claude Code does not know
 /// (`astra`, `grok`, `or-…`) there is no such var, the id is submitted
-/// verbatim, and the client applies its 200k assumption unless the SUBMITTED
-/// id ends in `[1m]` — catalog alias ownership decides the upstream slug, not
+/// verbatim, and the client applied its 200k assumption (before Claude Code
+/// 2.1.323, which assumes 1M for an unknown id) unless the SUBMITTED id ends
+/// in `[1m]` — catalog alias ownership decides the upstream slug, not
 /// the client's window.
 const ALIAS_ENV: &[(&str, &str)] = &[
     ("opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"),
@@ -400,7 +401,17 @@ mod tests {
             json.contains(r#"{"model":"claude-fable-5-1[1m]","label":"Claude Fable 5.1","description":"claude · efforts low…max · ctx 1000000"}"#),
             "{json}"
         );
-        // The gpt-6.2 rows (2026-11-18) lead the codex block, each id verbatim.
+        // The gpt-6.3-astra rows (2026-12-13) lead the codex block, then the
+        // gpt-6.2 rows (2026-11-18), each id verbatim.
+        assert!(
+            json.contains(r#"{"model":"gpt-6.3-astra[1m]","label":"GPT-6.3-Astra [1M]","description":"codex · efforts low…ultra · ctx 1000000"},{"model":"gpt-6.3-astra","label":"GPT-6.3-Astra","description":"codex · efforts low…ultra · ctx 272000"},{"model":"gpt-6.2-sol[1m]""#),
+            "{json}"
+        );
+        // The bare Opus / Sonnet rows advertise 1M since 2026-12-13.
+        assert!(
+            json.contains(r#"{"model":"claude-opus-5-5","label":"Claude Opus 5.5","description":"claude · efforts low…max · ctx 1000000"}"#),
+            "{json}"
+        );
         for option in [
             r#"{"model":"gpt-6.2-sol[1m]","label":"GPT-6.2-Sol [1M]","description":"codex · efforts low…ultra · ctx 1000000"}"#,
             r#"{"model":"gpt-6.2-sol","label":"GPT-6.2-Sol","description":"codex · efforts low…ultra · ctx 500000"}"#,
@@ -410,8 +421,11 @@ mod tests {
         ] {
             assert!(json.contains(option), "{option} in {json}");
         }
-        // The retired openrouter rows (#243) are gone from the picker.
-        assert!(!json.contains("or-ox-alpha"), "{json}");
+        // The retired openrouter rows (#243; 2026-12-13) are gone from the
+        // picker.
+        for gone in ["or-ox-alpha", "or-dots-3-note", "or-north-mini-code"] {
+            assert!(!json.contains(gone), "{gone} in {json}");
+        }
         let gemini_rows = rows.iter().filter(|row| row.group == "gemini").count();
         assert!(gemini_rows > 0, "the real catalog carries gemini rows");
         assert_eq!(
@@ -487,7 +501,8 @@ mod tests {
 
     /// The whole point of the export: each Claude Code family var gets the
     /// catalog's OWN id for that alias — the `[1m]` row where one exists, so
-    /// `/model opus` stops resolving to the client's 200k `claude-opus-5-5`.
+    /// `/model opus` stops resolving to the bare `claude-opus-5-5` (200k on
+    /// Claude Code before 2.1.285; 1M since, behind `ANTHROPIC_BASE_URL`).
     /// Order follows `ALIAS_ENV`, not catalog order.
     #[test]
     fn alias_env_exports_the_catalog_alias_owners() {
@@ -546,7 +561,7 @@ mod tests {
     /// document must parse into [`CatalogRow`] *with its aliases* and yield all
     /// four exports. This is what fails if a future re-curation moves an alias
     /// off a `[1m]` row (or drops one), which would silently restore Claude
-    /// Code's 200k denominator.
+    /// Code's 200k denominator on clients older than 2.1.285.
     #[test]
     fn alias_env_covers_every_family_of_the_real_catalog() {
         let entries = crate::catalog::catalog(
