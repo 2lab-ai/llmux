@@ -1,8 +1,9 @@
 # 28 — Explicit pools: subscriptions in pools, keys choose pool order
 
-Status: **in-progress** — model fixed by the owner on 2026-12-11; readings R1–R7 confirmed; UI
-requirements added the same day (ssot entry 5). Spec reviewed by two engines (both FIX-FIRST), and
-every finding is folded in below. Code is starting.
+Status: **shipped (first build)** — pools, the walk, operator surfaces (TUI, Islands, CLI, HTTP)
+and loan end are the implemented contract since 2lab-ai/llmux#347 (merged 2026-12-11, preview
+2026-12-11-1344); this is no longer a future target for them. **In progress:** the key holder's own
+view, `GET /llmux/me` and soma-work's display of it (round R4, traces T4–T5).
 Original requests and frozen scope: [account-lending/ssot.md](account-lending/ssot.md).
 Traces (written before code): [account-lending/trace.md](account-lending/trace.md).
 Work units: [account-lending/loop.md](account-lending/loop.md).

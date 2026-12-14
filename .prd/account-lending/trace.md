@@ -165,6 +165,62 @@ llmux-islands-macos-bridge/…, docs/{configuration,schedulers,operational-refer
 
 Files: src/proxy/server.rs (tick), src/scheduler/{select,mod}.rs, src/config/*.
 
+## T4 — A key holder reads their own pools (`GET /llmux/me`, W12)
+
+0. **Client surface.** `llmux me` (CLI; in remote mode it sends the configured remote key), and
+   soma-work (T5). Output: the key's name, then each pool in walk order with its subscriptions.
+1. **API entry.** `GET /llmux/me`. Auth: any live issued key (`default` or `admin`) or the legacy
+   proxy key. Keyless loopback (`local`) → 403 (no identity; also keeps a browser page on the
+   keyless port from reading it, #247). `client_auth` (proxy/server.rs, `is_control_plane`) admits
+   exactly `GET /llmux/me` for a non-admin key; every other `/llmux/*` path keeps the admin gate.
+2. **Input.** None beyond the key. No query parameters (a key can never ask about another key).
+3. **Layer flow.**
+   - 3a auth: `x-api-key` / Bearer → `Tenant` (unchanged).
+   - 3b order: `PoolRouting::order_for(tenant.id)` → `[key:<id>, …extras, shared]` (W16, unchanged).
+   - 3c view: one pool snapshot read; for each pool in the order, its members (accounts with
+     `pool == p`), grouped by backend group, in config order. Per member: a label (admin key: the
+     account name; non-admin key: `<group> #<n>`, n = position in that pool's member list, so no
+     email or account name reaches a non-admin key), plan tier, weekly used fraction and reset time,
+     state (`ready` / `active` / `paused` / `cooling down` / `loan ended` / `login failed`), whether
+     it is that lane's current, and the loan end time when set. Pool label as elsewhere (`global`,
+     the key's name, the pool name) and its mode.
+   - 3d last served: the most recent finished request of this tenant (activity hub, in memory):
+     time, model group, pool label, and the member label by the same rule as 3c.
+   - Transformation chain: `x-api-key` → `Tenant.id` → `order_for` → `[PoolId]` →
+     members (`AccountSnapshot.pool == PoolId`) → masked member rows → JSON.
+4. **Side effects.** None (read-only).
+5. **Error paths.** Keyless → 403. Revoked/suspended key → 401 (existing). Unknown path under
+   `/llmux/me/*` → 404 with the admin gate unchanged.
+6. **Output.** 200 `{key: {id, name}, order: [{pool, label, mode, members: [{label, group, plan,
+   used, resets_at, state, current, until}]}], last_served: {at, group, pool_label, member} | null}`.
+   Never: tokens, emails (non-admin), other keys, other pools, account names (non-admin).
+7. **Observability.** None beyond the existing request log line.
+
+Files: src/proxy/server.rs (route, gate carve-out, handler), src/cli/ (`me`), docs
+(operational-reference.md, remote.md), tests.
+
+## T5 — soma-work shows a person their pools (W13)
+
+0. **Client surface.** Slack `auth` card, read-only overview: a "내 구독 풀" section for the viewer —
+   pool order, each pool's subscriptions with remaining and reset, which one served last. The
+   `key` DM adds the same summary under the key details. Nothing for admins changes.
+1. **Entry.** The existing `auth` topic (src/slack/z/topics/auth-topic.ts) and `key` DM
+   (src/auth/llmux-key-info.ts), in llmux mode only.
+2. **Input.** The viewing Slack user's id → `userTenantKey(userId)` (existing).
+3. **Layer flow.** user id → tenant key (existing) → `GET {baseUrl}/llmux/me` with that key
+   (new client call next to the existing ones in src/auth/llmux-client.ts) → render rows
+   (Block Kit, Korean source strings + en catalog entries).
+4. **Side effects.** None.
+5. **Error paths.** Not llmux mode, no key, or a daemon without `/llmux/me` (404) → the section is
+   left out with one plain line ("이 llmux는 풀 보기를 지원하지 않습니다" / key missing). Never falls back
+   to the admin key.
+6. **Output.** The card/DM sections. 
+7. **Observability.** Existing logging; the tenant key stays redacted.
+
+Files (soma-work): src/auth/llmux-client.ts, src/slack/z/topics/auth-topic.ts,
+src/slack/auth/builder.ts, src/auth/llmux-key-info.ts, packages/common/src/i18n-catalog/en-text.json,
+tests.
+
 ## Trace Deviations
 
 - **2026-12-11, rev 9 (merge-gate review, code):**
