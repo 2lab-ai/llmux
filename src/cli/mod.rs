@@ -13,6 +13,7 @@ pub mod import;
 pub mod islands;
 pub mod keys;
 pub mod login;
+pub mod me;
 pub mod pools;
 pub mod raw_io;
 pub mod run;
@@ -52,8 +53,8 @@ Remote daemon:
       llmux --remote llmux-host run     # point claude at the remote proxy
       llmux status                       # probe the remote (with remote.host set)
 
-  In remote mode run/server/dashboard/status/env/accounts/usage/reset-usage
-  target the remote;
+  In remote mode run/server/dashboard/status/env/accounts/usage/reset-usage/me
+  target the remote (`me` shows the pools this machine's key walks);
   stop/restart/remove/login/import are refused (run them on the daemon's host);
   channel/update stay local (they manage this machine's binary).
 
@@ -72,7 +73,7 @@ pub struct Cli {
     /// local one, for this invocation. Overrides `remote.host` in the config;
     /// `:port` defaults to `remote.port` (else 3456), api_key from
     /// `remote.api_key`. In remote mode `run`/`server`/`dashboard`/`status`/
-    /// `env`/`accounts`/`usage` target the remote, while `stop`/`restart`/`remove`/
+    /// `env`/`accounts`/`usage`/`me` target the remote, while `stop`/`restart`/`remove`/
     /// `login`/`import` are refused (they belong on the daemon's own host) and
     /// `channel`/`update` stay local. See `llmux --help` for a config example.
     #[arg(long, global = true, value_name = "HOST[:PORT]")]
@@ -129,6 +130,11 @@ pub enum Command {
     /// key (or a named pool), create and delete named pools, set a pool's
     /// mode, set the default order, list them.
     Pool(PoolArgs),
+    /// The pools your key walks on the target daemon, in order, with each
+    /// pool's subscriptions (state, weekly use, reset, loan end) and which
+    /// one served you last (`GET /llmux/me`). Any live client key works —
+    /// `remote.api_key` in remote mode, `proxy.api_key` locally.
+    Me(MeArgs),
     /// Force every account's usage windows and cooldowns back to cold on the
     /// target daemon (POST /llmux/reset-usage) — for when the provider reset
     /// quota server-side and the local gauges overstate usage.
@@ -376,6 +382,9 @@ pub struct KeyPoolsArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct MeArgs {}
+
+#[derive(Debug, Args)]
 pub struct PoolArgs {
     #[command(subcommand)]
     pub command: PoolCommand,
@@ -555,6 +564,7 @@ pub async fn dispatch(cli: Cli) -> Result<(), CliError> {
         Command::Usage(args) => usage::run(args, remote).await,
         Command::Key(args) => keys::run(args, remote).await,
         Command::Pool(args) => pools::run(args, remote).await,
+        Command::Me(args) => me::run(args, remote).await,
         Command::ResetUsage(args) => daemon::reset_usage(args, remote).await,
         Command::Remove(args) => accounts::remove(args).await,
         Command::Api(args) => api::run(args).await,
@@ -1087,6 +1097,11 @@ mod tests {
             remote_refused_command(&Command::ResetUsage(ResetUsageArgs {})),
             None,
             "reset-usage targets the daemon, so remote mode must allow it"
+        );
+        assert_eq!(
+            remote_refused_command(&Command::Me(MeArgs {})),
+            None,
+            "me reads the remote daemon's view of this machine's key"
         );
         assert_eq!(
             remote_refused_command(&Command::Channel(ChannelArgs { channel: None })),

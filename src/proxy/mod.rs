@@ -10,6 +10,7 @@ pub(crate) mod genai;
 pub mod idle_probe;
 pub(crate) mod ingress;
 pub mod internal_requests;
+pub mod key_view;
 pub mod keys;
 pub mod logging;
 pub mod login;

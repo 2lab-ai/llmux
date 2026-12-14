@@ -27,6 +27,7 @@ This is the detailed, operational half of the docs: every command, the daemon/da
 | `key pools <id\|name> [POOL…]` | Set the key's extra pools, walked after its own pool and before `shared`; no pools clears the key's order so it follows the default order (see [Subscription pools](#subscription-pools)). |
 | `pool assign ACCOUNT POOL [--until reset\|TIME]` | Move a subscription into a pool on the target daemon: `global` (or `shared`), `key:<key id or exact name>` for that key's own pool, or a named pool. `--until` records when the loan ends: `reset`, an RFC3339 time or epoch seconds, at most 30 days ahead. Applies at once, no restart. |
 | `pool new NAME [--mode default\|round-robin]` · `pool mode POOL default\|round-robin\|follow` · `pool rm NAME` · `pool default [POOL…]` · `pool list` | Create a named pool (or replace its mode), set the mode of a named pool or a key's own pool (`key:<key id or name>`; `follow` = the scheduler's mode), delete an unused one, set the default order (no pools clears it), and list every pool with its mode, members and the keys that list it. |
+| `me` | Show the pools your key walks on the target daemon, in walk order, with each pool's subscriptions (state, weekly use, time to reset, loan end) and which one served you last. Uses the key the CLI already sends: `remote.api_key` in remote mode, `proxy.api_key` locally; a default issued key is enough (see [Your own pools](#your-own-pools-llmux-me)). |
 | `api <path>` | Debug: GET an upstream path with the current account's credentials. |
 
 In the TUI: `s` switches account, `a` adds, `n` starts a new browser login, `r` removes (after a confirmation card above the footer that names the account under the cursor — `↑↓` moves it, `1`/`y` removes, any other key cancels, `Enter` included), `R` reloads config, `l` opens the logs tab, `p` opens the perf tab, `K` opens the keys tab (multi-tenant client keys + per-tenant usage; read-only — mutations go through `llmux key …`), `v` releases the mouse for the terminal's own selection ([Copy mode](#copy-mode)), `q` quits, and `j`/`k` or arrows navigate. For Codex accounts, `f` toggles fast (priority) mode, `m` cycles the model, and `e` cycles reasoning effort. The Grok group's `effort:` value on the same settings bar is click-cycled (or activated from the config tab's `grok.reasoning_effort` row): `bypass → none → low → medium → high → xhigh`, with the per-model clamp still applied at request time — `xhigh` rides through on `grok-4.6` and lands as `high` on `grok-4.5`. In the accounts overlay, `f` refreshes usage and `R` redeems one rate-limit reset (see [Usage controls](#usage-controls-refresh--resets)) — on MAIN those keys keep their old meanings (`f` codex fast, `R` reload config). Accounts rows are grouped Claude → Codex → Grok → OpenRouter → Gemini, and `V` (accounts overlay) switches between the table and the compact account list (see **Compact account list** under [Dashboard layout](#dashboard-layout-main)), and `o` (MAIN or the accounts overlay) toggles the order WITHIN each group between account name (the default; a natural, numeric-aware order — digit runs compare as numbers, so a block reads `ai`, `ai1`, `ai2`, … `ai10`, not `ai10`, `ai1`, `ai`) and the scheduler's next-pick order — the pane title reports which is active. Left-clicking an accounts row (dashboard or accounts tab) opens a scrollable modal with every detail recorded for that account — Esc closes it, and right-click still opens the row's context menu. The context menu (right-click an accounts row on the dashboard) is titled with that account and opens on the row below the click — above it when there is no room below, so it never covers the row — with each item's switcher key: `switch now` (`⏎`), `pause`/`resume` (`p`), `set limit` (`L`), `Pool…` (`d`, the switcher's pool picker for that account; it closes back to the dashboard) and `delete` (`r`, drawn destructive, behind the same confirmation card). `↑↓` move, `Enter` or a click runs the highlighted item, typing an item's key runs it, and any other key closes the menu. Items that cannot run are dim and skipped: `switch now` on a paused account (the scheduler refuses a paused target — resume it first), and every item once the account has left the pool. In the account switcher (`s`), `Enter` switches, `p` pauses or resumes, `L` edits the ceilings, `f` refreshes usage and `d` picks the highlighted subscription's pool ([Subscription pools](#subscription-pools)). In attach mode (`llmux dashboard`, or `server` attaching to a daemon), config-mutation keys `a`/`r`/`R` (reload) are disabled because they would act on the server host's config; `s` still works through `POST /llmux/switch`, and the usage controls work because they act on the daemon. Activity-panel mouse semantics are described under [Activity feed](#activity-feed).
@@ -520,6 +521,7 @@ Stable is v0.2.27 (2026-11-21). Preview is rolling and carries whatever landed o
 | A `retry-after` 429 park lifts when the quota comes back (weekly reading falls 10+ points, or a reset is redeemed through llmux) ([Scheduling model](#scheduling-model)) | no | no | no | yes |
 | A rotated key's old secret stays metered to the key for 7 days when a client on the daemon's machine sends it to `/v1/messages`, and gets a "rotated" 401 everywhere else; `retired_secret` on key rows, `이전 키 사용 중` on the web 사용자 tab ([Multi-tenant client keys](#multi-tenant-client-keys)) | no | no | no | yes |
 | Subscription pools: a subscription lent to one key or a named pool, each key's pool order, `llmux pool …` / `llmux key pools`, `/llmux/pools*`, `pool` / `pool_label` / `pool_until` / `current_by_lane` in `/llmux/status` and `/llmux/dashboard`, the TUI `pool` column and the switcher's `d` pool picker, `GET /llmux/keys`, `activity.jsonl` and raw-io ([Subscription pools](#subscription-pools)) | no | no | no | yes |
+| A key holder's own view: `GET /llmux/me` for any live client key, `llmux me` ([Your own pools](#your-own-pools-llmux-me)) | no | no | no | yes |
 
 Note on 0.2.24 local control (an older stable, before the columns above): the 0.2.24 Islands app sends loopback requests without a key, while the daemon requires an admin credential on `/llmux/*`, so that app cannot read a daemon locally. This is confirmed from source (`LlmuxClient.swift`, `server.rs`), not reproduced in a running GUI. `llmux update` moves a 0.2.24 install to 0.2.25.
 
@@ -644,10 +646,12 @@ usage is recorded per tenant (name + email) instead of one anonymous pool.
   `{ "remote": { "host": "<server>", "api_key": "lmk-…" } }` — `llmux run`
   then works unchanged and every request is attributed to that key.
 - Authorization is two-axis: the key decides the *tenant* (attribution), its
-  kind decides the *scope*. `default` keys reach the data plane only
-  (`/v1/*`, `/models`); `admin` keys (and the config's own `proxy.api_key`)
-  also unlock the `/llmux/*` control plane — key management, account
-  mutation, dashboard/status reads. Loopback is NOT a privilege: control
+  kind decides the *scope*. `default` keys reach the data plane
+  (`/v1/*`, `/models`) and one read of their own, `GET /llmux/me` — the pools
+  the key walks ([Your own pools](#your-own-pools-llmux-me)); `admin` keys (and
+  the config's own `proxy.api_key`) also unlock the rest of the `/llmux/*`
+  control plane — key management, account mutation, dashboard/status
+  reads. Loopback is NOT a privilege: control
   calls need an admin credential even from localhost (the local CLI presents
   `proxy.api_key` automatically). Keyless requests are loopback-only and are
   metered as the `local` tenant; keyless remote is refused.
@@ -847,6 +851,44 @@ Where the serving pool is recorded: a request served from a pool carries `pool` 
 Revoking a key (`llmux key remove`) returns its subscriptions to `shared` and drops its order and its pool's mode in the same write; suspending it keeps them. A loan-end tick with nothing to change writes nothing; a loan whose account is no longer in the config file is logged once (`pool loan end not written`) and stays refused; a loan the file no longer holds (edited by hand, or by an older binary) is applied from the file without a write. Removing an account drops its pool assignment, pause and ceilings.
 
 **Older binaries:** a binary from before pools ignores the pool keys in the config and drops them the next time it writes the config; after a downgrade every subscription serves from `shared`.
+
+### Your own pools (`llmux me`)
+
+Any key can see the pools it walks and the subscriptions in them: `GET /llmux/me` is the one `/llmux/*` read that needs no admin credential. `llmux me` prints it with the key the CLI already sends — `remote.api_key` in remote mode, `proxy.api_key` locally (the daemon's own admin key, so a local run shows account names).
+
+```
+$ llmux me
+key: Z (k-1a2b3c4d)
+pools, in the order your requests try them:
+  1. Z  (mode: default)
+     ► claude #1  active        used 42%  reset in 2d3h  until 12/11 09:00
+       claude #2  login failed
+  2. lent  (mode: round-robin)
+       no subscriptions
+  3. global  (mode: default)
+       codex #1   ready         used 0%  reset in 10m00s
+last served: 12/14 10:03 · claude · Z · claude #1
+```
+
+`►` marks the subscription its lane is using now; times are local.
+
+`GET /llmux/me` answers `200` with `{key, order, last_served}`:
+
+| Field | Meaning |
+|---|---|
+| `key` | `{id, name}` of the caller; the daemon's `proxy.api_key` is `{"id": "legacy", "name": "legacy"}` |
+| `order[]` | The pools the key walks, in walk order — its own pool (`key:<id>`), its extra pools or the default order, then `shared` — each `{pool, label, mode, members}`. `label` is the pool's label as in `/llmux/status` (`global`, the key's name, the pool's name); `mode` is the mode the pool selects in (its own, else `scheduler.mode`) |
+| `members[]` | The pool's subscriptions, grouped by backend group, config order within a group: `label`, `group`, `plan` (short plan label, `null` when not known), `used` (weekly used fraction 0–1, `null` without a reading, `0` once the window has reset), `resets_at` (epoch seconds, `null` without a reset ahead), `state`, `current` (the subscription its lane is using), `until` (when the loan ends, epoch seconds, or `null`) |
+| `last_served` | The key's most recent request that a subscription served since the daemon started (status below 400) — `{at, group, pool_label, member}`, `at` in epoch seconds — or `null` |
+
+`state` is `ready`, `active`, `paused` (paused, or held by save mode), `cooling down`, `loan ended`, `login failed`, `spent` (over its weekly ceiling) or `stale` (usage too old to trust).
+
+What each credential sees:
+
+- **A default key:** its own walk order only — no other key's pool, no account name, no email. A subscription reads `<group> #<n>`, `n` its position in that pool's list as shown (`claude #2`). `last_served.member` uses the same label, and is `null` when that subscription has since left the pool.
+- **An admin key or `proxy.api_key`:** the same view with account names as labels. `proxy.api_key` walks the default order, then `shared`.
+- **No key, or a key the daemon does not know, from the daemon's own machine:** `403` — there is no key to describe. A revoked, suspended or rotated-out key gets `401`.
+- Everything else under `/llmux/` still needs an admin credential. A default key gets `403` on `/llmux/status`, `/llmux/keys`, `POST /llmux/me` and any `/llmux/me/…` path; an admin gets `405` for that `POST` and `404` under `/llmux/me/`.
 
 ## Daemon and dashboard
 

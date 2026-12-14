@@ -8971,3 +8971,354 @@ async fn agy_claude_through_the_agent_sdk() {
         vec![("google".into(), "claude".into())]
     );
 }
+
+// ---------------------------------------------------------------------------
+// 16. A key holder's own view (`GET /llmux/me`, `.prd/28` trace T4)
+// ---------------------------------------------------------------------------
+
+/// An admin `POST` on the e2e proxy; asserts a 200 and returns the JSON body.
+async fn admin_post(proxy: &Proxy, path: &str, body: serde_json::Value) -> serde_json::Value {
+    let response = reqwest::Client::new()
+        .post(proxy.url(path))
+        .header("x-api-key", E2E_ADMIN_KEY)
+        .json(&body)
+        .send()
+        .await
+        .expect("admin endpoint reachable");
+    let status = response.status();
+    let text = response.text().await.expect("body");
+    assert_eq!(status, 200, "{path}: {text}");
+    serde_json::from_str(&text).expect("admin json")
+}
+
+/// Issue a client key of `kind` (`default` / `admin`); returns `(id, secret)`.
+async fn issue_key(proxy: &Proxy, name: &str, kind: &str) -> (String, String) {
+    let doc = admin_post(
+        proxy,
+        "/llmux/keys/new",
+        serde_json::json!({ "name": name, "kind": kind }),
+    )
+    .await;
+    (
+        doc["id"].as_str().expect("key id").to_string(),
+        doc["key"].as_str().expect("key secret").to_string(),
+    )
+}
+
+/// `GET /llmux/me` with `key` as `x-api-key` (`None` = keyless).
+async fn get_me(proxy: &Proxy, key: Option<&str>) -> reqwest::Response {
+    let mut request = reqwest::Client::new().get(proxy.url("/llmux/me"));
+    if let Some(key) = key {
+        request = request.header("x-api-key", key);
+    }
+    request.send().await.expect("/llmux/me reachable")
+}
+
+/// `GET /llmux/me` with `key`, asserting a 200, as JSON.
+async fn me_doc(proxy: &Proxy, key: &str) -> serde_json::Value {
+    let response = get_me(proxy, Some(key)).await;
+    let status = response.status();
+    let text = response.text().await.expect("body");
+    assert_eq!(status, 200, "{text}");
+    serde_json::from_str(&text).expect("me json")
+}
+
+/// T4: a default key reads its own pools in walk order — its own pool, its
+/// extra pools, then global — each with its subscriptions labelled
+/// `<group> #<n>`. Another key's pool, its subscriptions, account names and
+/// emails never reach it. An admin credential (legacy or an admin-kind key)
+/// reads the account names.
+#[tokio::test]
+async fn me_shows_a_default_key_its_own_pools_without_account_names() {
+    let mock = MockUpstream::spawn().await;
+    let names = [
+        "alice@example.com",
+        "bob@example.com",
+        "carol@example.com",
+        "dave@example.com",
+        "erin@example.com",
+    ];
+    let proxy = Proxy::spawn(
+        &mock.base_url(),
+        names
+            .iter()
+            .map(|name| oauth_account(name, &format!("at-{name}")))
+            .collect(),
+    )
+    .await;
+    let (z, z_secret) = issue_key(&proxy, "zed", "default").await;
+    let (other, _) = issue_key(&proxy, "other-key", "default").await;
+    let z_pool = format!("key:{z}");
+    admin_post(
+        &proxy,
+        "/llmux/pools",
+        serde_json::json!({ "name": "lent", "mode": "round-robin" }),
+    )
+    .await;
+    for (account, pool) in [
+        ("alice@example.com", z_pool.clone()),
+        ("bob@example.com", z_pool.clone()),
+        ("carol@example.com", format!("key:{other}")),
+        ("dave@example.com", "lent".to_string()),
+    ] {
+        admin_post(
+            &proxy,
+            "/llmux/pools/assign",
+            serde_json::json!({ "account": account, "pool": pool }),
+        )
+        .await;
+    }
+    admin_post(
+        &proxy,
+        "/llmux/keys/pools",
+        serde_json::json!({ "id": z, "pools": ["lent"] }),
+    )
+    .await;
+
+    let response = get_me(&proxy, Some(&z_secret)).await;
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.expect("body");
+    let doc: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(doc["key"], serde_json::json!({ "id": z, "name": "zed" }));
+    let order = doc["order"].as_array().expect("order");
+    let pools: Vec<(&str, &str, &str)> = order
+        .iter()
+        .map(|pool| {
+            (
+                pool["pool"].as_str().expect("pool"),
+                pool["label"].as_str().expect("label"),
+                pool["mode"].as_str().expect("mode"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pools,
+        vec![
+            (z_pool.as_str(), "zed", "default"),
+            ("lent", "lent", "round-robin"),
+            ("shared", "global", "default"),
+        ],
+        "{text}"
+    );
+    let labels = |i: usize| -> Vec<&str> {
+        order[i]["members"]
+            .as_array()
+            .expect("members")
+            .iter()
+            .map(|member| member["label"].as_str().expect("label"))
+            .collect()
+    };
+    assert_eq!(labels(0), ["claude #1", "claude #2"], "{text}");
+    assert_eq!(labels(1), ["claude #1"], "{text}");
+    assert_eq!(labels(2), ["claude #1"], "{text}");
+    let member = &order[0]["members"][0];
+    for field in [
+        "group",
+        "plan",
+        "used",
+        "resets_at",
+        "state",
+        "current",
+        "until",
+    ] {
+        assert!(member.get(field).is_some(), "{field}: {member}");
+    }
+    assert_eq!(member["group"], "claude");
+    assert!(member["current"].is_boolean(), "{member}");
+    assert_eq!(doc["last_served"], serde_json::Value::Null);
+    // Nothing that names an account, and nothing of the other key.
+    assert!(!text.contains('@'), "{text}");
+    for name in names {
+        let local = name.split('@').next().expect("local part");
+        assert!(!text.contains(local), "{local}: {text}");
+    }
+    assert!(!text.contains(&other), "{text}");
+    assert!(!text.contains("other-key"), "{text}");
+
+    // Legacy walks the default order (none here), then global, by name.
+    let legacy = me_doc(&proxy, E2E_ADMIN_KEY).await;
+    assert_eq!(
+        legacy["key"],
+        serde_json::json!({ "id": "legacy", "name": "legacy" })
+    );
+    let legacy_order = legacy["order"].as_array().expect("order");
+    assert_eq!(legacy_order.len(), 1, "{legacy}");
+    assert_eq!(legacy_order[0]["label"], "global");
+    assert_eq!(
+        legacy_order[0]["members"][0]["label"], "erin@example.com",
+        "{legacy}"
+    );
+    // An admin-kind issued key: its own (empty) pool, then global, by name.
+    let (boss, boss_secret) = issue_key(&proxy, "boss", "admin").await;
+    let admin = me_doc(&proxy, &boss_secret).await;
+    let admin_order = admin["order"].as_array().expect("order");
+    assert_eq!(admin_order.len(), 2, "{admin}");
+    assert_eq!(admin_order[0]["pool"], format!("key:{boss}"));
+    assert_eq!(admin_order[0]["label"], "boss");
+    assert_eq!(admin_order[0]["members"], serde_json::json!([]));
+    assert_eq!(
+        admin_order[1]["members"][0]["label"], "erin@example.com",
+        "{admin}"
+    );
+}
+
+/// T4 §1/§5: `GET /llmux/me` is the one control path a default key opens.
+/// Keyless loopback (and an unknown key, which loopback treats as keyless)
+/// has no key to describe (403); a revoked, suspended or rotated-out key is
+/// refused (401). Every other control path and method keeps the admin gate:
+/// a default key gets 403 there, `POST /llmux/me` included; an admin gets
+/// 405 for that POST and 404 under `/llmux/me/`.
+#[tokio::test]
+async fn me_refuses_keyless_and_dead_keys_and_opens_nothing_else() {
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let (id, secret) = issue_key(&proxy, "zed", "default").await;
+    let (revoked, revoked_secret) = issue_key(&proxy, "gone", "default").await;
+    let (suspended, suspended_secret) = issue_key(&proxy, "held", "default").await;
+    admin_post(
+        &proxy,
+        "/llmux/keys/remove",
+        serde_json::json!({ "id": revoked }),
+    )
+    .await;
+    admin_post(
+        &proxy,
+        "/llmux/keys/suspend",
+        serde_json::json!({ "id": suspended, "suspended": true }),
+    )
+    .await;
+
+    assert_eq!(get_me(&proxy, Some(&secret)).await.status(), 200);
+    assert_eq!(get_me(&proxy, None).await.status(), 403, "keyless");
+    assert_eq!(
+        get_me(&proxy, Some("lmk-not-an-issued-key")).await.status(),
+        403,
+        "unknown key from loopback"
+    );
+    assert_eq!(get_me(&proxy, Some(&revoked_secret)).await.status(), 401);
+    assert_eq!(get_me(&proxy, Some(&suspended_secret)).await.status(), 401);
+
+    let client = reqwest::Client::new();
+    for path in [
+        "/llmux/status",
+        "/llmux/keys",
+        "/llmux/dashboard",
+        "/llmux/me/x",
+        "/llmux/meta",
+    ] {
+        let response = client
+            .get(proxy.url(path))
+            .header("x-api-key", &secret)
+            .send()
+            .await
+            .expect("reachable");
+        assert_eq!(response.status(), 403, "{path}");
+    }
+    let post_me = |key: &str| {
+        client
+            .post(proxy.url("/llmux/me"))
+            .header("x-api-key", key)
+            .send()
+    };
+    assert_eq!(post_me(&secret).await.expect("reachable").status(), 403);
+    assert_eq!(
+        post_me(E2E_ADMIN_KEY).await.expect("reachable").status(),
+        405
+    );
+    // Answered locally, never forwarded upstream.
+    for path in ["/llmux/me/x", "/llmux/me/x/y", "/llmux/me/"] {
+        let unknown = client
+            .get(proxy.url(path))
+            .header("x-api-key", E2E_ADMIN_KEY)
+            .send()
+            .await
+            .expect("reachable");
+        assert_eq!(unknown.status(), 404, "{path}");
+    }
+    let unknown = client
+        .get(proxy.url("/llmux/me/"))
+        .header("x-api-key", &secret)
+        .send()
+        .await
+        .expect("reachable");
+    assert_eq!(unknown.status(), 403, "default key under /llmux/me/");
+
+    // A rotated-out secret never reads the view, even from loopback.
+    let rotated = admin_post(
+        &proxy,
+        "/llmux/keys/rotate",
+        serde_json::json!({ "id": id }),
+    )
+    .await;
+    let new_secret = rotated["key"]["key"].as_str().expect("new secret");
+    assert_eq!(get_me(&proxy, Some(&secret)).await.status(), 401);
+    assert_eq!(get_me(&proxy, Some(new_secret)).await.status(), 200);
+}
+
+/// T4 3d: `last_served` is the key's own most recent served request — the
+/// time, the group, the pool's label and the subscription's masked label —
+/// and another key's request never shows in it.
+#[tokio::test]
+async fn me_last_served_is_the_keys_own_last_request() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::ok(
+        r#"{"id":"m","type":"message","usage":{"input_tokens":3,"output_tokens":2}}"#,
+    ));
+    let proxy = Proxy::spawn(
+        &mock.base_url(),
+        vec![
+            oauth_account("alice@example.com", "at-a"),
+            oauth_account("dave@example.com", "at-d"),
+        ],
+    )
+    .await;
+    let (z, z_secret) = issue_key(&proxy, "zed", "default").await;
+    let (_, other_secret) = issue_key(&proxy, "other-key", "default").await;
+    admin_post(
+        &proxy,
+        "/llmux/pools/assign",
+        serde_json::json!({ "account": "alice@example.com", "pool": format!("key:{z}") }),
+    )
+    .await;
+    assert_eq!(
+        me_doc(&proxy, &z_secret).await["last_served"],
+        serde_json::Value::Null
+    );
+
+    let sent_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let response = reqwest::Client::new()
+        .post(proxy.url("/v1/messages"))
+        .header("content-type", "application/json")
+        .header("x-api-key", &z_secret)
+        .header("anthropic-version", "2023-06-01")
+        .body(r#"{"model":"claude-opus-5-5","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#)
+        .send()
+        .await
+        .expect("proxy reachable");
+    assert_eq!(response.status(), 200);
+    response.bytes().await.expect("body");
+
+    let mut doc = serde_json::Value::Null;
+    for _ in 0..200 {
+        doc = me_doc(&proxy, &z_secret).await;
+        if !doc["last_served"].is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let served = &doc["last_served"];
+    assert_eq!(served["group"], "claude", "{doc}");
+    assert_eq!(served["pool_label"], "zed", "{doc}");
+    assert_eq!(served["member"], "claude #1", "{doc}");
+    let at = served["at"].as_u64().expect("at");
+    assert!(at + 1 >= sent_at && at <= sent_at + 60, "{at} vs {sent_at}");
+    assert!(!doc.to_string().contains('@'), "{doc}");
+    assert_eq!(
+        me_doc(&proxy, &other_secret).await["last_served"],
+        serde_json::Value::Null,
+        "another key's request never shows"
+    );
+}

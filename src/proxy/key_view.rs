@@ -1,0 +1,479 @@
+//! The key holder's own view: `GET /llmux/me` (`.prd/28-account-lending-and-
+//! key-pools.md` "Per-key view", trace T4). The pools a key walks, in walk
+//! order, each with its subscriptions, and which one served the key last — a
+//! pure function over one pool snapshot, like the `/llmux/status` document.
+//!
+//! Masking: an admin credential reads account names; any other key reads
+//! each subscription as `<group> #<n>`, `n` its 1-based position in that
+//! pool's member list as shown (grouped by backend group, config order within
+//! a group). Nothing else in the view names an account, and the view never
+//! holds another key's pool.
+
+use std::collections::HashMap;
+use std::time::SystemTime;
+
+use crate::dashboard::LastServed;
+use crate::proxy::keys::Tenant;
+use crate::proxy::plans::AccountPlan;
+use crate::scheduler::select::{self, IneligibleReason, SelectParams};
+use crate::scheduler::{AccountSnapshot, Lane, PoolId, PoolSnapshot};
+
+/// The inputs of [`me_json`], read once by the handler.
+pub struct ViewInput<'a> {
+    /// The caller (never the keyless `local` tenant: the gate refuses it).
+    pub tenant: &'a Tenant,
+    /// The tenant's walk order ([`crate::proxy::server::PoolRouting::order_for`]).
+    pub order: &'a [PoolId],
+    pub snapshot: &'a PoolSnapshot,
+    pub params: &'a SelectParams,
+    /// Config `routing.enabled`: whether a lane is per backend group.
+    pub routing_enabled: bool,
+    /// Subscription plans by account name (`AppState::plans`).
+    pub plans: &'a HashMap<String, AccountPlan>,
+    /// Client key names by key id — the label of a key's own pool.
+    pub key_names: &'a HashMap<String, String>,
+    pub last_served: Option<&'a LastServed>,
+    pub now: SystemTime,
+}
+
+/// The `GET /llmux/me` document:
+/// `{key: {id, name}, order: [{pool, label, mode, members: [{label, group,
+/// plan, used, resets_at, state, current, until}]}], last_served: {at, group,
+/// pool_label, member} | null}`. Times are epoch seconds and `used` is the
+/// weekly used fraction (0–1), as in `/llmux/status`.
+pub fn me_json(view: &ViewInput<'_>) -> serde_json::Value {
+    let pool_label = |pool: &PoolId| pool.label(|id| view.key_names.get(id).map(String::as_str));
+    let order: Vec<serde_json::Value> = view
+        .order
+        .iter()
+        .map(|pool| {
+            let members: Vec<serde_json::Value> = members_of(view.snapshot, pool)
+                .into_iter()
+                .enumerate()
+                .map(|(i, account)| member_json(view, account, i + 1))
+                .collect();
+            serde_json::json!({
+                "pool": pool.0,
+                "label": pool_label(pool),
+                // The mode the pool's lanes select in: its own, else the
+                // scheduler's (`shared` always follows the scheduler).
+                "mode": select::lane_mode(view.snapshot, view.params, pool).label(),
+                "members": members,
+            })
+        })
+        .collect();
+    let last_served = view.last_served.map(|served| {
+        let pool = PoolId(served.pool.clone());
+        // The member by the same rule as the pool rows. A subscription that
+        // has since left that pool has no position in it: `null` for a
+        // non-admin key, never its name.
+        let member = if view.tenant.admin {
+            Some(served.account.clone())
+        } else {
+            members_of(view.snapshot, &pool)
+                .into_iter()
+                .enumerate()
+                .find(|(_, account)| account.id.0 == served.account)
+                .map(|(i, account)| masked_label(account, i + 1))
+        };
+        serde_json::json!({
+            "at": crate::proxy::server::epoch_secs(served.at),
+            "group": served.group,
+            "pool_label": pool_label(&pool),
+            "member": member,
+        })
+    });
+    serde_json::json!({
+        "key": { "id": view.tenant.id, "name": view.tenant.name },
+        "order": order,
+        "last_served": last_served,
+    })
+}
+
+/// The members of `pool`: grouped by backend group, config (roster) order
+/// within a group.
+fn members_of<'a>(snapshot: &'a PoolSnapshot, pool: &PoolId) -> Vec<&'a AccountSnapshot> {
+    let mut members: Vec<&AccountSnapshot> = snapshot
+        .accounts
+        .iter()
+        .filter(|account| &account.pool == pool)
+        .collect();
+    // Stable: roster order survives within each group.
+    members.sort_by_key(|account| account.group);
+    members
+}
+
+/// `<group> #<position>`: a member's label for a non-admin key, `position`
+/// 1-based in its pool's member list.
+fn masked_label(account: &AccountSnapshot, position: usize) -> String {
+    format!("{} #{position}", account.group.as_str())
+}
+
+fn member_json(
+    view: &ViewInput<'_>,
+    account: &AccountSnapshot,
+    position: usize,
+) -> serde_json::Value {
+    let now = view.now;
+    // The gate this subscription's own lane selects with — headers-only
+    // decided over that lane, as the selector does.
+    let lane = Lane::new(
+        view.routing_enabled.then_some(account.group),
+        account.pool.clone(),
+    );
+    let headers_only = select::headers_only_mode_in(view.snapshot, view.params, &lane, now);
+    let gate = select::eligibility(account, view.params, now, headers_only);
+    let current = view.snapshot.is_current(&account.id);
+    let label = if view.tenant.admin {
+        account.id.0.clone()
+    } else {
+        masked_label(account, position)
+    };
+    let week = account.seven_day.as_ref();
+    serde_json::json!({
+        "label": label,
+        "group": account.group.as_str(),
+        "plan": view.plans.get(&account.id.0).and_then(|plan| plan.label.clone()),
+        // Null without a weekly reading; 0 once the window has reset.
+        "used": week.map(|w| w.effective_utilization(now)),
+        // Null without a reading and once it has passed.
+        "resets_at": week
+            .filter(|w| !w.is_expired(now))
+            .map(|w| crate::proxy::server::epoch_secs(w.resets_at)),
+        "state": state_word(gate, current),
+        "current": current,
+        "until": account.lend_until.map(crate::proxy::server::epoch_secs),
+    })
+}
+
+/// The member's state in one word, from the selection gate. T4 names six
+/// (`ready`, `active`, `paused`, `cooling down`, `loan ended`,
+/// `login failed`); a spent weekly window reads `spent` and usage too old to
+/// trust reads `stale`, the TUI's words, since none of the six says it.
+pub fn state_word(gate: Option<IneligibleReason>, current: bool) -> &'static str {
+    match gate {
+        None if current => "active",
+        None => "ready",
+        Some(IneligibleReason::AuthUnhealthy) => "login failed",
+        // Save mode holds like a pause; the gate never says `NotInLane`.
+        Some(IneligibleReason::Paused | IneligibleReason::Saved | IneligibleReason::NotInLane) => {
+            "paused"
+        }
+        Some(IneligibleReason::LendEnded) => "loan ended",
+        Some(IneligibleReason::CoolingDown | IneligibleReason::FableCoolingDown) => "cooling down",
+        Some(IneligibleReason::SevenDayOverThreshold | IneligibleReason::FableWeeklyExhausted) => {
+            "spent"
+        }
+        Some(IneligibleReason::UsageStale) => "stale",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::config::{AccountConfig, AccountCredential, SchedulerMode};
+    use crate::routing::BackendGroup;
+    use crate::scheduler::window::{QuotaWindow, WindowSource};
+    use crate::scheduler::{AccountId, AccountPool, LaneSlot};
+
+    fn oauth(name: &str) -> AccountConfig {
+        AccountConfig {
+            name: name.to_string(),
+            credential: AccountCredential::Oauth {
+                account_uuid: format!("uuid-{name}"),
+                access_token: format!("at-{name}"),
+                refresh_token: format!("rt-{name}"),
+                expires_at_ms: 0,
+                tier: None,
+                last_refresh_ms: None,
+                login_expires_at_ms: None,
+            },
+        }
+    }
+
+    fn codex(name: &str) -> AccountConfig {
+        AccountConfig {
+            name: name.to_string(),
+            credential: AccountCredential::Codex {
+                account_id: format!("acct-{name}"),
+                access_token: format!("at-{name}"),
+                refresh_token: format!("rt-{name}"),
+                expires_at_ms: 0,
+                last_refresh_ms: None,
+            },
+        }
+    }
+
+    fn params() -> SelectParams {
+        SelectParams {
+            seven_day_max: 0.99,
+            fable_weekly_max: 0.98,
+            mode: SchedulerMode::Default,
+            usage_max_age: Duration::from_secs(600),
+            save_until: None,
+        }
+    }
+
+    fn tenant(admin: bool) -> Tenant {
+        Tenant {
+            id: "k-1".into(),
+            name: "Z".into(),
+            admin,
+            retired_secret: false,
+        }
+    }
+
+    fn now() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+    }
+
+    fn key_pool() -> PoolId {
+        PoolId::for_key("k-1")
+    }
+
+    /// In roster order: `a@x` (claude), `cx@x` (codex), `b@x` (claude) in
+    /// `key:k-1`; `c@x` in `lent` (round-robin); `d@x` in another key's pool;
+    /// `e@x` in `shared`. Every account has a fresh weekly reading (25 %
+    /// used, resets in two days); `a@x` is its lane's current and lent until
+    /// an hour from now; `b@x` is paused.
+    fn snapshot() -> PoolSnapshot {
+        let pool = AccountPool::new(&[
+            oauth("a@x"),
+            codex("cx@x"),
+            oauth("b@x"),
+            oauth("c@x"),
+            oauth("d@x"),
+            oauth("e@x"),
+        ]);
+        let mut snapshot = pool.snapshot();
+        for account in &mut snapshot.accounts {
+            account.pool = match account.id.0.as_str() {
+                "a@x" | "cx@x" | "b@x" => key_pool(),
+                "c@x" => PoolId("lent".into()),
+                "d@x" => PoolId::for_key("k-2"),
+                _ => PoolId::shared(),
+            };
+            account.seven_day = Some(QuotaWindow {
+                utilization: 0.25,
+                resets_at: now() + Duration::from_secs(2 * 86_400),
+                fetched_at: now(),
+                source: WindowSource::UsagePoll,
+            });
+            match account.id.0.as_str() {
+                "a@x" => account.lend_until = Some(now() + Duration::from_secs(3_600)),
+                "b@x" => account.paused = true,
+                _ => {}
+            }
+        }
+        snapshot.current.insert(
+            LaneSlot {
+                group: BackendGroup::Claude,
+                pool: key_pool(),
+            },
+            AccountId("a@x".into()),
+        );
+        snapshot
+            .pool_modes
+            .insert(PoolId("lent".into()), SchedulerMode::RoundRobin);
+        snapshot
+    }
+
+    fn view_json(
+        admin: bool,
+        last_served: Option<&LastServed>,
+        snapshot: &PoolSnapshot,
+    ) -> serde_json::Value {
+        let tenant = tenant(admin);
+        let order = [key_pool(), PoolId("lent".into()), PoolId::shared()];
+        let mut plans = HashMap::new();
+        plans.insert(
+            "a@x".to_string(),
+            AccountPlan {
+                label: Some("max20".into()),
+                rate_limit_tier: Some("default_claude_max_20x".into()),
+                plan_type: None,
+                account_type: None,
+                organization_type: None,
+                plan_name: None,
+                seat_tier: None,
+            },
+        );
+        let key_names: HashMap<String, String> = [
+            ("k-1".to_string(), "Z".to_string()),
+            ("k-2".to_string(), "Other".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        me_json(&ViewInput {
+            tenant: &tenant,
+            order: &order,
+            snapshot,
+            params: &params(),
+            routing_enabled: true,
+            plans: &plans,
+            key_names: &key_names,
+            last_served,
+            now: now(),
+        })
+    }
+
+    fn served(account: &str) -> LastServed {
+        LastServed {
+            at: now() - Duration::from_secs(30),
+            group: Some("claude".into()),
+            pool: key_pool().0,
+            account: account.into(),
+        }
+    }
+
+    /// T4 3c/6 for a default key: its order only, members grouped by backend
+    /// group and labelled by position, each with plan, used, reset, state,
+    /// current and loan end; nothing that names an account or another key.
+    #[test]
+    fn a_default_key_reads_its_order_with_masked_members() {
+        let snapshot = snapshot();
+        let served = served("b@x");
+        let doc = view_json(false, Some(&served), &snapshot);
+        let text = doc.to_string();
+        assert_eq!(doc["key"], serde_json::json!({ "id": "k-1", "name": "Z" }));
+        let order = doc["order"].as_array().expect("order");
+        let heads: Vec<(&str, &str, &str)> = order
+            .iter()
+            .map(|pool| {
+                (
+                    pool["pool"].as_str().expect("pool"),
+                    pool["label"].as_str().expect("label"),
+                    pool["mode"].as_str().expect("mode"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                ("key:k-1", "Z", "default"),
+                ("lent", "lent", "round-robin"),
+                ("shared", "global", "default"),
+            ]
+        );
+        let at = |secs: u64| now() + Duration::from_secs(secs);
+        let secs = crate::proxy::server::epoch_secs;
+        assert_eq!(
+            order[0]["members"],
+            serde_json::json!([
+                {
+                    "label": "claude #1", "group": "claude", "plan": "max20", "used": 0.25,
+                    "resets_at": secs(at(2 * 86_400)), "state": "active", "current": true,
+                    "until": secs(at(3_600)),
+                },
+                {
+                    "label": "claude #2", "group": "claude", "plan": null, "used": 0.25,
+                    "resets_at": secs(at(2 * 86_400)), "state": "paused", "current": false,
+                    "until": null,
+                },
+                {
+                    "label": "codex #3", "group": "codex", "plan": null, "used": 0.25,
+                    "resets_at": secs(at(2 * 86_400)), "state": "ready", "current": false,
+                    "until": null,
+                },
+            ])
+        );
+        assert_eq!(order[1]["members"][0]["label"], "claude #1");
+        assert_eq!(order[2]["members"][0]["label"], "claude #1");
+        assert_eq!(order[2]["members"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            doc["last_served"],
+            serde_json::json!({
+                "at": secs(now() - Duration::from_secs(30)),
+                "group": "claude",
+                "pool_label": "Z",
+                "member": "claude #2",
+            })
+        );
+        assert!(!text.contains('@'), "{text}");
+        assert!(!text.contains("k-2") && !text.contains("Other"), "{text}");
+    }
+
+    /// An admin credential reads the account names, in the pool rows and in
+    /// `last_served`.
+    #[test]
+    fn an_admin_key_reads_account_names() {
+        let snapshot = snapshot();
+        let served = served("b@x");
+        let doc = view_json(true, Some(&served), &snapshot);
+        let labels: Vec<&str> = doc["order"][0]["members"]
+            .as_array()
+            .expect("members")
+            .iter()
+            .map(|member| member["label"].as_str().expect("label"))
+            .collect();
+        assert_eq!(labels, ["a@x", "b@x", "cx@x"]);
+        assert_eq!(doc["order"][2]["members"][0]["label"], "e@x");
+        assert_eq!(doc["last_served"]["member"], "b@x");
+    }
+
+    /// A subscription that has left the pool it served from has no position
+    /// there: a default key reads `member: null`, never its name. No request
+    /// yet reads `last_served: null`.
+    #[test]
+    fn last_served_from_a_member_that_left_reads_null() {
+        let mut snapshot = snapshot();
+        let served = served("b@x");
+        if let Some(b) = snapshot.accounts.iter_mut().find(|a| a.id.0 == "b@x") {
+            b.pool = PoolId::shared();
+        }
+        let doc = view_json(false, Some(&served), &snapshot);
+        assert_eq!(doc["last_served"]["member"], serde_json::Value::Null);
+        assert_eq!(doc["last_served"]["pool_label"], "Z");
+        assert!(!doc.to_string().contains('@'), "{doc}");
+        let doc = view_json(false, None, &snapshot);
+        assert_eq!(doc["last_served"], serde_json::Value::Null);
+    }
+
+    /// No weekly reading: `used` and `resets_at` are null; a window that has
+    /// reset reads 0 used and no reset time.
+    #[test]
+    fn weekly_reading_absent_or_reset() {
+        let mut snapshot = snapshot();
+        for account in &mut snapshot.accounts {
+            match account.id.0.as_str() {
+                "a@x" => account.seven_day = None,
+                "cx@x" => {
+                    if let Some(week) = account.seven_day.as_mut() {
+                        week.resets_at = now() - Duration::from_secs(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let doc = view_json(false, None, &snapshot);
+        let members = &doc["order"][0]["members"];
+        assert_eq!(members[0]["used"], serde_json::Value::Null);
+        assert_eq!(members[0]["resets_at"], serde_json::Value::Null);
+        assert_eq!(members[2]["used"], 0.0);
+        assert_eq!(members[2]["resets_at"], serde_json::Value::Null);
+    }
+
+    /// One word per gate reason: T4's six, plus `spent` and `stale`.
+    #[test]
+    fn state_words_cover_every_gate_reason() {
+        use IneligibleReason as R;
+        assert_eq!(state_word(None, false), "ready");
+        assert_eq!(state_word(None, true), "active");
+        for (reason, word) in [
+            (R::AuthUnhealthy, "login failed"),
+            (R::Paused, "paused"),
+            (R::Saved, "paused"),
+            (R::NotInLane, "paused"),
+            (R::LendEnded, "loan ended"),
+            (R::CoolingDown, "cooling down"),
+            (R::FableCoolingDown, "cooling down"),
+            (R::SevenDayOverThreshold, "spent"),
+            (R::FableWeeklyExhausted, "spent"),
+            (R::UsageStale, "stale"),
+        ] {
+            assert_eq!(state_word(Some(reason), true), word, "{reason:?}");
+        }
+    }
+}

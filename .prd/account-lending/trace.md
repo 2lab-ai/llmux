@@ -223,6 +223,18 @@ tests.
 
 ## Trace Deviations
 
+- **2026-12-14, rev 10 (W12, code):**
+  - ADDED files beyond T4's list: src/proxy/key_view.rs (pure view), src/dashboard.rs (a per-tenant
+    last-served record in the hub — the activity fold drops `pool`, and its ring is shared by all keys).
+  - MODIFIED T4 3d: `last_served` counts only requests a subscription served with status < 400;
+    `member` is null when that subscription has since left the pool.
+  - MODIFIED T4 3c states: added `spent` (weekly or Fable ceiling) and `stale`; save mode reads `paused`.
+  - MODIFIED T4 3c labels: `#n` numbers the whole pool list after grouping (`claude #1, #2, codex #3`).
+  - ADDED T4 5: explicit 404 routes under `/llmux/me/` (an admin request there used to fall through
+    to the upstream forward).
+  - MODIFIED T4 1: the key travels as `x-api-key` only (Bearer is limited to Responses, `/v1/models`
+    and Gemini paths, ingress.rs:68). T5 sends `x-api-key`.
+
 - **2026-12-11, rev 9 (merge-gate review, code):**
   - ADDED T1 3c/3d: the lease fast path and the commit refuse an account that is not a member of the
     lane (`NotInLane`; the lease falls back to a selection pass, no pin waives it). The routing
