@@ -5408,29 +5408,46 @@ mod tests {
     /// `last_served` — time, pool and account.
     #[test]
     fn a_later_served_request_replaces_last_served() {
-        let finished = |id: u64, account: &str, pool: &str| {
+        let finished = |id: u64, tenant: &str, account: &str, pool: &str, status: u16| {
             let mut event = finished_for(id, account);
             if let ActivityEvent::RequestFinished {
-                tenant: t, pool: p, ..
+                tenant: t,
+                pool: p,
+                status: s,
+                ..
             } = &mut event
             {
-                *t = Some("k-1".into());
+                *t = Some(tenant.into());
                 *p = Some(pool.into());
+                *s = status;
             }
             event
         };
         let hub = DashboardHub::default();
         let t0 = now();
-        hub.apply_event(finished(1, "a", "key:k-1"), t0);
-        hub.apply_event(finished(2, "b", "shared"), t0 + Duration::from_secs(5));
+        let later = t0 + Duration::from_secs(5);
+        hub.apply_event(finished(1, "k-1", "a", "key:k-1", 200), t0);
+        hub.apply_event(finished(2, "k-2", "c", "shared", 200), t0);
+        hub.apply_event(finished(3, "k-1", "b", "shared", 200), later);
+        // A later failure of the same key changes nothing.
+        hub.apply_event(
+            finished(4, "k-1", "a", "key:k-1", 429),
+            later + Duration::from_secs(1),
+        );
         assert_eq!(
             hub.last_served("k-1"),
             Some(LastServed {
-                at: t0 + Duration::from_secs(5),
+                at: later,
                 group: Some("claude".into()),
                 pool: "shared".into(),
                 account: "b".into(),
             })
+        );
+        assert_eq!(
+            hub.last_served("k-2")
+                .map(|served| (served.at, served.account)),
+            Some((t0, "c".to_string())),
+            "another key's entry is untouched"
         );
     }
 

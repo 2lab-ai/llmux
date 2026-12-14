@@ -41,13 +41,14 @@ pub struct ViewInput<'a> {
 /// The `GET /llmux/me` document:
 /// `{key: {id, name}, order: [{pool, label, mode, members: [{label, group,
 /// plan, used, resets_at, state, current, until}]}], last_served: {at, group,
-/// pool_label, member} | null}`. Times are epoch seconds and `used` is the
+/// pool, pool_label, member} | null}`. Times are epoch seconds and `used` is the
 /// weekly used fraction (0–1), as in `/llmux/status`.
 ///
 /// For a non-admin key: member labels are `<group> #<n>`; `plan` is a known
 /// plan word or null; only the caller's own key name is resolved; and a
 /// `last_served` from a pool no longer in the caller's order keeps `at` and
-/// `group` with `pool_label` and `member` null.
+/// `group` with `pool`, `pool_label` and `member` null. `last_served.pool` is
+/// the pool's id, which tells apart two pools whose labels read the same.
 pub fn me_json(view: &ViewInput<'_>) -> serde_json::Value {
     let admin = view.tenant.admin;
     // A non-admin caller's labels can name only itself: another key's pool
@@ -59,6 +60,9 @@ pub fn me_json(view: &ViewInput<'_>) -> serde_json::Value {
                 .flatten()
         })
     };
+    // The headers-only decision is lane-wide: taken once per lane, not once
+    // per member (it scans the lane).
+    let mut headers_only: HashMap<Lane, bool> = HashMap::new();
     let order: Vec<serde_json::Value> = view
         .order
         .iter()
@@ -66,7 +70,7 @@ pub fn me_json(view: &ViewInput<'_>) -> serde_json::Value {
             let members: Vec<serde_json::Value> = members_of(view.snapshot, pool)
                 .into_iter()
                 .enumerate()
-                .map(|(i, account)| member_json(view, account, i + 1))
+                .map(|(i, account)| member_json(view, account, i + 1, &mut headers_only))
                 .collect();
             serde_json::json!({
                 "pool": pool.0,
@@ -90,10 +94,18 @@ pub fn me_json(view: &ViewInput<'_>) -> serde_json::Value {
         let member = if admin {
             Some(served.account.clone())
         } else if walked {
+            // The account by name AND backend group: a later subscription of
+            // another group under the same name never takes the credit.
             members_of(view.snapshot, &pool)
                 .into_iter()
                 .enumerate()
-                .find(|(_, account)| account.id.0 == served.account)
+                .find(|(_, account)| {
+                    account.id.0 == served.account
+                        && served
+                            .group
+                            .as_deref()
+                            .is_none_or(|group| group == account.group.as_str())
+                })
                 .map(|(i, account)| masked_label(account, i + 1))
         } else {
             None
@@ -101,6 +113,7 @@ pub fn me_json(view: &ViewInput<'_>) -> serde_json::Value {
         serde_json::json!({
             "at": crate::proxy::server::epoch_secs(served.at),
             "group": served.group,
+            "pool": walked.then(|| pool.0.clone()),
             "pool_label": walked.then(|| pool_label(&pool)),
             "member": member,
         })
@@ -135,6 +148,7 @@ fn member_json(
     view: &ViewInput<'_>,
     account: &AccountSnapshot,
     position: usize,
+    headers_only: &mut HashMap<Lane, bool>,
 ) -> serde_json::Value {
     let now = view.now;
     // The gate this subscription's own lane selects with — headers-only
@@ -143,7 +157,9 @@ fn member_json(
         view.routing_enabled.then_some(account.group),
         account.pool.clone(),
     );
-    let headers_only = select::headers_only_mode_in(view.snapshot, view.params, &lane, now);
+    let headers_only = *headers_only.entry(lane).or_insert_with_key(|lane| {
+        select::headers_only_mode_in(view.snapshot, view.params, lane, now)
+    });
     let gate = select::eligibility(account, view.params, now, headers_only);
     let current = view.snapshot.is_current(&account.id);
     let label = if view.tenant.admin {
@@ -448,6 +464,7 @@ mod tests {
             serde_json::json!({
                 "at": secs(now() - Duration::from_secs(30)),
                 "group": "claude",
+                "pool": "key:k-1",
                 "pool_label": "Z",
                 "member": "claude #2",
             })
@@ -547,6 +564,7 @@ mod tests {
             serde_json::json!({
                 "at": secs(now() - Duration::from_secs(30)),
                 "group": "claude",
+                "pool": null,
                 "pool_label": null,
                 "member": null,
             })
@@ -558,6 +576,23 @@ mod tests {
         let admin = view_json_in(true, Some(&served), &snapshot, &unlisted, None);
         assert_eq!(admin["last_served"]["pool_label"], "lent");
         assert_eq!(admin["last_served"]["member"], "e@x");
+    }
+
+    /// Review: a request is never attributed to a different subscription
+    /// that took the same name later — a member of another backend group
+    /// under that name reads `member: null`.
+    #[test]
+    fn last_served_is_not_attributed_to_a_replacement_of_another_group() {
+        let snapshot = snapshot();
+        let other_group = LastServed {
+            group: Some("codex".into()),
+            ..served("a@x")
+        };
+        let doc = view_json(false, Some(&other_group), &snapshot);
+        assert_eq!(doc["last_served"]["member"], serde_json::Value::Null);
+        assert_eq!(doc["last_served"]["pool"], "key:k-1");
+        let doc = view_json(false, Some(&served("a@x")), &snapshot);
+        assert_eq!(doc["last_served"]["member"], "claude #1");
     }
 
     /// Review W12-2: a non-admin view never names another key, even when its

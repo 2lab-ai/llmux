@@ -5874,15 +5874,8 @@ impl App {
     fn reload(&mut self) {
         let now = SystemTime::now();
         match &self.backend {
-            Backend::Local(state) => match crate::config::load() {
-                Ok(config) => {
-                    let n = config.accounts.len();
-                    // Like every in-process config apply: under the write
-                    // lock, so a `/llmux/me` read never sees half of it.
-                    {
-                        let _config_write = crate::config::write_lock();
-                        state.apply_roster(&config);
-                    }
+            Backend::Local(state) => match reload_roster(state, crate::config::load) {
+                Ok(n) => {
                     let msg = format!("config reloaded: {n} account(s)");
                     state.hub.push_note(msg.clone(), false, now);
                     self.set_status(StatusMsg::ok(msg));
@@ -7523,8 +7516,54 @@ fn parse_limits_input(raw: &str) -> Result<crate::config::AccountLimits, String>
     })
 }
 
+/// `R` in the local TUI: read the config and apply it to the running daemon
+/// ([`crate::proxy::server::AppState::apply_roster`]); returns the account
+/// count. The config write lock is taken BEFORE the read and held through
+/// the apply, as every in-process writer does: a copy read before an
+/// operator's pool write and applied after it would undo that write live
+/// (and `/llmux/me` would show the stale order).
+fn reload_roster(
+    state: &crate::proxy::server::AppState,
+    load: impl FnOnce() -> Result<crate::config::Config, crate::config::ConfigError>,
+) -> Result<usize, crate::config::ConfigError> {
+    let _config_write = crate::config::write_lock();
+    let config = load()?;
+    state.apply_roster(&config);
+    Ok(config.accounts.len())
+}
+
 #[cfg(test)]
 mod tests {
+    /// Review P1: `R` reads the config under the write lock and applies it
+    /// before releasing it, so a pool write cannot land between the read and
+    /// the apply (and be undone live by a stale copy).
+    #[test]
+    fn reload_reads_and_applies_under_the_config_write_lock() {
+        let config = crate::config::Config {
+            accounts: vec![crate::config::AccountConfig {
+                name: "a".into(),
+                credential: crate::config::AccountCredential::Apikey {
+                    api_key: "sk-ant-api03-a".into(),
+                },
+            }],
+            ..Default::default()
+        };
+        let pool = crate::scheduler::AccountPool::new(&config.accounts);
+        let state =
+            crate::proxy::server::AppState::new(config.clone(), pool, None, None).expect("state");
+        let mut reloaded = config;
+        reloaded.paused_accounts.insert("a".into());
+        let mut held = None;
+        let n = reload_roster(&state, || {
+            held = Some(crate::config::write_lock_is_held());
+            Ok(reloaded)
+        })
+        .expect("reload");
+        assert_eq!(n, 1);
+        assert_eq!(held, Some(true), "the read runs under the lock");
+        assert!(state.pool.snapshot().accounts[0].paused, "applied");
+    }
+
     /// `LLMUX_AMBIGUOUS_WIDE=1` turns the ASCII rules on; unset, empty,
     /// `0` or any other value leaves the box-drawn rules.
     #[test]

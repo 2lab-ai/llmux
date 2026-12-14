@@ -2624,12 +2624,16 @@ pub fn router(state: AppState) -> Router {
 /// The data plane is untouched.
 async fn control_plane_never_cached(req: axum::extract::Request, next: Next) -> Response {
     let control = is_control_plane(req.uri().path());
-    let response = next.run(req).await;
+    let mut response = next.run(req).await;
     if control {
-        private_answer(response)
-    } else {
-        response
+        let headers = response.headers_mut();
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(
+            header::VARY,
+            HeaderValue::from_static("x-api-key, authorization"),
+        );
     }
+    response
 }
 
 /// `HEAD|GET /` → 200 "llmux", answered locally (never forwarded, never
@@ -3560,13 +3564,17 @@ async fn me_endpoint(State(state): State<AppState>, req: axum::extract::Request)
     else {
         return auth_error(StatusCode::FORBIDDEN, KEY_HOLDER_VIEW_KEYLESS);
     };
-    // Pool writes hold the config write lock from their read through the live
-    // apply (membership, then the routing swap), so under it the two reads
-    // see either all of a write or none of it. Sync section: no `.await`
-    // while the guard lives.
-    let (routing, snapshot) = {
-        let _config_write = crate::config::write_lock();
-        routing_and_snapshot(|| state.pool_routing.get(), || state.pool.snapshot())
+    // The lock waits for a config write's disk IO: on the blocking pool, so a
+    // stalled save never holds an async worker (model traffic runs there).
+    let (routing_live, pool) = (state.pool_routing.clone(), state.pool.clone());
+    let read =
+        tokio::task::spawn_blocking(move || read_locked(|| routing_live.get(), || pool.snapshot()))
+            .await;
+    let Ok((routing, snapshot)) = read else {
+        return relay_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "reading the pools failed; try again",
+        );
     };
     let order = routing.order_for(&tenant.id);
     let last_served = state.hub.last_served(&tenant.id);
@@ -3605,16 +3613,13 @@ fn routing_and_snapshot<R, S>(
     (routing(), taken)
 }
 
-/// Mark an answer as private to the credential that asked: never stored by a
-/// cache, and varying by the credential headers.
-fn private_answer(mut response: Response) -> Response {
-    let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        header::VARY,
-        HeaderValue::from_static("x-api-key, authorization"),
-    );
-    response
+/// [`routing_and_snapshot`] under the config write lock. Every in-process
+/// pool write holds that lock from its read through the live apply
+/// (membership, then the routing swap), so the pair holds all of a write or
+/// none of it. Blocks while a write runs: call it off the async workers.
+fn read_locked<R, S>(routing: impl FnMut() -> Arc<R>, snapshot: impl FnMut() -> S) -> (Arc<R>, S) {
+    let _config_write = crate::config::write_lock();
+    routing_and_snapshot(routing, snapshot)
 }
 
 /// Any path under `/llmux/me/` (admin only — the gate refuses everyone
@@ -5769,71 +5774,32 @@ mod tests {
         assert_eq!(snapshot, 1);
     }
 
-    /// Review (consistency): a `/llmux/me` read waits for a pool write in
-    /// progress — the write holds the config write lock from its read through
-    /// the live apply — so it never returns the half-applied state between
-    /// "membership applied" and "routing swapped".
+    /// Review (consistency): `/llmux/me` takes the routing and the pool
+    /// snapshot while holding the config write lock, which every in-process
+    /// pool write holds from its read through the live apply (membership,
+    /// then the routing swap) — so the pair is all of a write or none of it.
+    /// Each read asserts the lock from inside: no threads, no sleeps.
     #[test]
-    fn me_waits_for_a_pool_write_in_progress() {
-        let mut config = Config {
-            accounts: vec![oauth_account("a"), oauth_account("b")],
-            ..Default::default()
-        };
-        config.client_keys.push(pool_client_key("k-1"));
-        let pool = AccountPool::new(&config.accounts);
-        let state = AppState::new(config.clone(), pool, None, None).expect("state");
-        // The write: `a` joins a new pool `lent`, which k-1 then walks.
-        let mut written = config;
-        written
-            .pools
-            .insert("lent".into(), crate::config::PoolConfig::default());
-        written.account_pools.insert("a".into(), pool_entry("lent"));
-        written
-            .key_pools
-            .insert("k-1".into(), pool_names(&["lent"]));
-
-        let guard = crate::config::write_lock();
-        // Its first half: the membership, not yet the routing.
-        state.pool.apply_pools(
-            &written.pools,
-            &written.account_pools,
-            &live_key_ids(&written),
+    fn me_reads_routing_and_snapshot_under_the_config_write_lock() {
+        let routing = Arc::new("order");
+        let mut held = Vec::new();
+        let held_cell = std::cell::RefCell::new(&mut held);
+        let (_, snapshot) = read_locked(
+            || {
+                held_cell
+                    .borrow_mut()
+                    .push(crate::config::write_lock_is_held());
+                routing.clone()
+            },
+            || {
+                held_cell
+                    .borrow_mut()
+                    .push(crate::config::write_lock_is_held());
+                "snapshot"
+            },
         );
-        let reader = {
-            let state = state.clone();
-            std::thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .build()
-                    .expect("runtime");
-                runtime.block_on(async move {
-                    let mut request = axum::extract::Request::new(axum::body::Body::empty());
-                    request.extensions_mut().insert(crate::proxy::keys::Tenant {
-                        id: "k-1".into(),
-                        name: "name-k-1".into(),
-                        admin: true,
-                        retired_secret: false,
-                    });
-                    let response = me_endpoint(State(state), request).await;
-                    axum::body::to_bytes(response.into_body(), usize::MAX)
-                        .await
-                        .expect("body")
-                })
-            })
-        };
-        std::thread::sleep(Duration::from_millis(150));
-        assert!(!reader.is_finished(), "the read waits for the write");
-        state.pool_routing.swap(&written);
-        drop(guard);
-        let body: serde_json::Value =
-            serde_json::from_slice(&reader.join().expect("reader")).expect("json");
-        let order: Vec<&str> = body["order"]
-            .as_array()
-            .expect("order")
-            .iter()
-            .map(|pool| pool["pool"].as_str().expect("pool"))
-            .collect();
-        assert_eq!(order, ["key:k-1", "lent", "shared"], "{body}");
-        assert_eq!(body["order"][1]["members"][0]["label"], "a", "{body}");
+        assert_eq!(snapshot, "snapshot");
+        assert_eq!(held, [true, true, true], "routing, snapshot, routing");
     }
 
     /// `.prd/28` T4: `/llmux/me` stays control plane (a retired secret is

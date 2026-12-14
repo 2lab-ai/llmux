@@ -9082,9 +9082,6 @@ async fn me_shows_a_default_key_its_own_pools_without_account_names() {
     for _ in 0..300 {
         let response = get_me(&proxy, Some(&z_secret)).await;
         assert_eq!(response.status(), 200);
-        // Private to this key: never cached.
-        assert_eq!(response.headers()["cache-control"], "no-store");
-        assert_eq!(response.headers()["vary"], "x-api-key, authorization");
         text = response.text().await.expect("body");
         let doc: serde_json::Value = serde_json::from_str(&text).expect("json");
         if doc["order"][0]["members"][0]["plan"] == "max20" {
@@ -9219,6 +9216,7 @@ async fn me_refuses_keyless_and_dead_keys_and_opens_nothing_else() {
         "/llmux/keys",
         "/llmux/dashboard",
         "/llmux/me/x",
+        "/llmux/me/",
         "/llmux/meta",
     ] {
         let response = client
@@ -9257,13 +9255,6 @@ async fn me_refuses_keyless_and_dead_keys_and_opens_nothing_else() {
         .filter(|path| path.starts_with("/llmux/me"))
         .collect();
     assert!(forwarded.is_empty(), "reached the upstream: {forwarded:?}");
-    let unknown = client
-        .get(proxy.url("/llmux/me/"))
-        .header("x-api-key", &secret)
-        .send()
-        .await
-        .expect("reachable");
-    assert_eq!(unknown.status(), 403, "default key under /llmux/me/");
 
     // A rotated-out secret never reads the view, even from loopback.
     let rotated = admin_post(
@@ -9365,22 +9356,15 @@ async fn control_plane_answers_are_never_cached() {
         }
         request.send()
     };
-    let private = |response: &reqwest::Response| {
-        (
+    fn private(response: &reqwest::Response) -> [Option<&str>; 2] {
+        ["cache-control", "vary"].map(|name| {
             response
                 .headers()
-                .get("cache-control")
-                .map(|v| v.to_str().unwrap_or("?").to_string()),
-            response
-                .headers()
-                .get("vary")
-                .map(|v| v.to_str().unwrap_or("?").to_string()),
-        )
-    };
-    let marked = (
-        Some("no-store".to_string()),
-        Some("x-api-key, authorization".to_string()),
-    );
+                .get(name)
+                .map(|v| v.to_str().unwrap_or("?"))
+        })
+    }
+    let marked = [Some("no-store"), Some("x-api-key, authorization")];
     for (path, key, status) in [
         ("/llmux/status", Some(E2E_ADMIN_KEY), 200),
         ("/llmux/dashboard", Some(E2E_ADMIN_KEY), 200),
@@ -9395,7 +9379,7 @@ async fn control_plane_answers_are_never_cached() {
     }
     let models = get("/llmux/models", None).await.expect("reachable");
     assert_eq!(models.status(), 200);
-    assert_eq!(private(&models), (None, None), "/llmux/models is unchanged");
+    assert_eq!(private(&models), [None, None], "/llmux/models is unchanged");
     let response = client
         .post(proxy.url("/v1/messages"))
         .header("content-type", "application/json")
@@ -9408,7 +9392,89 @@ async fn control_plane_answers_are_never_cached() {
     assert_eq!(response.status(), 200);
     assert_eq!(
         private(&response),
-        (None, None),
+        [None, None],
         "the data plane is unchanged"
+    );
+}
+
+/// Review: after the operator drops a pool from a key's order, that key's
+/// `/llmux/me` no longer shows it — not in `order`, and `last_served` from it
+/// keeps only its time and group — with no new request in between.
+#[tokio::test]
+async fn me_forgets_a_pool_removed_from_the_keys_order() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::ok(
+        r#"{"id":"m","type":"message","usage":{"input_tokens":3,"output_tokens":2}}"#,
+    ));
+    let proxy = Proxy::spawn(
+        &mock.base_url(),
+        vec![oauth_account("alice@example.com", "at-a")],
+    )
+    .await;
+    let (z, z_secret) = issue_key(&proxy, "zed", "default").await;
+    admin_post(
+        &proxy,
+        "/llmux/pools",
+        serde_json::json!({ "name": "lent" }),
+    )
+    .await;
+    admin_post(
+        &proxy,
+        "/llmux/pools/assign",
+        serde_json::json!({ "account": "alice@example.com", "pool": "lent" }),
+    )
+    .await;
+    admin_post(
+        &proxy,
+        "/llmux/keys/pools",
+        serde_json::json!({ "id": z, "pools": ["lent"] }),
+    )
+    .await;
+    // Its own pool is empty, so `lent` serves.
+    let response = reqwest::Client::new()
+        .post(proxy.url("/v1/messages"))
+        .header("content-type", "application/json")
+        .header("x-api-key", &z_secret)
+        .header("anthropic-version", "2023-06-01")
+        .body(r#"{"model":"claude-opus-5-5","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#)
+        .send()
+        .await
+        .expect("proxy reachable");
+    assert_eq!(response.status(), 200);
+    response.bytes().await.expect("body");
+    let mut before = serde_json::Value::Null;
+    for _ in 0..200 {
+        before = me_doc(&proxy, &z_secret).await;
+        if !before["last_served"].is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(before["last_served"]["pool"], "lent", "{before}");
+    assert_eq!(before["last_served"]["member"], "claude #1", "{before}");
+
+    admin_post(
+        &proxy,
+        "/llmux/keys/pools",
+        serde_json::json!({ "id": z, "pools": [] }),
+    )
+    .await;
+    let after = me_doc(&proxy, &z_secret).await;
+    let pools: Vec<&str> = after["order"]
+        .as_array()
+        .expect("order")
+        .iter()
+        .map(|pool| pool["pool"].as_str().expect("pool"))
+        .collect();
+    assert_eq!(pools, [format!("key:{z}").as_str(), "shared"], "{after}");
+    assert_eq!(
+        after["last_served"],
+        serde_json::json!({
+            "at": before["last_served"]["at"],
+            "group": "claude",
+            "pool": null,
+            "pool_label": null,
+            "member": null,
+        })
     );
 }

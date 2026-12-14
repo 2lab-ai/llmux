@@ -870,10 +870,10 @@ pools, in the order your requests try them:
        no subscriptions
   3. global  (mode: default)
        codex #1   ready         pro  used 0%  reset in 10m00s
-last served: 12/14 10:03 · claude · Z · claude #1
+last served: 12/14 10:03 · claude · 1. Z · claude #1
 ```
 
-`►` marks the subscription its lane is using now; times are local.
+`►` marks the subscription its lane is using now; times are local; the last-served line names the pool by its number in the list, so two pools with the same label stay apart.
 
 `GET /llmux/me` answers `200` with `{key, order, last_served}`, marked `Cache-Control: no-store` and `Vary: x-api-key, authorization` so no cache keeps one key's view:
 
@@ -882,7 +882,7 @@ last served: 12/14 10:03 · claude · Z · claude #1
 | `key` | `{id, name}` of the caller; the daemon's `proxy.api_key` is `{"id": "legacy", "name": "legacy"}` |
 | `order[]` | The pools the key walks, in walk order — its own pool (`key:<id>`), its extra pools or the default order, then `shared` — each `{pool, label, mode, members}`. `label` is the pool's label as in `/llmux/status` (`global`, the key's name, the pool's name); `mode` is the mode the pool selects in (its own, else `scheduler.mode`) |
 | `members[]` | The pool's subscriptions, grouped by backend group, config order within a group: `label`, `group`, `plan` (short plan label, `null` when not known), `used` (weekly used fraction 0–1, `null` without a reading, `0` once the window has reset), `resets_at` (epoch seconds, `null` without a reset ahead), `state`, `current` (the subscription its lane is using), `until` (when the loan ends, epoch seconds, or `null`) |
-| `last_served` | The key's most recent request that a subscription served since the daemon started (status below 400) — `{at, group, pool_label, member}`, `at` in epoch seconds — or `null`. For a default key, `pool_label` and `member` are `null` once that pool is no longer in its order |
+| `last_served` | The key's most recent request that a subscription served since the daemon started (status below 400) — `{at, group, pool, pool_label, member}`, `at` in epoch seconds, `pool` the pool's id — or `null`. For a default key, `pool`, `pool_label` and `member` are `null` once that pool is no longer in its order, and `member` is `null` when the subscription under that name now belongs to another backend group |
 
 `state` is `ready`, `active`, `paused` (paused, or held by save mode), `cooling down`, `loan ended`, `login failed`, `spent` (over its weekly ceiling) or `stale` (usage too old to trust).
 
