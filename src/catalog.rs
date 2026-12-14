@@ -2229,24 +2229,6 @@ mod tests {
             .map(|e| e.id.as_ref())
             .collect();
         assert_eq!(&codex_ids[..2], &["gpt-6.3-astra[1m]", "gpt-6.3-astra"]);
-        // `astra` and `gpt-6.3` have one owner each; sol, terra, luna and the
-        // other generation ids stay put (6.3 has no sol / terra / luna tier).
-        for (alias, owner) in [
-            ("astra", "gpt-6.3-astra[1m]"),
-            ("gpt-6.3", "gpt-6.3-astra[1m]"),
-            ("sol", "gpt-6.2-sol"),
-            ("gpt-6.2", "gpt-6.2-sol"),
-            ("terra", "gpt-6.1-terra"),
-            ("luna", "gpt-6-luna"),
-            ("gpt-6", "gpt-6-astra[1m]"),
-        ] {
-            let owners: Vec<&str> = entries
-                .iter()
-                .filter(|e| e.aliases.iter().any(|a| a == alias))
-                .map(|e| e.id.as_ref())
-                .collect();
-            assert_eq!(owners, vec![owner], "alias {alias:?}");
-        }
         // No 6.3 tier other than astra is invented.
         for absent in ["gpt-6.3-sol", "gpt-6.3-terra", "gpt-6.3-luna", "gpt-6.3"] {
             assert!(entries.iter().all(|e| e.id != absent), "{absent}");
@@ -2304,11 +2286,16 @@ mod tests {
         );
         // Catalog-wide uniqueness: without this scan, the base-row emptiness
         // above would still pass if some unrelated row silently grabbed the
-        // same alias.
+        // same alias. sol, terra, luna and the other generation ids stay put
+        // after the 2026-12-13 move (6.3 has no sol / terra / luna tier).
         for (alias, owner) in [
             ("astra", "gpt-6.3-astra[1m]"),
             ("gpt-6.3", "gpt-6.3-astra[1m]"),
             ("gpt-6", "gpt-6-astra[1m]"),
+            ("sol", "gpt-6.2-sol"),
+            ("gpt-6.2", "gpt-6.2-sol"),
+            ("terra", "gpt-6.1-terra"),
+            ("luna", "gpt-6-luna"),
         ] {
             let owners: Vec<&str> = entries
                 .iter()
