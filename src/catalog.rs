@@ -152,11 +152,21 @@ fn claude_efforts(id: &str) -> &'static [&'static str] {
 
 // ---- codex effort menus (openai/codex models.json, 2026-07-14;
 //      gpt-6-astra added from the 2026-09-07 fetch) ----
-/// The full six-level menu, shared by `gpt-6.3-astra`, `gpt-6.2-sol/astra`,
+/// The full six-level menu, shared by `gpt-6.2-sol/astra`,
 /// `gpt-6.1-sol/terra`, `gpt-6-astra`, `gpt-6-sol` and `gpt-5.6-sol/terra`.
-/// models.json @ 219674a also lists `persistent` for `gpt-6.3-astra` (wire
-/// effort `"disabled"`); llmux does not model it yet (#349).
 const CODEX_EFFORTS_FULL: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+/// The `gpt-6.3-astra` menu: the full six plus `persistent` — models.json @
+/// 219674a lists it for that model only. llmux sends it as `disabled`
+/// (`provider::codex::PERSISTENT_EFFORT`, #349).
+const CODEX_EFFORTS_PERSISTENT: &[&str] = &[
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 const CODEX_EFFORTS_LUNA: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// The curated claude catalog — SSOT for BOTH the `/models` rows below and the
@@ -791,7 +801,7 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
     // Generation 6.3 (openai/codex models.json @ 219674a394f6, "Add GPT-6.3
     // Astra to the Codex model catalogs", committed 2026-12-11, fetched
     // 2026-12-13; released 2026-12-11, minimal client 0.177.0, low..ultra
-    // plus `persistent` (not modelled, #349), default low, priority 1 — the
+    // plus `persistent` (sent as `disabled`, #349), default low, priority 1 — the
     // new bundled Codex default; ChatGPT sign-in rolls out in stages to
     // Plus / Pro / Business / Enterprise / Edu). It ships ONLY Astra, so
     // `astra` MOVED here from `gpt-6.2-astra[1m]` on 2026-12-13 and the bare
@@ -804,14 +814,14 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
     entries.push(codex_entry(
         "gpt-6.3-astra[1m]",
         "GPT-6.3-Astra [1M]",
-        CODEX_EFFORTS_FULL,
+        CODEX_EFFORTS_PERSISTENT,
         Some(1_000_000),
         vec!["astra".into(), "gpt-6.3".into()],
     ));
     entries.push(codex_entry(
         "gpt-6.3-astra",
         "GPT-6.3-Astra",
-        CODEX_EFFORTS_FULL,
+        CODEX_EFFORTS_PERSISTENT,
         Some(272_000),
         Vec::new(),
     ));
@@ -2217,7 +2227,9 @@ mod tests {
             let e = find(&entries, id);
             assert_eq!(e.name, name, "{id}");
             assert_eq!(e.max_context, Some(ctx), "{id}");
-            assert_eq!(e.efforts, CODEX_EFFORTS_FULL, "{id}");
+            // The full menu plus `persistent` (#349), last.
+            assert_eq!(e.efforts, CODEX_EFFORTS_PERSISTENT, "{id}");
+            assert_eq!(e.efforts.last().copied(), Some("persistent"), "{id}");
             assert_eq!(e.group, "codex", "{id}");
             assert_eq!(e.aliases, aliases, "{id}");
         }
@@ -2260,7 +2272,9 @@ mod tests {
                 astra.aliases
             );
             assert_eq!(astra.max_context, Some(272_000), "{base}");
-            assert_eq!(astra.efforts.len(), 6, "{base}");
+            // Six efforts; generation 6.3 adds `persistent` (#349).
+            let efforts = if base == "gpt-6.3-astra" { 7 } else { 6 };
+            assert_eq!(astra.efforts.len(), efforts, "{base}");
             assert_eq!(astra.group, "codex", "{base}");
         }
         assert_eq!(find(&entries, "gpt-6-astra").name, "GPT-6-Astra");

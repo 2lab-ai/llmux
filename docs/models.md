@@ -817,7 +817,8 @@ Not changed, recorded:
   switches affected threads automatically (Sol → 6.2 Sol, Terra → 6.1 Terra); 5.6 Luna stays.
   The rows stay until a probe after 2026-12-23 ([#350](https://github.com/2lab-ai/llmux/issues/350)).
   `gpt-reserve` is still hidden and unpriced. GPT-6.3 Astra's `persistent` effort (the Codex wire
-  value `"disabled"`) is not in llmux's effort tables ([#349](https://github.com/2lab-ai/llmux/issues/349)).
+  value `"disabled"`) was not in llmux's effort tables at this sweep; it is since 2026-12-14
+  ([#349](https://github.com/2lab-ai/llmux/issues/349), [persistent effort](provider-compatibility.md#codex-persistent-effort)).
   GPT-6.3 Astra does not support Ultrafast; llmux never requests Ultrafast anyway.
 - **Claude.** Claude Code 2.1.346 and Agent SDK 0.3.346 add no model, so the SDK pin stays.
   Sonnet 4.5 retired on 2026-11-30, and Opus 4.5 was deprecated on 2026-11-23 and retires on
@@ -1346,7 +1347,7 @@ rows were re-probed 2026-08-26 (unchanged) and again 2026-09-23 (the new
   ([commit 219674a](https://github.com/openai/codex/commit/219674a394f68f29af6b2a10225c5bd176c9b74c),
   "Add GPT-6.3 Astra to the Codex model catalogs", 2026-12-11), read
   2026-12-13: context_window 272000, max_context_window 872000, efforts
-  low…ultra plus `persistent` (not modelled,
+  low…ultra plus `persistent` (on the row's menu since 2026-12-14,
   [#349](https://github.com/2lab-ai/llmux/issues/349)), default low, minimal
   client version 0.177.0, picker priority 1. The
   [model page](https://developers.openai.com/api/docs/models/gpt-6.3-astra)

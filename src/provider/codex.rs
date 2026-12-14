@@ -284,7 +284,7 @@ impl CodexProvider {
             if !body["reasoning"].is_object() {
                 body["reasoning"] = serde_json::json!({});
             }
-            body["reasoning"]["effort"] = Value::String(effort);
+            body["reasoning"]["effort"] = Value::String(wire_effort(effort));
         }
         if fast {
             body["service_tier"] = Value::String("priority".into());
@@ -447,10 +447,157 @@ fn resolve_upstream_model(requested: Option<&str>, pinned: &str) -> String {
 /// low/medium/high/xhigh/max (+ `ultra` on sol/terra/astra); gpt-5.5 tops out
 /// at xhigh. none/minimal are documented CLI values. `ultra` is accepted from
 /// a client but never sent: the clamp in [`resolve_reasoning_effort`] lands it
-/// as `max`, the backend's strongest wire value.
+/// as `max`, the backend's strongest wire value. `persistent` (generation 6.3,
+/// #349) is llmux's word for Codex's persistent mode; `disabled` is the same
+/// level in Codex's wire spelling (a native Codex client sends it) and is read
+/// as `persistent`.
 const CODEX_EFFORT_VALUES: &[&str] = &[
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    PERSISTENT_EFFORT,
+    PERSISTENT_WIRE_EFFORT,
 ];
+
+/// Codex's persistent mode as an effort level (openai/codex models.json @
+/// 219674a lists it for `gpt-6.3-astra` only; the Codex picker shows it as
+/// "Persistent").
+pub const PERSISTENT_EFFORT: &str = "persistent";
+
+/// The wire value of [`PERSISTENT_EFFORT`]: openai/codex
+/// protocol/src/openai_models/reasoning_effort.rs — "Keep 'persistent' in
+/// local settings; the Responses API calls it 'disabled'".
+const PERSISTENT_WIRE_EFFORT: &str = "disabled";
+
+/// Request header naming the effort for a client that cannot send it in
+/// `output_config.effort` — Claude Code takes only low..max for `--effort`, so
+/// a Claude Code client that wants `persistent` sets
+/// `ANTHROPIC_CUSTOM_HEADERS="x-llmux-effort: persistent"`. Read on the codex
+/// Messages path only ([`apply_effort_header`]); every other backend ignores it.
+pub const EFFORT_HEADER: &str = "x-llmux-effort";
+
+/// The request body with `output_config.effort` set from [`EFFORT_HEADER`] when
+/// the header names a known codex effort. The body is returned unchanged when
+/// the header is absent, unknown, or the body is not a JSON object — the same
+/// request a client without the header sends. A configured (dashboard) effort
+/// still wins: [`resolve_reasoning_effort`] reads this field only in bypass.
+pub fn apply_effort_header<'a>(body: &'a [u8], headers: &HeaderMap) -> std::borrow::Cow<'a, [u8]> {
+    use std::borrow::Cow;
+    let Some(effort) = headers
+        .get(EFFORT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| CODEX_EFFORT_VALUES.contains(&v.as_str()))
+    else {
+        return Cow::Borrowed(body);
+    };
+    let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
+        return Cow::Borrowed(body);
+    };
+    let Some(object) = value.as_object_mut() else {
+        return Cow::Borrowed(body);
+    };
+    let config = object
+        .entry("output_config")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !config.is_object() {
+        *config = Value::Object(serde_json::Map::new());
+    }
+    config["effort"] = Value::String(effort);
+    Cow::Owned(value.to_string().into_bytes())
+}
+
+/// Generation 6.3 (`gpt-6.3` or a `gpt-6.3-` variant) runs Codex's persistent
+/// mode — the first generation whose models.json menu lists `persistent`
+/// (fetched 2026-12-13). Exact-generation boundary, as in
+/// [`supports_extended_efforts`]: `gpt-6.30-…` is not 6.3.
+fn supports_persistent_effort(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m == "gpt-6.3" || m.starts_with("gpt-6.3-")
+}
+
+/// The effort as llmux names it: `disabled` (Codex's wire spelling) reads as
+/// [`PERSISTENT_EFFORT`].
+fn normalize_effort(effort: &str) -> String {
+    let e = effort.trim().to_ascii_lowercase();
+    if e == PERSISTENT_WIRE_EFFORT {
+        PERSISTENT_EFFORT.to_string()
+    } else {
+        e
+    }
+}
+
+/// Codex's per-turn instructions for a persistent turn — openai/codex
+/// models.json @ 219674a, `gpt-6.3-astra` `model_messages.persistent_turn_budget`
+/// (`budget_seconds` 86400, `refresh_interval_seconds` 43200), sent by the
+/// Codex client as `<developer_instructions>…</developer_instructions>` plus
+/// "The task deadline is {deadline}." (codex-rs core
+/// `context/world_state/persistent_mode.rs`). The last sentence named Codex's
+/// `clock.curr_time` tool; a Claude Code client has a shell instead. Codex's
+/// longer `persistent_instructions` are not sent: they direct Codex-only tools
+/// (`update_up_next`, `send_message_to_user_async`, automations).
+const PERSISTENT_TURN_INSTRUCTIONS: &str = "# Instructions\n\n\
+Be extremely persistent. Use your 24-hour time budget fully to produce the best answer you can. \
+Keep improving and verifying your work before submitting your final answer.\n\n\
+Before ending your turn, ask yourself what you would do next if the user simply replied \
+\u{201c}keep going.\u{201d} If that would meaningfully improve, complete, or verify the requested \
+result and is within scope, do it now and reassess.\n\n\
+You will be given a deadline to complete your task. Make sure to be as thorough as possible \
+within that time budget. You can check the current time with a shell command such as \
+`date -u` after long periods of thinking.";
+
+/// The persistent budget (Codex: 24 h) and its renewal step (Codex: 12 h).
+const PERSISTENT_BUDGET_SECS: u64 = 86_400;
+const PERSISTENT_REFRESH_SECS: u64 = 43_200;
+
+/// The deadline a persistent turn is given: 24 h after the start of the current
+/// 12-hour UTC window. Codex measures from the turn's start and renews every
+/// 12 h; a proxy sees requests, not turns, so it anchors to the window — the
+/// deadline is always 12–24 h away, as in Codex, and the text changes only
+/// twice a day (it rides the tail of the input, after the cached prefix).
+/// Codex's format: `%Y-%m-%d %H:%M:%S UTC`.
+fn persistent_deadline(now_secs: u64) -> String {
+    let deadline = now_secs - now_secs % PERSISTENT_REFRESH_SECS + PERSISTENT_BUDGET_SECS;
+    let days = i64::try_from(deadline / 86_400).unwrap_or(0);
+    let (year, month, day) = crate::tui::format::civil_from_days(days);
+    let secs = deadline % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+/// The developer message a persistent turn ends its input with.
+fn persistent_turn_message(now_secs: u64) -> Value {
+    serde_json::json!({
+        "type": "message",
+        "role": "developer",
+        "content": [{
+            "type": "input_text",
+            "text": format!(
+                "<developer_instructions>{PERSISTENT_TURN_INSTRUCTIONS}</developer_instructions>\n\nThe task deadline is {}.",
+                persistent_deadline(now_secs)
+            ),
+        }],
+    })
+}
+
+/// The wire value of an effort llmux resolved: [`PERSISTENT_EFFORT`] goes up as
+/// `disabled`; every other level is its own wire value.
+fn wire_effort(effort: String) -> String {
+    if effort == PERSISTENT_EFFORT {
+        PERSISTENT_WIRE_EFFORT.to_string()
+    } else {
+        effort
+    }
+}
 
 /// Returns true when `model` belongs to a family that natively supports the
 /// `max` / `ultra` reasoning levels (openai/codex models.json): the gpt-5.6
@@ -458,8 +605,8 @@ const CODEX_EFFORT_VALUES: &[&str] = &[
 /// low..max), generation 6.1 (`gpt-6.1-sol`, low..ultra, catalog fetched
 /// 2026-10-06; `gpt-6.1-terra`, low..ultra, fetched 2026-11-10) and
 /// generation 6.2 (`gpt-6.2-sol` / `-astra`, low..ultra, fetched 2026-11-18)
-/// and generation 6.3 (`gpt-6.3-astra`, low..ultra plus `persistent`, which
-/// llmux does not model yet — #349; fetched 2026-12-13).
+/// and generation 6.3 (`gpt-6.3-astra`, low..ultra plus `persistent`, see
+/// [`supports_persistent_effort`]; fetched 2026-12-13).
 /// Luna's missing `ultra` is enforced by the catalog's effort menu, not here:
 /// this gate only decides whether `max`/`ultra` clamp.
 /// The boundary is exact-generation: `gpt-5.6` / `gpt-6` / `gpt-6.1` /
@@ -500,6 +647,15 @@ fn resolve_reasoning_effort(
     upstream_model: &str,
 ) -> Option<String> {
     let clamp = |e: String| {
+        // `persistent` runs only where the model has Codex's persistent mode;
+        // elsewhere it is the strongest level the model takes, like `ultra`
+        // (its wire spelling `disabled` must not reach a model that could read
+        // it as "no reasoning").
+        let e = if e == PERSISTENT_EFFORT && !supports_persistent_effort(upstream_model) {
+            "ultra".to_string()
+        } else {
+            e
+        };
         if (e == "max" || e == "ultra") && !supports_extended_efforts(upstream_model) {
             "xhigh".to_string()
         } else if e == "ultra" {
@@ -524,7 +680,7 @@ fn resolve_reasoning_effort(
         if e.is_empty() || e.eq_ignore_ascii_case("default") {
             None // bypass — the client's value rides through below
         } else {
-            Some(clamp(e.to_ascii_lowercase()))
+            Some(clamp(normalize_effort(e)))
         }
     });
     configured.or_else(|| {
@@ -533,7 +689,7 @@ fn resolve_reasoning_effort(
             .and_then(Value::as_str)
             .map(|e| e.trim().to_ascii_lowercase())
             .filter(|e| CODEX_EFFORT_VALUES.contains(&e.as_str()))
-            .map(clamp)
+            .map(|e| clamp(normalize_effort(&e)))
     })
 }
 
@@ -570,6 +726,21 @@ pub fn translate_request_with(
     session_id: &str,
     shape: &CodexShape,
 ) -> Result<(Value, bool), ProviderError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    translate_request_at(body, session_id, shape, now)
+}
+
+/// [`translate_request_with`] at a given time (UNIX seconds): a persistent turn
+/// ends its input with [`persistent_turn_message`] for that time.
+fn translate_request_at(
+    body: &Value,
+    session_id: &str,
+    shape: &CodexShape,
+    now_secs: u64,
+) -> Result<(Value, bool), ProviderError> {
     let requested_model = body.get("model").and_then(Value::as_str);
     let upstream_model = resolve_upstream_model(requested_model, &shape.model);
     if let Some(model) = requested_model {
@@ -582,17 +753,25 @@ pub fn translate_request_with(
         }
     }
     let effort = resolve_reasoning_effort(body, shape.effort.as_deref(), &upstream_model);
-    responses_request::build_responses_body(
+    // `persistent` survives the clamp only on a model with the mode.
+    let persistent = effort.as_deref() == Some(PERSISTENT_EFFORT);
+    let (mut upstream, client_stream) = responses_request::build_responses_body(
         body,
         &RequestPlan {
             upstream_model: &upstream_model,
-            effort,
+            effort: effort.map(wire_effort),
             priority_tier: shape.fast,
             include_encrypted_reasoning: true,
             session_id,
         },
         ResponsesFlavor::Codex,
-    )
+    )?;
+    if persistent {
+        if let Some(input) = upstream["input"].as_array_mut() {
+            input.push(persistent_turn_message(now_secs));
+        }
+    }
+    Ok((upstream, client_stream))
 }
 
 /// Anthropic `system` (string or content-block array) → one instruction
@@ -2750,5 +2929,237 @@ mod tests {
         assert!(converter.on_event("data: [DONE]").is_empty());
         assert!(converter.on_event("data: {not json").is_empty());
         assert!(converter.on_event(": keepalive comment").is_empty());
+    }
+
+    // ---- persistent effort (#349) ----
+
+    fn effort_body(model: &str, effort: &str) -> Value {
+        json!({
+            "model": model,
+            "output_config": { "effort": effort },
+            "messages": [{"role":"user","content":"hi"}],
+        })
+    }
+
+    #[test]
+    fn persistent_goes_on_the_wire_as_disabled_on_generation_6_3() {
+        // openai/codex protocol/src/openai_models/reasoning_effort.rs: "Keep
+        // 'persistent' in local settings; the Responses API calls it
+        // 'disabled'". Generation 6.3 (gpt-6.3-astra, models.json @ 219674a)
+        // is the first to list it. The activity log keeps llmux's own word.
+        for model in ["gpt-6.3-astra", "gpt-6.3-astra[1m]", "gpt-6.3", "astra"] {
+            let body = effort_body(model, "persistent");
+            let (upstream, _) =
+                translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+            assert_eq!(upstream["reasoning"]["effort"], "disabled", "{model}");
+            let (served, effort, _) = effective_request_meta(&body, &CodexShape::default());
+            assert_eq!(served, "gpt-6.3-astra", "{model}");
+            assert_eq!(effort.as_deref(), Some("persistent"), "{model}");
+        }
+    }
+
+    #[test]
+    fn the_codex_wire_spelling_disabled_is_read_as_persistent() {
+        // A native Codex client already translated its pick to `disabled`.
+        let body = effort_body("gpt-6.3-astra", "Disabled");
+        let (upstream, _) =
+            translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+        assert_eq!(upstream["reasoning"]["effort"], "disabled");
+        let (_, effort, _) = effective_request_meta(&body, &CodexShape::default());
+        assert_eq!(effort.as_deref(), Some("persistent"));
+    }
+
+    #[test]
+    fn persistent_runs_as_the_strongest_level_where_the_model_has_no_persistent_mode() {
+        // Like `ultra`: a model without the mode runs its strongest level —
+        // `max` on the extended-effort generations, `xhigh` on older ones.
+        // `disabled` never reaches a model that would read it as "no reasoning".
+        for (model, wire) in [
+            ("gpt-6.2-astra", "max"),
+            ("gpt-6.2-sol[1m]", "max"),
+            ("gpt-6-luna", "max"),
+            ("gpt-5.6-sol", "max"),
+            ("gpt-5.5", "xhigh"),
+            ("gpt-6.30-astra", "max"),
+        ] {
+            let body = effort_body(model, "persistent");
+            let (upstream, _) =
+                translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+            assert_eq!(upstream["reasoning"]["effort"], wire, "{model}");
+            assert_ne!(upstream["reasoning"]["effort"], "disabled", "{model}");
+        }
+    }
+
+    #[test]
+    fn a_configured_persistent_effort_follows_the_same_mapping() {
+        let pinned = CodexShape {
+            effort: Some("persistent".to_string()),
+            ..CodexShape::default()
+        };
+        let on_63 = effort_body("gpt-6.3-astra", "low");
+        let (upstream, _) = translate_request_with(&on_63, "s", &pinned).expect("translate");
+        assert_eq!(upstream["reasoning"]["effort"], "disabled");
+        let on_62 = effort_body("gpt-6.2-astra", "low");
+        let (upstream, _) = translate_request_with(&on_62, "s", &pinned).expect("translate");
+        assert_eq!(upstream["reasoning"]["effort"], "max");
+    }
+
+    #[test]
+    fn effort_header_sets_the_request_effort_for_clients_that_cannot_send_it() {
+        // Claude Code takes only low..max for --effort; a client that wants
+        // `persistent` names it in `x-llmux-effort` (ANTHROPIC_CUSTOM_HEADERS).
+        let mut headers = HeaderMap::new();
+        headers.insert(EFFORT_HEADER, HeaderValue::from_static("persistent"));
+        let body = effort_body("gpt-6.3-astra[1m]", "max");
+        let bytes = body.to_string();
+        let with = apply_effort_header(bytes.as_bytes(), &headers);
+        let rewritten: Value = serde_json::from_slice(&with).expect("json");
+        assert_eq!(rewritten["output_config"]["effort"], "persistent");
+        let (upstream, _) =
+            translate_request_with(&rewritten, "s", &CodexShape::default()).expect("translate");
+        assert_eq!(upstream["reasoning"]["effort"], "disabled");
+        // Everything else in the body is untouched.
+        assert_eq!(rewritten["messages"], body["messages"]);
+        assert_eq!(rewritten["model"], body["model"]);
+    }
+
+    #[test]
+    fn effort_header_is_ignored_when_absent_unknown_or_the_body_is_not_json() {
+        let body = effort_body("gpt-6.3-astra", "high").to_string();
+        let none = HeaderMap::new();
+        assert_eq!(
+            &*apply_effort_header(body.as_bytes(), &none),
+            body.as_bytes()
+        );
+        let mut bogus = HeaderMap::new();
+        bogus.insert(EFFORT_HEADER, HeaderValue::from_static("forever"));
+        assert_eq!(
+            &*apply_effort_header(body.as_bytes(), &bogus),
+            body.as_bytes()
+        );
+        let mut ok = HeaderMap::new();
+        ok.insert(EFFORT_HEADER, HeaderValue::from_static("persistent"));
+        assert_eq!(
+            &*apply_effort_header(b"not json", &ok),
+            b"not json".as_slice()
+        );
+    }
+
+    #[test]
+    fn configured_effort_still_wins_over_the_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(EFFORT_HEADER, HeaderValue::from_static("persistent"));
+        let body = effort_body("gpt-6.3-astra", "low").to_string();
+        let rewritten: Value =
+            serde_json::from_slice(&apply_effort_header(body.as_bytes(), &headers)).expect("json");
+        let pinned = CodexShape {
+            effort: Some("high".to_string()),
+            ..CodexShape::default()
+        };
+        let (upstream, _) = translate_request_with(&rewritten, "s", &pinned).expect("translate");
+        assert_eq!(upstream["reasoning"]["effort"], "high");
+    }
+
+    #[test]
+    fn native_responses_request_sends_persistent_as_disabled() {
+        let provider = CodexProvider::new("https://chatgpt.com/backend-api/codex");
+        for effort in ["persistent", "disabled"] {
+            let input = json!({
+                "model": "gpt-6.3-astra",
+                "input": "hi",
+                "reasoning": { "effort": effort },
+            });
+            let request = provider
+                .build_responses_request(&input, &codex_credential())
+                .expect("build");
+            let body: Value = serde_json::from_slice(&request.body).expect("json");
+            assert_eq!(body["reasoning"]["effort"], "disabled", "{effort}");
+        }
+    }
+
+    // ---- persistent turn instructions (#349) ----
+
+    fn developer_texts(upstream: &Value) -> Vec<String> {
+        upstream["input"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["role"] == "developer")
+            .flat_map(|item| item["content"].as_array().cloned().unwrap_or_default())
+            .filter_map(|part| part["text"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    // 2026-12-14 09:20:00 UTC and 13:00:00 UTC.
+    const DEC_14_0920: u64 = 1_797_240_000;
+    const DEC_14_1300: u64 = 1_797_253_200;
+
+    #[test]
+    fn persistent_deadline_is_24h_after_the_current_12h_window() {
+        // Codex renews a 24 h deadline every 12 h of a turn; a stateless proxy
+        // anchors it to the 12 h UTC window instead, so it stays between 12 h
+        // and 24 h away and the text changes only twice a day.
+        assert_eq!(persistent_deadline(DEC_14_0920), "2026-12-15 00:00:00 UTC");
+        assert_eq!(persistent_deadline(DEC_14_1300), "2026-12-15 12:00:00 UTC");
+    }
+
+    #[test]
+    fn a_persistent_turn_carries_the_codex_budget_instructions_last() {
+        let body = effort_body("gpt-6.3-astra[1m]", "persistent");
+        let (upstream, _) = translate_request_at(&body, "s", &CodexShape::default(), DEC_14_0920)
+            .expect("translate");
+        let last = upstream["input"]
+            .as_array()
+            .and_then(|a| a.last())
+            .expect("input");
+        assert_eq!(last["role"], "developer");
+        let text = developer_texts(&upstream).join("\n");
+        assert!(text.starts_with("<developer_instructions>"), "{text}");
+        assert!(text.contains("Be extremely persistent."), "{text}");
+        assert!(text.contains("keep going"), "{text}");
+        assert!(
+            text.ends_with(
+                "</developer_instructions>\n\nThe task deadline is 2026-12-15 00:00:00 UTC."
+            ),
+            "{text}"
+        );
+        // A Claude Code client has no Codex clock tool.
+        assert!(!text.contains("clock.curr_time"), "{text}");
+    }
+
+    #[test]
+    fn other_efforts_and_models_without_the_mode_get_no_persistent_instructions() {
+        for (model, effort) in [
+            ("gpt-6.3-astra", "max"),
+            ("gpt-6.3-astra", "ultra"),
+            ("gpt-6.2-astra", "persistent"),
+            ("gpt-5.6-sol", "persistent"),
+        ] {
+            let body = effort_body(model, effort);
+            let (upstream, _) =
+                translate_request_at(&body, "s", &CodexShape::default(), DEC_14_0920)
+                    .expect("translate");
+            assert!(developer_texts(&upstream).is_empty(), "{model} {effort}");
+        }
+    }
+
+    #[test]
+    fn a_native_codex_request_is_not_given_a_second_copy_of_the_instructions() {
+        // The Codex client writes its own persistent instructions; the native
+        // Responses path forwards the client's input as sent.
+        let provider = CodexProvider::with_shape(
+            "https://chatgpt.com/backend-api/codex",
+            CodexShape {
+                effort: Some("persistent".into()),
+                ..CodexShape::default()
+            },
+        );
+        let input = json!({ "model": "gpt-6.3-astra", "input": "hi" });
+        let request = provider
+            .build_responses_request(&input, &codex_credential())
+            .expect("build");
+        let body: Value = serde_json::from_slice(&request.body).expect("json");
+        assert_eq!(body["reasoning"]["effort"], "disabled");
+        assert!(developer_texts(&body).is_empty());
     }
 }

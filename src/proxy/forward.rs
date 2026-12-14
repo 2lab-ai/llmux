@@ -448,6 +448,15 @@ struct ForwardContext {
 }
 
 impl ForwardContext {
+    /// The Messages body the codex provider translates: the client's body with
+    /// `output_config.effort` set from the `x-llmux-effort` header when the
+    /// header names a codex effort (a Claude Code client cannot send
+    /// `persistent` any other way). Only the codex arms read it — the header
+    /// never changes what an anthropic, grok, gemini or openrouter backend gets.
+    fn codex_body(&self) -> std::borrow::Cow<'_, [u8]> {
+        crate::provider::codex::apply_effort_header(&self.body, &self.headers)
+    }
+
     /// The Responses request body, on the Responses ingress only.
     fn responses_input(&self) -> Option<&serde_json::Value> {
         self.native
@@ -460,7 +469,7 @@ impl ForwardContext {
             .as_ref()
             .filter(|r| r.group() == BackendGroup::Codex)
             .map(|r| r.meta())
-            .unwrap_or_else(|| state.codex.request_meta(&self.body))
+            .unwrap_or_else(|| state.codex.request_meta(&self.codex_body()))
     }
 
     fn grok_meta(&self, state: &AppState) -> (String, Option<String>) {
@@ -2589,7 +2598,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                             .codex
                             .build_request_with_shape(&route.body, &credential, shape)
                             .and_then(|out| with_title_format(route, out)),
-                        _ => state.codex.build_request(&ctx.body, &credential),
+                        _ => state.codex.build_request(&ctx.codex_body(), &credential),
                     };
                     request.map(|out| (out, state.codex.endpoint().to_string()))
                 }
@@ -5770,6 +5779,23 @@ mod tests {
             auto_classifier: None,
             gemini_converter: None,
         }
+    }
+
+    // ---- #349: x-llmux-effort reaches the codex body only ----
+    #[test]
+    fn effort_header_sets_the_codex_body_and_leaves_the_client_body_alone() {
+        let mut ctx = ctx_for_group("gpt-6.3-astra[1m]", BackendGroup::Codex);
+        ctx.headers.insert(
+            crate::provider::codex::EFFORT_HEADER,
+            http::HeaderValue::from_static("persistent"),
+        );
+        let codex: serde_json::Value =
+            serde_json::from_slice(&ctx.codex_body()).expect("codex body is json");
+        assert_eq!(codex["output_config"]["effort"], "persistent");
+        // `body` is what every other backend (anthropic passthrough, grok,
+        // gemini, openrouter) reads: the header never rewrites it.
+        let client: serde_json::Value = serde_json::from_slice(&ctx.body).expect("json");
+        assert!(client.get("output_config").is_none());
     }
 
     // ---- C9: grok free-usage-exhausted marker ----
