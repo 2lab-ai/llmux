@@ -1,6 +1,6 @@
 # account-lending — convergence loop
 
-SSOT: ./ssot.md (frozen; entries 1–5) · Spec: ../28-account-lending-and-key-pools.md ·
+SSOT: ./ssot.md (frozen; entries 1–6) · Spec: ../28-account-lending-and-key-pools.md ·
 Traces: ./trace.md · Evidence: ../research/key-account-binding-2026-12-10.md ·
 Repo: 2lab-ai/llmux · Branch: feat/key-pools-me · Started: 2026-12-10
 
@@ -29,7 +29,13 @@ Status: R4 — the key holder's own view. R0–R3 closed, see loop.done.md (firs
 - 2026-12-14 W12 review: trinity R1 grok APPROVE, fable APPROVE, gpt REJECT (last_served read a pool
   the key no longer walks); all MUST-FIX and SHOULD fixed (3 tests red first; gate 2430 passed);
   R2 unanimous APPROVE, no blockers. Trace rev 11.
+- 2026-12-14 W12 PR 2lab-ai/llmux#353 open, CI 8/8 green; left for the owner to merge.
+- 2026-12-14 W13 merged: 2lab-ai/soma-work#1659 (`b7d0014a99db`). Review GPT + Opus APPROVE, no
+  blockers; SHOULDs fixed (null pool label, ephemeral pin, DM cap, 2 s timeout). CI 5/5 green
+  (quality-gates full suite, lean-verify, sanitize, two required reviews). Merging does not deploy;
+  until a daemon runs #353 the card shows the "not supported" line. Trace rev 12.
 
 ## Next
 
-- W12 PR (owner merges: widens what a non-admin key reads) → release → W13 in soma-work.
+- Owner merges #353 → preview → owner's local daemon (one-shot) → shared-host daemon (owner's call:
+  restart) → soma-work deploy to the shared host (owner approval with the list of merges it ships).
