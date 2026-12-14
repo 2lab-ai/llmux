@@ -17,7 +17,7 @@ Status: R4 — the key holder's own view. R0–R3 closed, see loop.done.md (firs
 | ID | Work unit | Status | Gate / note |
 |---|---|---|---|
 | W12 | `GET /llmux/me` (trace T4) + `llmux me` CLI | 🟡 | widens what a non-admin key reads → PR is merged by the owner after review |
-| W13 | soma-work: the `auth` card and the `key` DM show "my pools" from `/llmux/me` (trace T5) | 🔴 | depends-on W12 contract; soma-work repo |
+| W13 | soma-work: the `auth` card and the `key` DM show "my pools" from `/llmux/me` (trace T5) | 🟡 | depends-on W12 contract; soma-work repo |
 | W14 | Stale `paused_accounts` names on both daemons | 🚪 | owner handles by hand (2026-12-12 answer "Leave paused, I'll handle it") |
 
 ## R4 progress

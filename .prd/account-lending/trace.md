@@ -226,6 +226,20 @@ tests.
 
 ## Trace Deviations
 
+- **2026-12-14, rev 12 (W13, soma-work, code + review):**
+  - MODIFIED T5 0: the "내 구독 풀" section renders only on an `auth` card in the viewer's own DM with
+    the bot (and in the `key` DM); anywhere else one pointer line. Why: a card in a channel would show
+    one person's pools to everyone there, and Refresh by another person would swap in theirs. A slash
+    `/z auth` in a two-person DM is safe because slash replies are always ephemeral (pinned by a test).
+  - MODIFIED T5 2: input is `storedTenantKey(userId)` — reads the store only; viewing never issues,
+    rotates or retires a key. With no key yet: one line, no section. The `key` DM keeps its own path.
+  - MODIFIED T5 5: 401/403 from the key → a "rejected" line; an older daemon's admin-gate 403 or a 404
+    → "이 llmux는 풀 보기를 지원하지 않습니다"; a null `last_served.pool_label` → "지금 순서에 없는 풀".
+    The `key` DM summary is capped like the card and its read times out after ~2 s.
+  - ADDED files beyond T5's list: src/auth/user-tenant-key.ts, src/auth/llmux-tenant-keys.ts,
+    src/slack/commands/auth-handler.ts, src/slack/auth/capacity.ts, src/slack/auth/actions.ts,
+    src/slack/z-settings-actions.ts, docs/commands{,.ko}.md.
+
 - **2026-12-14, rev 11 (W12 review, trinity R2 unanimous):** MODIFIED T4 6 — a non-admin key's
   `last_served` from a pool no longer in its order nulls `pool_label` and `member` (the member number
   would otherwise track a pool it can no longer read); `plan` limited to known plan words; only the
