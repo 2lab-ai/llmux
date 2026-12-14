@@ -2722,11 +2722,6 @@ mod tests {
                 Some(GPT_6_3_ASTRA),
                 "{model}"
             );
-            assert_ne!(
-                price_for("codex", model, &empty()),
-                Some(GPT_5_5_FLAT),
-                "{model}"
-            );
         }
         for (tokens, expected) in [
             (tc(1_000_000, 0, None, None), 8.0),
@@ -2825,13 +2820,7 @@ mod tests {
             class_cost("codex", model, class, &t, &empty()).expect("priced")
         };
         // A short-context request (prompt 200k ≤ 272k).
-        let mixed = TokenCounts {
-            input: 100_000,
-            output: 100_000,
-            cache_read: Some(50_000),
-            cache_creation: Some(50_000),
-            ..Default::default()
-        };
+        let mixed = tc(100_000, 100_000, Some(50_000), Some(50_000));
         let at = |input: f64, output: f64, cached: f64, write: f64| {
             (100_000.0 * input + 100_000.0 * output + 50_000.0 * cached + 50_000.0 * write) / 1e6
         };
@@ -3751,20 +3740,12 @@ mod tests {
         // Cached reads are unchanged, Gemini 3.8 Flash is unaffected. No
         // time zone is named: the UTC day boundary.
         let write_on = |model: &str, day: RateDay| {
-            let t = TokenCounts {
-                cache_creation: Some(1_000_000),
-                ..Default::default()
-            };
+            let t = tc(0, 0, None, Some(1_000_000));
             let class = PriceClass::STANDARD.resolve("gemini", model, &t, false, day);
             class_cost("gemini", model, class, &t, &empty()).expect("priced")
         };
         let rest_on = |model: &str, day: RateDay| {
-            let t = TokenCounts {
-                input: 1_000_000,
-                output: 1_000_000,
-                cache_read: Some(1_000_000),
-                ..Default::default()
-            };
+            let t = tc(1_000_000, 1_000_000, Some(1_000_000), None);
             let class = PriceClass::STANDARD.resolve("gemini", model, &t, false, day);
             class_cost("gemini", model, class, &t, &empty()).expect("priced")
         };

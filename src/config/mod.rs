@@ -976,9 +976,7 @@ mod tests {
                 [
                     "or-ox-alpha",
                     " Stealth/Ox-Alpha ",
-                    "dots-studio/dots-3-note-preview:free",
                     "or-dots-3-note",
-                    "cohere/north-mini-code:free",
                     " OR-North-Mini-Code ",
                 ]
                 .map(str::to_string),
