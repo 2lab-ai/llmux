@@ -1,9 +1,10 @@
 # 28 — Explicit pools: subscriptions in pools, keys choose pool order
 
-Status: **shipped** — pools, the walk, operator surfaces (TUI, Islands, CLI, HTTP) and loan end since
-2lab-ai/llmux#347 (2026-12-11); the key holder's own view `GET /llmux/me` + `llmux me` since #353
-(merged 2026-12-14, preview 2026-12-14-0745) and its soma-work display since 2lab-ai/soma-work#1659.
-This document records the implemented contract, not a future target.
+Status: **shipped (llmux)** — pools, the walk, operator surfaces (TUI, Islands, CLI, HTTP) and loan end
+since 2lab-ai/llmux#347 (2026-12-11); the key holder's own view `GET /llmux/me` + `llmux me` since #353
+(merged 2026-12-14, preview 2026-12-14-0745). This document records the implemented llmux contract,
+not a future target. The soma-work display (2lab-ai/soma-work#1659) is merged; its deploy to the shared
+host is deferred by the owner (2026-12-14).
 Original requests and frozen scope: [account-lending/ssot.md](account-lending/ssot.md).
 Traces (written before code): [account-lending/trace.md](account-lending/trace.md).
 Work units: [account-lending/loop.md](account-lending/loop.md).

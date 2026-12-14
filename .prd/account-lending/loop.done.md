@@ -191,15 +191,14 @@ Order: W15 → W16 → {W17, W18, W19} → W20 → W21; W22 can start after W19'
 
 ## R4 — closed 2026-12-14
 
-- measured 2✅ 0🟡 0🔴 1🚪 0⚫ · result: a key holder sees its own pools — llmux#353 merged (`a0a47e3571c2`), preview `preview-2026-12-14-0745-a0a47e3571c2`, owner's local daemon on it (`llmux me` live; keyless 403; `no-store` on control-plane answers; a default key's view on a scratch daemon carried no `@` and no account name); soma-work#1659 merged (`b7d0014a99db`), not deployed (deploy.yml runs on deploy/dev|prod). Shared host: the owner chose "Neither for now" for its llmux restart and soma-work deploy · closed rows: W12, W13, W14 · PRs #353, soma-work#1659
+- measured 2✅ 0🟡 0🔴 0🚪 0⚫ · result: a key holder sees its own pools — llmux#353 merged (`a0a47e3571c2`), preview `preview-2026-12-14-0745-a0a47e3571c2`, owner's local daemon on it (`llmux me` live; keyless 403; `no-store` on control-plane answers; a default key's view on a scratch daemon carried no `@` and no account name); soma-work#1659 merged (`b7d0014a99db`), deploy deferred by the owner ("Neither for now" for the shared host's llmux restart and soma-work deploy, 2026-12-14) · closed rows: W12, W13 · PRs #353, soma-work#1659
 
 ### Closed rows
 
 | ID | Source | Universe Item | Observable Acceptance | AS-IS Evidence | Status | Gap | Dispatch | Verification Evidence | Last Measured |
 |---|---|---|---|---|---|---|---|---|---|
 | W12 | ssot 1 | `GET /llmux/me` + `llmux me` | a key holder reads its own pools, masked | trace T4 | ✅ | — | opus-coder | trinity R2 unanimous; review-of-legends findings fixed; CI 8/8; live on the owner's daemon + scratch | 2026-12-14 |
-| W13 | ssot 1 | soma-work "내 구독 풀" | the auth card (own DM only) and key DM show the view | trace T5 | ✅ | — | opus-coder | GPT + Opus APPROVE; CI 5/5; merged | 2026-12-14 |
-| W14 | research | stale `paused_accounts` names | — | — | 🚪 | owner handles by hand (2026-12-12) | owner | — | 2026-12-14 |
+| W13 | ssot 1 | soma-work "내 구독 풀" | the auth card (own DM only) and key DM show the view | trace T5 | ✅ | deploy to the shared host deferred by the owner | opus-coder | GPT + Opus APPROVE; CI 5/5; merged (not deployed) | 2026-12-14 |
 
 ### Round section (as it was in loop.md)
 
