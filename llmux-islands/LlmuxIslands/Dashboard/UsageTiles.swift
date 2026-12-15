@@ -27,52 +27,6 @@ enum UsageWindow: CaseIterable {
     }
 }
 
-private enum UsageAccountIdFormatter {
-    static func displayAccountId(provider: UsageProvider, email: String?, claudeIsTeam: Bool?) -> String? {
-        guard let emailSlug = emailSlug(email) else { return nil }
-
-        switch provider {
-        case .claude:
-            if claudeIsTeam == true {
-                return "acct_claude_team_\(emailSlug)"
-            }
-            return "acct_claude_\(emailSlug)"
-        case .codex:
-            return "acct_codex_\(emailSlug)"
-        case .grok:
-            return "acct_grok_\(emailSlug)"
-        case .gemini:
-            return "acct_gemini_\(emailSlug)"
-        }
-    }
-
-    private static func emailSlug(_ email: String?) -> String? {
-        guard let email = email?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil else { return nil }
-
-        let lowered = email.lowercased()
-        var output: [UInt8] = []
-        output.reserveCapacity(lowered.utf8.count)
-
-        var lastWasUnderscore = false
-        for byte in lowered.utf8 {
-            let isDigit = byte >= 48 && byte <= 57
-            let isLower = byte >= 97 && byte <= 122
-            if isDigit || isLower {
-                output.append(byte)
-                lastWasUnderscore = false
-            } else {
-                guard !lastWasUnderscore else { continue }
-                output.append(95) // "_"
-                lastWasUnderscore = true
-            }
-        }
-
-        let raw = String(decoding: output, as: UTF8.self)
-        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "_"))
-        return trimmed.nonEmptyOrNil
-    }
-}
-
 struct UsageAccountTile: Identifiable {
     let id: String
     let provider: UsageProvider
@@ -116,10 +70,6 @@ struct UsageAccountTileGrid: View {
     let tiles: [UsageAccountTile]
     let columns: [GridItem]
     let now: Date
-    var onEditClaudeCodeToken: ((String) -> Void)? = nil
-    var onClearClaudeCodeToken: ((String) -> Void)? = nil
-    var claudeCodeTokenStatusByAccountId: [String: ClaudeCodeTokenStatus] = [:]
-    var onSetClaudeCodeTokenEnabled: ((String, Bool) -> Void)? = nil
     var onRemove: ((String) -> Void)? = nil
     var onSetPaused: ((String, Bool) -> Void)? = nil
     /// Keys the Pool menus offer, and the action: (account handle, pool id,
@@ -145,13 +95,7 @@ struct UsageAccountTileGrid: View {
                     tile: indexed.tile,
                     now: now,
                     forcedHeight: rowHeights[rowIndex],
-                    rowIndex: rowIndex,
-                    onEditClaudeCodeToken: onEditClaudeCodeToken,
-                    onClearClaudeCodeToken: onClearClaudeCodeToken,
-                    claudeCodeTokenStatus: indexed.tile.provider == .claude
-                        ? claudeCodeTokenStatusByAccountId[indexed.tile.accountId]
-                        : nil,
-                    onSetClaudeCodeTokenEnabled: onSetClaudeCodeTokenEnabled
+                    rowIndex: rowIndex
                 )
                 .contextMenu {
                     if let onSetPaused {
@@ -221,32 +165,8 @@ private struct UsageAccountTileCard: View {
     let now: Date
     let forcedHeight: CGFloat?
     let rowIndex: Int?
-    let onEditClaudeCodeToken: ((String) -> Void)?
-    let onClearClaudeCodeToken: ((String) -> Void)?
-    let claudeCodeTokenStatus: ClaudeCodeTokenStatus?
-    let onSetClaudeCodeTokenEnabled: ((String, Bool) -> Void)?
 
     @State private var isHovered = false
-
-    init(
-        tile: UsageAccountTile,
-        now: Date,
-        forcedHeight: CGFloat? = nil,
-        rowIndex: Int? = nil,
-        onEditClaudeCodeToken: ((String) -> Void)?,
-        onClearClaudeCodeToken: ((String) -> Void)?,
-        claudeCodeTokenStatus: ClaudeCodeTokenStatus?,
-        onSetClaudeCodeTokenEnabled: ((String, Bool) -> Void)?
-    ) {
-        self.tile = tile
-        self.now = now
-        self.forcedHeight = forcedHeight
-        self.rowIndex = rowIndex
-        self.onEditClaudeCodeToken = onEditClaudeCodeToken
-        self.onClearClaudeCodeToken = onClearClaudeCodeToken
-        self.claudeCodeTokenStatus = claudeCodeTokenStatus
-        self.onSetClaudeCodeTokenEnabled = onSetClaudeCodeTokenEnabled
-    }
 
     var body: some View {
         content
@@ -278,11 +198,7 @@ private struct UsageAccountTileCard: View {
                 claudeIsTeam: tile.claudeIsTeam,
                 tokenRefresh: tile.tokenRefresh,
                 info: tile.info,
-                now: now,
-                onEditClaudeCodeToken: onEditClaudeCodeToken,
-                onClearClaudeCodeToken: onClearClaudeCodeToken,
-                claudeCodeTokenStatus: claudeCodeTokenStatus,
-                onSetClaudeCodeTokenEnabled: onSetClaudeCodeTokenEnabled
+                now: now
             )
 
             // A subscription that is not global names its key or pool (and
@@ -354,10 +270,6 @@ private struct UsageProviderColumn: View {
     let tokenRefresh: TokenRefreshInfo?
     let info: CLIUsageInfo?
     let now: Date
-    let onEditClaudeCodeToken: ((String) -> Void)?
-    let onClearClaudeCodeToken: ((String) -> Void)?
-    let claudeCodeTokenStatus: ClaudeCodeTokenStatus?
-    let onSetClaudeCodeTokenEnabled: ((String, Bool) -> Void)?
 
     @AppStorage(AppSettings.emailAnonymousEnabledKey) private var emailAnonymousEnabled = false
     @AppStorage(AppSettings.showFableWeeklyKey) private var showFableWeekly = true
@@ -373,21 +285,6 @@ private struct UsageProviderColumn: View {
             }
 
             usageRows
-        }
-        .contextMenu {
-            if provider == .claude, let accountId = normalizedAccountId {
-                if let onEditClaudeCodeToken {
-                    Button("Set Claude Code Token…") {
-                        onEditClaudeCodeToken(accountId)
-                    }
-                }
-
-                if let onClearClaudeCodeToken {
-                    Button("Clear Claude Code Token") {
-                        onClearClaudeCodeToken(accountId)
-                    }
-                }
-            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -1114,113 +1011,6 @@ private struct FableBackBar: View {
         }
         .frame(width: barSize.width + Self.offset.width, height: barSize.height + Self.offset.height)
         .accessibilityHidden(true)
-    }
-}
-
-private struct ClaudeCodeTokenSheet: View {
-    let accountId: String
-    let displayAccountId: String
-    let email: String?
-    @Binding var token: String
-    let onCancel: () -> Void
-    let onClear: () -> Void
-    let onSave: () -> Void
-
-    @AppStorage(AppSettings.emailAnonymousEnabledKey) private var emailAnonymousEnabled = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                UsageProviderIcon(provider: .claude, size: 16)
-                Text("Claude Code Token")
-                    .font(.system(size: 16, weight: .semibold))
-                Spacer()
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                EmailPixelized(
-                    isActive: emailAnonymousEnabled && hasEmail,
-                    cacheKey: emailLine
-                ) {
-                    Text(emailLine)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-
-                Text(displayAccountId)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundColor(.secondary.opacity(0.85))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-
-            Text("Paste `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`. Stored locally and applied on profile switch. Not used for usage fetching.")
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
-
-            SecureField("CLAUDE_CODE_OAUTH_TOKEN", text: $token)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12, weight: .medium, design: .monospaced))
-
-            HStack(spacing: 10) {
-                Button("Cancel") { onCancel() }
-                Spacer()
-                Button("Clear", role: .destructive) { onClear() }
-                Button("Save") { onSave() }
-                    .disabled(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(16)
-        .frame(width: 520)
-    }
-
-    private var emailLine: String {
-        email?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil ?? "--"
-    }
-
-    /// Only mosaic a real email — the "--" placeholder stays readable.
-    private var hasEmail: Bool {
-        email?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil != nil
-    }
-}
-
-private struct SaveProfileSheet: View {
-    let isSaving: Bool
-    @Binding var name: String
-    let onCancel: () -> Void
-    let onSave: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Save Profile")
-                .font(.system(size: 16, weight: .semibold))
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Profile Name")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.secondary)
-
-                TextField("e.g. Work", text: $name)
-                    .textFieldStyle(.roundedBorder)
-            }
-
-            Text("This snapshots your current Claude/Codex/Gemini CLI credentials into `~/.agent-island/accounts/` and links them to the profile.")
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
-
-            HStack {
-                Button("Cancel") { onCancel() }
-                Spacer()
-                Button(isSaving ? "Saving…" : "Save") { onSave() }
-                    .disabled(isSaving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(16)
-        .frame(width: 380)
     }
 }
 

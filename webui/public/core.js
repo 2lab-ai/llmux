@@ -1,15 +1,11 @@
-/* llmux web UI drafts v2 — shared core: API, formatting, Claude-Code-style chat renderer,
- * work log, raw request viewer, and the Accounts / Activities / Keys views.
- * Sessions are the primary object: one Claude Code / Codex session = one card. */
+/* Shared helpers and renderers for subagent chat, accounts and activity. */
 (function () {
   'use strict';
   const qs = new URLSearchParams(location.search);
-  const ANON = qs.has('anon');
-  const Q = ANON ? '?anon' : '';
+  const Q = qs.has('anon') ? '?anon' : '';
   const X = {};
   window.X = X;
-  // ?shot: screenshot-safe mode for sharing outside this machine — hides prompt previews,
-  // blurs every live console except ?own=<session id>. (?anon masks e-mails in all data.)
+  // Legacy screenshot styles for ?shot and ?own.
   if (qs.has('shot')) {
     document.documentElement.classList.add('x-shot');
     const own = qs.get('own') || '';
@@ -21,12 +17,8 @@
   /* ---------- api ---------- */
   const j = async (u) => { const r = await fetch(u, { cache: 'no-store' }); if (!r.ok) throw new Error((await r.text()).slice(0, 200)); return r.json(); };
   X.api = {
-    sessions: () => j('/api/sessions' + Q),
-    session: (sid, tail) => j('/api/session/' + sid + (tail ? '?tail=' + tail + (ANON ? '&anon' : '') : Q)),
     agent: (sid, aid) => j('/api/session/' + sid + '/agent/' + aid + Q),
-    raw: (id, at) => j(`/api/raw?id=${id}&at_ms=${at}${ANON ? '&anon' : ''}`),
     dashboard: () => j('/api/dashboard' + Q),
-    keysUsage: (w) => j('/api/keys-usage?window=' + (w || '24h') + (ANON ? '&anon' : '')),
   };
   X.poll = function (fn, ms) { let stop = false; const run = async () => { if (stop) return; if (!document.hidden) { try { await fn(); } catch (e) { console.warn(e); } } setTimeout(run, ms); }; run(); return () => { stop = true; }; };
 
@@ -39,7 +31,6 @@
   X.usd = (v) => v == null || isNaN(v) ? '—' : v >= 1000 ? '$' + X.n(v) : v >= 1 ? '$' + v.toFixed(2) : '$' + v.toFixed(3);
   X.dur = (secs) => { if (secs == null || isNaN(secs)) return '—'; secs = Math.max(0, Math.round(secs)); const d = Math.floor(secs / 86400), h = Math.floor(secs % 86400 / 3600), m = Math.floor(secs % 3600 / 60), s = secs % 60; return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m ${s}s` : `${s}s`; };
   X.ms = (v) => v == null || isNaN(v) ? '—' : v >= 60000 ? X.dur(v / 1000) : v >= 1000 ? (v / 1000).toFixed(1) + 's' : Math.round(v) + 'ms';
-  X.ago = (ms) => !ms ? '—' : (Date.now() - ms < 5000 ? 'now' : X.dur((Date.now() - ms) / 1000).split(' ')[0] + ' ago');
   X.time = (ms) => { if (!ms) return ''; const d = new Date(ms); return [d.getHours(), d.getMinutes(), d.getSeconds()].map(x => String(x).padStart(2, '0')).join(':'); };
   X.when = (ms) => { if (!ms) return '—'; const d = new Date(ms), now = new Date(); return d.toDateString() === now.toDateString() ? X.time(ms).slice(0, 5) : `${d.getMonth() + 1}/${d.getDate()} ${X.time(ms).slice(0, 5)}`; };
   X.clean = (t) => String(t || '').replace(/<speaker>[^<]*<\/speaker>/g, '').replace(/<\/?[a-z_-]+(\s[^>]*)?>/gi, ' ').replace(/\s+/g, ' ').trim();
@@ -108,15 +99,6 @@
   X.short = (acct) => !acct ? '—' : acct.includes(':') ? acct.slice(acct.indexOf(':') + 1) : acct;
   X.group = (acct) => (acct || '').split(':')[0];
 
-  X.STATUS = {
-    running: { label: '작업 중', en: 'Running', tone: 'run' },
-    waiting: { label: '입력 대기', en: 'Your turn', tone: 'wait' },
-    stalled: { label: '멈춤', en: 'Stalled', tone: 'warn' },
-    idle: { label: '쉬는 중', en: 'Idle', tone: 'idle' },
-    past: { label: '지난 세션', en: 'Past', tone: 'past' },
-  };
-  X.CLIENT_ICON = { 'soma-work': '◆', 'Claude Code': '✳', 'Codex': '◎', 'sdk-ts': '◇' };
-
   /* ---------- light markdown (assistant text) ---------- */
   X.md = function (src) {
     const parts = String(src || '').split(/```/);
@@ -130,7 +112,6 @@
   };
 
   /* ---------- chat (Claude Code transcript look) ---------- */
-  const TOOL_LABEL = { mcp__slack: 'Slack', mcp__github: 'GitHub', mcp__filesystem: 'FS', 'mcp__model-command': 'cmd' };
   const toolName = (n) => { if (!n) return 'tool'; if (n.startsWith('mcp__')) { const p = n.split('__'); return `${p[1]}·${p.slice(2).join('_')}`; } return n; };
   X.metric = (r) => !r ? '' : `<span class="x-metric" title="llmux request #${r.id} · ${X.esc(r.account || '')}">${X.esc(X.short(r.account))} · ${X.ms(r.duration_ms)} · ${X.n(r.tokens ? r.tokens.output : null)} out · ${X.usd(r.cost_usd)}</span>`;
 
@@ -159,55 +140,11 @@
     return out.join('') || '<div class="x-empty">No transcript yet.</div>';
   };
 
-  /* ---------- work log (per-request) ---------- */
-  const KIND_ICON = { sdk: '◆', user: '›', other: '◆', subagent: '⑂', count: '#', title: 'T', status: '◔', suggest: '?', compact: '⇣', security: '⛨', summary: 'Σ', quota: '%', recap: '↺', audit: '✓' };
-  X.renderWorklog = function (rows, opt = {}) {
-    const list = rows.slice().sort((a, b) => b.at_ms - a.at_ms).slice(0, opt.limit || 400);
-    if (opt.compact) return `<div class="x-wl x-wl-c x-wl-h"><span>time</span><span>kind</span><span>model · account</span><span>st</span><span>dur</span><span>out</span></div>` + list.map(r => {
-      const err = r.status >= 400;
-      return `<div class="x-wl x-wl-c ${err ? 'x-err' : ''} ${r.msg_kind === 'subagent' ? 'x-sub' : ''}" data-raw="${r.id}:${r.at_ms}"><span class="x-wl-t">${X.time(r.at_ms)}</span><span class="x-wl-k">${KIND_ICON[r.msg_kind] || '·'} ${X.esc(r.msg_kind || '')}</span><span class="x-wl-m">${X.mark(r.model, r.group)}${X.esc((r.model || '').replace(/^claude-/, ''))} <span class="x-dim">${X.esc(X.short(r.account).split('@')[0])}</span></span><span class="x-wl-s">${r.status}</span><span class="x-wl-n">${X.ms(r.duration_ms)}</span><span class="x-wl-n">${X.n(r.tokens ? r.tokens.output : null)}</span></div>`;
-    }).join('');
-    return list.map(r => {
-      const err = r.status >= 400;
-      const tps = r.tokens && r.gen_ms > 50 ? Math.round(r.tokens.output / (r.gen_ms / 1000)) : null;
-      return `<div class="x-wl ${err ? 'x-err' : ''} ${r.msg_kind === 'subagent' ? 'x-sub' : ''}" data-raw="${r.id}:${r.at_ms}">
-        <span class="x-wl-t">${X.time(r.at_ms)}</span>
-        <span class="x-wl-k" title="${X.esc(r.msg_kind)}">${KIND_ICON[r.msg_kind] || '·'} ${X.esc(r.msg_kind || '')}</span>
-        <span class="x-wl-m">${X.mark(r.model, r.group)}${X.esc(r.model || '')}${r.effort ? ` <span class="x-dim">${X.esc(r.effort)}</span>` : ''}</span>
-        <span class="x-wl-a">${X.esc(X.short(r.account))}</span>
-        <span class="x-wl-s ${err ? 'x-bad' : ''}">${r.status}</span>
-        <span class="x-wl-n">${X.ms(r.duration_ms)}</span>
-        <span class="x-wl-n">${X.n(r.tokens ? r.tokens.output : null)}</span>
-        <span class="x-wl-n">${tps != null ? tps + '/s' : ''}</span>
-        <span class="x-wl-n">${X.usd(r.cost_usd)}</span>
-      </div>`;
-    }).join('') || '<div class="x-empty">No requests seen by llmux for this session yet.</div>';
-  };
-  X.worklogHead = '<div class="x-wl x-wl-h"><span>time</span><span>kind</span><span>model</span><span>account</span><span>st</span><span>dur</span><span>out</span><span>t/s</span><span>$</span></div>';
-
-  /* ---------- raw request viewer ---------- */
-  X.renderRaw = function (r) {
-    if (!r || r.error) return `<div class="x-empty">${X.esc(r ? r.error : 'loading…')}</div>`;
-    const hdr = (h) => `<table class="x-hdr">${h.map(([k, v]) => `<tr><td>${X.esc(k)}</td><td>${X.esc(v)}</td></tr>`).join('')}</table>`;
-    const blocks = r.response.blocks.map(b => b.type === 'text' ? `<div class="x-rb"><span class="x-tag">text</span><pre>${X.esc(b.text)}</pre></div>` : b.type === 'tool_use' ? `<div class="x-rb"><span class="x-tag">tool_use · ${X.esc(b.name)}</span><pre>${X.esc(b.input)}</pre></div>` : `<div class="x-rb"><span class="x-tag">${X.esc(b.type)}</span>${b.chars ? X.n(b.chars) + ' chars' : ''}</div>`).join('');
-    return `<div class="x-raw">
-      <div class="x-raw-h">#${r.id} · ${X.mark(r.model, r.group)}${X.esc(r.model)} · ${X.esc(X.short(r.account))} · <b class="${r.status >= 400 ? 'x-bad' : ''}">${r.status}</b> · ${X.ms(r.duration_ms)}</div>
-      <h5>Request <span class="x-dim">${X.n(r.request.bytes)}B · ${r.request.messages} messages${r.request.tools != null ? ' · ' + r.request.tools + ' tools' : ''}${r.request.truncated ? ' · <span class="x-warn">clipped at raw_io.max_body_bytes</span>' : ''}</span></h5>
-      ${r.request.last ? `<div class="x-rb"><span class="x-tag">last message · ${X.esc(r.request.last.role)}</span><pre>${X.esc(r.request.last.content)}</pre></div>` : ''}
-      <details><summary>request headers</summary>${hdr(r.request.headers)}</details>
-      <h5>Response <span class="x-dim">${X.n(r.response.bytes)}B · stop ${X.esc(r.response.stop || '—')}${r.response.usage ? ` · in ${X.n(r.response.usage.input_tokens)} · out ${X.n(r.response.usage.output_tokens)} · cache ${X.n(r.response.usage.cache_read_input_tokens)}` : ''}</span></h5>
-      ${blocks || '<div class="x-dim">no content blocks</div>'}
-      <details><summary>response headers</summary>${hdr(r.response.headers)}</details>
-    </div>`;
-  };
-
-  /* ---------- write-action stub ---------- */
   X.toast = function (msg) {
     let el = document.getElementById('x-toast');
     if (!el) { el = document.createElement('div'); el.id = 'x-toast'; document.body.appendChild(el); }
     el.textContent = msg; el.classList.add('on'); clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove('on'), 2800);
   };
-  X.stub = (what) => X.toast(`시안입니다 — "${what}"는 2차에서 llmux 쓰기 API(/llmux/*)에 연결합니다`);
 
   /* Labels for the daemon's `auth_failure.cause` ids (src/auth_cause.rs). */
   X.AUTH_CAUSE = {
@@ -300,6 +237,7 @@
   };
 
   /* ---------- Activities view (every request, all sessions) ---------- */
+  const KIND_ICON = { sdk: '◆', user: '›', other: '◆', subagent: '⑂', count: '#', title: 'T', status: '◔', suggest: '?', compact: '⇣', security: '⛨', summary: 'Σ', quota: '%', recap: '↺', audit: '✓' };
   X.renderActivities = function (doc, sessionsById, filter) {
     const rows = [...doc.activity.in_flight.map(r => ({ ...r, _run: true, at_ms: r.started_at_ms, msg_kind: r.kind })), ...doc.activity.completed.filter(r => r.kind === 'request')];
     const f = (filter || '').toLowerCase();
@@ -311,19 +249,5 @@
         <span class="x-wl-m">${X.mark(r.model, r.group)}${X.esc(r.model || '')}</span><span class="x-wl-a">${X.esc(X.short(r.account))}</span>
         <span class="x-wl-s">${r._run ? '<span class="x-spin"></span>' : r.status}</span><span class="x-wl-n">${r._run ? X.ms(Date.now() - r.started_at_ms) : X.ms(r.duration_ms)}</span>
         <span class="x-wl-n">${r._run ? '—' : X.n(r.tokens ? r.tokens.output : null)}</span><span class="x-wl-a">${X.esc(r.client_name || r.tenant || '')}</span><span class="x-wl-n">${r._run ? '—' : X.usd(r.cost_usd)}</span></div>`).join('')}`;
-  };
-
-  /* ---------- Keys view (per-tenant usage) ---------- */
-  X.renderKeys = function (ku, w) {
-    if (!ku || ku.error) return `<div class="x-empty">${X.esc(ku ? ku.error : 'loading…')}</div>`;
-    const rows = (ku.tenants || []).slice().sort((a, b) => (b.cost_usd || 0) - (a.cost_usd || 0));
-    const total = rows.reduce((a, r) => a + (r.cost_usd || 0), 0) || 1;
-    return `<div class="x-toolbar"><b>${rows.length} tenants</b><span class="x-dim">${X.n(ku.rows)} requests in window</span><span class="x-dim">window</span>${['1h', '24h', '7d', '30d', 'all'].map(x => `<button class="${x === w ? 'on' : ''}" data-window="${x}">${x}</button>`).join('')}<span class="x-sp"></span><button class="x-primary" data-act="Issue a new key">+ New key</button></div>
-      <table class="x-table"><thead><tr><th>tenant</th><th>kind</th><th>state</th><th class="x-num">requests</th><th class="x-num">errors</th><th class="x-num">tokens</th><th class="x-num">cost</th><th>share</th><th>last used</th><th></th></tr></thead><tbody>
-      ${rows.map(r => `<tr><td><b>${X.esc(r.name || r.tenant)}</b> <span class="x-dim">${X.esc(r.tenant || '')}</span></td><td class="x-dim">${X.esc(r.tenant === 'local' ? 'loopback' : 'issued key')}</td><td><span class="x-pill ok">active</span></td>
-        <td class="x-num">${X.n(r.requests)}</td><td class="x-num">${X.n(r.errors)}</td><td class="x-num">${X.n((r.tokens_in || 0) + (r.tokens_out || 0))}</td><td class="x-num">${X.usd(r.cost_usd)}</td>
-        <td><span class="x-bar"><i style="width:${(r.cost_usd || 0) / total * 100}%"></i></span></td><td class="x-dim">${X.ago(r.last_ms)}</td>
-        <td class="x-acts"><button data-act="Suspend key">Suspend</button><button data-act="Rotate key">Rotate</button></td></tr>`).join('')}
-      </tbody></table><div class="x-dim" style="margin-top:8px">${X.esc((ku.health && ku.health.importing) ? 'importing history ' + ku.health.import_pct + '%' : '')}</div>`;
   };
 })();

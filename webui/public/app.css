@@ -110,7 +110,6 @@ ui-agent-inbox { display: block; }
   --x-good: color-mix(in srgb, var(--ui-st-done) 70%, var(--ui-text)); --x-warn: color-mix(in srgb, var(--ui-st-wait) 60%, var(--ui-text));
   --x-bad: var(--ui-st-fail-text, var(--ui-red)); --x-run: color-mix(in srgb, var(--ui-st-run) 70%, var(--ui-text)); --x-accent: var(--ui-text); }
 .x-panel { background: var(--ui-surface); border: 1px solid var(--ui-border); border-radius: 14px; margin-bottom: 14px; }
-#raw-body .x-raw { padding: 4px 0; }
 
 /* drawer docked beside the page: the page keeps what fits and drops the rest */
 main.docked .u-grid { grid-template-columns: 1fr; }

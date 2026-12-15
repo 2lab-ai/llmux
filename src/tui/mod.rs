@@ -894,9 +894,8 @@ fn modal_mouse(
     false
 }
 
-/// Content state of the raw viewer: the fetch is asynchronous (a backwards
-/// scan of a possibly-huge `raw-io.jsonl`, or an HTTP round-trip in attach
-/// mode), so the modal opens Loading and resolves to Ready/Failed.
+/// Local store lookups and remote HTTP requests run asynchronously, so the
+/// raw viewer opens Loading and resolves to Ready/Failed.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RawModalState {
     Loading,
@@ -3052,8 +3051,7 @@ impl App {
         };
         tokio::spawn(async move {
             let not_found = || {
-                "no raw-io record for this request (capture disabled, pruned, or the daemon \
-                 restarted since)"
+                "no raw-io record for this request (capture disabled, archived, or unknown id)"
                     .to_string()
             };
             let record = match source {
@@ -3720,7 +3718,6 @@ impl App {
                         A::GradientSpeed => format!("{:.2}", f.gradient_speed),
                         A::RoutingDefaultGroup => f.routing_default_group.clone(),
                         A::RoutingOnEmptyGroup => f.routing_on_empty_group.clone(),
-                        A::RawIoRetention => f.raw_io_retention_days.to_string(),
                         A::RawIoMaxBody => f.raw_io_max_body_bytes.to_string(),
                         A::Upstream => v.upstream.clone().unwrap_or_default(),
                         A::CodexUpstream => f.codex_upstream.clone(),
@@ -3755,7 +3752,7 @@ impl App {
             self.open_config_confirm(action, &req, view);
             self.config_pending = Some(req);
         } else {
-            self.send_settings(req, None, view);
+            self.send_settings(req, None);
         }
     }
 
@@ -3782,14 +3779,9 @@ impl App {
         action: ui::ConfigAction,
         view: Option<&DashboardView>,
     ) -> String {
-        let saved = self.config_saved.get(&action).cloned();
-        if action == ui::ConfigAction::RawIoRetention {
-            return saved
-                .and_then(|d| d.parse::<u64>().ok())
-                .or_else(|| view.map(|v| v.config_facts.raw_io_retention_days))
-                .map_or_else(|| "?".into(), retention_label);
-        }
-        saved
+        self.config_saved
+            .get(&action)
+            .cloned()
             .or_else(|| view.and_then(|v| ui::config_row_value(v, &self.chrome(), action)))
             .unwrap_or_else(|| "?".into())
     }
@@ -3841,39 +3833,19 @@ impl App {
                 let raw = self.field.take();
                 self.close_field();
                 self.mode = Mode::Normal;
-                match parse_config_input(action, raw.trim(), view) {
+                match parse_config_input(action, raw.trim()) {
                     Err(err) => self.set_status(StatusMsg::fail(format!("config: {err}"))),
                     Ok(req) => {
-                        // Blast-radius confirms: endpoint changes always; a
-                        // ceiling driven to 0 (locks scheduling out); a
-                        // retention decrease (deletes history).
-                        let needs = action.needs_confirm()
-                            || matches!(
-                                action,
-                                ui::ConfigAction::Ceiling7d | ui::ConfigAction::CeilingFbl
-                            ) && [req.seven_day_max, req.fable_weekly_max]
-                                .iter()
-                                .flatten()
-                                .any(|v| *v == 0.0)
-                            || action == ui::ConfigAction::RawIoRetention && {
-                                // Compare against the latest SAVED value when
-                                // one is pending — the boot value would
-                                // misjudge repeat edits in one session.
-                                let baseline = self
-                                    .config_saved
-                                    .get(&ui::ConfigAction::RawIoRetention)
-                                    .and_then(|v| v.parse::<u64>().ok())
-                                    .or_else(|| view.map(|v| v.config_facts.raw_io_retention_days));
-                                baseline.is_some_and(|base| {
-                                    req.raw_io_retention_days.is_some_and(|days| days < base)
-                                })
-                            };
-                        if needs {
+                        // A zero ceiling locks scheduling out for that window.
+                        if action.needs_confirm()
+                            || req.seven_day_max == Some(0.0)
+                            || req.fable_weekly_max == Some(0.0)
+                        {
                             self.open_config_confirm(action, &req, view);
                             self.config_pending = Some(req);
                             self.config_pending_value = Some(raw.trim().to_string());
                         } else {
-                            self.send_settings(req, Some((action, raw.trim().to_string())), view);
+                            self.send_settings(req, Some((action, raw.trim().to_string())));
                         }
                     }
                 }
@@ -3905,7 +3877,7 @@ impl App {
                 }
                 if let Some(req) = self.config_pending.take() {
                     let origin = self.config_pending_value.take().map(|v| (action, v));
-                    self.send_settings(req, origin, view);
+                    self.send_settings(req, origin);
                 }
             }
             GateAnswer::Cancel => {
@@ -3928,7 +3900,6 @@ impl App {
         &mut self,
         req: crate::proxy::server::SettingsRequest,
         origin: Option<(ui::ConfigAction, String)>,
-        _view: Option<&DashboardView>,
     ) {
         match &mut self.backend {
             Backend::Local(state) => match crate::proxy::server::apply_settings(state, &req) {
@@ -4141,18 +4112,9 @@ impl App {
         self.session_cursor = next.clamp(0, (len - 1) as i64) as usize;
     }
 
-    /// Open the Sessions overlay (`s`, issue #34): kick off a background read of
-    /// the persisted raw-io log from `$XDG_STATE_HOME/llmux/raw-io.jsonl`, fold it
-    /// into a confidence-labeled session timeline off the runtime, and open the
-    /// overlay immediately with a loading spinner. The read+parse+fold is blocking
-    /// IO/CPU over a multi-MB log, so running it inline inside the async event
-    /// loop froze the whole TUI ~10s — it now runs on the blocking pool and the
-    /// timeline arrives over `sessions_tx` as a stream of progressive partials
-    /// (`stream_sessions`), mirroring the remote-fetch pattern. Each partial
-    /// replaces `sessions`, so the table fills in as the file is read rather than
-    /// appearing all-at-once at the end. A missing/unreadable file delivers a
-    /// single empty, done partial (the overlay then shows the empty hint). The
-    /// snapshot is point-in-time — re-opening re-reads the file from scratch.
+    /// Open Sessions immediately. [`stream_sessions`] folds the store on the
+    /// blocking pool so large histories never stall the event loop. Partials
+    /// replace the timeline as they arrive; reopening starts a fresh snapshot.
     fn open_sessions(&mut self) {
         self.overlay = Overlay::Sessions;
         self.session_cursor = 0;
@@ -7083,13 +7045,6 @@ fn apply_event(
     }
 }
 
-/// Read the persisted raw-io log and fold it into a session timeline (issue #34).
-///
-/// The path is resolved exactly like the daemon's capture path
-/// (`$XDG_STATE_HOME/llmux/raw-io.jsonl`). A missing/unreadable file, or no state
-/// dir, yields an empty timeline — best-effort, never panics. Unparseable lines
-/// are skipped (the same tolerance `raw_io::prune` applies on rewrite). Only the
-/// metadata each record carries is folded; no prompt content is retained.
 /// UI-5 infinite-scroll knobs: how many FOLDED render rows past the current
 /// scroll depth [`App::grow_history_take`] targets, how many raw entries it
 /// appends per fold-recheck step, how many such steps ONE state transition
@@ -7359,15 +7314,6 @@ fn settings_status(applied: &[&str], restart: &[&str]) -> StatusMsg {
     }
 }
 
-/// Raw-io retention in days as the confirm gate says it.
-fn retention_label(days: u64) -> String {
-    if days == 0 {
-        "keep forever".into()
-    } else {
-        format!("{days}d")
-    }
-}
-
 /// The confirm gate's question for a blast-radius config change: the
 /// setting, its current value `old` → the new one, and what applying it
 /// does — on two lines, so the card keeps the consequence in view.
@@ -7429,13 +7375,6 @@ fn confirm_prompt(
             format!("Set fbl ceiling: {old} → {}?", pct(req.fable_weekly_max)),
             "A 0% ceiling locks that window's scheduling.".to_string(),
         ),
-        A::RawIoRetention => (
-            format!(
-                "Reduce raw-io retention: {old} → {}?",
-                retention_label(req.raw_io_retention_days.unwrap_or_default())
-            ),
-            "Older history will be pruned.".to_string(),
-        ),
         _ => ("Apply this change?".to_string(), String::new()),
     };
     if effect.is_empty() {
@@ -7450,7 +7389,6 @@ fn confirm_prompt(
 fn parse_config_input(
     action: ui::ConfigAction,
     raw: &str,
-    _view: Option<&DashboardView>,
 ) -> Result<crate::proxy::server::SettingsRequest, String> {
     use crate::proxy::server::SettingsRequest;
     use ui::ConfigAction as A;
@@ -7474,9 +7412,6 @@ fn parse_config_input(
         }
         A::RoutingDefaultGroup => req.routing_default_group = Some(raw.to_string()),
         A::RoutingOnEmptyGroup => req.routing_on_empty_group = Some(raw.to_string()),
-        A::RawIoRetention => {
-            req.raw_io_retention_days = Some(raw.parse().map_err(|_| format!("not days: {raw:?}"))?)
-        }
         A::RawIoMaxBody => {
             req.raw_io_max_body_bytes =
                 Some(raw.parse().map_err(|_| format!("not bytes: {raw:?}"))?)
@@ -8808,16 +8743,14 @@ mod tests {
             remote.base_url = base;
         }
         app.quota_display_override = Some(crate::config::QuotaDisplay::Used);
-        app.config_saved.insert(
-            ui::ConfigAction::RawIoRetention,
-            "stale-from-last-time".into(),
-        );
+        app.config_saved
+            .insert(ui::ConfigAction::RawIoMaxBody, "4096".into());
         let req = crate::proxy::server::SettingsRequest {
-            quota_display: Some("amount".into()),
-            raw_io_retention_days: Some(7),
+            quota_display: Some("remaining".into()),
+            raw_io_max_body_bytes: Some(1024),
             ..Default::default()
         };
-        let origin = Some((ui::ConfigAction::RawIoRetention, "7".into()));
+        let origin = Some((ui::ConfigAction::RawIoMaxBody, "1024".into()));
         app.perform_remote_settings(req, origin).await;
         let status = app
             .status
@@ -8834,7 +8767,7 @@ mod tests {
     async fn attach_settings_success_ack_applies_local_state() {
         let (app, status) = attach_settings_round_trip(
             "200 OK",
-            r#"{"ok":true,"applied":["quota_display"],"restart_required":["raw_io_retention_days"],"email_anonymous":false}"#,
+            r#"{"ok":true,"applied":["quota_display"],"restart_required":["raw_io_max_body_bytes"],"email_anonymous":false}"#,
         )
         .await;
         assert!(
@@ -8842,8 +8775,8 @@ mod tests {
             "verified ack clears the local quota override"
         );
         assert_eq!(
-            app.config_saved.get(&ui::ConfigAction::RawIoRetention),
-            Some(&"7".to_string()),
+            app.config_saved.get(&ui::ConfigAction::RawIoMaxBody),
+            Some(&"1024".to_string()),
             "restart-required origin is noted for the config tab"
         );
         assert!(
@@ -8864,8 +8797,8 @@ mod tests {
         .await;
         assert!(app.quota_display_override.is_some(), "override untouched");
         assert_eq!(
-            app.config_saved.get(&ui::ConfigAction::RawIoRetention),
-            Some(&"stale-from-last-time".to_string()),
+            app.config_saved.get(&ui::ConfigAction::RawIoMaxBody),
+            Some(&"4096".to_string()),
             "pending-restart note untouched"
         );
         assert!(status.text.contains("ok=false"), "status: {status:?}");
@@ -8879,8 +8812,8 @@ mod tests {
         let (app, status) = attach_settings_round_trip("200 OK", "{}").await;
         assert!(app.quota_display_override.is_some(), "override untouched");
         assert_eq!(
-            app.config_saved.get(&ui::ConfigAction::RawIoRetention),
-            Some(&"stale-from-last-time".to_string()),
+            app.config_saved.get(&ui::ConfigAction::RawIoMaxBody),
+            Some(&"4096".to_string()),
             "pending-restart note untouched"
         );
         assert!(
@@ -8898,8 +8831,8 @@ mod tests {
                 attach_settings_round_trip(status_line, r#"{"error":"nope"}"#).await;
             assert!(app.quota_display_override.is_some(), "override untouched");
             assert_eq!(
-                app.config_saved.get(&ui::ConfigAction::RawIoRetention),
-                Some(&"stale-from-last-time".to_string()),
+                app.config_saved.get(&ui::ConfigAction::RawIoMaxBody),
+                Some(&"4096".to_string()),
                 "pending-restart note untouched"
             );
             assert!(

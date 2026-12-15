@@ -76,12 +76,8 @@ pub struct Config {
     /// config written before this field loads with an empty map.
     #[serde(default)]
     pub pricing: HashMap<String, ModelPrice>,
-    /// Raw input/output payload capture (Feature B). When `enabled` (the
-    /// default), the proxy appends one JSON line per request — the raw request
-    /// and response bodies — to `$XDG_STATE_HOME/llmux/raw-io.jsonl`, pruned to
-    /// `retention_days`. Best-effort: capture never affects the request path.
-    /// See [`RawIoConfig`]. Additive: a config written before this field loads
-    /// with the defaults (capture on, 90-day retention).
+    /// Best-effort request/response capture in the day-partitioned store.
+    /// Enabled by default; older days are archived, not deleted.
     #[serde(default)]
     pub raw_io: RawIoConfig,
     /// Render account emails masked on DISPLAY surfaces (the TUI and
@@ -582,8 +578,7 @@ impl Default for Config {
 /// best-effort — it never blocks, mutates, or slows the bytes forwarded to the
 /// client, and every IO/serialization error is swallowed (see
 /// [`crate::proxy::raw_io`]). All fields are additive (`#[serde(default)]`), so
-/// a config written before this section existed loads with capture ON and a
-/// 90-day window.
+/// a config written before this section existed loads with capture ON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawIoConfig {
     /// Master switch. When `true` (the default), each request appends one
@@ -1785,7 +1780,6 @@ fn default_idle_probe_stale_after_secs() -> u64 {
     900
 }
 
-/// Default raw-io retention window: 90 days (per Feature B).
 fn default_raw_io_retention_days() -> u64 {
     0
 }

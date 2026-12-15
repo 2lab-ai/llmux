@@ -326,7 +326,7 @@ pub fn fold_session_rows(rows: &[SessionRow]) -> Vec<Session> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy::raw_io::{RawIoRecord, RECORD_VERSION, RESPONSE_CAP_BYTES};
+    use crate::proxy::raw_io::{RawIoRecord, RECORD_VERSION};
 
     /// Build a synthetic raw-io record. `user_id == None` means the request body
     /// carries no `metadata.user_id` (the ~1% the capture found).
@@ -527,7 +527,5 @@ mod tests {
         assert_eq!(sessions[0].requests, 1);
         assert_eq!(sessions[0].tokens_in, 0);
         assert_eq!(sessions[0].tokens_out, 0);
-        // Cap constant is in scope (silences unused-import on the test module).
-        let _ = RESPONSE_CAP_BYTES;
     }
 }

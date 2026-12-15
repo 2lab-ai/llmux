@@ -488,14 +488,10 @@ pub struct AppState {
     /// driven request never touches the user's real log — same pattern as
     /// `config_path`.
     pub activity_log_path: Option<PathBuf>,
-    /// Where raw request/response payloads are appended (Feature B) + pruned to
-    /// `config.raw_io.retention_days` on startup. DISTINCT from
-    /// [`Self::activity_log_path`] (which holds per-request metadata): this holds
-    /// the actual payload bytes. `None` disables capture (unit tests; or no
-    /// resolvable state dir). Defaults in [`Self::new`] to the state-dir
-    /// `raw-io.jsonl`; e2e/integration callers override it to a tempdir so a
-    /// driven request never touches the user's real log — same pattern as
-    /// `activity_log_path`.
+    /// Legacy `raw-io.jsonl` path anchoring the day-partitioned payload store
+    /// (distinct from [`Self::activity_log_path`], which holds metadata only).
+    /// `None` disables capture. Tests override the state-dir default with a
+    /// temporary path to keep requests out of the user's store.
     pub raw_io_path: Option<PathBuf>,
     /// Activity feed emit side. The proxy / poller / refresher `try_send` and
     /// drop on full — best-effort observability, never backpressure (see
@@ -1985,10 +1981,8 @@ pub async fn serve(
 
     // Post-readiness background hydration ("serve first, hydrate later"): the
     // listener is bound and `/llmux/status` + proxy traffic are already being
-    // served — only NOW resume the persisted history. Both tasks are
-    // best-effort file work on the blocking pool; neither can fail or delay
-    // startup, and both are crash-safe mid-flight (hydration only reads;
-    // prune renames atomically at the very end).
+    // served. Resume persisted history on the blocking pool so file work
+    // cannot delay startup.
     //
     // 1. Activity history (req-persist A/C): replay `activity.jsonl` up to the
     //    pre-bind cut into a fresh log, then merge it BEHIND live traffic
@@ -2237,9 +2231,8 @@ pub async fn serve(
         refresh_task.abort();
     }
     // Blocking-pool tasks cannot be interrupted once running; `abort` here only
-    // cancels them if they have not started. Both are safe to leave finishing
-    // (read-only hydration; atomic-rename prune) — the runtime waits for them
-    // on shutdown.
+    // cancels them if they have not started. The runtime waits for running
+    // tasks on shutdown.
     hydrate_task.abort();
     if let Some(usage_import_task) = usage_import_task {
         usage_import_task.abort();
@@ -3661,9 +3654,8 @@ struct RawIoQuery {
 
 /// `GET /llmux/raw-io?id=&at_ms=` — the raw request/response record for one
 /// activity entry (TUI UI-7 raw viewer; the attach client has no local file).
-/// Sits behind the same proxy-api-key gate as every route. 404 when capture is
-/// disabled, the record was pruned, or the id+timestamp pair matches nothing.
-/// The backwards scan runs on a blocking thread — the log can be tens of GB.
+/// A disabled capture or missing record returns 404; an archived day returns
+/// 404 with restore instructions. The legacy file scan runs off the runtime.
 async fn raw_io_endpoint(State(state): State<AppState>, Query(q): Query<RawIoQuery>) -> Response {
     use crate::proxy::raw_store::Lookup;
     let path = state
@@ -4008,15 +4000,9 @@ async fn models_endpoint(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
-/// Partial update for `POST /llmux/settings` — daemon-wide display settings.
-/// Every field is optional; an omitted field keeps its current value (same
-/// contract as `POST /llmux/codex`), so the endpoint stays additive as more
-/// settings join it.
-/// `POST /llmux/settings` body: every field optional — only the fields
-/// present are validated + applied. Live fields flip a [`SettingsLive`]
-/// holder after the persist; restart-only fields persist read-merge-write
-/// and are reported back under `restart_required`. Config-editor v1
-/// (trinity contract C6).
+/// `POST /llmux/settings` partial update. Omitted fields are unchanged.
+/// Live fields flip a [`SettingsLive`] holder after persistence; restart-only
+/// fields are reported under `restart_required`.
 #[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
 pub struct SettingsRequest {
     /// Mask account emails on display surfaces (TUI render layer; islands
@@ -4034,8 +4020,9 @@ pub struct SettingsRequest {
     pub fable_weekly_max: Option<f64>,
     /// Scheduler usage evidence max age, seconds in `[5, 3600]`.
     pub usage_max_age_secs: Option<u64>,
-    // ---- persisted-only (effective on next daemon start) ----
+    /// Recognize legacy writes so they fail explicitly instead of being ignored.
     pub raw_io_retention_days: Option<u64>,
+    // ---- persisted-only (effective on next daemon start) ----
     pub raw_io_max_body_bytes: Option<u64>,
     /// A [`crate::routing::BackendGroup`] label: `"claude"` | `"codex"` |
     /// `"grok"` | `"openrouter"` | `"gemini"`.
@@ -4164,89 +4151,63 @@ pub fn apply_settings(
     // runtime from disk (review MUST-FIX 4).
     // Held through the live flips below: persist and publish as one step.
     let _config_write = crate::config::write_lock();
-    if state.config_path.is_none() {
-        return Err("config write failed: no config path — persistence unavailable".into());
-    }
     if let Some(path) = &state.config_path {
-        let req_clone = SettingsRequest {
-            email_anonymous: req.email_anonymous,
-            tui_effects: req.tui_effects,
-            show_fable_weekly: req.show_fable_weekly,
-            quota_display: req.quota_display.clone(),
-            routing_enabled: req.routing_enabled,
-            raw_io_enabled: req.raw_io_enabled,
-            seven_day_max: req.seven_day_max,
-            fable_weekly_max: req.fable_weekly_max,
-            usage_max_age_secs: req.usage_max_age_secs,
-            raw_io_retention_days: req.raw_io_retention_days,
-            raw_io_max_body_bytes: req.raw_io_max_body_bytes,
-            routing_default_group: req.routing_default_group.clone(),
-            routing_on_empty_group: req.routing_on_empty_group.clone(),
-            tui_gradient_speed: req.tui_gradient_speed,
-            upstream: req.upstream.clone(),
-            codex_upstream: req.codex_upstream.clone(),
-            proxy_port: req.proxy_port,
-            proxy_max_request_bytes: req.proxy_max_request_bytes,
-        };
-        let quota_for_write = quota;
-        crate::config::update_path(path, move |c| {
-            let r = &req_clone;
-            if let Some(v) = r.email_anonymous {
+        crate::config::update_path(path, |c| {
+            if let Some(v) = req.email_anonymous {
                 c.email_anonymous = v;
             }
-            if let Some(v) = r.tui_effects {
+            if let Some(v) = req.tui_effects {
                 c.tui_effects = v;
             }
-            if let Some(v) = r.show_fable_weekly {
+            if let Some(v) = req.show_fable_weekly {
                 c.show_fable_weekly = v;
             }
-            if let Some(q) = quota_for_write {
+            if let Some(q) = quota {
                 c.quota_display = q;
             }
-            if let Some(v) = r.routing_enabled {
+            if let Some(v) = req.routing_enabled {
                 c.routing.enabled = v;
             }
-            if let Some(v) = r.raw_io_enabled {
+            if let Some(v) = req.raw_io_enabled {
                 c.raw_io.enabled = v;
             }
-            if let Some(v) = r.seven_day_max {
+            if let Some(v) = req.seven_day_max {
                 c.scheduler.seven_day_max = v;
             }
-            if let Some(v) = r.fable_weekly_max {
+            if let Some(v) = req.fable_weekly_max {
                 c.scheduler.fable_weekly_max = v;
             }
-            if let Some(v) = r.usage_max_age_secs {
+            if let Some(v) = req.usage_max_age_secs {
                 c.scheduler.usage_max_age_secs = v;
             }
-            if let Some(v) = r.raw_io_retention_days {
-                c.raw_io.retention_days = v;
-            }
-            if let Some(v) = r.raw_io_max_body_bytes {
+            if let Some(v) = req.raw_io_max_body_bytes {
                 c.raw_io.max_body_bytes = usize::try_from(v).unwrap_or(usize::MAX);
             }
-            if let Some(v) = &r.routing_default_group {
+            if let Some(v) = &req.routing_default_group {
                 c.routing.default_group = v.clone();
             }
-            if let Some(v) = &r.routing_on_empty_group {
+            if let Some(v) = &req.routing_on_empty_group {
                 c.routing.on_empty_group = v.clone();
             }
-            if let Some(v) = r.tui_gradient_speed {
+            if let Some(v) = req.tui_gradient_speed {
                 c.tui_gradient.speed = v;
             }
-            if let Some(v) = &r.upstream {
+            if let Some(v) = &req.upstream {
                 c.upstream = v.clone();
             }
-            if let Some(v) = &r.codex_upstream {
+            if let Some(v) = &req.codex_upstream {
                 c.codex.upstream = v.clone();
             }
-            if let Some(v) = r.proxy_port {
+            if let Some(v) = req.proxy_port {
                 c.proxy.port = v;
             }
-            if let Some(v) = r.proxy_max_request_bytes {
+            if let Some(v) = req.proxy_max_request_bytes {
                 c.proxy.max_request_bytes = usize::try_from(v).unwrap_or(usize::MAX);
             }
         })
         .map_err(|err| format!("config write failed: {err}"))?;
+    } else {
+        return Err("config write failed: no config path — persistence unavailable".into());
     }
 
     // ---- flip live holders (only after the persist succeeded). ----
@@ -4294,7 +4255,6 @@ pub fn apply_settings(
     }
     // Persisted-only fields: the running daemon keeps its boot value.
     for (name, present) in [
-        ("raw_io_retention_days", req.raw_io_retention_days.is_some()),
         ("raw_io_max_body_bytes", req.raw_io_max_body_bytes.is_some()),
         ("routing_default_group", req.routing_default_group.is_some()),
         (
@@ -4320,15 +4280,8 @@ pub fn apply_settings(
     Ok((applied, restart))
 }
 
-/// `POST /llmux/settings` `{"email_anonymous":true|false}` — flip the
-/// email-anonymous display setting remotely (SSOT E3). Same loopback /
-/// proxy-api-key gate as every route (it sits on the shared `.route(...)`
-/// chain behind `client_auth`). Persist-then-apply: the value is written
-/// read-merge-write via [`crate::config::update_path`] FIRST (so a failed
-/// write never leaves live state diverged from disk), then swapped into the
-/// live [`AppState::email_anonymous`] atomic so status/dashboard/TUI reflect
-/// it with no restart. The response echoes the effective value; an empty body
-/// `{}` is a read-back no-op.
+/// Validate the whole patch before persisting and publishing it. The ack
+/// echoes the live email masking flag even on a `{}` read-back.
 async fn settings_endpoint(
     State(state): State<AppState>,
     body: axum::extract::Json<SettingsRequest>,
@@ -7672,6 +7625,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_rejects_raw_io_retention_before_applying_any_fields() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let state = endpoint_state(&path, vec![]);
+        let before = std::fs::read(&path).expect("seed config");
+
+        for days in [0, 7] {
+            let req = serde_json::from_value(serde_json::json!({
+                "raw_io_retention_days": days,
+                "email_anonymous": true,
+                "raw_io_max_body_bytes": 1024
+            }))
+            .expect("legacy settings request");
+            let response = settings_endpoint(State(state.clone()), axum::extract::Json(req)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = response_json(response).await;
+            assert!(body["error"]["message"]
+                .as_str()
+                .expect("rejection reason")
+                .contains("raw_io_retention_days: removed"));
+            assert!(!state.email_anonymous.load(Ordering::Relaxed));
+            assert_eq!(std::fs::read(&path).expect("unchanged config"), before);
+        }
+    }
+
+    #[tokio::test]
     async fn apply_settings_validates_flips_live_and_reports_restart() {
         let dir = TempDir::new();
         let path = dir.path().join("llmux.json");
@@ -7697,11 +7676,6 @@ mod tests {
             },
             SettingsRequest {
                 upstream: Some("ftp://nope".into()),
-                ..Default::default()
-            },
-            // Retention is gone: llmux never deletes raw-io.
-            SettingsRequest {
-                raw_io_retention_days: Some(7),
                 ..Default::default()
             },
         ] {
