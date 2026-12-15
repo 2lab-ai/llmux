@@ -1120,6 +1120,7 @@ mod tests {
                 excerpt: None,
                 tenant: None,
                 client_name: None,
+                price: None,
                 sub_usage: Vec::new(),
                 price_class: crate::pricing::PriceClass::STANDARD,
             },

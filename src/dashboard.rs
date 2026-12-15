@@ -48,6 +48,7 @@ pub const RPM_WINDOW: Duration = Duration::from_secs(5 * 60);
 pub struct DashboardHub {
     inner: Mutex<HubState>,
     pub account_history: crate::account_history::AccountHistory,
+    pricing_overrides: HashMap<String, crate::pricing::ModelPrice>,
 }
 
 struct HubState {
@@ -106,11 +107,21 @@ impl Default for DashboardHub {
                 last_served: HashMap::new(),
             }),
             account_history: crate::account_history::AccountHistory::default(),
+            pricing_overrides: HashMap::new(),
         }
     }
 }
 
 impl DashboardHub {
+    pub(crate) fn with_pricing_overrides(
+        prices: &HashMap<String, crate::pricing::ModelPrice>,
+    ) -> Self {
+        Self {
+            pricing_overrides: prices.clone(),
+            ..Self::default()
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HubState> {
         self.inner
             .lock()
@@ -239,14 +250,18 @@ impl DashboardHub {
     /// Fold one proxy/scheduler event: last-switch + poller-health pane
     /// state, then the activity log itself. A finished request's price class
     /// is resolved here first ([`crate::pricing::classify_finished`]).
-    pub fn apply_event(&self, mut event: ActivityEvent, now: SystemTime) {
-        crate::pricing::classify_finished(&mut event, now);
-        self.apply_classified(event, now);
+    pub fn apply_event(&self, event: ActivityEvent, now: SystemTime) {
+        fold_event(self, event, now, false);
     }
 
     /// [`Self::apply_event`] for an event whose price class is already
     /// resolved at `now` (the fold resolves it once, before its trace line).
-    fn apply_classified(&self, event: ActivityEvent, now: SystemTime) {
+    fn apply_classified(
+        &self,
+        event: ActivityEvent,
+        now: SystemTime,
+        quote: crate::pricing::RequestPrice,
+    ) {
         let mut state = self.lock();
         match &event {
             ActivityEvent::AccountSwitched { from, to, reason } => {
@@ -317,9 +332,9 @@ impl DashboardHub {
         // is `None` until the daemon armed persistence in `load_from_state_dir`,
         // so this is a no-op in unit tests. Best-effort — a persistence failure
         // must never break the fold (and a non-finished event is a no-op inside
-        // `persist_request`).
-        if let Some(path) = state.persist_path.clone() {
-            crate::tui::activity::persist_request(Some(&path), &event, now);
+        // `persist_priced_request`).
+        if let Some(path) = state.persist_path.as_deref() {
+            crate::tui::activity::persist_priced_request(path, &event, now, quote);
         }
         // Durable keys metering (keys-history K-3/K-4). `record` is a queue
         // push handled by the store's own writer thread — NO disk IO here, so
@@ -399,7 +414,7 @@ pub(crate) struct HubView {
     /// Per-TENANT aggregates (multi-tenant #22), keyed by attribution id
     /// (`k-…` / `legacy` / `local` / `unknown`): counts + per-model token
     /// sums + first/last-seen span. Priced into the doc at build time.
-    pub tenant_stats: std::collections::BTreeMap<String, super::tui::activity::TenantStats>,
+    pub tenant_stats: std::collections::BTreeMap<String, super::tui::activity::Attribution>,
     /// Windowed heatmap rows per window (issue #23): one `(window, rows)` pair
     /// per [`StatsWindow`], each already sorted by total tokens desc.
     pub windowed: Vec<(StatsWindow, Vec<WindowedRow>)>,
@@ -458,10 +473,28 @@ pub async fn fold(
 /// logged cost is the cost the request is recorded and aggregated at.
 fn fold_event(hub: &DashboardHub, mut event: ActivityEvent, now: SystemTime, trace_events: bool) {
     crate::pricing::classify_finished(&mut event, now);
+    let quote = match &event {
+        ActivityEvent::RequestFinished {
+            group,
+            model,
+            tokens,
+            price_class,
+            sub_usage,
+            ..
+        } => activity_price(
+            group.as_deref(),
+            model.as_deref(),
+            tokens.as_ref(),
+            *price_class,
+            sub_usage,
+            &hub.pricing_overrides,
+        ),
+        _ => Default::default(),
+    };
     if trace_events {
-        trace_event(&event);
+        trace_event(&event, quote);
     }
-    hub.apply_classified(event, now);
+    hub.apply_classified(event, now, quote);
 }
 
 /// Resolve a tenant attribution id to its display name: the key's name for
@@ -478,9 +511,25 @@ fn resolve_client_name(tenant: Option<&String>, keys: &[KeyRowDoc]) -> Option<St
     })
 }
 
+fn activity_price(
+    group: Option<&str>,
+    model: Option<&str>,
+    tokens: Option<&TokenCounts>,
+    class: crate::pricing::PriceClass,
+    sub_usage: &[crate::tui::SubUsage],
+    prices: &HashMap<String, crate::pricing::ModelPrice>,
+) -> crate::pricing::RequestPrice {
+    match (group, model, tokens) {
+        (Some(g), Some(m), Some(t)) => {
+            crate::pricing::request_price(g, m, class, t, sub_usage, prices)
+        }
+        _ => Default::default(),
+    }
+}
+
 /// Render one activity event as a tracing log line (daemon mode parity with
 /// the old non-TTY event drain).
-fn trace_event(event: &ActivityEvent) {
+fn trace_event(event: &ActivityEvent, quote: crate::pricing::RequestPrice) {
     match event {
         ActivityEvent::RequestStarted {
             id,
@@ -541,24 +590,8 @@ fn trace_event(event: &ActivityEvent) {
             aborted: _,
             tenant,
             sub_usage,
-            price_class,
+            price_class: _,
         } => {
-            // API-equivalent USD cost for this request (Feature D), its
-            // sub-usages included at their own models' rates (#278). The fold
-            // task has no config handle, so the log line uses the built-in
-            // default rate table (empty overrides). 0.0 unless group, model,
-            // and token usage are all known.
-            let cost = match (group, model, tokens) {
-                (Some(g), Some(m), Some(t)) => crate::pricing::request_cost_usd(
-                    g,
-                    m,
-                    *price_class,
-                    t,
-                    sub_usage,
-                    &std::collections::HashMap::new(),
-                ),
-                _ => 0.0,
-            };
             tracing::info!(
                 id, %method, %path, ?endpoint,
                 account = account.as_deref().unwrap_or("-"),
@@ -569,7 +602,8 @@ fn trace_event(event: &ActivityEvent) {
                     .map(TokenCounts::total)
                     .unwrap_or(0)
                     .saturating_add(crate::tui::SubUsage::total(sub_usage)),
-                cost = format!("{cost:.4}"),
+                cost = format!("{:.4}", quote.usd),
+                priced = quote.priced,
                 group = group.as_deref().unwrap_or("-"),
                 model = model.as_deref().unwrap_or("-"),
                 effort = effort.as_deref().unwrap_or("-"),
@@ -1430,6 +1464,9 @@ pub struct ModelUsageDoc {
     /// may recompute from the row's tokens as a fallback).
     #[serde(default)]
     pub cost_usd: f64,
+    /// None on older daemons; true includes explicit zero rates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priced: Option<bool>,
     /// The part of `cost_usd` booked from SUB-USAGES (#278: advisor /
     /// compaction / billed fallback attempt that requests of any model ran
     /// on this one) — tokens with no request of this row, so a per-request
@@ -1473,14 +1510,9 @@ pub struct ClientUsageDoc {
     pub tokens_in: u64,
     pub tokens_out: u64,
     /// API-equivalent USD cost attributed to this client (issue #62 S1).
-    /// Wire-ready additive field: the hub's per-client tracking keeps only
-    /// request/token totals today (no per-model attribution to price
-    /// against), so the daemon emits `0.0` until that tracking exists.
     #[serde(default)]
     pub cost_usd: f64,
     /// Epoch ms of this client's most recent request (issue #62 S1).
-    /// Wire-ready additive field: the hub does not track per-client
-    /// last-seen today, so the daemon emits `0` until it does.
     #[serde(default)]
     pub last_seen_ms: u64,
 }
@@ -1673,12 +1705,14 @@ pub enum CompletedDoc {
         status: u16,
         duration_ms: u64,
         tokens: Option<TokensDoc>,
-        /// API-equivalent USD cost (Feature D) for this single request, from
-        /// its `(group, model)` + `tokens` via [`crate::pricing::cost_usd`].
-        /// `0.0` when group/model/tokens are not all known, or the model is
-        /// unknown/zero-rate. Additive: absent in pre-Feature-D docs → `0.0`.
+        /// API-equivalent USD for this request, including sub-usages. When
+        /// `priced` is false only the known subtotal is available. Older
+        /// documents may have neither field.
         #[serde(default)]
         cost_usd: f64,
+        /// Whether all components have rates. Absent from older documents.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priced: Option<bool>,
         /// Backend group / served model / reasoning effort (additive: absent
         /// in docs written before these fields existed).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2003,8 +2037,7 @@ fn model_usage_docs(
             &m.token_counts(),
             &mut price_classes,
             pricing_overrides,
-        )
-        .unwrap_or(0.0);
+        );
         ModelUsageDoc {
             group: m.group.clone(),
             model: m.model.clone(),
@@ -2020,7 +2053,8 @@ fn model_usage_docs(
             price_classes,
             last_used_ms: epoch_ms(m.last_used),
             in_flight: 0,
-            cost_usd,
+            priced: Some(cost_usd.is_some()),
+            cost_usd: cost_usd.unwrap_or_default(),
             accounts: m
                 .accounts
                 .iter()
@@ -2098,6 +2132,7 @@ fn model_usage_docs(
             // No completed request yet → no accumulated tokens to price.
             // The per-request cost lands on the row once the request finishes.
             cost_usd: 0.0,
+            priced: Some(true),
             sub_cost_usd: 0.0,
         });
     }
@@ -2324,51 +2359,49 @@ pub(crate) fn dashboard_doc(
                     client_name: _,
                     sub_usage,
                     price_class,
-                } => CompletedDoc::Request {
-                    id: *id,
-                    at_ms: epoch_ms(entry.at),
-                    method: method.clone(),
-                    path: path.clone(),
-                    endpoint: *endpoint,
-                    account: account.clone(),
-                    status: *status,
-                    duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
-                    tokens: tokens.as_ref().map(TokensDoc::from),
-                    // Per-request API-equivalent cost: 0.0 unless group, model,
-                    // and the upstream token usage are ALL known (Feature D).
-                    // Includes the request's sub-usages at their own models'
-                    // rates (#278), so these add up to the model rows.
-                    cost_usd: match (group, model, tokens) {
-                        (Some(g), Some(m), Some(t)) => crate::pricing::request_cost_usd(
-                            g,
-                            m,
-                            *price_class,
-                            t,
-                            sub_usage,
-                            &meta.pricing_overrides,
-                        ),
-                        _ => 0.0,
-                    },
-                    group: group.clone(),
-                    model: model.clone(),
-                    context_model: context_model.clone(),
-                    effort: effort.clone(),
-                    fast: *fast,
-                    ttfb_ms: *ttfb_ms,
-                    ttft_ms: *ttft_ms,
-                    gen_ms: *gen_ms,
-                    aborted: *aborted,
-                    user_id: user_id.clone(),
-                    msg_kind: kind.clone(),
-                    excerpt: excerpt.clone(),
-                    tenant: tenant.clone(),
-                    // Per-row client name (activity Name column) — the same
-                    // join as `tenant_usage` below and as the in-flight rows
-                    // above.
-                    client_name: resolve_client_name(tenant.as_ref(), &meta.client_keys),
-                    sub_usage: sub_usage.clone(),
-                    price_class: *price_class,
-                },
+                    price: _,
+                } => {
+                    let quote = activity_price(
+                        group.as_deref(),
+                        model.as_deref(),
+                        tokens.as_ref(),
+                        *price_class,
+                        sub_usage,
+                        &meta.pricing_overrides,
+                    );
+                    CompletedDoc::Request {
+                        id: *id,
+                        at_ms: epoch_ms(entry.at),
+                        method: method.clone(),
+                        path: path.clone(),
+                        endpoint: *endpoint,
+                        account: account.clone(),
+                        status: *status,
+                        duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+                        tokens: tokens.as_ref().map(TokensDoc::from),
+                        cost_usd: quote.usd,
+                        priced: Some(quote.priced),
+                        group: group.clone(),
+                        model: model.clone(),
+                        context_model: context_model.clone(),
+                        effort: effort.clone(),
+                        fast: *fast,
+                        ttfb_ms: *ttfb_ms,
+                        ttft_ms: *ttft_ms,
+                        gen_ms: *gen_ms,
+                        aborted: *aborted,
+                        user_id: user_id.clone(),
+                        msg_kind: kind.clone(),
+                        excerpt: excerpt.clone(),
+                        tenant: tenant.clone(),
+                        // Per-row client name (activity Name column) — the same
+                        // join as `tenant_usage` below and as the in-flight rows
+                        // above.
+                        client_name: resolve_client_name(tenant.as_ref(), &meta.client_keys),
+                        sub_usage: sub_usage.clone(),
+                        price_class: *price_class,
+                    }
+                }
                 CompletedBody::Note { text, error } => CompletedDoc::Note {
                     at_ms: epoch_ms(entry.at),
                     text: text.clone(),
@@ -2408,23 +2441,36 @@ pub(crate) fn dashboard_doc(
         })
         .collect();
 
-    // Per-client attribution rows (issue #32): already sorted (requests desc)
-    // by the activity log; a direct projection to the wire type.
-    let client_usage: Vec<ClientUsageDoc> = hub
+    // Price clients from the same per-model counters as tenants. Using the
+    // completed ring here would discard older requests after it rotates.
+    let client_usage = hub
         .client_usage
         .iter()
-        .map(|c| ClientUsageDoc {
-            client: c.client.clone(),
-            requests: c.requests,
-            ok: c.ok,
-            errors: c.errors,
-            tokens_in: c.tokens_in,
-            tokens_out: c.tokens_out,
-            // Wire-ready (issue #62 S1): the hub tracks per-client totals
-            // only — no per-model attribution to price, no last-seen stamp.
-            // Emit the serde defaults until that tracking exists.
-            cost_usd: 0.0,
-            last_seen_ms: 0,
+        .map(|c| {
+            let totals = &c.stats.totals;
+            ClientUsageDoc {
+                client: c.client.clone(),
+                requests: totals.requests,
+                ok: totals.ok,
+                errors: totals.errors,
+                tokens_in: totals.tokens_in,
+                tokens_out: totals.tokens_out,
+                cost_usd: c
+                    .stats
+                    .models
+                    .iter()
+                    .map(|((g, m), cell)| {
+                        crate::pricing::aggregate_cost_usd(
+                            g,
+                            m,
+                            &cell.token_counts(),
+                            &cell.classes,
+                            &meta.pricing_overrides,
+                        )
+                    })
+                    .sum(),
+                last_seen_ms: c.stats.last_ms,
+            }
         })
         .collect();
 
@@ -4809,11 +4855,28 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let subscriber = tracing_subscriber::registry().with(crate::logging::ChannelLayer::new(tx));
         tracing::subscriber::with_default(subscriber, || {
-            fold_event(&hub, event, now(), true);
+            fold_event(&hub, event.clone(), now(), true);
+            let custom = crate::pricing::ModelPrice {
+                input: 7.0,
+                ..crate::pricing::ModelPrice::zero()
+            };
+            let overrides = HashMap::from([("gpt-6.1-sol".to_owned(), custom)]);
+            let custom_hub = DashboardHub::with_pricing_overrides(&overrides);
+            let path = hydrate_tmp("overridden-price");
+            custom_hub.arm_persistence(Some(path.clone()));
+            fold_event(&custom_hub, event, now(), true);
+            let line = std::fs::read_to_string(&path).unwrap();
+            let stored: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(stored["priced"], true);
+            assert_eq!(stored["cost_usd"], 0.7);
+            assert!(serde_json::from_str::<crate::tui::activity::PersistedRequest>(&line).is_ok());
+            let _ = std::fs::remove_file(path);
         });
         let line = rx.try_recv().expect("request finished line");
         assert!(line.text.contains("request finished"), "{}", line.text);
         assert!(line.text.contains(" cost=0.4000"), "{}", line.text);
+        let custom = rx.try_recv().expect("overridden request");
+        assert!(custom.text.contains(" cost=0.7000"), "{}", custom.text);
         let doc = seeded_free_doc(&hub);
         let row = doc
             .model_usage
@@ -4917,6 +4980,18 @@ mod tests {
     }
 
     #[test]
+    fn explicit_zero_override_is_priced_on_model_and_request_rows() {
+        let mut m = meta();
+        m.pricing_overrides
+            .insert("gpt-5.5".into(), crate::pricing::ModelPrice::zero());
+        let value = serde_json::to_value(seeded_doc_with_meta(&m)).unwrap();
+        for row in [&value["model_usage"][0], &value["activity"]["completed"][0]] {
+            assert_eq!(row["cost_usd"], 0.0);
+            assert_eq!(row["priced"], true);
+        }
+    }
+
+    #[test]
     fn doc_global_cost_reflects_config_pricing_override() {
         // Override gpt-5.5 input to 9.99/1e6, everything else 0 → cost is
         // purely 700 * 9.99 / 1e6 = 0.006993 for the one request.
@@ -4936,6 +5011,8 @@ mod tests {
 
         let doc = seeded_doc_with_meta(&m);
         let expected = 700.0 * 9.99 / 1_000_000.0;
+        assert!((doc.client_usage[0].cost_usd - expected).abs() < 1e-9);
+        assert!((doc.tenant_usage[0].cost_usd - expected).abs() < 1e-9);
         assert!(
             (doc.totals.cost_usd - expected).abs() < 1e-9,
             "override global cost {} != {expected}",
@@ -5090,9 +5167,11 @@ mod tests {
         let client = &value["client_usage"][0];
         assert!(client.get("cost_usd").is_some(), "on the wire");
         assert!(client.get("last_seen_ms").is_some(), "on the wire");
-        // Wire-ready defaults until the hub tracks per-client cost/last-seen.
-        assert!(parsed.client_usage[0].cost_usd.abs() < 1e-12);
-        assert_eq!(parsed.client_usage[0].last_seen_ms, 0);
+        assert!((parsed.client_usage[0].cost_usd - doc.totals.cost_usd).abs() < 1e-12);
+        assert_eq!(
+            parsed.client_usage[0].last_seen_ms,
+            epoch_ms(now() - Duration::from_secs(58))
+        );
     }
 
     #[test]

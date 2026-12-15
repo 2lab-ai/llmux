@@ -1301,12 +1301,21 @@ pub fn price_for(
 
     // 1. Config override wins. Match case-insensitively on the normalized slug.
     if !overrides.is_empty() {
-        if let Some(p) = overrides.get(&norm) {
+        let lookup = |id: &str| {
+            overrides.get(id).or_else(|| {
+                overrides
+                    .iter()
+                    .find_map(|(k, v)| normalize_model(k).eq_ignore_ascii_case(id).then_some(v))
+            })
+        };
+        if let Some(p) = lookup(&norm) {
             return Some(*p);
         }
-        for (k, v) in overrides {
-            if normalize_model(k).eq_ignore_ascii_case(&norm) {
-                return Some(*v);
+        // Grok Build reports the standard model under a second name. Fast
+        // is a different product and must not inherit the standard override.
+        if norm_lower == "grok-4.7-build" {
+            if let Some(p) = lookup("grok-4.7") {
+                return Some(*p);
             }
         }
     }
@@ -1359,19 +1368,42 @@ pub fn request_cost_usd(
     sub_usage: &[crate::tui::SubUsage],
     overrides: &HashMap<String, ModelPrice>,
 ) -> f64 {
-    sub_usage.iter().fold(
-        class_cost(group, model, class, tokens, overrides).unwrap_or(0.0),
-        |sum, sub| {
-            sum + class_cost(
-                group,
-                sub.model.as_deref().unwrap_or(model),
-                sub.price_class,
-                &sub.tokens,
-                overrides,
-            )
-            .unwrap_or(0.0)
-        },
-    )
+    request_price(group, model, class, tokens, sub_usage, overrides).usd
+}
+
+/// Preserve a known subtotal for aggregation, but do not present that subtotal
+/// as the total price if any component has no rate.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RequestPrice {
+    pub usd: f64,
+    pub priced: bool,
+}
+
+pub(crate) fn request_price(
+    group: &str,
+    model: &str,
+    class: PriceClass,
+    tokens: &TokenCounts,
+    sub_usage: &[crate::tui::SubUsage],
+    overrides: &HashMap<String, ModelPrice>,
+) -> RequestPrice {
+    let base = class_cost(group, model, class, tokens, overrides);
+    let mut quote = RequestPrice {
+        usd: base.unwrap_or_default(),
+        priced: base.is_some(),
+    };
+    for sub in sub_usage {
+        let charge = class_cost(
+            group,
+            sub.model.as_deref().unwrap_or(model),
+            sub.price_class,
+            &sub.tokens,
+            overrides,
+        );
+        quote.usd += charge.unwrap_or_default();
+        quote.priced &= charge.is_some();
+    }
+    quote
 }
 
 /// [`cost_usd`] without the `0.0` sentinel: `None` means "no rate known for
@@ -1548,15 +1580,19 @@ pub fn price_shares(
     overrides: &HashMap<String, ModelPrice>,
 ) -> Option<f64> {
     let price = price_for(group, model, overrides)?;
+    let mut standard = *total;
     for share in shares.iter_mut() {
         share.cost_usd = price_tokens(&price, group, share.class, &share.tokens);
+        if !share.class.is_standard() {
+            standard = standard.saturating_sub(share.tokens);
+        }
     }
-    aggregate_cost(
-        group,
-        model,
-        total,
-        &ClassSplit::from_shares(shares),
-        overrides,
+    let base = price_tokens(&price, group, PriceClass::STANDARD, &standard);
+    Some(
+        shares
+            .iter()
+            .filter(|s| !s.class.is_standard())
+            .fold(base, |usd, s| usd + s.cost_usd),
     )
 }
 
@@ -1779,6 +1815,22 @@ mod tests {
             (f.input, f.output),
             (2.0, 6.0),
             "unknown grok model → grok fallback"
+        );
+    }
+
+    #[test]
+    fn standard_grok_build_preserves_base_overrides_but_fast_is_distinct() {
+        let zero = ModelPrice::zero();
+        let mut overrides = HashMap::from([("GROK-4.7[1m]".to_owned(), zero)]);
+        assert_eq!(price_for("grok", "grok-4.7-build", &overrides), Some(zero));
+        assert_eq!(
+            price_for("grok", "grok-4.7-build-fast", &overrides),
+            Some(GROK_4_7_BUILD_FAST)
+        );
+        overrides.insert("GROK-4.7-BUILD".into(), GROK_4_7);
+        assert_eq!(
+            price_for("grok", "grok-4.7-build", &overrides),
+            Some(GROK_4_7)
         );
     }
 

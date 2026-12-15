@@ -9740,30 +9740,31 @@ fn e2e_tps(tokens: Option<&TokenCounts>, duration: Duration) -> Option<f64> {
 /// A finished request's per-request TOTALS (#278): every token it spent —
 /// its own top-level counters plus its sub-usages (advisor / compaction /
 /// billed fallback attempt) — and its API-equivalent cost with each
-/// sub-usage at its own model's rates, each in its own price class (#278),
-/// from the built-in rate table (the render path holds no config overrides).
-/// The cost is `None` unless `(group, model)` is known.
+/// sub-usage at its own model's rates. Only legacy docs need a local estimate.
 fn request_totals(
     tokens: &TokenCounts,
     sub_usage: &[crate::tui::SubUsage],
     group: Option<&str>,
     model: Option<&str>,
     class: crate::pricing::PriceClass,
+    price: Option<crate::pricing::RequestPrice>,
 ) -> (u64, Option<f64>) {
     let total = tokens
         .total()
         .saturating_add(crate::tui::SubUsage::total(sub_usage));
-    let cost = group.zip(model).map(|(group, model)| {
-        crate::pricing::request_cost_usd(
-            group,
-            model,
-            class,
-            tokens,
-            sub_usage,
-            &std::collections::HashMap::new(),
-        )
+    let quote = price.or_else(|| {
+        group.zip(model).map(|(group, model)| {
+            crate::pricing::request_price(
+                group,
+                model,
+                class,
+                tokens,
+                sub_usage,
+                &std::collections::HashMap::new(),
+            )
+        })
     });
-    (total, cost)
+    (total, quote.filter(|q| q.priced).map(|q| q.usd))
 }
 
 /// Collapsed-row cell for the throughput column: `45t/s` / `7.2t/s`, `—`
@@ -9834,6 +9835,7 @@ impl RowMetrics {
                 effort,
                 sub_usage,
                 price_class,
+                price,
                 ..
             } = &entry.body
             else {
@@ -9849,6 +9851,7 @@ impl RowMetrics {
                     group.as_deref(),
                     model.as_deref(),
                     *price_class,
+                    *price,
                 );
                 m.tok_w = m
                     .tok_w
@@ -10357,6 +10360,7 @@ fn completed_line(
             client_name,
             sub_usage,
             price_class,
+            price,
         } => {
             // Row layout (Z 2026-07-15): every column padded to the frame's
             // max width so rows line up, and the input excerpt LAST, spending
@@ -10387,15 +10391,13 @@ fn completed_line(
             let _ = (method, path);
             let (tok, cost, cost_usd) = match tokens {
                 Some(tokens) => {
-                    // Per-request totals: the request's own tokens and cost
-                    // plus its sub-usages (#278), built-in rate table.
-                    // Priced only when (group, model) is known.
                     let (total, usd) = request_totals(
                         tokens,
                         sub_usage,
                         group.as_deref(),
                         model.as_deref(),
                         *price_class,
+                        *price,
                     );
                     let tok = format!("{}tok", format::human_count(total));
                     let cost = usd.map(format_cost).unwrap_or_else(|| "—".to_string());
@@ -10528,6 +10530,7 @@ fn completed_detail_lines(
         client_name,
         sub_usage,
         price_class,
+        price,
     } = &entry.body
     else {
         return Vec::new();
@@ -10662,12 +10665,13 @@ fn completed_detail_lines(
         Some(t) => {
             // The request's own columns; `total` adds its sub-usages (#278),
             // each listed below with its own model, tokens and cost.
-            let (total, _) = request_totals(
+            let (total, request_cost) = request_totals(
                 t,
                 sub_usage,
                 group.as_deref(),
                 model.as_deref(),
                 *price_class,
+                *price,
             );
             // The extended-TTL write subset (Anthropic 1h / OpenAI 12h) and
             // the web searches (#278) show only when the upstream reported
@@ -10691,11 +10695,8 @@ fn completed_detail_lines(
                     format::human_count(total),
                 ),
             ));
-            // Per-component + total API-equivalent cost (item #4). Empty
-            // overrides = built-in default rate table. Each component is priced
-            // in isolation (cache writes with their TTL split), and each
-            // sub-usage (#278) at its own model's rates, so the parts add up
-            // to the total.
+            // An attach client never sees the daemon's override table. Show
+            // component prices only when the built-in total reconciles.
             let empty = std::collections::HashMap::new();
             let (g, m) = (
                 group.as_deref().unwrap_or(""),
@@ -10727,6 +10728,11 @@ fn completed_detail_lines(
                 web_search_requests: t.web_search_requests,
                 ..Default::default()
             });
+            if !price_class.is_standard() {
+                lines.push(indent("rates", price_class.label()));
+            }
+            let local = crate::pricing::request_price(g, m, *price_class, t, sub_usage, &empty);
+            let show_parts = local.priced && request_cost == Some(local.usd);
             let mut cost_sub = 0.0;
             for sub in sub_usage {
                 let sub_model = sub.model.as_deref().unwrap_or(m);
@@ -10742,40 +10748,42 @@ fn completed_detail_lines(
                         format::human_count(sub.tokens.output),
                         opt_count(sub.tokens.cache_read),
                         opt_count(sub.tokens.cache_creation),
-                        format_cost(usd),
+                        if show_parts {
+                            format_cost(usd)
+                        } else {
+                            "—".into()
+                        },
                     ),
                 ));
             }
-            let cost_total = cost_in + cost_out + cost_cr + cost_cc + cost_ws + cost_sub;
-            // The rates the request took when they are not the standard ones
-            // (long context, Fast, dated rates, an unbilled refusal).
-            if !price_class.is_standard() {
-                lines.push(indent("rates", price_class.label()));
-            }
-            let search_part = if t.web_search_requests.is_some_and(|n| n > 0) {
-                format!("web_search {} · ", format_cost(cost_ws))
+            if !show_parts {
+                lines.push(indent(
+                    "cost",
+                    request_cost.map(format_cost).unwrap_or_else(|| "—".into()),
+                ));
             } else {
-                String::new()
-            };
-            let sub_part = if sub_usage.is_empty() {
-                String::new()
-            } else {
-                format!("sub {} · ", format_cost(cost_sub))
-            };
-            lines.push(Line::from(vec![
-                Span::styled("       cost    ", dim()),
-                Span::raw(format!(
+                let search_part = if t.web_search_requests.is_some_and(|n| n > 0) {
+                    format!("web_search {} · ", format_cost(cost_ws))
+                } else {
+                    String::new()
+                };
+                let sub_part = if sub_usage.is_empty() {
+                    String::new()
+                } else {
+                    format!("sub {} · ", format_cost(cost_sub))
+                };
+                lines.push(Line::from(vec![
+                    Span::styled("       cost    ", dim()),
+                    Span::raw(format!(
                     "in {} · out {} · cache_read {} · cache_creation {} · {search_part}{sub_part}",
                     format_cost(cost_in),
                     format_cost(cost_out),
                     format_cost(cost_cr),
                     format_cost(cost_cc),
                 )),
-                Span::styled(
-                    format_cost(cost_total),
-                    Style::new().fg(palette::COST_TOTAL),
-                ),
-            ]));
+                    Span::styled(format_cost(local.usd), Style::new().fg(palette::COST_TOTAL)),
+                ]));
+            }
         }
         None => lines.push(indent("tokens", "—".to_string())),
     }
@@ -11187,19 +11195,23 @@ fn model_total(m: &ModelUsageDoc) -> u64 {
 
 /// API-equivalent USD cost for one model row (item #4): the server-computed
 /// [`ModelUsageDoc::cost_usd`] (issue #62 S1), which already reflects the
-/// daemon's pricing overrides. Docs from daemons that predate the field carry
+/// daemon's pricing overrides. `priced` distinguishes free from unknown.
+/// Docs from daemons that predate the field carry
 /// the serde default `0.0` — for those, when the row has tokens, fall back to
 /// pricing the token parts locally so the `$` column stays useful during a
 /// rolling upgrade. The fallback holds no config overrides (empty map = the
-/// built-in default rate table); an unknown/zero-rate `(group, model)` still
+/// built-in default rate table); an unknown `(group, model)` still
 /// yields `None`: no rate is known, and the `$` cell says `—` rather than a
 /// credible `$0`. The row's price-class shares (#278) price at their own
 /// rates, so a row of unbilled refusals (#283) stays `$0`.
 fn model_cost(m: &ModelUsageDoc) -> Option<f64> {
+    if let Some(priced) = m.priced {
+        return priced.then_some(m.cost_usd);
+    }
     if m.cost_usd > 0.0 {
         return Some(m.cost_usd);
     }
-    if m.tokens_in.saturating_add(m.tokens_out) == 0 {
+    if model_total(m) == 0 && m.web_search_requests.unwrap_or(0) == 0 {
         return Some(0.0);
     }
     crate::pricing::aggregate_cost(
@@ -13149,6 +13161,7 @@ mod tests {
             endpoints: Vec::new(),
             // Old-daemon default: tests exercise the local pricing fallback.
             cost_usd: 0.0,
+            priced: None,
             sub_cost_usd: 0.0,
             price_classes: Vec::new(),
         }
@@ -18426,6 +18439,7 @@ mod tests {
                 excerpt: Some("hello world".into()),
                 tenant: Some("k-t1".into()),
                 client_name: Some(client_name.into()),
+                price: None,
                 sub_usage: Vec::new(),
                 price_class: crate::pricing::PriceClass::STANDARD,
             },
@@ -18530,6 +18544,7 @@ mod tests {
                 excerpt: None,
                 tenant: None,
                 client_name: None,
+                price: None,
                 sub_usage: Vec::new(),
                 price_class: crate::pricing::PriceClass::STANDARD,
             },
@@ -18911,6 +18926,7 @@ mod tests {
                 excerpt: Some("고쳐줘 빨리 제발 이거 진짜 마지막이다".into()),
                 tenant: None,
                 client_name: None,
+                price: None,
                 sub_usage: Vec::new(),
                 price_class: crate::pricing::PriceClass::STANDARD,
             },
@@ -18959,6 +18975,61 @@ mod tests {
         assert_eq!(format_cost(1.0), "$1.00");
         assert_eq!(format_cost(3.775), "$3.77"); // round-half-to-even (banker's)
         assert_eq!(format_cost(12.5), "$12.50");
+    }
+
+    #[test]
+    fn request_cost_survives_doc_conversion_in_both_terminal_views() {
+        let mut wire = serde_json::to_value(parity_doc()).unwrap();
+        for (priced, cost, label) in [
+            (true, 0.0, "$0.0000"),
+            (true, 8.25, "$8.25"),
+            (false, 0.0, "—"),
+        ] {
+            wire["activity"]["completed"][0] = serde_json::json!({
+                "kind":"request", "at_ms":100, "method":"POST", "path":"/v1/messages",
+                "status":200, "duration_ms":900, "tokens":{"input":100000, "output":0},
+                "group":"codex", "model":"gpt-5.5", "priced":priced, "cost_usd":cost
+            });
+            let view = DashboardView::from_doc(&serde_json::from_value(wire.clone()).unwrap());
+            let entry = &view.completed[0];
+            let metrics = RowMetrics::measure(160, UNIX_EPOCH, &[], &[entry]);
+            let row = completed_line(
+                entry,
+                false,
+                false,
+                &Default::default(),
+                &Default::default(),
+                &metrics,
+                0,
+                true,
+                GradientCfg::default(),
+            )
+            .to_string();
+            let lines = completed_detail_lines(entry, false, &Default::default());
+            let detail = lines
+                .iter()
+                .map(ToString::to_string)
+                .find(|l| l.contains("cost"))
+                .unwrap();
+            assert!(
+                row.contains(label) && detail.ends_with(label),
+                "{row} / {detail}"
+            );
+            assert!(!row.contains("$1.5000") && !detail.contains("$1.5000"));
+        }
+    }
+
+    #[test]
+    fn model_cost_distinguishes_a_zero_override_from_a_missing_rate() {
+        let mut wire = serde_json::to_value(model_row("codex", "gpt-5.5", 2_000, 50)).unwrap();
+        wire["cost_usd"] = serde_json::json!(0.0);
+        for (priced, expected) in [(true, Some(0.0)), (false, None)] {
+            wire["priced"] = serde_json::json!(priced);
+            assert_eq!(
+                model_cost(&serde_json::from_value(wire.clone()).unwrap()),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -19157,6 +19228,7 @@ mod tests {
                 excerpt: None,
                 tenant: None,
                 client_name: None,
+                price: None,
                 sub_usage: Vec::new(),
                 price_class: crate::pricing::PriceClass::STANDARD,
             },
@@ -22275,6 +22347,7 @@ mod tests {
             efforts: Vec::new(),
             endpoints: Vec::new(),
             cost_usd: 0.0,
+            priced: None,
             sub_cost_usd: 0.0,
             price_classes: Vec::new(),
         }]);
@@ -22363,6 +22436,7 @@ mod tests {
                     excerpt: None,
                     tenant: None,
                     client_name: None,
+                    price: None,
                     sub_usage: Vec::new(),
                     price_class: crate::pricing::PriceClass::STANDARD,
                 },

@@ -39,10 +39,8 @@ pub struct StreamUsage {
     /// include, each billed at its own model's rates
     /// ([`uncounted_iterations`]). Empty for every other upstream.
     pub sub_usage: Vec<SubUsage>,
-    /// The model that produced the returned message when a FALLBACK model
-    /// served the turn ([`fallback_served_model`]): the four counters above
-    /// are that model's, so it is priced and booked under it. `None` on every
-    /// turn the requested model served.
+    /// Book the top-level counters under this model instead of the request's
+    /// resolved id: an Anthropic fallback or a recognized Grok response id.
     pub served_model: Option<String>,
     /// The response is an Anthropic refusal Anthropic does not bill (#283):
     /// `stop_reason: "refusal"` before any output (no output tokens) with a
@@ -587,15 +585,61 @@ impl EventBuffer {
     }
 }
 
-/// Extract usage from one complete SSE event, if it is a `message_start`
-/// (input tokens) or `message_delta` (output tokens) event. Malformed
-/// events yield `None` — usage stats are best-effort, never fatal.
+/// Responses includes both cache subsets in the prompt and reasoning in
+/// output. Clamp each subset against the remaining total, not just fresh
+/// input: every counter is priced independently. A missing field isn't zero.
+pub(crate) fn responses_usage(usage: &serde_json::Value, provider: &str) -> StreamUsage {
+    let total = usage["input_tokens"].as_u64().unwrap_or(0);
+    let details = &usage["input_tokens_details"];
+    let subset = |field: &str, limit| {
+        details[field].as_u64().map(|count| {
+            if count > limit {
+                tracing::warn!(
+                    provider,
+                    field,
+                    count,
+                    limit,
+                    "clamping malformed Responses usage"
+                );
+            }
+            count.min(limit)
+        })
+    };
+    let read = subset("cached_tokens", total);
+    let remaining = total - read.unwrap_or(0);
+    let write = subset("cache_write_tokens", remaining);
+    StreamUsage {
+        input_tokens: remaining - write.unwrap_or(0),
+        output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
+        cache_read_input_tokens: read,
+        cache_creation_input_tokens: write,
+        cache_creation_extended: extended_cache_writes(usage, write),
+        // The Codex gateway echoes "default" even on priority requests.
+        ..Default::default()
+    }
+}
+
+/// SSE joins data fields with LF; borrow the common single-line payload.
+pub(crate) fn event_data(event: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let mut lines = event.lines().filter_map(|line| line.strip_prefix("data:"));
+    let mut data = std::borrow::Cow::Borrowed(lines.next()?);
+    for line in lines {
+        data.to_mut().push('\n');
+        data.to_mut().push_str(line);
+    }
+    Some(data)
+}
+
+pub(super) fn event_json(event: &str) -> Option<serde_json::Value> {
+    serde_json::from_str(event_data(event)?.trim()).ok()
+}
+
+/// Usage from one complete Messages or Responses event, best-effort.
 pub fn extract_usage(event: &str) -> Option<StreamUsage> {
-    let data = event.lines().find_map(|line| {
-        line.strip_prefix("data: ")
-            .or_else(|| line.strip_prefix("data:"))
-    })?;
-    let value: serde_json::Value = serde_json::from_str(data.trim()).ok()?;
+    usage_in_event(&event_json(event)?)
+}
+
+fn usage_in_event(value: &serde_json::Value) -> Option<StreamUsage> {
     match value.get("type")?.as_str()? {
         "message_start" => {
             let usage = value.get("message")?.get("usage")?;
@@ -623,45 +667,9 @@ pub fn extract_usage(event: &str) -> Option<StreamUsage> {
             })
         }
         "response.completed" | "response.incomplete" | "response.failed" => {
-            // Native `run --codex` passthrough. OpenAI's `input_tokens` is
-            // cache-inclusive: the cache reads (`cached_tokens`) and the cache
-            // writes (`cache_write_tokens`) are disjoint parts of it
-            // (developers.openai.com/api/docs/guides/prompt-caching, read
-            // 2026-11-11), so fresh input is what is left after both and the
-            // writes are cache creation. Same rule as the translate path
-            // (`crate::provider::responses`).
-            let usage = value.get("response")?.get("usage")?;
-            let input = usage.get("input_tokens")?.as_u64()?;
-            let cache = usage
-                .pointer("/input_tokens_details/cached_tokens")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            let written = usage
-                .pointer("/input_tokens_details/cache_write_tokens")
-                .and_then(serde_json::Value::as_u64);
-            Some(StreamUsage {
-                input_tokens: input
-                    .saturating_sub(cache)
-                    .saturating_sub(written.unwrap_or(0)),
-                output_tokens: usage
-                    .get("output_tokens")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0),
-                cache_read_input_tokens: Some(cache),
-                cache_creation_input_tokens: written,
-                cache_creation_extended: extended_cache_writes(usage, written),
-                web_search_requests: None,
-                sub_usage: Vec::new(),
-                served_model: None,
-                unbilled_refusal: false,
-                // Not `response.service_tier`: the codex backend answers
-                // "default" even for a priority request (see
-                // `the_native_responses_passthrough_ignores_the_codex_service_tier`),
-                // so the requested tier stands.
-                served_fast: None,
-                us_inference: false,
-                sub_speeds: Vec::new(),
-            })
+            let usage = value.pointer("/response/usage")?.as_object()?;
+            (usage.contains_key("input_tokens") || usage.contains_key("output_tokens"))
+                .then(|| responses_usage(&value["response"]["usage"], "codex"))
         }
         "message_delta" => {
             let usage = value.get("usage")?;
@@ -685,7 +693,7 @@ pub fn extract_usage(event: &str) -> Option<StreamUsage> {
     }
 }
 
-/// Usage observer for one relayed Anthropic stream: folds every event, then
+/// Usage observer for one relayed Messages or Responses stream: folds every event, then
 /// [`Self::finish`] yields the request's [`StreamUsage`].
 ///
 /// Anthropic `message_delta` counters are cumulative when present (the SDK
@@ -697,6 +705,9 @@ pub fn extract_usage(event: &str) -> Option<StreamUsage> {
 #[derive(Debug, Default)]
 pub struct UsageObserver {
     usage: StreamUsage,
+    /// One native Responses request has one terminal, even on failure or
+    /// when the final envelope is repeated. Messages deltas stay cumulative.
+    responses_terminal: bool,
     /// The latest `usage` object that carried `iterations`.
     iterations: Option<serde_json::Value>,
     hops: Vec<FallbackHop>,
@@ -713,14 +724,16 @@ pub struct UsageObserver {
 impl UsageObserver {
     /// Fold one complete SSE event. Malformed events are ignored.
     pub fn observe(&mut self, event: &str) {
-        let data = event
-            .lines()
-            .find_map(|line| line.strip_prefix("data:").map(str::trim));
-        let value = data.and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok());
-        let Some(v) = value else {
+        if self.responses_terminal {
+            return;
+        }
+        let Some(v) = event_json(event) else {
             return;
         };
         match v["type"].as_str() {
+            Some("response.completed" | "response.incomplete" | "response.failed") => {
+                self.responses_terminal = true;
+            }
             Some("message_delta") => {
                 if let Some(reason) = v
                     .pointer("/delta/stop_reason")
@@ -794,7 +807,7 @@ impl UsageObserver {
             }
             _ => {}
         }
-        if let Some(observed) = extract_usage(event) {
+        if let Some(observed) = usage_in_event(&v) {
             self.usage.add(observed);
         }
     }
@@ -929,33 +942,20 @@ pub fn contains_error_event(payload: &[u8]) -> bool {
         return false;
     };
     for chunk in text.split("\n\n") {
-        for line in chunk.lines() {
-            if let Some(name) = line.strip_prefix("event:") {
-                if matches!(
-                    name.trim(),
-                    "error" | "response.failed" | "response.incomplete"
-                ) {
-                    return true;
-                }
-            } else if let Some(d) = line
-                .strip_prefix("data: ")
-                .or_else(|| line.strip_prefix("data:"))
+        let failed =
+            |kind: &str| matches!(kind, "error" | "response.failed" | "response.incomplete");
+        if chunk.lines().any(|line| {
+            line.strip_prefix("event:")
+                .is_some_and(|name| failed(name.trim()))
+        }) {
+            return true;
+        }
+        if let Some(value) = event_json(chunk) {
+            // Gemini API errors are {"error":{code,message,status}}, without a type.
+            if value["type"].as_str().is_some_and(failed)
+                || (value.get("type").is_none() && value["error"].is_object())
             {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(d.trim()) {
-                    if matches!(
-                        value.get("type").and_then(serde_json::Value::as_str),
-                        Some("error" | "response.failed" | "response.incomplete")
-                    ) {
-                        return true;
-                    }
-                    // A Gemini API error frame (`{"error":{code,message,status}}`,
-                    // no `type`) — the genai ingress's native relay.
-                    if value.get("type").is_none()
-                        && value.get("error").is_some_and(serde_json::Value::is_object)
-                    {
-                        return true;
-                    }
-                }
+                return true;
             }
         }
     }
@@ -1279,7 +1279,6 @@ where
         let mut raw_captured = RawCapture::new(raw_capture_limit);
         let mut error: Option<String> = None;
         let mut timing = StreamTiming::default();
-        let mut terminal = false;
         let mut stream = Box::pin(upstream.bytes_stream());
         loop {
             let next = tokio::select! {
@@ -1306,26 +1305,6 @@ where
                 Ok(chunk) => {
                     timing.on_chunk();
                     for event in events.push(&chunk) {
-                        if native_responses
-                            && event
-                                .lines()
-                                .filter_map(|l| l.strip_prefix("data:"))
-                                .filter_map(|d| {
-                                    serde_json::from_str::<serde_json::Value>(d.trim()).ok()
-                                })
-                                .any(|v| {
-                                    matches!(
-                                        v["type"].as_str(),
-                                        Some(
-                                            "response.completed"
-                                                | "response.failed"
-                                                | "response.incomplete"
-                                        )
-                                    )
-                                })
-                        {
-                            terminal = true;
-                        }
                         timing.on_payload(event.as_bytes());
                         usage.observe(&event);
                     }
@@ -1351,7 +1330,7 @@ where
             timing.on_payload(rest.as_bytes());
             usage.observe(&rest);
         }
-        if native_responses && !terminal && !timing.client_gone {
+        if native_responses && !usage.responses_terminal && !timing.client_gone {
             timing.saw_error_event = true;
             if error.is_none() {
                 error = Some("Responses stream ended without a terminal event".into());
@@ -1612,6 +1591,78 @@ mod tests {
             None,
             "missing usage payload is tolerated"
         );
+    }
+
+    #[test]
+    fn wire_accounting_conserves_prompt_on_both_responses_paths() {
+        use crate::provider::responses::ResponsesSseConverter;
+        use serde_json::json;
+        for (details, fresh, read, write, extended) in [
+            (json!({}), 100, None, None, None),
+            (
+                json!({"cached_tokens":0,"cache_write_tokens":0}),
+                100,
+                Some(0),
+                Some(0),
+                None,
+            ),
+            (
+                json!({"cached_tokens":60,"cache_write_tokens":90,"cache_write_tokens_details":{"ttl_12h_tokens":80}}),
+                0,
+                Some(60),
+                Some(40),
+                Some(40),
+            ),
+            (
+                json!({"cached_tokens":u64::MAX,"cache_write_tokens":1}),
+                0,
+                Some(100),
+                Some(0),
+                None,
+            ),
+        ] {
+            let raw = json!({"input_tokens":100,"input_tokens_details":details,
+                "output_tokens":302,"output_tokens_details":{"reasoning_tokens":286}});
+            let event = format!(
+                "data: {}",
+                json!({"type":"response.completed","response":{"usage":raw}})
+            );
+            let expected = StreamUsage {
+                input_tokens: fresh,
+                output_tokens: 302,
+                cache_read_input_tokens: read,
+                cache_creation_input_tokens: write,
+                cache_creation_extended: extended,
+                ..Default::default()
+            };
+            let mut converter = ResponsesSseConverter::new();
+            converter.on_event(&event);
+            assert_eq!(converter.raw_usage(), Some(&raw));
+            assert_eq!(converter.usage(), expected, "translated: {raw}");
+            assert_eq!(extract_usage(&event), Some(expected), "native: {raw}");
+        }
+    }
+
+    #[test]
+    fn wire_accounting_first_terminal_wins_even_on_partial_or_multiline_usage() {
+        for kind in [
+            "response.completed",
+            "response.failed",
+            "response.incomplete",
+        ] {
+            let mut observer = UsageObserver::default();
+            let first = format!("data: {{\"type\":\"{kind}\",\ndata: \"response\":{{\"usage\":{{\"output_tokens\":7}}}}}}");
+            observer.observe(&first);
+            observer.observe(r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":99,"output_tokens":99}}}"#);
+            assert_eq!(
+                observer.finish(),
+                StreamUsage {
+                    output_tokens: 7,
+                    ..Default::default()
+                },
+                "{kind}"
+            );
+        }
     }
 
     #[test]

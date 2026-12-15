@@ -98,11 +98,16 @@ itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) 
 ## Numbers
 
 - Window usage on 사용자 comes from the daemon and is exact.
-- Session cost uses the daemon's own number for recent requests. Older history rows carry no cost, so
-  they are priced from their tokens with per-token rates solved from the daemon's priced hourly
-  aggregates. That makes the session cost an estimate (`≈`). Both include a request's
-  sub-inferences (an advisor call, a compaction, a billed fallback attempt — each at its own model's
-  rates), and so do the session's token totals (2026-11-11, #278). The solved rates include the
+- Session and hourly costs use each request's daemon price, including a known zero. A matching
+  dashboard price replaces the one in `activity.jsonl` without adding a second request, so a new
+  override can change the displayed price after restart. A missing price or `priced: false` is not
+  a free request. Only those rows are estimated from their counters, never from their share of the
+  hour's request count. These are API-equivalent estimates (`≈`), not subscription charges.
+- The dashboard estimates missing prices using rates derived from the daemon's priced hourly and
+  daily aggregates. If no rate can be derived, it uses the model's average for requests with usage,
+  never for a sub-inference. Work with neither rate nor applicable average adds nothing to the
+  estimate. A daemon price already includes advisor calls, compactions and billed fallback attempts;
+  otherwise each is estimated separately at its own model and class. The solved rates include the
   extended-TTL cache-write rate (Claude 1h, OpenAI 12h) next to the short-TTL one, and the per-search
   web-search fee, so history rows that report them price like the daemon's (2026-11-11, #278). A model
   whose recent writes were all one TTL takes that TTL's rate for the other.

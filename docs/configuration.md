@@ -266,6 +266,8 @@ The GCP project is stored per account, not here (see [Gemini accounts](#gemini-a
 reference rates ([models.md](models.md#current-claude-reference-prices)) per
 model. Keys are model ids, matched case-insensitively after the display suffix
 (`[1m]`) is stripped; an entry replaces the whole built-in row for that model.
+The standard Grok serving id `grok-4.7-build` takes its own override first, then
+`grok-4.7`'s. `grok-4.7-build-fast` is a separate tier and never inherits it.
 Rates are USD per million tokens:
 
 ```json

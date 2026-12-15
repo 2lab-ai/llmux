@@ -1378,6 +1378,107 @@ async fn codex_failed_non_streaming_request_books_its_reported_usage() {
     assert_eq!(row["cache_read"], 30, "{row}");
 }
 
+async fn accounting_row(proxy: &Proxy) -> serde_json::Value {
+    finished_origins(proxy, 1).await;
+    let doc: serde_json::Value = get_dashboard(proxy, Some(E2E_ADMIN_KEY))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let rows = doc["activity"]["completed"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["kind"] == "request").unwrap();
+    let model = &doc["model_usage"][0];
+    assert_eq!(model["requests"], 1);
+    assert_eq!(model["model"], row["model"]);
+    assert_eq!(model["cost_usd"], row["cost_usd"]);
+    row.clone()
+}
+
+#[tokio::test]
+async fn wire_accounting_native_repeated_terminal_is_relayed_but_not_charged_twice() {
+    let mock = MockUpstream::spawn().await;
+    let event = r#"data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":272000,"input_tokens_details":{"cached_tokens":60000,"cache_write_tokens":30000,"cache_write_tokens_details":{"ttl_12h_tokens":20000}},"output_tokens":1000,"output_tokens_details":{"reasoning_tokens":800}}}}"#;
+    let wire = format!("{event}\r\n\r\n{event}\r\n\r\n");
+    mock.push(ScriptedResponse::sse_codex(&wire, 7, &[]));
+    let proxy =
+        Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
+    let response = reqwest::Client::new()
+        .post(proxy.url("/v1/responses"))
+        .bearer_auth(E2E_ADMIN_KEY)
+        .json(&serde_json::json!({"model":"gpt-6.3-astra","stream":true,"input":"hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.text().await.unwrap(), wire);
+    let row = accounting_row(&proxy).await;
+    assert_eq!(row["tokens"]["input"], 182000);
+    assert_eq!(row["tokens"]["output"], 1000);
+    assert!(
+        (row["cost_usd"].as_f64().unwrap() - 2.02).abs() < 1e-9,
+        "{row}"
+    );
+}
+
+#[tokio::test]
+async fn wire_accounting_grok_books_the_reported_model_not_the_stamp() {
+    use serde_json::json;
+    let build = "grok-4.7-build";
+    let fast = "grok-4.7-build-fast";
+    for (created, terminal, expected, usd) in [
+        (build, Some(fast), fast, 0.948),
+        (fast, Some(build), build, 0.632),
+        (fast, None, fast, 0.948),
+        (
+            "grok-4.7-builder",
+            Some("claude-opus-5-5"),
+            "grok-4.7",
+            0.632,
+        ),
+    ] {
+        for (stream, kind) in [
+            (true, "response.completed"),
+            (false, "response.completed"),
+            (false, "response.failed"),
+        ] {
+            let mock = MockUpstream::spawn().await;
+            let start = json!({"type":"response.created","response":{"model":created}});
+            let end = json!({"type":kind,"response":{"model":terminal,"usage":{"input_tokens":200000,
+                "input_tokens_details":{"cached_tokens":60000,"cache_write_tokens":30000},
+                "output_tokens":1000,"output_tokens_details":{"reasoning_tokens":800},"cost_in_usd_ticks":1}}});
+            mock.push(ScriptedResponse::sse_plain(
+                &format!("data: {start}\n\ndata: {end}\n\n"),
+                13,
+            ));
+            let mut config = routing_config(&mock, vec![grok_routing_account(&mock)], "error");
+            config.grok.upstream = mock.base_url();
+            config.grok.client_model = Some("display-only".into());
+            let proxy = Proxy::spawn_config(config).await;
+            let request =
+                json!({"model":"grok","stream":stream,"messages":[{"role":"user","content":"hi"}]});
+            let reply = post_messages(&reqwest::Client::new(), &proxy, &request.to_string()).await;
+            let failed = kind == "response.failed";
+            assert_eq!(reply.status(), if failed { 502 } else { 200 });
+            let body = reply.text().await.unwrap();
+            assert!(
+                failed || body.contains("\"model\":\"display-only\""),
+                "{body}"
+            );
+            let row = accounting_row(&proxy).await;
+            assert_eq!(row["group"], "grok");
+            assert_eq!(row["model"], expected, "{kind} stream={stream}: {row}");
+            assert_eq!(
+                row["fast"], false,
+                "Fast is a distinct model, not a service tier"
+            );
+            assert_eq!(row["price_class"], json!({"long_context":true}));
+            assert!(
+                (row["cost_usd"].as_f64().unwrap() - usd).abs() < 1e-9,
+                "{row}"
+            );
+        }
+    }
+}
+
 /// Claude Code auto mode's server-side tool-use review request, as a body
 /// fragment. `stream` is spliced in so the same request drives both legs.
 fn safeguarded_request(stream: bool, safeguards: bool) -> String {

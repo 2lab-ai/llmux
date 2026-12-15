@@ -805,9 +805,8 @@ impl ForwardContext {
     /// relay pump observed (perf telemetry v1): TTFB + first streamed output
     /// delta, both as millis offsets from this request's start.
     ///
-    /// `served_model` is the model a FALLBACK served the turn on
-    /// ([`sse::StreamUsage::served_model`]): the top-level usage is that
-    /// model's, so the record names it instead of the requested one.
+    /// `served_model` overrides the resolved request id for accounting
+    /// ([`sse::StreamUsage::served_model`]), never the backend group.
     /// `price_class` is the proxy's mark ([`served_class`]); the dashboard
     /// hub resolves the rest of the class when it records the request.
     /// `served_fast` is the tier the response reported serving the request
@@ -5084,7 +5083,7 @@ async fn relay_translate(
                         duration: started.elapsed(),
                         tokens: Some(token_counts(&usage)),
                         group,
-                        model,
+                        model: usage.served_model.or(model),
                         effort,
                         fast: Some(usage.served_fast.unwrap_or(fast)),
                         ttfb_ms: timing.first_byte.map(|at| ms_since(dispatched, at)),
@@ -5191,12 +5190,7 @@ async fn relay_translate(
             if let Some(route) = &ctx.auto_classifier {
                 if let Err(detail) = route.finish(&mut message) {
                     trace.write_error(detail, trace_events_seen, trace_duration_ms);
-                    ctx.emit_finished(
-                        state,
-                        Some(&account),
-                        StatusCode::BAD_GATEWAY,
-                        Some(token_counts(&usage)),
-                    );
+                    ctx.emit_finished_usage(state, Some(&account), StatusCode::BAD_GATEWAY, usage);
                     return error_response(StatusCode::BAD_GATEWAY, "api_error", detail);
                 }
             }
@@ -5272,11 +5266,16 @@ async fn relay_translate(
             // A failed or cut-short turn still burned the tokens its terminal
             // event reported (the converter folded them; `raw_usage` says
             // whether there were any) — book them like the streamed leg does.
-            ctx.emit_finished(
+            ctx.emit_finished_timed(
                 state,
                 Some(&account),
                 StatusCode::BAD_GATEWAY,
                 trace_raw_usage.is_some().then(|| token_counts(&usage)),
+                usage.sub_usage,
+                usage.served_model,
+                served_class(usage.unbilled_refusal, usage.us_inference),
+                usage.served_fast,
+                sse::StreamTiming::default(),
             );
             error_response(StatusCode::BAD_GATEWAY, "api_error", &message)
         }

@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { readTranscript, messagesToEntries, transcriptMeta, listSubagents, recoverMessages, parseResponse } from './transcript.mjs';
-import { solveRates, avgPerRequest, priceRow, rowTokens, priceCounts, classKey, ratesFor } from './pricing.mjs';
+import { solveRates, avgPerRequest, priceRow, rowTokens, priceCounts, classKey, ratesFor, hasUsage } from './pricing.mjs';
 import { parseRawMeta } from './rawmeta.mjs';
 import { cleanPrompt, promptOf } from './overview.mjs';
 export { promptOf };
@@ -42,7 +42,23 @@ const KEEP_HOURS = 72;
 // subset and the web-search count, so a history bucket prices like the daemon's rows).
 const COUNTS = ['input', 'output', 'cache_read', 'cache_creation', 'cache_creation_extended', 'web_search_requests'];
 const zeroCounts = () => Object.fromEntries(COUNTS.map(k => [k, 0]));
-const addCounts = (into, t) => { for (const k of COUNTS) into[k] += t[k] || 0; };
+
+// Only counters without a daemon quote go into the estimate. Undo the same
+// contribution if a matching dashboard row arrives after the history replay.
+function estimateCounts(bucket, row, sign) {
+  const add = (usage, request) => {
+    const { tokens, price_class: cls } = usage;
+    if (!hasUsage(tokens) || cls?.unbilled) return;
+    const model = usage.model || row.model, key = `${model}|${classKey(cls)}`;
+    let t = bucket.models.get(key);
+    if (!t) { t = { model, cls, requests: 0, ...zeroCounts() }; bucket.models.set(key, t); }
+    // A sub-inference has its own rates but is not another request for the average fallback.
+    if (request) t.requests += sign;
+    for (const k of COUNTS) t[k] += sign * (tokens[k] || 0);
+  };
+  add(row, true);
+  for (const sub of row.sub_usage || []) add(sub, false);
+}
 
 // Q4 thresholds (spec 26 §Goals 6).
 export const FLAGS = { burstCostHour: 25, burstReq10m: 150, longRunMs: 3 * HOUR, errorBurst: 3, contextPct: 0.8 };
@@ -108,8 +124,7 @@ export class SessionIndex {
   // Feed the raw daemon dashboard doc (before any slimming — it carries user_id).
   ingest(doc) {
     this.avg = avgPerRequest(doc.model_usage);
-    const solved = solveRates(doc.usage_stats);
-    if (solved.size) this.rates = solved;
+    if (doc.usage_stats) this.rates = solveRates(doc.usage_stats);
     for (const k of doc.client_keys || []) {
       this.setUser(k.id, { name: k.name, email: k.email, kind: k.kind, suspended: !!k.suspended, created_at_ms: k.created_at_ms });
       // A client still sending the key's pre-rotation secret. The daemon counts since it started, so the
@@ -192,16 +207,30 @@ export class SessionIndex {
     // The dashboard row (at_ms) and the activity.jsonl row (ts_ms) of one request differ by
     // a few ms; ids are per daemon process, so match id within a 10 s window.
     const seen = this.byId.get(r.id);
-    if (seen && seen.some(t => Math.abs(t - r.at_ms) < 10000)) return;
-    this.byId.set(r.id, (seen || []).concat(r.at_ms).slice(-4));
+    const match = seen?.find(e => e.tenant === r.tenant && Math.abs(e.at_ms - r.at_ms) < 10000);
+    if (match) {
+      // A dashboard quote wins even over a persisted price (new operator rates).
+      // Update the session row in place; keep its original hour and paging cursor.
+      if (!r._hist && r.priced !== false && r.cost_usd != null && (match._hist || match.cost_usd !== r.cost_usd)) {
+        const b = this.hourly.get(r.tenant || 'local')?.get(Math.floor(match.at_ms / HOUR));
+        if (b) {
+          if (match.cost_usd == null) estimateCounts(b, match, -1);
+          b.cost += r.cost_usd - (match.cost_usd ?? 0);
+        }
+        Object.assign(match, { cost_usd: r.cost_usd, priced: r.priced, _hist: false });
+      }
+      return;
+    }
+    const { user_id, excerpt, client_name, ...row } = r;
+    if (row.priced === false) row.cost_usd = null;
+    this.byId.set(r.id, (seen || []).concat(row).slice(-4));
     if (this.byId.size > 200000) this.byId.delete(this.byId.keys().next().value);
     if (r.tenant && r.client_name) this.setUser(r.tenant, { name: r.client_name });
-    this.agg(r);
-    const p = parseUid(r.user_id); if (!p) return;
+    this.agg(row);
+    const p = parseUid(user_id); if (!p) return;
     const s = this.get(p.sid);
     if (p.device && !s.device) s.device = p.device;
     const key = r.id + ':' + r.at_ms;
-    const { user_id, excerpt, client_name, ...row } = r;
     s.rows.set(key, row);
     if (client_name) s.clients.add(client_name);
     if (r.tenant) s.tenants.set(r.tenant, (s.tenants.get(r.tenant) || 0) + 1);
@@ -227,42 +256,18 @@ export class SessionIndex {
     if (!this.hourly.has(tenant)) this.hourly.set(tenant, new Map());
     const m = this.hourly.get(tenant);
     let b = m.get(h);
-    if (!b) { b = { n: 0, err: 0, models: new Map(), accounts: new Map(), sub: new Map() }; m.set(h, b); if (m.size > KEEP_HOURS + 4) for (const k of [...m.keys()].sort((a, c) => a - c).slice(0, m.size - KEEP_HOURS)) m.delete(k); }
+    if (!b) { b = { n: 0, err: 0, models: new Map(), accounts: new Map(), cost: 0 }; m.set(h, b); if (m.size > KEEP_HOURS + 4) for (const k of [...m.keys()].sort((a, c) => a - c).slice(0, m.size - KEEP_HOURS)) m.delete(k); }
     b.n++; if (r.status >= 400 || r.aborted) b.err++;
     if (r.account) b.accounts.set(r.account, (b.accounts.get(r.account) || 0) + 1);
-    const t = r.tokens || {};
-    // Keyed by model AND price class (#278): a bucket's unpriced tokens are priced per class.
-    const mk = `${r.model}|${classKey(r.price_class)}`;
-    const mt = b.models.get(mk) || { model: r.model, cls: r.price_class, n: 0, ...zeroCounts(), cost: 0, priced: 0 };
-    mt.n++; addCounts(mt, t);
-    if (r.cost_usd != null) { mt.cost += r.cost_usd; mt.priced++; }
-    b.models.set(mk, mt);
-    // A history row has no daemon cost: its sub-usages (#278) are priced per model in bucketCost.
-    // A daemon row's cost_usd already includes them.
-    if (r.cost_usd == null) for (const s of r.sub_usage || []) {
-      const model = s.model || r.model, st = s.tokens || {};
-      const k = `${model}|${classKey(s.price_class)}`;
-      const e = b.sub.get(k) || { model, cls: s.price_class, ...zeroCounts() };
-      addCounts(e, st);
-      b.sub.set(k, e);
-    }
+    if (r.priced !== false && r.cost_usd != null) b.cost += r.cost_usd;
+    else estimateCounts(b, r, 1);
   }
 
   bucketCost(b) {
-    let c = 0;
+    let c = b.cost;
     for (const t of b.models.values()) {
-      const unpriced = t.n - t.priced;
-      if (!unpriced) { c += t.cost; continue; }
-      const unbilled = !!(t.cls && t.cls.unbilled);
-      const r = unbilled ? null : ratesFor(this.rates, t.model, t.cls);
-      const est = unbilled ? 0 : r ? priceCounts(t, r) : (this.avg.get(t.model) || 0) * t.n;
-      // mixed buckets: daemon-priced part is exact; scale the estimate to the unpriced share
-      c += t.priced ? t.cost + est * (unpriced / t.n) : est;
-    }
-    for (const t of (b.sub || new Map()).values()) {
-      if (t.cls && t.cls.unbilled) continue;
-      const r = ratesFor(this.rates, t.model, t.cls);
-      if (r) c += priceCounts(t, r);
+      const rates = ratesFor(this.rates, t.model, t.cls);
+      c += rates ? priceCounts(t, rates) : (this.avg.get(t.model) || 0) * t.requests;
     }
     return c;
   }
@@ -286,7 +291,7 @@ export class SessionIndex {
       if (!line.startsWith('{')) continue;
       let o; try { o = JSON.parse(line); } catch { continue; }
       if (!o.ts_ms) continue;
-      this.addRow({ kind: 'request', id: o.id, at_ms: o.ts_ms, method: o.method, path: o.path, endpoint: o.endpoint, account: o.account, status: o.status, duration_ms: o.duration_ms, tokens: o.tokens, group: o.group, model: o.model, context_model: o.context_model, effort: o.effort, fast: o.fast, ttfb_ms: o.ttfb_ms, ttft_ms: o.ttft_ms, gen_ms: o.gen_ms, aborted: o.aborted, msg_kind: o.kind, tenant: o.tenant, user_id: o.user_id, excerpt: o.excerpt, sub_usage: o.sub_usage, price_class: o.price_class, cost_usd: null, _hist: true });
+      this.addRow({ kind: 'request', id: o.id, at_ms: o.ts_ms, method: o.method, path: o.path, endpoint: o.endpoint, account: o.account, status: o.status, duration_ms: o.duration_ms, tokens: o.tokens, group: o.group, model: o.model, context_model: o.context_model, effort: o.effort, fast: o.fast, ttfb_ms: o.ttfb_ms, ttft_ms: o.ttft_ms, gen_ms: o.gen_ms, aborted: o.aborted, msg_kind: o.kind, tenant: o.tenant, user_id: o.user_id, excerpt: o.excerpt, sub_usage: o.sub_usage, price_class: o.price_class, priced: o.priced, cost_usd: o.cost_usd ?? null, _hist: true });
       this.backfill.rows++;
     }
     this.backfill.state = 'done';

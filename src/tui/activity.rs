@@ -88,7 +88,7 @@ pub(crate) struct InFlight {
 // rare operator lines), so boxing the common variant would trade one heap
 // allocation per real entry for slack in the rare one.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CompletedBody {
     Request {
         /// The request's activity id — the correlation key into the raw-io
@@ -150,6 +150,8 @@ pub(crate) enum CompletedBody {
         /// The request's price class (#278), so its cost takes the rates
         /// the provider applied to it. Each sub-usage carries its own.
         price_class: crate::pricing::PriceClass,
+        /// Computed by the daemon at document build time; absent in legacy views.
+        price: Option<crate::pricing::RequestPrice>,
     },
     Note {
         text: String,
@@ -157,7 +159,7 @@ pub(crate) enum CompletedBody {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Completed {
     pub at: SystemTime,
     pub body: CompletedBody,
@@ -1179,19 +1181,39 @@ impl PersistedRequest {
     }
 }
 
-/// Append one finished-request record to `path` as a single JSON line,
-/// best-effort. A `None` path (no state dir), a non-`RequestFinished` event, or
-/// any IO/serde error is swallowed — exactly like [`crate::proxy::codex_trace`]
-/// — so persistence can never break or slow the request path. The parent dir is
-/// created if missing; the file is opened `create(true).append(true)`.
+/// The web history reader uses this price when the request leaves the live
+/// dashboard. Daemon replay reads just `record` to allow repricing with the
+/// current overrides. Older lines need no migration.
+#[derive(Serialize)]
+struct PricedRecord {
+    #[serde(flatten)]
+    record: PersistedRequest,
+    cost_usd: f64,
+    priced: bool,
+}
+
+#[cfg(test)]
 pub(crate) fn persist_request(path: Option<&Path>, event: &ActivityEvent, now: SystemTime) {
-    let Some(path) = path else {
-        return;
-    };
+    if let Some(path) = path {
+        persist_priced_request(path, event, now, Default::default());
+    }
+}
+
+/// Best effort: a failed append must not break the request path.
+pub(crate) fn persist_priced_request(
+    path: &Path,
+    event: &ActivityEvent,
+    now: SystemTime,
+    price: crate::pricing::RequestPrice,
+) {
     let Some(record) = PersistedRequest::from_event(event, now) else {
         return;
     };
-    let Ok(line) = serde_json::to_string(&record) else {
+    let Ok(line) = serde_json::to_string(&PricedRecord {
+        record,
+        cost_usd: price.usd,
+        priced: price.priced,
+    }) else {
         return;
     };
     if let Some(dir) = path.parent() {
@@ -1256,18 +1278,16 @@ pub(crate) struct ActivityLog {
     /// served model within its backend group.
     models: HashMap<(String, String), ModelStats>,
     /// Per-client request attribution (issue #32), keyed by `metadata.user_id`
-    /// (the `unknown` bucket holds requests with no id). In-memory only —
-    /// runtime accounting, reset on restart, never persisted to disk. Bounded
-    /// by [`MAX_CLIENTS`] distinct ids (the `unknown` bucket excluded). This is
-    /// pure metering: counting requests/tokens per client, never gating.
-    clients: HashMap<String, Totals>,
+    /// and restored from history. New identities above [`MAX_CLIENTS`] fold
+    /// into `unknown`; a client id is not an authorization identity.
+    clients: HashMap<String, Attribution>,
     /// Per-TENANT request attribution (multi-tenant #22), keyed by the auth
     /// gate's attribution id (`k-…` / `legacy` / `local`; `unknown` holds
     /// pre-tenant replayed history). Rebuilt from the persisted request log on
     /// startup through the same fold, so restarts keep tenant history.
     /// Carries the counts plus the per-model breakdown and first/last-seen
     /// stamps the admin keys panel renders ("언제부터 언제까지").
-    tenants: BTreeMap<String, TenantStats>,
+    tenants: BTreeMap<String, Attribution>,
     /// Rolling hourly bucket ring for the windowed (24h/72h) per-account
     /// per-model heatmap (issue #23). In-memory only — durable persistence is a
     /// follow-up. Keyed by (group, normalized_model, account).
@@ -1318,11 +1338,11 @@ impl HealthCounts {
     }
 }
 
-/// Per-tenant aggregate (multi-tenant #22): lifetime counts, the summed
+/// Per-client or per-tenant aggregate: lifetime counts, the summed
 /// token classes per served `(group, model)` (so API-equivalent cost can be
 /// priced at render time), and the first/last request timestamps.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct TenantStats {
+pub(crate) struct Attribution {
     pub totals: Totals,
     /// First/last finished-request timestamps (epoch ms; replay passes each
     /// record's persisted stamp, so history keeps its real span).
@@ -1331,25 +1351,23 @@ pub(crate) struct TenantStats {
     /// (group, model) → summed tokens + request count for priced breakdown.
     /// Only requests attributed to a served model land here (pre-routing
     /// failures keep group/model `None` and count in `totals` only).
-    pub models: BTreeMap<(String, String), TenantModelStats>,
+    pub models: BTreeMap<(String, String), UsageCell>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct TenantModelStats {
-    pub requests: u64,
-    pub input: u64,
-    pub output: u64,
-    pub cache_read: u64,
-    pub cache_creation: u64,
-    /// Extended-TTL write subset and web searches (#278), so the cell
-    /// prices as the sum of its requests.
-    pub cache_creation_extended: u64,
-    pub web_search_requests: u64,
-    /// Non-standard price-class tokens among them (#278).
-    pub classes: crate::pricing::ClassSplit,
+impl Attribution {
+    fn merge(&mut self, other: Self) {
+        self.totals.add(&other.totals);
+        if self.first_ms == 0 || (other.first_ms != 0 && other.first_ms < self.first_ms) {
+            self.first_ms = other.first_ms;
+        }
+        self.last_ms = self.last_ms.max(other.last_ms);
+        for (key, cell) in other.models {
+            self.models.entry(key).or_default().merge(&cell);
+        }
+    }
 }
 
-impl TenantModelStats {
+impl UsageCell {
     /// The cell's summed counters, for pricing.
     pub(crate) fn token_counts(&self) -> TokenCounts {
         TokenCounts {
@@ -1368,11 +1386,7 @@ impl TenantModelStats {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClientUsage {
     pub client: String,
-    pub requests: u64,
-    pub ok: u64,
-    pub errors: u64,
-    pub tokens_in: u64,
-    pub tokens_out: u64,
+    pub stats: Attribution,
 }
 
 impl ActivityLog {
@@ -1494,7 +1508,10 @@ impl ActivityLog {
             } else {
                 UNKNOWN_CLIENT.to_string()
             };
-            self.clients.entry(key).or_default().add(&totals);
+            self.clients.entry(key).or_default().merge(totals);
+        }
+        for (tenant, stats) in history.tenants {
+            self.tenants.entry(tenant).or_default().merge(stats);
         }
         self.windowed.merge_behind(history.windowed);
         // Tokens-per-day buckets (UI-3 U14) merge BY DAY so history lands on
@@ -2004,127 +2021,70 @@ impl ActivityLog {
         }
     }
 
-    /// Fold one finished request into its per-client bucket (issue #32).
-    /// `user_id` is the `metadata.user_id` (or `None` → the `unknown` bucket).
-    /// Bounded by [`MAX_CLIENTS`]: once that many distinct ids are tracked, a
-    /// brand-new id is merged into `unknown` rather than allocating a new
-    /// entry (already-tracked ids and `unknown` always accumulate). This is
-    /// counting only — it never affects whether the request was served.
-    /// `request = None` folds a sub-usage: tokens only, never a request.
-    fn record_client(
+    /// The client id and the authenticated tenant are different dimensions
+    /// of the same request. Book the same model, class and counters in each.
+    /// A sub-usage has no status and is never another request.
+    fn attribute(
         &mut self,
-        user_id: Option<&str>,
-        request: Option<u16>,
-        tokens: Option<TokenCounts>,
-    ) {
-        let key = match user_id {
-            Some(id) if !id.is_empty() => {
-                // Cap distinct named clients: an unseen id past the cap is
-                // folded into `unknown` so the map cannot grow unbounded.
-                if self.clients.contains_key(id) || self.clients.len() < MAX_CLIENTS {
-                    id.to_string()
-                } else {
-                    UNKNOWN_CLIENT.to_string()
-                }
-            }
-            _ => UNKNOWN_CLIENT.to_string(),
-        };
-        let bucket = self.clients.entry(key).or_default();
-        if let Some(status) = request {
-            bucket.requests += 1;
-            if status < 400 {
-                bucket.ok += 1;
-            } else {
-                bucket.errors += 1;
-            }
-        }
-        if let Some(t) = tokens {
-            bucket.tokens_in = bucket.tokens_in.saturating_add(t.input);
-            bucket.tokens_out = bucket.tokens_out.saturating_add(t.output);
-        }
-    }
-
-    /// Per-tenant attribution (multi-tenant #22): every finished request is
-    /// counted against the tenant id the auth gate resolved. `None` — only
-    /// pre-tenant replayed history — lands in `unknown`, NEVER in `local`
-    /// (coercing would silently inflate a live bucket). Model-attributed
-    /// requests additionally fold into the per-(group, model) breakdown the
-    /// keys panel prices; `now` stamps the first/last-seen span (replay
-    /// passes persisted timestamps, so restarts keep the real range).
-    #[allow(clippy::too_many_arguments)]
-    fn record_tenant(
-        &mut self,
-        tenant: Option<&str>,
+        identities: (Option<&str>, Option<&str>),
         request: Option<u16>,
         tokens: Option<TokenCounts>,
         class: crate::pricing::PriceClass,
-        group: Option<&str>,
-        model: Option<&str>,
+        serving: Option<(&str, &str)>,
         now: SystemTime,
     ) {
-        let key = match tenant {
-            Some(id) if !id.is_empty() => id.to_string(),
-            _ => UNKNOWN_CLIENT.to_string(),
-        };
-        let bucket = self.tenants.entry(key).or_default();
-        if let Some(status) = request {
-            bucket.totals.requests += 1;
-            if status < 400 {
-                bucket.totals.ok += 1;
-            } else {
-                bucket.totals.errors += 1;
-            }
-        }
-        if let Some(t) = tokens {
-            bucket.totals.tokens_in = bucket.totals.tokens_in.saturating_add(t.input);
-            bucket.totals.tokens_out = bucket.totals.tokens_out.saturating_add(t.output);
-        }
-        let at_ms = now
+        let (client, tenant) = identities;
+        let client = client
+            .filter(|id| {
+                !id.is_empty()
+                    && (self.clients.len() < MAX_CLIENTS || self.clients.contains_key(*id))
+            })
+            .unwrap_or(UNKNOWN_CLIENT);
+        let tenant = tenant.filter(|id| !id.is_empty()).unwrap_or(UNKNOWN_CLIENT);
+        let at = now
             .duration_since(UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
-        if bucket.first_ms == 0 || at_ms < bucket.first_ms {
-            bucket.first_ms = at_ms;
-        }
-        if at_ms > bucket.last_ms {
-            bucket.last_ms = at_ms;
-        }
-        if let (Some(group), Some(model)) = (group, model) {
-            let cell = bucket
-                .models
-                .entry((group.to_string(), normalize_model(model)))
-                .or_default();
-            if request.is_some() {
-                cell.requests += 1;
+            .unwrap_or_default();
+        let key = serving.map(|(group, model)| (group.to_owned(), normalize_model(model)));
+        let counts = Totals {
+            requests: u64::from(request.is_some()),
+            ok: u64::from(request.is_some_and(|status| status < 400)),
+            errors: u64::from(request.is_some_and(|status| status >= 400)),
+            tokens_in: tokens.map_or(0, |t| t.input),
+            tokens_out: tokens.map_or(0, |t| t.output),
+        };
+        for bucket in [
+            self.clients.entry(client.to_owned()).or_default(),
+            self.tenants.entry(tenant.to_owned()).or_default(),
+        ] {
+            bucket.totals.add(&counts);
+            if bucket.first_ms == 0 || at < bucket.first_ms {
+                bucket.first_ms = at;
             }
-            if let Some(t) = tokens {
-                cell.classes.add(class, &t);
-                cell.input = cell.input.saturating_add(t.input);
-                cell.output = cell.output.saturating_add(t.output);
-                cell.cache_read = cell.cache_read.saturating_add(t.cache_read.unwrap_or(0));
-                cell.cache_creation = cell
-                    .cache_creation
-                    .saturating_add(t.cache_creation.unwrap_or(0));
-                cell.cache_creation_extended = cell
-                    .cache_creation_extended
-                    .saturating_add(t.cache_creation_extended.unwrap_or(0));
-                cell.web_search_requests = cell
-                    .web_search_requests
-                    .saturating_add(t.web_search_requests.unwrap_or(0));
+            bucket.last_ms = bucket.last_ms.max(at);
+            if let Some(model) = &key {
+                bucket.models.entry(model.clone()).or_default().add(
+                    request.is_some(),
+                    tokens,
+                    class,
+                );
             }
         }
     }
 
     /// Full per-tenant aggregates (counts + model breakdown + span), for the
     /// dashboard document build.
-    pub(crate) fn tenant_stats(&self) -> &BTreeMap<String, TenantStats> {
+    pub(crate) fn tenant_stats(&self) -> &BTreeMap<String, Attribution> {
         &self.tenants
     }
 
     /// Per-client attribution lookup (issue #32), exercised by the tests.
     #[cfg(test)]
     pub(crate) fn client_totals(&self, client: &str) -> Totals {
-        self.clients.get(client).copied().unwrap_or_default()
+        self.clients
+            .get(client)
+            .map(|stats| stats.totals)
+            .unwrap_or_default()
     }
 
     /// Snapshot of every per-client attribution row (issue #32), sorted by
@@ -2134,20 +2094,18 @@ impl ActivityLog {
         let mut rows: Vec<ClientUsage> = self
             .clients
             .iter()
-            .map(|(client, t)| ClientUsage {
+            .map(|(client, stats)| ClientUsage {
                 client: client.clone(),
-                requests: t.requests,
-                ok: t.ok,
-                errors: t.errors,
-                tokens_in: t.tokens_in,
-                tokens_out: t.tokens_out,
+                stats: stats.clone(),
             })
             .collect();
         rows.sort_by(|a, b| {
-            b.requests
-                .cmp(&a.requests)
-                .then((b.tokens_in + b.tokens_out).cmp(&(a.tokens_in + a.tokens_out)))
-                .then(a.client.cmp(&b.client))
+            let (left, right) = (&a.stats.totals, &b.stats.totals);
+            right
+                .requests
+                .cmp(&left.requests)
+                .then_with(|| right.tokens().cmp(&left.tokens()))
+                .then_with(|| a.client.cmp(&b.client))
         });
         rows
     }
@@ -2341,19 +2299,13 @@ impl ActivityLog {
                     .map(|i| self.in_flight.remove(i))
                     .and_then(|r| r.account);
                 let account = account.or(routed);
-                // Per-client attribution (issue #32): every finished request is
-                // counted against its `metadata.user_id` client bucket (the
-                // `unknown` bucket when absent), independent of routing — so
-                // pre-routing failures are attributed too, never dropped.
-                self.record_client(user_id.as_deref(), Some(status), tokens);
-                // Per-tenant attribution (multi-tenant #22), same independence.
-                self.record_tenant(
-                    tenant.as_deref(),
+                let identities = (user_id.as_deref(), tenant.as_deref());
+                self.attribute(
+                    identities,
                     Some(status),
                     tokens,
                     price_class,
-                    group.as_deref(),
-                    model.as_deref(),
+                    group.as_deref().zip(model.as_deref()),
                     now,
                 );
                 // Same derived-title rule as the start fold (a finish whose
@@ -2437,14 +2389,12 @@ impl ActivityLog {
                 for sub in &sub_usage {
                     let tokens = Some(sub.tokens);
                     let sub_model = sub.model.as_deref().or(model.as_deref());
-                    self.record_client(user_id.as_deref(), None, tokens);
-                    self.record_tenant(
-                        tenant.as_deref(),
+                    self.attribute(
+                        identities,
                         None,
                         tokens,
                         sub.price_class,
-                        group.as_deref(),
-                        sub_model,
+                        group.as_deref().zip(sub_model),
                         now,
                     );
                     let bucket = match &account {
@@ -2498,6 +2448,7 @@ impl ActivityLog {
                         client_name: None,
                         sub_usage,
                         price_class,
+                        price: None,
                     },
                 });
             }
@@ -3527,11 +3478,11 @@ mod tests {
         // total across rows equals the number of finished requests (none lost).
         let rows = log.client_usage();
         assert_eq!(rows.len(), 3, "alice, bob, unknown");
-        let total_requests: u64 = rows.iter().map(|r| r.requests).sum();
+        let total_requests: u64 = rows.iter().map(|r| r.stats.totals.requests).sum();
         assert_eq!(total_requests, 6, "every finished request attributed");
         // alice (2) and unknown (3) outrank bob (1); unknown leads on requests.
         assert_eq!(rows[0].client, UNKNOWN_CLIENT);
-        assert_eq!(rows[0].requests, 3);
+        assert_eq!(rows[0].stats.totals.requests, 3);
     }
 
     /// A `finished_client` variant carrying a tenant attribution id
@@ -4437,6 +4388,11 @@ mod tests {
             a.client_usage(),
             b.client_usage(),
             "per-client attribution must match after restore (issue #32)"
+        );
+        assert_eq!(
+            a.tenant_stats(),
+            b.tenant_stats(),
+            "tenant history must survive a restart"
         );
         for acct in accounts {
             assert_eq!(

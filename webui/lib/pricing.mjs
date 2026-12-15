@@ -84,12 +84,12 @@ export function solveRates(usageStats) {
   const byModel = new Map();
   for (const u of usageStats || []) {
     if (!u || u.priced === false || (u.gran !== 'hour' && u.gran !== 'day')) continue;
-    // A row with price classes comes from a daemon that prices every row, so its 0 is a real price
-    // (an explicitly free class); an older row's 0 may mean "not priced", so it is not solved.
-    const classed = (u.price_classes || []).length > 0;
-    if (!classed && !(u.cost_usd > 0)) continue;
+    // A zero is evidence only with an explicit price or a priced class share. Older
+    // unmarked aggregates used zero for unknown rates too.
+    const allowZero = u.priced === true || (u.price_classes || []).length > 0;
+    if (u.cost_usd == null || (!allowZero && !(u.cost_usd > 0))) continue;
     for (const x of samples(u)) {
-      if (classed ? !(x.cost_usd >= 0) || !COLS.some(c => c.get(x) > 0) : !(x.cost_usd > 0)) continue;
+      if (allowZero ? !(x.cost_usd >= 0) || !COLS.some(c => c.get(x) > 0) : !(x.cost_usd > 0)) continue;
       if (!byModel.has(x.key)) byModel.set(x.key, []);
       byModel.get(x.key).push(x);
     }
@@ -132,8 +132,9 @@ export function solveRates(usageStats) {
 export function avgPerRequest(modelUsage) {
   const m = new Map();
   for (const u of modelUsage || []) {
-    const own = (u.cost_usd || 0) - (u.sub_cost_usd || 0);
-    if (u.requests && own > 0) m.set(u.model, own / u.requests);
+    if (!u.requests || u.priced === false || u.cost_usd == null) continue;
+    const own = u.cost_usd - (u.sub_cost_usd || 0);
+    if (own > 0 || (own === 0 && u.priced === true)) m.set(u.model, own / u.requests);
   }
   return m;
 }
@@ -153,8 +154,13 @@ export function ratesFor(rates, model, cls) {
   return rates.get(rateKey(model, cls)) || rates.get(model) || null;
 }
 
+// No counters means no basis for a per-request average (e.g. a failed dispatch).
+export function hasUsage(t) {
+  return !!(t && (t.input || t.output || t.cache_read || t.cache_creation || t.web_search_requests));
+}
+
 export function priceTokens(model, t, rates, avg, cls) {
-  if (!t || (cls && cls.unbilled)) return 0;
+  if (!hasUsage(t) || (cls && cls.unbilled)) return 0;
   const r = ratesFor(rates, model, cls);
   if (r) return priceCounts(t, r);
   return (avg && avg.get(model)) || 0;
@@ -165,7 +171,7 @@ export function priceTokens(model, t, rates, avg, cls) {
  *  sub-usage (#278: advisor / compaction / billed fallback attempt) at its own model's rates. A
  *  sub-usage on a model with no solved rate adds nothing (a per-request average would overcount). */
 export function priceRow(row, rates, avg) {
-  if (row.cost_usd != null) return row.cost_usd;
+  if (row.priced !== false && row.cost_usd != null) return row.cost_usd;
   return (row.sub_usage || []).reduce((sum, s) => {
     const model = s.model || row.model;
     return sum + (ratesFor(rates, model, s.price_class) ? priceTokens(model, s.tokens, rates, null, s.price_class) : 0);

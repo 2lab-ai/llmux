@@ -277,7 +277,17 @@ instead of claiming budget equivalence.
 
 llmux maps `incomplete_details.reason: "max_output_tokens"` to Anthropic `stop_reason:
 "max_tokens"`, keeping the partial text and the true upstream usage — the reported
-`output_tokens` is never reduced to the number you asked for (`src/provider/responses.rs:725-743`).
+`output_tokens` is never reduced to the number you asked for (`incomplete_retains_upstream_usage`).
+
+**Responses accounting (2026-12-15, local tests).** Native Codex and translated Codex/Grok
+count the first terminal event's usage once, even on failure or incomplete output. Prompt tokens
+split into cache reads, writes up to the remaining prompt, and fresh input. Extended writes are
+part of writes; reasoning is already in output. Grok uses a recognized terminal `response.model`,
+then the one from `response.created`, otherwise the resolved request model. `grok-4.7-build` uses
+standard 4.7 rates; `grok-4.7-build-fast` is a distinct model, not a service-tier flag. Neither
+`client_model` nor subscription ticks determine API-equivalent cost. Tests:
+`wire_accounting_conserves_prompt_on_both_responses_paths` and
+`wire_accounting_grok_books_the_reported_model_not_the_stamp`.
 
 ## Gemini: no cap sent, thought signatures replayed
 
