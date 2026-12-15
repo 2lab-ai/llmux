@@ -1409,14 +1409,107 @@ async fn accounting_row(proxy: &Proxy) -> serde_json::Value {
     row.clone()
 }
 
-fn assert_local_quote(row: &serde_json::Value) {
+fn assert_no_inference_quote(row: &serde_json::Value) {
     assert!(
         row["tokens"].is_null(),
         "an estimate is not metering: {row}"
     );
     assert_eq!(row["cost_usd"], 0.0);
     assert_eq!(row["priced"], true, "{row}");
-    assert_eq!(row["price_class"]["local"], true);
+    assert_eq!(row["price_class"]["non_inference"], true);
+}
+
+#[tokio::test]
+async fn wire_accounting_native_claude_count_is_free_but_not_measured_usage() {
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let client = reqwest::Client::new();
+    let body = r#"{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}"#;
+    for url in [
+        "/v1/messages/count_tokens",
+        "/v1/messages/count_tokens?beta=true",
+    ] {
+        mock.push(ScriptedResponse::ok(r#"{"input_tokens":12345}"#));
+        let response = client
+            .post(proxy.url(url))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["input_tokens"],
+            12345
+        );
+    }
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 2);
+    assert!(seen
+        .iter()
+        .all(|r| r.method == "POST" && r.path == "/v1/messages/count_tokens"));
+    finished_origins(&proxy, 2).await;
+    let doc = accounting_doc(&proxy).await;
+    let model = &doc["model_usage"][0];
+    assert_eq!(model["group"], "claude");
+    assert_eq!(model["requests"], 2);
+    assert_eq!(model["priced"], true, "{model}");
+    assert_eq!(model["non_inference_requests"], 2);
+    assert_eq!(model["tokens_in"], 0);
+    let calendar = doc["usage_stats"].as_array().unwrap();
+    assert_eq!(calendar.len(), 3);
+    for bucket in calendar {
+        assert_eq!(bucket["priced"], true, "{bucket}");
+        assert!(bucket["missing"].is_null());
+        assert_eq!(bucket["cost_usd"], 0.0);
+    }
+    for row in doc["activity"]["completed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "request")
+    {
+        assert_no_inference_quote(row);
+    }
+    mock.push(ScriptedResponse::ok(
+        r#"{"usage":{"input_tokens":1000,"output_tokens":100}}"#,
+    ));
+    let response = post_messages(&client, &proxy, body).await;
+    assert_eq!(response.status(), 200);
+    finished_origins(&proxy, 3).await;
+    let doc = accounting_doc(&proxy).await;
+    let model = &doc["model_usage"][0];
+    assert_eq!(model["requests"], 3);
+    assert_eq!(model["non_inference_requests"], 2);
+    assert_eq!(model["priced"], true);
+    assert_eq!(model["tokens_in"], 1000);
+    assert_eq!(model["tokens_out"], 100);
+    assert!((model["cost_usd"].as_f64().unwrap() - 0.006).abs() < 1e-12);
+    assert!(doc["usage_stats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|b| b["priced"] == true && b["cost_usd"] == model["cost_usd"]));
+}
+
+#[tokio::test]
+async fn wire_accounting_query_mentioning_count_tokens_is_still_inference() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::ok(r#"{"input_tokens":12345}"#));
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let response = reqwest::Client::new()
+        .post(proxy.url("/v1/messages?hint=count_tokens"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(mock.seen()[0].path, "/v1/messages");
+    let row = accounting_row(&proxy).await;
+    assert_eq!(row["priced"], false);
+    assert_ne!(row["msg_kind"], "count");
+    assert!(row["tokens"].is_null());
 }
 
 #[tokio::test]
@@ -1439,7 +1532,7 @@ async fn wire_accounting_empty_provider_error_is_not_a_local_refusal() {
     let row = accounting_row(&proxy).await;
     assert!(row["tokens"].is_null());
     assert_eq!(row["priced"], false, "{row}");
-    assert!(row["price_class"]["local"].is_null());
+    assert!(row["price_class"]["non_inference"].is_null());
 }
 
 #[tokio::test]
@@ -2038,7 +2131,7 @@ async fn codex_count_tokens_is_estimated_locally() {
         mock.seen().is_empty(),
         "count_tokens must not reach the codex upstream"
     );
-    assert_local_quote(&accounting_row(&proxy).await);
+    assert_no_inference_quote(&accounting_row(&proxy).await);
 
     let response = client
         .get(proxy.url("/v1/unsupported"))
@@ -4374,7 +4467,7 @@ async fn openrouter_count_tokens_is_answered_locally_not_proxied() {
         mock.seen().is_empty(),
         "count_tokens must never reach the openrouter upstream (it 404s there)"
     );
-    assert_local_quote(&accounting_row(&proxy).await);
+    assert_no_inference_quote(&accounting_row(&proxy).await);
 }
 
 /// An openrouter account must refuse endpoints outside the Messages API with a
@@ -4832,7 +4925,7 @@ async fn gemini_refuses_claude_code_without_an_upstream_call() {
 
     let response = post_claude_code(&client, &proxy, body).await;
     assert_claude_code_gemini_refused(response, "gemini", &mock).await;
-    assert_local_quote(&accounting_row(&proxy).await);
+    assert_no_inference_quote(&accounting_row(&proxy).await);
 
     mock.push(ScriptedResponse::sse_plain(
         &gemini_text_turn("Hello from gemini"),
@@ -6615,7 +6708,7 @@ async fn compat_count_tokens_image_is_400(flavor: CompatFlavor) {
     );
     assert!(mock.seen().is_empty());
     assert_eq!(mock.token_hits(), 0);
-    assert_local_quote(finished_row(&accounting_doc(&proxy).await));
+    assert_no_inference_quote(finished_row(&accounting_doc(&proxy).await));
 }
 
 #[tokio::test]

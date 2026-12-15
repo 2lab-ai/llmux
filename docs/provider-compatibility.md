@@ -312,8 +312,10 @@ estimated charge survive. The missing side is marked under `tokens.missing`; it 
 measured zero. Explicit numeric zeros on both sides at known rates remain a complete zero.
 Messages streams combine prompt counts with cumulative completion updates. A serving
 fallback replaces the previous attempt’s counts. Local token estimates and refusals cost
-zero even after account selection if no inference was attempted. An empty upstream error
-is not proof of a free request. Saved quotes are not rewritten (`wire_accounting_*`).
+zero even after account selection if no inference was attempted. Native Claude
+[`POST /v1/messages/count_tokens`](https://platform.claude.com/docs/en/build-with-claude/token-counting#pricing-and-rate-limits)
+is free too: the returned input count is an estimate, not billed usage. An empty upstream
+error on a generation request is not proof of a free request. Saved quotes are not rewritten (`wire_accounting_*`).
 Gemini uses the last `usageMetadata` with numeric prompt, candidate or thought counts;
 an empty object does not erase an earlier measurement.
 

@@ -329,9 +329,10 @@ models and explicit zero overrides. `false` means the total is not known, even
 if `cost_usd` contains a known subtotal. The terminal shows `—` for an unknown
 price and `+?` after a positive subtotal in activity and calendar views. A
 local estimate or refusal before any inference attempt costs zero even after
-routing. It counts as a request, not as measured tokens. `price_class.local`
-preserves that distinction on replay. After dispatch, an empty response does
-not prove the work was free. When only one side was measured, `tokens.missing`
+routing. Native Claude token counting is also free, even though it goes to
+Anthropic. `price_class.non_inference` keeps both kinds of request out of
+inference averages and token totals on replay. An empty response to a sent
+inference does not prove the work was free. When only one side was measured, `tokens.missing`
 identifies the gap; model and calendar rows keep it even after other requests
 add measured tokens. Both local and attached
 views use the daemon's quote. A legacy document without a quote can fall back

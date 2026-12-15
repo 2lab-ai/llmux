@@ -294,10 +294,10 @@ pub struct PriceClass {
     /// other fact is cleared on such a request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unbilled: bool,
-    /// llmux answered without attempting inference. Unlike an Anthropic
-    /// refusal, this requires neither provider usage nor a model rate.
+    /// Local answer or free token-count endpoint. Neither an inference nor
+    /// an Anthropic refusal: there is no measured prompt or rate to require.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub local: bool,
+    pub non_inference: bool,
 }
 
 impl PriceClass {
@@ -308,7 +308,7 @@ impl PriceClass {
         us_inference: false,
         rates_from: None,
         unbilled: false,
-        local: false,
+        non_inference: false,
     };
 
     /// The class of an unbilled refusal (#283).
@@ -317,14 +317,32 @@ impl PriceClass {
         ..Self::STANDARD
     };
 
-    pub const LOCAL: Self = Self {
-        local: true,
+    pub const NON_INFERENCE: Self = Self {
+        non_inference: true,
         ..Self::STANDARD
     };
 
+    /// Token counting is free even on the native HTTP path. Older logs may
+    /// contain a default zero instead of no usage. Never discard real counters.
+    pub(crate) fn for_operation(
+        self,
+        method: &str,
+        path: &str,
+        tokens: Option<&TokenCounts>,
+    ) -> Self {
+        if method == "POST"
+            && crate::proxy::classify::is_token_count(path)
+            && tokens.is_none_or(|t| t.total() == 0 && t.web_search_requests.unwrap_or(0) == 0)
+        {
+            Self::NON_INFERENCE
+        } else {
+            self
+        }
+    }
+
     /// Missing counters affect only potentially billable work.
     pub(crate) fn missing_counts(self, tokens: Option<&TokenCounts>) -> crate::tui::MissingCounts {
-        if self.local || self.unbilled {
+        if self.non_inference || self.unbilled {
             return Default::default();
         }
         tokens.map_or(
@@ -343,7 +361,7 @@ impl PriceClass {
 
     /// Resolve the class of one request (or sub-usage) of `(group, model)`
     /// from its own facts: `tokens` (its prompt), `fast`, the UTC `day` it
-    /// was recorded on, and the proxy's local, refusal and geography marks.
+    /// was recorded on, and the non-inference, refusal and geography marks.
     /// Only Claude honors the latter two. Uses built-in data only, never a config
     /// override, so every path that records a request classifies it the
     /// same way: the boundary and the dated changes of the model's built-in
@@ -356,8 +374,8 @@ impl PriceClass {
         fast: bool,
         day: RateDay,
     ) -> Self {
-        if self.local {
-            return Self::LOCAL;
+        if self.non_inference {
+            return Self::NON_INFERENCE;
         }
         let claude = group.eq_ignore_ascii_case("claude");
         if self.unbilled && claude {
@@ -388,8 +406,8 @@ impl PriceClass {
     /// A short human label (`long context` / `fast` / `rates from
     /// 2026-12-01` / `unbilled refusal`), empty for the standard class.
     pub fn label(&self) -> String {
-        if self.local {
-            return "local (no inference)".to_string();
+        if self.non_inference {
+            return "no inference".to_string();
         }
         if self.unbilled {
             return "unbilled refusal".to_string();
@@ -414,13 +432,15 @@ impl PriceClass {
 /// Resolve the price class of a finished request and of each of its
 /// sub-usages, once, at the instant `at` the dashboard hub records it —
 /// before the request is persisted, metered and folded, so all three carry
-/// the same classes. The request keeps the proxy's local, unbilled and US-only
+/// the same classes. The request keeps the non-inference, unbilled and US-only
 /// marks ([`PriceClass::resolve`]); a sub-usage is classified on its own
 /// model (`None` → the request's) and prompt, its own speed (the proxy's
 /// mark on it) and the request's day and geography, never as an unbilled
 /// refusal. Every other event is left alone.
 pub fn classify_finished(event: &mut crate::tui::ActivityEvent, at: std::time::SystemTime) {
     let crate::tui::ActivityEvent::RequestFinished {
+        method,
+        path,
         tokens,
         group,
         model,
@@ -444,7 +464,9 @@ pub fn classify_finished(event: &mut crate::tui::ActivityEvent, at: std::time::S
         us_inference: price_class.us_inference,
         ..PriceClass::STANDARD
     };
-    *price_class = price_class.resolve(group, model, &tokens.unwrap_or_default(), fast, day);
+    *price_class = price_class
+        .for_operation(method, path, tokens.as_ref())
+        .resolve(group, model, &tokens.unwrap_or_default(), fast, day);
     for sub in sub_usage.iter_mut() {
         // The proxy marked each sub-usage's own speed
         // (`crate::proxy::sse::StreamUsage::mark_sub_speeds`): a fallback
@@ -1469,7 +1491,7 @@ pub fn class_cost(
     tokens: &TokenCounts,
     overrides: &HashMap<String, ModelPrice>,
 ) -> Option<f64> {
-    if class.local {
+    if class.non_inference {
         return Some(0.0);
     }
     let price = price_for(group, model, overrides)?;
@@ -1478,7 +1500,7 @@ pub fn class_cost(
 
 /// The one cost formula every entry point reduces to.
 fn price_tokens(price: &ModelPrice, group: &str, class: PriceClass, tokens: &TokenCounts) -> f64 {
-    if class.local || class.unbilled {
+    if class.non_inference || class.unbilled {
         return 0.0;
     }
     let rates = price.rates(class);

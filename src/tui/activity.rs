@@ -272,12 +272,12 @@ const USAGE_HOURLY_RETAIN_HOURS: u64 = 72;
 /// months beyond this are still covered by the unbounded monthly rollup.
 const USAGE_DAILY_RETAIN_DAYS: u64 = 180;
 
-/// Whether the recorded subtotal can stand for the whole aggregate. Local
-/// answers count as requests but never as evidence of an inference rate.
+/// Request totals include local answers and token-count probes. Neither
+/// supplies evidence for an inference rate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct UsageCoverage {
     pub missing: MissingCounts,
-    pub local_requests: u64,
+    pub non_inference_requests: u64,
     // A sub-inference needs a rate too, even when this model served no requests.
     has_inference: bool,
 }
@@ -286,19 +286,21 @@ impl UsageCoverage {
     fn record(&mut self, class: crate::pricing::PriceClass, tokens: Option<&TokenCounts>) {
         self.merge(Self {
             missing: class.missing_counts(tokens),
-            local_requests: u64::from(class.local),
-            has_inference: !class.local,
+            non_inference_requests: u64::from(class.non_inference),
+            has_inference: !class.non_inference,
         });
     }
 
     fn merge(&mut self, other: Self) {
         self.missing = self.missing.union(other.missing);
-        self.local_requests = self.local_requests.saturating_add(other.local_requests);
+        self.non_inference_requests = self
+            .non_inference_requests
+            .saturating_add(other.non_inference_requests);
         self.has_inference |= other.has_inference;
     }
 
-    pub fn local_only(self) -> bool {
-        self.local_requests > 0 && !self.has_inference
+    pub fn non_inference_only(self) -> bool {
+        self.non_inference_requests > 0 && !self.has_inference
     }
 }
 
@@ -686,7 +688,7 @@ pub(crate) fn normalize_model(model: &str) -> String {
 /// after the `:` — one bucket per method, not one per model.
 fn endpoint_class(path: &str) -> String {
     let p = path.split('?').next().unwrap_or(path);
-    if p.contains("count_tokens") {
+    if crate::proxy::classify::is_token_count(p) {
         "count_tokens".to_string()
     } else if p.contains("/messages") {
         "messages".to_string()
@@ -1881,7 +1883,7 @@ impl ActivityLog {
                 web_search_requests: c.web_search_requests,
                 price_classes: c.classes.shares(),
                 missing: c.coverage.missing,
-                local_only: c.coverage.local_only(),
+                non_inference_only: c.coverage.non_inference_only(),
                 rate_known: None,
                 // Priced at doc-build time (the log holds no pricing config);
                 // conservative `false` here so a row that ever bypasses the
@@ -2350,6 +2352,9 @@ impl ActivityLog {
                     .map(|i| self.in_flight.remove(i))
                     .and_then(|r| r.account);
                 let account = account.or(routed);
+                // Pre-marker history bypasses classify_finished. Recover the
+                // operation, not today's rates, and keep any saved quote.
+                let price_class = price_class.for_operation(&method, &path, tokens.as_ref());
                 let identities = (user_id.as_deref(), tenant.as_deref());
                 self.attribute(
                     identities,

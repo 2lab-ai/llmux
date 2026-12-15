@@ -95,7 +95,7 @@ function solve(A, b) {
 export function solveRates(usageStats) {
   const byModel = new Map();
   for (const u of usageStats || []) {
-    if (!u || (u.gran !== 'hour' && u.gran !== 'day') || u.local_only) continue;
+    if (!u || (u.gran !== 'hour' && u.gran !== 'day') || u.non_inference_only) continue;
     // A partial subtotal prices exactly its measured counters. Require explicit
     // rate evidence before using it: older daemons used zero for unknown rates.
     if (u.rate_known === false || (u.priced === false && u.rate_known !== true)) continue;
@@ -150,7 +150,7 @@ export function solveRates(usageStats) {
 export function avgPerRequest(modelUsage) {
   const m = new Map();
   for (const u of modelUsage || []) {
-    const requests = u.requests - (u.local_requests || 0);
+    const requests = u.requests - (u.non_inference_requests || 0);
     if (!(requests > 0) || u.priced === false || u.cost_usd == null) continue;
     const own = u.cost_usd - (u.sub_cost_usd || 0);
     if (own > 0 || (own === 0 && u.priced === true)) m.set(u.model, own / requests);
@@ -192,7 +192,7 @@ export function hasUsage(t) {
 // A bucket combines counters only within one (model, class, request vs sub-usage).
 // Sub-usages have no requests of their own and never take a per-request average.
 export function estimateTokens(model, t, cls, rates, avg, requests) {
-  if (!hasUsage(t) || cls?.unbilled || cls?.local) return { cost: 0, costIncomplete: false };
+  if (!hasUsage(t) || cls?.unbilled || cls?.non_inference) return { cost: 0, costIncomplete: false };
   const r = ratesFor(rates, model, cls);
   if (r) return countQuote(t, r);
   const unit = requests ? avg?.get(model) : null;

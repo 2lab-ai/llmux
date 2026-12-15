@@ -107,8 +107,8 @@ itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) 
   and restores the estimate. Session detail refreshes when the quote becomes complete or a
   newly learned rate changes the session estimate.
 - A dispatched inference without usage has an incomplete quote, unlike a provider reporting
-  both zero counters at a known rate. Local token estimates and refusals before the first
-  dispatch cost zero. Their estimates never become measured usage or affect the model average.
+  both zero counters at a known rate. Local answers and native Claude token-count requests
+  cost zero. They count as requests but not as measured usage or inference-average samples.
   If only one side was reported, `tokens.missing.input` or `tokens.missing.output` marks
   the gap. Keep the measured side and its subtotal, even when it costs zero. Activity and
   chat show `+?` on positive subtotals and `—` instead of an unknown price.
@@ -123,7 +123,7 @@ itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) 
   counters. For example, $8 for two million known input tokens can price an older
   million-token input at $4 even when the other request omitted its output. It tells us
   nothing about the output rate. If rates cannot be solved, only complete model rows
-  supply per-request averages. Exclude `local_requests` and sub-inference charges from
+  supply per-request averages. Exclude `non_inference_requests` and sub-inference charges from
   that calculation. Never apply an average to a sub-inference. An unresolved component
   contributes no dollars and marks the estimate incomplete, unlike a known zero rate.
   A daemon price already includes advisor calls, compactions and billed fallback attempts;

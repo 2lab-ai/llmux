@@ -761,7 +761,7 @@ impl ForwardContext {
     /// dispatch was attempted, even a local retry exit may hide upstream work.
     fn unmetered_class(&self) -> crate::pricing::PriceClass {
         if self.dispatched.is_none() {
-            crate::pricing::PriceClass::LOCAL
+            crate::pricing::PriceClass::NON_INFERENCE
         } else {
             crate::pricing::PriceClass::STANDARD
         }
@@ -1688,7 +1688,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
                 excerpt: None,
                 tenant,
                 sub_usage: Vec::new(),
-                price_class: crate::pricing::PriceClass::LOCAL,
+                price_class: crate::pricing::PriceClass::NON_INFERENCE,
             });
             // The Gemini API answers in its own envelope; Messages and
             // Responses keep the Anthropic shape they always had here.
@@ -1725,7 +1725,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
             excerpt: None,
             tenant: tenant.clone(),
             sub_usage: Vec::new(),
-            price_class: crate::pricing::PriceClass::LOCAL,
+            price_class: crate::pricing::PriceClass::NON_INFERENCE,
         });
         ingress::error(endpoint_origin, status, detail)
     };
@@ -2359,7 +2359,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             return ctx.claude_code_gemini_refusal(state, Some(&account));
         }
         let request_path = ctx.path_query.split('?').next().unwrap_or("").to_string();
-        let count_tokens = request_path == "/v1/messages/count_tokens";
+        let count_tokens = super::classify::is_token_count(&request_path);
 
         // 2. Responses compatibility gate (codex/grok), BEFORE the refresh:
         // a request the flavor cannot carry is answered locally, so a doomed
@@ -2372,12 +2372,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // stays the legacy local estimate in step 4), which also answers a
         // body the adapter refuses before any refresh or project lookup.
         let gate = match responses_flavor(served) {
-            Some(flavor)
-                if matches!(
-                    request_path.as_str(),
-                    "/v1/messages" | "/v1/messages/count_tokens"
-                ) =>
-            {
+            Some(flavor) if count_tokens || request_path == "/v1/messages" => {
                 Some(CompatTarget::Responses {
                     flavor,
                     count_tokens,
@@ -2715,7 +2710,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         ctx.served_by = Some(served);
         if messages_only && ctx.native.is_none() {
             let path = request_path.as_str();
-            if path == "/v1/messages/count_tokens" {
+            if count_tokens {
                 // OpenRouter and gemini: the Responses flavors already
                 // answered their count above (pre-refresh), so this arm is
                 // the unchanged legacy estimate for the groups the

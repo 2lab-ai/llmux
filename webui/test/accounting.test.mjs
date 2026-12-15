@@ -406,8 +406,8 @@ test('a free multi-counter override is evidence only for the measured columns', 
   assert.equal(card().costIncomplete, false);
 });
 
-test('local counts never supply or dilute an inference average, including advisor-only work', () => {
-  const sample = { model, requests: 3, local_requests: 2, priced: true, cost_usd: 6, sub_cost_usd: 2 };
+test('local and native counts never supply or dilute an inference average, including advisor-only work', () => {
+  const sample = { model, requests: 3, non_inference_requests: 2, priced: true, cost_usd: 6, sub_cost_usd: 2 };
   assert.equal(avgPerRequest([sample]).get(model), 4);
   assert.equal(avgPerRequest([{ ...sample, requests: 2, cost_usd: 2 }]).size, 0);
   assert.equal(avgPerRequest([{ ...sample, requests: 2, cost_usd: 0, sub_cost_usd: 0 }]).size, 0);

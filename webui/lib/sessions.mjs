@@ -65,7 +65,7 @@ function addCost(bucket, row, sign) {
   if (cost != null) { bucket.cost += sign * cost; return; }
   const add = (usage, request) => {
     const { tokens, price_class: cls } = usage;
-    if (!hasUsage(tokens) || cls?.unbilled || cls?.local) return;
+    if (!hasUsage(tokens) || cls?.unbilled || cls?.non_inference) return;
     const model = usage.model || row.model, key = JSON.stringify([model, classKey(cls), request]);
     let t = bucket.models.get(key);
     if (!t) { t = { model, cls, requests: 0, ...zeroCounts() }; bucket.models.set(key, t); }

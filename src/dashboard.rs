@@ -527,7 +527,8 @@ fn activity_price(
         // Keep the fallback for pre-routing rejections on older activity logs.
         (g, _, None)
             if sub_usage.is_empty()
-                && (class.local || (g.is_none() && matches!(outcome, (400..=599, None)))) =>
+                && (class.non_inference
+                    || (g.is_none() && matches!(outcome, (400..=599, None)))) =>
         {
             crate::pricing::RequestPrice {
                 usd: 0.0,
@@ -1114,9 +1115,9 @@ pub struct DailyPerfDoc {
 /// absent in older docs → no usage rows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageStatDoc {
-    /// No provider work to price, even on a model with no published rate.
+    /// No inference to price, even on a model with no published rate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub local_only: bool,
+    pub non_inference_only: bool,
     /// Whether the daemon could price the measured counters. Unlike `priced`,
     /// this is independent of missing counters. Absent on older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1446,7 +1447,7 @@ pub struct GlobalTotalsDoc {
 pub struct ModelUsageDoc {
     /// Included in `requests` but not in the denominator for inference costs.
     #[serde(default, skip_serializing_if = "is_zero")]
-    pub local_requests: u64,
+    pub non_inference_requests: u64,
     #[serde(default, skip_serializing_if = "crate::tui::MissingCounts::is_empty")]
     pub missing: crate::tui::MissingCounts,
     pub group: String,
@@ -1499,7 +1500,7 @@ pub struct ModelUsageDoc {
     /// The part of `cost_usd` booked from SUB-USAGES (#278: advisor /
     /// compaction / billed fallback attempt that requests of any model ran
     /// on this one) — tokens with no request of this row, so a per-request
-    /// average excludes both this amount and local requests. Additive: omitted
+    /// average excludes this amount and non-inference requests. Additive: omitted
     /// when 0, absent (→ 0) in docs from older daemons.
     #[serde(default, skip_serializing_if = "is_zero_usd")]
     pub sub_cost_usd: f64,
@@ -2095,9 +2096,10 @@ fn model_usage_docs(
             last_used_ms: epoch_ms(m.last_used),
             in_flight: 0,
             missing: m.coverage.missing,
-            local_requests: m.coverage.local_requests,
+            non_inference_requests: m.coverage.non_inference_requests,
             priced: Some(
-                m.coverage.local_only() || (cost_usd.is_some() && m.coverage.missing.is_empty()),
+                m.coverage.non_inference_only()
+                    || (cost_usd.is_some() && m.coverage.missing.is_empty()),
             ),
             cost_usd: cost_usd.unwrap_or_default(),
             accounts: m
@@ -2178,7 +2180,7 @@ fn model_usage_docs(
             // The per-request cost lands on the row once the request finishes.
             cost_usd: 0.0,
             missing: Default::default(),
-            local_requests: 0,
+            non_inference_requests: 0,
             priced: Some(true),
             sub_cost_usd: 0.0,
         });
@@ -2473,7 +2475,7 @@ pub(crate) fn dashboard_doc(
     let (model_usage, total_cost_usd) = model_usage_docs(hub, now, &meta.pricing_overrides);
 
     // The same lookup supplies the subtotal and evidence for estimating older
-    // history. Only a local-only row needs no rate to be a complete zero.
+    // history. A row with no inference needs no rate to be a complete zero.
     let usage_stats: Vec<UsageStatDoc> = hub
         .usage_stats
         .iter()
@@ -2488,7 +2490,7 @@ pub(crate) fn dashboard_doc(
             );
             UsageStatDoc {
                 rate_known: Some(cost.is_some()),
-                priced: r.local_only || (cost.is_some() && r.missing.is_empty()),
+                priced: r.non_inference_only || (cost.is_some() && r.missing.is_empty()),
                 cost_usd: cost.unwrap_or(0.0),
                 price_classes,
                 ..r.clone()
@@ -5515,6 +5517,56 @@ mod tests {
     }
 
     #[test]
+    fn token_counts_in_legacy_history_do_not_hide_missing_inference_usage() {
+        let path = hydrate_tmp("count-history");
+        let mut rows = Vec::new();
+        for (id, method, route, tokens) in [
+            (1, "POST", "/v1/messages/count_tokens", None),
+            (
+                2,
+                "POST",
+                "/v1/messages/count_tokens?beta=true",
+                Some(TokenCounts::default()),
+            ),
+            (3, "GET", "/v1/messages/count_tokens", None),
+            (4, "POST", "/v1/messages?count_tokens", None),
+            (5, "POST", "/v1/messages/count_tokens/other", None),
+        ] {
+            let mut row = finished_for(id, "a");
+            if let ActivityEvent::RequestFinished {
+                method: m,
+                path: p,
+                tokens: t,
+                ..
+            } = &mut row
+            {
+                *m = method.into();
+                *p = route.into();
+                *t = tokens;
+            }
+            rows.push(row);
+        }
+        let reader = DashboardHub::default();
+        for row in &rows[..2] {
+            crate::tui::activity::persist_request(Some(&path), row, now());
+        }
+        reader.hydrate_persisted(Some(&path), u64::MAX);
+        let _ = std::fs::remove_file(path);
+        let doc = seeded_free_doc(&reader);
+        assert_eq!(doc.model_usage[0].priced, Some(true));
+        assert_eq!(doc.model_usage[0].non_inference_requests, 2);
+        assert!(doc
+            .usage_stats
+            .iter()
+            .all(|s| s.priced && s.missing.is_empty()));
+        for event in rows.into_iter().skip(2) {
+            let hub = DashboardHub::default();
+            hub.apply_event(event, now());
+            assert_eq!(seeded_free_doc(&hub).model_usage[0].priced, Some(false));
+        }
+    }
+
+    #[test]
     fn local_quotes_need_no_model_rate_and_never_mask_a_real_inference() {
         let path = hydrate_tmp("local-only");
         let writer = DashboardHub::default();
@@ -5535,7 +5587,7 @@ mod tests {
                 *tokens = counts;
                 if local {
                     *path = "/v1/messages/count_tokens".into();
-                    *price_class = crate::pricing::PriceClass::LOCAL;
+                    *price_class = crate::pricing::PriceClass::NON_INFERENCE;
                 }
             }
             event
@@ -5544,7 +5596,7 @@ mod tests {
         let stored: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(stored["priced"], true);
-        assert_eq!(stored["price_class"]["local"], true);
+        assert_eq!(stored["price_class"]["non_inference"], true);
         assert!(stored["tokens"].is_null());
         let check = |hub: &DashboardHub, requests, local, priced: bool, missing: bool| {
             let doc = seeded_free_doc(hub);
@@ -5553,7 +5605,7 @@ mod tests {
                 (row.requests, row.priced, row.cost_usd),
                 (requests, Some(priced), 0.0)
             );
-            assert_eq!(row.local_requests, local);
+            assert_eq!(row.non_inference_requests, local);
             assert_eq!(!row.missing.is_empty(), missing);
             assert_eq!(doc.usage_stats.len(), 3);
             for bucket in doc.usage_stats {

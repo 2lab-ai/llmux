@@ -13085,7 +13085,7 @@ mod tests {
 
     fn model_row(group: &str, model: &str, tokens_in: u64, tokens_out: u64) -> ModelUsageDoc {
         ModelUsageDoc {
-            local_requests: 0,
+            non_inference_requests: 0,
             missing: Default::default(),
             group: group.into(),
             model: model.into(),
@@ -13649,7 +13649,7 @@ mod tests {
         assert_eq!(hits.table_scroll, None, "three sessions fit");
 
         let row = |bucket: u64, model: &str| crate::dashboard::UsageStatDoc {
-            local_only: false,
+            non_inference_only: false,
             rate_known: None,
             missing: Default::default(),
             gran: "day".into(),
@@ -15745,7 +15745,7 @@ mod tests {
         cost_usd: f64,
     ) -> crate::dashboard::UsageStatDoc {
         crate::dashboard::UsageStatDoc {
-            local_only: false,
+            non_inference_only: false,
             rate_known: None,
             missing: Default::default(),
             gran: gran.into(),
@@ -22321,7 +22321,7 @@ mod tests {
         use crate::scheduler::{AccountId, AccountSnapshot};
 
         let mut view = view_with(vec![crate::dashboard::ModelUsageDoc {
-            local_requests: 0,
+            non_inference_requests: 0,
             missing: Default::default(),
             group: "claude".into(),
             model: "claude-opus-4-8".into(),

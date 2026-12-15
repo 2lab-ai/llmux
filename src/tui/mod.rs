@@ -9471,7 +9471,7 @@ mod tests {
     #[test]
     fn usage_scroll_clamps_stored_offset_no_overscroll_debt() {
         let row = |bucket: u64| crate::dashboard::UsageStatDoc {
-            local_only: false,
+            non_inference_only: false,
             rate_known: None,
             missing: Default::default(),
             gran: "day".into(),
@@ -10156,7 +10156,7 @@ mod tests {
     #[test]
     fn usage_table_scrollbar_reaches_the_last_rows() {
         let row = |bucket: u64, model: &str| crate::dashboard::UsageStatDoc {
-            local_only: false,
+            non_inference_only: false,
             rate_known: None,
             missing: Default::default(),
             gran: "day".into(),
@@ -10238,7 +10238,7 @@ mod tests {
     #[test]
     fn usage_one_tall_bucket_scrolls_to_every_model() {
         let row = |i: usize| crate::dashboard::UsageStatDoc {
-            local_only: false,
+            non_inference_only: false,
             rate_known: None,
             missing: Default::default(),
             gran: "day".into(),
@@ -11764,7 +11764,7 @@ mod tests {
     fn stats_view() -> DashboardView {
         let mut v = empty_view();
         v.model_usage = vec![crate::dashboard::ModelUsageDoc {
-            local_requests: 0,
+            non_inference_requests: 0,
             missing: Default::default(),
             group: "codex".into(),
             model: "gpt-5.5".into(),
