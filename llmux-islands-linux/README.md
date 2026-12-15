@@ -51,7 +51,8 @@ brew install 2lab-ai/tap/llmux 2lab-ai/tap/llmux-islands
 brew install 2lab-ai/tap/llmux-preview 2lab-ai/tap/llmux-islands-preview
 ```
 
-Open **llmux Islands** in the application menu or run `llmux-islands-linux`.
+Open **llmux Islands (Homebrew)** or **llmux Islands (Homebrew Preview)** in
+the application menu, or run `llmux-islands-linux`.
 The cask links the matching CLI beside the app for local daemon startup and
 authentication. To check Qt and QML loading independently of the display or
 daemon, run the installed binary directly.
@@ -61,8 +62,8 @@ QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QSG_RHI_BACKEND=software \
   "$(brew --prefix)/bin/llmux-islands-linux" --smoke-test
 ```
 
-Use `llmux update` for upgrades or `llmux channel preview` / `llmux channel stable`
-to switch both packages. Reopen the app after the change.
+Use `llmux update` to upgrade the app and CLI on the active channel. Switch
+both with `llmux channel preview` or `llmux channel stable`. Reopen the app after the change.
 
 ## Build and run on Arch Linux
 

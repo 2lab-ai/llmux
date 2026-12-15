@@ -33,24 +33,40 @@ pub struct ControllerConfig {
     presentation: Presentation,
 }
 
+fn saved_key_for<'a>(settings: &'a settings::LocalSettings, endpoint: &str) -> Option<&'a str> {
+    settings
+        .api_key
+        .as_ref()
+        .filter(|_| settings.endpoint == endpoint)
+        .map(settings::ApiKey::expose_secret)
+}
+
 impl ControllerConfig {
     pub fn from_env(presentation: Presentation) -> Result<Self, ClientError> {
         let stored = settings::SettingsStore::discover()
             .and_then(|store| store.load())
             .unwrap_or_default();
-        let endpoint = match env::var("LLMUX_URL") {
-            Ok(endpoint) if !endpoint.trim().is_empty() => endpoint,
-            _ if !stored.endpoint.trim().is_empty() => stored.endpoint.clone(),
-            _ => DEFAULT_ENDPOINT.to_string(),
-        };
-        let api_key = match env::var("LLMUX_API_KEY") {
-            Ok(api_key) if !api_key.trim().is_empty() => Some(api_key),
-            _ => stored
-                .api_key
-                .as_ref()
-                .map(|api_key| api_key.expose_secret().to_string()),
-        };
-        Self::from_values(&endpoint, api_key, presentation)
+        Self::from_settings(
+            &stored,
+            env::var("LLMUX_URL").ok().as_deref(),
+            env::var("LLMUX_API_KEY").ok(),
+            presentation,
+        )
+    }
+
+    fn from_settings(
+        stored: &settings::LocalSettings,
+        url: Option<&str>,
+        override_key: Option<String>,
+        presentation: Presentation,
+    ) -> Result<Self, ClientError> {
+        let endpoint = url
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or(&stored.endpoint);
+        let key = override_key
+            .filter(|key| !key.trim().is_empty())
+            .or_else(|| saved_key_for(stored, endpoint).map(str::to_owned));
+        Self::from_values(endpoint, key, presentation)
     }
 
     pub fn from_values(
@@ -61,8 +77,8 @@ impl ControllerConfig {
         let client = ClientConfig::new(endpoint)?;
         let remote = client.is_remote();
         let api_key = api_key
-            .filter(|value| !value.trim().is_empty())
-            .map(SecretString::new);
+            .map(SecretString::new)
+            .filter(|value| remote && !value.expose_secret().trim().is_empty());
         Ok(Self {
             endpoint: endpoint.to_string(),
             api_key,
@@ -269,8 +285,7 @@ impl ControllerModel {
         };
         state.window.selected_screen_id = selected_screen_id.to_string();
         state.settings.show_fable_weekly = self.local_settings.show_fable_weekly;
-        state.settings.api_key_configured =
-            self.connection_options.api_key_configured || self.local_settings.api_key.is_some();
+        state.settings.api_key_configured = self.connection_options.api_key_configured;
         state.settings.sound_id = Some(self.local_settings.sound_id.clone());
         state.settings.screens = screen_options(selected_screen_id, &self.screen_inventory);
         state.settings.sounds = sound_options();
@@ -682,17 +697,18 @@ impl ControllerModel {
                 Some(api_key) => Some(SecretString::new(api_key)),
                 None => return DispatchOutcome::error("replacement API key is required"),
             },
-            Some("keep") | None => submitted_key.map(SecretString::new).or_else(|| {
-                self.local_settings
-                    .api_key
-                    .as_ref()
-                    .map(|api_key| SecretString::new(api_key.expose_secret()))
-            }),
+            Some("keep") if submitted_key.is_some() => {
+                return DispatchOutcome::error("select replace to submit a new API key")
+            }
+            Some("keep") | None => submitted_key
+                .or_else(|| saved_key_for(&self.local_settings, &endpoint))
+                .map(SecretString::new),
             Some("clear") => {
                 return DispatchOutcome::error("a cleared API key cannot also be replaced")
             }
             Some(_) => return DispatchOutcome::error("API key mode is invalid"),
-        };
+        }
+        .filter(|_| endpoint_config.is_remote());
         if endpoint_config.is_remote() && api_key.is_none() && key_mode != Some("clear") {
             return DispatchOutcome::error(
                 "remote connection requires an API key or an explicit clear",
@@ -912,4 +928,60 @@ fn capability_state(
             },
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn environment_overrides_respect_the_stored_remote_endpoint() {
+        let original = "https://daemon.example:8443";
+        let stored = settings::LocalSettings {
+            endpoint: original.into(),
+            api_key: Some(settings::ApiKey::new("test-stored-key")),
+            ..Default::default()
+        };
+        for (url, override_key, expected) in [
+            (None, None, Some("test-stored-key")),
+            (Some(original), None, Some("test-stored-key")),
+            (Some("https://other.example:8443"), None, None),
+            (Some("https://daemon.example:8444"), None, None),
+            (
+                Some("https://other.example:8443"),
+                Some("test-override"),
+                Some("test-override"),
+            ),
+            (Some(DEFAULT_ENDPOINT), None, None),
+            (Some(DEFAULT_ENDPOINT), Some("test-override"), None),
+        ] {
+            let config = ControllerConfig::from_settings(
+                &stored,
+                url,
+                override_key.map(str::to_owned),
+                Presentation::Regular,
+            )
+            .unwrap();
+            assert_eq!(
+                config.api_key.as_ref().map(SecretString::expose_secret),
+                expected
+            );
+            assert!(!format!("{config:?}").contains("test-stored-key"));
+            assert!(!format!("{config:?}").contains("test-override"));
+            if config.is_remote() && expected.is_none() {
+                assert_eq!(
+                    config.daemon_client().unwrap_err().kind(),
+                    llmux_islands_core::ClientErrorKind::MissingApiKey
+                );
+            }
+            let mut model = ControllerModel::new(config.derive_options());
+            model.set_platform_state(stored.clone(), false, "unknown");
+            let state = model.state_json().unwrap();
+            assert!(!state.contains("test-stored-key") && !state.contains("test-override"));
+            assert_eq!(
+                model.ui_state().settings.api_key_configured,
+                expected.is_some()
+            );
+        }
+    }
 }
