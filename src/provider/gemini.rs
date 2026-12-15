@@ -1548,8 +1548,7 @@ impl Block {
 /// is open and it is always the last one: consecutive same-kind text parts
 /// extend it, anything else closes it. The terminal `message_delta` is
 /// emitted at [`SseTransform::on_end`], not at `finishReason`, because
-/// `usageMetadata` may arrive on several events and the LAST is
-/// authoritative.
+/// `usageMetadata` may arrive on several events. The last numeric snapshot wins.
 #[derive(Debug)]
 pub struct GeminiSseConverter {
     /// Upstream model id (internal use; the stamp prefers `client_model`).
@@ -1823,39 +1822,6 @@ impl GeminiSseConverter {
         self.close_open(out);
     }
 
-    /// Fold one `usageMetadata` (the last one wins). An absent
-    /// `cachedContentTokenCount` is a real zero (proto3 JSON omits zeros).
-    fn record_usage(&mut self, usage: &Value) {
-        let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-        let prompt = count("promptTokenCount");
-        let cached = count("cachedContentTokenCount");
-        if cached > prompt {
-            tracing::warn!(
-                provider = "gemini",
-                cached_tokens = cached,
-                prompt_tokens = prompt,
-                "malformed upstream usage (cachedContentTokenCount > promptTokenCount); clamping"
-            );
-        }
-        let cached = cached.min(prompt);
-        self.raw_usage = Some(usage.clone());
-        self.usage = StreamUsage {
-            input_tokens: prompt - cached,
-            output_tokens: count("candidatesTokenCount")
-                .saturating_add(count("thoughtsTokenCount")),
-            cache_read_input_tokens: Some(cached),
-            cache_creation_input_tokens: None,
-            cache_creation_extended: None,
-            web_search_requests: None,
-            sub_usage: Vec::new(),
-            served_model: None,
-            unbilled_refusal: false,
-            served_fast: None,
-            us_inference: false,
-            sub_speeds: Vec::new(),
-        };
-    }
-
     fn usage_json(&self) -> Value {
         json!({
             "input_tokens": self.usage.input_tokens,
@@ -2021,7 +1987,8 @@ impl SseTransform for GeminiSseConverter {
         let response = value.get("response").unwrap_or(&value);
         self.ensure_started(&mut out, response);
         if let Some(usage) = response.get("usageMetadata") {
-            self.record_usage(usage);
+            self.raw_usage = Some(usage.clone());
+            self.usage.update_gemini(usage);
         }
         if let Some(reason) = response
             .get("promptFeedback")
@@ -3181,6 +3148,7 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
+                counters_reported: true,
                 input_tokens: 60,
                 output_tokens: 12,
                 cache_read_input_tokens: Some(40),

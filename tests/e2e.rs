@@ -1426,11 +1426,17 @@ async fn native_first_terminal_controls_json_stream_and_activity() {
     let unmetered =
         r#"data: {"type":"response.completed","response":{"id":"empty","status":"completed"}}"#;
     let malformed = r#"data: {"type":"response.completed","response":null}"#;
+    let nested = r#"data: {"type":"response.completed","response":{"id":"nested","status":"failed","usage":{"input_tokens":2,"output_tokens":3}}}"#;
+    let with_error = r#"data: {"type":"response.completed","response":{"id":"err","error":{"message":"bad"},"usage":{"input_tokens":5,"output_tokens":1}}}"#;
+    let zero = r#"data: {"type":"response.completed","response":{"id":"zero","status":"completed","usage":{"input_tokens":0,"output_tokens":0}}}"#;
     for (first, last, aborted, id, input, output) in [
         (completed, failed, false, "ok", 23, 7),
         (failed, completed, true, "bad", 99, 2),
         (completed, "", false, "ok", 23, 7),
         (failed, "", true, "bad", 99, 2),
+        (nested, completed, true, "nested", 2, 3),
+        (with_error, completed, true, "err", 5, 1),
+        (zero, failed, false, "zero", 0, 0),
         (unmetered, failed, false, "empty", 0, 0),
         (malformed, failed, true, "", 0, 0),
         (malformed, "", true, "", 0, 0),
@@ -1471,7 +1477,7 @@ async fn native_first_terminal_controls_json_stream_and_activity() {
                 } else {
                     assert_eq!(json["id"], id);
                 }
-                if input == 0 {
+                if first == malformed || first == unmetered {
                     assert!(json.get("usage").is_none());
                 } else {
                     assert_eq!(json["usage"]["input_tokens"], input);
@@ -1479,13 +1485,100 @@ async fn native_first_terminal_controls_json_stream_and_activity() {
                 }
             }
             let row = accounting_row(&proxy).await;
-            assert_eq!(row["tokens"]["input"], input);
-            assert_eq!(row["tokens"]["output"], output);
+            let measured = first != malformed && first != unmetered;
+            assert_eq!(row["priced"], measured, "{row}");
+            if measured {
+                assert_eq!(row["tokens"]["input"], input);
+                assert_eq!(row["tokens"]["output"], output);
+            } else {
+                assert!(row["tokens"].is_null(), "{row}");
+            }
             assert_eq!(
                 row["aborted"].as_bool().unwrap_or(false),
                 aborted,
                 "{stream}: {row}"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn wire_accounting_absent_usage_is_not_an_explicit_zero() {
+    use serde_json::json;
+    for grok in [false, true] {
+        for stream in [false, true] {
+            for usage in [
+                serde_json::Value::Null,
+                json!({}),
+                json!({"input_tokens":null}),
+                json!({"input_tokens_details":{"cached_tokens":90,"cache_write_tokens":3}}),
+                json!({"input_tokens":0,"output_tokens":0}),
+            ] {
+                let mock = MockUpstream::spawn().await;
+                let model = if grok { "grok-4.7" } else { "gpt-6.3-astra" };
+                let frame = json!({"type":"response.completed","response":{"id":"r","model":model,"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":usage}});
+                let wire = format!("data: {frame}\n\n");
+                let config = if grok {
+                    mock.push(ScriptedResponse::sse_plain(&wire, 13));
+                    let mut c = routing_config(&mock, vec![grok_routing_account(&mock)], "error");
+                    c.grok.upstream = mock.base_url();
+                    c
+                } else {
+                    mock.push(ScriptedResponse::sse_codex(&wire, 13, &[]));
+                    codex_config(&mock, vec![codex_account("cx", "at-codex")])
+                };
+                let proxy = Proxy::spawn_config(config).await;
+                let req = json!({"model":model,"stream":stream,"messages":[{"role":"user","content":"hi"}]});
+                let reply = post_messages(&reqwest::Client::new(), &proxy, &req.to_string()).await;
+                assert_eq!(reply.status(), 200);
+                let _ = reply.bytes().await.unwrap();
+                let row = accounting_row(&proxy).await;
+                let measured = usage["input_tokens"] == 0;
+                assert_eq!(
+                    row["priced"], measured,
+                    "{model} stream={stream}, {usage}: {row}"
+                );
+                assert_eq!(row["tokens"].is_object(), measured);
+                assert_eq!(row["cost_usd"], 0.0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn wire_accounting_failed_envelopes_keep_usage_but_never_complete() {
+    use serde_json::json;
+    for stream in [false, true] {
+        for mut response in [
+            json!({"status":"failed"}),
+            json!({"status":"completed","error":{"message":"bad"}}),
+            json!({"status":"incomplete","error":"bad","incomplete_details":{"reason":"max_output_tokens"}}),
+        ] {
+            let mock = MockUpstream::spawn().await;
+            response["usage"] = json!({"input_tokens":12,"output_tokens":3});
+            let kind = if response["status"] == "incomplete" {
+                "response.incomplete"
+            } else {
+                "response.completed"
+            };
+            let frame = json!({"type":kind,"response":response});
+            mock.push(ScriptedResponse::sse_codex(
+                &format!("data: {frame}\n\n"),
+                13,
+                &[],
+            ));
+            let proxy =
+                Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")]))
+                    .await;
+            let req = json!({"model":"gpt-6.3-astra","stream":stream,"messages":[{"role":"user","content":"hi"}]});
+            let reply = post_messages(&reqwest::Client::new(), &proxy, &req.to_string()).await;
+            assert_eq!(reply.status(), if stream { 200 } else { 502 });
+            let body = reply.text().await.unwrap();
+            assert!(body.contains("\"error\"") && !body.contains("message_stop"));
+            let row = accounting_row(&proxy).await;
+            assert_eq!(row["aborted"], true, "{frame}: {row}");
+            assert_eq!(row["priced"], true);
+            assert!((row["cost_usd"].as_f64().unwrap() - 0.000216).abs() < 1e-12);
         }
     }
 }

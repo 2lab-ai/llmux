@@ -295,10 +295,23 @@ or JSON label. An unfamiliar label is not a pricing key (2026-12-16, local test
 `grok_created_stamp_is_independent_of_the_metered_model`).
 
 For native Codex, the first terminal determines the JSON result and recorded stream outcome.
-A missing or non-object `response` means HTTP 502 for JSON and a failed activity entry.
-An object without `usage` contributes no tokens. Neither case takes usage or status from a
-later terminal. Streaming clients still receive the original bytes, including repeats
+A missing or non-object `response`, a nested failed status or a non-null response error
+means HTTP 502 for JSON and a failed activity entry. Reported usage is still priced. No
+later terminal can supply missing usage or rewrite the result. Native streaming clients
+still receive the original bytes, including repeats
 (2026-12-16, local test `native_first_terminal_controls_json_stream_and_activity`).
+
+For Messages translated to Codex or Grok, a nested failed status or error also wins over
+a completion or token-cap event. JSON returns 502 and the stream ends in an error, not a
+successful turn. Activity records the failure and keeps its reported usage.
+
+A Responses terminal without numeric input or output counts is unmetered, even if it
+lists cache subsets. Native and translated activity records leave `tokens` absent or null
+and mark that quote incomplete. Explicit numeric zero counters at known rates remain a
+complete zero. A rejection before account or provider selection costs nothing. Previously
+saved quotes are not rewritten (`wire_accounting_absent_usage_is_not_an_explicit_zero`).
+Gemini uses the last `usageMetadata` with numeric prompt, candidate or thought counts;
+an empty object does not erase an earlier measurement.
 
 ## Gemini: no cap sent, thought signatures replayed
 

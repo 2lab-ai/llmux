@@ -516,7 +516,7 @@ async fn adapt_error(response: Response, capture: Option<Capture>) -> Response {
 /// "traceId", …}`) in, public genai frames out — the `response` member
 /// unwrapped, every part (thoughts, `thoughtSignature`s, function calls with
 /// Google's ids) untouched. Usage is read the way the Messages converter
-/// reads it (last `usageMetadata` wins; fresh input = prompt − cached).
+/// reads it (last numeric `usageMetadata` wins; fresh input = prompt − cached).
 /// A stream that ends without a `finishReason` (or a blocked prompt) ends in
 /// an error frame.
 #[derive(Debug, Default)]
@@ -539,20 +539,6 @@ impl NativeStream {
 
     pub(crate) fn events_seen(&self) -> u64 {
         self.events
-    }
-
-    fn record_usage(&mut self, usage: &Value) {
-        let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-        let prompt = count("promptTokenCount");
-        let cached = count("cachedContentTokenCount").min(prompt);
-        self.raw_usage = Some(usage.clone());
-        self.usage = StreamUsage {
-            input_tokens: prompt - cached,
-            output_tokens: count("candidatesTokenCount")
-                .saturating_add(count("thoughtsTokenCount")),
-            cache_read_input_tokens: Some(cached),
-            ..StreamUsage::default()
-        };
     }
 
     fn fail(&mut self, message: &str, status: StatusCode) -> Vec<u8> {
@@ -595,7 +581,8 @@ impl SseTransform for NativeStream {
         }
         let response = value.get("response").unwrap_or(&value);
         if let Some(usage) = response.get("usageMetadata") {
-            self.record_usage(usage);
+            self.raw_usage = Some(usage.clone());
+            self.usage.update_gemini(usage);
         }
         self.terminal |= is_terminal(response);
         frame(response)
@@ -872,6 +859,33 @@ mod tests {
     }
 
     #[test]
+    fn wire_accounting_gemini_requires_a_numeric_counter_on_both_paths() {
+        use crate::provider::gemini::GeminiSseConverter;
+        for (metadata, measured) in [
+            (Value::Null, false),
+            (json!({}), false),
+            (json!({"promptTokenCount":null}), false),
+            (json!({"promptTokenCount":0,"candidatesTokenCount":0}), true),
+            (json!({"thoughtsTokenCount":3}), true),
+        ] {
+            let frame = format!(
+                "data: {}",
+                json!({"response":{"usageMetadata":metadata,"candidates":[{"finishReason":"STOP"}]}})
+            );
+            let mut native = NativeStream::default();
+            let mut translated = GeminiSseConverter::with_model("m".into());
+            native.on_event(&frame);
+            translated.on_event(&frame);
+            assert_eq!(native.usage(), translated.usage(), "{metadata}");
+            assert_eq!(native.usage().counters_reported, measured, "{metadata}");
+            assert_eq!(
+                native.usage().cache_read_input_tokens,
+                measured.then_some(0)
+            );
+        }
+    }
+
+    #[test]
     fn native_stream_unwraps_cloud_code_frames_and_reads_usage() {
         let mut stream = NativeStream::default();
         let inner = json!({"candidates":[{"content":{"role":"model","parts":[{"text":"hi","thoughtSignature":"S"}]},"finishReason":"STOP"}],
@@ -891,6 +905,8 @@ mod tests {
         assert_eq!(usage.output_tokens, 8);
         assert_eq!(stream.events_seen(), 1);
         assert!(stream.raw_usage().is_some());
+        stream.on_event(r#"data: {"response":{"usageMetadata":{}}}"#);
+        assert_eq!(stream.usage(), usage);
 
         let mut cut = NativeStream::default();
         cut.on_event(r#"data: {"response":{"candidates":[{"content":{"parts":[{"text":"x"}]}}]}}"#);

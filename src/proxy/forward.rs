@@ -795,7 +795,7 @@ impl ForwardContext {
             state,
             account,
             status,
-            Some(token_counts(&usage)),
+            reported_tokens(&usage),
             usage.sub_usage,
             usage.served_model,
             served_class(usage.unbilled_refusal, usage.us_inference),
@@ -4675,7 +4675,7 @@ async fn relay(
                         pool: Some(lease.lane().pool.0.clone()),
                         status: status.as_u16(),
                         duration: started.elapsed(),
-                        tokens: Some(token_counts(&usage)),
+                        tokens: reported_tokens(&usage),
                         group,
                         // A fallback-served turn is booked under the model
                         // that served it (its top-level usage is that one's).
@@ -5303,7 +5303,7 @@ async fn relay_translate(
                         pool: Some(lease.lane().pool.0.clone()),
                         status: StatusCode::OK.as_u16(),
                         duration: started.elapsed(),
-                        tokens: Some(token_counts(&usage)),
+                        tokens: reported_tokens(&usage),
                         group,
                         model: usage.served_model.or(model),
                         effort,
@@ -5469,7 +5469,7 @@ async fn relay_translate(
                 state,
                 Some(&account),
                 StatusCode::OK,
-                Some(token_counts(&usage)),
+                reported_tokens(&usage),
                 usage.sub_usage,
                 usage.served_model,
                 served_class(usage.unbilled_refusal, usage.us_inference),
@@ -5485,19 +5485,19 @@ async fn relay_translate(
                 error_message.unwrap_or_else(|| "codex upstream produced no response".into());
             ctx.log(format!("=== ERROR ===\n{message}"));
             trace.write_error(&message, trace_events_seen, trace_duration_ms);
-            // A failed or cut-short turn still burned the tokens its terminal
-            // event reported (the converter folded them; `raw_usage` says
-            // whether there were any) — book them like the streamed leg does.
+            // A failed or cut-short turn still bills the usage it reported.
+            // on_end can also detect a failure after the final upstream chunk.
+            timing.saw_error_event = true;
             ctx.emit_finished_timed(
                 state,
                 Some(&account),
                 StatusCode::BAD_GATEWAY,
-                trace_raw_usage.is_some().then(|| token_counts(&usage)),
+                reported_tokens(&usage),
                 usage.sub_usage,
                 usage.served_model,
                 served_class(usage.unbilled_refusal, usage.us_inference),
                 usage.served_fast,
-                sse::StreamTiming::default(),
+                timing,
             );
             error_response(StatusCode::BAD_GATEWAY, "api_error", &message)
         }
@@ -5561,6 +5561,7 @@ fn usage_from_json_body(body: &[u8]) -> sse::StreamUsage {
             .into_iter()
             .unzip();
     sse::StreamUsage {
+        counters_reported: sse::has_token_counts(usage),
         input_tokens: usage
             .get("input_tokens")
             .and_then(serde_json::Value::as_u64)
@@ -5623,6 +5624,15 @@ fn served_class(unbilled_refusal: bool, us_inference: bool) -> crate::pricing::P
 
 /// Map observed stream usage into the activity-event token counts, carrying the
 /// optional cache counters through to the model-usage rows.
+fn reported_tokens(usage: &sse::StreamUsage) -> Option<TokenCounts> {
+    (usage.counters_reported
+        || usage.cache_read_input_tokens.is_some()
+        || usage.cache_creation_input_tokens.is_some()
+        || usage.web_search_requests.is_some()
+        || usage.unbilled_refusal)
+        .then(|| token_counts(usage))
+}
+
 fn token_counts(usage: &sse::StreamUsage) -> TokenCounts {
     TokenCounts {
         input: usage.input_tokens,

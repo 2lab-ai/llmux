@@ -24,6 +24,9 @@ use crate::tui::{SubUsage, TokenCounts};
 /// field (rendered "—"), distinct from `Some(0)` (an explicit zero).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StreamUsage {
+    /// The provider supplied numeric usage. An explicit zero is a measurement;
+    /// an empty stream or a terminal without counters is not a free request.
+    pub counters_reported: bool,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_input_tokens: Option<u64>,
@@ -163,11 +166,44 @@ impl StreamUsage {
 }
 
 impl StreamUsage {
+    /// Cloud Code sends cumulative snapshots. Keep the last measured one;
+    /// proto3 can omit a zero cache counter, but an empty frame is not a quote.
+    pub(crate) fn update_gemini(&mut self, usage: &serde_json::Value) {
+        let count = |key: &str| usage[key].as_u64();
+        let prompt = count("promptTokenCount");
+        let candidates = count("candidatesTokenCount");
+        let thoughts = count("thoughtsTokenCount");
+        if prompt.is_none() && candidates.is_none() && thoughts.is_none() {
+            return;
+        }
+        let prompt = prompt.unwrap_or(0);
+        let cached = count("cachedContentTokenCount").unwrap_or(0);
+        if cached > prompt {
+            tracing::warn!(
+                provider = "gemini",
+                cached_tokens = cached,
+                prompt_tokens = prompt,
+                "malformed upstream usage (cachedContentTokenCount > promptTokenCount); clamping"
+            );
+        }
+        let cached = cached.min(prompt);
+        *self = Self {
+            counters_reported: true,
+            input_tokens: prompt - cached,
+            output_tokens: candidates
+                .unwrap_or(0)
+                .saturating_add(thoughts.unwrap_or(0)),
+            cache_read_input_tokens: Some(cached),
+            ..Default::default()
+        };
+    }
+
     /// Accumulate another observation (saturating). For the optional cache
     /// counters the result is present iff at least one side reported a value.
     /// `sub_usage` / `served_model` are not per-event observations (the
     /// [`UsageObserver`] derives them once, at the end) and are left alone.
     pub fn add(&mut self, other: StreamUsage) {
+        self.counters_reported |= other.counters_reported;
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cache_read_input_tokens =
@@ -585,14 +621,20 @@ impl EventBuffer {
     }
 }
 
+pub(super) fn has_token_counts(usage: &serde_json::Value) -> bool {
+    usage["input_tokens"].is_u64() || usage["output_tokens"].is_u64()
+}
+
 /// Responses includes both cache subsets in the prompt and reasoning in
 /// output. Clamp each subset against the remaining total, not just fresh
 /// input: every counter is priced independently. A missing field isn't zero.
 pub(crate) fn responses_usage(usage: &serde_json::Value, provider: &str) -> StreamUsage {
-    let total = usage["input_tokens"].as_u64().unwrap_or(0);
+    let input = usage["input_tokens"].as_u64();
+    let total = input.unwrap_or(0);
     let details = &usage["input_tokens_details"];
     let subset = |field: &str, limit| {
-        details[field].as_u64().map(|count| {
+        // Without a prompt total, a cache subset cannot establish a measured zero.
+        input.and_then(|_| details[field].as_u64()).map(|count| {
             if count > limit {
                 tracing::warn!(
                     provider,
@@ -609,6 +651,7 @@ pub(crate) fn responses_usage(usage: &serde_json::Value, provider: &str) -> Stre
     let remaining = total - read.unwrap_or(0);
     let write = subset("cache_write_tokens", remaining);
     StreamUsage {
+        counters_reported: has_token_counts(usage),
         input_tokens: remaining - write.unwrap_or(0),
         output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
         cache_read_input_tokens: read,
@@ -653,6 +696,10 @@ pub(super) fn native_terminal(
     }
 }
 
+pub(crate) fn response_failed(response: &serde_json::Value) -> bool {
+    response["status"] == "failed" || !response["error"].is_null()
+}
+
 /// Usage from one complete Messages or Responses event, best-effort.
 pub fn extract_usage(event: &str) -> Option<StreamUsage> {
     usage_in_event(&event_json(event)?)
@@ -669,6 +716,7 @@ fn usage_in_event(value: &serde_json::Value) -> Option<StreamUsage> {
                 .get("cache_creation_input_tokens")
                 .and_then(serde_json::Value::as_u64);
             Some(StreamUsage {
+                counters_reported: true,
                 input_tokens: input,
                 output_tokens: 0,
                 cache_read_input_tokens: usage
@@ -689,6 +737,7 @@ fn usage_in_event(value: &serde_json::Value) -> Option<StreamUsage> {
             let usage = value.get("usage")?;
             let output = usage.get("output_tokens")?.as_u64()?;
             Some(StreamUsage {
+                counters_reported: true,
                 input_tokens: 0,
                 output_tokens: output,
                 cache_read_input_tokens: None,
@@ -705,8 +754,7 @@ fn usage_in_event(value: &serde_json::Value) -> Option<StreamUsage> {
         }
         _ => {
             let usage = native_terminal(value)?.ok()?.get("usage")?;
-            (usage.get("input_tokens").is_some() || usage.get("output_tokens").is_some())
-                .then(|| responses_usage(usage, "codex"))
+            has_token_counts(usage).then(|| responses_usage(usage, "codex"))
         }
     }
 }
@@ -771,6 +819,7 @@ impl UsageObserver {
                         .map(str::to_string);
                 }
                 let u = &v["usage"];
+                self.usage.counters_reported |= has_token_counts(u);
                 if let Some(n) = u["input_tokens"].as_u64() {
                     self.usage.input_tokens = n;
                 }
@@ -864,6 +913,7 @@ impl UsageObserver {
             })
         {
             let count = |key: &str| served.get(key).and_then(serde_json::Value::as_u64);
+            usage.counters_reported = has_token_counts(served);
             usage.input_tokens = count("input_tokens").unwrap_or(0);
             usage.output_tokens = count("output_tokens").unwrap_or(0);
             usage.cache_read_input_tokens = count("cache_read_input_tokens");
@@ -987,7 +1037,8 @@ pub fn contains_error_event(payload: &[u8]) -> bool {
         if let Some(value) = event_json(chunk) {
             // Gemini API errors are {"error":{code,message,status}}, without a type.
             if value["type"].as_str().is_some_and(failed)
-                || native_terminal(&value).is_some_and(|terminal| terminal.is_err())
+                || native_terminal(&value)
+                    .is_some_and(|terminal| terminal.map_or(true, response_failed))
                 || (value.get("type").is_none() && value["error"].is_object())
             {
                 return true;
@@ -1550,6 +1601,7 @@ mod tests {
         assert_eq!(
             extract_usage(MESSAGE_START),
             Some(StreamUsage {
+                counters_reported: true,
                 input_tokens: 25,
                 output_tokens: 0,
                 // No cache keys in the payload → unavailable, not zero.
@@ -1573,6 +1625,7 @@ mod tests {
         assert_eq!(
             extract_usage(event),
             Some(StreamUsage {
+                counters_reported: true,
                 input_tokens: 2679,
                 output_tokens: 0,
                 // Present in the payload → captured (explicit 0 stays Some(0)).
@@ -1595,6 +1648,7 @@ mod tests {
         assert_eq!(
             extract_usage(MESSAGE_DELTA),
             Some(StreamUsage {
+                counters_reported: true,
                 input_tokens: 0,
                 output_tokens: 42,
                 cache_read_input_tokens: None,
@@ -1661,6 +1715,7 @@ mod tests {
                 json!({"type":"response.completed","response":{"usage":raw}})
             );
             let expected = StreamUsage {
+                counters_reported: true,
                 input_tokens: fresh,
                 output_tokens: 302,
                 cache_read_input_tokens: read,
@@ -1698,6 +1753,7 @@ mod tests {
             assert_eq!(
                 observer.finish(),
                 StreamUsage {
+                    counters_reported: true,
                     output_tokens: 7,
                     ..Default::default()
                 },
@@ -1716,6 +1772,7 @@ mod tests {
         assert_eq!(
             extract_usage(event),
             Some(StreamUsage {
+                counters_reported: true,
                 input_tokens: 1_000,
                 output_tokens: 10,
                 cache_read_input_tokens: Some(4_000),
@@ -1735,6 +1792,7 @@ mod tests {
         assert_eq!(
             extract_usage(event),
             Some(StreamUsage {
+                counters_reported: true,
                 input_tokens: 30,
                 output_tokens: 3,
                 cache_read_input_tokens: Some(20),
@@ -1755,6 +1813,7 @@ mod tests {
     fn usage_accumulates() {
         let mut total = StreamUsage::default();
         total.add(StreamUsage {
+            counters_reported: true,
             input_tokens: 10,
             output_tokens: 0,
             cache_read_input_tokens: Some(5),
@@ -1769,6 +1828,7 @@ mod tests {
             sub_speeds: Vec::new(),
         });
         total.add(StreamUsage {
+            counters_reported: true,
             input_tokens: 0,
             output_tokens: 7,
             cache_read_input_tokens: None,
@@ -1785,6 +1845,7 @@ mod tests {
         assert_eq!(
             total,
             StreamUsage {
+                counters_reported: true,
                 input_tokens: 10,
                 output_tokens: 7,
                 // cache_read carried from the first observation; cache_creation

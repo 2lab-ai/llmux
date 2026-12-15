@@ -1176,6 +1176,15 @@ impl SseTransform for ResponsesSseConverter {
                     })
                     .map(|s| s.trim().to_string())
             })
+            .map(|kind| {
+                if matches!(kind.as_str(), "response.completed" | "response.incomplete")
+                    && crate::proxy::sse::response_failed(&value["response"])
+                {
+                    "response.failed".to_string()
+                } else {
+                    kind
+                }
+            })
             .unwrap_or_default();
 
         match event_type.as_str() {
@@ -1775,6 +1784,7 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
+                counters_reported: true,
                 input_tokens: 56,
                 output_tokens: 302,
                 cache_read_input_tokens: Some(64),
@@ -1804,6 +1814,7 @@ mod tests {
         // Same for a `response.completed` that fails our own tool-argument
         // check. The native passthrough already books these (sse.rs).
         let fixture = StreamUsage {
+            counters_reported: true,
             input_tokens: 56,
             output_tokens: 302,
             cache_read_input_tokens: Some(64),

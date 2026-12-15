@@ -2237,6 +2237,7 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
+                counters_reported: true,
                 input_tokens: 12,
                 output_tokens: 5,
                 // No cached_tokens key in the payload → unavailable, not zero.
@@ -2285,6 +2286,7 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
+                counters_reported: true,
                 input_tokens: 1_000,
                 output_tokens: 42,
                 cache_read_input_tokens: Some(199_000),
@@ -2331,6 +2333,7 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
+                counters_reported: true,
                 input_tokens: 191_591,
                 output_tokens: 77,
                 cache_read_input_tokens: Some(100_864),
@@ -2395,6 +2398,7 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
+                counters_reported: true,
                 input_tokens: 1_000,
                 output_tokens: 10,
                 cache_read_input_tokens: Some(4_000),
@@ -2434,6 +2438,7 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
+                counters_reported: true,
                 input_tokens: 0,
                 output_tokens: 3,
                 cache_read_input_tokens: Some(100),
@@ -2469,6 +2474,7 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
+                counters_reported: true,
                 input_tokens: 500,
                 output_tokens: 9,
                 cache_read_input_tokens: Some(0),
@@ -2870,6 +2876,7 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
+                counters_reported: true,
                 input_tokens: 8,
                 output_tokens: 5,
                 // The live payload reports input_tokens_details.cached_tokens=0,

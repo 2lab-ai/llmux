@@ -880,9 +880,7 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
                 break;
             }
         }
-        let failed = terminal.as_ref().is_none_or(|v| {
-            v["status"] == "failed" || v.get("error").is_some_and(|e| !e.is_null())
-        });
+        let failed = terminal.as_ref().is_none_or(super::sse::response_failed);
         if streaming {
             if terminal.is_none() {
                 let mut out = Vec::new();
@@ -930,7 +928,7 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
             header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),
         );
-        if value.get("error").is_some_and(|e| !e.is_null()) || value["status"] == "failed" {
+        if super::sse::response_failed(&value) {
             *out.status_mut() = StatusCode::BAD_GATEWAY;
         }
         out

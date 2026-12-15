@@ -675,19 +675,28 @@ Checked 2026-12-15 against Codex 0.177.4, [models.json at 50c90d2e](https://gith
 and the [Codex models guide](https://learn.chatgpt.com/docs/models): the listed GPT-5.6 and GPT-6 family ids
 have a native `max_context_window` of **872,000**. Base `context_window` is **500,000** for
 6.2 Sol, 6.1 Sol and 6.1 Terra, **272,000** for the rest. `[1m]` selects the native maximum;
-`astra` follows its twin and `sol` its base. Smaller served caps and lower exact-model cache
-limits still apply. A fallback coding template does not set another model's window.
+`astra` follows its twin and `sol` its base. When the public base row lists the published
+**default**, the matching cache entry can raise or lower that default, within the native
+and cached maximum. Smaller served caps still apply. A fallback coding template does not
+set another model's window.
 These are client settings, not new measurements of the gateway or its compaction behavior.
 
-For the managed Codex picker, the [dashboard estimate](web-dashboard.md#numbers) uses the
-last `-c model_context_window=…` (or `--config`) TOML integer, then the active
-`-p NAME` / `--profile NAME` setting in `$CODEX_HOME/NAME.config.toml`, then
-`$CODEX_HOME/config.toml` (default home: `~/.codex`). `--ignore-user-config` skips both
-files. This follows Codex 0.177.4, which rejects the old `profile = "NAME"` syntax.
-The launcher reads only regular, non-symlink files up to 1 MiB and simple profile names
-(letters, digits, `_`, `-`); an unreadable or ambiguous setting hides the estimate.
-Project and managed-policy files are not inspected. The selected window cannot exceed
-the generated row's maximum. This applies to curated alternate rows too, not unknown pins.
+For the managed Codex picker, an explicit `-c model_context_window=…` (or `--config`)
+TOML integer wins. In isolated Codex 0.177.4 tests (2026-12-16), a trusted project window
+beat the active `-p NAME` / `--profile NAME` file (`$CODEX_HOME/NAME.config.toml`), which
+beat `$CODEX_HOME/config.toml` (default home: `~/.codex`). `--ignore-rules` did not skip
+project settings. `--ignore-user-config` skipped both user files and their trust grants,
+but an explicit project trust setting could still enable the project layer.
+
+Without an explicit window, llmux checks for a possible `.codex/config.toml` window from
+the working directory (`-C` / `--cd` included) towards the Git or home boundary, at most
+32 directories and four project layers. It does not decide which projects Codex trusts or
+send their values. A possible override, unsafe or unreadable layer, or exhausted search
+budget hides the [dashboard estimate](web-dashboard.md#numbers); unrelated settings do not.
+Config reads are limited to regular non-symlink files up to 1 MiB and simple profile names
+(letters, digits, `_`, `-`). Custom project boundaries and managed policy are not resolved.
+The selected window cannot exceed the generated row's maximum. This applies to curated
+alternate rows too, not unknown pins.
 
 On an isolated loopback test with Codex 0.177.4 (2026-12-16), base Astra at 500,000 reported 475,000 effective tokens in the
 client log; 800,000 with a 600,000 cached ceiling reported 570,000. The dashboard shows

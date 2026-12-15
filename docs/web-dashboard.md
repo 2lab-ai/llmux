@@ -106,6 +106,8 @@ itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) 
   An explicit missing rate (`priced: false`, zero and no sub-inferences) removes a stale quote
   and restores the estimate. Session detail refreshes when the quote becomes complete or a
   newly learned rate changes the session estimate.
+- A response with no reported token counts has no measured main charge. Its quote stays
+  incomplete, unlike a provider reporting zero tokens or a local pre-routing rejection.
 - `priced: false` means the price is incomplete. The session and hour keep the known `cost_usd`
   subtotal, marked **일부 비용 미포함**
   (some costs excluded). The daemon does not identify which sub-inferences it priced, so the

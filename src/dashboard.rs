@@ -475,6 +475,8 @@ fn fold_event(hub: &DashboardHub, mut event: ActivityEvent, now: SystemTime, tra
     crate::pricing::classify_finished(&mut event, now);
     let quote = match &event {
         ActivityEvent::RequestFinished {
+            status,
+            account,
             group,
             model,
             tokens,
@@ -482,6 +484,7 @@ fn fold_event(hub: &DashboardHub, mut event: ActivityEvent, now: SystemTime, tra
             sub_usage,
             ..
         } => activity_price(
+            (*status, account.as_deref()),
             group.as_deref(),
             model.as_deref(),
             tokens.as_ref(),
@@ -512,6 +515,7 @@ fn resolve_client_name(tenant: Option<&String>, keys: &[KeyRowDoc]) -> Option<St
 }
 
 fn activity_price(
+    outcome: (u16, Option<&str>),
     group: Option<&str>,
     model: Option<&str>,
     tokens: Option<&TokenCounts>,
@@ -520,8 +524,24 @@ fn activity_price(
     prices: &HashMap<String, crate::pricing::ModelPrice>,
 ) -> crate::pricing::RequestPrice {
     match (group, model, tokens) {
-        (Some(g), Some(m), Some(t)) => {
-            crate::pricing::request_price(g, m, class, t, sub_usage, prices)
+        // Only a local rejection before routing is known to cost nothing without usage.
+        (None, _, None) if matches!(outcome, (400..=599, None)) && sub_usage.is_empty() => {
+            crate::pricing::RequestPrice {
+                usd: 0.0,
+                priced: true,
+            }
+        }
+        (Some(g), Some(m), tokens) => {
+            let mut quote = crate::pricing::request_price(
+                g,
+                m,
+                class,
+                tokens.unwrap_or(&TokenCounts::default()),
+                sub_usage,
+                prices,
+            );
+            quote.priced &= tokens.is_some() || class.unbilled;
+            quote
         }
         _ => Default::default(),
     }
@@ -2376,6 +2396,7 @@ pub(crate) fn dashboard_doc(
                     // without one still price from their recorded counters.
                     let quote = price.unwrap_or_else(|| {
                         activity_price(
+                            (*status, account.as_deref()),
                             group.as_deref(),
                             model.as_deref(),
                             tokens.as_ref(),
@@ -5414,6 +5435,58 @@ mod tests {
             tenant: None,
             sub_usage: Vec::new(),
             price_class: crate::pricing::PriceClass::STANDARD,
+        }
+    }
+
+    #[test]
+    fn missing_usage_is_not_a_free_request_on_disk_or_replay() {
+        let path = hydrate_tmp("absent-usage");
+        let hub = DashboardHub::default();
+        hub.arm_persistence(Some(path.clone()));
+        for id in 1..=3 {
+            let mut event = finished_for(id, "a");
+            if let ActivityEvent::RequestFinished {
+                account,
+                group,
+                tokens,
+                status,
+                ..
+            } = &mut event
+            {
+                *tokens = (id == 3).then_some(TokenCounts::default());
+                if id == 1 {
+                    *group = None;
+                    *account = None;
+                    *status = 400;
+                }
+            }
+            hub.apply_event(event, now());
+        }
+        let replay = DashboardHub::default();
+        replay.hydrate_persisted(Some(&path), u64::MAX);
+        let stored = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(path);
+        let records: Vec<serde_json::Value> = stored
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 3);
+        for row in &records {
+            assert_eq!(row["priced"], row["id"] != 2, "{row}");
+        }
+        for h in [&hub, &replay] {
+            let doc = seeded_free_doc(h);
+            let mut rows = doc
+                .activity
+                .completed
+                .iter()
+                .filter_map(|r| match r {
+                    CompletedDoc::Request { id, priced, .. } => Some((*id, *priced)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            rows.sort();
+            assert_eq!(rows, [(1, Some(true)), (2, Some(false)), (3, Some(true))]);
         }
     }
 
