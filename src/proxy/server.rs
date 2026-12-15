@@ -4007,13 +4007,8 @@ async fn models_endpoint(State(state): State<AppState>) -> Response {
         .map(|row| {
             let mut value = serde_json::json!(row);
             if row.group == "codex" {
-                if let Some((_, max)) = row
-                    .id
-                    .strip_suffix("[1m]")
-                    .and_then(crate::catalog::codex_limits)
-                {
-                    value["codex_context_window"] =
-                        serde_json::json!(row.max_context.map(|n| n.min(max)));
+                if let Some(max) = crate::catalog::codex_picker_ceiling(&row.id, row.max_context) {
+                    value["codex_context_window"] = serde_json::json!(max);
                 }
             }
             value
@@ -6654,6 +6649,7 @@ mod tests {
         assert_eq!(by_id("gpt-6.3-astra[1m]")["name"], "GPT-6.3-Astra [1M]");
         assert_eq!(by_id("gpt-6.3-astra")["aliases"], serde_json::json!([]));
         assert_eq!(by_id("gpt-6.3-astra")["max_context"], 272_000);
+        assert_eq!(by_id("gpt-6.3-astra")["codex_context_window"], 872_000);
         assert_eq!(
             by_id("gpt-6.2-sol")["aliases"],
             serde_json::json!(["sol", "gpt-6.2"])

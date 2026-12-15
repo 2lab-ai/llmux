@@ -126,9 +126,43 @@ fn user_codex_catalog(args: &[String]) -> bool {
     args.iter().any(|a| a.contains("model_catalog_json="))
 }
 
+/// Only explicit top-level Codex config arguments. Last assignment wins;
+/// don't interpret prompt text, profile keys or the user's files as overrides.
+fn window_override(args: &[String]) -> Result<Option<u64>, ()> {
+    let mut args = args.iter().map(String::as_str).take_while(|a| *a != "--");
+    let mut last = None;
+    while let Some(arg) = args.next() {
+        let setting = match arg {
+            "-c" | "--config" => args.next(),
+            _ => arg.strip_prefix("--config=").or_else(|| {
+                arg.strip_prefix("-c")
+                    .map(|s| s.strip_prefix('=').unwrap_or(s))
+            }),
+        };
+        if let Some((key, value)) = setting.and_then(|s| s.split_once('=')) {
+            if key.trim() == "model_context_window" {
+                last = Some(value.trim());
+            }
+        }
+    }
+    last.map(|v| {
+        let digits = v.strip_prefix('+').unwrap_or(v);
+        if digits
+            .split('_')
+            .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(());
+        }
+        let n = digits.replace('_', "").parse::<i64>().map_err(|_| ())?;
+        (n > 0).then_some(n as u64).ok_or(())
+    })
+    .transpose()
+}
+
 /// Read the final picker entries, not the raw cache. The header is constant
 /// across `/model` switches: send only the known GPT ids and their windows.
-fn picker_windows(catalog: &serde_json::Value) -> String {
+fn picker_windows(catalog: &serde_json::Value, args: &[String]) -> String {
+    let requested = window_override(args);
     catalog["models"]
         .as_array()
         .into_iter()
@@ -136,7 +170,12 @@ fn picker_windows(catalog: &serde_json::Value) -> String {
         .filter_map(|m| {
             let id = m["slug"].as_str()?;
             crate::catalog::codex_limits(id.strip_suffix("[1m]").unwrap_or(id))?;
-            Some(format!("{id}={}", m["context_window"].as_u64()?))
+            let window = match requested {
+                Ok(None) => m["context_window"].as_u64()?,
+                Ok(Some(n)) => n.min(m["max_context_window"].as_u64()?),
+                Err(()) => return Some(format!("{id}=?")),
+            };
+            Some(format!("{id}={window}"))
         })
         .collect::<Vec<_>>()
         .join(",")
@@ -167,7 +206,7 @@ async fn codex_catalog_file(
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
     let catalog = codex_catalog(&rows, cached.as_ref());
     match SessionFile::create("llmux-codex-models", catalog.to_string().as_bytes()) {
-        Ok(file) => Some((file, picker_windows(&catalog))),
+        Ok(file) => Some((file, picker_windows(&catalog, args))),
         Err(_) => {
             eprintln!("warning: could not create Codex model catalog");
             None

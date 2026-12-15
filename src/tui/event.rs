@@ -247,7 +247,8 @@ pub enum ActivityEvent {
         /// Selected catalog id when it differs from the served model (e.g.
         /// Codex `[1m]`). Context lookup only, never a model accounting key.
         context_model: Option<String>,
-        /// Actual window from this request’s injected Codex picker, when known.
+        /// Injected Codex picker window; zero marks an unresolved explicit
+        /// override, distinct from no picker hint (use the public catalog).
         codex_context_window: Option<u64>,
         /// Tenant-scoped picker thread for display only; never a metering identity.
         codex_session_id: Option<String>,

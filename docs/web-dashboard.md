@@ -115,9 +115,12 @@ itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) 
   do not replace it. Fresh input + cache reads + cache writes + output count once; extended writes
   are a subset. Unlike session totals, this excludes earlier turns and sub-inferences.
   The denominator is the selected `/llmux/models` row, not an auto-compaction threshold.
-  The client label follows the incoming protocol, but `/v1/responses` alone does not
-  identify a Codex picker session. An injected picker reports its selected GPT window on
-  the activity row (`codex_context_window`), including lower local cache limits. For example,
+  While the first main request is running, its protocol supplies the client label and icon,
+  not a context measurement. Completed main turns take precedence over in-flight requests.
+  `/v1/responses` alone does not identify a Codex picker session. An injected picker reports its selected GPT window on
+  the activity row (`codex_context_window`), including lower local cache limits and explicit
+  [launcher overrides](models.md#codex-model-picker). A zero hint means the override could not
+  be resolved and the meter is hidden. For example,
   500k of a 600k extended Astra picker row is 83% and triggers the warning. A raw SDK call
   to the same endpoint uses public `max_context`: 750k of the 1M row is 75%. Older history,
   custom catalogs and launches without the picker also use the public row when no hint is present.
