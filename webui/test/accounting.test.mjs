@@ -73,6 +73,48 @@ test('persisted quotes replay; a current dashboard price replaces them without c
   }
 });
 
+test('web restart after dashboard eviction keeps the request quote despite a new free rate', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'llmux-quote-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'activity.jsonl');
+  const quote = { ...row, id: 11, priced: true, cost_usd: 4, tokens: { input: 1e6 } };
+  await writeFile(file, JSON.stringify({ ...quote, ts_ms: row.at_ms, kind: 'user' }));
+  for (const completed of [[{ ...quote, kind: 'request' }], []]) {
+    const ix = new SessionIndex();
+    await ix.loadHistory(file);
+    ix.ingest({ activity: { completed }, usage_stats: [{ model, gran: 'hour', priced: true, cost_usd: 0, tokens_in: 1e6 }] });
+    assert.equal(ix.rates.get(model).in, 0);
+    assert.equal(hour(ix).n, 1);
+    close(ix.bucketCost(hour(ix)), 4);
+    close(ix.card(ix.get('session')).costEst, 4);
+  }
+});
+
+test('a live missing rate removes a stale quote and rebuckets the request once in either order', () => {
+  const history = { ...row, id: 8, model: 'vendor/override-only', _hist: true, priced: true, cost_usd: 3, tokens: { input: 1000 } };
+  const live = { ...history, _hist: false, at_ms: 1005, priced: false, cost_usd: 0 };
+  for (const order of [[history, live], [live, history]]) {
+    const ix = new SessionIndex();
+    for (const r of [...order, live]) ix.addRow(r);
+    const card = () => ix.card(ix.get('session'), 2000);
+    const bucket = () => ix.usersView(null, [], 2000)[0].hourly.at(-1);
+    assert.equal(bucket().req, 1);
+    assert.equal(card().requests, 1);
+    assert.equal(bucket().costIncomplete, true);
+    assert.equal(card().costIncomplete, true);
+    close(card().costEst, 0);
+    close(bucket().cost, 0);
+    ix.rates.set(live.model, rates);
+    close(card().costEst, 0.004);
+    close(bucket().cost, 0.004);
+    ix.addRow({ ...live, priced: true }); // zero override, not a missing quote
+    close(card().costEst, 0);
+    close(bucket().cost, 0);
+    assert.equal(bucket().costIncomplete, false);
+    assert.equal(card().costIncomplete, false);
+  }
+});
+
 test('partial main and sub-inference quotes survive replay and live updates without repricing', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'llmux-partial-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

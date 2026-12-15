@@ -331,9 +331,11 @@ price. Both local and attached views use the daemon's total; a legacy document
 without a price can still fall back to local rates. When a configured price
 changes the total, the expanded view omits the local dollar breakdown rather
 than showing parts that do not add up. The daemon applies the same overrides
-to its request log. New `activity.jsonl` rows include the amount and `priced` flag
-for history readers. The daemon recalculates costs from counters on replay so
-changed overrides apply. The client identity and the authenticated tenant remain
+to its request log. Replay keeps each saved `activity.jsonl` quote (`cost_usd`
+and `priced`), including partial and zero prices. Aggregate reports and older
+requests without a quote use the current overrides and recorded counters.
+These reports can therefore differ from the sum of original quotes after a
+rate change. The client identity and the authenticated tenant remain
 separate: both totals include each model's own rates and sub-inferences. Restart
 hydration merges each tenant's saved rows with new traffic instead of dropping
 its older totals. These estimates do not measure a subscription invoice.

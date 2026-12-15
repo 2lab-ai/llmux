@@ -98,10 +98,13 @@ itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) 
 ## Numbers
 
 - Window usage on 사용자 comes from the daemon and is exact.
-- Session and hourly costs use each request's daemon price, including a known zero. A matching
-  dashboard price replaces the one in `activity.jsonl` without adding a second request, so a new
-  override can change the displayed price after restart. `priced: false` means the price is
-  incomplete. The session and hour keep the known `cost_usd` subtotal, marked **일부 비용 미포함**
+- Session and hourly costs use each request's daemon price, including a known zero. The daemon
+  replays the original `activity.jsonl` quote even if an override has changed. Restarting the web
+  server after that request leaves the live list therefore shows the same quote. A matching
+  dashboard update counts once, in either arrival order. An explicit missing rate (`priced: false`,
+  zero and no sub-inferences) removes a stale quote and restores the estimate.
+- `priced: false` means the price is incomplete. The session and hour keep the known `cost_usd`
+  subtotal, marked **일부 비용 미포함**
   (some costs excluded). The daemon does not identify which sub-inferences it priced, so the
   dashboard never adds estimates to that subtotal, even when the known components were free.
   Older rows without a quote and single-component requests with no known charge are estimated

@@ -334,7 +334,7 @@ impl DashboardHub {
         // must never break the fold (and a non-finished event is a no-op inside
         // `persist_priced_request`).
         if let Some(path) = state.persist_path.as_deref() {
-            crate::tui::activity::persist_priced_request(path, &event, now, quote);
+            crate::tui::activity::persist_priced_request(path, &event, now, Some(quote));
         }
         // Durable keys metering (keys-history K-3/K-4). `record` is a queue
         // push handled by the store's own writer thread — NO disk IO here, so
@@ -2370,16 +2370,20 @@ pub(crate) fn dashboard_doc(
                     client_name: _,
                     sub_usage,
                     price_class,
-                    price: _,
+                    price,
                 } => {
-                    let quote = activity_price(
-                        group.as_deref(),
-                        model.as_deref(),
-                        tokens.as_ref(),
-                        *price_class,
-                        sub_usage,
-                        &meta.pricing_overrides,
-                    );
+                    // Preserve a replayed request's original quote. Legacy rows
+                    // without one still price from their recorded counters.
+                    let quote = price.unwrap_or_else(|| {
+                        activity_price(
+                            group.as_deref(),
+                            model.as_deref(),
+                            tokens.as_ref(),
+                            *price_class,
+                            sub_usage,
+                            &meta.pricing_overrides,
+                        )
+                    });
                     CompletedDoc::Request {
                         id: *id,
                         at_ms: epoch_ms(entry.at),
@@ -5411,6 +5415,104 @@ mod tests {
             sub_usage: Vec::new(),
             price_class: crate::pricing::PriceClass::STANDARD,
         }
+    }
+
+    #[test]
+    fn replay_preserves_request_quotes_when_overrides_change_or_disappear() {
+        use crate::pricing::ModelPrice;
+        let path = hydrate_tmp("request-quotes");
+        let custom = "vendor/override-only";
+        let rate = ModelPrice {
+            input: 4.0,
+            ..ModelPrice::zero()
+        };
+        let writer = DashboardHub::with_pricing_overrides(&HashMap::from([(custom.into(), rate)]));
+        writer.arm_persistence(Some(path.clone()));
+        let mut event = finished_for(1, "a");
+        if let ActivityEvent::RequestFinished {
+            group,
+            model,
+            tokens,
+            ..
+        } = &mut event
+        {
+            *group = Some("openrouter".into());
+            *model = Some(custom.into());
+            *tokens = Some(TokenCounts {
+                input: 1_000_000,
+                ..Default::default()
+            });
+        }
+        writer.apply_event(event, now());
+        let original = std::fs::read(&path).unwrap();
+        for free_override in [false, true] {
+            let mut m = meta();
+            if free_override {
+                m.pricing_overrides
+                    .insert(custom.into(), ModelPrice::zero());
+            }
+            let reader = DashboardHub::with_pricing_overrides(&m.pricing_overrides);
+            let cut = reader.arm_persistence(Some(path.clone()));
+            reader.hydrate_persisted(Some(&path), cut);
+            let doc = dashboard_doc(
+                &AccountPool::new(&[]).snapshot(),
+                &reader.view(now()),
+                &UsageTotals::default(),
+                &params(),
+                now(),
+                &m,
+            );
+            let row = &doc.activity.completed[1]; // hydration note first
+            assert!(
+                matches!(row, CompletedDoc::Request { cost_usd, priced: Some(true), .. } if *cost_usd == 4.0),
+                "{row:?}"
+            );
+            // Model reports still price the saved token counts at current rates.
+            assert_eq!(doc.model_usage[0].priced, Some(free_override));
+            assert_eq!(doc.model_usage[0].cost_usd, 0.0);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn replay_preserves_request_quotes_for_free_and_partial_but_prices_legacy_rows() {
+        use crate::pricing::RequestPrice;
+        use crate::tui::activity::persist_priced_request;
+        let path = hydrate_tmp("legacy-quotes");
+        let free = RequestPrice {
+            usd: 0.0,
+            priced: true,
+        };
+        let partial = RequestPrice {
+            usd: 2.0,
+            priced: false,
+        };
+        persist_priced_request(&path, &finished_for(1, "a"), now(), Some(free));
+        persist_priced_request(&path, &finished_for(2, "a"), now(), Some(partial));
+        persist_priced_request(&path, &finished_for(3, "a"), now(), None);
+        let reader = DashboardHub::default();
+        reader.hydrate_persisted(Some(&path), u64::MAX);
+        let doc = seeded_free_doc(&reader);
+        let _ = std::fs::remove_file(path);
+        let rows: Vec<_> = doc
+            .activity
+            .completed
+            .iter()
+            .filter_map(|row| match row {
+                CompletedDoc::Request {
+                    id,
+                    cost_usd,
+                    priced,
+                    ..
+                } => Some((*id, *cost_usd, *priced)),
+                _ => None,
+            })
+            .collect();
+        // Legacy Sonnet: ten fresh and five output tokens at $2/$10 per million.
+        assert_eq!((rows[0].0, rows[0].2), (3, Some(true)));
+        assert!((rows[0].1 - 0.00007).abs() < 1e-12);
+        assert_eq!(rows[1..], [(2, 2.0, Some(false)), (1, 0.0, Some(true))]);
     }
 
     /// The full lazy-hydration sequence a real serve runs: arm (cut captured),

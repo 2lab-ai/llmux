@@ -301,9 +301,10 @@ classifies as long, and never on a model with no built-in boundary. A
 the config loads. Built-in dated rate changes (Gemini 4 Argon and Carbon
 and `gpt-5.6-sol` from 2026-12-01, Gemini 3.8 Flash from 2027-01-01, Gemini 4
 cache writes from 2027-01-12) do not apply to an entry: it
-prices every day at its own rates. Each request's class is recorded with it,
-so changing an entry reprices history consistently: aggregates still equal
-the sum of their requests.
+prices every day at its own rates. Changing an entry reprices aggregate reports
+from the recorded token counts and price classes. Individual activity rows with
+a saved quote keep the amount and completeness recorded at request time. After
+an override change their sum can differ from the repriced aggregates.
 
 ```json
 "pricing": {

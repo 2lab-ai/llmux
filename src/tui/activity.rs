@@ -153,7 +153,7 @@ pub(crate) enum CompletedBody {
         /// The request's price class (#278), so its cost takes the rates
         /// the provider applied to it. Each sub-usage carries its own.
         price_class: crate::pricing::PriceClass,
-        /// Computed by the daemon at document build time; absent in legacy views.
+        /// Saved request quote on replay, or supplied by the dashboard document.
         price: Option<crate::pricing::RequestPrice>,
     },
     Note {
@@ -997,7 +997,7 @@ pub(crate) const PERSIST_VERSION: u8 = 1;
 /// fields of an [`ActivityEvent::RequestFinished`] needed to reconstruct it for
 /// replay (`Duration` flattened to `duration_ms`, `SystemTime` to `ts_ms` since
 /// the Unix epoch). Field-named JSON so adding a field stays backward-readable.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PersistedRequest {
     /// Schema version (`= PERSIST_VERSION`). Lines with an unknown version are
     /// skipped on load.
@@ -1084,6 +1084,12 @@ pub(crate) struct PersistedRequest {
         skip_serializing_if = "crate::pricing::PriceClass::is_standard"
     )]
     pub price_class: crate::pricing::PriceClass,
+    /// Original request quote, including a possible known subtotal. Both
+    /// fields are absent on legacy lines. Aggregates use the counters above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    priced: Option<bool>,
 }
 
 impl PersistedRequest {
@@ -1155,6 +1161,8 @@ impl PersistedRequest {
             tenant: tenant.clone(),
             sub_usage: sub_usage.clone(),
             price_class: *price_class,
+            cost_usd: None,
+            priced: None,
         })
     }
 
@@ -1194,21 +1202,10 @@ impl PersistedRequest {
     }
 }
 
-/// The web history reader uses this price when the request leaves the live
-/// dashboard. Daemon replay reads just `record` to allow repricing with the
-/// current overrides. Older lines need no migration.
-#[derive(Serialize)]
-struct PricedRecord {
-    #[serde(flatten)]
-    record: PersistedRequest,
-    cost_usd: f64,
-    priced: bool,
-}
-
 #[cfg(test)]
 pub(crate) fn persist_request(path: Option<&Path>, event: &ActivityEvent, now: SystemTime) {
     if let Some(path) = path {
-        persist_priced_request(path, event, now, Default::default());
+        persist_priced_request(path, event, now, None);
     }
 }
 
@@ -1217,16 +1214,16 @@ pub(crate) fn persist_priced_request(
     path: &Path,
     event: &ActivityEvent,
     now: SystemTime,
-    price: crate::pricing::RequestPrice,
+    price: Option<crate::pricing::RequestPrice>,
 ) {
-    let Some(record) = PersistedRequest::from_event(event, now) else {
+    let Some(mut record) = PersistedRequest::from_event(event, now) else {
         return;
     };
-    let Ok(line) = serde_json::to_string(&PricedRecord {
-        record,
-        cost_usd: price.usd,
-        priced: price.priced,
-    }) else {
+    if let Some(price) = price {
+        record.cost_usd = Some(price.usd);
+        record.priced = Some(price.priced);
+    }
+    let Ok(line) = serde_json::to_string(&record) else {
         return;
     };
     if let Some(dir) = path.parent() {
@@ -1471,8 +1468,12 @@ impl ActivityLog {
             if record.v != PERSIST_VERSION {
                 continue; // older/newer schema — skip rather than misread
             }
+            let price = record
+                .cost_usd
+                .zip(record.priced)
+                .map(|(usd, priced)| crate::pricing::RequestPrice { usd, priced });
             let (event, ts) = record.into_event();
-            self.apply(event, ts);
+            self.apply_with_price(event, ts, price);
         }
         Ok(())
     }
@@ -2213,6 +2214,15 @@ impl ActivityLog {
 
     /// Fold one proxy event into the log. `now` stamps the resulting entry.
     pub(crate) fn apply(&mut self, event: ActivityEvent, now: SystemTime) {
+        self.apply_with_price(event, now, None);
+    }
+
+    fn apply_with_price(
+        &mut self,
+        event: ActivityEvent,
+        now: SystemTime,
+        price: Option<crate::pricing::RequestPrice>,
+    ) {
         // Backstop against a dropped `RequestFinished`: any row older than the
         // stale threshold is presumed finished before we fold the next event.
         self.prune_stale_in_flight(now);
@@ -2467,7 +2477,7 @@ impl ActivityLog {
                         client_name: None,
                         sub_usage,
                         price_class,
-                        price: None,
+                        price,
                     },
                 });
             }

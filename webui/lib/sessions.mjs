@@ -226,9 +226,10 @@ export class SessionIndex {
     const seen = this.byId.get(r.id);
     const match = seen?.find(e => e.tenant === r.tenant && Math.abs(e.at_ms - r.at_ms) < 10000);
     if (match) {
-      // A dashboard quote wins even over a persisted price (new operator rates).
-      // Update the session row in place; keep its original hour and paging cursor.
-      if (!r._hist && reportedCost(r) != null && (match._hist || match.cost_usd !== r.cost_usd || match.priced !== r.priced)) {
+      // An explicit missing rate is also a pricing update: remove the old quote
+      // and put its counters back in the estimate. Legacy rows may omit both fields.
+      // Keep the session's original hour and paging cursor.
+      if (!r._hist && r.cost_usd != null && (match._hist || match.cost_usd !== r.cost_usd || match.priced !== r.priced)) {
         const b = this.hourly.get(r.tenant || 'local')?.get(Math.floor(match.at_ms / HOUR));
         if (b) addCost(b, match, -1);
         Object.assign(match, { cost_usd: r.cost_usd, priced: r.priced, _hist: false });
