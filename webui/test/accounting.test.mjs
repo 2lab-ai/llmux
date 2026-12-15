@@ -73,6 +73,87 @@ test('persisted quotes replay; a current dashboard price replaces them without c
   }
 });
 
+test('partial main and sub-inference quotes survive replay and live updates without repricing', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'llmux-partial-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'activity.jsonl');
+  const main = { ...row, id: 1, priced: false, cost_usd: 4, tokens: { input: 1e6 },
+    sub_usage: [{ model: 'unknown', tokens: { output: 1e6 } }] };
+  const sub = { ...main, id: 2, model: 'unknown', cost_usd: 2, sub_usage: [{ model, tokens: { output: 1e5 } }] };
+  const live = [main, sub].map(r => ({ ...r, kind: 'request' }));
+  await writeFile(file, live.map(r => JSON.stringify({ ...r, ts_ms: r.at_ms, kind: 'user' })).join('\n'));
+  for (const replay of [false, true]) {
+    const ix = new SessionIndex();
+    if (replay) await ix.loadHistory(file);
+    else ix.ingest({ activity: { completed: live } });
+    const check = (cost, incomplete) => {
+      const card = ix.card(ix.get('session'), 2000);
+      const bucket = ix.usersView(null, [card], 2000)[0].hourly.at(-1);
+      assert.equal(bucket.req, 2);
+      assert.equal(card.requests, 2);
+      close(card.costEst, cost);
+      close(card.cost1h, cost);
+      close(bucket.cost, cost);
+      assert.equal(card.costIncomplete, incomplete);
+      assert.equal(bucket.costIncomplete, incomplete);
+    };
+    check(6, true);
+    assert.equal(ix.rowsFor('session')[0].priced, false);
+    assert.equal(ix.rowsFor('session')[0].cost_usd, 4);
+    // The aggregate doesn't say which components were included, even if rates arrive later.
+    ix.rates.set(model, rates);
+    ix.rates.set('unknown', rates);
+    ix.avg.set('unknown', 99);
+    close(priceRow(main, ix.rates, ix.avg), 4);
+    close(priceRow(sub, ix.rates, ix.avg), 2);
+    check(6, true);
+    ix.addRow({ ...main, priced: true }); // same dollar amount, but now complete
+    ix.addRow({ ...main, priced: true });
+    assert.equal(ix.get('session').quoteVersion, 1);
+    check(6, true);
+    ix.addRow({ ...sub, priced: true });
+    check(6, false);
+    // The daemon may know a component is free without identifying which one.
+    ix.addRow({ ...sub, cost_usd: 0 });
+    check(4, true);
+  }
+});
+
+test('a managed picker card refreshes when its quote becomes complete', () => {
+  const ix = new SessionIndex();
+  const sid = '12345678-1234-8678-9234-567812345678';
+  const call = { ...row, id: 15, endpoint: 'open_ai', user_id: null, codex_session_id: sid,
+    model: 'gpt-6.3-astra', cost_usd: 4, priced: false, tokens: { input: 500000 },
+    sub_usage: [{ model: 'unknown', tokens: { output: 32 } }] };
+  ix.addRow({ ...call, _hist: true });
+  const s = ix.sessions.get(sid);
+  assert.equal(ix.card(s).costIncomplete, true);
+  ix.addRow({ ...call, priced: true });
+  assert.equal(s.quoteVersion, 1);
+  assert.equal(ix.card(s).costIncomplete, false);
+  close(ix.card(s).costEst, 4);
+  assert.equal(hour(ix).n, 1);
+});
+
+test('a live subtotal replaces only its legacy estimate, leaving free and unquoted rows intact', () => {
+  const ix = new SessionIndex();
+  ix.rates.set(model, rates);
+  const legacy = { ...row, id: 1, _hist: true, tokens: { input: 1e6 } };
+  ix.addRow(legacy);
+  ix.addRow({ ...legacy, id: 2 });
+  ix.addRow({ ...legacy, id: 3, priced: true, cost_usd: 0 });
+  close(ix.bucketCost(hour(ix)), 8);
+  const partial = { ...legacy, _hist: false, priced: false, cost_usd: 3, sub_usage: [{ model: 'extra', tokens: { input: 100 } }] };
+  ix.addRow(partial);
+  ix.addRow(partial);
+  close(ix.bucketCost(hour(ix)), 7);
+  close(ix.card(ix.get('session')).costEst, 7);
+  assert.equal(ix.card(ix.get('session')).costIncomplete, true);
+  ix.addRow({ ...partial, priced: true, cost_usd: 0 });
+  close(ix.bucketCost(hour(ix)), 4);
+  assert.equal(ix.card(ix.get('session')).costIncomplete, false);
+});
+
 test('missing daemon prices are estimated; explicit zeroes remain authoritative', () => {
   const ix = new SessionIndex();
   const missing = { ...row, id: 1, priced: false, cost_usd: 0, tokens: { input: 10000 } };

@@ -64,6 +64,10 @@ For Grok 4.7, 300,000 tokens fill 60% of the 500,000-token [catalog window](mode
 
 In a local mock test (2026-12-15), Claude Code **2.1.347** reported `modelUsage.contextWindow = 1000000` for `grok`, `grok-4.7`, `grok-4.7[1m]`, `astra` and `gpt-6.3-astra[1m]`, even with `--autocompact 450000`. That verifies the reported window, **not** the compaction threshold or what the provider accepts. Claude Code controls compaction; llmux does not force a global threshold because `/model` can change mid-session.
 
+## Does a bare Claude Opus 4.6 request get a 1M meter?
+
+Only with an explicit opt-in. For Claude Messages, `anthropic-beta: context-1m-2025-08-07` selects the `claude-opus-4-6[1m]` catalog window even when the request names `claude-opus-4-6`. The activity hint does not change the upstream or billing model. Without an opt-in the catalog has no bare 4.6 row, so the dashboard omits the meter.
+
 ## `gpt-5.5` stops around 265k context. What should I do?
 
 `gpt-5.5` left the catalog on 2026-11-19: the ChatGPT-account backend rejects it since 2026-10-14 ([#309](https://github.com/2lab-ai/llmux/issues/309)). Pick a current codex model such as `gpt-6.2-sol[1m]`. The record below is kept for the client-side compaction steps.

@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { readTranscript, messagesToEntries, transcriptMeta, listSubagents, recoverMessages, parseResponse } from './transcript.mjs';
-import { solveRates, avgPerRequest, priceRow, rowTokens, priceCounts, classKey, ratesFor, hasUsage } from './pricing.mjs';
+import { solveRates, avgPerRequest, priceRow, rowTokens, priceCounts, classKey, ratesFor, hasUsage, reportedCost } from './pricing.mjs';
 import { parseRawMeta } from './rawmeta.mjs';
 import { cleanPrompt, promptOf } from './overview.mjs';
 export { promptOf };
@@ -21,6 +21,15 @@ export function parseUid(uid) {
   try { const j = JSON.parse(uid); return j && j.session_id ? { sid: j.session_id, device: j.device_id || '', accountUuid: j.account_uuid || '' } : null; } catch {}
   const m = /session_([0-9a-f-]{36})/.exec(uid);
   return m ? { sid: m[1], device: '', accountUuid: '' } : null;
+}
+
+// Managed Codex lacks metadata.user_id. The proxy supplies a tenant-scoped,
+// display-only thread key; never interpret prompt-cache affinity as a session.
+export function rowSession(row) {
+  if (row.user_id != null) return parseUid(row.user_id);
+  const sid = row.codex_session_id;
+  return row.endpoint === 'open_ai' && typeof sid === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(sid)
+    ? { sid, device: '', accountUuid: '' } : null;
 }
 
 // soma-work and Claude Code one-shot side calls (safety review, card titles, summaries, recaps,
@@ -43,9 +52,12 @@ const KEEP_HOURS = 72;
 const COUNTS = ['input', 'output', 'cache_read', 'cache_creation', 'cache_creation_extended', 'web_search_requests'];
 const zeroCounts = () => Object.fromEntries(COUNTS.map(k => [k, 0]));
 
-// Only counters without a daemon quote go into the estimate. Undo the same
-// contribution if a matching dashboard row arrives after the history replay.
-function estimateCounts(bucket, row, sign) {
+// Keep the known dollars and the number of incomplete quotes independently.
+// Only rows without a usable quote contribute counters to the estimate.
+function addCost(bucket, row, sign) {
+  if (row.priced === false) bucket.incomplete += sign;
+  const cost = reportedCost(row);
+  if (cost != null) { bucket.cost += sign * cost; return; }
   const add = (usage, request) => {
     const { tokens, price_class: cls } = usage;
     if (!hasUsage(tokens) || cls?.unbilled) return;
@@ -140,7 +152,7 @@ export class SessionIndex {
     }
     const live = new Map();
     for (const r of (doc.activity && doc.activity.in_flight) || []) {
-      const p = parseUid(r.user_id); if (!p) continue;
+      const p = rowSession(r); if (!p) continue;
       if (!live.has(p.sid)) live.set(p.sid, []);
       live.get(p.sid).push(r);
       if (r.tenant) { const s = this.get(p.sid); s.tenants.set(r.tenant, (s.tenants.get(r.tenant) || 0) || 1); }
@@ -163,7 +175,7 @@ export class SessionIndex {
     }
   }
 
-  contextWindow(model, endpoint) {
+  contextWindow(model, endpoint, pickerWindow) {
     const id = modelKey(model);
     if (!id) return null;
     const base = id.replace(/\[1m\]$/, '');
@@ -183,8 +195,13 @@ export class SessionIndex {
     if (row?.max_context == null && ['grok-4.7-build', 'grok-4.7-build-fast'].includes(served)) {
       row = this.models.get('grok-4.7');
     }
-    const win = endpoint === 'open_ai' ? row?.codex_context_window ?? row?.max_context : row?.max_context;
-    return Number.isSafeInteger(win) && win > 0 ? win : null;
+    const win = row?.max_context;
+    if (!Number.isSafeInteger(win) || win <= 0) return null;
+    // The public picker ceiling is not evidence that a picker was used.
+    if (endpoint === 'open_ai' && Number.isSafeInteger(pickerWindow) && pickerWindow > 0) {
+      return Math.min(win, row.codex_context_window ?? win, pickerWindow);
+    }
+    return win;
   }
 
   setUser(tenant, fields) {
@@ -211,23 +228,23 @@ export class SessionIndex {
     if (match) {
       // A dashboard quote wins even over a persisted price (new operator rates).
       // Update the session row in place; keep its original hour and paging cursor.
-      if (!r._hist && r.priced !== false && r.cost_usd != null && (match._hist || match.cost_usd !== r.cost_usd)) {
+      if (!r._hist && reportedCost(r) != null && (match._hist || match.cost_usd !== r.cost_usd || match.priced !== r.priced)) {
         const b = this.hourly.get(r.tenant || 'local')?.get(Math.floor(match.at_ms / HOUR));
-        if (b) {
-          if (match.cost_usd == null) estimateCounts(b, match, -1);
-          b.cost += r.cost_usd - (match.cost_usd ?? 0);
-        }
+        if (b) addCost(b, match, -1);
         Object.assign(match, { cost_usd: r.cost_usd, priced: r.priced, _hist: false });
+        if (b) addCost(b, match, 1);
+        // A subtotal can become complete without a new request or a change in dollars.
+        const s = this.sessions.get(rowSession(r)?.sid);
+        if (s) s.quoteVersion = (s.quoteVersion || 0) + 1;
       }
       return;
     }
     const { user_id, excerpt, client_name, ...row } = r;
-    if (row.priced === false) row.cost_usd = null;
     this.byId.set(r.id, (seen || []).concat(row).slice(-4));
     if (this.byId.size > 200000) this.byId.delete(this.byId.keys().next().value);
     if (r.tenant && r.client_name) this.setUser(r.tenant, { name: r.client_name });
     this.agg(row);
-    const p = parseUid(user_id); if (!p) return;
+    const p = rowSession(r); if (!p) return;
     const s = this.get(p.sid);
     if (p.device && !s.device) s.device = p.device;
     const key = r.id + ':' + r.at_ms;
@@ -256,11 +273,10 @@ export class SessionIndex {
     if (!this.hourly.has(tenant)) this.hourly.set(tenant, new Map());
     const m = this.hourly.get(tenant);
     let b = m.get(h);
-    if (!b) { b = { n: 0, err: 0, models: new Map(), accounts: new Map(), cost: 0 }; m.set(h, b); if (m.size > KEEP_HOURS + 4) for (const k of [...m.keys()].sort((a, c) => a - c).slice(0, m.size - KEEP_HOURS)) m.delete(k); }
+    if (!b) { b = { n: 0, err: 0, models: new Map(), accounts: new Map(), cost: 0, incomplete: 0 }; m.set(h, b); if (m.size > KEEP_HOURS + 4) for (const k of [...m.keys()].sort((a, c) => a - c).slice(0, m.size - KEEP_HOURS)) m.delete(k); }
     b.n++; if (r.status >= 400 || r.aborted) b.err++;
     if (r.account) b.accounts.set(r.account, (b.accounts.get(r.account) || 0) + 1);
-    if (r.priced !== false && r.cost_usd != null) b.cost += r.cost_usd;
-    else estimateCounts(b, r, 1);
+    addCost(b, r, 1);
   }
 
   bucketCost(b) {
@@ -291,7 +307,7 @@ export class SessionIndex {
       if (!line.startsWith('{')) continue;
       let o; try { o = JSON.parse(line); } catch { continue; }
       if (!o.ts_ms) continue;
-      this.addRow({ kind: 'request', id: o.id, at_ms: o.ts_ms, method: o.method, path: o.path, endpoint: o.endpoint, account: o.account, status: o.status, duration_ms: o.duration_ms, tokens: o.tokens, group: o.group, model: o.model, context_model: o.context_model, effort: o.effort, fast: o.fast, ttfb_ms: o.ttfb_ms, ttft_ms: o.ttft_ms, gen_ms: o.gen_ms, aborted: o.aborted, msg_kind: o.kind, tenant: o.tenant, user_id: o.user_id, excerpt: o.excerpt, sub_usage: o.sub_usage, price_class: o.price_class, priced: o.priced, cost_usd: o.cost_usd ?? null, _hist: true });
+      this.addRow({ kind: 'request', id: o.id, at_ms: o.ts_ms, method: o.method, path: o.path, endpoint: o.endpoint, account: o.account, status: o.status, duration_ms: o.duration_ms, tokens: o.tokens, group: o.group, model: o.model, context_model: o.context_model, codex_context_window: o.codex_context_window, codex_session_id: o.codex_session_id, effort: o.effort, fast: o.fast, ttfb_ms: o.ttfb_ms, ttft_ms: o.ttft_ms, gen_ms: o.gen_ms, aborted: o.aborted, msg_kind: o.kind, tenant: o.tenant, user_id: o.user_id, excerpt: o.excerpt, sub_usage: o.sub_usage, price_class: o.price_class, priced: o.priced, cost_usd: o.cost_usd ?? null, _hist: true });
       this.backfill.rows++;
     }
     this.backfill.state = 'done';
@@ -321,7 +337,7 @@ export class SessionIndex {
     const r = rows.findLast(measuredMain);
     if (!r || !modelKey(r.model)) return null;
     const model = r.context_model || r.model;
-    const window = this.contextWindow(model, r.endpoint);
+    const window = this.contextWindow(model, r.endpoint, r.codex_context_window);
     if (!window) return null;
     const t = r.tokens;
     const parts = { input: t.input || 0, cacheRead: t.cache_read || 0, cacheWrite: t.cache_creation || 0, output: t.output || 0 };
@@ -412,7 +428,7 @@ export class SessionIndex {
       // Session totals count each request's sub-usages too (#278), as its cost does.
       tokens_in: sum(r => { const t = rowTokens(r); return t.input + t.cache_read + t.cache_creation; }),
       tokens_out: sum(r => rowTokens(r).output),
-      costEst, cost1h, req10m,
+      costEst, cost1h, costIncomplete: rows.some(r => r.priced === false), req10m,
       ccCost: t && t.cost,
       context: ctx,
       flags,
@@ -513,7 +529,7 @@ export class SessionIndex {
       const accounts = new Map();
       for (let h = hNow - 23; h <= hNow; h++) {
         const b = hb.get(h);
-        hourly.push({ h, at: h * HOUR, cost: b ? this.bucketCost(b) : 0, req: b ? b.n : 0, err: b ? b.err : 0 });
+        hourly.push({ h, at: h * HOUR, cost: b ? this.bucketCost(b) : 0, costIncomplete: b?.incomplete > 0, req: b ? b.n : 0, err: b ? b.err : 0 });
         if (b) for (const [a, n] of b.accounts) accounts.set(a, (accounts.get(a) || 0) + n);
       }
       const usage = byTenant.get(tenant) || null;

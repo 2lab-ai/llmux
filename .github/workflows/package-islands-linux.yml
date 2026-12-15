@@ -1,0 +1,114 @@
+name: Package Islands for Linux
+
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - ".github/workflows/package-islands-linux.yml"
+      - ".github/workflows/preview.yml"
+      - ".github/workflows/release.yml"
+      - ".github/scripts/bump-tap-preview.sh"
+      - ".github/scripts/tests/bump-tap-preview.test.sh"
+      - "llmux-islands-core/**"
+      - "llmux-islands-linux/**"
+  # Build a missing asset from an existing release commit. Only the callers
+  # in preview.yml and release.yml have permission to publish releases.
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full 40-character source commit of the existing release
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-latest
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    # Build against Debian 13's Qt 6.8 and Plasma 6 on both native runners.
+    container: rust:1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2
+    defaults:
+      run:
+        shell: bash
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+      ASSET: llmux-islands-linux-${{ matrix.arch }}.tar.gz
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        id: source
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Verify source and architecture
+        env:
+          CHECKED_OUT: ${{ steps.source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$CHECKED_OUT" == "$SOURCE_SHA" ]]
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          echo "Building $ASSET from $SOURCE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Qt and KDE dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            qt6-base-dev qt6-declarative-dev liblayershellqtinterface-dev \
+            layer-shell-qt qt6-wayland qt6-svg-plugins fonts-dejavu-core \
+            qml6-module-org-kde-kirigami qml6-module-org-kde-desktop
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: llmux-islands-linux
+          key: islands-linux-trixie-${{ matrix.arch }}
+
+      - name: Build and smoke-test the packaged application
+        env:
+          QMAKE: /usr/bin/qmake6
+          QT_QPA_PLATFORM: offscreen
+          QT_QUICK_BACKEND: software
+          QSG_RHI_BACKEND: software
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path llmux-islands-linux/Cargo.toml --release --locked
+          mkdir package smoke
+          install -s -m755 llmux-islands-linux/target/release/llmux-islands-linux package/
+          install -m644 LICENSE llmux-islands-linux/resources/io.twolab.LlmuxIslands.{desktop,metainfo.xml} \
+            llmux-islands-linux/resources/icons/io.twolab.LlmuxIslands.svg package/
+          tar --owner=0 --group=0 --mtime=@0 -czf "$ASSET" -C package \
+            llmux-islands-linux LICENSE io.twolab.LlmuxIslands.{desktop,metainfo.xml,svg}
+          tar -xzf "$ASSET" -C smoke
+          timeout 20s smoke/llmux-islands-linux --smoke-test
+          # Loading QML alone cannot detect a window stuck at its closed size.
+          for style in Fusion org.kde.desktop; do
+            dir="$PWD/snapshots-$style"
+            QT_QUICK_CONTROLS_STYLE="$style" timeout 40s smoke/llmux-islands-linux \
+              --snapshot-dir "$dir" 2>&1 | tee "$dir.log"
+            if grep -Fq 'QML warning:' "$dir.log"; then exit 1; fi
+            for surface in usage usage-advanced statistics statistics-advanced receipts menu menu-advanced \
+                label-c0x0-p0 label-c3x2-p0 label-notch-c0x0-p0 label-notch-c3x2-p0; do
+              test -s "$dir/$surface.png"
+            done
+            test "$(sha256sum "$dir"/*.png | cut -d' ' -f1 | sort -u | wc -l)" -eq 11
+          done
+          sha256sum "$ASSET" | tee "$ASSET.sha256" -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.ASSET }}
+          path: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET }}.sha256
+          if-no-files-found: error

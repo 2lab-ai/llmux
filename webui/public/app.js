@@ -109,6 +109,7 @@ function stepText(c) {
   return '도구 실행 중';
 }
 
+const INCOMPLETE_COST = '일부 비용 미포함';
 function cardOf(c) {
   const active = c.status === 'running' || c.status === 'waiting' || c.status === 'stalled';
   const status = c.status === 'running' ? 'running' : c.status === 'waiting' || c.status === 'stalled' ? 'waiting' : 'done';
@@ -118,6 +119,7 @@ function cardOf(c) {
   metrics.push({ text: `${X.n(c.requests)} 요청`, title: `메인 ${c.mainRequests} · 서브에이전트 ${c.subagentRequests} · 부속 ${c.sideRequests}${c.errors ? ' · 오류 ' + c.errors : ''}` });
   // glyph = the provider: ui-agent-inbox draws that maker's mark left of the model name ('model' = any other)
   if (c.model) metrics.push({ text: modelShort(c.model), glyph: X.providerOf(c.model, c.group), effort: c.effort || undefined, title: c.model });
+  if (c.costIncomplete) metrics.unshift({ text: INCOMPLETE_COST, tone: 'warn' });
   for (const f of c.flags || []) metrics.unshift({ text: f.text, tone: f.tone === 'danger' ? 'danger' : 'warn', title: '주의' });
   const subRun = (c.inflightKinds || []).filter(k => k === 'subagent').length;
   return {
@@ -383,7 +385,7 @@ function paintOverview(d, c, ov) {
   $('ov-stats').data = {
     layout: 'cards',
     metrics: [
-      { key: 'cost', label: '추정 비용', value: c.costEst, format: 'usd', hint: 'llmux 단가로 계산' },
+      { key: 'cost', label: '추정 비용', value: c.costEst, format: 'usd', hint: c.costIncomplete ? INCOMPLETE_COST : 'llmux 단가로 계산' },
       { key: 'req', label: '요청', value: c.requests, format: 'int', hint: `메인 ${c.mainRequests} · 서브에이전트 ${c.subagentRequests} · 부속 ${c.sideRequests}` },
       { key: 'tok', label: '토큰', value: (c.tokens_in || 0) + (c.tokens_out || 0), format: 'tokens', hint: `출력 ${X.n(c.tokens_out)}` },
       { key: 'ins', label: '지시', value: ov.instructions.filter(i => i.text).length, format: 'int' },
@@ -601,9 +603,9 @@ const runOf = (r) => ({
   status: r.status >= 400 || r.aborted ? 'failed' : 'done',
   startedAt: r.at_ms - (r.duration_ms || 0), endedAt: r.at_ms, durationMs: r.duration_ms,
   tokens: r.tokens ? { input: r.tokens.input, output: r.tokens.output, cacheRead: r.tokens.cache_read, cacheWrite: r.tokens.cache_creation } : undefined,
-  costUsd: r.cost, approx: r.cost_usd == null,
+  costUsd: r.cost, approx: r.priced === false || r.cost_usd == null,
   canOpen: true,
-  notes: [{ label: '계정', value: X.short(r.account) }, { label: '첫 바이트', value: X.ms(r.ttfb_ms) }, r.status >= 400 ? { label: '상태', value: String(r.status) } : null].filter(Boolean),
+  notes: [r.priced === false ? { label: '비용', value: INCOMPLETE_COST } : null, { label: '계정', value: X.short(r.account) }, { label: '첫 바이트', value: X.ms(r.ttfb_ms) }, r.status >= 400 ? { label: '상태', value: String(r.status) } : null].filter(Boolean),
 });
 // Each loaded page is its own <ui-task-runs>: adding a page draws only that page, never the whole list again
 // (one list of 2,000 rows takes ~270 ms to redraw, which stalls the scroll on every page).
@@ -684,7 +686,7 @@ function paintUsers() {
   $('u-break').data = { title: '비용 비중', unit: 'usd', parts: used.map(u => ({ key: u.tenant, label: u.short, value: u.usage.cost_usd || 0 })), maxRows: 8, totalLabel: '합계' };
   const hours = (used[0] && used[0].hourly) || [];
   $('u-chart').data = {
-    title: '최근 24시간 시간대별 비용 (추정)',
+    title: '최근 24시간 시간대별 비용 (추정)' + (used.slice(0, 6).some(u => u.hourly.some(h => h.costIncomplete)) ? ` · ${INCOMPLETE_COST}` : ''),
     format: 'usd',
     series: used.slice(0, 6).map((u, i) => ({ key: u.tenant, label: u.short, color: ['blue', 'orange', 'green', 'purple', 'red', 'teal'][i] })),
     bars: hours.map((h, k) => ({ key: String(h.h), label: new Date(h.at).getHours() + '시', values: Object.fromEntries(used.slice(0, 6).map(u => [u.tenant, u.hourly[k] ? +u.hourly[k].cost.toFixed(2) : 0])) })),
@@ -733,7 +735,7 @@ function paintUserDetail() {
   const recent = mine.filter(c => !active.includes(c)).slice(0, 12);
   $('ph').innerHTML = `<div class="ph-t"><span class="ui-avatar av" data-hue="${u.hue == null ? 7 : u.hue}">${E((u.short || '?').slice(0, 1).toUpperCase())}</span><span class="ph-title">${E(u.name)}</span></div>
     <div class="ph-m"><span class="ui-chip is-sm">키 ${E(u.tenant)}</span>${u.email ? `<span class="ui-chip is-sm">${E(u.email)}</span>` : ''}${u.kind ? `<span class="ui-chip is-sm">${E(u.kind)}</span>` : ''}${u.created_at_ms ? `<span class="ui-chip is-sm">발급 ${E(new Date(u.created_at_ms).toLocaleDateString('ko-KR'))}</span>` : ''}</div>`;
-  const srow = (c) => `<button type="button" class="srow" data-open="${c.sid}"><span class="ui-status is-pill" data-tone="${c.status === 'running' ? 'run' : c.status === 'waiting' || c.status === 'stalled' ? 'wait' : 'done'}">${{ running: '실행 중', waiting: '입력 대기', stalled: '도구 대기', idle: '쉬는 중', past: '지난' }[c.status]}</span><span class="s-t"><strong>${E(c.title)}</strong><small>${E(placeText(c))}${c.project ? ' · ' + E(c.project) : ''} · ${ago(c.last_ms)} · ${usd(c.costEst)}${(c.flags || []).length ? ` · <b class="warn">${E(c.flags.map(f => f.text).join(' · '))}</b>` : ''}</small></span></button>`;
+  const srow = (c) => `<button type="button" class="srow" data-open="${c.sid}"><span class="ui-status is-pill" data-tone="${c.status === 'running' ? 'run' : c.status === 'waiting' || c.status === 'stalled' ? 'wait' : 'done'}">${{ running: '실행 중', waiting: '입력 대기', stalled: '도구 대기', idle: '쉬는 중', past: '지난' }[c.status]}</span><span class="s-t"><strong>${E(c.title)}</strong><small>${E(placeText(c))}${c.project ? ' · ' + E(c.project) : ''} · ${ago(c.last_ms)} · ${usd(c.costEst)}${c.costIncomplete ? ` · ${INCOMPLETE_COST}` : ''}${(c.flags || []).length ? ` · <b class="warn">${E(c.flags.map(f => f.text).join(' · '))}</b>` : ''}</small></span></button>`;
   $('ubody').innerHTML = `<ui-stat-strip id="ud-stats" lang="ko"></ui-stat-strip>
     <ui-bar-chart id="ud-chart" lang="ko"></ui-bar-chart>
     ${u.retired ? `<p class="hint warn">${E(retiredText(u.retired))}</p>` : ''}
@@ -751,7 +753,7 @@ function paintUserDetail() {
     { key: 'tok', label: '토큰', value: (us.tokens_in || 0) + (us.tokens_out || 0), format: 'tokens' },
     { key: 'today', label: '오늘 세션', value: u.live.today, format: 'int', hint: Object.entries(u.origins || {}).map(([k, v]) => `${k} ${v}`).join(' · ') },
   ] };
-  $('ud-chart').data = { title: '최근 24시간 시간대별 비용 (추정)', format: 'usd', bars: u.hourly.map(h => ({ key: String(h.h), label: new Date(h.at).getHours() + '시', value: +h.cost.toFixed(2), title: `${h.req} 요청${h.err ? ' · 오류 ' + h.err : ''}` })), height: 150 };
+  $('ud-chart').data = { title: '최근 24시간 시간대별 비용 (추정)', format: 'usd', bars: u.hourly.map(h => ({ key: String(h.h), label: new Date(h.at).getHours() + '시', value: +h.cost.toFixed(2), title: `${h.req} 요청${h.err ? ' · 오류 ' + h.err : ''}${h.costIncomplete ? ` · ${INCOMPLETE_COST}` : ''}` })), height: 150 };
 }
 $('ubody').addEventListener('click', (e) => {
   const s = e.target.closest('[data-open]'); if (s) { openSession(s.dataset.open); return; }

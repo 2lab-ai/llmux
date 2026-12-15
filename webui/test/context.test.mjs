@@ -69,10 +69,11 @@ test('variant-aware lookup follows alias ownership without merging twin windows 
   assert.deepEqual(c.models, { 'gpt-6.2-sol': 2 });
 });
 
-test('client protocol, not the serving backend, selects the Codex picker window and client label', () => {
+test('the client label follows the protocol but raw Responses uses the public catalog window', () => {
   const turn = { group: 'codex', context_model: 'gpt-6.3-astra[1m]' };
-  const via = endpoint => card(row(1, 'gpt-6.3-astra', 436000, { ...turn, endpoint }));
-  assert.equal(via('open_ai').context.pct, 0.5);
+  const via = endpoint => card(row(1, 'gpt-6.3-astra', 750000, { ...turn, endpoint }));
+  assert.equal(via('open_ai').context.pct, 0.75);
+  assert.ok(!via('open_ai').flags.some(f => f.id === 'context'));
   assert.equal(via('open_ai').kind, 'Codex');
   assert.equal(via('anthropic').context.window, 1000000);
   assert.equal(via('anthropic').kind, 'Claude Code');
@@ -80,6 +81,53 @@ test('client protocol, not the serving backend, selects the Codex picker window 
   const alternate = card(row(1, 'grok', 100000, { group: 'grok', endpoint: 'open_ai' }));
   assert.equal(alternate.kind, 'Codex');
   assert.equal(alternate.context.window, 500000);
+});
+
+test('only the measured picker turn carries its effective cached window, live and on replay', async t => {
+  const ix = new SessionIndex();
+  ix.setModels(catalog);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmux-picker-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'activity.jsonl');
+  const picker = row(1, 'gpt-6.3-astra', 500000, { endpoint: 'open_ai', group: 'codex',
+    context_model: 'gpt-6.3-astra[1m]', codex_context_window: 600000 });
+  fs.writeFileSync(file, JSON.stringify({ ...picker, ts_ms: picker.at_ms, kind: 'user' }) + '\n');
+  await ix.loadHistory(file);
+  for (const c of [card(picker), ix.card(ix.get('window'))]) {
+    assert.equal(c.context.pct, 500000 / 600000);
+    assert.ok(c.flags.some(f => f.id === 'context'));
+  }
+  assert.equal(card(picker, { ...picker, id: 2, codex_context_window: undefined }).context.window, 1000000);
+  assert.equal(card({ ...picker, codex_context_window: 872000 }).context.window, 872000);
+  assert.equal(card({ ...picker, endpoint: 'anthropic' }).context.window, 1000000);
+  const opus = card(row(1, 'claude-opus-4-6', 500000, { context_model: 'claude-opus-4-6[1m]' }));
+  assert.equal(opus.context.pct, 0.5);
+  assert.equal(opus.model, 'claude-opus-4-6');
+});
+
+test('managed Codex threads without user metadata get the same card live and in history', async t => {
+  const sid = '12345678-1234-8678-9234-567812345678';
+  const turn = row(1, 'gpt-6.3-astra', 500000, { endpoint: 'open_ai', group: 'codex', user_id: undefined,
+    codex_session_id: sid, context_model: 'gpt-6.3-astra[1m]', codex_context_window: 600000 });
+  const live = new SessionIndex();
+  live.ingest({ activity: { in_flight: [turn] } });
+  assert.equal(live.sessions.get(sid)?.inflight.length, 1);
+  live.ingest({ activity: { completed: [turn, { ...turn, id: 2, codex_session_id: undefined }] } });
+  const history = new SessionIndex();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmux-thread-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'activity.jsonl');
+  fs.writeFileSync(file, JSON.stringify({ ...turn, ts_ms: turn.at_ms, kind: 'user' }) + '\n');
+  await history.loadHistory(file);
+  for (const ix of [live, history]) {
+    ix.setModels(catalog);
+    assert.equal(ix.sessions.size, 1);
+    const c = ix.card(ix.sessions.get(sid));
+    assert.equal(c.requests, 1);
+    assert.equal(c.context.pct, 500000 / 600000);
+    assert.equal(c.kind, 'Codex');
+    assert.ok(c.flags.some(f => f.id === 'context'));
+  }
 });
 
 test('missing data never invents a window or borrows a prior model’s capacity', () => {

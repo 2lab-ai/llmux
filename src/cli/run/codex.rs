@@ -88,6 +88,10 @@ fn codex_catalog(models: &[CatalogRow], cached: Option<&serde_json::Value>) -> s
                 fields.remove("effective_context_window_percent");
             }
         }
+        // The template may be an audio model's (the codex pin): every row
+        // states its own modalities, so Codex offers audio only where llmux
+        // delivers it (`.prd/29-audio-input.md`).
+        entry["input_modalities"] = json!(row.input_modalities);
         entry["supported_reasoning_levels"] = json!(row
             .efforts
             .iter()
@@ -122,11 +126,27 @@ fn user_codex_catalog(args: &[String]) -> bool {
     args.iter().any(|a| a.contains("model_catalog_json="))
 }
 
+/// Read the final picker entries, not the raw cache. The header is constant
+/// across `/model` switches: send only the known GPT ids and their windows.
+fn picker_windows(catalog: &serde_json::Value) -> String {
+    catalog["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m["slug"].as_str()?;
+            crate::catalog::codex_limits(id.strip_suffix("[1m]").unwrap_or(id))?;
+            Some(format!("{id}={}", m["context_window"].as_u64()?))
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 async fn codex_catalog_file(
     endpoint: &Endpoint,
     args: &[String],
     no_picker: bool,
-) -> Option<SessionFile> {
+) -> Option<(SessionFile, String)> {
     if no_picker || user_codex_catalog(args) {
         return None;
     }
@@ -145,9 +165,9 @@ async fn codex_catalog_file(
     let cached = cache_path
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
-    let catalog = codex_catalog(&rows, cached.as_ref()).to_string();
-    match SessionFile::create("llmux-codex-models", catalog.as_bytes()) {
-        Ok(file) => Some(file),
+    let catalog = codex_catalog(&rows, cached.as_ref());
+    match SessionFile::create("llmux-codex-models", catalog.to_string().as_bytes()) {
+        Ok(file) => Some((file, picker_windows(&catalog))),
         Err(_) => {
             eprintln!("warning: could not create Codex model catalog");
             None
@@ -201,13 +221,22 @@ pub(super) async fn launch(
     for setting in settings {
         command.arg("-c").arg(setting);
     }
-    let catalog = codex_catalog_file(endpoint, args, no_picker).await;
-    if let Some(file) = &catalog {
-        command.arg("-c").arg(format!(
-            "model_catalog_json={}",
-            q(&file.path().to_string_lossy())
-        ));
-    }
+    let catalog = codex_catalog_file(endpoint, args, no_picker)
+        .await
+        .map(|(file, windows)| {
+            command.arg("-c").arg(format!(
+                "model_catalog_json={}",
+                q(&file.path().to_string_lossy())
+            ));
+            if !windows.is_empty() {
+                command.arg("-c").arg(format!(
+                    "model_providers.llmux.http_headers.{}={}",
+                    crate::catalog::CODEX_WINDOWS_HEADER,
+                    q(&windows)
+                ));
+            }
+            file
+        });
     // This key belongs only to the selected llmux endpoint.
     if let Some(key) = &endpoint.api_key {
         command.env("LLMUX_CODEX_API_KEY", key);
@@ -232,6 +261,26 @@ mod tests {
     /// #309: rows Codex has no entry for take a CURRENT codex model's
     /// template (the default pin's), not the retired `gpt-5.5`'s, and fall back
     /// to the first entry when the pin is missing too.
+    /// `.prd/29`: each row states its own modalities, so a claude row built
+    /// on an audio model's template does not inherit `audio`.
+    #[test]
+    fn codex_catalog_rows_state_their_own_input_modalities() {
+        let mut astra = row("gpt-6.3-astra", "Astra", &[], None, "codex");
+        astra.input_modalities = vec!["text".into(), "image".into(), "audio".into()];
+        let rows = vec![astra, row("claude-opus-5-5", "Opus", &[], None, "claude")];
+        let cached = serde_json::json!({"models": [{"slug": crate::provider::codex::CODEX_MODEL,
+            "input_modalities": ["text", "image", "audio"]}]});
+        let catalog = codex_catalog(&rows, Some(&cached));
+        assert_eq!(
+            catalog["models"][0]["input_modalities"],
+            serde_json::json!(["text", "image", "audio"])
+        );
+        assert_eq!(
+            catalog["models"][1]["input_modalities"],
+            serde_json::json!(["text", "image"])
+        );
+    }
+
     #[test]
     fn codex_catalog_template_follows_a_live_codex_model() {
         let rows = vec![row(

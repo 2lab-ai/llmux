@@ -110,10 +110,9 @@ impl Default for IslandsControllerRust {
         let local_settings = if snapshot_request.is_some() {
             LocalSettings::default()
         } else {
-            match SettingsStore::discover().and_then(|store| store.load()) {
-                Ok(settings) => settings,
-                Err(_) => LocalSettings::default(),
-            }
+            SettingsStore::discover()
+                .and_then(|store| store.load())
+                .unwrap_or_default()
         };
         let executable = if snapshot_request.is_some() {
             None
@@ -217,7 +216,7 @@ impl qobject::IslandsController {
 
     pub fn fail_headless(self: Pin<&mut Self>, message: &QString) {
         if *self.smoke_mode() || *self.snapshot_mode() {
-            eprintln!("snapshot failure: {}", message.to_string());
+            eprintln!("snapshot failure: {message}");
             snapshot::exit_immediately(2);
         }
     }
@@ -486,6 +485,9 @@ impl qobject::IslandsController {
         // A successful connection receipt causes core to fetch immediately, so
         // the replacement client must be visible before applying that receipt.
         if let Some(prepared) = prepared_connection {
+            if let Some(client) = &self.rust().client {
+                client.retire_local_connection();
+            }
             self.as_mut().rust_mut().endpoint = prepared.endpoint;
             self.as_mut().rust_mut().client = prepared.client;
             self.as_mut()

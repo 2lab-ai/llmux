@@ -273,7 +273,7 @@ async function handler(req, res) {
       sessions.refreshFiles();
       const f = sessions.files.get(sid);
       let fsz = 0; try { fsz = f ? fs.statSync(f).size : 0; } catch {}
-      const v = `${s ? s.rows.size : 0}:${s ? s.last_ms : 0}:${s ? s.inflight.length : 0}:${fsz}`;
+      const v = `${s ? s.rows.size : 0}:${s ? s.last_ms : 0}:${s ? s.inflight.length : 0}:${fsz}:${s?.quoteVersion || 0}`;
       if (url.searchParams.get('v') === v) return sendJson({ same: true, v });
       const chat = await sessions.chat(sid, fetchRaw);
       const card = s ? sessions.card(s) : null;

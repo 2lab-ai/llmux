@@ -166,12 +166,21 @@ export function priceTokens(model, t, rates, avg, cls) {
   return (avg && avg.get(model)) || 0;
 }
 
+// A partial quote is a subtotal, not permission to price every component again.
+// Only a lone unpriced request with no charge is unambiguously missing its rate.
+// With sub-usages even a zero can include an explicitly free component.
+export function reportedCost(row) {
+  if (row.priced === false && row.cost_usd === 0 && !row.sub_usage?.length) return null;
+  return row.cost_usd ?? null;
+}
+
 /** Cost of one activity row: the daemon's own number when it has one (it already includes the
  *  row's sub-usages), else priced from tokens — the request's own at its model's rates plus each
  *  sub-usage (#278: advisor / compaction / billed fallback attempt) at its own model's rates. A
  *  sub-usage on a model with no solved rate adds nothing (a per-request average would overcount). */
 export function priceRow(row, rates, avg) {
-  if (row.priced !== false && row.cost_usd != null) return row.cost_usd;
+  const cost = reportedCost(row);
+  if (cost != null) return cost;
   return (row.sub_usage || []).reduce((sum, s) => {
     const model = s.model || row.model;
     return sum + (ratesFor(rates, model, s.price_class) ? priceTokens(model, s.tokens, rates, null, s.price_class) : 0);

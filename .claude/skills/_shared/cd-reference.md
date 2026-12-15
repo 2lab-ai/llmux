@@ -5,12 +5,16 @@ Release topology checked against llmux workflows and the tap’s current `bump.y
 
 ## Topology
 
-- Repo: `2lab-ai/llmux`, default branch `main`. 4-target build matrix
+- Repo: `2lab-ai/llmux`, default branch `main`. 4-target CLI build matrix
   (macos aarch64/x86_64, linux aarch64/x86_64).
 - `.github/workflows/preview.yml` — on **push to main** → prerelease
-  `preview-<YYYY-MM-DD-HHMM>-<sha12>` (4 binaries + SHA256SUMS).
+  `preview-<YYYY-MM-DD-HHMM>-<sha12>`.
 - `.github/workflows/release.yml` — on **push of tag `v*`** → verifies tag == `Cargo.toml`
   version, then a stable release `v<x.y.z>`.
+- Both workflows publish four CLI binaries, one macOS Islands zip and two Linux
+  Islands archives, plus `SHA256SUMS` covering all seven files. The reusable
+  `package-islands-linux.yml` job smoke-tests both native Linux builds. The
+  `llmux-islands` and `llmux-islands-preview` casks select the app by OS and CPU.
 - Tap: `2lab-ai/homebrew-tap` (tapped as `2lab-ai/tap`), two formulae: `llmux` (stable,
   from latest `v*`) and `llmux-preview` (from latest `preview-*`). The tap's `bump.yml`
   renders llmux formulae/casks on its schedule. As checked 2026-10-08, manual
@@ -46,9 +50,12 @@ points to its exact tag; it already performed the bump. For stable, inspect the
 current tap workflow before choosing a trigger. Its llmux jobs are schedule-only
 as of 2026-10-08, so immediate stable publication uses this scoped fallback:
 
-1. Pin the exact released `v<version>` and download all four CLI assets, the
-   matching `LlmuxIslands-<version>.zip` and `SHA256SUMS`. Verify every asset’s actual
-   digest against that manifest; do not infer hashes from a different release.
+1. Pin the exact released `v<version>` and download all four CLI assets,
+   `LlmuxIslands-<version>.zip`, `llmux-islands-linux-aarch64.tar.gz`,
+   `llmux-islands-linux-x86_64.tar.gz` and `SHA256SUMS`. Verify all seven digests
+   against that manifest. The cask's `@SHA@` is the macOS zip. For
+   `@SHA_LINUX_AARCH64@` and `@SHA_LINUX_X86_64@`, use the archive hashes in
+   the cask and the CLI binary hashes in the formula.
 2. In an isolated checkout of the current tap, render **only** `Formula/llmux.rb`
    and `Casks/llmux-islands.rb` from their existing `.tmpl` files using the pinned
    version and measured hashes. Run `ruby -c` on both and review the two-file diff,
@@ -73,6 +80,11 @@ brew info --json=v2 "$formula" | python3 -c 'import json,sys;print(json.load(sys
 After `brew upgrade` the new binary is already in the Cellar, so "hot-deploy" reduces to
 `/opt/homebrew/bin/llmux restart` (no rm/cp needed — that path is only for a local
 `target/release` build).
+
+For Linux Islands, follow the [runtime and installation steps](../../../llmux-islands-linux/README.md#install-with-homebrew)
+in a clean environment. Check the actual cask binary with `--smoke-test` and the
+matching CLI symlink beside it. The smoke test loads Qt and QML without contacting
+the daemon. Verify local dashboard authentication separately.
 
 ## Frontend packaging and installed verification
 
