@@ -224,31 +224,27 @@ preserved verbatim and `stop_reason: "max_tokens"` still reports why — the tur
 was cut, so a missing tool is the honest rendering, and the client is told to continue
 rather than to run anything.
 
-**The stream leg cannot retract, so it marks instead.** By the time a cap fires, the
-tool's `content_block_start {"type":"tool_use", id, name, "input":{}}` is already on
-the wire. Where partial arguments were streamed, the client's accumulated
-`partial_json` is already unparseable and the block is inert. Where NO arguments
-arrived (the interrupted no-arg case), the accumulation would parse as nothing at all
-and a lenient client could materialize `{}` and execute it — so before closing an
-interrupted tool block the converter emits one final
-`input_json_delta {"partial_json": "{"}`. That single byte is a deliberate, documented
-truncation marker: it makes the accumulated argument JSON unparseable for every client,
-so an interrupted tool can never become an executable `{}` on either leg.
+**Confirmation is independent of JSON validity.** A valid `output_item.done`
+without `status` is provisional. A successful turn can confirm it. A cap, even
+one without `response.output`, keeps only explicitly completed calls. An item
+with `status: completed` and valid arguments can finish before the terminal.
+A later contradiction is an error: a delivered stop cannot be taken back.
+A missing `type` cannot bypass the cap rule. Item and call identifiers must
+agree. Unaddressed argument data cannot choose between parallel calls.
 
-The marker is appended to the block's `tool_args` BUFFER (not emitted directly), so the
-ordinary `pump` delivers it whenever that block reaches the wire. It therefore covers
-tool items that were still BUFFERED when the cap fired as well as the one holding the
-wire — a buffered call would otherwise be wired by the terminal flush and emitted as a
-pristine `input: {}`. Mark open or interrupted items with empty or parseable
-arguments. A valid `output_item.done` without `status` is provisional: the stream
-waits to close its block until the terminal can revoke it. A cap with no contrary
-item keeps that finished call. An explicit `incomplete` makes it inert. A call
-explicitly marked `completed` may close immediately; a later contradictory status
-is a protocol error because a delivered stop cannot be taken back.
+**Claude Code:** `translate_converter` enables confirmed-only delivery for
+Messages requests from `claude-cli/`, including rerouted helpers. Hold the
+start until confirmation. On a cap, close any open text or thinking block,
+remove unconfirmed calls, then drain the remaining blocks in order. Only
+announced calls appear in the streamed review result. With a scripted stream,
+Claude Code 2.1.347 returned a tool validation error for a malformed placeholder;
+withholding the announcement avoids that attempt entirely.
 
-This is the one place stream and aggregate legs differ in CONTENT; they never differ in
-`stop_reason`. Surfacing the partial arguments as a *labelled* non-executable block has
-no Anthropic wire representation and stays out of scope.
+**Other streaming clients:** retain incremental argument delivery. An interrupted
+block can already be on the wire. `mark_interrupted_tools` appends `{` to an
+empty or parseable buffer before flushing it, including buffered siblings.
+A parser must reject that JSON rather than attempt the tool. The aggregate
+drops those calls; both modes return `max_tokens`.
 
 **4. Side effects** — `self.finished = true`, `self.stop_reason`, `self.usage`,
 `self.cached_input_tokens`, `self.raw_usage` set exactly as on the completed path.
@@ -366,17 +362,17 @@ events), `wire_index: Option<usize>` (the Anthropic index while the block is ope
 `emitted: usize` (bytes already sent as deltas). `pump(pos)` emits the
 un-emitted tail of block `pos` — but only when `pos` is the block currently open on
 the wire, because Anthropic SSE allows exactly one open content block at a time.
-Anything else stays buffered in the `AggBlock` and is flushed later. Nothing is ever
-discarded.
+Other payloads stay buffered until the slot is free or terminal validation
+rules out the call. A client that needs confirmed tools holds back the entire
+call, including its start. Other clients keep incremental argument deltas.
 
 **Wire arbitration (who holds the single open block):**
 
 ```
-output_item.added(function_call)  → route_new(key, ToolUse), record call_id/name
-                                  → pump+close whatever is open, then open the tool
-                                    (a tool block takes and KEEPS the wire)
-output_item.added(message)        → route_new(key, Text); open it only if the wire
-                                    is free (a running tool block is not preempted)
+output_item.added(function_call)  → bind the item, call ID and name; Claude Code
+                                    waits for confirmation before the start
+output_item.added(message)        → attach a known phase, or a scoped reference
+                                    for a Claude Code session awaiting a phase
 text/thinking delta               → accumulate; open the wire for it only if free
 function_call_arguments.delta     → accumulate; pump if that tool holds the wire
 content_part.done(part_key)       → mark THAT part done; if it holds the wire:
@@ -494,6 +490,16 @@ passed, 0 failed; `cargo fmt --check` → clean; `cargo test --lib` → 1177 pas
 
 ## Trace deviations
 
+- **MODIFIED (2026-12-15)** Claude Code must not see an unconfirmed tool start:
+  a malformed JSON marker alone still produced a tool validation error on the
+  next turn. See `claude_code_never_sees_an_interrupted_tool_or_loses_its_confirmed_sibling`
+  and `claude_code_routed_helper_does_not_attempt_an_interrupted_read`.
+- **ADDED (2026-12-15)** A late assistant phase can arrive after text has
+  streamed. `PhaseSession` associates a reference on the block start with a
+  provider-qualified phase only after validation. Replay requires a matching
+  tenant, session and text fingerprint; no text or ciphertext is retained.
+  Without a session, unphased text waits for a snapshot or the terminal event.
+  See `scoped_phase_streams_the_first_delta_then_binds_only_a_validated_snapshot`.
 - **MODIFIED (2026-12-15)** Anonymous output now gets sequential item slots, not
   emitted block offsets. Hidden reasoning no longer binds to the next tool.
 - **ADDED (2026-12-15)** A provisional close waits for terminal validation. Only

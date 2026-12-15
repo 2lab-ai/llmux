@@ -181,7 +181,9 @@ rounds (disagreements sent back to each reviewer) are more prompts in the same p
 - **Collaboration is not wire parity.** Codex and Grok receive translated
   Messages requests: `max_tokens` is not sent to Codex at all, sampling
   parameters are refused, and only the originating provider can replay its own
-  encrypted reasoning. Switching providers keeps tool results, not that reasoning. See
+  encrypted reasoning. Switching providers keeps tool results, not that reasoning.
+  Routed coding helpers follow the same call-confirmation rule as the main
+  Claude Code session: an interrupted tool is not announced to the client. See
   [provider-compatibility.md](provider-compatibility.md).
 - **No Gemini agents.** Google's Antigravity backend refused Claude Code
   requests (2026-10-15), so llmux does not forward Claude Code traffic,
