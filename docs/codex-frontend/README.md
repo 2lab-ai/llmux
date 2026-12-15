@@ -64,11 +64,12 @@ receives `parallel_tool_calls:false` even without an explicit `tool_choice`,
 function `strict`, and the original named JSON Schema `text.format`. A forwarded
 `max_output_tokens` carries the warning `max_output_tokens_semantics`: it is not
 a guaranteed total generation budget. Grok preserves known assistant phases
-(`commentary`, `partial_answer`, `final_answer`) on input and output. Text
-deltas stream before the phase is known. If the label arrives late, the
-completed item carries it. An unphased item's close and subsequent items can
-wait for the terminal snapshot. The Responses client sees `phase`, not the
-internal Messages extension. An unknown input phase is reported as `input.phase`.
+(`commentary`, `partial_answer`, `final_answer`) on input and output. A missing
+phase does not delay later text deltas or validated tool arguments. If a phase
+arrives only in the terminal snapshot, `response.output_item.done` events wait
+so they carry the right labels in output order. A missing or unknown phase
+stays absent. The client sees `phase`, not the internal Messages extension.
+An unknown input phase is reported as `input.phase`.
 
 On Claude, Gemini and OpenRouter, llmux moves `developer` and `system` items to
 the prompt prefix. If they followed conversation content, the warning is
@@ -86,8 +87,14 @@ Grok 4.7). A capped reply retains partial text and usage, but does not report
 an interrupted tool as completed. Grok, Gemini and OpenRouter omit `tools.web_search`
 and non-default `service_tier`. Gemini and OpenRouter also omit structured
 `text.format`; Gemini omits the output cap, function strictness and the ban on
-parallel calls. These are proxy mappings, not live endpoint guarantees
-(mock HTTP tests `translated_controls`, 2026-12-15).
+parallel calls.
+
+`text.format.type: "text"` is the default and needs no warning.
+Native Codex forwards `json_object` unchanged. The Claude SDK, Grok, Gemini
+and OpenRouter translations omit it and report `text.format` in both headers:
+the reply need not be JSON. Strict mode refuses it before refresh or dispatch.
+An invalid format type returns 400 in either mode. These are proxy behaviors,
+not live gateway guarantees (mock HTTP tests `translated_controls`, 2026-12-16).
 
 Claude's SDK cannot enforce `parallel_tool_calls:false`, non-auto/non-none
 `tool_choice`, `temperature`, `top_p` or an explicit non-default `service_tier`; these are explicit HTTP 400 errors.

@@ -39,6 +39,69 @@ fn request() -> Value {
 }
 
 #[tokio::test]
+async fn json_object_is_native_or_reported_before_refresh() {
+    let mock = MockUpstream::spawn().await;
+    let mut body =
+        json!({"model":"grok-4.7","input":"Return JSON","text":{"format":{"type":"json_object"}}});
+    let expiring = Proxy::spawn_config(CompatFlavor::Grok.config_expiring(&mock)).await;
+    refused(&expiring, &body, "strict", "cannot preserve: text.format").await;
+    let mut bad = body.clone();
+    bad["text"]["format"]["type"] = json!("unknown");
+    refused(&expiring, &bad, "compat", "text.format").await;
+    assert_eq!(mock.token_hits(), 0);
+    assert!(mock.seen().is_empty());
+
+    let proxy = Proxy::spawn_config(CompatFlavor::Grok.config(&mock)).await;
+    for stream in [false, true] {
+        body["stream"] = json!(stream);
+        mock.push(ScriptedResponse::sse_plain(COMPAT_RESPONSES_SSE, 97));
+        let r = reqwest::Client::new()
+            .post(proxy.url("/v1/responses"))
+            .bearer_auth(E2E_ADMIN_KEY)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()[OMIT], "text.format");
+        assert_eq!(r.headers()[WARN], "text.format");
+        let wire: Value = serde_json::from_slice(&mock.seen().last().unwrap().body).unwrap();
+        assert!(wire.pointer("/text/format").is_none());
+    }
+    body["model"] = json!("sol");
+    let native = Proxy::spawn_config(CompatFlavor::Codex.config(&mock)).await;
+    mock.push(ScriptedResponse::sse_plain(COMPAT_RESPONSES_SSE, 97));
+    let r = post(&native, &body, "strict").await;
+    assert_eq!(r.status(), 200);
+    assert!(!r.headers().contains_key(WARN));
+    assert_eq!(r.text().await.unwrap(), COMPAT_RESPONSES_SSE);
+    let wire: Value = serde_json::from_slice(&mock.seen().last().unwrap().body).unwrap();
+    assert_eq!(wire["text"], body["text"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sdk_reports_json_object_even_with_a_cap_but_text_is_lossless() {
+    let _lock = ENV_LOCK.lock().await;
+    let fixture = SdkProcessFixture::new();
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-sdk")]).await;
+    let mut body = json!({"model":"opus","input":"Return JSON","max_output_tokens":32,
+        "text":{"format":{"type":"json_object"}}});
+    refused(&proxy, &body, "strict", "cannot preserve: text.format").await;
+    let r = post(&proxy, &body, "compat").await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()[OMIT], "text.format");
+    assert_eq!(r.headers()[WARN], "text.format");
+    body["text"]["format"]["type"] = json!("text");
+    let r = post(&proxy, &body, "strict").await;
+    assert_eq!(r.status(), 200);
+    assert!(!r.headers().contains_key(WARN));
+    assert!(!r.headers().contains_key(OMIT));
+    assert_eq!(fixture.calls(), "healthy\nhealthy\n");
+}
+
+#[tokio::test]
 async fn grok_keeps_controls_and_operator_positions_even_with_default_choice() {
     let mock = MockUpstream::spawn().await;
     let proxy = Proxy::spawn_config(CompatFlavor::Grok.config(&mock)).await;
@@ -148,6 +211,108 @@ async fn grok_stream_preserves_a_terminal_only_phase_without_holding_the_first_d
     assert_eq!(item["phase"], "commentary");
     assert_eq!(item["content"][0]["text"], "hello");
     assert_eq!(item, &events.last().unwrap().1["response"]["output"][0]);
+}
+
+#[tokio::test]
+async fn grok_streams_past_unphased_items_before_the_terminal_snapshot() {
+    // The client controls the upstream: no item close or terminal can rescue a stalled delta.
+    let mock = MockUpstream::spawn().await;
+    let mut config = CompatFlavor::Grok.config(&mock);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.grok.upstream = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(4);
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(Some(rx)));
+    let app = axum::Router::new().fallback(move || async move {
+        let stream =
+            tokio_stream::wrappers::ReceiverStream::new(rx.lock().unwrap().take().unwrap());
+        axum::body::Body::from_stream(stream)
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let proxy = Proxy::spawn_config(config).await;
+    let mut body = request();
+    body["stream"] = json!(true);
+    let mut first = json!({"id":"a","type":"message","role":"assistant","content":[{"type":"output_text","text":"first"}]});
+    let mut second = json!({"id":"b","type":"message","role":"assistant","content":[{"type":"output_text","text":"second"}]});
+    let tool = json!({"id":"f","type":"function_call","call_id":"call","name":"lookup","arguments":"{}","status":"completed"});
+    let frames = |events: &[Value]| {
+        events
+            .iter()
+            .map(|v| format!("data: {v}\n\n"))
+            .collect::<String>()
+    };
+    tx.send(Ok(frames(&[
+        json!({"type":"response.output_item.done","output_index":0,"item":first}),
+        json!({"type":"response.output_item.added","output_index":1,"item":{"id":"b","type":"message"}}),
+        json!({"type":"response.output_text.delta","item_id":"b","delta":"sec"}),
+    ]))).await.unwrap();
+    let mut response = post(&proxy, &body, "strict").await;
+    assert_eq!(response.status(), 200);
+    async fn read_until(r: &mut reqwest::Response, data: &mut Vec<u8>, marker: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !String::from_utf8_lossy(data).contains(marker) {
+                data.extend_from_slice(&r.chunk().await.unwrap().expect("live stream"));
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "stalled waiting for {marker}: {}",
+                String::from_utf8_lossy(data)
+            )
+        });
+    }
+    let mut data = Vec::new();
+    read_until(&mut response, &mut data, r#""delta":"sec""#).await;
+    tx.send(Ok(frames(&[
+        json!({"type":"response.output_item.done","output_index":1,"item":second}),
+        json!({"type":"response.output_item.done","output_index":2,"item":tool}),
+    ])))
+    .await
+    .unwrap();
+    read_until(
+        &mut response,
+        &mut data,
+        "response.function_call_arguments.done",
+    )
+    .await;
+    assert!(String::from_utf8_lossy(&data).contains(r#""delta":"ond""#));
+    first["phase"] = json!("commentary");
+    second["phase"] = json!("final_answer");
+    tx.send(Ok(frames(&[
+        json!({"type":"response.completed","response":{"status":"completed",
+        "output":[first,second,tool],"usage":{"input_tokens":19,"output_tokens":7}}}),
+    ])))
+    .await
+    .unwrap();
+    drop(tx);
+    data.extend_from_slice(&response.bytes().await.unwrap());
+    let data = String::from_utf8(data).unwrap();
+    assert!(!data.contains("llmux_phase"));
+    let events = parse_anthropic_sse(&data);
+    let (kind, last) = events.last().unwrap();
+    assert_eq!(kind, "response.completed");
+    assert_eq!(last["response"]["usage"]["total_tokens"], 26);
+    let output = last["response"]["output"].as_array().unwrap();
+    let done: Vec<_> = events
+        .iter()
+        .filter(|(k, _)| k == "response.output_item.done")
+        .map(|(_, v)| v["item"].clone())
+        .collect();
+    assert_eq!(&done, output);
+    assert_eq!(done.len(), 3);
+    assert_eq!(done[0]["phase"], "commentary");
+    assert_eq!(done[1]["phase"], "final_answer");
+    assert_eq!(done[1]["content"][0]["text"], "second");
+    assert_eq!(done[2]["call_id"], "call");
+    for (n, (_, event)) in events.iter().enumerate() {
+        assert_eq!(event["sequence_number"], n);
+        if let Some(i) = event["output_index"].as_u64() {
+            assert_eq!(
+                event.get("item_id").unwrap_or(&event["item"]["id"]),
+                &output[i as usize]["id"]
+            );
+        }
+    }
 }
 
 #[tokio::test]

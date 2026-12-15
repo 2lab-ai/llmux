@@ -29,6 +29,28 @@ fn output_cap(v: &Value) -> Result<Option<u64>, String> {
     }
 }
 
+/// Plain text needs no control. JSON-object mode is a constraint, but
+/// doesn't supply a schema for the SDK or the Messages adapters.
+fn text_format(v: &Value) -> Result<Option<&Value>, String> {
+    let Some(text) = v.get("text").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    if !text.is_object() {
+        return Err("text must be an object".into());
+    }
+    let Some(format) = text.get("format") else {
+        return Ok(None);
+    };
+    match format["type"].as_str() {
+        Some("text") => Ok(None),
+        Some("json_object") => Ok(Some(format)),
+        Some("json_schema") if format["schema"].is_object() => Ok(Some(format)),
+        _ => {
+            Err("text.format must be text, json_object or json_schema with an object schema".into())
+        }
+    }
+}
+
 pub fn validate(body: &[u8]) -> Result<Value, String> {
     let v: Value = serde_json::from_slice(body).map_err(|_| "body must be a JSON object")?;
     if !v.is_object() {
@@ -101,22 +123,7 @@ pub fn validate(body: &[u8]) -> Result<Value, String> {
             }
         }
     }
-    if let Some(text) = v.get("text").filter(|v| !v.is_null()) {
-        if !text.is_object() {
-            return Err("text must be an object".into());
-        }
-        if let Some(format) = text.get("format") {
-            match format["type"].as_str() {
-                Some("text") => {}
-                Some("json_schema") if format["schema"].is_object() => {}
-                _ => {
-                    return Err(
-                        "text.format must be text or json_schema with an object schema".into(),
-                    )
-                }
-            }
-        }
-    }
+    text_format(&v)?;
     fn validate_tools(tools: &Value) -> Result<(), String> {
         let tools = tools.as_array().ok_or("tools must be an array")?;
         for tool in tools {
@@ -443,13 +450,12 @@ pub(crate) fn translate(v: &Value, served: BackendGroup) -> Result<Translated, S
         }
         report.omit("service_tier");
     }
-    let format = v
-        .pointer("/text/format")
-        .filter(|v| v["type"] == "json_schema");
-    if let Some(format) = format {
-        match served {
-            BackendGroup::Claude => result["_llmux_output_format"] = format.clone(),
-            BackendGroup::Grok => {
+    if let Some(format) = text_format(v)? {
+        match (format["type"].as_str(), served) {
+            (Some("json_schema"), BackendGroup::Claude) => {
+                result["_llmux_output_format"] = format.clone();
+            }
+            (Some("json_schema"), BackendGroup::Grok) => {
                 if format.get("name").is_none() {
                     return Err("text.format.name is required for json_schema".into());
                 }
@@ -465,7 +471,7 @@ pub(crate) fn translate(v: &Value, served: BackendGroup) -> Result<Translated, S
             report.omit("tools.web_search");
         }
     }
-    if sdk && cap.is_some() && (format.is_some() || web_search) {
+    if sdk && cap.is_some() && (result.get("_llmux_output_format").is_some() || web_search) {
         report.warn("max_output_tokens_semantics");
     }
     if let Some(choice) = v.get("tool_choice") {
@@ -542,6 +548,8 @@ struct Converter {
     blocks: BTreeMap<u64, usize>,
     output: Vec<Value>,
     published: usize,
+    /// A late Grok phase can delay an item snapshot, not subsequent deltas.
+    closed: usize,
     custom: HashSet<String>,
     names: BTreeMap<String, (String, String)>,
     terminal: Option<Value>,
@@ -578,6 +586,7 @@ impl Converter {
             blocks: BTreeMap::new(),
             output: Vec::new(),
             published: 0,
+            closed: 0,
             custom: definitions
                 .iter()
                 .filter(|t| t["type"] == "custom")
@@ -690,11 +699,16 @@ impl Converter {
             Some("message") => self.emit(out,"response.output_text.done",json!({"item_id":item["id"],"output_index":index,"content_index":0,"text":item["content"][0]["text"]})),
             _ => {}
         }
-        self.emit(
-            out,
-            "response.output_item.done",
-            json!({"output_index":index,"item":self.output[index]}),
-        );
+        // An indexed text block may still be waiting for its phase. Finish
+        // payloads immediately but keep item snapshots in public output order.
+        while self.closed < self.published && self.output[self.closed]["status"] == "completed" {
+            self.emit(
+                out,
+                "response.output_item.done",
+                json!({"output_index":self.closed,"item":self.output[self.closed]}),
+            );
+            self.closed += 1;
+        }
     }
 
     fn finish_pending(&mut self, out: &mut Vec<u8>, capped: bool) {
@@ -1150,6 +1164,41 @@ mod tests {
             "high"
         );
     }
+    #[test]
+    fn translated_json_object_is_not_plain_text_or_an_sdk_schema() {
+        for served in [
+            BackendGroup::Claude,
+            BackendGroup::Grok,
+            BackendGroup::Gemini,
+            BackendGroup::OpenRouter,
+        ] {
+            let mut v = json!({"model":"opus","input":"JSON","max_output_tokens":32,
+                "text":{"format":{"type":"json_object"}}});
+            let translated = translate(&v, served).unwrap();
+            assert_eq!(
+                translated.report.omitted_fields,
+                ["text.format"],
+                "{served}"
+            );
+            assert_eq!(translated.report.warnings, ["text.format"], "{served}");
+            assert!(translated.body.get("_llmux_output_format").is_none());
+            assert!(translated.body.pointer("/output_config/format").is_none());
+            assert_eq!(translated.body["max_tokens"], 32);
+            v["text"]["format"]["type"] = json!("text");
+            assert!(translate(&v, served).unwrap().report.is_empty());
+            for bad in [
+                json!({}),
+                json!(null),
+                json!({"type":"yaml"}),
+                json!({"type":"json_schema"}),
+            ] {
+                v["text"]["format"] = bad;
+                assert!(validate(v.to_string().as_bytes()).is_err());
+                assert!(translate(&v, served).is_err());
+            }
+        }
+    }
+
     #[test]
     fn stored_history_is_never_silently_lost() {
         assert!(validate(br#"{"model":"sol","input":"hi","previous_response_id":"r1"}"#).is_err());

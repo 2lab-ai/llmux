@@ -223,6 +223,25 @@ fn tool_args_executable(args: &str) -> bool {
             .unwrap_or(false)
 }
 
+/// The standalone phase-replay adapter can defer a start until its label is
+/// known. Client delivery must stream even when no session can be scoped.
+#[derive(Debug)]
+enum PhaseDelivery {
+    Buffered,
+    Client(Option<PhaseSession>),
+    /// Internal return adapter: parked text blocks can close by index.
+    IndexedReturn,
+}
+
+/// One emitted fragment of an upstream text part. The same part can resume
+/// at a different wire index after another item claims the stream.
+#[derive(Debug)]
+struct PhaseSegment {
+    id: ulid::Ulid,
+    wire_index: usize,
+    bytes: std::ops::Range<usize>,
+}
+
 /// One upstream CONTENT PART's accumulated content. Blocks are keyed by
 /// upstream identity, not by arrival order: a part keeps its own buffer while
 /// a different one holds the single Anthropic wire slot, so interleaved
@@ -237,17 +256,19 @@ struct AggBlock {
     /// `None` identifies the signed reasoning block, separate from summaries.
     part: Option<u64>,
     phase: Option<String>,
-    phase_ref: Option<ulid::Ulid>,
+    /// Each wire start can cover only a slice of this upstream part. Record
+    /// byte ranges, not copies of the text; publish only on a valid terminal.
+    phase_segments: Vec<PhaseSegment>,
     /// A full snapshot may repeat, but no later event may revise it.
     snapshot: bool,
     text: String,
     tool_id: String,
     tool_name: String,
     tool_args: String,
-    /// The announcement's prefix is already in `tool_args`; retain only its length.
-    announced_bytes: usize,
-    /// Anthropic index of the wire block currently carrying this item.
-    /// `None` while the item is buffered or already closed.
+    /// The original announcement is a prefix of the accumulated payload.
+    announced_bytes: Option<usize>,
+    /// Index from start until stop. Only the internal Responses adapter can
+    /// have indexed text blocks outside the single Messages `open_pos`.
     wire_index: Option<usize>,
     /// Whether this block has EVER held the wire. Set in `start_wire` and
     /// never reset — `wire_index` is cleared on close, so it cannot tell "not
@@ -289,6 +310,25 @@ impl AggBlock {
             block[super::responses_request::PHASE_FIELD] = json!(phase);
         }
         block
+    }
+
+    /// Repeated announcements must match the original prefix, not the
+    /// growing payload. An announcement can also arrive after the first delta.
+    fn announce(&mut self, data: &Value) -> Result<(), &'static str> {
+        let prefix = data.as_str().ok_or("expected a string output payload")?;
+        if let Some(len) = self.announced_bytes {
+            if self.payload().get(..len) != Some(prefix) {
+                return Err("conflicting output announcement");
+            }
+        } else {
+            if self.payload().is_empty() {
+                self.append(data, false)?;
+            } else if !self.payload().starts_with(prefix) {
+                return Err("conflicting output announcement");
+            }
+            self.announced_bytes = Some(prefix.len());
+        }
+        Ok(())
     }
 
     /// Deltas append; a snapshot includes the bytes already delivered. Never
@@ -538,8 +578,7 @@ pub struct ResponsesSseConverter {
     /// [`Self::with_reasoning_replay`].
     reasoning_flavor: Option<ResponsesFlavor>,
     phase_flavor: Option<ResponsesFlavor>,
-    phase_session: Option<PhaseSession>,
-    phase_on_stop: bool,
+    phase_delivery: PhaseDelivery,
     confirmed_tools_only: bool,
     items: OutputItems,
 }
@@ -580,8 +619,7 @@ impl ResponsesSseConverter {
             announced_tool_ids: Vec::new(),
             reasoning_flavor: None,
             phase_flavor: None,
-            phase_session: None,
-            phase_on_stop: false,
+            phase_delivery: PhaseDelivery::Buffered,
             confirmed_tools_only: false,
             items: OutputItems::default(),
         }
@@ -628,10 +666,10 @@ impl ResponsesSseConverter {
         self
     }
 
-    /// Only the internal Messages → Responses adapter can read a phase on
-    /// block stop. Stream text now and keep the item open for a late phase.
-    pub(crate) fn with_phase_on_stop(mut self, enabled: bool) -> Self {
-        self.phase_on_stop = enabled;
+    /// The internal Messages → Responses adapter can match overlapping text
+    /// by block index. Delay only the stop when the phase isn't known yet.
+    pub(crate) fn with_indexed_return(mut self) -> Self {
+        self.phase_delivery = PhaseDelivery::IndexedReturn;
         self
     }
 
@@ -643,7 +681,7 @@ impl ResponsesSseConverter {
         phase_session: Option<PhaseSession>,
     ) -> Self {
         self.confirmed_tools_only = confirmed_tools_only;
-        self.phase_session = phase_session;
+        self.phase_delivery = PhaseDelivery::Client(phase_session);
         self
     }
 
@@ -740,13 +778,13 @@ impl ResponsesSseConverter {
             part,
             item,
             phase,
-            phase_ref: None,
+            phase_segments: Vec::new(),
             snapshot: false,
             text: String::new(),
             tool_id: String::new(),
             tool_name: String::new(),
             tool_args: String::new(),
-            announced_bytes: 0,
+            announced_bytes: None,
             wire_index: None,
             wired: false,
             emitted: 0,
@@ -780,23 +818,14 @@ impl ResponsesSseConverter {
         }
         let block = &mut self.blocks[pos];
         block.check_tool(item)?;
-        if added && !initial {
-            // Repeated announcements are not deltas, even after more bytes
-            // have arrived. Only the original prefix may be repeated.
-            if let Some(args) = item.get("arguments") {
-                if args.as_str() != block.tool_args.get(..block.announced_bytes) {
-                    return Err("conflicting tool announcement");
-                }
-            }
-            return Ok(());
-        }
         if !added {
             return self.items.tool_data(block, ToolData::Completion, item);
         }
         if let Some(args) = item.get("arguments") {
-            block.append(args, false)?;
+            block.announce(args)?;
+        } else if initial {
+            block.announced_bytes = Some(0);
         }
-        block.announced_bytes = block.tool_args.len();
         Ok(())
     }
 
@@ -846,7 +875,7 @@ impl ResponsesSseConverter {
                 block.state == BlockState::Done
                     && (block.kind != BlockKind::ToolUse || !self.items.has_pending())
             }) {
-                self.close_if_ready(out);
+                self.close_wire(out);
             }
             self.flush_pending(out);
         }
@@ -886,7 +915,11 @@ impl ResponsesSseConverter {
                 } else {
                     self.route(id, i as u64, BlockKind::Text)
                 };
-                self.blocks[pos].append(&part["text"], !added)?;
+                if added {
+                    self.blocks[pos].announce(&part["text"])?;
+                } else {
+                    self.blocks[pos].append(&part["text"], true)?;
+                }
             }
         }
         Ok(())
@@ -1046,7 +1079,7 @@ impl ResponsesSseConverter {
         if ty.ends_with("_part.done") {
             self.blocks[pos].state = BlockState::Done;
             if self.open_pos == Some(pos) {
-                self.close_if_ready(out);
+                self.close_wire(out);
             }
             self.flush_pending(out);
         } else if self.blocks[pos].state != BlockState::Done {
@@ -1055,13 +1088,21 @@ impl ResponsesSseConverter {
         Ok(())
     }
 
-    /// Give block `pos` the single open wire slot. Caller guarantees it is free.
+    /// Only the internal Responses adapter accepts overlapping text. It can
+    /// route every delta and late stop by index without occupying the slot.
     fn start_wire(&mut self, out: &mut Vec<u8>, pos: usize) {
+        if self.blocks[pos].wire_index.is_some() {
+            return; // Resume the same item, not a second public start.
+        }
+        if !matches!(self.phase_delivery, PhaseDelivery::IndexedReturn)
+            || self.blocks[pos].kind != BlockKind::Text
+        {
+            self.open_pos = Some(pos);
+        }
         let index = self.next_index;
         self.next_index += 1;
         self.blocks[pos].wire_index = Some(index);
         self.blocks[pos].wired = true;
-        self.open_pos = Some(pos);
         if self.blocks[pos].kind == BlockKind::ToolUse {
             self.announced_tool_ids
                 .push(self.blocks[pos].tool_id.clone());
@@ -1070,8 +1111,15 @@ impl ResponsesSseConverter {
         let content_block = match block.kind {
             BlockKind::Text => {
                 let mut start = block.text_block("");
-                if self.phase_session.is_some() && block.phase.is_none() {
-                    let id = block.phase_ref.get_or_insert_with(ulid::Ulid::new);
+                if matches!(self.phase_delivery, PhaseDelivery::Client(Some(_)))
+                    && block.phase.is_none()
+                {
+                    let id = ulid::Ulid::new();
+                    block.phase_segments.push(PhaseSegment {
+                        id,
+                        wire_index: index,
+                        bytes: block.emitted..block.emitted,
+                    });
                     start[super::responses_request::PHASE_FIELD] = json!(format!("ref:{id}"));
                 }
                 start
@@ -1095,13 +1143,9 @@ impl ResponsesSseConverter {
         );
     }
 
-    /// Emit block `pos`'s un-emitted payload tail — but only while it holds the
-    /// wire. Anything else stays buffered until [`Self::flush_pending`] gives
-    /// it the wire; it is never dropped and never merged into another block.
+    /// Emit only to the block's own live index. A block without one stays
+    /// buffered until `flush_pending` gives it the wire.
     fn pump(&mut self, out: &mut Vec<u8>, pos: usize) {
-        if self.open_pos != Some(pos) {
-            return;
-        }
         let Some(index) = self.blocks[pos].wire_index else {
             return;
         };
@@ -1118,29 +1162,26 @@ impl ResponsesSseConverter {
         self.delta(out, index, delta);
     }
 
-    // The Responses adapter can still attach a phase on output_item.done.
-    // Don't hold up text deltas while waiting for that last snapshot.
-    fn close_if_ready(&mut self, out: &mut Vec<u8>) {
+    /// Flush and close whatever holds the single Messages wire slot.
+    fn close_wire(&mut self, out: &mut Vec<u8>) {
         if let Some(pos) = self.open_pos {
-            let block = &self.blocks[pos];
-            if self.phase_on_stop && block.kind == BlockKind::Text && block.phase.is_none() {
-                self.pump(out, pos);
-                return;
-            }
+            self.close_block(out, pos);
         }
-        self.close_wire(out);
     }
 
-    /// Flush and close whatever holds the wire.
-    fn close_wire(&mut self, out: &mut Vec<u8>) {
-        let Some(pos) = self.open_pos else {
-            return;
-        };
+    fn close_block(&mut self, out: &mut Vec<u8>, pos: usize) {
         self.pump(out, pos);
         if let Some(index) = self.blocks[pos].wire_index.take() {
             // A confirmed no-argument call has no deltas. Spell its empty
             // object explicitly for clients that parse only partial_json.
-            let block = &self.blocks[pos];
+            let block = &mut self.blocks[pos];
+            if let Some(segment) = block
+                .phase_segments
+                .last_mut()
+                .filter(|s| s.wire_index == index)
+            {
+                segment.bytes.end = block.emitted;
+            }
             if block.kind == BlockKind::ToolUse && block.snapshot && block.tool_args.is_empty() {
                 self.delta(
                     out,
@@ -1160,21 +1201,23 @@ impl ResponsesSseConverter {
                 );
             }
             let mut stop = json!({"type": "content_block_stop", "index": index});
-            if self.phase_on_stop {
+            if matches!(self.phase_delivery, PhaseDelivery::IndexedReturn) {
                 if let Some(phase) = &self.blocks[pos].phase {
                     stop[super::responses_request::PHASE_FIELD] = json!(phase);
                 }
             }
             Self::emit(out, "content_block_stop", &stop);
         }
-        self.open_pos = None;
+        if self.open_pos == Some(pos) {
+            self.open_pos = None;
+        }
     }
 
     // A block start cannot be retracted or amended. Keep later blocks behind
     // an unresolved start so parallel calls and assistant text stay in order.
     fn awaiting_confirmation(&self, pos: usize) -> bool {
         let hold_text =
-            self.phase_flavor.is_some() && self.phase_session.is_none() && !self.phase_on_stop;
+            self.phase_flavor.is_some() && matches!(self.phase_delivery, PhaseDelivery::Buffered);
         let unlinked = self.items.has_pending();
         (hold_text || self.confirmed_tools_only || unlinked)
             && self.blocks[..=pos].iter().rev().any(|b| {
@@ -1213,15 +1256,19 @@ impl ResponsesSseConverter {
             if self.blocks[open].kind == BlockKind::ToolUse {
                 return; // stays buffered until the tool finishes
             }
-            self.close_if_ready(out);
+            self.close_wire(out);
         }
-        if self.open_pos.is_none() {
-            self.start_wire(out, pos);
-        }
+        self.start_wire(out, pos);
     }
 
-    /// Position of the first block still owed to the client: one that has
-    /// never reached the wire, or one holding un-emitted bytes.
+    fn ready_to_close(&self, block: &AggBlock) -> bool {
+        block.state == BlockState::Done
+            && (!matches!(self.phase_delivery, PhaseDelivery::IndexedReturn)
+                || block.kind != BlockKind::Text
+                || block.phase.is_some())
+    }
+
+    /// The first block owed a start, more bytes or a deferred text stop.
     ///
     /// "Never wired" is load-bearing. A block whose whole payload is empty —
     /// an argument-less `function_call` buffered behind another live tool —
@@ -1229,28 +1276,29 @@ impl ResponsesSseConverter {
     /// never reaches the stream while `into_message_json` still lists it,
     /// telling a non-streaming client about a tool call a streaming client
     /// never saw.
-    fn next_pending(&self) -> Option<usize> {
-        (0..self.blocks.len())
-            .find(|&i| !self.blocks[i].wired || !self.blocks[i].unemitted().is_empty())
+    fn next_pending(&self, terminal: bool) -> Option<usize> {
+        self.blocks.iter().position(|b| {
+            !b.wired
+                || !b.unemitted().is_empty()
+                || (b.wire_index.is_some() && (terminal || self.ready_to_close(b)))
+        })
     }
 
-    /// Drain buffered items onto the wire in upstream item order, for as long
-    /// as the slot is free. An item that upstream has already finished is
-    /// closed immediately; one still receiving deltas is left open for them.
+    /// Drain ready blocks in item order until the wire is occupied. Indexed
+    /// text can stay open for more deltas or a phase without taking the slot.
     fn flush_pending(&mut self, out: &mut Vec<u8>) {
         while self.open_pos.is_none() {
-            let Some(pos) = self.next_pending() else {
+            let Some(pos) = self.next_pending(false) else {
                 return;
             };
             if self.awaiting_confirmation(pos) {
                 return;
             }
             self.start_wire(out, pos);
-            self.pump(out, pos);
-            if self.blocks[pos].state == BlockState::Done {
-                self.close_if_ready(out);
+            if self.ready_to_close(&self.blocks[pos]) {
+                self.close_block(out, pos);
             } else {
-                return;
+                self.pump(out, pos);
             }
         }
     }
@@ -1259,10 +1307,9 @@ impl ResponsesSseConverter {
     /// every opened block closes, before the `message_delta` tail.
     fn flush_all(&mut self, out: &mut Vec<u8>) {
         self.close_wire(out);
-        while let Some(pos) = self.next_pending() {
+        while let Some(pos) = self.next_pending(true) {
             self.start_wire(out, pos);
-            self.pump(out, pos);
-            self.close_wire(out);
+            self.close_block(out, pos);
         }
     }
 
@@ -1430,10 +1477,12 @@ impl ResponsesSseConverter {
         self.flush_all(out);
         // Publish only after validating the whole turn, before the caller can
         // see message_stop. A rejected snapshot must never seed a replay.
-        if let Some(session) = &self.phase_session {
+        if let PhaseDelivery::Client(Some(session)) = &self.phase_delivery {
             for block in &self.blocks {
-                if let (Some(id), Some(phase)) = (block.phase_ref, &block.phase) {
-                    session.remember(id, &block.text, phase);
+                if let Some(phase) = &block.phase {
+                    for segment in &block.phase_segments {
+                        session.remember(segment.id, &block.text[segment.bytes.clone()], phase);
+                    }
                 }
             }
         }
@@ -1677,6 +1726,15 @@ impl SseTransform for ResponsesSseConverter {
                             .or_else(|| l.strip_prefix("event:"))
                     })
                     .map(|s| s.trim().to_string())
+            })
+            .map(|kind| {
+                if matches!(kind.as_str(), "response.completed" | "response.incomplete")
+                    && crate::proxy::sse::response_failed(&value["response"])
+                {
+                    "response.failed".to_string()
+                } else {
+                    kind
+                }
             })
             .unwrap_or_default();
 
@@ -2693,6 +2751,37 @@ mod tests {
     }
 
     #[test]
+    fn failed_terminal_cannot_release_a_tool_even_with_a_cap_reason() {
+        for kind in ["response.completed", "response.incomplete"] {
+            for failure in [
+                json!({"status":"failed"}),
+                json!({"error":{"message":"not complete"}}),
+            ] {
+                let mut event = incomplete_event(Some("max_output_tokens"));
+                event["type"] = json!(kind);
+                let response = &mut event["response"];
+                response
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(failure.as_object().unwrap().clone());
+                response["output"] = json!([{"type":"function_call","id":"f","call_id":"bad",
+                    "name":"Read","arguments":"{}","status":"completed"}]);
+                let (converter, events) = run(&[event]);
+                assert!(
+                    !events
+                        .iter()
+                        .any(|(_, e)| e["content_block"]["type"] == "tool_use"),
+                    "{events:?}"
+                );
+                assert!(!types(&events).contains(&"message_stop"));
+                assert!(types(&events).contains(&"error"));
+                assert_eq!(converter.raw_usage(), Some(&usage_fixture()));
+                assert!(converter.into_message_json().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn completion_capped_snapshots_preserve_text_and_only_completed_calls() {
         let text = json!({"type":"message","id":"m","status":"incomplete",
             "content":[{"type":"output_text","text":"partial answer"}]});
@@ -2934,10 +3023,190 @@ mod tests {
     }
 
     #[test]
+    fn segments_unscoped_client_streams_text_and_confirmed_tool_before_terminal() {
+        for flavor in [ResponsesFlavor::Codex, ResponsesFlavor::Grok] {
+            for known in [false, true] {
+                let mut c = ResponsesSseConverter::new()
+                    .with_client_delivery(true, None)
+                    .with_phase_replay(Some(flavor));
+                let mut frames = text_only_turn();
+                if known {
+                    frames[1]["item"]["phase"] = json!("commentary");
+                }
+                let mut early = Vec::new();
+                for frame in &frames[..3] {
+                    early.extend(c.on_event(&event(frame)));
+                }
+                let early = String::from_utf8(early).unwrap();
+                assert!(
+                    early.contains("text_delta") && early.contains("hello"),
+                    "{early}"
+                );
+                assert_eq!(early.contains("llmux_phase"), known);
+                assert!(!early.contains("ref:"));
+                frames[3]["item"]["phase"] = json!("commentary");
+                c.on_event(&event(&frames[3]));
+                let call = json!({"type":"response.output_item.done","item":{"type":"function_call",
+                    "call_id":"c","name":"Read","arguments":"{}","status":"completed"}});
+                let tool = String::from_utf8(c.on_event(&event(&call))).unwrap();
+                assert!(tool.contains("tool_use") && tool.contains("content_block_stop"));
+                let (c, rest) = run_with(c, &frames[4..]);
+                assert!(!types(&rest).contains(&"content_block_start"));
+                assert_eq!(
+                    c.into_message_json().unwrap()["content"][0]["llmux_phase"],
+                    format!("{}:commentary", flavor.label())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn segments_repeated_text_announcement_validates_each_original_prefix() {
+        let added = json!({"type":"response.output_item.added","item":{"type":"message","id":"m",
+            "content":[{"type":"output_text","text":"한"},{"type":"output_text","text":"two"}]}});
+        let more = json!({"type":"response.output_text.delta","item_id":"m","delta":"글"});
+        let end = json!({"type":"response.completed"});
+        let snapshot = json!({"type":"response.output_item.done","item":{"type":"message","id":"m",
+            "content":[{"type":"output_text","text":"한글"},{"type":"output_text","text":"two"}]}});
+        for with_snapshot in [false, true] {
+            let mut frames = vec![added.clone(), added.clone(), more.clone(), added.clone()];
+            if with_snapshot {
+                frames.push(snapshot.clone());
+            }
+            frames.push(end.clone());
+            let (c, events) = run(&frames);
+            assert_eq!(c.error_message(), None);
+            assert_eq!(streamed_text(&events), "한글two");
+            assert_eq!(
+                c.into_message_json().unwrap()["content"],
+                json!([{"type":"text","text":"한글"},{"type":"text","text":"two"}])
+            );
+        }
+        for (part, replacement) in [(0, "한글"), (1, "different")] {
+            let mut changed = added.clone();
+            changed["item"]["content"][part]["text"] = json!(replacement);
+            let (c, events) = run(&[added.clone(), more.clone(), changed, end.clone()]);
+            assert_eq!(types(&events).last(), Some(&"error"));
+            assert!(c.into_message_json().is_none());
+        }
+    }
+
+    #[test]
+    fn segments_split_text_replays_only_validated_wire_fragments_on_the_next_request() {
+        let cache = std::sync::Arc::new(LatePhases::default());
+        let scope = |tenant: &str, session: &str| {
+            PhaseSession::new(cache.clone(), (tenant.into(), session.into()))
+        };
+        let plan = RequestPlan {
+            upstream_model: "test-model",
+            effort: None,
+            priority_tier: false,
+            include_encrypted_reasoning: false,
+            session_id: "session",
+        };
+        for (flavor, other) in [
+            (ResponsesFlavor::Codex, ResponsesFlavor::Grok),
+            (ResponsesFlavor::Grok, ResponsesFlavor::Codex),
+        ] {
+            for phase_at_resume in [false, true] {
+                let mut frames = vec![
+                    json!({"type":"response.output_item.added","item":{"type":"message","id":"a"}}),
+                    json!({"type":"response.output_text.delta","item_id":"a","delta":"한"}),
+                    json!({"type":"response.output_item.added","item":{"type":"message","id":"b"}}),
+                    json!({"type":"response.output_text.delta","item_id":"b","delta":"middle"}),
+                    json!({"type":"response.output_item.done","item":{"type":"message","id":"b","phase":"partial_answer"}}),
+                ];
+                if !phase_at_resume {
+                    frames.push(
+                        json!({"type":"response.output_text.delta","item_id":"a","delta":"글"}),
+                    );
+                }
+                frames.push(
+                    json!({"type":"response.output_item.done","item":{"type":"message","id":"a",
+                    "content":[{"type":"output_text","text":"한글!"}],"phase":"commentary"}}),
+                );
+                for valid in [true, false] {
+                    let mut turn = frames.clone();
+                    turn.push(if valid {
+                        json!({"type":"response.completed"})
+                    } else {
+                        json!({"type":"response.completed","response":{"output":[
+                            {"id":"a","type":"message","content":[{"type":"output_text","text":"changed"}]}]}})
+                    });
+                    let (c, events) = run_with(
+                        ResponsesSseConverter::new()
+                            .with_phase_replay(Some(flavor))
+                            .with_client_delivery(true, Some(scope("tenant", "session"))),
+                        &turn,
+                    );
+                    assert_eq!(c.error_message().is_none(), valid);
+                    let mut echoed = Vec::new();
+                    for (kind, data) in events {
+                        if kind == "content_block_start" {
+                            echoed.push(data["content_block"].clone());
+                        } else if kind == "content_block_delta" {
+                            let block = &mut echoed[data["index"].as_u64().unwrap() as usize];
+                            block["text"] = json!(format!(
+                                "{}{}",
+                                block["text"].as_str().unwrap(),
+                                data["delta"]["text"].as_str().unwrap()
+                            ));
+                        }
+                    }
+                    assert_eq!(
+                        echoed
+                            .iter()
+                            .map(|b| b["text"].as_str().unwrap())
+                            .collect::<Vec<_>>(),
+                        ["한", "middle", "글!"]
+                    );
+                    let mut body = json!({"messages":[{"role":"user","content":"start"},
+                        {"role":"assistant","content":echoed},{"role":"user","content":"next"}]});
+                    assert!(!scope("other", "session").restore(&mut body));
+                    assert!(!scope("tenant", "other").restore(&mut body));
+                    let session = scope("tenant", "session");
+                    let mut joined = json!({"messages":[{"role":"assistant","content":[
+                        {"type":"text","text":"한글!","llmux_phase":echoed[0]["llmux_phase"]}]}]});
+                    assert!(
+                        !session.restore(&mut joined),
+                        "a fragment reference cannot attest the aggregate"
+                    );
+                    assert_eq!(session.restore(&mut body), valid);
+                    if !valid {
+                        continue;
+                    }
+                    assert_ne!(echoed[0]["llmux_phase"], echoed[2]["llmux_phase"]);
+                    let aggregate = c.into_message_json().unwrap();
+                    assert_eq!(aggregate["content"][0]["text"], "한글!");
+                    let (wire, _) = build_responses_body(&body, &plan, flavor).unwrap();
+                    assert!(!wire.to_string().contains("llmux_phase"));
+                    for (i, (text, phase)) in [
+                        ("한", "commentary"),
+                        ("middle", "partial_answer"),
+                        ("글!", "commentary"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        assert_eq!(wire["input"][i + 1]["content"][0]["text"], *text);
+                        assert_eq!(wire["input"][i + 1]["phase"], *phase);
+                    }
+                    let (foreign, _) = build_responses_body(&body, &plan, other).unwrap();
+                    assert!(foreign["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|v| v.get("phase").is_none()));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn responses_return_path_streams_text_before_the_phase_arrives() {
         let mut c = ResponsesSseConverter::new()
             .with_phase_replay(Some(ResponsesFlavor::Grok))
-            .with_phase_on_stop(true);
+            .with_indexed_return();
         let mut turn = text_only_turn();
         for f in &turn[..2] {
             c.on_event(&event(f));
@@ -2956,6 +3225,38 @@ mod tests {
             ["content_block_stop", "message_delta", "message_stop"]
         );
         assert_eq!(events[0].1["llmux_phase"], "grok:partial_answer");
+    }
+
+    #[test]
+    fn responses_return_path_late_phases_do_not_block_the_next_delta() {
+        let mut c = ResponsesSseConverter::new()
+            .with_phase_replay(Some(ResponsesFlavor::Grok))
+            .with_indexed_return();
+        for frame in &text_only_turn()[..4] {
+            c.on_event(&event(frame));
+        }
+        // No announcement: the next item's first delta must itself open the block.
+        let delta = json!({"type":"response.output_text.delta","item_id":"next","output_index":1,"delta":"world"});
+        let live = String::from_utf8(c.on_event(&event(&delta))).unwrap();
+        assert!(live.contains("world"), "second delta stalled: {live}");
+        let mut next = json!({"id":"next","type":"message"});
+        c.on_event(&event(
+            &json!({"type":"response.output_item.done","item":next}),
+        ));
+        next["phase"] = json!("final_answer");
+        let (_, events) = run_with(
+            c,
+            &[json!({"type":"response.completed","response":{"output":[
+            next, {"id":"msg_1","type":"message","phase":"commentary"}]}})],
+        );
+        let stops: std::collections::BTreeMap<_, _> = events
+            .iter()
+            .filter(|(kind, _)| kind == "content_block_stop")
+            .map(|(_, v)| (v["index"].as_u64().unwrap(), &v["llmux_phase"]))
+            .collect();
+        assert_eq!(stops.len(), 2);
+        assert_eq!(stops[&0], "grok:commentary");
+        assert_eq!(stops[&1], "grok:final_answer");
     }
 
     #[test]
@@ -3730,6 +4031,21 @@ mod tests {
         }
     }
 
+    // Verify what the proxy actually books, even when conversion rejects
+    // the response. The cache-read subset must not count as fresh input.
+    fn booked_usage(converter: &ResponsesSseConverter) -> (u64, Option<u64>, u64) {
+        let totals = crate::proxy::server::UsageTotals::default();
+        let account = crate::scheduler::AccountId("fixture".into());
+        let usage = converter.usage();
+        totals.record_usage(&account, &usage);
+        let booked = totals.get(&account);
+        (
+            booked.input_tokens,
+            usage.cache_read_input_tokens,
+            booked.output_tokens,
+        )
+    }
+
     #[test]
     fn sparse_tool_legacy_terminal_validates_every_id_before_releasing_calls() {
         let f = two_tool_calls();
@@ -3748,7 +4064,7 @@ mod tests {
                         terminal,
                     ],
                 );
-                assert_eq!(c.usage().output_tokens, 302);
+                assert_eq!(booked_usage(&c), (56, Some(64), 302));
                 if second_id == "fc_2" {
                     assert_eq!(partial_json(&events, 0), f[2]["delta"]);
                     assert_eq!(partial_json(&events, 1), f[5]["delta"]);
@@ -3864,7 +4180,7 @@ mod tests {
                     ["message_start", "content_block_start", "error"],
                     "{terminal}"
                 );
-                assert_eq!(c.usage().output_tokens, 302);
+                assert_eq!(booked_usage(&c), (56, Some(64), 302));
                 assert!(c.into_message_json().is_none());
             }
         }
@@ -3889,15 +4205,7 @@ mod tests {
                 types(&events),
                 ["message_start", "content_block_start", "error"]
             );
-            let usage = converter.usage();
-            assert_eq!(
-                (
-                    usage.input_tokens,
-                    usage.cache_read_input_tokens,
-                    usage.output_tokens
-                ),
-                (60, Some(40), 20)
-            );
+            assert_eq!(booked_usage(&converter), (60, Some(40), 20));
             assert!(converter.into_message_json().is_none());
         }
     }

@@ -4656,10 +4656,13 @@ fn translate_converter(
         } else {
             None
         };
+        let converter = if ctx.responses_input().is_some() {
+            converter.with_indexed_return()
+        } else {
+            converter.with_client_delivery(claude_code, session)
+        };
         TranslateConverter::from(
             converter
-                .with_client_delivery(claude_code, session)
-                .with_phase_on_stop(ctx.responses_input().is_some())
                 .with_reasoning_replay(
                     (replay && responses::requests_thinking(&body)).then_some(flavor),
                 )
