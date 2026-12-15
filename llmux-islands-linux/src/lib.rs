@@ -10,6 +10,7 @@ use llmux_islands_core::{
 use serde_json::{json, Value};
 
 pub mod desktop;
+mod local_control;
 pub mod maintenance;
 pub mod platform;
 pub mod settings;
@@ -84,6 +85,9 @@ impl ControllerConfig {
     }
 
     pub fn daemon_client(&self) -> Result<DaemonClient, ClientError> {
+        if let Some(port) = desktop::local_control_port(&self.endpoint) {
+            return DaemonClient::new_local_with_handoff(port, local_control::load);
+        }
         let mut config = ClientConfig::new(&self.endpoint)?;
         if let Some(api_key) = &self.api_key {
             config = config.with_api_key(api_key.clone());
@@ -271,10 +275,14 @@ impl ControllerModel {
         state.settings.screens = screen_options(selected_screen_id, &self.screen_inventory);
         state.settings.sounds = sound_options();
         state.settings.autostart = json!({ "enabled": self.autostart_enabled });
+        let (channel, version) = maintenance::installed_release(
+            &self.install_owner,
+            self.local_settings.release_channel,
+        );
         state.settings.maintenance = json!({
-            "channel": self.local_settings.release_channel,
-            "version": env!("CARGO_PKG_VERSION"),
-            "islands_version": env!("CARGO_PKG_VERSION"),
+            "channel": channel,
+            "version": version,
+            "islands_version": version,
             "latest_version": Value::Null,
             "update_available": Value::Null,
             "install_owner": self.install_owner,
