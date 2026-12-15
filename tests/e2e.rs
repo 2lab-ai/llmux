@@ -9589,7 +9589,7 @@ async fn audio_in_history_reaches_a_model_without_audio_as_placeholder() {
     assert_eq!(
         upstream["messages"][0]["content"][1],
         serde_json::json!({"type": "text",
-            "text": "[audio clip omitted: claude-opus-5-5 does not take audio input]"})
+            "text": llmux::audio::PLACEHOLDER})
     );
     assert!(!String::from_utf8_lossy(&seen[0].body).contains(AUDIO_B64));
 }
@@ -9715,7 +9715,7 @@ async fn harness_title_request_gets_placeholder_not_refusal() {
     let upstream: serde_json::Value = serde_json::from_slice(&seen[0].body).expect("json");
     assert_eq!(
         upstream["messages"][0]["content"][1]["text"],
-        "[audio clip omitted: claude-haiku-5-5 does not take audio input]"
+        llmux::audio::PLACEHOLDER
     );
 }
 
@@ -9785,8 +9785,59 @@ async fn rerouted_harness_title_gets_placeholder_not_audio() {
         !wire.contains("input_audio") && !wire.contains(AUDIO_B64),
         "{wire}"
     );
+    assert!(wire.contains(llmux::audio::PLACEHOLDER), "{wire}");
+}
+
+/// The Responses ingress bridged to another backend (grok here): a clip in
+/// history becomes placeholder text before the bridge converts the request,
+/// and the turn's own clip is the audio refusal — nothing reaches grok.
+#[tokio::test]
+async fn bridged_responses_audio_history_is_placeholder_and_new_audio_refused() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::sse_plain(
+        &classifier_response_sse("ok"),
+        256,
+    ));
+    let mut config = routing_config(&mock, vec![grok_routing_account(&mock)], "error");
+    config.grok.upstream = mock.base_url();
+    let model = config.grok.default_model.clone();
+    let proxy = Proxy::spawn_config(config).await;
+    let client = reqwest::Client::new();
+    let clip = serde_json::json!({"type": "input_audio",
+        "audio_url": format!("data:audio/wav;base64,{AUDIO_B64}")});
+    let post = |input: serde_json::Value| {
+        client
+            .post(proxy.url("/v1/responses"))
+            .bearer_auth(E2E_ADMIN_KEY)
+            .json(&serde_json::json!({"model": model, "stream": true, "store": false, "input": input}))
+            .send()
+    };
+
+    let refused = post(serde_json::json!([
+        {"type": "message", "role": "user", "content": [clip.clone()]},
+    ]))
+    .await
+    .unwrap();
+    assert_eq!(refused.status(), 400);
+    assert!(refused
+        .text()
+        .await
+        .unwrap()
+        .contains("does not take audio input"));
+    assert!(mock.seen().is_empty());
+
+    let history = post(serde_json::json!([
+        {"type": "message", "role": "user", "content": [clip]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "pineapple"}]},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "thanks"}]},
+    ]))
+    .await
+    .unwrap();
+    assert_eq!(history.status(), 200, "{}", history.text().await.unwrap());
+    let wire = String::from_utf8_lossy(&mock.seen()[0].body).to_string();
     assert!(
-        wire.contains("[audio clip omitted:") && wire.contains("does not take audio input"),
+        !wire.contains("input_audio") && !wire.contains(AUDIO_B64),
         "{wire}"
     );
+    assert!(wire.contains(llmux::audio::PLACEHOLDER), "{wire}");
 }

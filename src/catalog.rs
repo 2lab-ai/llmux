@@ -150,14 +150,6 @@ pub fn takes_audio(upstream_model: &str) -> bool {
     AUDIO_INPUT_MODELS.contains(&model)
 }
 
-fn codex_input_modalities(id: &str) -> &'static [&'static str] {
-    if takes_audio(id) {
-        TEXT_IMAGE_AUDIO
-    } else {
-        TEXT_IMAGE
-    }
-}
-
 /// A row whose model llmux knows nothing about (an out-of-catalog OpenRouter
 /// pin): text only, nothing more is claimed.
 const TEXT_ONLY: &[&str] = &["text"];
@@ -1172,7 +1164,11 @@ fn codex_entry(
         efforts,
         max_context,
         group: "codex",
-        input_modalities: codex_input_modalities(id),
+        input_modalities: if takes_audio(id) {
+            TEXT_IMAGE_AUDIO
+        } else {
+            TEXT_IMAGE
+        },
     }
 }
 

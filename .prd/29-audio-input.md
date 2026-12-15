@@ -109,3 +109,11 @@ synthesized OpenRouter row claimed images. All fixed with tests (`raw_precheck_f
 `audio_anywhere_in_the_current_turn_is_refused`, `responses_history_audio_becomes_placeholder`,
 `check_clip_size_is_exact_before_decoding`, `audio_refusal_does_not_depend_on_account_availability`,
 `rerouted_harness_title_gets_placeholder_not_audio`).
+
+Review round 2 (ROL on 3ee5f0d): the placeholder named the client's model (unbounded — many clips × a long name grew the
+body) → a fixed `PLACEHOLDER`, and errors show client labels cut to 64 characters; base64 is checked in 4 KiB chunks
+into one buffer (no decoded-size allocation); audio on a non-user Messages message is refused; an audio model's body is
+no longer parsed at entry. The claim that bridged Responses requests refuse history audio did not hold — the gate
+rewrites the native input before the bridge converts it — and is now pinned by
+`bridged_responses_audio_history_is_placeholder_and_new_audio_refused`. Also `responses_tool_only_turn_treats_earlier_audio_as_history`,
+`catalog_rows_from_an_older_daemon_default_to_text_and_image`.

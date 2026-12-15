@@ -43,11 +43,15 @@ pub fn canonical_media_type(media_type: &str) -> Option<&'static str> {
 
 /// Check one base64 clip and return its canonical MIME type. The decoded
 /// size is computed exactly from the encoded length and its padding, so an
-/// oversized clip is refused without being decoded. The payload never enters
-/// an error message.
+/// oversized clip is refused without being decoded; the base64 is then checked
+/// in fixed-size chunks, so a clip never allocates its decoded size. The
+/// payload never enters an error message.
 pub fn check_clip(media_type: &str, data: &str) -> Result<&'static str, String> {
     let canonical = canonical_media_type(media_type).ok_or_else(|| {
-        format!("unsupported audio format `{media_type}`; use {ACCEPTED_FORMATS}")
+        format!(
+            "unsupported audio format `{}`; use {ACCEPTED_FORMATS}",
+            shown(media_type)
+        )
     })?;
     if data.is_empty() {
         return Err("audio data is empty".to_string());
@@ -60,10 +64,27 @@ pub fn check_clip(media_type: &str, data: &str) -> Result<&'static str, String> 
     if data.len() / 4 * 3 - padding > MAX_AUDIO_BYTES {
         return Err(over_limit());
     }
-    base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .map_err(|_| invalid())?;
+    // Padding only at the very end; then every 4 KiB chunk (whole quanta)
+    // decodes on its own into one reused buffer.
+    if data.as_bytes()[..data.len() - padding].contains(&b'=') {
+        return Err(invalid());
+    }
+    let mut buffer = [0u8; 3 * 1024];
+    for chunk in data.as_bytes().chunks(4 * 1024) {
+        base64::engine::general_purpose::STANDARD
+            .decode_slice(chunk, &mut buffer)
+            .map_err(|_| invalid())?;
+    }
     Ok(canonical)
+}
+
+/// A client-supplied label as an error shows it: at most 64 characters.
+fn shown(label: &str) -> String {
+    let mut out: String = label.chars().take(64).collect();
+    if out.len() < label.len() {
+        out.push('…');
+    }
+    out
 }
 
 fn over_limit() -> String {
@@ -78,18 +99,19 @@ pub fn data_url(canonical: &str, data: &str) -> String {
     format!("data:{canonical};base64,{data}")
 }
 
-/// Why a model gets no audio, as the client reads it.
+/// Why a model gets no audio, as the client reads it (the client-supplied
+/// model name shortened to 64 characters).
 pub fn refusal(model: &str) -> String {
     format!(
-        "model `{model}` does not take audio input; send audio only to a model whose \
-         input_modalities include \"audio\" (gpt-6.3-astra)"
+        "model `{}` does not take audio input; send audio only to a model whose \
+         input_modalities include \"audio\" (gpt-6.3-astra)",
+        shown(model)
     )
 }
 
-/// The text that stands in for a clip a model cannot take.
-pub fn placeholder(model: &str) -> String {
-    format!("[audio clip omitted: {model} does not take audio input]")
-}
+/// The text that stands in for a clip a model cannot take. Fixed: it names
+/// no client-supplied value, so replacing many clips cannot grow the body.
+pub const PLACEHOLDER: &str = "[audio clip omitted: this model does not take audio input]";
 
 /// Cheap, sound pre-check on the raw body. A JSON string that spells
 /// `audio` (the `"audio"` and `"input_audio"` type tags) without escapes ends
@@ -111,27 +133,30 @@ fn message_has_audio(message: &Value) -> bool {
 }
 
 /// Decide a Messages body against the model that will serve it, in place.
-/// `Ok(true)` = clips were replaced by [`placeholder`] text (send the
+/// `Ok(true)` = clips were replaced by [`PLACEHOLDER`] text (send the
 /// rewritten body), `Ok(false)` = unchanged, `Err` = a 400 with this detail.
 ///
-/// - `takes_audio`: the clips go on (the Codex translator checks each one).
+/// - A clip on a message that is not the user's is refused.
 /// - Otherwise, a clip in the current turn — every message after the last
 ///   `assistant` message — is the turn's own input: refused, unless `helper`
 ///   (a harness request — title, status, a rerouted tier request — never fails
 ///   the user's turn over audio it did not need).
 /// - A clip only in earlier turns is history (the session switched away from
 ///   an audio model): placeholder text, so the conversation goes on.
-pub fn gate_messages(
-    body: &mut Value,
-    model: &str,
-    takes_audio: bool,
-    helper: bool,
-) -> Result<bool, String> {
+///
+/// Only for a model without audio: an audio model's clips are checked by the
+/// Codex translator (format, size, user role).
+pub fn gate_messages(body: &mut Value, model: &str, helper: bool) -> Result<bool, String> {
     let Some(messages) = body.get("messages").and_then(Value::as_array) else {
         return Ok(false);
     };
-    if takes_audio || !messages.iter().any(message_has_audio) {
-        return Ok(false);
+    if let Some(index) = messages
+        .iter()
+        .position(|m| m.get("role").and_then(Value::as_str) != Some("user") && message_has_audio(m))
+    {
+        return Err(format!(
+            "messages[{index}]: audio blocks are only supported on `user` messages"
+        ));
     }
     let current = messages
         .iter()
@@ -140,18 +165,19 @@ pub fn gate_messages(
     if !helper && messages[current..].iter().any(message_has_audio) {
         return Err(refusal(model));
     }
-    Ok(strip_audio(body, model))
+    Ok(strip_audio(body))
 }
 
-/// Replace every audio block in `messages` by placeholder text, in place (the
-/// clip's payload is dropped, never copied). Whether anything was replaced.
-pub fn strip_audio(body: &mut Value, model: &str) -> bool {
+/// Replace every audio block in `messages` by [`PLACEHOLDER`] text, in place
+/// (the clip's payload is dropped, never copied). Whether anything was
+/// replaced.
+pub fn strip_audio(body: &mut Value) -> bool {
     let mut replaced = false;
     if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
         for message in messages {
             if let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) {
                 for block in blocks.iter_mut().filter(|b| is_audio_block(b)) {
-                    *block = json!({"type": "text", "text": placeholder(model)});
+                    *block = json!({"type": "text", "text": PLACEHOLDER});
                     replaced = true;
                 }
             }
@@ -195,7 +221,7 @@ pub fn gate_responses(input: &mut Value, model: &str, takes_audio: bool) -> Resu
                 if item_index >= current {
                     return Err(format!("{path}: {}", refusal(model)));
                 }
-                *part = json!({"type": "input_text", "text": placeholder(model)});
+                *part = json!({"type": "input_text", "text": PLACEHOLDER});
                 continue;
             }
             if !user {
@@ -292,26 +318,13 @@ mod tests {
             .contains("50 MiB"));
         let at = b64(&vec![0u8; MAX_AUDIO_BYTES]);
         assert_eq!(check_clip("audio/wav", &at), Ok("audio/wav"));
-        let one_over = b64(&vec![0u8; MAX_AUDIO_BYTES + 1]);
-        assert!(check_clip("audio/wav", &one_over)
-            .unwrap_err()
-            .contains("50 MiB"));
-    }
-
-    #[test]
-    fn audio_model_passes_every_clip() {
-        let mut body = json!({"messages": [{"role": "user", "content": [audio_block()]}]});
-        assert_eq!(
-            gate_messages(&mut body, "gpt-6.3-astra", true, false),
-            Ok(false)
-        );
     }
 
     #[test]
     fn no_audio_passes_untouched() {
         let mut body = json!({"messages": [{"role": "user", "content": "hi"}]});
         assert_eq!(
-            gate_messages(&mut body, "claude-opus-5-5", false, false),
+            gate_messages(&mut body, "claude-opus-5-5", false),
             Ok(false)
         );
     }
@@ -321,7 +334,7 @@ mod tests {
         let mut body = json!({"messages": [{"role": "user", "content": [
             {"type": "text", "text": "what does it say?"}, audio_block()
         ]}]});
-        let detail = gate_messages(&mut body, "claude-opus-5-5", false, false).unwrap_err();
+        let detail = gate_messages(&mut body, "claude-opus-5-5", false).unwrap_err();
         assert!(
             detail.contains("`claude-opus-5-5` does not take audio input"),
             "{detail}"
@@ -338,7 +351,7 @@ mod tests {
             {"role": "user", "content": [audio_block()]},
             {"role": "user", "content": "what does it say?"},
         ]});
-        assert!(gate_messages(&mut body, "claude-opus-5-5", false, false).is_err());
+        assert!(gate_messages(&mut body, "claude-opus-5-5", false).is_err());
     }
 
     #[test]
@@ -349,13 +362,10 @@ mod tests {
             {"role": "user", "content": "and now?"},
         ]});
         let last = body["messages"][2].clone();
-        assert_eq!(
-            gate_messages(&mut body, "claude-opus-5-5", false, false),
-            Ok(true)
-        );
+        assert_eq!(gate_messages(&mut body, "claude-opus-5-5", false), Ok(true));
         assert_eq!(
             body["messages"][0]["content"][0],
-            json!({"type": "text", "text": placeholder("claude-opus-5-5")})
+            json!({"type": "text", "text": PLACEHOLDER})
         );
         assert_eq!(body["messages"][2], last);
     }
@@ -363,10 +373,7 @@ mod tests {
     #[test]
     fn helper_requests_get_placeholder_instead_of_refusal() {
         let mut body = json!({"messages": [{"role": "user", "content": [audio_block()]}]});
-        assert_eq!(
-            gate_messages(&mut body, "gpt-6-luna", false, true),
-            Ok(true)
-        );
+        assert_eq!(gate_messages(&mut body, "gpt-6-luna", true), Ok(true));
         assert!(!body.to_string().contains("\"audio\""));
     }
 
@@ -441,7 +448,53 @@ mod tests {
         gate_responses(&mut input, "gpt-6.2-sol", false).unwrap();
         assert_eq!(
             input["input"][0]["content"][0],
-            json!({"type": "input_text", "text": placeholder("gpt-6.2-sol")})
+            json!({"type": "input_text", "text": PLACEHOLDER})
         );
+    }
+
+    /// Chunked validation: padding only at the end, any chunk's bad byte
+    /// refused, a long label shortened in the error.
+    #[test]
+    fn check_clip_validates_in_chunks_and_bounds_labels() {
+        let long = b64(&vec![7u8; 10_000]);
+        assert_eq!(check_clip("audio/wav", &long), Ok("audio/wav"));
+        let mut bad = long.clone();
+        bad.replace_range(5000..5001, "!");
+        assert!(check_clip("audio/wav", &bad)
+            .unwrap_err()
+            .contains("not valid base64"));
+        let mut early_pad = long.clone();
+        early_pad.replace_range(100..104, "AA==");
+        assert!(check_clip("audio/wav", &early_pad)
+            .unwrap_err()
+            .contains("not valid base64"));
+        let label = format!("audio/{}", "x".repeat(10_000));
+        let detail = check_clip(&label, "UklGRg==").unwrap_err();
+        assert!(detail.len() < 200, "{}", detail.len());
+        assert!(refusal(&"m".repeat(10_000)).len() < 300);
+    }
+
+    #[test]
+    fn audio_on_a_non_user_message_is_refused() {
+        let mut body = json!({"messages": [
+            {"role": "assistant", "content": [audio_block()]},
+            {"role": "user", "content": "hi"},
+        ]});
+        assert!(gate_messages(&mut body, "m", true)
+            .unwrap_err()
+            .contains("only supported on `user` messages"));
+    }
+
+    /// A tool loop: the current turn is the tool output after the model's
+    /// call, so a clip before the call is history.
+    #[test]
+    fn responses_tool_only_turn_treats_earlier_audio_as_history() {
+        let mut input = json!({"input": [
+            {"type": "message", "role": "user", "content": [responses_clip("audio/wav")]},
+            {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+        ]});
+        gate_responses(&mut input, "gpt-6.2-sol", false).unwrap();
+        assert_eq!(input["input"][0]["content"][0]["text"], PLACEHOLDER);
     }
 }

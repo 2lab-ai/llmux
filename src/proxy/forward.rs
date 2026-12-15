@@ -1710,7 +1710,10 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
             if let Err(detail) = crate::audio::gate_responses(input, &served, takes_audio) {
                 return early_error(StatusCode::BAD_REQUEST, &detail);
             }
-        } else if native.is_none() {
+        } else if native.is_none() && !takes_audio {
+            // An audio model's clips are checked by the Codex translator
+            // (format, size, user role); only a model without audio needs the
+            // body parsed here.
             if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
                 let helper = auto_classifier.is_some()
                     || matches!(
@@ -1722,7 +1725,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
                         )
                     );
                 let mut value = value;
-                match crate::audio::gate_messages(&mut value, &served, takes_audio, helper) {
+                match crate::audio::gate_messages(&mut value, &served, helper) {
                     Ok(false) => {}
                     Ok(true) => {
                         body = Bytes::from(value.to_string());
@@ -1730,7 +1733,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
                             if let Ok(mut route_body) =
                                 serde_json::from_slice::<serde_json::Value>(&route.body)
                             {
-                                if crate::audio::strip_audio(&mut route_body, &served) {
+                                if crate::audio::strip_audio(&mut route_body) {
                                     route.body = Bytes::from(route_body.to_string());
                                 }
                             }

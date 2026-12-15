@@ -76,12 +76,12 @@ Wire shapes:
 Any other model answers `400 invalid_request_error`, `model `…` does not take
 audio input`, before an account is leased, when the clip is in the current
 turn (every message after the model's last one). Two cases get placeholder
-text (`[audio clip omitted: <model> does not take audio input]`) instead of a
+text (`[audio clip omitted: this model does not take audio input]`) instead of a
 refusal: a clip only in an earlier turn (the session switched away from an
 audio model — on both ingresses), and Claude Code's own title, status and
 rerouted tier requests.
-A bad format, an oversized clip, a non-base64 source or `count_tokens` with
-audio is refused with the reason.
+A bad format, an oversized clip, a non-base64 source, a clip on a message that
+is not the user's, or `count_tokens` with audio is refused with the reason.
 
 ## Alias semantics
 

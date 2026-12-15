@@ -403,6 +403,20 @@ mod tests {
         format!("http://127.0.0.1:{port}")
     }
 
+    /// `.prd/29`: a daemon older than `input_modalities` sends none; its rows
+    /// read as Codex's default, text and image — never audio.
+    #[test]
+    fn catalog_rows_from_an_older_daemon_default_to_text_and_image() {
+        let doc: CatalogResponse = serde_json::from_value(serde_json::json!({"models": [
+            {"id": "gpt-6.3-astra", "name": "Astra", "group": "codex"},
+            {"id": "gpt-6.3-astra[1m]", "name": "Astra", "group": "codex",
+             "input_modalities": ["text", "image", "audio"]},
+        ]}))
+        .unwrap();
+        assert_eq!(doc.models[0].input_modalities, ["text", "image"]);
+        assert_eq!(doc.models[1].input_modalities, ["text", "image", "audio"]);
+    }
+
     #[tokio::test]
     async fn fetch_catalog_reads_a_live_document() {
         let base_url = spawn_models_mock(
