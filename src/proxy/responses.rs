@@ -8,7 +8,11 @@ use http::{header, StatusCode};
 use serde_json::{json, Value};
 use tokio_stream::StreamExt;
 
+use super::ingress::Translated;
 use super::sse::EventBuffer;
+use crate::provider::responses::CompatibilityReport;
+use crate::provider::responses_request::{known_phase, replay_phase, ResponsesFlavor, PHASE_FIELD};
+use crate::routing::BackendGroup;
 
 pub fn is_responses_path(path: &str) -> bool {
     matches!(path.split('?').next(), Some("/v1/responses" | "/responses"))
@@ -244,9 +248,16 @@ fn push_message(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
     }
 }
 
-/// Role-preserving full conversation. Custom tools use an explicit string
-/// input schema; the return adapter restores native custom_tool_call items.
+/// The public Messages helper retains the Claude SDK mapping.
 pub fn messages_request(v: &Value) -> Result<Value, String> {
+    translate(v, BackendGroup::Claude).map(|t| t.body)
+}
+
+/// Only translated attempts come here. Record omissions where the corresponding
+/// items are dropped, including tools declared inside the transcript.
+pub(crate) fn translate(v: &Value, served: BackendGroup) -> Result<Translated, String> {
+    let mut report = CompatibilityReport::default();
+    let sdk = served == BackendGroup::Claude;
     let definitions = tool_definitions(v);
     let mut messages = Vec::new();
     let mut system = Vec::new();
@@ -258,22 +269,46 @@ pub fn messages_request(v: &Value) -> Result<Value, String> {
             system.push(json!({"type":"text","text":s}));
         }
     }
-    let items = if let Some(s) = v["input"].as_str() {
-        vec![json!({"role":"user","content":s})]
-    } else {
-        v["input"]
-            .as_array()
-            .cloned()
-            .ok_or("input must be array or string")?
-    };
-    for item in items {
+    if let Some(text) = v["input"].as_str() {
+        push_message(
+            &mut messages,
+            "user",
+            vec![json!({"type":"text","text":text})],
+        );
+    }
+    for item in v["input"].as_array().into_iter().flatten() {
         match item["type"].as_str().unwrap_or("message") {
             "additional_tools" => {}
             "message" => {
-                let role = string(&item, "role")?;
-                let blocks = content(&item["content"])?;
+                let role = string(item, "role")?;
+                let mut blocks = content(&item["content"])?;
+                if let Some(phase) = item.get("phase").filter(|v| !v.is_null()) {
+                    if role != "assistant" {
+                        return Err("input.phase is only valid on assistant messages".into());
+                    }
+                    if let Some(phase) = phase
+                        .as_str()
+                        .filter(|p| known_phase(p) && served == BackendGroup::Grok)
+                    {
+                        for block in &mut blocks {
+                            block[PHASE_FIELD] = json!(format!("grok:{phase}"));
+                        }
+                    } else {
+                        report.omit("input.phase");
+                    }
+                }
                 match role {
-                    "system" | "developer" => system.extend(blocks),
+                    // Don't merge adjacent operator messages or promote a later
+                    // instruction into the cached prefix. Grok accepts developer.
+                    "system" | "developer" if served == BackendGroup::Grok => {
+                        messages.push(json!({"role":"developer","content":blocks}));
+                    }
+                    "system" | "developer" => {
+                        if !messages.is_empty() {
+                            report.warn("operator_position");
+                        }
+                        system.extend(blocks);
+                    }
                     "user" | "assistant" => push_message(&mut messages, role, blocks),
                     _ => return Err("unsupported input.role".into()),
                 }
@@ -281,21 +316,21 @@ pub fn messages_request(v: &Value) -> Result<Value, String> {
             "function_call" | "custom_tool_call" | "tool_search_call" => {
                 let kind = item["type"].as_str().unwrap_or_default();
                 let (name, args) = if kind == "custom_tool_call" {
-                    (call_name(&item)?, json!({"input":string(&item,"input")?}))
+                    (call_name(item)?, json!({"input":string(item,"input")?}))
                 } else if kind == "tool_search_call" {
                     (
                         "tool_search".to_string(),
                         if item["arguments"].is_object() {
                             item["arguments"].clone()
                         } else {
-                            serde_json::from_str(string(&item, "arguments")?)
+                            serde_json::from_str(string(item, "arguments")?)
                                 .map_err(|_| "input.arguments must be valid JSON")?
                         },
                     )
                 } else {
                     (
-                        call_name(&item)?,
-                        serde_json::from_str::<Value>(string(&item, "arguments")?)
+                        call_name(item)?,
+                        serde_json::from_str::<Value>(string(item, "arguments")?)
                             .map_err(|_| "input.arguments must be valid JSON")?,
                     )
                 };
@@ -306,7 +341,7 @@ pub fn messages_request(v: &Value) -> Result<Value, String> {
                     &mut messages,
                     "assistant",
                     vec![
-                        json!({"type":"tool_use","id":string(&item,"call_id")?,"name":name,"input":args}),
+                        json!({"type":"tool_use","id":string(item,"call_id")?,"name":name,"input":args}),
                     ],
                 );
             }
@@ -322,11 +357,11 @@ pub fn messages_request(v: &Value) -> Result<Value, String> {
                     &mut messages,
                     "user",
                     vec![
-                        json!({"type":"tool_result","tool_use_id":string(&item,"call_id")?,"content":out}),
+                        json!({"type":"tool_result","tool_use_id":string(item,"call_id")?,"content":out}),
                     ],
                 );
             }
-            "reasoning" => { /* foreign encrypted reasoning cannot enter Claude */ }
+            "reasoning" => report.omit("reasoning_history"),
             "web_search_call" => { /* the accompanying assistant text carries citations */ }
             _ => return Err("unsupported input item type for this model".into()),
         }
@@ -335,6 +370,7 @@ pub fn messages_request(v: &Value) -> Result<Value, String> {
         return Err("input must contain a user conversation".into());
     }
     let mut tools = Vec::new();
+    let mut web_search = false;
     for tool in &definitions {
         let kind = tool["type"].as_str().ok_or("tools.type must be a string")?;
         let (name, schema) = match kind {
@@ -350,11 +386,25 @@ pub fn messages_request(v: &Value) -> Result<Value, String> {
             ),
             "tool_search" => ("tool_search", tool["parameters"].clone()),
             "web_search" | "web_search_preview" => {
+                web_search = true;
                 continue;
             }
             _ => return Err("unsupported tools.type for this model".into()),
         };
-        tools.push(json!({"name":name,"description":tool["description"].as_str().unwrap_or(""),"input_schema":schema}));
+        let mut declaration = json!({"name":name,"description":tool["description"].as_str().unwrap_or(""),"input_schema":schema});
+        if kind == "function" && !tool["strict"].is_null() {
+            let strict = tool["strict"]
+                .as_bool()
+                .ok_or("tools.strict must be boolean")?;
+            if sdk || served == BackendGroup::Gemini {
+                if strict {
+                    report.omit("tools.strict");
+                }
+            } else {
+                declaration["strict"] = json!(strict);
+            }
+        }
+        tools.push(declaration);
     }
     let mut result =
         json!({"model":v["model"],"messages":messages,"system":system,"tools":tools,"stream":true});
@@ -364,42 +414,90 @@ pub fn messages_request(v: &Value) -> Result<Value, String> {
         }
         result["max_tokens"] = cap.clone();
     }
-    if let Some(format) = v.pointer("/text/format").filter(|v| v["type"] != "text") {
-        result["_llmux_output_format"] = format.clone();
-    }
-    if let Some(effort) = v.pointer("/reasoning/effort") {
-        // Codex's persistent mode (`persistent`, wire `disabled`) exists only
-        // on the codex backend, whose native leg never takes this path; every
-        // backend that does runs its strongest level instead (#349).
-        let effort = match effort.as_str() {
-            Some("persistent" | "disabled") => json!("max"),
-            _ => effort.clone(),
+    if let Some(effort) = v.pointer("/reasoning/effort").and_then(Value::as_str) {
+        let effort = match effort {
+            "persistent" | "disabled" => {
+                report.warn("reasoning.effort");
+                "max"
+            }
+            "minimal" | "ultra" if sdk => {
+                report.warn("reasoning.effort");
+                effort // the SDK dispatch maps these to low/max
+            }
+            _ => effort,
         };
         result["output_config"] = json!({"effort":effort});
     }
-    if definitions.iter().any(|t| {
-        matches!(
-            t["type"].as_str(),
-            Some("web_search" | "web_search_preview")
-        )
-    }) {
-        result["_llmux_web_search"] = json!(true);
+    if v.pointer("/text/verbosity").is_some_and(|v| !v.is_null()) {
+        report.omit("text.verbosity");
+    }
+    if !v["service_tier"].is_null() && v["service_tier"] != "auto" && v["service_tier"] != "default"
+    {
+        if sdk {
+            return Err("Claude Agent SDK does not expose service_tier".into());
+        }
+        report.omit("service_tier");
+    }
+    let format = v
+        .pointer("/text/format")
+        .filter(|v| v["type"] == "json_schema");
+    if let Some(format) = format {
+        match served {
+            BackendGroup::Claude => result["_llmux_output_format"] = format.clone(),
+            BackendGroup::Grok => {
+                if format.get("name").is_none() {
+                    return Err("text.format.name is required for json_schema".into());
+                }
+                result["output_config"]["format"] = format.clone();
+            }
+            _ => report.omit("text.format"),
+        }
+    }
+    if web_search {
+        if sdk {
+            result["_llmux_web_search"] = json!(true);
+        } else {
+            report.omit("tools.web_search");
+        }
+    }
+    if sdk && v.get("max_output_tokens").is_some() && (format.is_some() || web_search) {
+        report.warn("max_output_tokens_semantics");
     }
     if let Some(choice) = v.get("tool_choice") {
+        if sdk && !matches!(choice.as_str(), Some("auto" | "none")) {
+            return Err("Claude Agent SDK supports tool_choice auto or none".into());
+        }
         result["tool_choice"] = match choice.as_str() {
             Some("auto") => json!({"type":"auto"}),
             Some("required") => json!({"type":"any"}),
             Some("none") => json!({"type":"none"}),
-            _ if choice["type"] == "function" => json!({"type":"tool","name":choice["name"]}),
+            _ if choice["type"] == "function" => json!({"type":"tool","name":call_name(choice)?}),
             _ => return Err("unsupported tool_choice".into()),
         };
     }
+    if v["parallel_tool_calls"] == false {
+        if sdk {
+            return Err("Claude Agent SDK cannot enforce parallel_tool_calls:false".into());
+        }
+        if result["tools"].as_array().is_some_and(|t| !t.is_empty()) {
+            if result["tool_choice"].is_null() {
+                result["tool_choice"] = json!({"type":"auto"});
+            }
+            result["tool_choice"]["disable_parallel_tool_use"] = json!(true);
+        }
+    }
     for key in ["temperature", "top_p"] {
-        if let Some(value) = v.get(key) {
+        if let Some(value) = v.get(key).filter(|v| !v.is_null()) {
+            if sdk {
+                return Err(format!("Claude Agent SDK does not expose {key}"));
+            }
             result[key] = value.clone();
         }
     }
-    Ok(result)
+    Ok(Translated {
+        body: result,
+        report,
+    })
 }
 
 /// Keep only metadata used by the shared scheduler/activity, without touching
@@ -442,9 +540,10 @@ struct Converter {
     terminal: Option<Value>,
     created_at: u64,
     tool_search: bool,
-    usage: Value,
+    tokens: crate::tui::TokenCounts,
     done: bool,
     incomplete: bool,
+    unfinished_tool: bool,
 }
 impl Converter {
     fn new(request: &Value) -> Self {
@@ -479,20 +578,44 @@ impl Converter {
             tool_search: request["tools"]
                 .as_array()
                 .is_some_and(|t| t.iter().any(|t| t["type"] == "tool_search")),
-            usage: json!({"input_tokens":0,"output_tokens":0,"total_tokens":0}),
+            tokens: Default::default(),
             done: false,
             incomplete: false,
+            unfinished_tool: false,
         }
     }
+    fn restore_name(&self, item: &mut Value) {
+        if let Some((namespace, name)) = item["name"].as_str().and_then(|n| self.names.get(n)) {
+            item["name"] = json!(name);
+            item["namespace"] = json!(namespace);
+        }
+    }
+
     fn response(&self, status: &str) -> Value {
-        json!({"id":self.id,"object":"response","created_at":self.created_at,"model":self.model,"status":status,"output":self.output.values().map(|item|{let mut item=item.clone();if let Some((namespace,name))=item["name"].as_str().and_then(|n|self.names.get(n)){item["name"]=json!(name);item["namespace"]=json!(namespace);}item}).collect::<Vec<_>>(),"usage":self.usage,"error":null,"incomplete_details":if self.incomplete {json!({"reason":"max_output_tokens"})} else {Value::Null}})
+        let mut output: Vec<_> = self.output.values().cloned().collect();
+        for item in &mut output {
+            self.restore_name(item);
+        }
+        let mut details = json!({"cached_tokens": self.tokens.cache_read.unwrap_or(0)});
+        if let Some(writes) = self.tokens.cache_creation {
+            details["cache_write_tokens"] = json!(writes);
+        }
+        json!({
+            "id": self.id, "object":"response", "created_at": self.created_at,
+            "model": self.model, "status": status, "output": output,
+            "usage": {
+                "input_tokens": crate::pricing::prompt_tokens(&self.tokens),
+                "input_tokens_details": details,
+                "output_tokens": self.tokens.output,
+                "total_tokens": self.tokens.total(),
+            },
+            "error": null,
+            "incomplete_details": self.incomplete.then(|| json!({"reason":"max_output_tokens"})),
+        })
     }
     fn emit(&mut self, out: &mut Vec<u8>, kind: &str, mut data: Value) {
         if let Some(item) = data.get_mut("item") {
-            if let Some((namespace, name)) = item["name"].as_str().and_then(|n| self.names.get(n)) {
-                item["name"] = json!(name);
-                item["namespace"] = json!(namespace);
-            }
+            self.restore_name(item);
         }
         data["type"] = json!(kind);
         data["sequence_number"] = json!(self.sequence);
@@ -516,12 +639,7 @@ impl Converter {
         let index = v["index"].as_u64().unwrap_or(0);
         match v["type"].as_str().unwrap_or("") {
             "message_start" => {
-                let u = &v["message"]["usage"];
-                let fresh = u["input_tokens"].as_u64().unwrap_or(0);
-                let cache = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
-                let creation = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-                self.usage["input_tokens"] = json!(fresh + cache + creation);
-                self.usage["input_tokens_details"] = json!({"cached_tokens":cache});
+                super::ingress::update_message_usage(&mut self.tokens, &v["message"]["usage"]);
                 self.emit(
                     out,
                     "response.created",
@@ -539,7 +657,11 @@ impl Converter {
                         json!({"id":id,"type":"reasoning","summary":[],"status":"in_progress"})
                     }
                     Some("text") => {
-                        json!({"id":id,"type":"message","role":"assistant","content":[{"type":"output_text","text":b["text"].as_str().unwrap_or(""),"annotations":[]}],"status":"in_progress"})
+                        let mut item = json!({"id":id,"type":"message","role":"assistant","content":[{"type":"output_text","text":b["text"].as_str().unwrap_or(""),"annotations":[]}],"status":"in_progress"});
+                        if let Some(phase) = replay_phase(b, ResponsesFlavor::Grok) {
+                            item["phase"] = json!(phase);
+                        }
+                        item
                     }
                     _ => return,
                 };
@@ -598,16 +720,21 @@ impl Converter {
                     return;
                 };
                 item["status"] = json!("completed");
-                if self.special(&item) {
-                    let args = match serde_json::from_str::<Value>(
-                        item["arguments"].as_str().unwrap_or(""),
-                    ) {
-                        Ok(a) => a,
-                        Err(_) => {
-                            self.fail(out, "malformed tool arguments from Claude SDK");
+                let args = if item["type"] == "function_call" {
+                    match serde_json::from_str::<Value>(item["arguments"].as_str().unwrap_or("")) {
+                        Ok(args) if args.is_object() => args,
+                        _ => {
+                            // The Messages stop reason arrives after block_stop.
+                            // An interrupted call is not an upstream failure on a
+                            // capped turn. Don't complete it in either response.
+                            self.unfinished_tool = true;
                             return;
                         }
-                    };
+                    }
+                } else {
+                    Value::Null
+                };
+                if self.special(&item) {
                     if item["name"] == "tool_search" && self.tool_search {
                         item["type"] = json!("tool_search_call");
                         item["arguments"] = args;
@@ -627,12 +754,6 @@ impl Converter {
                         json!({"output_index":index,"item":item}),
                     );
                 } else if item["type"] == "function_call" {
-                    if !serde_json::from_str::<Value>(item["arguments"].as_str().unwrap_or(""))
-                        .is_ok_and(|x| x.is_object())
-                    {
-                        self.fail(out, "malformed function arguments from Claude SDK");
-                        return;
-                    }
                     self.emit(out,"response.function_call_arguments.done",json!({"item_id":item["id"],"output_index":index,"arguments":item["arguments"]}));
                 } else if item["type"] == "message" {
                     self.emit(out,"response.output_text.done",json!({"item_id":item["id"],"output_index":index,"content_index":0,"text":item["content"][0]["text"]}));
@@ -645,21 +766,16 @@ impl Converter {
                 self.output.insert(index, item);
             }
             "message_delta" => {
-                if let Some(input) = v["usage"]["input_tokens"].as_u64() {
-                    let cache = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-                    let creation = v["usage"]["cache_creation_input_tokens"]
-                        .as_u64()
-                        .unwrap_or(0);
-                    self.usage["input_tokens"] = json!(input + cache + creation);
-                    self.usage["input_tokens_details"] = json!({"cached_tokens":cache});
+                super::ingress::update_message_usage(&mut self.tokens, &v["usage"]);
+                if let Some(reason) = v["delta"]["stop_reason"].as_str() {
+                    self.incomplete = reason == "max_tokens";
                 }
-                let output = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
-                self.usage["output_tokens"] = json!(output);
-                self.usage["total_tokens"] =
-                    json!(self.usage["input_tokens"].as_u64().unwrap_or(0) + output);
-                self.incomplete = v["delta"]["stop_reason"] == "max_tokens";
             }
             "message_stop" => {
+                if self.unfinished_tool && !self.incomplete {
+                    self.fail(out, "malformed tool arguments in completed response");
+                    return;
+                }
                 let status = if self.incomplete {
                     "incomplete"
                 } else {
@@ -998,6 +1114,38 @@ mod tests {
             assert!(value["error"].is_object());
         }
     }
+    #[test]
+    fn sparse_usage_updates_keep_cache_buckets_and_explicit_zeroes() {
+        let mut c = Converter::new(&json!({"model":"opus"}));
+        let mut out = Vec::new();
+        c.event(
+            &json!({"type":"message_start","message":{"usage":{
+            "input_tokens":3,"cache_read_input_tokens":40,"cache_creation_input_tokens":7,
+            "output_tokens":1}}}),
+            &mut out,
+        );
+        c.event(
+            &json!({"type":"message_delta","usage":{"input_tokens":5,"output_tokens":8}}),
+            &mut out,
+        );
+        let u = &c.response("in_progress")["usage"];
+        assert_eq!(u["input_tokens"], 52);
+        assert_eq!(u["total_tokens"], 60);
+        assert_eq!(u["input_tokens_details"]["cached_tokens"], 40);
+        assert_eq!(u["input_tokens_details"]["cache_write_tokens"], 7);
+        c.event(
+            &json!({"type":"message_delta","usage":{"cache_read_input_tokens":0},
+            "delta":{"stop_reason":"end_turn"}}),
+            &mut out,
+        );
+        c.event(&json!({"type":"message_stop"}), &mut out);
+        let u = &c.terminal.unwrap()["usage"];
+        assert_eq!(u["input_tokens"], 12);
+        assert_eq!(u["input_tokens_details"]["cached_tokens"], 0);
+        assert_eq!(u["output_tokens"], 8);
+        assert_eq!(u["total_tokens"], 20);
+    }
+
     #[test]
     fn namespace_custom_roundtrip_and_usage_are_preserved() {
         let request = json!({"model":"opus","input":[{"type":"additional_tools","tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec"}]}]},{"role":"user","content":"hi"}]});

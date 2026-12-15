@@ -70,10 +70,7 @@ pub(crate) struct FromMessages {
     model: String,
     response_id: String,
     blocks: std::collections::HashMap<u64, Block>,
-    input: u64,
-    cache_read: u64,
-    cache_creation: u64,
-    output: u64,
+    tokens: crate::tui::TokenCounts,
     stop_reason: Option<String>,
     done: bool,
 }
@@ -84,10 +81,7 @@ impl FromMessages {
             model: model.to_string(),
             response_id: format!("llmux-{}", ulid::Ulid::new().to_string().to_lowercase()),
             blocks: std::collections::HashMap::new(),
-            input: 0,
-            cache_read: 0,
-            cache_creation: 0,
-            output: 0,
+            tokens: Default::default(),
             stop_reason: None,
             done: false,
         }
@@ -102,14 +96,13 @@ impl FromMessages {
     }
 
     fn usage(&self) -> Value {
-        let prompt = self.input + self.cache_read + self.cache_creation;
         let mut usage = json!({
-            "promptTokenCount": prompt,
-            "candidatesTokenCount": self.output,
-            "totalTokenCount": prompt + self.output,
+            "promptTokenCount": crate::pricing::prompt_tokens(&self.tokens),
+            "candidatesTokenCount": self.tokens.output,
+            "totalTokenCount": self.tokens.total(),
         });
-        if self.cache_read > 0 {
-            usage["cachedContentTokenCount"] = json!(self.cache_read);
+        if let Some(read) = self.tokens.cache_read.filter(|n| *n > 0) {
+            usage["cachedContentTokenCount"] = json!(read);
         }
         usage
     }
@@ -118,22 +111,6 @@ impl FromMessages {
         if !self.done {
             self.done = true;
             out.push(stream_error(kind, message));
-        }
-    }
-
-    fn record_usage(&mut self, usage: &Value) {
-        let count = |key: &str| usage.get(key).and_then(Value::as_u64);
-        if let Some(input) = count("input_tokens") {
-            self.input = input;
-        }
-        if let Some(read) = count("cache_read_input_tokens") {
-            self.cache_read = read;
-        }
-        if let Some(created) = count("cache_creation_input_tokens") {
-            self.cache_creation = created;
-        }
-        if let Some(output) = count("output_tokens") {
-            self.output = output;
         }
     }
 
@@ -152,7 +129,7 @@ impl FromMessages {
                 if let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) {
                     self.response_id = id.to_string();
                 }
-                self.record_usage(&message["usage"]);
+                crate::proxy::ingress::update_message_usage(&mut self.tokens, &message["usage"]);
             }
             "content_block_start" => {
                 let block = &v["content_block"];
@@ -228,7 +205,7 @@ impl FromMessages {
                 }
             }
             "message_delta" => {
-                self.record_usage(&v["usage"]);
+                crate::proxy::ingress::update_message_usage(&mut self.tokens, &v["usage"]);
                 if let Some(reason) = v["delta"]["stop_reason"].as_str() {
                     self.stop_reason = Some(reason.to_string());
                 }

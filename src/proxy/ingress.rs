@@ -42,10 +42,20 @@ use http::{Method, StatusCode};
 use serde_json::Value;
 
 use super::{genai, responses};
+use crate::provider::responses::{validate_request, CompatibilityReport, ResponsesFlavor};
 use crate::routing::BackendGroup;
 use crate::tui::Endpoint;
 
 pub(crate) use super::responses::Capture;
+
+/// Messages counters are cumulative and sparse. A missing field is not a reset.
+pub(crate) fn update_message_usage(tokens: &mut crate::tui::TokenCounts, usage: &Value) {
+    let count = |field: &str| usage.get(field).and_then(Value::as_u64);
+    tokens.input = count("input_tokens").unwrap_or(tokens.input);
+    tokens.output = count("output_tokens").unwrap_or(tokens.output);
+    tokens.cache_read = count("cache_read_input_tokens").or(tokens.cache_read);
+    tokens.cache_creation = count("cache_creation_input_tokens").or(tokens.cache_creation);
+}
 
 /// The client protocol a request path speaks. Recorded on every activity row
 /// as the endpoint origin, independently of the model and the backend that
@@ -191,21 +201,54 @@ pub(crate) fn native_group(native: &NativeInput) -> Option<BackendGroup> {
     }
 }
 
-/// The native input translated to an Anthropic Messages body for `served`,
-/// a backend that does not serve it natively (claude via the Agent SDK, and
-/// grok, gemini, openrouter for Responses; claude, codex, grok, openrouter
-/// for the Gemini API, which also drops what `served` refuses but its
-/// clients cannot set). `Err` is a client-facing detail for a local 400.
+/// One translation for the leased backend, not a cache on the client request.
+/// Dispatch consumes the same body that passed preflight before refresh.
+pub(crate) struct Translated {
+    pub body: Value,
+    pub report: CompatibilityReport,
+}
+
 pub(crate) fn messages_request(
     native: &NativeInput,
     served: BackendGroup,
-) -> Result<Value, String> {
-    match native {
-        NativeInput::Responses(input) => responses::messages_request(input),
+    gemini: &crate::provider::gemini::GeminiProvider,
+) -> Result<Translated, String> {
+    let input = match native {
+        NativeInput::Responses(input) => input,
         NativeInput::GenAi { model, body, .. } => {
-            genai::request::messages_request(model, body, served)
+            return Ok(Translated {
+                body: genai::request::messages_request(model, body, served)?,
+                report: CompatibilityReport::default(),
+            })
         }
+    };
+    let mut translated = responses::translate(input, served)?;
+    // Report the second leg's losses under the client's field names, not
+    // those of the intermediate Messages request.
+    let adapter = match served {
+        BackendGroup::Grok => validate_request(&translated.body, ResponsesFlavor::Grok, false),
+        BackendGroup::Gemini => gemini.validate_request(&translated.body),
+        _ => return Ok(translated),
     }
+    .map_err(|e| {
+        e.to_string()
+            .replacen("output_config.format", "text.format", 1)
+    })?;
+    let field = |name| match name {
+        "max_tokens" => "max_output_tokens",
+        "max_tokens_semantics" => "max_output_tokens_semantics",
+        "disable_parallel_tool_use" => "parallel_tool_calls",
+        other => other,
+    };
+    translated
+        .report
+        .omitted_fields
+        .extend(adapter.omitted_fields.into_iter().map(field));
+    translated
+        .report
+        .warnings
+        .extend(adapter.warnings.into_iter().map(field));
+    Ok(translated)
 }
 
 /// Mark a successful response from the native backend so [`adapt`] relays its
@@ -360,7 +403,10 @@ mod tests {
         let summary: Value = serde_json::from_slice(&summary).unwrap();
         assert_eq!(summary["model"], "claude-opus-4-8[1m]");
         assert_eq!(summary["output_config"]["effort"], "low");
-        let messages = messages_request(&native, BackendGroup::Claude).unwrap();
+        let gemini = crate::provider::gemini::GeminiProvider::new("");
+        let messages = messages_request(&native, BackendGroup::Claude, &gemini)
+            .unwrap()
+            .body;
         assert_eq!(messages["model"], "claude-opus-4-8[1m]");
         assert_eq!(messages["messages"][0]["content"][0]["text"], "hi");
 

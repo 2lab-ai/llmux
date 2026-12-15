@@ -6416,6 +6416,9 @@ async fn compatibility_grok_strict_mode_rejects_thinking_config() {
     compat_strict_rejects_thinking_config(CompatFlavor::Grok).await;
 }
 
+#[path = "e2e/translated_controls.rs"]
+mod translated_controls;
+
 // .prd/codex-frontend/trace.md T1: full native protocol survives the real HTTP boundary.
 #[tokio::test]
 async fn responses_native_preserves_custom_tools_reasoning_and_usage() {

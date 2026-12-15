@@ -21,9 +21,10 @@ user-facing contract) and the [responses compatibility spec](responses-compatibi
 | OpenRouter | Native Messages with model/thinking normalization | Responses → Messages → OpenRouter Messages → Responses | genai → Messages at `/v1/messages` → genai frames; sampling knobs carried |
 | Gemini | Messages → Cloud Code `streamGenerateContent` → Messages; Claude Code requests get a local 400 ([below](#gemini-no-cap-sent-thought-signatures-replayed)) | Responses → Messages → existing Gemini adapter → Responses; a Claude Code client gets the same local 400 in the OpenAI error shape | **Native**: the body in the Cloud Code envelope (signatures, call ids, schemas untouched; declarations merged into one `tools` entry; level from `thinkingLevel` into the model id via the family table; labels dropped; `maxOutputTokens` forwarded), frames unwrapped |
 
-Transport source checked 2026-10-07: [`src/proxy/forward.rs`](../src/proxy/forward.rs)
-(`run_taxonomy_loop`) and [`src/proxy/responses.rs`](../src/proxy/responses.rs)
-(`messages_request`); the Gemini row (2026-10-15) is [`gemini/spec.md`](gemini/spec.md)
+Transport source checked 2026-12-15: [`run_taxonomy_loop`](../src/proxy/forward.rs)
+chooses the serving backend. [`messages_request`](../src/proxy/ingress.rs) prepares
+translated requests using [`translate`](../src/proxy/responses.rs) for Responses.
+The Gemini row (2026-10-15) is [`gemini/spec.md`](gemini/spec.md)
 §R5 and `src/provider/gemini.rs`. This table describes implementation paths, not live parity
 proof for every backend; installed release smokes cover native Codex and Claude SDK.
 
@@ -37,6 +38,15 @@ structured output, tool replay and refusal/omission rules. In particular, Claude
 SDK requests preserve `[1m]`, execute caller tools in the Codex client and reject
 unsupported sampling/forced-tool controls. Native Codex Responses retains reasoning
 continuity; the Messages translation losses below do not apply universally.
+For Responses on Grok, operator items stay in place. Known assistant phases,
+named JSON schemas and function strictness survive, and disabling parallel calls
+works without naming a tool choice. Other translated routes report a lost
+`input.phase` or a moved instruction (`operator_position`). The Claude SDK and
+Gemini also report an unenforceable `tools.strict:true`. Strict compatibility
+mode rejects reported losses before refresh. See the mock HTTP tests
+[`translated_controls`](../tests/e2e/translated_controls.rs) and the cumulative
+usage test `sparse_usage_updates_keep_cache_buckets_and_explicit_zeroes`
+(2026-12-15; not a live gateway probe).
 
 ## Collaboration is not wire parity
 
@@ -304,9 +314,10 @@ Gemini is the Antigravity subscription backend, translated Messages ↔ Cloud Co
   `X-Llmux-Compatibility: strict`, any omission is a local 400 `invalid_request_error`
   (`gemini cannot serve this request without loss: …`) before any credential refresh,
   project lookup or upstream call.
-- **Incoming Responses is not covered yet.** A Codex CLI request (`/v1/responses`) served by
-  Gemini carries no compatibility headers, and strict mode does not refuse it. On that path
-  `max_output_tokens`, a structured `text.format` and web_search tools are left out silently.
+- **Incoming Responses uses the same gate.** On Gemini, a Codex CLI request reports
+  `max_output_tokens`, structured `text.format`, `tools.web_search` and, with functions,
+  `parallel_tool_calls:false` as omissions. Strict mode refuses these before refresh or
+  project lookup (`gemini_merges_adapter_losses_before_refresh_and_project_lookup`, 2026-12-15).
 - **Thought signatures are the only reasoning carried across turns.** Tool calls Gemini emits
   carry a thought signature. llmux gives every call its own tool id (`toolu_gemini_…`, never
   Google's call id, which repeats across conversations) and caches the signature and
@@ -466,8 +477,8 @@ Two ways to act on them:
   HTTP 400 *before* upstream traffic. Since normal clients always send `max_tokens`, strict
   mode rejects Codex and Gemini requests rather than pretending to enforce a budget.
 
-Not covered: Gemini requests that arrive as OpenAI Responses (Codex CLI) carry none of these
-headers, and strict mode does not refuse them
+For incoming OpenAI Responses the headers name the client's fields, for example
+`max_output_tokens` rather than the intermediate Messages field `max_tokens`
 ([Gemini](#gemini-no-cap-sent-thought-signatures-replayed)).
 
 The headers are stamped on both terminal legs of a served request — streamed SSE and
