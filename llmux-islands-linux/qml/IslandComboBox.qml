@@ -1,7 +1,9 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls.Basic as Basic
 
-ComboBox {
+// The KDE style expects an editable TextField. Our custom label is a Text.
+Basic.ComboBox {
     id: control
 
     implicitHeight: IslandTheme.controlHeight

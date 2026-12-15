@@ -437,6 +437,65 @@ async fn loopback_is_exempt_and_never_sends_the_configured_control_key() {
 }
 
 #[tokio::test]
+async fn local_handoff_is_fresh_for_reads_and_writes_and_fails_closed() {
+    let (address, seen) = spawn_mock(MockMode::Normal).await;
+    let keys = Mutex::new([CONTROL_KEY, "rotated", "bad\nkey", ""].into_iter());
+    let client = DaemonClient::new_local_with_handoff(address.port(), move |port| {
+        assert_eq!(address.port(), port);
+        keys.lock().unwrap().next().map(SecretString::new)
+    })
+    .unwrap();
+    client.fetch_dashboard().await.unwrap();
+    client.start_login(Provider::Grok).await.unwrap();
+    for _ in 0..3 {
+        let error = client.fetch_dashboard().await.unwrap_err();
+        assert_eq!(error.kind(), ClientErrorKind::MissingApiKey);
+        assert!(!format!("{error:?} {client:?}").contains(CONTROL_KEY));
+    }
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].api_key.as_deref(), Some(CONTROL_KEY));
+    assert_eq!(requests[1].api_key.as_deref(), Some("rotated"));
+}
+
+#[tokio::test]
+async fn local_handoff_does_not_follow_a_redirect_to_another_port() {
+    let (sink, sink_seen) = spawn_mock(MockMode::Normal).await;
+    let (address, seen) = spawn_mock(MockMode::RedirectDashboard {
+        location: format!("http://{sink}/llmux/dashboard"),
+    })
+    .await;
+    let client = DaemonClient::new_local_with_handoff(address.port(), |_| {
+        Some(SecretString::new(CONTROL_KEY))
+    })
+    .unwrap();
+    assert_eq!(
+        client.fetch_dashboard().await.unwrap_err().status(),
+        Some(307)
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(sink_seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn connection_change_discards_an_in_progress_local_handoff() {
+    let (address, seen) = spawn_mock(MockMode::Normal).await;
+    let client = Arc::<DaemonClient>::new_cyclic(|weak| {
+        let owner = weak.clone();
+        DaemonClient::new_local_with_handoff(address.port(), move |_| {
+            owner.upgrade().unwrap().retire_local_connection();
+            Some(SecretString::new(CONTROL_KEY))
+        })
+        .unwrap()
+    });
+    assert_eq!(
+        client.fetch_dashboard().await.unwrap_err().kind(),
+        ClientErrorKind::MissingApiKey
+    );
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn timeout_and_non_success_bodies_become_sanitized_typed_errors() {
     let (slow_address, _) = spawn_mock(MockMode::SlowDashboard).await;
     let slow = remote_client(slow_address, Duration::from_millis(20));

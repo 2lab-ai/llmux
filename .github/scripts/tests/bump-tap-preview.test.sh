@@ -111,8 +111,20 @@ TMPL
 cat > "$CASK_TMPL" << 'TMPL'
 cask "llmux-islands-preview" do
   version "@VERSION@"
-  sha256 "@SHA@"
-  url "https://github.com/2lab-ai/llmux/releases/download/@TAG@/LlmuxIslands-#{version}.zip"
+
+  on_macos do
+    sha256 "@SHA@"
+    url "https://github.com/2lab-ai/llmux/releases/download/@TAG@/LlmuxIslands-#{version}.zip"
+    app "LlmuxIslands.app"
+  end
+
+  on_linux do
+    arch arm: "aarch64", intel: "x86_64"
+    on_arm { sha256 "@SHA_LINUX_AARCH64@" }
+    on_intel { sha256 "@SHA_LINUX_X86_64@" }
+    url "https://github.com/2lab-ai/llmux/releases/download/@TAG@/llmux-islands-linux-#{arch}.tar.gz"
+    binary "llmux-islands-linux"
+  end
 end
 TMPL
 
@@ -140,7 +152,7 @@ seed_tap() {
     ver="$(echo "${current#preview-}" | awk -F- '{print $1"."$2"."$3"."$4}')"
     sed -e "s/@VERSION@/$ver/g" -e "s/@TAG@/$current/g" -e "s/@SHA[A-Z_0-9]*@/00seed/g" \
       "$FORMULA_TMPL" > "$work/Formula/llmux-preview.rb"
-    sed -e "s/@VERSION@/$ver/g" -e "s/@TAG@/$current/g" -e "s/@SHA@/00seed/g" \
+    sed -e "s/@VERSION@/$ver/g" -e "s/@TAG@/$current/g" -e "s/@SHA[A-Z_0-9]*@/00seed/g" \
       "$CASK_TMPL" > "$work/Casks/llmux-islands-preview.rb"
   fi
   git -C "$work" add -A
@@ -148,12 +160,13 @@ seed_tap() {
   git -C "$work" push --quiet "$origin" HEAD:master
 }
 
-# make_release <dir> — the four binaries + the islands zip this build published.
+# make_release <dir> — four CLI binaries and three native Islands archives.
 make_release() {
   local dir="$1"
   mkdir -p "$dir"
   local name
-  for name in llmux-macos-aarch64 llmux-macos-x86_64 llmux-linux-aarch64 llmux-linux-x86_64; do
+  for name in llmux-macos-aarch64 llmux-macos-x86_64 llmux-linux-aarch64 llmux-linux-x86_64 \
+    llmux-islands-linux-aarch64.tar.gz llmux-islands-linux-x86_64.tar.gz; do
     echo "$name binary for $TAG" > "$dir/$name"
   done
   echo "islands zip for $TAG" > "$dir/LlmuxIslands-${VERSION}.zip"
@@ -211,6 +224,22 @@ rm -f "$WORK/release/llmux-linux-aarch64"
 run_bump
 expect_nonzero "missing binary asset fails the step"
 
+for arch in aarch64 x86_64; do
+  new_case "no-islands-$arch"
+  asset="llmux-islands-linux-$arch.tar.gz"
+  rm -f "$WORK/release/$asset"
+  before="$(commit_count)"
+  run_bump
+  expect_nonzero "missing $arch Islands archive fails the step"
+  expect_out "$asset" "error names the missing $arch archive"
+  expect_true "missing $arch archive pushes nothing" [ "$before" = "$(commit_count)" ]
+done
+
+new_case empty-islands
+: > "$WORK/release/llmux-islands-linux-aarch64.tar.gz"
+run_bump
+expect_nonzero "an empty Islands archive fails the step"
+
 # --- case: input validation ----------------------------------------------
 new_case bad-build-id
 run_bump "preview-2026-09-11-0404-nothex123456"
@@ -253,9 +282,15 @@ expect_true "pushed formula carries the published macos-aarch64 sha256" \
 expect_true "pushed formula carries the published linux-x86_64 sha256" \
   grep -q "$(sha256_of "$WORK/release/llmux-linux-x86_64")" <<< "$formula"
 expect_true "pushed cask carries the published zip sha256" \
-  grep -q "$(sha256_of "$WORK/release/LlmuxIslands-${VERSION}.zip")" <<< "$cask"
+  grep -qF "sha256 \"$(sha256_of "$WORK/release/LlmuxIslands-${VERSION}.zip")\"" <<< "$cask"
+expect_true "Linux cask URL points at this preview" \
+  grep -qF "download/$TAG/llmux-islands-linux-#{arch}.tar.gz" <<< "$cask"
+expect_true "arm64 Linux cask uses the aarch64 Islands archive digest" \
+  grep -qF "on_arm { sha256 \"$(sha256_of "$WORK/release/llmux-islands-linux-aarch64.tar.gz")\" }" <<< "$cask"
+expect_true "x86_64 Linux cask uses the x86_64 Islands archive digest" \
+  grep -qF "on_intel { sha256 \"$(sha256_of "$WORK/release/llmux-islands-linux-x86_64.tar.gz")\" }" <<< "$cask"
 expect_absent "no unrendered template token reaches the tap" \
-  grep -q "@[A-Z_]\+@" <<< "$formula$cask"
+  grep -Eq '@[A-Z0-9_]+@' <<< "$formula$cask"
 expect_absent "the token never reaches the log" grep -qF "$TOKEN" <<< "$OUT"
 expect_absent "the token never reaches the clone" \
   grep -rqF "$TOKEN" "$WORK/$TAP_CLONE/.git"
@@ -309,6 +344,33 @@ git -C "$seed_work" commit --quiet -am "drifted template"
 git -C "$seed_work" push --quiet "$ORIGIN" HEAD:master
 run_bump
 expect_nonzero "an unrendered template token fails the step"
+
+new_case cask-drift
+seed_work="$CASE_DIR/tap-seed"
+printf '  sha256 "@SHA_LINUX_RISCV64@"\n' >> "$seed_work/Casks/llmux-islands-preview.rb.tmpl"
+git -C "$seed_work" commit --quiet -am "unknown architecture token"
+git -C "$seed_work" push --quiet "$ORIGIN" HEAD:master
+before="$(commit_count)"
+run_bump
+expect_nonzero "a token containing digits fails the step"
+expect_out "unrendered" "cask drift reports the template error"
+expect_true "cask drift pushes neither file" [ "$before" = "$(commit_count)" ]
+
+# Publish can run before the tap adopts the Linux template.
+cat > "$CASK_TMPL" << 'TMPL'
+cask "llmux-islands-preview" do
+  version "@VERSION@"
+  sha256 "@SHA@"
+  url "https://github.com/2lab-ai/llmux/releases/download/@TAG@/LlmuxIslands-#{version}.zip"
+  depends_on :macos
+  app "LlmuxIslands.app"
+end
+TMPL
+new_case macos-template
+run_bump
+expect_zero "existing macOS-only template still renders"
+expect_true "existing template retains the macOS zip digest" \
+  grep -qF "$(sha256_of "$WORK/release/LlmuxIslands-${VERSION}.zip")" <<< "$(pushed_cask)"
 
 echo
 if [ "$FAILURES" -eq 0 ]; then

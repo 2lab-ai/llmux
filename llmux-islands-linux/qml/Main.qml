@@ -506,8 +506,9 @@ Kirigami.ApplicationWindow {
         }
     }
 
-    width: finiteMetric(windowState.width, 260)
-    height: finiteMetric(windowState.content_height, 44)
+    // X11 positions the closed window before the native surface is ready.
+    width: 260
+    height: 44
     minimumWidth: 1
     minimumHeight: 1
     visible: surfaceConfigured && (semanticOpen
@@ -922,6 +923,10 @@ Kirigami.ApplicationWindow {
 
     onSurfaceConfiguredChanged: {
         if (surfaceConfigured) {
+            // Kirigami 6.13 clears size bindings on completion. The native
+            // shell sets surfaceConfigured after that, before opening the island.
+            root.width = Qt.binding(() => root.finiteMetric(root.windowState.width, 260))
+            root.height = Qt.binding(() => root.finiteMetric(root.windowState.content_height, 44))
             applySelectedScreen()
             metricsTimer.restart()
             if (controller.snapshotMode)

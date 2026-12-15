@@ -33,6 +33,7 @@ fail() {
 }
 
 sha256_of() {
+  [ -f "$1" ] && [ -s "$1" ] || fail "missing or empty published asset $1"
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | cut -d' ' -f1
   else
@@ -50,15 +51,19 @@ render() {
     -e "s/@SHA_LINUX_AARCH64@/$SHA_LINUX_AARCH64/" \
     -e "s/@SHA_LINUX_X86_64@/$SHA_LINUX_X86_64/" \
     "$TAP_DIR/Formula/llmux-preview.rb.tmpl" > "$TAP_DIR/Formula/llmux-preview.rb"
+  # The cask uses the same Linux tokens as the formula for different assets.
+  # Extra substitutions are harmless while the tap has the macOS-only template.
   sed -e "s/@VERSION@/$VERSION/g" \
     -e "s/@TAG@/$TAG/g" \
     -e "s/@SHA@/$ISLANDS_SHA/" \
+    -e "s/@SHA_LINUX_AARCH64@/$ISLANDS_SHA_LINUX_AARCH64/" \
+    -e "s/@SHA_LINUX_X86_64@/$ISLANDS_SHA_LINUX_X86_64/" \
     "$TAP_DIR/Casks/llmux-islands-preview.rb.tmpl" > "$TAP_DIR/Casks/llmux-islands-preview.rb"
   ruby -c "$TAP_DIR/Formula/llmux-preview.rb" > /dev/null ||
     fail "rendered formula is not valid ruby"
   ruby -c "$TAP_DIR/Casks/llmux-islands-preview.rb" > /dev/null ||
     fail "rendered cask is not valid ruby"
-  if grep -q "@[A-Z_]\+@" "$TAP_DIR/Formula/llmux-preview.rb" \
+  if grep -Eq '@[A-Z0-9_]+@' "$TAP_DIR/Formula/llmux-preview.rb" \
     "$TAP_DIR/Casks/llmux-islands-preview.rb"; then
     fail "unrendered @TOKEN@ left in the tap files; template contract drifted"
   fi
@@ -103,19 +108,15 @@ main() {
 
   # Plain variables, not an associative array: this script must also run under
   # the bash 3.2 a macOS contributor gets from `/usr/bin/env bash`.
-  local name
-  for name in llmux-macos-aarch64 llmux-macos-x86_64 llmux-linux-aarch64 llmux-linux-x86_64; do
-    [ -f "$RELEASE_DIR/$name" ] || fail "missing published asset $RELEASE_DIR/$name"
-  done
   local SHA_MACOS_AARCH64 SHA_MACOS_X86_64 SHA_LINUX_AARCH64 SHA_LINUX_X86_64
   SHA_MACOS_AARCH64="$(sha256_of "$RELEASE_DIR/llmux-macos-aarch64")"
   SHA_MACOS_X86_64="$(sha256_of "$RELEASE_DIR/llmux-macos-x86_64")"
   SHA_LINUX_AARCH64="$(sha256_of "$RELEASE_DIR/llmux-linux-aarch64")"
   SHA_LINUX_X86_64="$(sha256_of "$RELEASE_DIR/llmux-linux-x86_64")"
-  local ZIP="$RELEASE_DIR/LlmuxIslands-${VERSION}.zip"
-  [ -f "$ZIP" ] || fail "missing published asset $ZIP"
-  local ISLANDS_SHA
-  ISLANDS_SHA="$(sha256_of "$ZIP")"
+  local ISLANDS_SHA ISLANDS_SHA_LINUX_AARCH64 ISLANDS_SHA_LINUX_X86_64
+  ISLANDS_SHA="$(sha256_of "$RELEASE_DIR/LlmuxIslands-${VERSION}.zip")"
+  ISLANDS_SHA_LINUX_AARCH64="$(sha256_of "$RELEASE_DIR/llmux-islands-linux-aarch64.tar.gz")"
+  ISLANDS_SHA_LINUX_X86_64="$(sha256_of "$RELEASE_DIR/llmux-islands-linux-x86_64.tar.gz")"
 
   # Ephemeral credential helper on this runner; the token stays in the env.
   gh auth setup-git --hostname github.com ||
