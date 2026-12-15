@@ -1165,6 +1165,18 @@ pub(crate) fn codex_limits(base: &str) -> Option<(u64, u64)> {
     Some((default, 872_000))
 }
 
+/// A base row publishes a default, not a cap. Only an unchanged known
+/// default admits larger picker overrides; smaller served caps still win.
+pub(crate) fn codex_picker_ceiling(id: &str, window: Option<u64>) -> Option<u64> {
+    let (default, max) = codex_limits(id.strip_suffix("[1m]").unwrap_or(id))?;
+    let window = window?;
+    Some(if !id.ends_with("[1m]") && window == default {
+        max
+    } else {
+        window.min(max)
+    })
+}
+
 fn codex_entry(
     id: &'static str,
     name: &'static str,

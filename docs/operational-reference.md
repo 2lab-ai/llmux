@@ -602,7 +602,8 @@ Local readiness/version handling and `--force` match the Claude launcher; remote
 mode targets the configured daemon without starting or restarting a local one.
 Arguments after `--`, working directory and exit/signal status pass through.
 When the launcher injects a picker, it sets `x-llmux-codex-windows` on the session-only
-llmux provider. The header lists GPT picker ids and their generated windows, not credentials or
+llmux provider. The header lists GPT picker ids and windows, including explicit
+`-c model_context_window=…` overrides bounded by the picker maximum, not credentials or
 prompts. The daemon uses the matching entry for [session estimates](web-dashboard.md#numbers)
 only and does not forward it upstream. No injected picker means no launcher hint.
 Claude-through-Codex needs Node.js 18+ and npm on the daemon host; the pinned SDK

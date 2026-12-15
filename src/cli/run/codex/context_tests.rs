@@ -27,6 +27,62 @@ fn codex_windows_without_cache_distinguish_native_defaults_maxima_and_aliases() 
 }
 
 #[test]
+fn explicit_picker_windows_follow_codex_precedence_and_the_actual_row_maximum() {
+    let cached = json!({"models":[{"slug":"gpt-6.3-astra","context_window":272000,"max_context_window":600000}]});
+    let rows = [
+        row("gpt-6.3-astra", "Astra", &[], Some(272000), "codex"),
+        row("gpt-6.3-astra[1m]", "Astra", &[], Some(1000000), "codex"),
+        row("gpt-6.1-terra", "Terra", &[], Some(128000), "codex"),
+    ];
+    let catalog = codex_catalog(&rows, Some(&cached));
+    let table = |args: &[&str]| {
+        picker_windows(
+            &catalog,
+            &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+        )
+    };
+    let expected = |n| format!("gpt-6.3-astra={n},gpt-6.3-astra[1m]={n},gpt-6.1-terra=128000");
+    assert_eq!(
+        table(&["-c", "model_context_window=500000"]),
+        expected(500000)
+    );
+    assert_eq!(
+        table(&["--config=model_context_window=900000"]),
+        expected(600000)
+    );
+    assert_eq!(
+        table(&[
+            "-cmodel_context_window=200000",
+            "--config",
+            "model_context_window = 320_000"
+        ]),
+        expected(320000)
+    );
+    assert_eq!(
+        table(&[
+            "model_context_window=42",
+            "-c",
+            "profile.model_context_window=12",
+            "--",
+            "-c",
+            "model_context_window=42"
+        ]),
+        table(&[])
+    );
+    for val in [
+        "0",
+        "-1",
+        "unresolved",
+        "__12",
+        "5__0",
+        "18446744073709551616",
+    ] {
+        let arg = format!("model_context_window={val}");
+        assert!(table(&["-c", &arg]).starts_with("gpt-6.3-astra=?"));
+    }
+}
+
+#[test]
 fn codex_windows_respect_smaller_caps_and_ignore_unrelated_templates() {
     let cached = json!({"models":[
         {"slug":"gpt-6.3-astra","context_window":272000,"max_context_window":600000,"auto_compact_token_limit":123456},

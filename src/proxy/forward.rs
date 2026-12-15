@@ -930,7 +930,6 @@ impl ForwardContext {
         let table = picker_table(&self.headers)?;
         let served = served?;
         let id = context_model.unwrap_or(served);
-        let (_, ceiling) = crate::catalog::codex_limits(served)?;
         let requested = self.model.as_deref()?.trim();
         let row = CONTEXT_ROWS
             .iter()
@@ -947,9 +946,18 @@ impl ForwardContext {
             .split(',')
             .filter_map(|entry| entry.split_once('='))
             .filter(|(key, _)| *key == id);
-        let size = matches.next()?.1.parse::<u64>().ok()?;
-        (matches.next().is_none() && size > 0 && size <= ceiling.min(row.max_context?))
-            .then_some(size)
+        let value = matches.next()?.1;
+        if matches.next().is_some() {
+            return None;
+        }
+        // Distinguish an unresolved explicit picker override from raw API
+        // traffic (no hint). The former must not display a guessed window.
+        if value == "?" {
+            return Some(0);
+        }
+        let size = value.parse::<u64>().ok()?;
+        let ceiling = crate::catalog::codex_picker_ceiling(id, row.max_context)?;
+        (size > 0 && size <= ceiling).then_some(size)
     }
 
     /// The pool a record names next to `account`: the served lane's, and
@@ -1545,8 +1553,9 @@ fn picker_session(headers: &HeaderMap, tenant: Option<&str>) -> Option<String> {
     let table = picker_table(headers)?;
     if !table.split(',').any(|entry| {
         entry.split_once('=').is_some_and(|(id, value)| {
-            crate::catalog::codex_limits(id.strip_suffix("[1m]").unwrap_or(id))
-                .is_some_and(|(_, max)| value.parse::<u64>().is_ok_and(|n| n > 0 && n <= max))
+            crate::catalog::codex_limits(id.strip_suffix("[1m]").unwrap_or(id)).is_some_and(
+                |(_, max)| value == "?" || value.parse::<u64>().is_ok_and(|n| n > 0 && n <= max),
+            )
         })
     }) {
         return None;

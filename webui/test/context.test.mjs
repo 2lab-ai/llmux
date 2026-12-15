@@ -10,7 +10,7 @@ const catalog = [
   { id: 'grok-4.7[1m]', max_context: 500000 },
   { id: 'or-free', max_context: 200000 },
   { id: 'gpt-6.3-astra[1m]', aliases: ['astra'], max_context: 1000000, codex_context_window: 872000 },
-  { id: 'gpt-6.3-astra', max_context: 272000 },
+  { id: 'gpt-6.3-astra', max_context: 272000, codex_context_window: 872000 },
   { id: 'gpt-6.2-sol', aliases: ['sol'], max_context: 500000 },
   { id: 'gpt-6.2-sol[1m]', max_context: 1000000 },
   { id: 'claude-fable-5-2[1m]', aliases: ['fable'], max_context: 1000000 },
@@ -105,13 +105,27 @@ test('only the measured picker turn carries its effective cached window, live an
   assert.equal(opus.model, 'claude-opus-4-6');
 });
 
+test('only managed base rows use an explicit Codex window above the base default', () => {
+  const base = (size, endpoint = 'open_ai') => card(row(1, 'gpt-6.3-astra', 300000,
+    { endpoint, group: 'codex', codex_context_window: size }));
+  assert.equal(base(500000).context.pct, 0.6);
+  assert.ok(!base(500000).flags.some(f => f.id === 'context'));
+  assert.equal(base(undefined).context.window, 272000);
+  assert.equal(base(500000, 'anthropic').context.window, 272000);
+  assert.equal(base(999999).context.window, 872000);
+  assert.equal(base(0).context, null);
+});
+
 test('managed Codex threads without user metadata get the same card live and in history', async t => {
   const sid = '12345678-1234-8678-9234-567812345678';
   const turn = row(1, 'gpt-6.3-astra', 500000, { endpoint: 'open_ai', group: 'codex', user_id: undefined,
     codex_session_id: sid, context_model: 'gpt-6.3-astra[1m]', codex_context_window: 600000 });
   const live = new SessionIndex();
   live.ingest({ activity: { in_flight: [turn] } });
-  assert.equal(live.sessions.get(sid)?.inflight.length, 1);
+  const running = live.card(live.sessions.get(sid));
+  assert.equal(running.inflight, 1);
+  assert.equal(running.kind, 'Codex');
+  assert.equal(running.context, null);
   live.ingest({ activity: { completed: [turn, { ...turn, id: 2, codex_session_id: undefined }] } });
   const history = new SessionIndex();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmux-thread-'));
@@ -128,6 +142,20 @@ test('managed Codex threads without user metadata get the same card live and in 
     assert.equal(c.kind, 'Codex');
     assert.ok(c.flags.some(f => f.id === 'context'));
   }
+});
+
+test('in-flight labels apply before completion and never replace a measured main turn', () => {
+  const ix = new SessionIndex();
+  ix.setModels(catalog);
+  const running = endpoint => ({ id: 2, user_id, endpoint, kind: 'user', started_at_ms: 2000 });
+  for (const [endpoint, kind] of [['google', 'Antigravity'], ['anthropic', 'Claude Code'], ['open_ai', 'Codex']]) {
+    ix.ingest({ activity: { in_flight: [running(endpoint)] } });
+    assert.equal(ix.card(ix.get('window')).kind, kind);
+  }
+  ix.ingest({ activity: { in_flight: [running('open_ai')], completed: [row(1, 'grok', 300000, { endpoint: 'anthropic' })] } });
+  const c = ix.card(ix.get('window'));
+  assert.equal(c.kind, 'Claude Code');
+  assert.equal(c.context.pct, 0.6);
 });
 
 test('missing data never invents a window or borrows a prior model’s capacity', () => {

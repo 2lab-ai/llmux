@@ -42,7 +42,7 @@ Each element of `models` is a `ModelEntry`:
 | `name`        | string              | Human-facing display name.                                    |
 | `efforts`     | array of strings    | Accepted `reasoning.effort` values, low→high (may be empty).  |
 | `max_context` | integer or `null`   | Context window in tokens; `null` when unpublished.            |
-| `codex_context_window` | optional integer | Published picker ceiling for extended GPT rows, not a particular client's selected window. |
+| `codex_context_window` | optional integer | Published picker ceiling for GPT rows, not a particular client's selected window. A base row's `max_context` gives its default. |
 | `group`       | string              | Backend group: `claude`, `codex`, `grok`, `openrouter`, or `gemini`. |
 | `input_modalities` | array of strings | What llmux delivers to the model: `text`, `image`, and `audio` on `gpt-6.3-astra` / `gpt-6.3-astra[1m]` only. An out-of-catalog OpenRouter pin claims `text` only. |
 
@@ -678,6 +678,14 @@ have a native `max_context_window` of **872,000**. Base `context_window` is **50
 `astra` follows its twin and `sol` its base. Smaller served caps and lower exact-model cache
 limits still apply. A fallback coding template does not set another model's window.
 These are client settings, not new measurements of the gateway or its compaction behavior.
+
+For a managed GPT picker, an explicit `-c model_context_window=500000` (or `--config`)
+changes the [dashboard estimate](web-dashboard.md#numbers) to the requested window, bounded
+by each row's actual picker maximum. The last explicit assignment wins. The launcher does not
+read profile or config-file overrides for this estimate. On an isolated loopback test with
+Codex 0.177.4 (2026-12-16), base Astra at 500,000 reported 475,000 effective tokens in the
+client log; 800,000 with a 600,000 cached ceiling reported 570,000. The dashboard shows
+the configured windows (500,000 and 600,000), not that client-side reserve.
 
 `llmux run --codex` fetches `/llmux/models` and supplies a temporary Codex catalog
 with backend groups, effort menus and context windows (every gemini row has an

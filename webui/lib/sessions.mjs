@@ -198,8 +198,10 @@ export class SessionIndex {
     const win = row?.max_context;
     if (!Number.isSafeInteger(win) || win <= 0) return null;
     // The public picker ceiling is not evidence that a picker was used.
-    if (endpoint === 'open_ai' && Number.isSafeInteger(pickerWindow) && pickerWindow > 0) {
-      return Math.min(win, row.codex_context_window ?? win, pickerWindow);
+    if (endpoint === 'open_ai' && Number.isSafeInteger(pickerWindow)) {
+      if (pickerWindow <= 0) return null; // unresolved explicit override
+      const ceiling = row.codex_context_window ?? win;
+      return Number.isSafeInteger(ceiling) && ceiling > 0 ? Math.min(ceiling, pickerWindow) : null;
     }
     return win;
   }
@@ -375,7 +377,7 @@ export class SessionIndex {
     const aux = rows.length <= 3 && AUX_RE.test(probe) && s.prompts.every(p => AUX_RE.test(p.text));
     const place = (file && file.startsWith(SOMA_ROOT)) || SOMA_CWD.test(cwd || '') || (!file && s.device && this.somaDevices.has(s.device)) ? 'soma-work'
       : file ? 'host' : 'remote';
-    const endpoint = (active || main.at(-1))?.endpoint;
+    const endpoint = (active || main.at(-1) || s.inflight.findLast(r => MAIN_KINDS.has(r.kind)) || s.inflight.at(-1))?.endpoint;
     const entry = (t && t.entrypoint) || (rm && rm.entrypoint) || null;
     const kind = endpoint === 'open_ai' ? 'Codex' : endpoint === 'google' ? 'Antigravity'
       : /sdk/.test(entry || '') ? 'SDK' : 'Claude Code';

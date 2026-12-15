@@ -117,11 +117,24 @@ async fn picker_window_travels_from_launch_to_activity_but_not_to_raw_clients() 
         }
     }
     let windows = windows.unwrap();
+    let out = launch(&["--", "exec", "-c", "model_context_window=500000"])
+        .await
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let value = stdout
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(&format!("model_providers.llmux.http_headers.{header}="))
+        })
+        .unwrap();
+    let overridden: String = serde_json::from_str(value).unwrap();
     let client = reqwest::Client::new();
     let uid = json!({"session_id":"12345678-1234-5678-1234-567812345678"}).to_string();
     for (id, hint) in [
         ("astra", Some(windows.as_str())),
         ("gpt-6.3-astra", Some(windows.as_str())),
+        ("gpt-6.3-astra", Some(overridden.as_str())),
+        ("gpt-6.3-astra", Some("gpt-6.3-astra=?")),
         ("gpt-6.3-astra[1m]", None),
         ("astra", Some("gpt-6.3-astra[1m]=9999999")),
     ] {
@@ -142,12 +155,14 @@ async fn picker_window_travels_from_launch_to_activity_but_not_to_raw_clients() 
             .await
             .unwrap();
     }
-    for rows in records(&proxy, "gpt-6.3-astra", 4).await {
+    for rows in records(&proxy, "gpt-6.3-astra", 6).await {
         assert!(rows.iter().all(|r| r["user_id"] == uid));
         assert_eq!(rows[0]["codex_context_window"], 600000);
         assert_eq!(rows[1]["codex_context_window"], 272000);
-        assert_eq!(rows[2]["context_model"], "gpt-6.3-astra[1m]");
-        assert!(rows[2..]
+        assert_eq!(rows[2]["codex_context_window"], 500000);
+        assert_eq!(rows[3]["codex_context_window"], 0);
+        assert_eq!(rows[4]["context_model"], "gpt-6.3-astra[1m]");
+        assert!(rows[4..]
             .iter()
             .all(|r| r.get("codex_context_window").is_none()));
     }
