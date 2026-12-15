@@ -5350,6 +5350,9 @@ const COMPAT_RESPONSES_SSE: &str = concat!(
     "\n\n",
 );
 
+#[path = "e2e/coding_turns.rs"]
+mod coding_turns;
+
 /// The Responses-family backends the compatibility policy covers.
 #[derive(Clone, Copy, Debug)]
 enum CompatFlavor {
