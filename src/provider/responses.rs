@@ -1073,6 +1073,16 @@ impl ResponsesSseConverter {
         };
         self.pump(out, pos);
         if let Some(index) = self.blocks[pos].wire_index.take() {
+            // A confirmed no-argument call has no deltas. Spell its empty
+            // object explicitly for clients that parse only partial_json.
+            let block = &self.blocks[pos];
+            if block.kind == BlockKind::ToolUse && block.snapshot && block.tool_args.is_empty() {
+                self.delta(
+                    out,
+                    index,
+                    json!({"type":"input_json_delta","partial_json":"{}"}),
+                );
+            }
             // The signature closes its block, as on the Anthropic wire: once,
             // and only after every thinking delta.
             if !self.blocks[pos].signature.is_empty() && !self.blocks[pos].signature_sent {
@@ -1524,7 +1534,7 @@ impl SseTransform for ResponsesSseConverter {
         let Some(data) = Self::event_data(event) else {
             return out; // comment/keepalive lines
         };
-        if data.trim() == "[DONE]" {
+        if matches!(data.trim(), "" | "[DONE]") {
             return out;
         }
         let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
@@ -2188,10 +2198,24 @@ mod tests {
     }
 
     #[test]
+    fn completion_empty_frames_are_heartbeats_not_argument_data() {
+        let mut c = ResponsesSseConverter::new();
+        c.on_event(&event(
+            &json!({"type":"response.created","response":{"id":"r"}}),
+        ));
+        for frame in ["data:", "data:  ", ": comment", "event: ping\ndata:"] {
+            assert!(c.on_event(frame).is_empty(), "{frame:?}");
+        }
+        assert!(c.error_message().is_none());
+        let broken = c.on_event("event: response.function_call_arguments.delta\ndata: {");
+        assert!(String::from_utf8(broken).unwrap().contains("event: error"));
+    }
+
+    #[test]
     fn argumentless_tool_call_still_aggregates_to_empty_input() {
         // Guard against over-correcting the rule above: a call whose upstream
         // `arguments` really is empty is a legitimate no-arg invocation.
-        let (converter, _) = run(&[
+        let (converter, events) = run(&[
             json!({"type": "response.created", "response": {"id": "r"}}),
             json!({"type": "response.output_item.added",
                    "item": {"type": "function_call", "call_id": "c0", "name": "now",
@@ -2202,6 +2226,7 @@ mod tests {
             json!({"type": "response.completed",
                    "response": {"id": "r", "status": "completed", "usage": usage_fixture()}}),
         ]);
+        assert_eq!(partial_json(&events, 0), "{}");
         let message = converter.into_message_json().expect("aggregate");
         assert_eq!(message["content"][0]["type"], "tool_use");
         assert_eq!(message["content"][0]["name"], "now");

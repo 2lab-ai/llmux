@@ -375,8 +375,10 @@ properties into required ones. A malformed control gets a local 400; each gatewa
 still decides which JSON Schema features it accepts. A client-side `StructuredOutput`
 tool stays a tool. It does not turn every response into a schema-constrained answer.
 
-The stream translator accepts arguments and text in deltas or final snapshots. A
-matching snapshot contributes just the missing suffix. A conflicting snapshot is
+The stream translator ignores empty heartbeat frames. It accepts arguments and
+text in deltas or final snapshots. A confirmed empty argument string becomes an
+explicit `{}` in Messages; an empty announcement alone is not confirmation.
+A matching snapshot contributes just the missing suffix. A conflicting snapshot is
 an error, not a successful call with empty arguments. When the output cap ends a
 turn, llmux keeps the partial text and completed calls. An unfinished call stays
 inert even if its argument prefix is valid JSON (`completion_cap*`, 2026-12-15).

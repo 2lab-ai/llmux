@@ -145,6 +145,23 @@ async fn grok_checks_the_actual_effort_before_refresh() {
 }
 
 #[tokio::test]
+async fn grok_confirmed_no_argument_call_survives_both_conversions() {
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn_config(CompatFlavor::Grok.config(&mock)).await;
+    let item = json!({"id":"f","type":"function_call","name":"lookup","call_id":"c","arguments":"","status":"completed"});
+    let sse = format!(
+        "data: {}\n\n",
+        json!({"type":"response.completed","response":{"status":"completed","output":[item]}})
+    );
+    mock.push(ScriptedResponse::sse_plain(&sse, 17));
+    let r = post(&proxy, &request(), "compat").await;
+    assert_eq!(r.status(), 200);
+    let response: Value = r.json().await.unwrap();
+    assert_eq!(response["output"][0]["arguments"], "{}");
+    assert_eq!(response["output"][0]["call_id"], "c");
+}
+
+#[tokio::test]
 async fn grok_capped_tool_keeps_partial_text_and_usage_without_a_runnable_call() {
     let mock = MockUpstream::spawn().await;
     let proxy = Proxy::spawn_config(CompatFlavor::Grok.config(&mock)).await;

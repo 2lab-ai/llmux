@@ -211,7 +211,10 @@ one `functionCall{name,args,id}` part when its block stops; the final frame carr
 `MAX_TOKENS`, refusal → `SAFETY`) and `usageMetadata` (`promptTokenCount` = input +
 cache reads + cache writes, `cachedContentTokenCount` = cache reads,
 `candidatesTokenCount` = output; no `thoughtsTokenCount` split — Messages output
-counts include thinking), `modelVersion`, `responseId`.
+counts include thinking), `modelVersion`, `responseId`. When an output cap cuts off
+a tool's arguments, llmux keeps partial text and usage, reports `MAX_TOKENS` and
+does not emit that call. Malformed arguments on a completed turn still cause an
+error (`capped_tool_preserves_partial_text_without_a_call_or_error`, 2026-12-15).
 
 ### Native (gemini)
 

@@ -72,6 +72,7 @@ pub(crate) struct FromMessages {
     blocks: std::collections::HashMap<u64, Block>,
     tokens: crate::tui::TokenCounts,
     stop_reason: Option<String>,
+    malformed_tool: Option<String>,
     done: bool,
 }
 
@@ -83,6 +84,7 @@ impl FromMessages {
             blocks: std::collections::HashMap::new(),
             tokens: Default::default(),
             stop_reason: None,
+            malformed_tool: None,
             done: false,
         }
     }
@@ -196,11 +198,9 @@ impl FromMessages {
                             }
                             out.push(self.content(json!({"functionCall": call})));
                         }
-                        _ => self.fail(
-                            out,
-                            None,
-                            &format!("malformed arguments for tool call {name:?}"),
-                        ),
+                        // The stop reason follows the block. A cap can interrupt
+                        // the JSON; never emit that call as an empty object.
+                        _ => self.malformed_tool = Some(name),
                     }
                 }
             }
@@ -216,6 +216,18 @@ impl FromMessages {
                     Some("refusal") => "SAFETY",
                     _ => "STOP",
                 };
+                if let Some(name) = self
+                    .malformed_tool
+                    .take()
+                    .filter(|_| finish != "MAX_TOKENS")
+                {
+                    self.fail(
+                        out,
+                        None,
+                        &format!("malformed arguments for tool call {name:?}"),
+                    );
+                    return;
+                }
                 let mut last = self.content(json!({"text": ""}));
                 last["candidates"][0]["finishReason"] = json!(finish);
                 last["usageMetadata"] = self.usage();
@@ -676,6 +688,24 @@ mod tests {
                    "candidatesTokenCount": 42, "totalTokenCount": 142})
         );
         assert_eq!(frames.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn capped_tool_preserves_partial_text_without_a_call_or_error() {
+        let mut events = turn("max_tokens");
+        // An interrupted JSON object, e.g. the invalidated suffix from a capped Responses turn.
+        events[11]["delta"]["partial_json"] = json!("\"ls\"}{");
+        for method in [Method::StreamGenerateContent, Method::GenerateContent] {
+            let out = adapt(messages_sse(&events), "m".into(), method, None).await;
+            assert_eq!(out.status(), StatusCode::OK);
+            let body = body_of(out).await;
+            assert!(
+                !body.contains("functionCall") && !body.contains("\"error\""),
+                "{body}"
+            );
+            assert!(body.contains("Hel") && body.contains("MAX_TOKENS"));
+            assert!(body.contains("\"totalTokenCount\":142"));
+        }
     }
 
     #[tokio::test]
