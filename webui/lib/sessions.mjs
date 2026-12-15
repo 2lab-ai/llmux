@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { readTranscript, messagesToEntries, transcriptMeta, listSubagents, recoverMessages, parseResponse } from './transcript.mjs';
-import { solveRates, avgPerRequest, priceRow, rowTokens, priceCounts, classKey, ratesFor, hasUsage, reportedCost } from './pricing.mjs';
+import { solveRates, avgPerRequest, rowQuote, rowTokens, estimateTokens, classKey, hasUsage, reportedCost } from './pricing.mjs';
 import { parseRawMeta } from './rawmeta.mjs';
 import { cleanPrompt, promptOf } from './overview.mjs';
 export { promptOf };
@@ -65,8 +65,8 @@ function addCost(bucket, row, sign) {
   if (cost != null) { bucket.cost += sign * cost; return; }
   const add = (usage, request) => {
     const { tokens, price_class: cls } = usage;
-    if (!hasUsage(tokens) || cls?.unbilled) return;
-    const model = usage.model || row.model, key = `${model}|${classKey(cls)}`;
+    if (!hasUsage(tokens) || cls?.unbilled || cls?.local) return;
+    const model = usage.model || row.model, key = JSON.stringify([model, classKey(cls), request]);
     let t = bucket.models.get(key);
     if (!t) { t = { model, cls, requests: 0, ...zeroCounts() }; bucket.models.set(key, t); }
     // A sub-inference has its own rates but is not another request for the average fallback.
@@ -136,7 +136,8 @@ export class SessionIndex {
     return s;
   }
 
-  price(r) { return priceRow(r, this.rates, this.avg); }
+  quote(r) { return rowQuote(r, this.rates, this.avg); }
+  price(r) { return this.quote(r).cost; }
 
   // Feed the raw daemon dashboard doc (before any slimming — it carries user_id).
   ingest(doc) {
@@ -285,14 +286,17 @@ export class SessionIndex {
     addCost(b, r, 1);
   }
 
-  bucketCost(b) {
-    let c = b.cost;
+  bucketQuote(b) {
+    let cost = b.cost, costIncomplete = b.incomplete > 0;
     for (const t of b.models.values()) {
-      const rates = ratesFor(this.rates, t.model, t.cls);
-      c += rates ? priceCounts(t, rates) : (this.avg.get(t.model) || 0) * t.requests;
+      const part = estimateTokens(t.model, t, t.cls, this.rates, this.avg, t.requests);
+      cost += part.cost;
+      costIncomplete ||= part.costIncomplete;
     }
-    return c;
+    return { cost, costIncomplete };
   }
+
+  bucketCost(b) { return this.bucketQuote(b).cost; }
 
   touch(s, last, first) {
     if (!s.last_ms || last > s.last_ms) s.last_ms = last;
@@ -390,8 +394,13 @@ export class SessionIndex {
     // Keep the legacy label for sessions without any measured turn. It must
     // never supply a window or override a measured switch (even to an unknown id).
     const model = active ? active.model || null : (t && t.model) || Object.entries(models).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
-    const costEst = rows.reduce((a, r) => a + this.price(r), 0);
-    const cost1h = rows.filter(r => r.at_ms > now - HOUR).reduce((a, r) => a + this.price(r), 0);
+    let costEst = 0, cost1h = 0, costIncomplete = false;
+    for (const r of rows) {
+      const quote = this.quote(r);
+      costEst += quote.cost;
+      if (r.at_ms > now - HOUR) cost1h += quote.cost;
+      costIncomplete ||= quote.costIncomplete;
+    }
     const req10m = rows.filter(r => r.at_ms > now - 10 * 60000).length;
     const err30m = rows.filter(r => r.at_ms > now - 30 * 60000 && (r.status >= 400 || r.aborted)).length;
     const ctx = this.contextOf(active);
@@ -433,7 +442,7 @@ export class SessionIndex {
       // Session totals count each request's sub-usages too (#278), as its cost does.
       tokens_in: sum(r => { const t = rowTokens(r); return t.input + t.cache_read + t.cache_creation; }),
       tokens_out: sum(r => rowTokens(r).output),
-      costEst, cost1h, costIncomplete: rows.some(r => r.priced === false), req10m,
+      costEst, cost1h, costIncomplete, req10m,
       ccCost: t && t.cost,
       context: ctx,
       flags,
@@ -534,7 +543,8 @@ export class SessionIndex {
       const accounts = new Map();
       for (let h = hNow - 23; h <= hNow; h++) {
         const b = hb.get(h);
-        hourly.push({ h, at: h * HOUR, cost: b ? this.bucketCost(b) : 0, costIncomplete: b?.incomplete > 0, req: b ? b.n : 0, err: b ? b.err : 0 });
+        const quote = b ? this.bucketQuote(b) : { cost: 0, costIncomplete: false };
+        hourly.push({ h, at: h * HOUR, ...quote, req: b ? b.n : 0, err: b ? b.err : 0 });
         if (b) for (const [a, n] of b.accounts) accounts.set(a, (accounts.get(a) || 0) + n);
       }
       const usage = byTenant.get(tenant) || null;

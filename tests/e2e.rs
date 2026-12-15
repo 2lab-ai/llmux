@@ -1378,15 +1378,23 @@ async fn codex_failed_non_streaming_request_books_its_reported_usage() {
     assert_eq!(row["cache_read"], 30, "{row}");
 }
 
-async fn accounting_row(proxy: &Proxy) -> serde_json::Value {
+async fn accounting_doc(proxy: &Proxy) -> serde_json::Value {
     finished_origins(proxy, 1).await;
-    let doc: serde_json::Value = get_dashboard(proxy, Some(E2E_ADMIN_KEY))
+    get_dashboard(proxy, Some(E2E_ADMIN_KEY))
         .await
         .json()
         .await
-        .unwrap();
+        .unwrap()
+}
+
+fn finished_row(doc: &serde_json::Value) -> &serde_json::Value {
     let rows = doc["activity"]["completed"].as_array().unwrap();
-    let row = rows.iter().find(|r| r["kind"] == "request").unwrap();
+    rows.iter().find(|r| r["kind"] == "request").unwrap()
+}
+
+async fn accounting_row(proxy: &Proxy) -> serde_json::Value {
+    let doc = accounting_doc(proxy).await;
+    let row = finished_row(&doc);
     let model = &doc["model_usage"][0];
     assert_eq!(model["requests"], 1);
     assert_eq!(model["model"], row["model"]);
@@ -1399,6 +1407,39 @@ async fn accounting_row(proxy: &Proxy) -> serde_json::Value {
         assert_eq!(bucket["priced"], row["priced"], "{bucket} vs {row}");
     }
     row.clone()
+}
+
+fn assert_local_quote(row: &serde_json::Value) {
+    assert!(
+        row["tokens"].is_null(),
+        "an estimate is not metering: {row}"
+    );
+    assert_eq!(row["cost_usd"], 0.0);
+    assert_eq!(row["priced"], true, "{row}");
+    assert_eq!(row["price_class"]["local"], true);
+}
+
+#[tokio::test]
+async fn wire_accounting_empty_provider_error_is_not_a_local_refusal() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::ClientError {
+        status: 400,
+        body: String::new(),
+    });
+    let proxy =
+        Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
+    let response = post_messages(
+        &reqwest::Client::new(),
+        &proxy,
+        r#"{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}]}"#,
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(mock.seen().len(), 1);
+    let row = accounting_row(&proxy).await;
+    assert!(row["tokens"].is_null());
+    assert_eq!(row["priced"], false, "{row}");
+    assert!(row["price_class"]["local"].is_null());
 }
 
 #[tokio::test]
@@ -1997,6 +2038,7 @@ async fn codex_count_tokens_is_estimated_locally() {
         mock.seen().is_empty(),
         "count_tokens must not reach the codex upstream"
     );
+    assert_local_quote(&accounting_row(&proxy).await);
 
     let response = client
         .get(proxy.url("/v1/unsupported"))
@@ -4332,6 +4374,7 @@ async fn openrouter_count_tokens_is_answered_locally_not_proxied() {
         mock.seen().is_empty(),
         "count_tokens must never reach the openrouter upstream (it 404s there)"
     );
+    assert_local_quote(&accounting_row(&proxy).await);
 }
 
 /// An openrouter account must refuse endpoints outside the Messages API with a
@@ -4789,6 +4832,7 @@ async fn gemini_refuses_claude_code_without_an_upstream_call() {
 
     let response = post_claude_code(&client, &proxy, body).await;
     assert_claude_code_gemini_refused(response, "gemini", &mock).await;
+    assert_local_quote(&accounting_row(&proxy).await);
 
     mock.push(ScriptedResponse::sse_plain(
         &gemini_text_turn("Hello from gemini"),
@@ -6571,6 +6615,7 @@ async fn compat_count_tokens_image_is_400(flavor: CompatFlavor) {
     );
     assert!(mock.seen().is_empty());
     assert_eq!(mock.token_hits(), 0);
+    assert_local_quote(finished_row(&accounting_doc(&proxy).await));
 }
 
 #[tokio::test]

@@ -294,6 +294,10 @@ pub struct PriceClass {
     /// other fact is cleared on such a request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unbilled: bool,
+    /// llmux answered without attempting inference. Unlike an Anthropic
+    /// refusal, this requires neither provider usage nor a model rate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
 }
 
 impl PriceClass {
@@ -304,20 +308,23 @@ impl PriceClass {
         us_inference: false,
         rates_from: None,
         unbilled: false,
+        local: false,
     };
 
     /// The class of an unbilled refusal (#283).
     pub const UNBILLED: Self = Self {
-        long_context: false,
-        fast: false,
-        us_inference: false,
-        rates_from: None,
         unbilled: true,
+        ..Self::STANDARD
     };
 
-    /// Missing counters do not affect the price of a documented unbilled refusal.
+    pub const LOCAL: Self = Self {
+        local: true,
+        ..Self::STANDARD
+    };
+
+    /// Missing counters affect only potentially billable work.
     pub(crate) fn missing_counts(self, tokens: Option<&TokenCounts>) -> crate::tui::MissingCounts {
-        if self.unbilled {
+        if self.local || self.unbilled {
             return Default::default();
         }
         tokens.map_or(
@@ -336,9 +343,8 @@ impl PriceClass {
 
     /// Resolve the class of one request (or sub-usage) of `(group, model)`
     /// from its own facts: `tokens` (its prompt), `fast`, the UTC `day` it
-    /// was recorded on, and `self` — the class the proxy marked, of which
-    /// only [`Self::unbilled`] is read, and only on the claude group (the
-    /// only provider with that rule). Uses built-in data only, never a config
+    /// was recorded on, and the proxy's local, refusal and geography marks.
+    /// Only Claude honors the latter two. Uses built-in data only, never a config
     /// override, so every path that records a request classifies it the
     /// same way: the boundary and the dated changes of the model's built-in
     /// row (exact id, prefix, then group fallback).
@@ -350,6 +356,9 @@ impl PriceClass {
         fast: bool,
         day: RateDay,
     ) -> Self {
+        if self.local {
+            return Self::LOCAL;
+        }
         let claude = group.eq_ignore_ascii_case("claude");
         if self.unbilled && claude {
             return Self::UNBILLED;
@@ -372,13 +381,16 @@ impl PriceClass {
             fast,
             us_inference,
             rates_from: change.map(|c| c.from),
-            unbilled: false,
+            ..Self::STANDARD
         }
     }
 
     /// A short human label (`long context` / `fast` / `rates from
     /// 2026-12-01` / `unbilled refusal`), empty for the standard class.
     pub fn label(&self) -> String {
+        if self.local {
+            return "local (no inference)".to_string();
+        }
         if self.unbilled {
             return "unbilled refusal".to_string();
         }
@@ -402,7 +414,7 @@ impl PriceClass {
 /// Resolve the price class of a finished request and of each of its
 /// sub-usages, once, at the instant `at` the dashboard hub records it —
 /// before the request is persisted, metered and folded, so all three carry
-/// the same classes. The request keeps the proxy's unbilled and US-only
+/// the same classes. The request keeps the proxy's local, unbilled and US-only
 /// marks ([`PriceClass::resolve`]); a sub-usage is classified on its own
 /// model (`None` → the request's) and prompt, its own speed (the proxy's
 /// mark on it) and the request's day and geography, never as an unbilled
@@ -1457,13 +1469,16 @@ pub fn class_cost(
     tokens: &TokenCounts,
     overrides: &HashMap<String, ModelPrice>,
 ) -> Option<f64> {
+    if class.local {
+        return Some(0.0);
+    }
     let price = price_for(group, model, overrides)?;
     Some(price_tokens(&price, group, class, tokens))
 }
 
 /// The one cost formula every entry point reduces to.
 fn price_tokens(price: &ModelPrice, group: &str, class: PriceClass, tokens: &TokenCounts) -> f64 {
-    if class.unbilled {
+    if class.local || class.unbilled {
         return 0.0;
     }
     let rates = price.rates(class);
@@ -4023,8 +4038,7 @@ mod tests {
             long_context: true,
             fast: true,
             rates_from: Some(RateDay::ymd(2026, 12, 1)),
-            us_inference: false,
-            unbilled: false,
+            ..PriceClass::STANDARD
         };
         assert_eq!(flat.rates(both), flat.standard());
         // With its own long rates, they apply to a request the BUILT-IN
@@ -4071,8 +4085,7 @@ mod tests {
             long_context: true,
             fast: true,
             rates_from: Some(RateDay::ymd(2026, 12, 1)),
-            us_inference: false,
-            unbilled: false,
+            ..PriceClass::STANDARD
         };
         let json = serde_json::to_string(&class).expect("ser");
         assert_eq!(

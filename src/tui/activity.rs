@@ -272,6 +272,36 @@ const USAGE_HOURLY_RETAIN_HOURS: u64 = 72;
 /// months beyond this are still covered by the unbounded monthly rollup.
 const USAGE_DAILY_RETAIN_DAYS: u64 = 180;
 
+/// Whether the recorded subtotal can stand for the whole aggregate. Local
+/// answers count as requests but never as evidence of an inference rate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UsageCoverage {
+    pub missing: MissingCounts,
+    pub local_requests: u64,
+    // A sub-inference needs a rate too, even when this model served no requests.
+    has_inference: bool,
+}
+
+impl UsageCoverage {
+    fn record(&mut self, class: crate::pricing::PriceClass, tokens: Option<&TokenCounts>) {
+        self.merge(Self {
+            missing: class.missing_counts(tokens),
+            local_requests: u64::from(class.local),
+            has_inference: !class.local,
+        });
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.missing = self.missing.union(other.missing);
+        self.local_requests = self.local_requests.saturating_add(other.local_requests);
+        self.has_inference |= other.has_inference;
+    }
+
+    pub fn local_only(self) -> bool {
+        self.local_requests > 0 && !self.has_inference
+    }
+}
+
 /// One (bucket, group, model) cell of the Usage tab: request count + the four
 /// token counters. Unlike [`DailyTokens`] (chart cells, token events only),
 /// a cell counts EVERY attributed finished request — a failed request with no
@@ -279,7 +309,7 @@ const USAGE_DAILY_RETAIN_DAYS: u64 = 180;
 /// per-model row semantics.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UsageCell {
-    pub missing: MissingCounts,
+    pub coverage: UsageCoverage,
     pub requests: u64,
     pub input: u64,
     pub output: u64,
@@ -304,7 +334,7 @@ impl UsageCell {
         tokens: Option<TokenCounts>,
         class: crate::pricing::PriceClass,
     ) {
-        self.missing = self.missing.union(class.missing_counts(tokens.as_ref()));
+        self.coverage.record(class, tokens.as_ref());
         if request {
             self.requests = self.requests.saturating_add(1);
         }
@@ -327,7 +357,7 @@ impl UsageCell {
 
     /// Merge another cell (history-behind hydration).
     fn merge(&mut self, other: &UsageCell) {
-        self.missing = self.missing.union(other.missing);
+        self.coverage.merge(other.coverage);
         self.requests = self.requests.saturating_add(other.requests);
         self.input = self.input.saturating_add(other.input);
         self.output = self.output.saturating_add(other.output);
@@ -491,7 +521,7 @@ impl PerfCell {
 /// optional — `None` until an upstream reports the field (req8/9).
 #[derive(Debug, Default, Clone)]
 struct ModelStats {
-    missing: MissingCounts,
+    coverage: UsageCoverage,
     requests: u64,
     ok: u64,
     errors: u64,
@@ -526,7 +556,7 @@ impl ModelStats {
     /// hydration): every counter sums; `last_used` keeps the later of the two
     /// (history is older, so a live row's timestamp survives the merge).
     fn absorb(&mut self, other: ModelStats) {
-        self.missing = self.missing.union(other.missing);
+        self.coverage.merge(other.coverage);
         self.requests = self.requests.saturating_add(other.requests);
         self.ok = self.ok.saturating_add(other.ok);
         self.errors = self.errors.saturating_add(other.errors);
@@ -563,7 +593,7 @@ impl ModelStats {
 /// kept as `SystemTime`; the document builder converts to epoch ms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ModelUsage {
-    pub missing: MissingCounts,
+    pub coverage: UsageCoverage,
     pub group: String,
     pub model: String,
     pub requests: u64,
@@ -598,7 +628,7 @@ impl ModelUsage {
             cache_creation: self.cache_creation,
             cache_creation_extended: self.cache_creation_extended,
             web_search_requests: self.web_search_requests,
-            missing: self.missing,
+            missing: self.coverage.missing,
         }
     }
 }
@@ -1375,7 +1405,7 @@ impl UsageCell {
             cache_creation: Some(self.cache_creation),
             cache_creation_extended: Some(self.cache_creation_extended),
             web_search_requests: Some(self.web_search_requests),
-            missing: self.missing,
+            missing: self.coverage.missing,
         }
     }
 }
@@ -1850,7 +1880,9 @@ impl ActivityLog {
                 cache_creation_extended: c.cache_creation_extended,
                 web_search_requests: c.web_search_requests,
                 price_classes: c.classes.shares(),
-                missing: c.missing,
+                missing: c.coverage.missing,
+                local_only: c.coverage.local_only(),
+                rate_known: None,
                 // Priced at doc-build time (the log holds no pricing config);
                 // conservative `false` here so a row that ever bypasses the
                 // doc build renders `—`, never a fabricated $0.
@@ -1950,7 +1982,7 @@ impl ActivityLog {
             .models
             .entry((group.to_string(), normalize_model(model)))
             .or_default();
-        entry.missing = entry.missing.union(class.missing_counts(tokens.as_ref()));
+        entry.coverage.record(class, tokens.as_ref());
         if let Some(status) = request {
             entry.requests += 1;
             if status < 400 {
@@ -2149,7 +2181,7 @@ impl ActivityLog {
                     cache_read: stats.cache_read,
                     cache_creation: stats.cache_creation,
                     sub_tokens: stats.sub_tokens,
-                    missing: stats.missing,
+                    coverage: stats.coverage,
                     cache_creation_extended: stats.cache_creation_extended,
                     web_search_requests: stats.web_search_requests,
                     classes: stats.classes.clone(),

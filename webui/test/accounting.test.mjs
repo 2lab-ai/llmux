@@ -269,6 +269,17 @@ test('session HTTP poll refreshes on quote-only and estimate-only changes', asyn
   const estimated = await poll(unquoted.v);
   assert.equal(estimated.card?.costEst, 3);
   assert.equal((await poll(estimated.v)).same, true);
+  index.addRow({ ...call, id: 26, sub_usage: [], cost_usd: 0, priced: true });
+  index.addRow({ ...call, id: 27, sub_usage: [], cost_usd: null, priced: undefined, _hist: true });
+  index.ingest({ usage_stats: [] });
+  const unknown = await poll();
+  assert.equal(unknown.card.costEst, 0);
+  assert.equal(unknown.card.costIncomplete, true);
+  index.ingest({ usage_stats: [{ gran: 'hour', model, tokens_in: 1e6, cost_usd: 0, rate_known: true, priced: false }] });
+  const free = await poll(unknown.v);
+  assert.equal(free.card?.costEst, 0);
+  assert.equal(free.card.costIncomplete, false);
+  assert.equal((await poll(free.v)).same, true);
 });
 
 test('a live subtotal replaces only its legacy estimate, leaving free and unquoted rows intact', () => {
@@ -304,6 +315,111 @@ test('missing daemon prices are estimated; explicit zeroes remain authoritative'
   ix.addRow({ ...missing, priced: true });
   close(ix.bucketCost(hour(ix)), 0);
   close(ix.card(ix.get('session')).costEst, 0);
+});
+
+test('a partial hour retains rate evidence for an unquoted request outside the live tail', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'llmux-history-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'activity.jsonl');
+  await writeFile(file, JSON.stringify({ ...row, ts_ms: 1000, id: 1, kind: 'user', tokens: { input: 1e6, output: 0 } }));
+  const ix = new SessionIndex();
+  await ix.loadHistory(file);
+  const check = (sample, usd, incomplete) => {
+    ix.ingest({ activity: { completed: [] }, usage_stats: [sample], model_usage: [sample] });
+    const card = ix.card(ix.get('session'), 2000);
+    const bucket = ix.usersView(null, [card], 2000)[0].hourly.at(-1);
+    close(card.costEst, usd);
+    close(bucket.cost, usd);
+    assert.equal(card.costIncomplete, incomplete);
+    assert.equal(bucket.costIncomplete, incomplete);
+  };
+  const first = { model, gran: 'hour', requests: 1, tokens_in: 1e6, cost_usd: 4, priced: true };
+  check(first, 4, false);
+  const partial = { ...first, requests: 2, tokens_in: 2e6, cost_usd: 8, priced: false, missing: { output: true }, rate_known: true };
+  check(partial, 4, false);
+  assert.equal(ix.avg.has(model), false, 'an incomplete aggregate is not a per-request average');
+  check({ ...partial, rate_known: false }, 0, true);
+  check({ ...partial, cost_usd: 0 }, 0, false);
+  check({ ...partial, tokens_out: 500 }, 0, true); // one equation cannot determine two rates
+  check(partial, 4, false);
+});
+
+test('partial hours solve measured classes but cannot establish unseen output rates', () => {
+  const ix = new SessionIndex();
+  const sample = { model, gran: 'hour', priced: false, rate_known: true, missing: { output: true },
+    tokens_in: 3e6, cost_usd: 12, price_classes: [
+      { class: { fast: true }, tokens: { input: 1e6 }, cost_usd: 8 },
+      { class: { unbilled: true }, tokens: { input: 1e6 }, cost_usd: 0 },
+    ] };
+  ix.addRow({ ...row, id: 1, tokens: { input: 1e6 }, sub_usage: [{ price_class: { fast: true }, tokens: { input: 1e6 } }] });
+  ix.ingest({ usage_stats: [sample] });
+  const card = () => ix.card(ix.get('session'), 2000);
+  close(card().costEst, 12);
+  close(ix.bucketCost(hour(ix)), 12);
+  assert.equal(card().costIncomplete, false);
+  ix.addRow({ ...row, id: 2, tokens: { output: 1 } });
+  close(card().costEst, 12);
+  assert.equal(card().costIncomplete, true);
+  assert.equal(ix.usersView(null, [card()], 2000)[0].hourly.at(-1).costIncomplete, true);
+  assert.equal(solveRates([{ ...sample, rate_known: false }]).size, 0);
+});
+
+test('new partial samples cannot erase an independently recoverable rate', () => {
+  const input = { model, gran: 'hour', priced: true, rate_known: true, tokens_in: 1e6, cost_usd: 4 };
+  const mixed = { ...input, priced: false, missing: { input: true }, tokens_in: 0, tokens_out: 50000, cache_read: 1e6, cost_usd: 1.2 };
+  // The day overlaps both hours and adds no independent equation.
+  const day = { ...mixed, gran: 'day', tokens_in: 1e6, cost_usd: 5.2 };
+  for (const samples of [[input, mixed], [day, mixed, input], [mixed, day, input]]) {
+    const ix = new SessionIndex();
+    ix.ingest({ usage_stats: samples });
+    ix.addRow({ ...row, id: 1, tokens: { input: 1e6 } });
+    const card = () => ix.card(ix.get('session'), 2000);
+    close(card().costEst, 4);
+    assert.equal(card().costIncomplete, false);
+    ix.addRow({ ...row, id: 2, tokens: { input: 1e6, output: 50000 } });
+    close(card().costEst, 8);
+    close(ix.bucketCost(hour(ix)), 8);
+    assert.equal(card().costIncomplete, true);
+  }
+  // The two inseparable columns come before the independently known one.
+  const late = solveRates([{ ...mixed, tokens_in: 1e6, cache_read: 0, cost_usd: 5 },
+    { ...input, tokens_in: 0, cache_read: 1e6, cost_usd: 0.2 }]).get(model);
+  close(late.cr * 1e6, 0.2);
+  assert.equal(late.in, undefined);
+  assert.equal(late.out, undefined);
+});
+
+test('a free multi-counter override is evidence only for the measured columns', () => {
+  const ix = new SessionIndex();
+  const sample = { model, gran: 'hour', tokens_in: 1e6, cache_read: 200000,
+    priced: false, missing: { output: true }, rate_known: true, cost_usd: 0 };
+  ix.ingest({ usage_stats: [sample] });
+  ix.addRow({ ...row, id: 1, tokens: { input: 112, cache_read: 87 } });
+  const card = () => ix.card(ix.get('session'), 2000);
+  assert.equal(card().costEst, 0);
+  assert.equal(card().costIncomplete, false);
+  ix.addRow({ ...row, id: 2, tokens: { output: 1 } });
+  assert.equal(card().costIncomplete, true);
+  // A newly observed independent output rate does not change the free sides.
+  ix.ingest({ usage_stats: [sample, { ...sample, tokens_in: 1e6, tokens_out: 10, cost_usd: 0.0002 }] });
+  close(card().costEst, 0.00002);
+  assert.equal(card().costIncomplete, false);
+});
+
+test('local counts never supply or dilute an inference average, including advisor-only work', () => {
+  const sample = { model, requests: 3, local_requests: 2, priced: true, cost_usd: 6, sub_cost_usd: 2 };
+  assert.equal(avgPerRequest([sample]).get(model), 4);
+  assert.equal(avgPerRequest([{ ...sample, requests: 2, cost_usd: 2 }]).size, 0);
+  assert.equal(avgPerRequest([{ ...sample, requests: 2, cost_usd: 0, sub_cost_usd: 0 }]).size, 0);
+  const ix = new SessionIndex();
+  ix.ingest({ model_usage: [sample] });
+  ix.addRow({ ...row, id: 1, tokens: { input: 1 }, sub_usage: [{ tokens: { input: 1 } }] });
+  const card = ix.card(ix.get('session'), 2000);
+  close(card.costEst, 4);
+  assert.equal(card.costIncomplete, true);
+  const bucket = ix.usersView(null, [card], 2000)[0].hourly.at(-1);
+  close(bucket.cost, 4);
+  assert.equal(bucket.costIncomplete, true);
 });
 
 test('model averages and hourly solver distinguish unknown rates from free rates', () => {

@@ -328,9 +328,12 @@ requests and model rows in `GET /llmux/dashboard`. `true` includes zero-rate
 models and explicit zero overrides. `false` means the total is not known, even
 if `cost_usd` contains a known subtotal. The terminal shows `—` for an unknown
 price and `+?` after a positive subtotal in activity and calendar views. A
-known quote can appear even without token counts. When input or output is
-missing, `tokens.missing` identifies the gap; model and calendar rows keep
-that gap even after other requests add measured tokens. Both local and attached
+local estimate or refusal before any inference attempt costs zero even after
+routing. It counts as a request, not as measured tokens. `price_class.local`
+preserves that distinction on replay. After dispatch, an empty response does
+not prove the work was free. When only one side was measured, `tokens.missing`
+identifies the gap; model and calendar rows keep it even after other requests
+add measured tokens. Both local and attached
 views use the daemon's quote. A legacy document without a quote can fall back
 to local rates. The expanded view lists token components, not invented dollar
 shares: equal totals need not mean equal rates. The daemon applies the same overrides

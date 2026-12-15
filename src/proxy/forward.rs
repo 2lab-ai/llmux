@@ -428,8 +428,8 @@ struct ForwardContext {
     /// relay sees belongs to the attempt that actually produced the
     /// response). TTFB/TTFT are measured from THIS baseline — measuring from
     /// `started` would fold body buffering, scheduling, token refreshes, and
-    /// 429 parks into a provider metric (review MUST-FIX 7). `None` only on
-    /// pre-dispatch failures, where no timing is emitted anyway.
+    /// 429 parks into a provider metric. `None` means no attempt was sent,
+    /// including local token estimates. Never clear it between retries.
     dispatched: Option<std::time::Instant>,
     /// The model named in the request body (for the routing log line).
     model: Option<String>,
@@ -757,6 +757,16 @@ impl ForwardContext {
         );
     }
 
+    /// No response body or usage is not proof of a free request. Once any
+    /// dispatch was attempted, even a local retry exit may hide upstream work.
+    fn unmetered_class(&self) -> crate::pricing::PriceClass {
+        if self.dispatched.is_none() {
+            crate::pricing::PriceClass::LOCAL
+        } else {
+            crate::pricing::PriceClass::STANDARD
+        }
+    }
+
     /// Emit the terminal activity event for this request (no stream timing —
     /// error paths and non-streaming relays, where TTFB/first-delta were never
     /// observed).
@@ -774,7 +784,7 @@ impl ForwardContext {
             tokens,
             Vec::new(),
             None,
-            crate::pricing::PriceClass::STANDARD,
+            self.unmetered_class(),
             None,
             sse::StreamTiming::default(),
         );
@@ -1033,7 +1043,7 @@ impl ForwardContext {
             excerpt: self.excerpt.clone(),
             tenant: self.tenant.clone(),
             sub_usage: Vec::new(),
-            price_class: crate::pricing::PriceClass::STANDARD,
+            price_class: self.unmetered_class(),
         });
         ingress::error(self.endpoint_origin, StatusCode::BAD_REQUEST, &message)
     }
@@ -1678,7 +1688,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
                 excerpt: None,
                 tenant,
                 sub_usage: Vec::new(),
-                price_class: crate::pricing::PriceClass::STANDARD,
+                price_class: crate::pricing::PriceClass::LOCAL,
             });
             // The Gemini API answers in its own envelope; Messages and
             // Responses keep the Anthropic shape they always had here.
@@ -1715,7 +1725,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
             excerpt: None,
             tenant: tenant.clone(),
             sub_usage: Vec::new(),
-            price_class: crate::pricing::PriceClass::STANDARD,
+            price_class: crate::pricing::PriceClass::LOCAL,
         });
         ingress::error(endpoint_origin, status, detail)
     };

@@ -106,8 +106,9 @@ itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) 
   A missing rate on a fully measured request (`priced: false`, zero and no sub-inferences) removes a stale quote
   and restores the estimate. Session detail refreshes when the quote becomes complete or a
   newly learned rate changes the session estimate.
-- A response with no reported token counts has no measured main charge. Its quote stays
-  incomplete, unlike a provider reporting both zero counters or a local pre-routing rejection.
+- A dispatched inference without usage has an incomplete quote, unlike a provider reporting
+  both zero counters at a known rate. Local token estimates and refusals before the first
+  dispatch cost zero. Their estimates never become measured usage or affect the model average.
   If only one side was reported, `tokens.missing.input` or `tokens.missing.output` marks
   the gap. Keep the measured side and its subtotal, even when it costs zero. Activity and
   chat show `+?` on positive subtotals and `—` instead of an unknown price.
@@ -118,10 +119,14 @@ itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) 
   Older rows without a quote and single-component requests with no known charge are estimated
   from their own counters, never from their share of the hour's request count. These are
   API-equivalent estimates (`≈`), not subscription charges.
-- The dashboard estimates missing prices using rates derived from the daemon's priced hourly and
-  daily aggregates. If no rate can be derived, it uses the model's average for requests with usage,
-  never for a sub-inference. Work with neither rate nor applicable average adds nothing to the
-  estimate. A daemon price already includes advisor calls, compactions and billed fallback attempts;
+- A partial hour or day with `rate_known: true` still gives a rate for its measured
+  counters. For example, $8 for two million known input tokens can price an older
+  million-token input at $4 even when the other request omitted its output. It tells us
+  nothing about the output rate. If rates cannot be solved, only complete model rows
+  supply per-request averages. Exclude `local_requests` and sub-inference charges from
+  that calculation. Never apply an average to a sub-inference. An unresolved component
+  contributes no dollars and marks the estimate incomplete, unlike a known zero rate.
+  A daemon price already includes advisor calls, compactions and billed fallback attempts;
   otherwise each is estimated separately at its own model and class. The solved rates include the
   extended-TTL cache-write rate (Claude 1h, OpenAI 12h) next to the short-TTL one, and the per-search
   web-search fee, so history rows that report them price like the daemon's (2026-11-11, #278). A model

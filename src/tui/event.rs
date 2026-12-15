@@ -360,8 +360,7 @@ pub enum ActivityEvent {
         /// and NONE of them is a request. Empty for every upstream that
         /// reports no `usage.iterations`, and on pre-field history.
         sub_usage: Vec<SubUsage>,
-        /// The request's price class (#278, #283): the proxy marks only an
-        /// unbilled refusal ([`crate::pricing::PriceClass::UNBILLED`]); the
+        /// The proxy marks local answers, unbilled refusals and geography; the
         /// dashboard hub resolves the rest from the request's own facts when
         /// it records the request ([`crate::pricing::classify_finished`]),
         /// so the persisted line, the key-usage row and every aggregate

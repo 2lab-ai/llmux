@@ -274,11 +274,14 @@ async function handler(req, res) {
       const f = sessions.files.get(sid);
       let fsz = 0; try { fsz = f ? fs.statSync(f).size : 0; } catch {}
       // A later poll can solve a rate even after the request left the daemon's ring.
-      let estimate = 0;
+      let estimate = 0, incomplete = 0;
       if (s) for (const row of s.rows.values()) {
-        if (row.cost_usd == null || row.priced === false) estimate += sessions.price(row);
+        if (row.cost_usd != null && row.priced !== false) continue;
+        const quote = sessions.quote(row);
+        estimate += quote.cost;
+        if (quote.costIncomplete) incomplete++;
       }
-      const v = `${s ? s.rows.size : 0}:${s ? s.last_ms : 0}:${s ? s.inflight.length : 0}:${fsz}:${s?.quoteVersion || 0}:${estimate}`;
+      const v = `${s ? s.rows.size : 0}:${s ? s.last_ms : 0}:${s ? s.inflight.length : 0}:${fsz}:${s?.quoteVersion || 0}:${estimate}:${incomplete}`;
       if (url.searchParams.get('v') === v) return sendJson({ same: true, v });
       const chat = await sessions.chat(sid, fetchRaw);
       const card = s ? sessions.card(s) : null;
