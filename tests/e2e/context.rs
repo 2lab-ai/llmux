@@ -135,8 +135,10 @@ async fn picker_window_travels_from_launch_to_activity_but_not_to_raw_clients() 
         ("gpt-6.3-astra", Some(windows.as_str())),
         ("gpt-6.3-astra", Some(overridden.as_str())),
         ("gpt-6.3-astra", Some("gpt-6.3-astra=?")),
+        ("gpt-6.3[1m]", Some(windows.as_str())),
         ("gpt-6.3-astra[1m]", None),
         ("astra", Some("gpt-6.3-astra[1m]=9999999")),
+        ("gpt-6.3-astra", Some("gpt-6.3-astra=999999")),
     ] {
         mock.push(ScriptedResponse::sse_codex(CODEX_RESPONSES_SSE, 2048, &[]));
         let mut req = client
@@ -155,16 +157,95 @@ async fn picker_window_travels_from_launch_to_activity_but_not_to_raw_clients() 
             .await
             .unwrap();
     }
-    for rows in records(&proxy, "gpt-6.3-astra", 6).await {
+    for rows in records(&proxy, "gpt-6.3-astra", 8).await {
         assert!(rows.iter().all(|r| r["user_id"] == uid));
         assert_eq!(rows[0]["codex_context_window"], 600000);
         assert_eq!(rows[1]["codex_context_window"], 272000);
         assert_eq!(rows[2]["codex_context_window"], 500000);
         assert_eq!(rows[3]["codex_context_window"], 0);
         assert_eq!(rows[4]["context_model"], "gpt-6.3-astra[1m]");
-        assert!(rows[4..]
+        assert_eq!(rows[4]["codex_context_window"], 600000);
+        assert_eq!(rows[5]["context_model"], "gpt-6.3-astra[1m]");
+        assert!(rows[5..]
             .iter()
             .all(|r| r.get("codex_context_window").is_none()));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn picker_reads_user_and_profile_windows_without_forwarding_config() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-cx")])).await;
+    let dir = proxy._tmp.path();
+    let home = dir.join("codex-home");
+    std::fs::create_dir(&home).unwrap();
+    let stub = dir.join("codex");
+    std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        "model_context_window = 500_000\n[other]\nprivate = 'fixture-only'",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("wide.config.toml"),
+        "model_context_window = 400000",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("escape.config.toml"),
+        "model_context_window = 300000",
+    )
+    .unwrap();
+    symlink(
+        dir.join("escape.config.toml"),
+        home.join("link.config.toml"),
+    )
+    .unwrap();
+    for (args, expected) in [
+        (&[][..], "500000"),
+        (&["-p", "wide"], "400000"),
+        (
+            &["--profile=wide", "-c", "model_context_window=0x7a120"],
+            "500000",
+        ),
+        (&["--ignore-user-config", "--profile", "wide"], "272000"),
+        (&["-p", "../escape"], "?"),
+        (&["-p", "link"], "?"),
+        (&["-c", "model_catalog_json = \"custom.json\""], ""),
+    ] {
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_llmux"))
+            .env_clear()
+            .env("PATH", dir)
+            .env("HOME", dir)
+            .env("TMPDIR", dir)
+            .env("LLMUX_CONFIG", &proxy.config_path)
+            .env("CODEX_HOME", &home)
+            .arg("--remote")
+            .arg(proxy.addr.to_string())
+            .args(["run", "--codex", "--", "exec"])
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(!stdout.contains("fixture-only"));
+        let header = stdout.lines().find(|line| {
+            line.starts_with("model_providers.llmux.http_headers.x-llmux-codex-windows=")
+        });
+        if expected.is_empty() {
+            assert!(header.is_none());
+        } else {
+            assert!(
+                header
+                    .unwrap()
+                    .contains(&format!("gpt-6.3-astra={expected},")),
+                "{args:?}"
+            );
+        }
     }
 }
 
@@ -213,7 +294,11 @@ async fn managed_codex_without_user_metadata_keeps_a_separate_dashboard_session(
         assert_eq!(key.len(), 36);
         assert_ne!(key, thread);
         assert_eq!(rows[1]["codex_session_id"], key);
-        assert_ne!(rows[2]["codex_session_id"], key);
+        let other = rows[2]["codex_session_id"]
+            .as_str()
+            .expect("second thread has a card");
+        assert_eq!(other.len(), 36);
+        assert_ne!(other, key);
         assert!(rows[..5].iter().all(|r| r["user_id"].is_null()));
         assert!(rows[3..].iter().all(|r| r["codex_session_id"].is_null()));
         assert_eq!(rows[5]["user_id"], "already-attributed");

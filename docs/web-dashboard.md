@@ -117,17 +117,19 @@ itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) 
   The denominator is the selected `/llmux/models` row, not an auto-compaction threshold.
   While the first main request is running, its protocol supplies the client label and icon,
   not a context measurement. Completed main turns take precedence over in-flight requests.
-  `/v1/responses` alone does not identify a Codex picker session. An injected picker reports its selected GPT window on
-  the activity row (`codex_context_window`), including lower local cache limits and explicit
+  `/v1/responses` alone does not identify a Codex picker session. When present, the validated
+  `codex_context_window` on the activity row takes precedence over the catalog, including on
+  replay after the catalog changes. It reflects local cache limits and supported
   [launcher overrides](models.md#codex-model-picker). A zero hint means the override could not
   be resolved and the meter is hidden. For example,
   500k of a 600k extended Astra picker row is 83% and triggers the warning. A raw SDK call
   to the same endpoint uses public `max_context`: 750k of the 1M row is 75%. Older history,
   custom catalogs and launches without the picker also use the public row when no hint is present.
   Managed Codex 0.177.4 sends `thread-id` without `metadata.user_id`. For these turns, llmux
-  derives a tenant-scoped `codex_session_id` from the thread UUID so the same card works
-  in flight, after completion and on replay. This is only a display key: no synthetic client
-  identity is billed or sent upstream. Cache keys never identify a conversation. Without
+  derives a tenant-scoped `codex_session_id` from the thread UUID. Dashboard cards and detail
+  links use `c-<uuid>` for these threads so a client-supplied session ID or label cannot join
+  them. In-flight rows, completed requests and history use the same display key. It is never
+  billed or sent upstream. Cache keys never identify a conversation. Without
   either session signal the request counts toward usage but has no conversation card.
   For example, 300k on Grok 4.7 is 60%, including its `-build` and `-build-fast` names.
   Unknown capacity or no measurement hides the percentage. Usage above the catalog window can

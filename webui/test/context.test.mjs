@@ -83,16 +83,42 @@ test('the client label follows the protocol but raw Responses uses the public ca
   assert.equal(alternate.context.window, 500000);
 });
 
+async function replay(t, ix, turn, kind = 'user') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmux-context-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'activity.jsonl');
+  fs.writeFileSync(file, JSON.stringify({ ...turn, ts_ms: turn.at_ms, kind }) + '\n');
+  await ix.loadHistory(file);
+}
+
+test('catalog replacement is atomic and drops old aliases only on success', () => {
+  const ix = new SessionIndex();
+  ix.setModels(catalog);
+  for (const bad of [undefined, {}, [catalog[0], { id: 'sol', aliases: 1 }], [{ id: 'sol', aliases: 'astra' }]]) {
+    ix.setModels(bad);
+    assert.equal(ix.contextWindow('sol'), 500000);
+    assert.equal(ix.contextWindow('astra'), 1000000);
+  }
+  ix.setModels([{ id: 'grok-4.7', max_context: 400000 }]);
+  assert.equal(ix.contextWindow('grok'), null);
+  assert.equal(ix.contextWindow('grok-4.7'), 400000);
+});
+
+test('a validated picker window survives replay before and after a catalog change', async t => {
+  const ix = new SessionIndex();
+  await replay(t, ix, row(1, 'gpt-6.3-astra', 300000, { endpoint: 'open_ai', codex_context_window: 600000 }));
+  for (const models of [[], catalog, [{ id: 'gpt-6.3-astra', max_context: 272000, codex_context_window: 400000 }]]) {
+    ix.setModels(models);
+    assert.equal(ix.card(ix.get('window')).context?.pct, 0.5);
+  }
+});
+
 test('only the measured picker turn carries its effective cached window, live and on replay', async t => {
   const ix = new SessionIndex();
   ix.setModels(catalog);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmux-picker-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const file = path.join(dir, 'activity.jsonl');
   const picker = row(1, 'gpt-6.3-astra', 500000, { endpoint: 'open_ai', group: 'codex',
     context_model: 'gpt-6.3-astra[1m]', codex_context_window: 600000 });
-  fs.writeFileSync(file, JSON.stringify({ ...picker, ts_ms: picker.at_ms, kind: 'user' }) + '\n');
-  await ix.loadHistory(file);
+  await replay(t, ix, picker);
   for (const c of [card(picker), ix.card(ix.get('window'))]) {
     assert.equal(c.context.pct, 500000 / 600000);
     assert.ok(c.flags.some(f => f.id === 'context'));
@@ -112,7 +138,9 @@ test('only managed base rows use an explicit Codex window above the base default
   assert.ok(!base(500000).flags.some(f => f.id === 'context'));
   assert.equal(base(undefined).context.window, 272000);
   assert.equal(base(500000, 'anthropic').context.window, 272000);
-  assert.equal(base(999999).context.window, 872000);
+  assert.equal(base(872000).context.window, 872000);
+  assert.equal(base('500000').context, null);
+  assert.equal(base(Number.MAX_SAFE_INTEGER + 1).context, null);
   assert.equal(base(0).context, null);
 });
 
@@ -122,26 +150,39 @@ test('managed Codex threads without user metadata get the same card live and in 
     codex_session_id: sid, context_model: 'gpt-6.3-astra[1m]', codex_context_window: 600000 });
   const live = new SessionIndex();
   live.ingest({ activity: { in_flight: [turn] } });
-  const running = live.card(live.sessions.get(sid));
+  const running = live.card(live.sessions.get(`c-${sid}`));
   assert.equal(running.inflight, 1);
   assert.equal(running.kind, 'Codex');
   assert.equal(running.context, null);
   live.ingest({ activity: { completed: [turn, { ...turn, id: 2, codex_session_id: undefined }] } });
   const history = new SessionIndex();
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmux-thread-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const file = path.join(dir, 'activity.jsonl');
-  fs.writeFileSync(file, JSON.stringify({ ...turn, ts_ms: turn.at_ms, kind: 'user' }) + '\n');
-  await history.loadHistory(file);
+  await replay(t, history, turn);
   for (const ix of [live, history]) {
     ix.setModels(catalog);
     assert.equal(ix.sessions.size, 1);
-    const c = ix.card(ix.sessions.get(sid));
+    const c = ix.card(ix.sessions.get(`c-${sid}`));
     assert.equal(c.requests, 1);
     assert.equal(c.context.pct, 500000 / 600000);
     assert.equal(c.kind, 'Codex');
     assert.ok(c.flags.some(f => f.id === 'context'));
   }
+});
+
+test('metadata and labels cannot join a managed thread, even when the IDs match', () => {
+  const ix = new SessionIndex();
+  ix.setModels(catalog);
+  const id = '12345678-1234-8678-9234-567812345678';
+  const managed = row(1, 'gpt-6.3-astra', 150000, { tenant: 'one', user_id: null, endpoint: 'open_ai',
+    codex_session_id: id, codex_context_window: 600000 });
+  const other = (i, sid) => row(i, 'grok', 300000, { tenant: 'two', user_id: JSON.stringify({ session_id: sid }) });
+  const ordinary = other(2, id), reserved = other(3, `c-${id}`);
+  ix.ingest({ activity: { completed: [managed, ordinary, reserved], in_flight: [ordinary, reserved] },
+    session_labels: { [reserved.user_id]: 'unrelated' } });
+  assert.equal(ix.sessions.size, 2);
+  const c = ix.card(ix.sessions.get(`c-${id}`));
+  assert.deepEqual([c.requests, c.inflight, c.label, c.context.pct, c.owner.tenant], [1, 0, '', 0.25, 'one']);
+  assert.equal(ix.card(ix.sessions.get(id)).context.pct, 0.6);
+  assert.equal(ix.hourly.get('two').get(0).n, 2);
 });
 
 test('in-flight labels apply before completion and never replace a measured main turn', () => {
@@ -177,11 +218,6 @@ test('missing data never invents a window or borrows a prior model’s capacity'
 test('history restores the selected variant independently of the canonical served id', async t => {
   const ix = new SessionIndex();
   ix.setModels(catalog);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmux-context-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const file = path.join(dir, 'activity.jsonl');
-  fs.writeFileSync(file, JSON.stringify({ ...row(1, 'gpt-6.3-astra', 150000), ts_ms: 1001,
-    kind: 'sdk', context_model: 'gpt-6.3-astra[1m]' }) + '\n');
-  await ix.loadHistory(file);
+  await replay(t, ix, row(1, 'gpt-6.3-astra', 150000, { context_model: 'gpt-6.3-astra[1m]' }), 'sdk');
   assert.equal(ix.card(ix.get('window')).context.pct, 0.15);
 });

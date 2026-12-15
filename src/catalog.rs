@@ -1150,6 +1150,16 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
     entries
 }
 
+/// Curated picker ids only. No user-supplied pin or cache text can enter
+/// the launcher header. The proxy validates the hint against the same rows.
+pub(crate) static PICKER_ROWS: std::sync::LazyLock<Vec<ModelEntry>> =
+    std::sync::LazyLock::new(|| {
+        catalog("", "", "")
+            .into_iter()
+            .filter(|r| r.max_context.is_some())
+            .collect()
+    });
+
 /// Session-only Codex provider header, used solely for dashboard estimates.
 pub(crate) const CODEX_WINDOWS_HEADER: &str = "x-llmux-codex-windows";
 
