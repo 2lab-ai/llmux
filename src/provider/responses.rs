@@ -12,7 +12,9 @@ use serde_json::{json, Value};
 
 use crate::proxy::sse::{SseTransform, StreamUsage};
 
+mod items;
 mod phases;
+use items::OutputItems;
 pub(crate) use phases::{LatePhases, PhaseSession};
 
 /// Request-side surface, re-exported so `provider::responses` stays the single
@@ -205,25 +207,6 @@ impl BlockKind {
     }
 }
 
-/// Old sequential streams can omit both IDs and indexes. Count items, not
-/// content blocks: one reasoning item can emit zero, one or several blocks.
-#[derive(Debug, Default)]
-struct LegacyItems {
-    kinds: Vec<BlockKind>,
-    active: Option<BlockKind>,
-}
-
-impl LegacyItems {
-    fn address(&mut self, event: &str, kind: Option<BlockKind>) -> Option<String> {
-        let kind = kind.or(self.active)?;
-        if event == "response.output_item.added" || self.active != Some(kind) {
-            self.kinds.push(kind);
-        }
-        self.active = (event != "response.output_item.done").then_some(kind);
-        Some(format!("legacy:{}", self.kinds.len() - 1))
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockState {
     Open,
@@ -256,18 +239,14 @@ fn tool_args_executable(args: &str) -> bool {
 /// a different one holds the single Anthropic wire slot, so interleaved
 /// streams never lose or merge content.
 ///
-/// Identity has TWO axes, because one item can carry several parts whose
-/// deltas interleave: the item (`item_id` / `item.id` / `output_index`) and
-/// the part within it (`content_index`, or `summary_index` for reasoning).
-/// `key` is the full part identity and routes deltas; `item` is the
-/// part-independent half and is what `response.output_item.done` finishes.
+/// Each item can carry several interleaved content or summary parts.
+/// `output_item.done` closes the item, not just its first part.
 #[derive(Debug)]
 struct AggBlock {
     kind: BlockKind,
-    /// Full part identity (`{item}#{part}`), including sequential legacy slots.
-    key: Option<String>,
-    /// Item identity without the part suffix, for item-level lifecycle events.
-    item: Option<String>,
+    item: usize,
+    /// `None` identifies the signed reasoning block, separate from summaries.
+    part: Option<u64>,
     phase: Option<String>,
     phase_ref: Option<ulid::Ulid>,
     /// A full snapshot may repeat, but no later event may revise it.
@@ -276,6 +255,8 @@ struct AggBlock {
     tool_id: String,
     tool_name: String,
     tool_args: String,
+    /// The announcement's prefix is already in `tool_args`; retain only its length.
+    announced_bytes: usize,
     /// Anthropic index of the wire block currently carrying this item.
     /// `None` while the item is buffered or already closed.
     wire_index: Option<usize>,
@@ -542,9 +523,7 @@ pub struct ResponsesSseConverter {
     phase_flavor: Option<ResponsesFlavor>,
     phase_session: Option<PhaseSession>,
     confirmed_tools_only: bool,
-    /// An event can address the same item by id, output index or both.
-    items: Vec<(Option<String>, Option<u64>)>,
-    legacy: LegacyItems,
+    items: OutputItems,
 }
 
 impl Default for ResponsesSseConverter {
@@ -585,8 +564,7 @@ impl ResponsesSseConverter {
             phase_flavor: None,
             phase_session: None,
             confirmed_tools_only: false,
-            items: Vec::new(),
-            legacy: LegacyItems::default(),
+            items: OutputItems::default(),
         }
     }
 
@@ -647,27 +625,18 @@ impl ResponsesSseConverter {
     /// replay is on, the item carries `encrypted_content`, and its block is not
     /// queued yet. Queued complete — the ciphertext is the whole payload — so it
     /// keeps the item's place among the blocks whatever arrives after it.
-    fn queue_reasoning(&mut self, out: &mut Vec<u8>, item_key: Option<&str>, item: Option<&Value>) {
+    fn queue_reasoning(&mut self, out: &mut Vec<u8>, id: usize, item: &Value) {
         let Some(flavor) = self.reasoning_flavor else {
             return;
         };
-        let Some(encrypted) = item
-            .filter(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
-            .and_then(|item| item.get("encrypted_content"))
-            .and_then(Value::as_str)
-            .filter(|encrypted| !encrypted.is_empty())
-        else {
+        let Some(encrypted) = item["encrypted_content"].as_str().filter(|s| !s.is_empty()) else {
             return;
         };
-        let key = item_key.map(|item| format!("{item}#signature"));
-        if key
-            .as_deref()
-            .is_some_and(|key| self.position_of(key, BlockKind::Thinking).is_some())
-        {
+        if self.position_of(id, None).is_some() {
             return;
         }
         self.ensure_started(out);
-        let pos = self.push_block(key, item_key.map(str::to_string), BlockKind::Thinking);
+        let pos = self.push_block(id, None, BlockKind::Thinking);
         self.blocks[pos].signature =
             super::responses_request::reasoning_signature(flavor, encrypted);
         self.blocks[pos].state = BlockState::Done;
@@ -716,47 +685,6 @@ impl ResponsesSseConverter {
         );
     }
 
-    /// Intern both addresses, since the deltas and snapshots need not supply
-    /// the same subset. Never guess between two previously distinct items.
-    fn item_key(
-        &mut self,
-        id: Option<&Value>,
-        index: Option<u64>,
-    ) -> Result<Option<String>, &'static str> {
-        let id = id
-            .map(|v| {
-                v.as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or("invalid item id")
-            })
-            .transpose()?;
-        if id.is_none() && index.is_none() {
-            return Ok(None); // legacy: single active item
-        }
-        let mut matching = self
-            .items
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, (known, idx))| {
-                (id.is_some() && known.as_deref() == id) || (index.is_some() && *idx == index)
-            });
-        let Some((pos, (known, idx))) = matching.next() else {
-            self.items.push((id.map(str::to_owned), index));
-            return Ok(Some((self.items.len() - 1).to_string()));
-        };
-        if matching.next().is_some()
-            || known.as_deref().zip(id).is_some_and(|(a, b)| a != b)
-            || idx.zip(index).is_some_and(|(a, b)| a != b)
-        {
-            return Err("conflicting output item identity");
-        }
-        if known.is_none() {
-            *known = id.map(str::to_owned);
-        }
-        *idx = idx.or(index);
-        Ok(Some(pos.to_string()))
-    }
-
     /// Index of the content PART within its item: `content_index` for message
     /// content, `summary_index` for reasoning summaries (the analogue). Events
     /// that address the item as a whole — `output_item.added/done` — carry
@@ -769,22 +697,21 @@ impl ResponsesSseConverter {
             .unwrap_or(0)
     }
 
-    fn position_of(&self, key: &str, kind: BlockKind) -> Option<usize> {
+    fn position_of(&self, item: usize, part: Option<u64>) -> Option<usize> {
         self.blocks
             .iter()
-            .position(|b| b.key.as_deref() == Some(key) && b.kind == kind)
+            .position(|b| b.item == item && b.part == part)
     }
 
-    fn push_block(&mut self, key: Option<String>, item: Option<String>, kind: BlockKind) -> usize {
-        let phase = item.as_ref().and_then(|id| {
-            self.blocks
-                .iter()
-                .find(|b| b.item.as_ref() == Some(id))
-                .and_then(|b| b.phase.clone())
-        });
+    fn push_block(&mut self, item: usize, part: Option<u64>, kind: BlockKind) -> usize {
+        let phase = self
+            .blocks
+            .iter()
+            .find(|b| b.item == item)
+            .and_then(|b| b.phase.clone());
         self.blocks.push(AggBlock {
             kind,
-            key,
+            part,
             item,
             phase,
             phase_ref: None,
@@ -793,6 +720,7 @@ impl ResponsesSseConverter {
             tool_id: String::new(),
             tool_name: String::new(),
             tool_args: String::new(),
+            announced_bytes: 0,
             wire_index: None,
             wired: false,
             emitted: 0,
@@ -803,26 +731,14 @@ impl ResponsesSseConverter {
         self.blocks.len() - 1
     }
 
-    /// The block accumulating a DELTA for part `key`. Without identity, reuse
-    /// the block on the wire when its kind matches (legacy behavior) and
-    /// otherwise start a new one.
-    fn route(&mut self, key: Option<&str>, item: Option<&str>, kind: BlockKind) -> usize {
-        if let Some(key) = key {
-            return match self.position_of(key, kind) {
-                Some(pos) => pos,
-                None => self.push_block(Some(key.to_string()), item.map(str::to_string), kind),
-            };
-        }
-        if let Some(open) = self.open_pos {
-            if self.blocks[open].kind == kind {
-                return open;
-            }
-        }
-        self.push_block(None, None, kind)
+    fn route(&mut self, item: usize, part: u64, kind: BlockKind) -> usize {
+        self.position_of(item, Some(part))
+            .unwrap_or_else(|| self.push_block(item, Some(part), kind))
     }
 
     fn tool_item(&mut self, pos: usize, item: &Value, added: bool) -> Result<(), &'static str> {
-        if self.blocks[pos].tool_id.is_empty() {
+        let initial = self.blocks[pos].tool_id.is_empty();
+        if initial {
             let (Some(call), Some(name)) = (item["call_id"].as_str(), item["name"].as_str()) else {
                 return Err("missing tool identity");
             };
@@ -838,8 +754,21 @@ impl ResponsesSseConverter {
         }
         let block = &mut self.blocks[pos];
         block.check_tool(item)?;
+        if added && !initial {
+            // Repeated announcements are not deltas, even after more bytes
+            // have arrived. Only the original prefix may be repeated.
+            if let Some(args) = item.get("arguments") {
+                if args.as_str() != block.tool_args.get(..block.announced_bytes) {
+                    return Err("conflicting tool announcement");
+                }
+            }
+            return Ok(());
+        }
         if let Some(args) = item.get("arguments") {
             block.append(args, !added)?;
+        }
+        if added {
+            block.announced_bytes = block.tool_args.len();
         }
         // An empty announcement is a placeholder, not a completed no-arg
         // call. Leave it open for the last snapshot or the cap marker.
@@ -871,37 +800,25 @@ impl ResponsesSseConverter {
         &mut self,
         out: &mut Vec<u8>,
         item: &Value,
-        id: Option<&str>,
+        id: usize,
         added: bool,
     ) -> Result<(), &'static str> {
-        let key = id.map(|id| format!("{id}#0"));
-        let existing = match key.as_deref() {
-            Some(k) => self.blocks.iter().position(|b| b.key.as_deref() == Some(k)),
-            None if !added => self.open_pos,
-            None => None,
-        };
+        let existing = self.position_of(id, Some(0));
         let kind = match BlockKind::from_item(item) {
             Some(BlockKind::Thinking) => {
-                if !added || id.is_some() {
-                    self.queue_reasoning(out, id, Some(item));
-                }
+                self.queue_reasoning(out, id, item);
                 BlockKind::Thinking
             }
             Some(kind) => kind,
-            None if item["type"].is_string() => return Ok(()),
-            None if !added && item.is_object() => existing
-                .map(|p| self.blocks[p].kind)
-                .ok_or("unknown output item")?,
-            None => return Err("missing output item type"),
+            None if item["type"].is_string() && self.items.kind(id).is_none() => return Ok(()),
+            None if !added && item.is_object() && item.get("type").is_none() => {
+                self.items.kind(id).ok_or("unknown output item")?
+            }
+            None => return Err("missing or conflicting output item type"),
         };
-        if existing.is_some_and(|p| self.blocks[p].kind != kind) {
-            return Err("conflicting output item type");
-        }
-        let mut first = existing;
         if kind != BlockKind::Thinking {
             self.ensure_started(out);
-            let pos =
-                *first.get_or_insert_with(|| self.push_block(key, id.map(str::to_owned), kind));
+            let pos = existing.unwrap_or_else(|| self.push_block(id, Some(0), kind));
             if kind == BlockKind::ToolUse {
                 self.tool_item(pos, item, added)?;
             } else {
@@ -914,16 +831,15 @@ impl ResponsesSseConverter {
         }
         if !added {
             if kind != BlockKind::ToolUse {
-                for (pos, block) in self.blocks.iter_mut().enumerate() {
-                    if Some(pos) == first || (id.is_some() && block.item.as_deref() == id) {
-                        block.state = BlockState::Done;
-                    }
+                for block in self.blocks.iter_mut().filter(|b| b.item == id) {
+                    block.state = BlockState::Done;
                 }
             }
-            if self
-                .open_pos
-                .is_some_and(|pos| self.blocks[pos].state == BlockState::Done)
-            {
+            if self.open_pos.is_some_and(|pos| {
+                let block = &self.blocks[pos];
+                block.state == BlockState::Done
+                    && (block.kind != BlockKind::ToolUse || !self.items.has_pending())
+            }) {
                 self.close_wire(out);
             }
             self.flush_pending(out);
@@ -935,27 +851,21 @@ impl ResponsesSseConverter {
         &mut self,
         first: usize,
         item: &Value,
-        id: Option<&str>,
+        id: usize,
         added: bool,
     ) -> Result<(), &'static str> {
         if let (Some(flavor), Some(phase)) = (self.phase_flavor, item["phase"].as_str()) {
             if super::responses_request::known_phase(phase) {
                 let phase = format!("{}:{phase}", flavor.label());
-                for (pos, block) in self.blocks.iter_mut().enumerate() {
-                    if pos == first
-                        || (id.is_some()
-                            && block.item.as_deref() == id
-                            && block.kind == BlockKind::Text)
+                for block in self.blocks.iter_mut().filter(|b| b.item == id) {
+                    if block
+                        .phase
+                        .as_ref()
+                        .is_some_and(|previous| previous != &phase)
                     {
-                        if block
-                            .phase
-                            .as_ref()
-                            .is_some_and(|previous| previous != &phase)
-                        {
-                            return Err("conflicting message phase");
-                        }
-                        block.phase = Some(phase.clone());
+                        return Err("conflicting message phase");
                     }
+                    block.phase = Some(phase.clone());
                 }
             }
         }
@@ -968,8 +878,7 @@ impl ResponsesSseConverter {
                 let pos = if i == 0 {
                     first
                 } else {
-                    let key = id.map(|id| format!("{id}#{i}"));
-                    self.route(key.as_deref(), id, BlockKind::Text)
+                    self.route(id, i as u64, BlockKind::Text)
                 };
                 self.blocks[pos].append(&part["text"], !added)?;
             }
@@ -998,37 +907,24 @@ impl ResponsesSseConverter {
         Ok(())
     }
 
-    /// Item addresses and call IDs are independent evidence. A match on one
-    /// must not conceal a conflicting match on the other, even on a cap.
+    /// The common address resolver has already verified the aliases. An
+    /// untyped cap still has to validate the name and status of a known tool.
     fn capped_tool_position(
         &self,
         item: &Value,
-        key: Option<&str>,
+        key: usize,
     ) -> Result<Option<usize>, &'static str> {
-        let addressed = self.blocks.iter().position(|b| b.item.as_deref() == key);
-        let named = item["call_id"].as_str().and_then(|call| {
-            self.blocks
-                .iter()
-                .position(|b| b.kind == BlockKind::ToolUse && b.tool_id == call)
-        });
-        if addressed.zip(named).is_some_and(|(a, b)| a != b) {
-            return Err("conflicting tool identity");
-        }
-        let Some(pos) = addressed.or(named) else {
-            return Ok(None);
-        };
-        let block = &self.blocks[pos];
-        if block.kind != BlockKind::ToolUse {
-            if item["type"] == "function_call" || named.is_some() {
-                return Err("conflicting output item type");
-            }
+        if self.items.kind(key) != Some(BlockKind::ToolUse) {
             return Ok(None);
         }
         if item.get("type").is_some_and(|ty| ty != "function_call") {
             return Err("conflicting output item type");
         }
-        block.check_tool(item)?;
-        Ok(Some(pos))
+        let pos = self.position_of(key, Some(0));
+        if let Some(pos) = pos {
+            self.blocks[pos].check_tool(item)?;
+        }
+        Ok(pos)
     }
 
     fn reconcile_output(
@@ -1041,25 +937,11 @@ impl ResponsesSseConverter {
             return Ok(());
         };
         let output = items.as_array().ok_or("invalid response output")?;
-        let mut legacy = 0;
-        let anonymous = self.items.is_empty();
         for (i, item) in output.iter().enumerate() {
-            // Terminal-only items (e.g. a hidden reasoning item before a text
-            // delta) must not advance the cursor over live anonymous items.
-            let key = if anonymous
-                && self
-                    .legacy
-                    .kinds
-                    .get(legacy)
-                    .is_some_and(|&kind| Some(kind) == BlockKind::from_item(item))
-            {
-                legacy += 1;
-                Some(format!("legacy:{}", legacy - 1))
-            } else {
-                self.item_key(item.get("id"), Some(i as u64))?
-            };
+            let key = self.items.terminal(item, i)?;
+            self.items.resolve_snapshots(key, &mut self.blocks)?;
             let capped_call = if capped {
-                let pos = self.capped_tool_position(item, key.as_deref())?;
+                let pos = self.capped_tool_position(item, key)?;
                 let is_call = pos.is_some() || item["type"] == "function_call";
                 if is_call && item["status"] != "completed" {
                     // A sparse snapshot can confirm neither type nor status by
@@ -1078,7 +960,7 @@ impl ResponsesSseConverter {
             } else {
                 false
             };
-            self.output_item(out, item, key.as_deref(), false)?;
+            self.output_item(out, item, key, false)?;
             // A completed item in a capped batch still owes a valid object.
             // Treating it as interrupted would release earlier recovered calls
             // even though the batch violated the completion contract.
@@ -1113,57 +995,27 @@ impl ResponsesSseConverter {
             | "response.reasoning_summary_text.done" => Some(BlockKind::Thinking),
             _ => return Ok(()),
         };
-        let item = &value["item"];
-        let index = value
-            .get("output_index")
-            .map(|i| i.as_u64().ok_or("invalid output index"))
-            .transpose()?;
-        if value
-            .get("item_id")
-            .zip(item.get("id"))
-            .is_some_and(|(a, b)| a != b)
+        let part = Self::part_index(value);
+        if ty == "response.function_call_arguments.done"
+            && part == 0
+            && self.items.defer_snapshot(value, &self.blocks)?
         {
-            return Err("conflicting output item identity");
+            return Ok(());
         }
-        let mut item_id = self.item_key(value.get("item_id").or_else(|| item.get("id")), index)?;
-        if kind == Some(BlockKind::ToolUse) && item_id.is_none() {
-            // Unaddressed argument data belongs to a call only when the
-            // upstream identity is unique. The wire slot is a presentation
-            // detail, and may be occupied by an unrelated parallel call.
-            let mut candidates = self.blocks.iter().filter(|b| {
-                b.kind == BlockKind::ToolUse
-                    && match value.get("call_id") {
-                        Some(call) => call == &b.tool_id,
-                        None => b.state == BlockState::Open,
-                    }
-            });
-            let block = candidates.next().ok_or("arguments for unknown tool")?;
-            if candidates.next().is_some() {
-                return Err("ambiguous tool arguments");
-            }
-            item_id.clone_from(&block.item);
-        }
-        if item_id.is_none() && self.items.is_empty() {
-            item_id = self
-                .legacy
-                .address(ty, kind.or_else(|| BlockKind::from_item(item)));
-        }
-        let id = item_id.as_deref();
+        let id = self.items.event(&self.blocks, ty, value, kind)?;
+        self.items.resolve_snapshots(id, &mut self.blocks)?;
         let Some(kind) = kind else {
-            return self.output_item(out, item, id, ty.ends_with(".added"));
+            return self.output_item(out, &value["item"], id, ty.ends_with(".added"));
         };
-        let key = id.map(|id| format!("{id}#{}", Self::part_index(value)));
         let pos = if kind == BlockKind::ToolUse {
-            let pos = match key.as_deref() {
-                Some(key) => self.position_of(key, kind),
-                None => self.open_pos.filter(|&p| self.blocks[p].kind == kind),
-            }
-            .ok_or("arguments for unknown tool")?;
+            let pos = self
+                .position_of(id, Some(part))
+                .ok_or("arguments for unknown tool")?;
             self.blocks[pos].check_tool(value)?;
             pos
         } else {
             self.ensure_started(out);
-            self.route(key.as_deref(), id, kind)
+            self.route(id, part, kind)
         };
         let full = ty.ends_with(".done");
         let payload = if !full {
@@ -1176,7 +1028,7 @@ impl ResponsesSseConverter {
             &value["text"]
         };
         self.blocks[pos].append(payload, full)?;
-        if ty.ends_with("_part.done") && id.is_some() {
+        if ty.ends_with("_part.done") {
             self.blocks[pos].state = BlockState::Done;
             if self.open_pos == Some(pos) {
                 self.close_wire(out);
@@ -1292,13 +1144,14 @@ impl ResponsesSseConverter {
     // an unresolved start so parallel calls and assistant text stay in order.
     fn awaiting_confirmation(&self, pos: usize) -> bool {
         let hold_text = self.phase_flavor.is_some() && self.phase_session.is_none();
-        (hold_text || self.confirmed_tools_only)
+        let unlinked = self.items.has_pending();
+        (hold_text || self.confirmed_tools_only || unlinked)
             && self.blocks[..=pos].iter().rev().any(|b| {
                 !b.wired
                     && match b.kind {
                         BlockKind::Text => hold_text && b.phase.is_none(),
                         BlockKind::ToolUse => {
-                            self.confirmed_tools_only && b.state != BlockState::Done
+                            unlinked || (self.confirmed_tools_only && b.state != BlockState::Done)
                         }
                         BlockKind::Thinking => false,
                     }
@@ -1500,6 +1353,10 @@ impl ResponsesSseConverter {
     /// ever disagreeing.
     fn complete(&mut self, out: &mut Vec<u8>, forced_stop: Option<&str>) {
         if self.finished {
+            return;
+        }
+        if self.items.has_pending() {
+            self.fail(out, "unlinked tool arguments");
             return;
         }
         self.ensure_started(out);
@@ -2878,6 +2735,70 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_snapshots_skip_ignored_or_omitted_items_without_repeating_text() {
+        for kind in ["web_search_call", "reasoning"] {
+            for present in [false, true] {
+                for mut end in [
+                    json!({"type":"response.completed","response":{}}),
+                    incomplete_event(Some("max_output_tokens")),
+                ] {
+                    let preceding = json!({"type":kind});
+                    let mut output = Vec::new();
+                    if present {
+                        output.push(preceding.clone());
+                    }
+                    output.push(json!({"type":"message","id":"m","content":[{"type":"output_text","text":"hello"}]}));
+                    end["response"]["output"] = json!(output);
+                    let (c, events) = run(&[
+                        json!({"type":"response.output_item.added","item":preceding}),
+                        json!({"type":"response.output_item.done","item":preceding}),
+                        json!({"type":"response.output_text.delta","delta":"hel"}),
+                        end,
+                    ]);
+                    assert_eq!(c.error_message(), None);
+                    assert_eq!(streamed_text(&events), "hello");
+                    assert_eq!(
+                        c.into_message_json().unwrap()["content"],
+                        json!([{"type":"text","text":"hello"}])
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn anonymous_text_ignores_a_null_call_id_but_tool_ids_still_require_strings() {
+        let (c, events) = run(&[
+            json!({"type":"response.output_item.added","item":{"type":"message","call_id":null}}),
+            json!({"type":"response.output_text.delta","delta":"hel","call_id":null}),
+            json!({"type":"response.output_item.done","item":{"type":"web_search_call"}}),
+            json!({"type":"response.completed","response":{"output":[{"type":"message","call_id":null,
+                       "content":[{"type":"output_text","text":"hello"}]}]}}),
+        ]);
+        assert_eq!(c.error_message(), None);
+        assert_eq!(streamed_text(&events), "hello");
+        assert_eq!(
+            c.into_message_json().unwrap()["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let f = two_tool_calls();
+        let (c, events) = run_with(
+            ResponsesSseConverter::new().with_client_delivery(true, None),
+            &[
+                f[1].clone(),
+                json!({"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":null,"arguments":"{}","status":"completed"}}),
+                f[7].clone(),
+            ],
+        );
+        assert_eq!(types(&events).last(), Some(&"error"));
+        assert!(streamed_tool_calls(&events).is_empty());
+        assert!(c.into_message_json().is_none());
+    }
+
+    #[test]
     fn terminal_anonymous_items_do_not_count_emitted_blocks() {
         let reasoning = json!({"type":"reasoning","summary":[]});
         let call = json!({"type":"function_call","call_id":"c","name":"Read"});
@@ -3074,6 +2995,246 @@ mod tests {
         ]);
         assert!(serde_json::from_str::<Value>(&partial_json(&events, 0)).is_err());
         assert!(aggregate_tool_calls(&c.into_message_json().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn sparse_tool_unlinked_snapshot_needs_a_later_address_bridge() {
+        let f = two_tool_calls();
+        for by_index in [false, true] {
+            let mut start = f[1].clone();
+            let mut args =
+                json!({"type":"response.function_call_arguments.done", "arguments":f[2]["delta"]});
+            if by_index {
+                start.as_object_mut().unwrap().remove("output_index");
+                args["output_index"] = json!(0);
+            } else {
+                start["item"].as_object_mut().unwrap().remove("id");
+                args["item_id"] = json!("fc_1");
+            }
+            for at_terminal in [true, false] {
+                let mut frames = vec![start.clone(), args.clone(), args.clone()];
+                let done =
+                    json!({"type":"function_call","id":"fc_1","call_id":"c1","status":"completed"});
+                if at_terminal {
+                    frames.push(json!({"type":"response.completed","response":{"output":[done]}}));
+                } else {
+                    frames.push(
+                        json!({"type":"response.output_item.done","output_index":0,"item":done}),
+                    );
+                    frames.push(f[7].clone());
+                }
+                let (c, events) = run_with(
+                    ResponsesSseConverter::new().with_client_delivery(true, None),
+                    &frames,
+                );
+                assert_eq!(c.error_message(), None);
+                assert_eq!(partial_json(&events, 0), f[2]["delta"]);
+                assert_eq!(
+                    aggregate_tool_calls(&c.into_message_json().unwrap()),
+                    [("c1".into(), json!({"command":"ls"}))]
+                );
+            }
+            for change in ["arguments", "name", "address"] {
+                let mut bad = args.clone();
+                match change {
+                    "arguments" => bad["arguments"] = json!("{}"),
+                    "name" => bad["name"] = json!("Read"),
+                    _ if by_index => bad["output_index"] = json!(1),
+                    _ => bad["item_id"] = json!("wrong"),
+                }
+                let mut close = f[3].clone();
+                close["item"]["status"] = json!("completed");
+                let (c, events) = run_with(
+                    ResponsesSseConverter::new().with_client_delivery(true, None),
+                    &[start.clone(), bad, close, f[7].clone()],
+                );
+                assert!(streamed_tool_calls(&events).is_empty());
+                assert_eq!(types(&events).last(), Some(&"error"));
+                assert!(c.into_message_json().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_tool_repeated_announcement_is_not_an_argument_delta() {
+        let f = two_tool_calls();
+        for prefix in ["", "{\"command\":", f[2]["delta"].as_str().unwrap()] {
+            let mut open = f[1].clone();
+            open["item"]["arguments"] = json!(prefix);
+            let mut delta = f[2].clone();
+            delta["delta"] = json!(&f[2]["delta"].as_str().unwrap()[prefix.len()..]);
+            let (c, events) = run(&[
+                open.clone(),
+                delta.clone(),
+                open.clone(),
+                f[3].clone(),
+                f[7].clone(),
+            ]);
+            assert_eq!(c.error_message(), None);
+            assert_eq!(partial_json(&events, 0), f[2]["delta"]);
+            assert_eq!(streamed_tool_calls(&events).len(), 1);
+            let mut changed = open.clone();
+            changed["item"]["arguments"] = json!("{");
+            let (c, _) = run(&[open, delta, changed, f[7].clone()]);
+            assert!(c.into_message_json().is_none());
+        }
+    }
+
+    #[test]
+    fn sparse_tool_terminal_with_two_anonymous_owners_cannot_guess_by_position() {
+        let f = two_tool_calls();
+        let opens = ["c1", "c2"].map(|call| json!({"type":"response.output_item.added", "item":{"type":"function_call","name":"Read","call_id":call}}));
+        for mut end in [f[7].clone(), incomplete_event(Some("max_output_tokens"))] {
+            end["response"]["output"] = json!([
+                {"type":"function_call","status":"completed","arguments":r#"{"file_path":"b"}"#},
+                {"type":"function_call","status":"completed","arguments":r#"{"file_path":"a"}"#},
+            ]);
+            let (c, events) = run_with(
+                ResponsesSseConverter::new().with_client_delivery(true, None),
+                &[opens[0].clone(), opens[1].clone(), end],
+            );
+            assert!(streamed_tool_calls(&events).is_empty());
+            assert_eq!(types(&events).last(), Some(&"error"));
+            assert!(c.into_message_json().is_none());
+        }
+    }
+
+    #[test]
+    fn sparse_tool_parallel_closes_use_call_ids_even_before_delivery() {
+        let f = two_tool_calls();
+        let mut frames = vec![f[1].clone(), f[4].clone()];
+        for (call, args) in [("c2", &f[5]["delta"]), ("c1", &f[2]["delta"])] {
+            frames.push(json!({"type":"response.function_call_arguments.done",
+                "call_id":call,"arguments":args}));
+            frames.push(json!({"type":"response.output_item.done","item":{
+                "type":"function_call","call_id":call,"status":"completed"}}));
+        }
+        frames.push(f[7].clone());
+        for hold in [true, false] {
+            let (c, events) = run_with(
+                ResponsesSseConverter::new().with_client_delivery(hold, None),
+                &frames,
+            );
+            assert_eq!(c.error_message(), None);
+            assert_eq!(
+                streamed_tool_calls(&events),
+                [("c1".into(), "Bash".into()), ("c2".into(), "Read".into())]
+            );
+            assert_eq!(partial_json(&events, 0), f[2]["delta"]);
+            assert_eq!(partial_json(&events, 1), f[5]["delta"]);
+            assert_eq!(
+                aggregate_tool_calls(&c.into_message_json().unwrap()),
+                [
+                    ("c1".into(), json!({"command":"ls"})),
+                    ("c2".into(), json!({"path":"/a"})),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_tool_call_binds_late_addresses_on_arguments_or_terminal() {
+        let f = two_tool_calls();
+        for (open, args, close) in [
+            (
+                json!({"item":f[1]["item"]}),
+                json!({"output_index":0,"call_id":"c1"}),
+                json!({"output_index":0,"item":{"status":"completed"}}),
+            ),
+            (
+                json!({"output_index":0,"item":{"type":"function_call","name":"Bash","call_id":"c1"}}),
+                json!({"call_id":"c1","item_id":"fc_1"}),
+                json!({"item":{"id":"fc_1","status":"completed"}}),
+            ),
+            (
+                json!({"item":f[1]["item"]}),
+                json!({"item_id":"fc_1"}),
+                Value::Null,
+            ),
+        ] {
+            for mut terminal in [f[7].clone(), incomplete_event(Some("max_output_tokens"))] {
+                let mut frames = vec![open.clone(), args.clone()];
+                frames[0]["type"] = json!("response.output_item.added");
+                frames[1]["type"] = json!("response.function_call_arguments.done");
+                frames[1]["arguments"] = f[2]["delta"].clone();
+                if !close.is_null() {
+                    let mut done = close.clone();
+                    done["type"] = json!("response.output_item.done");
+                    frames.push(done);
+                }
+                terminal["response"]["output"] = json!([{"call_id":"c1","status":"completed"}]);
+                frames.push(terminal);
+                let (c, events) = run_with(
+                    ResponsesSseConverter::new().with_client_delivery(true, None),
+                    &frames,
+                );
+                assert_eq!(c.error_message(), None, "{frames:?}");
+                assert_eq!(streamed_tool_calls(&events), [("c1".into(), "Bash".into())]);
+                assert_eq!(partial_json(&events, 0), f[2]["delta"]);
+                assert_eq!(
+                    aggregate_tool_calls(&c.into_message_json().unwrap()),
+                    [("c1".into(), json!({"command":"ls"}))]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_tool_legacy_terminal_validates_every_id_before_releasing_calls() {
+        let f = two_tool_calls();
+        for terminal in [f[7].clone(), incomplete_event(Some("max_output_tokens"))] {
+            for second_id in [json!("fc_2"), json!("fc_1"), json!(""), Value::Null] {
+                let mut terminal = terminal.clone();
+                terminal["response"]["output"] = json!([
+                    {"type":"function_call","id":"fc_1","call_id":"c1","status":"completed","arguments":f[2]["delta"]},
+                    {"type":"function_call","id":second_id,"call_id":"c2","status":"completed","arguments":f[5]["delta"]},
+                ]);
+                let (c, events) = run_with(
+                    ResponsesSseConverter::new().with_client_delivery(true, None),
+                    &[
+                        json!({"type":"response.output_item.added","item":{"type":"function_call","name":"Bash","call_id":"c1"}}),
+                        json!({"type":"response.output_item.added","item":{"type":"function_call","name":"Read","call_id":"c2"}}),
+                        terminal,
+                    ],
+                );
+                assert_eq!(c.usage().output_tokens, 302);
+                if second_id == "fc_2" {
+                    assert_eq!(partial_json(&events, 0), f[2]["delta"]);
+                    assert_eq!(partial_json(&events, 1), f[5]["delta"]);
+                    assert_eq!(
+                        aggregate_tool_calls(&c.into_message_json().unwrap()).len(),
+                        2
+                    );
+                } else {
+                    assert!(streamed_tool_calls(&events).is_empty());
+                    assert_eq!(types(&events).last(), Some(&"error"));
+                    assert!(c.into_message_json().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_tool_conflicting_and_ambiguous_completions_never_claim_the_wire() {
+        let f = two_tool_calls();
+        for bad in [
+            json!({"type":"response.output_item.done","item":{"type":"function_call","status":"completed","arguments":"{}"}}),
+            json!({"type":"response.output_item.done","item":{"id":"fc_1","call_id":"c2","status":"completed","arguments":"{}"}}),
+            json!({"type":"response.output_item.done","call_id":"c1","item":{"id":"fc_2","call_id":"c2","status":"completed","arguments":"{}"}}),
+            json!({"type":"response.function_call_arguments.done","call_id":"c1","output_index":1,"arguments":"{}"}),
+            json!({"type":"response.function_call_arguments.done","call_id":"c1","item_id":"changed","arguments":"{}"}),
+        ] {
+            for hold in [true, false] {
+                let (c, events) = run_with(
+                    ResponsesSseConverter::new().with_client_delivery(hold, None),
+                    &[f[1].clone(), f[4].clone(), bad.clone()],
+                );
+                assert_eq!(types(&events).last(), Some(&"error"), "{bad}");
+                assert!(!types(&events).contains(&"content_block_stop"));
+                assert!(partial_json(&events, 0).is_empty());
+                assert!(c.into_message_json().is_none());
+            }
+        }
     }
 
     #[test]

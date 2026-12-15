@@ -367,10 +367,15 @@ tool stays a tool. It does not turn every response into a schema-constrained ans
 The stream translator ignores empty heartbeat frames. It accepts arguments and
 text in deltas or final snapshots. A confirmed empty argument string becomes an
 explicit `{}` in Messages; an empty announcement alone is not confirmation.
-A matching snapshot contributes just the missing suffix. Conflicting identities
-and ambiguous argument frames fail rather than assigning bytes to the active
-call. Older sequential streams match items independently of how many blocks
-they produced. A malformed terminal batch releases none of its recovered calls.
+A matching snapshot contributes just the missing suffix. A known `call_id`
+can complete a call or bind a missing item ID or output index, even before
+Claude Code sees the call. All supplied identifiers must agree. Ambiguous
+arguments or completions fail rather than picking the active call. Repeated
+announcements do not append arguments twice. A final argument snapshot with
+only a previously unknown index or ID can wait for an explicit link to an
+announced call; a missing link fails the turn. Older sequential streams match
+text by item kind, skipping hidden or unsupported output. Duplicate IDs in
+the final array invalidate the batch before any recovered call is released.
 A later usage record still counts once after a conversion error.
 
 **Claude Code runs its own tools.** For `claude-cli/` Messages requests,

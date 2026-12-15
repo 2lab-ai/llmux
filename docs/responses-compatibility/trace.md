@@ -329,24 +329,26 @@ message item), so keying on the item alone still scrambles them into one block a
 `A1B1A2B2`. A block is therefore one (item, part) pair.
 
 ```
-event                                  → item_key(event)
-  item_id or item.id / output_index    → intern both addresses in a shared slot
-  no addresses on a sequential stream  → LegacyItems::address counts items, not blocks
-  terminal output                      → align legacy slots by compatible item kind
+event                                  → OutputItems::event → bind
+  item_id or item.id / output_index    → one stable slot; aliases may arrive later
+  call_id on a function or arguments   → same slot even without item ID or index
+  done with only the missing address   → defer_snapshot until a later alias links it
+  any two addresses disagree           → protocol error, including on a cap
+  unaddressed tool data                → only the unique open tool, never the wire slot
+  sequential content with no addresses → active item of the same kind
+  terminal output                      → validate each final ID and array index;
+                                          skip omitted or ignored kinds when aligning text
 
-event                                  → part_index(event)                (new)
-  content_index                        → that                (message content)
-  else summary_index                   → that                (reasoning summaries)
-  else                                 → 0   (item-level events address part 0,
-                                              the part every item starts with)
+event                                  → part_index(event)
+  content_index                        → message content part
+  else summary_index                   → reasoning summary part
+  else                                 → 0 (first part)
+  signed reasoning                     → separate part with no numeric index
 
-part_key(event) = "{item_key}#{part_index}"   — None when item_key is None
-
-part_key → route(key, item, kind)      → position in self.blocks          (new)
-  existing block with same key+kind    → that block          (NEVER "the last block")
-  key present, no match                → push a new block, key + item recorded
-  key absent, active block same kind   → the active block    (legacy behavior)
-  key absent, otherwise                → push a new block
+(item, part)                           → position_of → position in self.blocks
+  existing part                        → reuse that block
+  new content or summary part          → route → push_block
+  argument for an unknown tool         → protocol error
 
 response.output_text.delta             → blocks[pos].text     += delta
 response.reasoning_summary_text.delta  → blocks[pos].text     += delta
@@ -356,9 +358,9 @@ response.function_call_arguments.delta → blocks[pos].tool_args += delta
   then                                 → pump(pos)
 ```
 
-Accumulation and wire emission are now **two separate concerns**. `AggBlock` gains
-`key` (part identity), `item` (the part-independent half, for item-level lifecycle
-events), `wire_index: Option<usize>` (the Anthropic index while the block is open) and
+Accumulation and wire emission are **two separate concerns**. `AggBlock` stores
+`item` (the upstream slot), `part` (the content or summary part within that slot),
+`wire_index: Option<usize>` (the Anthropic index while the block is open) and
 `emitted: usize` (bytes already sent as deltas). `pump(pos)` emits the
 un-emitted tail of block `pos` — but only when `pos` is the block currently open on
 the wire, because Anthropic SSE allows exactly one open content block at a time.
@@ -416,23 +418,27 @@ reach the wire, so indexes stay dense and monotonic. `saw_tool_use` is unchanged
 item announcement creates its part-0 block, so a delta for `content_index: 0` reuses
 it and no duplicate empty block is produced.
 
-**5. Error paths** — a `function_call_arguments.delta` whose key matches no known
-tool item (arguments for an item never `added`) is dropped with a `debug!`: inventing
-a `tool_use` with an empty id/name would be worse than losing it. Legacy keyless
-argument deltas keep today's behavior (applied only when a tool block is active).
-Unparseable/non-object accumulated arguments then meet the §3b rule at terminal time.
+**5. Error paths** — an unknown argument delta fails the turn. A full
+`function_call_arguments.done` with just the missing ID or index can wait for
+an explicit bridge to an already announced call. While it waits, no new tool
+can finish on the wire. A missing, contradictory or ambiguous link is a
+protocol error. A repeated announcement must match the original prefix.
+Unaddressed tool data requires a single open call. If two supplied identifiers
+refer to different items, no alias is rebound. An invalid terminal batch cannot
+release recovered calls, even on an output cap. See §3b for invalid JSON.
 
-**6. Output** — every upstream item's content reaches the client: text verbatim, tool
-arguments complete. Anthropic indexes remain dense, every opened block is closed
-exactly once, and `content_block_stop` precedes `message_delta`.
+**6. Output** — on success the client receives the original text and complete
+arguments. Anthropic indexes remain dense, every opened block closes exactly
+once, and `content_block_stop` precedes `message_delta`.
 
-**7. Observability** — `debug!` on an unroutable argument delta (provider tag + key).
+**7. Observability** — `error` on the stream or HTTP 502 for aggregate JSON.
+A later terminal event can still report metered usage after delivery fails.
 
 ---
 
 ## Contract tests (derived from the arrows above)
 
-All in `src/provider/responses.rs::tests` *(new module)*; gate
+All in `src/provider/responses.rs::tests`; gate
 `cargo test provider::responses`.
 
 | # | Test | Source § | Catches |
@@ -466,12 +472,22 @@ All in `src/provider/responses.rs::tests` *(new module)*; gate
 | 27 | `terminal_anonymous_items_do_not_count_emitted_blocks` | T3 §3 | hidden reasoning shifting a later call or message |
 | 28 | `terminal_cap_overrules_a_statusless_item_before_its_block_can_close` | T2 §3b | an executable stop before the cap revokes a provisional call |
 | 29 | `terminal_recovery_releases_no_calls_when_a_later_item_is_invalid` | T3 §3 | releasing calls from a rejected terminal batch |
+| 30 | `sparse_tool_parallel_closes_use_call_ids_even_before_delivery` | T3 §3 | assigning reverse-order completions to the open wire block |
+| 31 | `sparse_tool_call_binds_late_addresses_on_arguments_or_terminal` | T3 §3 | missing an alias supplied after a tool announcement |
+| 32 | `sparse_tool_legacy_terminal_validates_every_id_before_releasing_calls` | T3 §5 | releasing calls from a batch with duplicate or invalid IDs |
+| 33 | `sparse_tool_conflicting_and_ambiguous_completions_never_claim_the_wire` | T3 §5 | guessing between two possible owners |
+| 34 | `anonymous_snapshots_skip_ignored_or_omitted_items_without_repeating_text` | T3 §3 | emitting `helhello` for a prefix followed by a final snapshot |
+| 35 | `anonymous_text_ignores_a_null_call_id_but_tool_ids_still_require_strings` | T3 §5 | treating a null non-tool field as an address |
+| 36 | `sparse_tool_unlinked_snapshot_needs_a_later_address_bridge` | T3 §5 | missing or inventing an owner for a sparse completion |
+| 37 | `sparse_tool_repeated_announcement_is_not_an_argument_delta` | T3 §3 | duplicating a replayed argument prefix |
+| 38 | `sparse_tool_terminal_with_two_anonymous_owners_cannot_guess_by_position` | T3 §5 | assigning terminal arguments by order alone |
 
 ## File map
 
 | File | Change |
 | --- | --- |
-| `src/provider/responses.rs` | `serialized_chars` (new), `estimate_input_tokens` tools arrow, `complete(…, forced_stop)`, `incomplete` (new), `response.incomplete` arm, `response.completed` status guard, `item_key`/`route`/`pump`/`flush_pending` block registry (new), `AggBlock{key, wire_index, emitted, done}`, §3b terminal tool-argument rule, `mod tests` (new) |
+| `src/provider/responses/items.rs` | `OutputItems` resolves ID, index and call aliases, and validates pending snapshots independently of delivery. |
+| `src/provider/responses.rs` | Token estimates, response state, `route`/`pump`/`flush_pending`, `AggBlock{item, part, wire_index, emitted, state}`, §3b terminal tool-argument rule and regression tests |
 | `docs/responses-compatibility/trace.md` | this file |
 
 ## Implementation status
@@ -483,10 +499,10 @@ All in `src/provider/responses.rs::tests` *(new module)*; gate
 | U3 — output identity / interleaving + §3b split rule | **Verified** (tests 13-22 green) |
 | U4 — `content_index` part axis + part-level `done` | **Verified** (tests 23-24 green) |
 | U5 — never-wired blocks are pending; marker covers buffered calls | **Verified** (tests 25-26 green) |
+| U6 — sparse tool addresses, legacy slots and terminal validation | **Verified** (tests 27-38) |
 
-Gate: `CARGO_TARGET_DIR=…/llmux/target cargo test provider::responses::tests` → 26
-passed, 0 failed; `cargo fmt --check` → clean; `cargo test --lib` → 1177 passed;
-`cargo clippy --all-targets -- -D warnings` → clean.
+Run the focused tests with `cargo test --lib provider::responses::tests` and the
+full formatting, lint and regression gate with `just check`.
 
 ## Trace deviations
 
@@ -525,7 +541,7 @@ passed, 0 failed; `cargo fmt --check` → clean; `cargo test --lib` → 1177 pas
   separate argument cannot be silently defaulted by a caller that forgets the field.
 - **ADDED** the part axis to output identity. *before*: a block was one upstream ITEM
   (`item_id`/`output_index` only). *after*: a block is one (item, part) pair, keyed
-  `"{item}#{content_index|summary_index}"`, plus `response.content_part.done` /
+  by slot and `content_index` or `summary_index`, plus `response.content_part.done` /
   `response.reasoning_summary_part.done` arms that finish a single part. Reason:
   contract §9 names `content_index`, and without it two interleaved content parts of
   ONE message item merge into `A1B1A2B2` (test 23 caught it as RED). Item-level
