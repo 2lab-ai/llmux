@@ -24,6 +24,29 @@ fn codex_windows_without_cache_distinguish_native_defaults_maxima_and_aliases() 
     check(&out, "astra", 872000, 872000);
     check(&out, "sol", 500000, 872000);
     check(&out, "grok-4.7[1m]", 500000, 500000);
+    for requested in [Ok(Some(500000)), Ok(Some(u64::MAX)), Err(())] {
+        let table = picker_windows(&out, requested);
+        eprintln!(
+            "picker {requested:?}: {} bytes, {} curated ids",
+            table.len(),
+            table.split(',').count()
+        );
+        assert!(table.len() <= 2048);
+        assert_eq!(table.split(',').count(), rows.len());
+        for row in &rows {
+            let max = if row.group == "codex" {
+                872000
+            } else {
+                row.max_context.unwrap()
+            };
+            let expected = match requested {
+                Ok(Some(n)) => n.min(max).to_string(),
+                _ => "?".to_string(),
+            };
+            let entry = format!("{}={expected}", row.id);
+            assert!(table.split(',').any(|s| s == entry), "missing {entry}");
+        }
+    }
 }
 
 #[test]
@@ -36,16 +59,21 @@ fn explicit_picker_windows_follow_codex_precedence_and_the_actual_row_maximum() 
     ];
     let catalog = codex_catalog(&rows, Some(&cached));
     let table = |args: &[&str]| {
-        picker_windows(
-            &catalog,
-            &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
-        )
+        let mut args: Vec<_> = args.iter().map(|a| a.to_string()).collect();
+        args.insert(0, "--ignore-user-config".into());
+        picker_windows(&catalog, PickerSettings::parse(&args).window(None))
     };
     let expected = |n| format!("gpt-6.3-astra={n},gpt-6.3-astra[1m]={n},gpt-6.1-terra=128000");
     assert_eq!(
         table(&["-c", "model_context_window=500000"]),
         expected(500000)
     );
+    for literal in ["0x7a120", "0o1720440", "0b1111010000100100000"] {
+        assert_eq!(
+            table(&["-c", &format!("model_context_window={literal}")]),
+            expected(500000)
+        );
+    }
     assert_eq!(
         table(&["--config=model_context_window=900000"]),
         expected(600000)
@@ -80,6 +108,18 @@ fn explicit_picker_windows_follow_codex_precedence_and_the_actual_row_maximum() 
         let arg = format!("model_context_window={val}");
         assert!(table(&["-c", &arg]).starts_with("gpt-6.3-astra=?"));
     }
+}
+
+#[test]
+fn cached_base_default_is_not_an_override_ceiling() {
+    let cached = json!({"models":[{"slug":"gpt-6.3-astra","context_window":200000,"max_context_window":600000}]});
+    let rows = [row("gpt-6.3-astra", "Astra", &[], Some(272000), "codex")];
+    check(
+        &codex_catalog(&rows, Some(&cached)),
+        "gpt-6.3-astra",
+        200000,
+        600000,
+    );
 }
 
 #[test]

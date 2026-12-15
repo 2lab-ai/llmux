@@ -634,6 +634,25 @@ pub(crate) fn event_json(event: &str) -> Option<serde_json::Value> {
     serde_json::from_str(event_data(event)?.trim()).ok()
 }
 
+/// A malformed terminal still ends the request. JSON aggregation must reject
+/// it, and the relay must report failure even when its type says completed.
+pub(super) fn native_terminal(
+    event: &serde_json::Value,
+) -> Option<Result<&serde_json::Value, &'static str>> {
+    match event["type"].as_str()? {
+        "response.completed" | "response.incomplete" | "response.failed" => {
+            let response = &event["response"];
+            Some(
+                response
+                    .is_object()
+                    .then_some(response)
+                    .ok_or("invalid terminal response"),
+            )
+        }
+        _ => None,
+    }
+}
+
 /// Usage from one complete Messages or Responses event, best-effort.
 pub fn extract_usage(event: &str) -> Option<StreamUsage> {
     usage_in_event(&event_json(event)?)
@@ -666,11 +685,6 @@ fn usage_in_event(value: &serde_json::Value) -> Option<StreamUsage> {
                 sub_speeds: Vec::new(),
             })
         }
-        "response.completed" | "response.incomplete" | "response.failed" => {
-            let usage = value.pointer("/response/usage")?.as_object()?;
-            (usage.contains_key("input_tokens") || usage.contains_key("output_tokens"))
-                .then(|| responses_usage(&value["response"]["usage"], "codex"))
-        }
         "message_delta" => {
             let usage = value.get("usage")?;
             let output = usage.get("output_tokens")?.as_u64()?;
@@ -689,7 +703,11 @@ fn usage_in_event(value: &serde_json::Value) -> Option<StreamUsage> {
                 sub_speeds: Vec::new(),
             })
         }
-        _ => None,
+        _ => {
+            let usage = native_terminal(value)?.ok()?.get("usage")?;
+            (usage.get("input_tokens").is_some() || usage.get("output_tokens").is_some())
+                .then(|| responses_usage(usage, "codex"))
+        }
     }
 }
 
@@ -739,10 +757,8 @@ impl UsageObserver {
         let Some(v) = event_json(event) else {
             return;
         };
+        self.responses_terminal = native_terminal(&v).is_some();
         match v["type"].as_str() {
-            Some("response.completed" | "response.incomplete" | "response.failed") => {
-                self.responses_terminal = true;
-            }
             Some("message_delta") => {
                 if let Some(reason) = v
                     .pointer("/delta/stop_reason")
@@ -971,6 +987,7 @@ pub fn contains_error_event(payload: &[u8]) -> bool {
         if let Some(value) = event_json(chunk) {
             // Gemini API errors are {"error":{code,message,status}}, without a type.
             if value["type"].as_str().is_some_and(failed)
+                || native_terminal(&value).is_some_and(|terminal| terminal.is_err())
                 || (value.get("type").is_none() && value["error"].is_object())
             {
                 return true;

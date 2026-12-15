@@ -265,7 +265,7 @@ async function handler(req, res) {
     return sendJson({ at: Date.now(), host: HOST, window: w, error: err, from_ms: ku && ku.from_ms, to_ms: ku && ku.to_ms, auxBy: r.auxBy, users: sessions.usersView(ku, r.cards) });
   }
   let m;
-  if ((m = /^\/api\/session\/([0-9a-f-]{36})$/.exec(url.pathname))) {
+  if ((m = /^\/api\/session\/((?:c-)?[0-9a-f-]{36})$/.exec(url.pathname))) {
     const sid = m[1];
     try {
       const s = sessions.sessions.get(sid);
@@ -293,12 +293,12 @@ async function handler(req, res) {
   }
   // One page of a session's llmux requests, newest first. The 요청 tab loads the next older page with
   // ?before=<cursor> as the list scrolls, and a running session's new requests with ?after=<cursor>.
-  if ((m = /^\/api\/session\/([0-9a-f-]{36})\/requests$/.exec(url.pathname))) {
+  if ((m = /^\/api\/session\/((?:c-)?[0-9a-f-]{36})\/requests$/.exec(url.pathname))) {
     const q = Object.fromEntries(['kind', 'limit', 'before', 'after', 'offset'].map(k => [k, url.searchParams.get(k) || '']));
     const page = requestPage(sessions.rowsFor(m[1]), q);
     return sendJson({ ...page, dropped: sessions.droppedFor(m[1]), rows: page.rows.map(r => ({ ...r, cost: sessions.price(r) })) });
   }
-  if ((m = /^\/api\/session\/([0-9a-f-]{36})\/agent\/([0-9a-z]+)$/.exec(url.pathname))) {
+  if ((m = /^\/api\/session\/((?:c-)?[0-9a-f-]{36})\/agent\/([0-9a-z]+)$/.exec(url.pathname))) {
     const r = sessions.subagentChat(m[1], m[2]);
     return r ? sendJson(r) : sendJson({ error: 'not found' }, 404);
   }

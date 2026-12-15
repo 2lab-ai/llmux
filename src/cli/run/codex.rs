@@ -31,7 +31,7 @@ fn codex_windows(
     let mut window = max;
     if row.id == base {
         window = window.min(default);
-        if served == published && served == default {
+        if served == published {
             max = ceiling;
         }
     }
@@ -122,54 +122,128 @@ fn codex_catalog(models: &[CatalogRow], cached: Option<&serde_json::Value>) -> s
     json!({"models":entries})
 }
 
-fn user_codex_catalog(args: &[String]) -> bool {
-    args.iter().any(|a| a.contains("model_catalog_json="))
+/// The only Codex settings that affect this estimate. `Err` is deliberately
+/// not a diagnostic: no config contents or parser errors go to logs or headers.
+#[derive(Default)]
+struct PickerSettings<'a> {
+    custom_catalog: bool,
+    ignore_user: bool,
+    profile: Option<&'a str>,
+    window: Option<&'a str>,
 }
 
-/// Only explicit top-level Codex config arguments. Last assignment wins;
-/// don't interpret prompt text, profile keys or the user's files as overrides.
-fn window_override(args: &[String]) -> Result<Option<u64>, ()> {
-    let mut args = args.iter().map(String::as_str).take_while(|a| *a != "--");
-    let mut last = None;
-    while let Some(arg) = args.next() {
-        let setting = match arg {
-            "-c" | "--config" => args.next(),
-            _ => arg.strip_prefix("--config=").or_else(|| {
-                arg.strip_prefix("-c")
-                    .map(|s| s.strip_prefix('=').unwrap_or(s))
-            }),
-        };
-        if let Some((key, value)) = setting.and_then(|s| s.split_once('=')) {
-            if key.trim() == "model_context_window" {
-                last = Some(value.trim());
+impl<'a> PickerSettings<'a> {
+    fn parse(args: &'a [String]) -> Self {
+        let mut out = Self::default();
+        let mut args = args.iter().map(String::as_str).take_while(|a| *a != "--");
+        while let Some(arg) = args.next() {
+            let mut option = |short: &str, long: &str| {
+                if arg == short || arg == long {
+                    args.next()
+                } else {
+                    arg.strip_prefix(long)
+                        .and_then(|v| v.strip_prefix('='))
+                        .or_else(|| {
+                            arg.strip_prefix(short)
+                                .map(|v| v.strip_prefix('=').unwrap_or(v))
+                        })
+                }
+            };
+            if arg == "--ignore-user-config" {
+                out.ignore_user = true;
+            } else if let Some(profile) = option("-p", "--profile") {
+                out.profile = Some(profile);
+            } else if let Some((key, value)) =
+                option("-c", "--config").and_then(|s| s.split_once('='))
+            {
+                match key.trim() {
+                    "model_catalog_json" => out.custom_catalog = true,
+                    "model_context_window" => out.window = Some(value.trim()),
+                    _ => {}
+                }
             }
         }
+        out
     }
-    last.map(|v| {
-        let digits = v.strip_prefix('+').unwrap_or(v);
-        if digits
-            .split('_')
-            .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return Err(());
+
+    fn window(&self, home: Option<&std::path::Path>) -> Result<Option<u64>, ()> {
+        if let Some(raw) = self.window {
+            return positive_window(&raw.parse::<toml::Value>().map_err(|_| ())?).map(Some);
         }
-        let n = digits.replace('_', "").parse::<i64>().map_err(|_| ())?;
-        (n > 0).then_some(n as u64).ok_or(())
-    })
-    .transpose()
+        if self.ignore_user {
+            return Ok(None);
+        }
+        let home = home.ok_or(())?;
+        if let Some(profile) = self.profile {
+            // Codex 0.177.4 uses a single file beneath CODEX_HOME, not [profiles.*].
+            if profile.is_empty()
+                || !profile
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            {
+                return Err(());
+            }
+            if let Some(n) = config_window(&home.join(format!("{profile}.config.toml")), false)? {
+                return Ok(Some(n));
+            }
+        }
+        config_window(&home.join("config.toml"), true)
+    }
+}
+
+fn positive_window(value: &toml::Value) -> Result<u64, ()> {
+    value
+        .as_integer()
+        .filter(|n| *n > 0)
+        .map(|n| n as u64)
+        .ok_or(())
+}
+
+fn config_window(path: &std::path::Path, optional: bool) -> Result<Option<u64>, ()> {
+    use std::io::Read;
+    const LIMIT: u64 = 1024 * 1024;
+    match path.symlink_metadata() {
+        Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(meta) if meta.is_file() && meta.len() <= LIMIT => {}
+        _ => return Err(()),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut text = String::new();
+    let n = options
+        .open(path)
+        .map_err(|_| ())?
+        .take(LIMIT + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| ())?;
+    if n as u64 > LIMIT {
+        return Err(());
+    }
+    let config = text.parse::<toml::Table>().map_err(|_| ())?;
+    config
+        .get("model_context_window")
+        .map(positive_window)
+        .transpose()
 }
 
 /// Read the final picker entries, not the raw cache. The header is constant
-/// across `/model` switches: send only the known GPT ids and their windows.
-fn picker_windows(catalog: &serde_json::Value, args: &[String]) -> String {
-    let requested = window_override(args);
+/// across `/model` switches; alternate rows need a hint only for overrides.
+fn picker_windows(catalog: &serde_json::Value, requested: Result<Option<u64>, ()>) -> String {
     catalog["models"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|m| {
             let id = m["slug"].as_str()?;
-            crate::catalog::codex_limits(id.strip_suffix("[1m]").unwrap_or(id))?;
+            let row = crate::catalog::PICKER_ROWS.iter().find(|r| r.id == id)?;
+            if row.group != "codex" && requested == Ok(None) {
+                return None;
+            }
             let window = match requested {
                 Ok(None) => m["context_window"].as_u64()?,
                 Ok(Some(n)) => n.min(m["max_context_window"].as_u64()?),
@@ -186,7 +260,8 @@ async fn codex_catalog_file(
     args: &[String],
     no_picker: bool,
 ) -> Option<(SessionFile, String)> {
-    if no_picker || user_codex_catalog(args) {
+    let settings = PickerSettings::parse(args);
+    if no_picker || settings.custom_catalog {
         return None;
     }
     let rows = match fetch_catalog(&endpoint.base_url, endpoint.api_key.as_deref()).await {
@@ -197,16 +272,20 @@ async fn codex_catalog_file(
             return None;
         }
     };
-    let cache_path = std::env::var_os("CODEX_HOME")
+    let home = std::env::var_os("CODEX_HOME")
+        .filter(|dir| !dir.is_empty())
         .map(std::path::PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|p| p.join(".codex")))
-        .map(|p| p.join("models_cache.json"));
-    let cached = cache_path
-        .and_then(|p| std::fs::read(p).ok())
+        .or_else(|| dirs::home_dir().map(|p| p.join(".codex")));
+    let cached = home
+        .as_ref()
+        .and_then(|p| std::fs::read(p.join("models_cache.json")).ok())
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
     let catalog = codex_catalog(&rows, cached.as_ref());
     match SessionFile::create("llmux-codex-models", catalog.to_string().as_bytes()) {
-        Ok(file) => Some((file, picker_windows(&catalog, args))),
+        Ok(file) => Some((
+            file,
+            picker_windows(&catalog, settings.window(home.as_deref())),
+        )),
         Err(_) => {
             eprintln!("warning: could not create Codex model catalog");
             None

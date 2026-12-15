@@ -195,7 +195,7 @@ test('a managed picker card refreshes when its quote becomes complete', () => {
     model: 'gpt-6.3-astra', cost_usd: 4, priced: false, tokens: { input: 500000 },
     sub_usage: [{ model: 'unknown', tokens: { output: 32 } }] };
   ix.addRow({ ...call, _hist: true });
-  const s = ix.sessions.get(sid);
+  const s = ix.sessions.get(`c-${sid}`);
   assert.equal(ix.card(s).costIncomplete, true);
   ix.addRow({ ...call, priced: true });
   assert.equal(s.quoteVersion, 1);
@@ -223,22 +223,26 @@ test('session HTTP poll refreshes on quote-only and estimate-only changes', asyn
   if (!server.listening) await once(server, 'listening');
   const sid = '12345678-1234-8678-9234-567812345678';
   const call = { ...row, id: 25, endpoint: 'open_ai', user_id: null, codex_session_id: sid,
-    cost_usd: 4, priced: false, tokens: { input: 1e6 }, sub_usage: [{ model: 'unknown', tokens: { output: 5 } }] };
-  const url = `http://127.0.0.1:${server.address().port}/api/session/${sid}`;
+    cost_usd: 0, priced: false, tokens: { input: 1e6 }, sub_usage: [{ model: 'unknown', tokens: { output: 5 } }] };
+  const url = `http://127.0.0.1:${server.address().port}/api/session/c-${sid}`;
   const poll = async (v = '') => (await request(`${url}?v=${v}`)).json();
   index.addRow(call);
+  index.addRow({ ...row, id: 24, user_id: JSON.stringify({ session_id: sid }), tenant: 'other', cost_usd: 9 });
   const first = await poll();
+  assert.equal(first.card.sid, `c-${sid}`);
   assert.equal(first.card.costIncomplete, true);
+  assert.equal(first.card.costEst, 0);
+  assert.deepEqual((await (await request(`${url}/requests`)).json()).rows.map(r => r.id), [25]);
   assert.equal((await poll(first.v)).same, true);
   index.addRow({ ...call, priced: true });
   const updated = await poll(first.v);
   assert.equal(updated.card.costIncomplete, false);
-  assert.equal(updated.card.costEst, 4);
+  assert.equal(updated.card.costEst, 0);
   index.addRow({ ...call, id: 26, sub_usage: [], cost_usd: 0 });
   const unquoted = await poll();
   index.ingest({ usage_stats: [{ gran: 'hour', model, tokens_in: 1e6, cost_usd: 3, priced: true }] });
   const estimated = await poll(unquoted.v);
-  assert.equal(estimated.card?.costEst, 7);
+  assert.equal(estimated.card?.costEst, 3);
   assert.equal((await poll(estimated.v)).same, true);
 });
 

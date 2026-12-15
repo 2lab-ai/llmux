@@ -679,11 +679,17 @@ have a native `max_context_window` of **872,000**. Base `context_window` is **50
 limits still apply. A fallback coding template does not set another model's window.
 These are client settings, not new measurements of the gateway or its compaction behavior.
 
-For a managed GPT picker, an explicit `-c model_context_window=500000` (or `--config`)
-changes the [dashboard estimate](web-dashboard.md#numbers) to the requested window, bounded
-by each row's actual picker maximum. The last explicit assignment wins. The launcher does not
-read profile or config-file overrides for this estimate. On an isolated loopback test with
-Codex 0.177.4 (2026-12-16), base Astra at 500,000 reported 475,000 effective tokens in the
+For the managed Codex picker, the [dashboard estimate](web-dashboard.md#numbers) uses the
+last `-c model_context_window=…` (or `--config`) TOML integer, then the active
+`-p NAME` / `--profile NAME` setting in `$CODEX_HOME/NAME.config.toml`, then
+`$CODEX_HOME/config.toml` (default home: `~/.codex`). `--ignore-user-config` skips both
+files. This follows Codex 0.177.4, which rejects the old `profile = "NAME"` syntax.
+The launcher reads only regular, non-symlink files up to 1 MiB and simple profile names
+(letters, digits, `_`, `-`); an unreadable or ambiguous setting hides the estimate.
+Project and managed-policy files are not inspected. The selected window cannot exceed
+the generated row's maximum. This applies to curated alternate rows too, not unknown pins.
+
+On an isolated loopback test with Codex 0.177.4 (2026-12-16), base Astra at 500,000 reported 475,000 effective tokens in the
 client log; 800,000 with a 600,000 cached ceiling reported 570,000. The dashboard shows
 the configured windows (500,000 and 600,000), not that client-side reserve.
 

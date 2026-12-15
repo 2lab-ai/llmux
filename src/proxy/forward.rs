@@ -33,6 +33,7 @@ use super::ingress;
 use super::logging::BODY_LOG_LIMIT;
 use super::server::AppState;
 use super::sse::{self, SseTransform as _};
+use crate::catalog::PICKER_ROWS as CONTEXT_ROWS;
 use crate::config::AccountCredential;
 use crate::provider::{
     anthropic, gemini, responses, responses_request, AnthropicRequest, Provider as _,
@@ -483,10 +484,6 @@ struct ForwardContext {
     gemini_converter: Option<(String, String)>,
 }
 
-// Codex alias ownership is static; no operator or per-launch state is cached.
-static CONTEXT_ROWS: std::sync::LazyLock<Vec<crate::catalog::ModelEntry>> =
-    std::sync::LazyLock::new(|| crate::catalog::catalog("", "", ""));
-
 impl ForwardContext {
     /// The Messages body the codex provider translates and Activity reads:
     /// the client's body with the `x-llmux-effort` header applied when it
@@ -924,24 +921,34 @@ impl ForwardContext {
     /// Match the actual submitted id (or its catalog alias) AND the served row:
     /// a request silently routed to the configured pin did not select that row.
     fn picker_window(&self, served: Option<&str>, context_model: Option<&str>) -> Option<u64> {
-        if self.served_by != Some(BackendGroup::Codex) || self.responses_input().is_none() {
-            return None;
-        }
+        self.responses_input()?;
+        let group = self.served_by?;
         let table = picker_table(&self.headers)?;
         let served = served?;
-        let id = context_model.unwrap_or(served);
-        let requested = self.model.as_deref()?.trim();
+        let requested = self.model.as_deref()?.trim().to_ascii_lowercase();
+        // context_model already proved that a Codex twin (including a
+        // suffixed alias) resolves to this served model. For base rows, still
+        // require an exact id or alias so the pin cannot inherit a hint.
+        let id = match group {
+            BackendGroup::Claude => crate::catalog::resolve_claude_alias(served).unwrap_or(served),
+            _ => context_model.unwrap_or(served),
+        };
         let row = CONTEXT_ROWS
             .iter()
-            .find(|r| r.id == id && r.group == "codex")?;
-        if !id.eq_ignore_ascii_case(requested)
-            && !row
-                .aliases
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case(requested))
-        {
+            .find(|r| r.group == group.as_str() && r.id.eq_ignore_ascii_case(id))?;
+        let selected = match group {
+            BackendGroup::Codex if context_model.is_some() => true,
+            BackendGroup::Grok => {
+                requested.strip_suffix("[1m]").unwrap_or(&requested) == served
+                    || matches!(requested.as_str(), "grok" | "grok[1m]")
+            }
+            BackendGroup::OpenRouter => requested == row.id || requested == "or",
+            _ => requested == row.id || row.aliases.contains(&requested),
+        };
+        if !selected {
             return None;
         }
+        let id = row.id.as_ref();
         let mut matches = table
             .split(',')
             .filter_map(|entry| entry.split_once('='))
@@ -956,7 +963,11 @@ impl ForwardContext {
             return Some(0);
         }
         let size = value.parse::<u64>().ok()?;
-        let ceiling = crate::catalog::codex_picker_ceiling(id, row.max_context)?;
+        let ceiling = if group == BackendGroup::Codex {
+            crate::catalog::codex_picker_ceiling(id, row.max_context)?
+        } else {
+            row.max_context?
+        };
         (size > 0 && size <= ceiling).then_some(size)
     }
 
@@ -6077,6 +6088,35 @@ mod tests {
     }
 
     #[test]
+    fn picker_windows_require_matching_served_rows_and_respect_alternate_caps() {
+        use BackendGroup::*;
+        for (group, requested, served, expected) in [
+            (Codex, "gpt-6.3[1m]", "gpt-6.3-astra", Some(600000)),
+            (Codex, "gpt-unknown[1m]", "gpt-6.3-astra", None),
+            (Codex, "sol[1m]", "gpt-6.2-sol", Some(400000)),
+            (Grok, "grok-4.7", "grok-4.7", Some(200000)),
+            (Grok, "grok-4.6", "grok-4.6", None),
+            (Grok, "gpt-6.3-astra", "grok-4.7", None),
+            (Claude, "opus", "opus", Some(200000)),
+            (Gemini, "neon", "gemini-4-neon-high", Some(200000)),
+            (OpenRouter, "or-free", "openrouter/free", Some(100000)),
+        ] {
+            let mut ctx = ctx_for_group(requested, group);
+            ctx.served_by = Some(group);
+            ctx.headers.insert(crate::catalog::CODEX_WINDOWS_HEADER, HeaderValue::from_static(
+                "gpt-6.3-astra=272000,gpt-6.3-astra[1m]=600000,gpt-6.2-sol[1m]=400000,grok-4.7=200000,grok-4.6=500001,claude-opus-5-5[1m]=200000,gemini-4-neon-high=200000,or-free=100000"));
+            let variant = ctx.context_model(Some(served));
+            assert_eq!(ctx.picker_window(Some(served), variant.as_deref()), None);
+            ctx.native = Some(ingress::NativeInput::Responses(serde_json::json!({})));
+            assert_eq!(
+                ctx.picker_window(Some(served), variant.as_deref()),
+                expected,
+                "{requested}"
+            );
+        }
+    }
+
+    #[test]
     fn picker_sessions_are_tenant_scoped_and_reject_duplicate_ids() {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -6086,7 +6126,9 @@ mod tests {
         let id = HeaderValue::from_static("12345678-1234-5678-9234-567812345678");
         headers.insert("thread-id", id.clone());
         let a = picker_session(&headers, Some("a")).unwrap();
-        assert_ne!(Some(a), picker_session(&headers, Some("b")));
+        let b = picker_session(&headers, Some("b")).unwrap();
+        assert_eq!((a.len(), b.len()), (36, 36));
+        assert_ne!(a, b);
         assert!(picker_session(&headers, None).is_none());
         headers.append("thread-id", id);
         assert!(picker_session(&headers, Some("a")).is_none());

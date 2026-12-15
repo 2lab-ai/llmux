@@ -556,10 +556,7 @@ impl ResponsesSseConverter {
     }
 
     fn client_facing_model(&self) -> &str {
-        self.client_model
-            .as_deref()
-            .or(self.usage.served_model.as_deref())
-            .unwrap_or(&self.model)
+        self.client_model.as_deref().unwrap_or(&self.model)
     }
 
     /// Only exact, priced xAI ids can change the accounting key. In particular
@@ -1192,7 +1189,10 @@ impl SseTransform for ResponsesSseConverter {
                 }
                 if self.tag == "grok" {
                     self.observe_grok_model(&value["response"]);
-                } else if let Some(m) = value["response"]["model"]
+                }
+                // Both client formats use the creation stamp verbatim, even
+                // when a different model is ultimately booked for this turn.
+                if let Some(m) = value["response"]["model"]
                     .as_str()
                     .filter(|m| !m.is_empty())
                 {
@@ -1573,6 +1573,30 @@ mod tests {
             "event: {}\ndata: {json}",
             json["type"].as_str().unwrap_or("message")
         )
+    }
+
+    #[test]
+    fn grok_created_stamp_is_independent_of_the_metered_model() {
+        let build = "grok-4.7-build";
+        let fast = "grok-4.7-build-fast";
+        for (created, terminal, metered) in [
+            ("grok-4.7-builder", None, None),
+            (build, Some(fast), Some(fast)),
+            ("Grok-4.7-Build", None, Some(build)),
+        ] {
+            let mut converter =
+                ResponsesSseConverter::with_model("grok-4.7".into()).with_tag("grok");
+            let start = converter.on_event(&event(
+                &json!({"type":"response.created", "response":{"model":created}}),
+            ));
+            let start =
+                crate::proxy::sse::event_json(std::str::from_utf8(&start).unwrap()).unwrap();
+            converter.on_event(&event(&json!({"type":"response.completed", "response":{
+                "model":terminal, "usage":{"input_tokens":1,"output_tokens":2}}})));
+            assert_eq!(converter.usage().served_model.as_deref(), metered);
+            assert_eq!(start["message"]["model"], created);
+            assert_eq!(converter.into_message_json().unwrap()["model"], created);
+        }
     }
 
     /// Feed a scripted upstream sequence through a fresh converter and split

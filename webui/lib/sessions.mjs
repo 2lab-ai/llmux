@@ -18,7 +18,12 @@ export const ROOTS = (process.env.TRANSCRIPT_ROOTS || [path.join(HOME, '.claude/
 
 export function parseUid(uid) {
   if (!uid) return null;
-  try { const j = JSON.parse(uid); return j && j.session_id ? { sid: j.session_id, device: j.device_id || '', accountUuid: j.account_uuid || '' } : null; } catch {}
+  try {
+    const j = JSON.parse(uid), sid = j?.session_id;
+    // The c-<uuid> namespace is reserved for proxy-derived threads, including labels.
+    if (typeof sid !== 'string' || !sid || /^c-[0-9a-f-]{36}$/.test(sid)) return null;
+    return { sid, device: j.device_id || '', accountUuid: j.account_uuid || '' };
+  } catch {}
   const m = /session_([0-9a-f-]{36})/.exec(uid);
   return m ? { sid: m[1], device: '', accountUuid: '' } : null;
 }
@@ -29,7 +34,7 @@ export function rowSession(row) {
   if (row.user_id != null) return parseUid(row.user_id);
   const sid = row.codex_session_id;
   return row.endpoint === 'open_ai' && typeof sid === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(sid)
-    ? { sid, device: '', accountUuid: '' } : null;
+    ? { sid: `c-${sid}`, device: '', accountUuid: '' } : null;
 }
 
 // soma-work and Claude Code one-shot side calls (safety review, card titles, summaries, recaps,
@@ -166,13 +171,15 @@ export class SessionIndex {
   }
 
   setModels(list) {
-    this.models.clear(); // the pin, aliases and advertised windows can change
-    for (const m of list || []) {
-      const id = modelKey(m?.id);
-      if (!id) continue;
-      this.models.set(id, m);
-      for (const alias of m.aliases || []) if (modelKey(alias)) this.models.set(modelKey(alias), m);
+    if (!Array.isArray(list)) return;
+    const models = new Map();
+    for (const m of list) {
+      const id = modelKey(m?.id), aliases = m?.aliases ?? [];
+      if (!id || !Array.isArray(aliases) || !aliases.every(modelKey)) return;
+      models.set(id, m);
+      for (const alias of aliases) models.set(modelKey(alias), m);
     }
+    this.models = models;
   }
 
   contextWindow(model, endpoint, pickerWindow) {
@@ -180,6 +187,10 @@ export class SessionIndex {
     if (!id) return null;
     const base = id.replace(/\[1m\]$/, '');
     if (base.endsWith('[1m]')) return null;
+    // The proxy validated this turn against the picker at launch, not today's catalog.
+    if (endpoint === 'open_ai' && pickerWindow != null) {
+      return Number.isSafeInteger(pickerWindow) && pickerWindow > 0 ? pickerWindow : null;
+    }
     let row = this.models.get(id);
     if (!row && id !== base) {
       // A suffixed alias (sol[1m]) selects its owner's twin when present.
@@ -196,14 +207,7 @@ export class SessionIndex {
       row = this.models.get('grok-4.7');
     }
     const win = row?.max_context;
-    if (!Number.isSafeInteger(win) || win <= 0) return null;
-    // The public picker ceiling is not evidence that a picker was used.
-    if (endpoint === 'open_ai' && Number.isSafeInteger(pickerWindow)) {
-      if (pickerWindow <= 0) return null; // unresolved explicit override
-      const ceiling = row.codex_context_window ?? win;
-      return Number.isSafeInteger(ceiling) && ceiling > 0 ? Math.min(ceiling, pickerWindow) : null;
-    }
-    return win;
+    return Number.isSafeInteger(win) && win > 0 ? win : null;
   }
 
   setUser(tenant, fields) {
@@ -335,8 +339,7 @@ export class SessionIndex {
     return this.userOf(best);
   }
 
-  contextOf(rows) {
-    const r = rows.findLast(measuredMain);
+  contextOf(r) {
     if (!r || !modelKey(r.model)) return null;
     const model = r.context_model || r.model;
     const window = this.contextWindow(model, r.endpoint, r.codex_context_window);
@@ -391,7 +394,7 @@ export class SessionIndex {
     const cost1h = rows.filter(r => r.at_ms > now - HOUR).reduce((a, r) => a + this.price(r), 0);
     const req10m = rows.filter(r => r.at_ms > now - 10 * 60000).length;
     const err30m = rows.filter(r => r.at_ms > now - 30 * 60000 && (r.status >= 400 || r.aborted)).length;
-    const ctx = this.contextOf(main);
+    const ctx = this.contextOf(active);
     const lastPromptAt = s.prompts.length ? Math.max(...s.prompts.map(p => p.at)) : null;
     const flags = [];
     if (cost1h >= FLAGS.burstCostHour) flags.push({ id: 'cost', text: `1시간 $${cost1h.toFixed(0)}`, tone: 'danger' });

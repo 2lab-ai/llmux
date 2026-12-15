@@ -289,9 +289,15 @@ standard 4.7 rates; `grok-4.7-build-fast` is a distinct model, not a service-tie
 `wire_accounting_conserves_prompt_on_both_responses_paths` and
 `wire_accounting_grok_books_the_reported_model_not_the_stamp`.
 
-For native Codex, the first terminal also determines the JSON result and the recorded stream
-outcome. A later contradictory event cannot turn a completed request into a failure or erase
-an earlier failure. Streaming clients still receive the original bytes, including repeats
+For translated Grok, the Messages model label comes from `response.created` unless
+`grok.client_model` overrides it. A later model change affects accounting, not the streamed
+or JSON label. An unfamiliar label is not a pricing key (2026-12-16, local test
+`grok_created_stamp_is_independent_of_the_metered_model`).
+
+For native Codex, the first terminal determines the JSON result and recorded stream outcome.
+A missing or non-object `response` means HTTP 502 for JSON and a failed activity entry.
+An object without `usage` contributes no tokens. Neither case takes usage or status from a
+later terminal. Streaming clients still receive the original bytes, including repeats
 (2026-12-16, local test `native_first_terminal_controls_json_stream_and_activity`).
 
 ## Gemini: no cap sent, thought signatures replayed

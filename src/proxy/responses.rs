@@ -840,17 +840,16 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
                             .unwrap_or(native_items.len() as u64);
                         native_items.insert(index, v["item"].clone());
                     }
-                    if matches!(
-                        v["type"].as_str(),
-                        Some("response.completed" | "response.incomplete" | "response.failed")
-                    ) {
-                        let mut response = v["response"].clone();
-                        if !response.is_object() {
-                            terminal = Some(
-                                json!({"status":"failed", "error":{"type":"server_error","message":"invalid terminal response"}}),
-                            );
-                            break;
-                        }
+                    if let Some(result) = super::sse::native_terminal(&v) {
+                        let mut response = match result {
+                            Ok(response) => response.clone(),
+                            Err(message) => {
+                                terminal = Some(
+                                    json!({"status":"failed", "error":{"type":"server_error","message":message}}),
+                                );
+                                break;
+                            }
+                        };
                         if v["type"] == "response.failed" {
                             response["status"] = json!("failed");
                         }
