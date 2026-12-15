@@ -172,6 +172,7 @@ fn linux_alignment_contract_binds_shared_geometry_tokens() {
         (
             "qml/IslandComboBox.qml",
             &[
+                "Basic.ComboBox {",
                 "implicitHeight: IslandTheme.controlHeight",
                 "leftPadding: IslandTheme.controlPaddingX",
                 "verticalAlignment: Text.AlignVCenter",
@@ -513,6 +514,12 @@ fn kde_tray_contract_wires_activation_refresh_and_quit() {
 #[test]
 fn layer_shell_has_a_compact_semantic_closed_and_dynamic_open_surface() {
     let main = read("qml/Main.qml");
+    // Kirigami 6.13 clears the initial window bindings in Component.onCompleted.
+    let (_, configured) = main.split_once("onSurfaceConfiguredChanged:").unwrap();
+    let (before_open, _) = configured.split_once("beginSnapshotRun()").unwrap();
+    for property in ["width", "height"] {
+        assert!(before_open.contains(&format!("root.{property} = Qt.binding(")));
+    }
     for marker in [
         "objectName: \"compact-closed-island\"",
         "controller.surfaceMode === \"wayland-layer-shell\"",
@@ -522,6 +529,8 @@ fn layer_shell_has_a_compact_semantic_closed_and_dynamic_open_surface() {
         "open_requested",
         "close_requested",
         "window_metrics_changed",
+        "width: 260",
+        "height: 44",
         "windowState.width",
         "windowState.content_height",
         "preferredContentHeight",
