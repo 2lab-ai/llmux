@@ -27,7 +27,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 
-use super::auto_classifier::{Route, Target};
+use super::auto_classifier::Target;
 use super::gemini_project::{self, GeminiProject};
 use super::ingress;
 use super::logging::BODY_LOG_LIMIT;
@@ -282,11 +282,14 @@ pub(crate) const GEMINI_CLAUDE_CODE_REFUSAL: &str = "gemini models are not avail
 /// gemini group on ANY method and path (`/v1/messages`, its `count_tokens`,
 /// the Responses ingress), and none of it may.
 fn refuses_claude_code_gemini(group: Option<BackendGroup>, headers: &HeaderMap) -> bool {
-    group == Some(BackendGroup::Gemini)
-        && headers
-            .get(header::USER_AGENT)
-            .and_then(|ua| ua.to_str().ok())
-            .is_some_and(|ua| ua.starts_with("claude-cli/"))
+    group == Some(BackendGroup::Gemini) && claude_cli(headers)
+}
+
+fn claude_cli(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|ua| ua.to_str().ok())
+        .is_some_and(|ua| ua.starts_with("claude-cli/"))
 }
 
 /// Google RPC `details[]` entry types a gemini 429 carries.
@@ -1858,21 +1861,6 @@ fn native_request(
     }
 }
 
-/// A routed title request asks for the captured JSON schema as Responses
-/// `text.format` (strict), on whichever provider serves the route.
-fn with_title_format(
-    route: &Route,
-    (mut request, stream): (crate::provider::ProviderRequest, bool),
-) -> Result<(crate::provider::ProviderRequest, bool), ProviderError> {
-    if let Some(format) = &route.title_format {
-        let mut body: serde_json::Value = serde_json::from_slice(&request.body)
-            .map_err(|e| ProviderError::Convert(e.to_string()))?;
-        body["text"] = serde_json::json!({ "format": format });
-        request.body = Bytes::from(body.to_string());
-    }
-    Ok((request, stream))
-}
-
 async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Response {
     let snapshot = state.pool.snapshot();
     let accounts = snapshot.accounts.len();
@@ -2642,20 +2630,19 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     let request = match ctx.auto_classifier.as_ref().map(|r| (r, &r.target)) {
                         Some((route, Target::Codex(shape))) => state
                             .codex
-                            .build_request_with_shape(&route.body, &credential, shape)
-                            .and_then(|out| with_title_format(route, out)),
+                            .build_request_with_shape(&route.body, &credential, shape),
                         _ => state.codex.build_request(ctx.codex_body(), &credential),
                     };
                     request.map(|out| (out, state.codex.endpoint().to_string()))
                 }
                 BackendGroup::Grok => {
-                    let request = match ctx.auto_classifier.as_ref().map(|r| (r, &r.target)) {
-                        Some((route, Target::Grok(shape))) => state
-                            .grok
-                            .build_request_with_shape(&route.body, &credential, shape)
-                            .and_then(|out| with_title_format(route, out)),
-                        _ => state.grok.build_request(&ctx.body, &credential),
-                    };
+                    let request =
+                        match ctx.auto_classifier.as_ref().map(|r| (r, &r.target)) {
+                            Some((route, Target::Grok(shape))) => state
+                                .grok
+                                .build_request_with_shape(&route.body, &credential, shape),
+                            _ => state.grok.build_request(&ctx.body, &credential),
+                        };
                     request.map(|out| (out, state.grok.endpoint().to_string()))
                 }
                 // A body the adapter refuses was already a local 400 at the
@@ -4682,6 +4669,7 @@ fn translate_converter(
     // The backend's reasoning goes back to the client only when it asked for
     // thinking (spec §R4); the classifier's pinned route never does.
     let replay = |flavor| responses::requests_thinking(&body).then_some(flavor);
+    let phase = |flavor| (ctx.native.is_none() && claude_cli(&ctx.headers)).then_some(flavor);
     let converter = match served {
         BackendGroup::Grok => TranslateConverter::from(match &ctx.auto_classifier {
             Some(route) => {
@@ -4690,7 +4678,8 @@ fn translate_converter(
             None => state
                 .grok
                 .converter()
-                .with_reasoning_replay(replay(responses::ResponsesFlavor::Grok)),
+                .with_reasoning_replay(replay(responses::ResponsesFlavor::Grok))
+                .with_phase_replay(phase(responses::ResponsesFlavor::Grok)),
         }),
         BackendGroup::Gemini => {
             let (stamp, session_id) = ctx
@@ -4704,7 +4693,8 @@ fn translate_converter(
             None => state
                 .codex
                 .converter()
-                .with_reasoning_replay(replay(responses::ResponsesFlavor::Codex)),
+                .with_reasoning_replay(replay(responses::ResponsesFlavor::Codex))
+                .with_phase_replay(phase(responses::ResponsesFlavor::Codex)),
         }),
     };
     converter.with_safeguards_requested(responses::requests_tool_use_review_value(&body))

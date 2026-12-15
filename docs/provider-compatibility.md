@@ -353,6 +353,27 @@ Gemini is the Antigravity subscription backend, translated Messages ↔ Cloud Co
   proxies violates the Antigravity ToS, and it has suspended accounts for it; see
   [account types](configuration.md#account-types) before you add one.
 
+## Coding turns on Codex and Grok
+
+For incoming **Messages**, llmux forwards an explicit `output_config.format` JSON
+schema as `text.format`. The default name is `response` and the default is strict.
+The recognized title request keeps its `session_title` name. Function tools keep
+explicit `strict` flags; omitted flags stay `false`. llmux does not rewrite optional
+properties into required ones. A malformed control gets a local 400; each gateway
+still decides which JSON Schema features it accepts. A client-side `StructuredOutput`
+tool stays a tool. It does not turn every response into a schema-constrained answer.
+
+The stream translator accepts arguments and text in deltas or final snapshots. A
+matching snapshot contributes just the missing suffix. A conflicting snapshot is
+an error, not a successful call with empty arguments. Claude Code can also carry
+an explicit assistant phase on a text block (`llmux_phase`). Only the originating
+provider gets that phase back. Missing or unrecognized phases stay unset, and
+native Messages requests strip the extension when switching models.
+
+Evidence (2026-12-15): `coding_controls_*`, `completion_only_parallel_reads_keep_their_inputs`
+and `completion_phase_replay_is_opt_in_and_only_on_known_text`. These use local
+fixtures, not a guarantee that a particular live gateway accepts every schema.
+
 ## Reasoning continuity on Codex/Grok
 
 This section applies to **incoming Messages**. Native Codex Responses preserves

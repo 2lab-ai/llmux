@@ -225,6 +225,9 @@ struct AggBlock {
     key: Option<String>,
     /// Item identity without the part suffix, for item-level lifecycle events.
     item: Option<String>,
+    phase: Option<String>,
+    /// A full snapshot may repeat, but no later event may revise it.
+    snapshot: bool,
     text: String,
     tool_id: String,
     tool_name: String,
@@ -256,6 +259,44 @@ impl AggBlock {
             BlockKind::ToolUse => &self.tool_args,
             _ => &self.text,
         }
+    }
+
+    fn check_tool(&self, item: &Value) -> Result<(), &'static str> {
+        if item.get("call_id").is_some_and(|id| id != &self.tool_id)
+            || item.get("name").is_some_and(|n| n != &self.tool_name)
+        {
+            return Err("conflicting tool identity");
+        }
+        Ok(())
+    }
+
+    fn text_block(&self, text: &str) -> Value {
+        let mut block = json!({"type": "text", "text": text});
+        if let Some(phase) = &self.phase {
+            block[super::responses_request::PHASE_FIELD] = json!(phase);
+        }
+        block
+    }
+
+    /// Deltas append; a snapshot includes the bytes already delivered. Never
+    /// overwrite those bytes, or split a finished call into a second block.
+    fn append(&mut self, data: &Value, full: bool) -> Result<(), &'static str> {
+        let mut bytes = data.as_str().ok_or("expected a string output payload")?;
+        let payload = match self.kind {
+            BlockKind::ToolUse => &mut self.tool_args,
+            _ => &mut self.text,
+        };
+        if full {
+            bytes = bytes
+                .strip_prefix(payload.as_str())
+                .ok_or("conflicting output snapshot")?;
+        }
+        if (self.snapshot || self.done) && !bytes.is_empty() {
+            return Err("output changed after completion");
+        }
+        self.snapshot |= full;
+        payload.push_str(bytes);
+        Ok(())
     }
 
     /// Payload not yet sent to the client as a delta.
@@ -455,6 +496,9 @@ pub struct ResponsesSseConverter {
     /// Hand the backend's reasoning back as signed `thinking` blocks; see
     /// [`Self::with_reasoning_replay`].
     reasoning_flavor: Option<ResponsesFlavor>,
+    phase_flavor: Option<ResponsesFlavor>,
+    /// An event can address the same item by id, output index or both.
+    items: Vec<(Option<String>, Option<u64>)>,
 }
 
 impl Default for ResponsesSseConverter {
@@ -492,6 +536,8 @@ impl ResponsesSseConverter {
             safeguards_requested: false,
             announced_tool_ids: Vec::new(),
             reasoning_flavor: None,
+            phase_flavor: None,
+            items: Vec::new(),
         }
     }
 
@@ -527,6 +573,12 @@ impl ResponsesSseConverter {
     /// ([`requests_thinking`]).
     pub fn with_reasoning_replay(mut self, flavor: Option<ResponsesFlavor>) -> Self {
         self.reasoning_flavor = flavor;
+        self
+    }
+
+    /// Opt in only for clients that carry text block metadata across turns.
+    pub fn with_phase_replay(mut self, flavor: Option<ResponsesFlavor>) -> Self {
+        self.phase_flavor = flavor;
         self
     }
 
@@ -603,26 +655,45 @@ impl ResponsesSseConverter {
         );
     }
 
-    /// Identity of the upstream output ITEM an event belongs to: the delta
-    /// events carry a top-level `item_id`, the lifecycle events carry
-    /// `item.id`, and both carry `output_index`. Captures predating
-    /// `output_index` carry neither and yield `None`, which routes by "whatever
-    /// holds the wire" — the pre-identity behavior.
-    fn item_key(value: &Value) -> Option<String> {
-        if let Some(id) = value.get("item_id").and_then(Value::as_str) {
-            return Some(format!("id:{id}"));
+    /// Intern both addresses, since the deltas and snapshots need not supply
+    /// the same subset. Never guess between two previously distinct items.
+    fn item_key(
+        &mut self,
+        id: Option<&Value>,
+        index: Option<u64>,
+    ) -> Result<Option<String>, &'static str> {
+        let id = id
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("invalid item id")
+            })
+            .transpose()?;
+        if id.is_none() && index.is_none() {
+            return Ok(None); // legacy: single active item
         }
-        if let Some(id) = value
-            .get("item")
-            .and_then(|i| i.get("id"))
-            .and_then(Value::as_str)
+        let mut matching = self
+            .items
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, (known, idx))| {
+                (id.is_some() && known.as_deref() == id) || (index.is_some() && *idx == index)
+            });
+        let Some((pos, (known, idx))) = matching.next() else {
+            self.items.push((id.map(str::to_owned), index));
+            return Ok(Some((self.items.len() - 1).to_string()));
+        };
+        if matching.next().is_some()
+            || known.as_deref().zip(id).is_some_and(|(a, b)| a != b)
+            || idx.zip(index).is_some_and(|(a, b)| a != b)
         {
-            return Some(format!("id:{id}"));
+            return Err("conflicting output item identity");
         }
-        value
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .map(|i| format!("idx:{i}"))
+        if known.is_none() {
+            *known = id.map(str::to_owned);
+        }
+        *idx = idx.or(index);
+        Ok(Some(pos.to_string()))
     }
 
     /// Index of the content PART within its item: `content_index` for message
@@ -637,12 +708,6 @@ impl ResponsesSseConverter {
             .unwrap_or(0)
     }
 
-    /// Full part identity, or `None` when the event carries no item identity
-    /// at all (legacy captures route by the wire instead).
-    fn part_key(value: &Value) -> Option<String> {
-        Self::item_key(value).map(|item| format!("{item}#{}", Self::part_index(value)))
-    }
-
     fn position_of(&self, key: &str, kind: BlockKind) -> Option<usize> {
         self.blocks
             .iter()
@@ -650,10 +715,18 @@ impl ResponsesSseConverter {
     }
 
     fn push_block(&mut self, key: Option<String>, item: Option<String>, kind: BlockKind) -> usize {
+        let phase = item.as_ref().and_then(|id| {
+            self.blocks
+                .iter()
+                .find(|b| b.item.as_ref() == Some(id))
+                .and_then(|b| b.phase.clone())
+        });
         self.blocks.push(AggBlock {
             kind,
             key,
             item,
+            phase,
+            snapshot: false,
             text: String::new(),
             tool_id: String::new(),
             tool_name: String::new(),
@@ -686,13 +759,236 @@ impl ResponsesSseConverter {
         self.push_block(None, None, kind)
     }
 
-    /// The block for a newly ANNOUNCED item (`response.output_item.added`):
-    /// its part 0, created fresh unless this exact part was already seen.
-    fn route_new(&mut self, key: Option<&str>, item: Option<&str>, kind: BlockKind) -> usize {
-        match key.and_then(|key| self.position_of(key, kind)) {
-            Some(pos) => pos,
-            None => self.push_block(key.map(str::to_string), item.map(str::to_string), kind),
+    fn tool_item(&mut self, pos: usize, item: &Value, added: bool) -> Result<(), &'static str> {
+        if self.blocks[pos].tool_id.is_empty() {
+            let (Some(call), Some(name)) = (item["call_id"].as_str(), item["name"].as_str()) else {
+                return Err("missing tool identity");
+            };
+            if call.trim().is_empty()
+                || name.trim().is_empty()
+                || self.blocks.iter().any(|b| b.tool_id == call)
+            {
+                return Err("invalid tool identity");
+            }
+            self.blocks[pos].tool_id = call.to_owned();
+            self.blocks[pos].tool_name = name.to_owned();
+            self.saw_tool_use = true;
         }
+        let block = &mut self.blocks[pos];
+        block.check_tool(item)?;
+        if let Some(args) = item.get("arguments") {
+            block.append(args, !added)?;
+        }
+        // An empty announcement is a placeholder, not a completed no-arg
+        // call. Leave it open for the last snapshot or the cap marker.
+        if !added {
+            // An explicitly interrupted call isn't a no-arg invocation, even
+            // when a gateway repeats an empty string on output_item.done.
+            if item["status"] == "incomplete" {
+                block.tool_args.push_str(TRUNCATION_MARKER);
+            } else if item.get("status").is_some_and(|s| s != "completed") {
+                return Err("invalid final tool status");
+            }
+            block.done = (block.snapshot || !block.tool_args.is_empty())
+                && tool_args_executable(&block.tool_args);
+        }
+        Ok(())
+    }
+
+    /// Announcements, item snapshots and the terminal output array share the
+    /// same buffers. Only a new announcement takes the wire immediately.
+    fn output_item(
+        &mut self,
+        out: &mut Vec<u8>,
+        item: &Value,
+        id: Option<&str>,
+        added: bool,
+    ) -> Result<(), &'static str> {
+        let key = id.map(|id| format!("{id}#0"));
+        let existing = match key.as_deref() {
+            Some(k) => self.blocks.iter().position(|b| b.key.as_deref() == Some(k)),
+            None if !added => self.open_pos,
+            None => None,
+        };
+        let kind = match item["type"].as_str() {
+            Some("function_call") => BlockKind::ToolUse,
+            Some("message") => BlockKind::Text,
+            Some("reasoning") => {
+                if !added || id.is_some() {
+                    self.queue_reasoning(out, id, Some(item));
+                }
+                BlockKind::Thinking
+            }
+            None if !added && item.is_object() => existing
+                .map(|p| self.blocks[p].kind)
+                .ok_or("unknown output item")?,
+            None => return Err("missing output item type"),
+            _ => return Ok(()),
+        };
+        if existing.is_some_and(|p| self.blocks[p].kind != kind) {
+            return Err("conflicting output item type");
+        }
+        let mut first = existing;
+        if kind != BlockKind::Thinking {
+            self.ensure_started(out);
+            let pos =
+                *first.get_or_insert_with(|| self.push_block(key, id.map(str::to_owned), kind));
+            if kind == BlockKind::ToolUse {
+                self.tool_item(pos, item, added)?;
+            } else {
+                self.message_item(pos, item, id, added)?;
+            }
+            if added && existing.is_none() {
+                self.claim_wire(out, pos);
+                self.pump(out, pos);
+            }
+        }
+        if !added {
+            if kind != BlockKind::ToolUse {
+                for (pos, block) in self.blocks.iter_mut().enumerate() {
+                    if Some(pos) == first || (id.is_some() && block.item.as_deref() == id) {
+                        block.done = true;
+                    }
+                }
+            }
+            if self.open_pos.is_some_and(|pos| self.blocks[pos].done) {
+                self.close_wire(out);
+            }
+            self.flush_pending(out);
+        }
+        Ok(())
+    }
+
+    fn message_item(
+        &mut self,
+        first: usize,
+        item: &Value,
+        id: Option<&str>,
+        added: bool,
+    ) -> Result<(), &'static str> {
+        if let (Some(flavor), Some(phase)) = (self.phase_flavor, item["phase"].as_str()) {
+            if super::responses_request::known_phase(phase) {
+                self.blocks[first].phase = Some(format!("{}:{phase}", flavor.label()));
+            }
+        }
+        let Some(content) = item.get("content") else {
+            return Ok(());
+        };
+        let parts = content.as_array().ok_or("invalid message content")?;
+        for (i, part) in parts.iter().enumerate() {
+            if part["type"] == "output_text" {
+                let pos = if i == 0 {
+                    first
+                } else {
+                    let key = id.map(|id| format!("{id}#{i}"));
+                    self.route(key.as_deref(), id, BlockKind::Text)
+                };
+                self.blocks[pos].append(&part["text"], !added)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn terminal_output(
+        &mut self,
+        out: &mut Vec<u8>,
+        response: Option<&Value>,
+    ) -> Result<(), &'static str> {
+        if let Some(r) = response {
+            if r.get("status").is_some_and(|s| s != "completed") || !r["error"].is_null() {
+                return Err("upstream response did not complete");
+            }
+        }
+        if let Some(items) = response.and_then(|r| r.get("output")) {
+            let output = items.as_array().ok_or("invalid response output")?;
+            let legacy = self.items.is_empty();
+            for (i, item) in output.iter().enumerate() {
+                let key = self.item_key(item.get("id"), Some(i as u64))?;
+                // In old, strictly sequential captures only the final array
+                // supplies indexes. Bind existing blocks before reconciling.
+                if legacy {
+                    if let Some(block) = self.blocks.get_mut(i) {
+                        block.item.clone_from(&key);
+                        block.key = key.as_ref().map(|id| format!("{id}#0"));
+                    }
+                }
+                self.output_item(out, item, key.as_deref(), false)?;
+            }
+        }
+        if self
+            .blocks
+            .iter()
+            .any(|b| b.kind == BlockKind::ToolUse && b.tool_args.is_empty() && !b.snapshot)
+        {
+            return Err("missing final tool arguments");
+        }
+        Ok(())
+    }
+
+    fn output_event(
+        &mut self,
+        out: &mut Vec<u8>,
+        ty: &str,
+        value: &Value,
+    ) -> Result<(), &'static str> {
+        let kind = match ty {
+            "response.output_item.added" | "response.output_item.done" => None,
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                Some(BlockKind::ToolUse)
+            }
+            "response.output_text.delta" | "response.output_text.done" => Some(BlockKind::Text),
+            "response.content_part.done" if value["part"]["type"] == "output_text" => {
+                Some(BlockKind::Text)
+            }
+            "response.reasoning_summary_part.done"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done" => Some(BlockKind::Thinking),
+            _ => return Ok(()),
+        };
+        let item = &value["item"];
+        let index = value
+            .get("output_index")
+            .map(|i| i.as_u64().ok_or("invalid output index"))
+            .transpose()?;
+        let item_id = self.item_key(value.get("item_id").or_else(|| item.get("id")), index)?;
+        let id = item_id.as_deref();
+        let Some(kind) = kind else {
+            return self.output_item(out, item, id, ty.ends_with(".added"));
+        };
+        let key = id.map(|id| format!("{id}#{}", Self::part_index(value)));
+        let pos = if kind == BlockKind::ToolUse {
+            let pos = match key.as_deref() {
+                Some(key) => self.position_of(key, kind),
+                None => self.open_pos.filter(|&p| self.blocks[p].kind == kind),
+            }
+            .ok_or("arguments for unknown tool")?;
+            self.blocks[pos].check_tool(value)?;
+            pos
+        } else {
+            self.ensure_started(out);
+            self.route(key.as_deref(), id, kind)
+        };
+        let full = ty.ends_with(".done");
+        let payload = if !full {
+            &value["delta"]
+        } else if kind == BlockKind::ToolUse {
+            &value["arguments"]
+        } else if ty.ends_with("_part.done") {
+            &value["part"]["text"]
+        } else {
+            &value["text"]
+        };
+        self.blocks[pos].append(payload, full)?;
+        if ty.ends_with("_part.done") && id.is_some() {
+            self.blocks[pos].done = true;
+            if self.open_pos == Some(pos) {
+                self.close_wire(out);
+            }
+            self.flush_pending(out);
+        } else if !self.blocks[pos].done {
+            self.wire_and_pump(out, pos);
+        }
+        Ok(())
     }
 
     /// Give block `pos` the single open wire slot. Caller guarantees it is free.
@@ -708,7 +1004,7 @@ impl ResponsesSseConverter {
         }
         let block = &self.blocks[pos];
         let content_block = match block.kind {
-            BlockKind::Text => json!({"type": "text", "text": ""}),
+            BlockKind::Text => block.text_block(""),
             BlockKind::Thinking => json!({"type": "thinking", "thinking": "", "signature": ""}),
             BlockKind::ToolUse => json!({
                 "type": "tool_use",
@@ -1105,7 +1401,7 @@ impl ResponsesSseConverter {
             .blocks
             .iter()
             .filter_map(|block| match block.kind {
-                BlockKind::Text => Some(json!({"type": "text", "text": block.text})),
+                BlockKind::Text => Some(block.text_block(&block.text)),
                 BlockKind::Thinking => {
                     let mut thinking = json!({"type": "thinking", "thinking": block.text});
                     if !block.signature.is_empty() {
@@ -1227,7 +1523,9 @@ impl SseTransform for ResponsesSseConverter {
             return out;
         }
         let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
-            tracing::debug!(provider = self.tag, "unparseable upstream SSE data dropped");
+            if self.started || event.contains("event: response.") {
+                self.fail(&mut out, "malformed upstream SSE payload");
+            }
             return out;
         };
         // One real upstream event parsed (keepalives / [DONE] / unparseable
@@ -1273,167 +1571,6 @@ impl SseTransform for ResponsesSseConverter {
                 }
                 self.ensure_started(&mut out);
             }
-            "response.output_item.added" => {
-                self.ensure_started(&mut out);
-                // An item announcement addresses the item's part 0.
-                let key = Self::part_key(&value);
-                let item_key = Self::item_key(&value);
-                let item = value.get("item");
-                match item.and_then(|i| i.get("type")).and_then(Value::as_str) {
-                    Some("message") => {
-                        let pos =
-                            self.route_new(key.as_deref(), item_key.as_deref(), BlockKind::Text);
-                        self.claim_wire(&mut out, pos);
-                    }
-                    Some("function_call") => {
-                        let call_id = item
-                            .and_then(|i| i.get("call_id"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let name = item
-                            .and_then(|i| i.get("name"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        self.saw_tool_use = true;
-                        let pos =
-                            self.route_new(key.as_deref(), item_key.as_deref(), BlockKind::ToolUse);
-                        self.blocks[pos].tool_id = call_id;
-                        self.blocks[pos].tool_name = name;
-                        self.claim_wire(&mut out, pos);
-                    }
-                    // The codex gateway sends the finished ciphertext with the
-                    // announcement (239 of 239 items, 2026-11-10), so the
-                    // reasoning block is queued HERE, before any later item.
-                    // Only an identified item: the `done` below is the single
-                    // queueing point for a legacy capture with no ids.
-                    Some("reasoning") if item_key.is_some() => {
-                        self.queue_reasoning(&mut out, item_key.as_deref(), item);
-                    }
-                    _ => {} // other reasoning items open lazily via their deltas
-                }
-            }
-            "response.output_text.delta" => {
-                self.ensure_started(&mut out);
-                let key = Self::part_key(&value);
-                let item_key = Self::item_key(&value);
-                let text = value.get("delta").and_then(Value::as_str).unwrap_or("");
-                let pos = self.route(key.as_deref(), item_key.as_deref(), BlockKind::Text);
-                // Upstream text is relayed VERBATIM — appended byte for byte,
-                // no regex, no scrub. Anything that looks like an internal
-                // artifact is model output and ships unchanged.
-                self.blocks[pos].text.push_str(text);
-                self.wire_and_pump(&mut out, pos);
-            }
-            "response.reasoning_summary_text.delta" => {
-                self.ensure_started(&mut out);
-                let key = Self::part_key(&value);
-                let item_key = Self::item_key(&value);
-                let text = value.get("delta").and_then(Value::as_str).unwrap_or("");
-                let pos = self.route(key.as_deref(), item_key.as_deref(), BlockKind::Thinking);
-                self.blocks[pos].text.push_str(text);
-                self.wire_and_pump(&mut out, pos);
-            }
-            // Part-level completion: finish THAT part so a buffered sibling
-            // part can start streaming immediately, instead of everything
-            // draining at the terminal event.
-            "response.content_part.done" | "response.reasoning_summary_part.done" => {
-                let Some(key) = Self::part_key(&value) else {
-                    return out; // legacy capture: item-level `done` handles it
-                };
-                let Some(pos) = self
-                    .blocks
-                    .iter()
-                    .position(|b| b.key.as_deref() == Some(&key))
-                else {
-                    return out;
-                };
-                self.blocks[pos].done = true;
-                if self.open_pos == Some(pos) {
-                    self.close_wire(&mut out);
-                }
-                self.flush_pending(&mut out);
-            }
-            "response.function_call_arguments.delta" => {
-                // A function_call item has no content parts, so its arguments
-                // always address part 0.
-                let key = Self::part_key(&value);
-                // Accumulation is routed by IDENTITY and never depends on
-                // which block currently holds the wire — that dependency is
-                // exactly how interleaved argument bytes used to be dropped.
-                let pos = match key.as_deref() {
-                    Some(key) => match self.position_of(key, BlockKind::ToolUse) {
-                        Some(pos) => pos,
-                        None => {
-                            // Arguments for an item we never saw announced.
-                            // Inventing a `tool_use` with an empty id/name
-                            // would be worse than losing them.
-                            tracing::debug!(
-                                provider = self.tag,
-                                item = key,
-                                "argument delta for an unknown item dropped"
-                            );
-                            return out;
-                        }
-                    },
-                    // Legacy captures carry no identity: the live tool block is
-                    // the only possible target, exactly as before.
-                    None => match self.open_pos {
-                        Some(open) if self.blocks[open].kind == BlockKind::ToolUse => open,
-                        _ => return out,
-                    },
-                };
-                let partial = value.get("delta").and_then(Value::as_str).unwrap_or("");
-                self.blocks[pos].tool_args.push_str(partial);
-                self.wire_and_pump(&mut out, pos);
-            }
-            "response.output_item.done" => {
-                let item_key = Self::item_key(&value);
-                // The backend's own reasoning, for a client that asked for
-                // thinking: queued here unless its announcement already did.
-                self.queue_reasoning(&mut out, item_key.as_deref(), value.get("item"));
-                // Resolve the FINISHED item, not "whatever is open": with
-                // interleaved items a `done` routinely arrives for an item that
-                // is not the live one, and closing the live block there would
-                // truncate someone else's call. An item finishing finishes
-                // EVERY part it carries.
-                let positions: Vec<usize> = match item_key.as_deref() {
-                    Some(item) => (0..self.blocks.len())
-                        .filter(|&i| self.blocks[i].item.as_deref() == Some(item))
-                        .collect(),
-                    None => self.open_pos.into_iter().collect(),
-                };
-                if positions.is_empty() {
-                    // No block for this item (e.g. a reasoning item that never
-                    // emitted a summary) — nothing to finish.
-                    return out;
-                }
-                // A function_call item may deliver its full arguments only
-                // here, with no deltas streamed at all.
-                if let Some(&pos) = positions
-                    .iter()
-                    .find(|&&i| self.blocks[i].kind == BlockKind::ToolUse)
-                {
-                    if self.blocks[pos].tool_args.is_empty() {
-                        if let Some(arguments) = value
-                            .get("item")
-                            .and_then(|i| i.get("arguments"))
-                            .and_then(Value::as_str)
-                            .filter(|a| !a.is_empty())
-                        {
-                            self.blocks[pos].tool_args.push_str(arguments);
-                        }
-                    }
-                }
-                for &pos in &positions {
-                    self.blocks[pos].done = true;
-                }
-                if self.open_pos.is_some_and(|open| positions.contains(&open)) {
-                    self.close_wire(&mut out);
-                }
-                self.flush_pending(&mut out);
-            }
             "response.completed" => {
                 let response = value.get("response");
                 self.record_usage(response);
@@ -1446,6 +1583,8 @@ impl SseTransform for ResponsesSseConverter {
                     == Some("incomplete")
                 {
                     self.incomplete(&mut out, response);
+                } else if let Err(message) = self.terminal_output(&mut out, response) {
+                    self.fail(&mut out, message);
                 } else {
                     self.complete(&mut out, None);
                 }
@@ -1476,9 +1615,11 @@ impl SseTransform for ResponsesSseConverter {
                     .unwrap_or_else(|| "upstream error".to_string());
                 self.fail(&mut out, &message);
             }
-            // in_progress / content_part / output_text.done / reasoning
-            // bookkeeping events carry nothing the Anthropic stream needs.
-            _ => {}
+            _ => {
+                if let Err(message) = self.output_event(&mut out, &event_type, &value) {
+                    self.fail(&mut out, message);
+                }
+            }
         }
         out
     }
@@ -1651,7 +1792,13 @@ mod tests {
     /// Feed a scripted upstream sequence through a fresh converter and split
     /// the emitted bytes back into `(event_type, data)` pairs.
     fn run(events: &[Value]) -> (ResponsesSseConverter, Vec<(String, Value)>) {
-        let mut converter = ResponsesSseConverter::new();
+        run_with(ResponsesSseConverter::new(), events)
+    }
+
+    fn run_with(
+        mut converter: ResponsesSseConverter,
+        events: &[Value],
+    ) -> (ResponsesSseConverter, Vec<(String, Value)>) {
         let mut emitted = Vec::new();
         for e in events {
             emitted.extend_from_slice(&converter.on_event(&event(e)));
@@ -2262,6 +2409,189 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn completion_phase_replay_is_opt_in_and_only_on_known_text() {
+        let mut frames = text_only_turn();
+        frames[1]["item"]["phase"] = json!("commentary");
+        frames.splice(
+            4..4,
+            [
+                json!({"type":"response.output_item.done","item":{"id":"m","type":"message",
+                "phase":"final_answer","content":[{"type":"output_text","text":"ok"}]}}),
+                json!({"type":"response.output_item.done","item":{"id":"m2","type":"message",
+                "phase":"future","content":[{"type":"output_text","text":"!"}]}}),
+                json!({"type":"response.output_item.done","item":{"id":"f","type":"function_call",
+                "phase":"partial_answer","call_id":"c","name":"now","arguments":"{}"}}),
+            ],
+        );
+        for flavor in [
+            Some(ResponsesFlavor::Grok),
+            Some(ResponsesFlavor::Codex),
+            None,
+        ] {
+            let (converter, events) = run_with(
+                ResponsesSseConverter::new().with_phase_replay(flavor),
+                &frames,
+            );
+            let message = converter.into_message_json().unwrap();
+            let starts: Vec<_> = events
+                .iter()
+                .filter(|(t, _)| t == "content_block_start")
+                .collect();
+            for (i, phase) in ["commentary", "final_answer", "", ""].iter().enumerate() {
+                let expected = flavor
+                    .filter(|_| !phase.is_empty())
+                    .map(|f| json!(format!("{}:{phase}", f.label())));
+                assert_eq!(
+                    starts[i].1["content_block"].get("llmux_phase"),
+                    expected.as_ref()
+                );
+                assert_eq!(message["content"][i].get("llmux_phase"), expected.as_ref());
+            }
+        }
+    }
+
+    #[test]
+    fn completion_only_parallel_reads_keep_their_inputs() {
+        let read = |n| {
+            json!({"type":"function_call", "id":format!("f{n}"),
+                              "call_id":format!("c{n}"), "name":"Read"})
+        };
+        let (converter, events) = run(&[
+            json!({"type":"response.output_item.added","output_index":0,"item":read(1)}),
+            json!({"type":"response.output_item.added","output_index":1,"item":read(2)}),
+            json!({"type":"response.function_call_arguments.done","item_id":"f2",
+                   "arguments":r#"{"file_path":"b"}"#}),
+            json!({"type":"response.output_item.done","output_index":1,"item":read(2)}),
+            json!({"type":"response.function_call_arguments.done","output_index":0,
+                   "arguments":r#"{"file_path":"a"}"#}),
+            json!({"type":"response.output_item.done","output_index":0,"item":read(1)}),
+            json!({"type":"response.completed","response":{"output":[read(1),read(2)]}}),
+        ]);
+        let message = converter.into_message_json().unwrap();
+        assert_eq!(streamed_tool_calls(&events).len(), 2);
+        for (i, path) in ["a", "b"].iter().enumerate() {
+            let input = json!({"file_path":path});
+            assert_eq!(partial_json(&events, i as u64), input.to_string());
+            assert_eq!(message["content"][i]["input"], input);
+            assert_eq!(message["content"][i]["id"], format!("c{}", i + 1));
+        }
+    }
+
+    #[test]
+    fn completion_snapshots_finish_prefixes_once() {
+        let mut frames = completed_with_tool_args(r#"{"x":"水"}"#);
+        frames[2]["delta"] = json!(r#"{"x":""#);
+        for repeat in [false, true] {
+            if repeat {
+                frames.insert(
+                    3,
+                    json!({"type":"response.function_call_arguments.done",
+                    "item_id":"fc_1","arguments":frames[3]["item"]["arguments"]}),
+                );
+            }
+            let (converter, events) = run(&frames);
+            assert_eq!(partial_json(&events, 0), r#"{"x":"水"}"#);
+            assert_eq!(
+                converter.into_message_json().unwrap()["content"][0]["input"]["x"],
+                "水"
+            );
+        }
+        let (converter, events) = run(&[
+            json!({"type":"response.output_text.delta","item_id":"m","delta":"안"}),
+            json!({"type":"response.output_text.done","item_id":"m","text":"안녕"}),
+            json!({"type":"response.output_text.done","item_id":"m","content_index":1,"text":"!"}),
+            json!({"type":"response.content_part.done","item_id":"m","content_index":2,
+                   "part":{"type":"output_text","text":"?"}}),
+            json!({"type":"response.completed"}),
+        ]);
+        assert_eq!(streamed_text(&events), "안녕!?");
+        assert_eq!(
+            converter.into_message_json().unwrap()["content"][1]["text"],
+            "!"
+        );
+    }
+
+    #[test]
+    fn completion_final_items_work_with_or_without_announcements() {
+        let text =
+            json!({"type":"message","id":"m","content":[{"type":"output_text","text":"Hi"}]});
+        let tool = json!({"type":"function_call","id":"f","call_id":"c","name":"Read",
+                          "arguments":r#"{"file_path":"a"}"#});
+        let frames = [
+            json!({"type":"response.output_item.done","item":text}),
+            json!({"type":"response.output_item.done","item":tool}),
+            json!({"type":"response.completed","response":{"output":[text,tool]}}),
+        ];
+        for start in [0, 2] {
+            let (converter, events) = run(&frames[start..]);
+            assert_eq!(streamed_text(&events), "Hi");
+            assert_eq!(streamed_tool_calls(&events), [("c".into(), "Read".into())]);
+            assert_eq!(partial_json(&events, 1), tool["arguments"]);
+            let message = converter.into_message_json().unwrap();
+            assert_eq!(message["stop_reason"], "tool_use");
+            assert_eq!(message["content"][1]["input"]["file_path"], "a");
+        }
+    }
+
+    #[test]
+    fn completion_empty_placeholders_are_not_finished_calls() {
+        let frames = completed_with_tool_args("");
+        let mut item = frames[3].clone();
+        item["item"].as_object_mut().unwrap().remove("arguments");
+        for terminal in [frames[4].clone(), json!({"type":"response.failed"})] {
+            let (converter, events) = run(&[frames[1].clone(), item.clone(), terminal]);
+            assert_eq!(types(&events).last(), Some(&"error"));
+            assert!(!types(&events).contains(&"content_block_stop"));
+            assert!(converter.into_message_json().is_none());
+        }
+        item["item"]["status"] = json!("incomplete");
+        item["item"]["arguments"] = json!("");
+        let (converter, events) = run(&[
+            frames[1].clone(),
+            item,
+            incomplete_event(Some("max_output_tokens")),
+        ]);
+        assert_eq!(partial_json(&events, 0), TRUNCATION_MARKER);
+        assert!(aggregate_tool_calls(&converter.into_message_json().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn completion_legacy_final_output_does_not_duplicate_the_live_block() {
+        let (converter, events) = run(&[
+            json!({"type":"response.output_text.delta","delta":"he"}),
+            json!({"type":"response.completed","response":{"output":[{"type":"message",
+                   "content":[{"type":"output_text","text":"hello"}]}]}}),
+        ]);
+        assert_eq!(streamed_text(&events), "hello");
+        assert_eq!(
+            converter.into_message_json().unwrap()["content"][0]["text"],
+            "hello"
+        );
+    }
+
+    #[test]
+    fn completion_invalid_or_conflicting_snapshots_fail_closed() {
+        let frames = completed_with_tool_args(r#"{"x":1}"#);
+        for bad in [
+            json!({"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":null}),
+            json!({"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":"{"}),
+            json!({"type":"response.function_call_arguments.done","item_id":"other","arguments":"{}"}),
+            json!({"type":"response.output_item.done","item":{"id":"fc_1","arguments":[]}}),
+            json!({"type":"response.output_item.done","item":{"type":"function_call","id":"new","arguments":"{}"}}),
+        ] {
+            let (converter, events) = run(&[frames[1].clone(), bad.clone(), frames[4].clone()]);
+            assert_eq!(types(&events).last(), Some(&"error"), "{bad}");
+            assert!(!types(&events).contains(&"message_stop"));
+            assert!(converter.into_message_json().is_none());
+        }
+        let mut conflict = frames;
+        conflict[3]["item"]["arguments"] = json!(r#"{"x":2}"#);
+        let (converter, events) = run(&conflict);
+        assert_eq!(types(&events).last(), Some(&"error"));
+        assert!(converter.into_message_json().is_none());
     }
 
     #[test]

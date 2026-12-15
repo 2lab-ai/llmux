@@ -93,6 +93,18 @@ impl ResponsesFlavor {
     }
 }
 
+/// Claude Code echoes extra fields on text blocks, not on the parent message.
+pub(crate) const PHASE_FIELD: &str = "llmux_phase";
+
+pub(crate) fn known_phase(phase: &str) -> bool {
+    matches!(phase, "commentary" | "partial_answer" | "final_answer")
+}
+
+fn replay_phase(block: &Value, flavor: ResponsesFlavor) -> Option<&str> {
+    let (source, phase) = block.get(PHASE_FIELD)?.as_str()?.split_once(':')?;
+    (source == flavor.label() && known_phase(phase)).then_some(phase)
+}
+
 /// Prefix of the `signature` llmux puts on a `thinking` block that carries a
 /// Responses backend's own reasoning (spec §R4). The full form is
 /// `llmux-rs1:<flavor>:<encrypted_content>`: the backend's opaque reasoning
@@ -256,6 +268,9 @@ pub fn build_responses_body(
         "store": false,
         "stream": true,
     });
+    if let Some(format) = converted.output_format {
+        upstream["text"] = json!({"format": format});
+    }
     // Tools travel as a trio. With no tools, `tool_choice` is vacuous
     // (`auto`/`none` mean the same thing) and `parallel_tool_calls` has nothing
     // to parallelize, while xAI is documented to REJECT a `tool_choice` without
@@ -308,6 +323,7 @@ struct Converted {
     tool_choice: Option<Value>,
     parallel_tool_calls: Option<bool>,
     max_output_tokens: Option<u64>,
+    output_format: Option<Value>,
     report: CompatibilityReport,
 }
 
@@ -462,8 +478,66 @@ fn convert(
         tool_choice,
         parallel_tool_calls,
         max_output_tokens,
+        output_format: output_format(body)?,
         report: report.finish(),
     })
+}
+
+fn strict_flag(value: &Value, path: &str, default: bool) -> Result<bool, ProviderError> {
+    match value.get("strict") {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(strict)) => Ok(*strict),
+        Some(_) => Err(invalid(&format!("{path}.strict"), "expected a boolean")),
+    }
+}
+
+/// Forward the schema verbatim: making an optional property required to fit
+/// a gateway's strict subset would silently change the caller's contract.
+fn output_format(body: &Value) -> Result<Option<Value>, ProviderError> {
+    let Some(format) = body
+        .pointer("/output_config/format")
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(None);
+    };
+    if format["type"] != "json_schema" {
+        return Err(invalid("output_config.format", "expected json_schema"));
+    }
+    if !format["schema"].is_object() {
+        return Err(invalid(
+            "output_config.format.schema",
+            "expected a JSON Schema object",
+        ));
+    }
+    let name = match format.get("name") {
+        None => "response",
+        Some(Value::String(s))
+            if (1..=64).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) =>
+        {
+            s
+        }
+        Some(_) => {
+            return Err(invalid(
+                "output_config.format.name",
+                "expected 1–64 letters, digits, underscores or hyphens",
+            ))
+        }
+    };
+    let strict = strict_flag(format, "output_config.format", true)?;
+    let mut result =
+        json!({"type":"json_schema", "name":name, "schema":format["schema"], "strict":strict});
+    if let Some(description) = format.get("description").filter(|v| !v.is_null()) {
+        if !description.is_string() {
+            return Err(invalid(
+                "output_config.format.description",
+                "expected a string",
+            ));
+        }
+        result["description"] = description.clone();
+    }
+    Ok(Some(result))
 }
 
 /// Shape check for the top-level `thinking` config. Nothing here reaches the
@@ -593,6 +667,19 @@ fn convert_message(
                         let value = block.get("text").and_then(Value::as_str).ok_or_else(|| {
                             invalid(&format!("{bpath}.text"), "expected a string")
                         })?;
+                        // Claude Code can group several text blocks and a tool
+                        // in one assistant turn. Never merge a phased message
+                        // with its neighbours or apply its phase to a tool.
+                        if out_role == "assistant" && !value.is_empty() {
+                            if let Some(phase) = replay_phase(block, flavor) {
+                                flush_text(&mut parts, &mut text, text_type);
+                                flush_message(input, &mut parts, out_role);
+                                input
+                                    .push(json!({"type":"message", "role":out_role, "phase":phase,
+                                    "content":[{"type":text_type, "text":value}]}));
+                                continue;
+                            }
+                        }
                         if !text.is_empty() {
                             text.push('\n');
                         }
@@ -1335,7 +1422,7 @@ fn convert_tools(tools: &Value) -> Result<Vec<Value>, ProviderError> {
             }
         };
         function.insert("parameters".into(), parameters);
-        function.insert("strict".into(), json!(false));
+        function.insert("strict".into(), json!(strict_flag(tool, &path, false)?));
         functions.push(Value::Object(function));
     }
     Ok(functions)
@@ -2109,6 +2196,92 @@ mod tests {
             "the failure is explicit in the text: {output:?}"
         );
         assert!(output.contains("ENOENT: /etc/nope"), "{output:?}");
+    }
+
+    #[test]
+    fn coding_controls_preserve_explicit_schemas_without_rewriting_optional_tools() {
+        let schema = json!({"type":"object","properties":{"value":{"type":"string"}},
+            "required":["value"],"additionalProperties":false});
+        let mut body = json!({"messages":[], "output_config":{"format":{"type":"json_schema","schema":schema}},
+            "tools":[{"name":"lookup","input_schema":schema,"strict":true},
+                     {"name":"optional","input_schema":{"type":"object","properties":{"q":{"type":"string"}}}}]});
+        for flavor in [Codex, Grok] {
+            let wire = build(&body, flavor);
+            assert_eq!(
+                wire["text"]["format"],
+                json!({"type":"json_schema","name":"response","schema":schema,"strict":true})
+            );
+            assert_eq!(wire["tools"][0]["strict"], true);
+            assert_eq!(wire["tools"][1]["strict"], false);
+            assert_eq!(
+                wire["tools"][1]["parameters"],
+                body["tools"][1]["input_schema"]
+            );
+            assert!(report(&body, flavor).is_empty());
+        }
+        body["output_config"]["format"] = json!({"type":"json_schema","name":"report","strict":false,"description":"Result","schema":schema});
+        assert_eq!(
+            build(&body, Grok)["text"]["format"],
+            body["output_config"]["format"]
+        );
+        body["output_config"] = json!({"effort":"high"});
+        assert!(build(&body, Codex).get("text").is_none());
+    }
+
+    #[test]
+    fn coding_controls_reject_malformed_shapes_in_validation_and_assembly() {
+        for (body, path) in [
+            (
+                json!({"messages":[],"tools":[{"name":"read","strict":"yes"}]}),
+                "tools[0].strict",
+            ),
+            (
+                json!({"messages":[],"output_config":{"format":{"type":"text"}}}),
+                "output_config.format",
+            ),
+            (
+                json!({"messages":[],"output_config":{"format":{"type":"json_schema","schema":[]}}}),
+                "output_config.format.schema",
+            ),
+            (
+                json!({"messages":[],"output_config":{"format":{"type":"json_schema","name":"bad name","schema":{}}}}),
+                "output_config.format.name",
+            ),
+        ] {
+            for flavor in [Codex, Grok] {
+                assert!(validate_request(&body, flavor, false).is_err());
+                assert!(reject(&body, flavor).contains(path));
+            }
+        }
+    }
+
+    #[test]
+    fn coding_controls_replay_only_matching_assistant_phases_without_merging_them() {
+        let body = json!({"messages":[
+            {"role":"user","content":[{"type":"text","text":"question","llmux_phase":"codex:commentary"}]},
+            {"role":"assistant","content":[
+                {"type":"text","text":"first","llmux_phase":"codex:commentary"},
+                {"type":"text","text":"second","llmux_phase":"codex:partial_answer"},
+                {"type":"text","text":"third","llmux_phase":"codex:final_answer"},
+                {"type":"tool_use","name":"Read","id":"call_1","input":{}},
+                {"type":"text","text":"unknown","llmux_phase":"codex:invented"}
+            ]}
+        ]});
+        let wire = build(&body, Codex);
+        let items = &wire["input"];
+        assert!(items[0].get("phase").is_none());
+        assert_eq!(items[1]["phase"], "commentary");
+        assert_eq!(items[2]["phase"], "partial_answer");
+        assert_eq!(items[3]["phase"], "final_answer");
+        assert_eq!(items[4]["type"], "function_call");
+        assert!(items[5].get("phase").is_none());
+        assert!(!wire.to_string().contains("llmux_phase"));
+        let foreign = build(&body, Grok);
+        assert!(foreign["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v.get("phase").is_none()));
     }
 
     // ---- R2: tool_choice ----

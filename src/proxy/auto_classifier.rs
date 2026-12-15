@@ -254,7 +254,6 @@ pub struct Route {
     pub target: Target,
     contract: Contract,
     stop: Option<&'static str>,
-    pub title_format: Option<Value>,
     pub omitted_temperature: bool,
 }
 
@@ -305,24 +304,17 @@ impl Route {
             target,
             contract,
             stop,
-            title_format: None,
             omitted_temperature: false,
         })
     }
 
-    pub fn utility(
-        mut body: Value,
-        target: Target,
-        title_format: Option<Value>,
-        omitted_temperature: bool,
-    ) -> Self {
+    pub fn utility(mut body: Value, target: Target, omitted_temperature: bool) -> Self {
         body["model"] = json!(target.body_model());
         Self {
             body: Bytes::from(body.to_string()),
             target,
             contract: Contract::Utility,
             stop: None,
-            title_format,
             omitted_temperature,
         }
     }
