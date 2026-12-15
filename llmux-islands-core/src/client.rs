@@ -1,9 +1,10 @@
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use llmux::dashboard::DashboardDoc;
-use reqwest::{Method, StatusCode, Url};
+use reqwest::{header::HeaderValue, Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -204,13 +205,71 @@ pub struct DaemonClient {
     endpoint: Url,
     remote: bool,
     api_key: Option<SecretString>,
+    local: Option<LocalControl>,
     timeout: Duration,
     http: reqwest::Client,
 }
 
+struct LocalControl {
+    load: Box<dyn Fn() -> Option<SecretString> + Send + Sync>,
+    // Zero retires this client when the user selects another connection.
+    generation: AtomicU64,
+}
+
+impl LocalControl {
+    fn header(&self) -> Result<HeaderValue, ClientError> {
+        let unavailable = || {
+            ClientError::new(
+                ClientErrorKind::MissingApiKey,
+                "Local connection unavailable. Check the llmux installation and port, then retry.",
+            )
+        };
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation == 0 {
+            return Err(unavailable());
+        }
+        let key = (self.load)().ok_or_else(unavailable)?;
+        if self.generation.load(Ordering::Acquire) != generation
+            || key.is_empty()
+            || key.expose_secret().len() > 4096
+        {
+            return Err(unavailable());
+        }
+        let mut value = HeaderValue::from_str(key.expose_secret()).map_err(|_| unavailable())?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+}
+
 impl DaemonClient {
     pub fn new(config: ClientConfig) -> Result<Self, ClientError> {
-        let http = reqwest::Client::builder()
+        Self::build(config, reqwest::Client::builder())
+    }
+
+    /// Opt in only from a native executor with a trusted CLI handoff. Pin the
+    /// destination to the CLI's numeric loopback endpoint and bypass proxies.
+    /// The loader runs on the caller's worker thread once per request.
+    pub fn new_local_with_handoff(
+        port: u16,
+        load: impl Fn(u16) -> Option<SecretString> + Send + Sync + 'static,
+    ) -> Result<Self, ClientError> {
+        let config = ClientConfig::new(format!("http://127.0.0.1:{port}"))?;
+        let mut client = Self::build(config, reqwest::Client::builder().no_proxy())?;
+        client.local = Some(LocalControl {
+            load: Box::new(move || load(port)),
+            generation: AtomicU64::new(1),
+        });
+        Ok(client)
+    }
+
+    pub fn retire_local_connection(&self) {
+        if let Some(local) = &self.local {
+            local.generation.store(0, Ordering::Release);
+        }
+    }
+
+    fn build(config: ClientConfig, builder: reqwest::ClientBuilder) -> Result<Self, ClientError> {
+        let http = builder
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| {
@@ -239,6 +298,7 @@ impl DaemonClient {
             endpoint: config.endpoint,
             remote: config.remote,
             api_key: config.api_key,
+            local: None,
             timeout: config.timeout,
             http,
         })
@@ -633,7 +693,7 @@ impl DaemonClient {
                 |reason| ClientError::refused(status, &reason),
             ));
         }
-        Self::decode_success(response).await
+        self.decode_success(response).await
     }
 
     fn request(&self, method: Method, path: &str) -> Result<reqwest::RequestBuilder, ClientError> {
@@ -648,6 +708,19 @@ impl DaemonClient {
         method: Method,
         url: Url,
     ) -> Result<reqwest::RequestBuilder, ClientError> {
+        if let Some(local) = &self.local {
+            if url.origin() != self.endpoint.origin() || !url.path().starts_with("/llmux/") {
+                return Err(ClientError::new(
+                    ClientErrorKind::InvalidEndpoint,
+                    "invalid local control endpoint",
+                ));
+            }
+            return Ok(self
+                .http
+                .request(method, url)
+                .timeout(self.timeout)
+                .header("x-api-key", local.header()?));
+        }
         let mut request = self.http.request(method, url).timeout(self.timeout);
         if self.remote {
             let api_key = self.api_key.as_ref().ok_or_else(|| {
@@ -669,13 +742,29 @@ impl DaemonClient {
             .send()
             .await
             .map_err(|error| ClientError::from_reqwest(&error))?;
-        Self::decode_success(response).await
+        self.decode_success(response).await
     }
 
     async fn decode_success<T: DeserializeOwned>(
+        &self,
         response: reqwest::Response,
     ) -> Result<T, ClientError> {
         let status = response.status();
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            if let Some(local) = &self.local {
+                // Discard concurrent loads started before the rejection. No
+                // automatic replay: another attempt needs its own fresh key.
+                let current = local.generation.load(Ordering::Acquire);
+                if current != 0 {
+                    let _ = local.generation.compare_exchange(
+                        current,
+                        current.wrapping_add(1),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+            }
+        }
         if !status.is_success() {
             return Err(ClientError::http(status));
         }

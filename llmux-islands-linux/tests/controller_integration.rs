@@ -606,6 +606,7 @@ fn connection_apply_without_a_new_key_preserves_the_configured_secret() {
     let mut model = model();
     model.set_platform_state(
         LocalSettings {
+            endpoint: "https://daemon.example:8443".into(),
             api_key: Some(ApiKey::new(secret)),
             ..LocalSettings::default()
         },
@@ -629,6 +630,58 @@ fn connection_apply_without_a_new_key_preserves_the_configured_secret() {
         }] if api_key.expose_secret() == secret
     ));
     assert!(!model.state_json().expect("UiState JSON").contains(secret));
+}
+
+#[test]
+fn connection_changes_cannot_transfer_a_saved_key_to_another_endpoint() {
+    let configured = || {
+        let mut app = model();
+        app.set_platform_state(
+            LocalSettings {
+                endpoint: "https://daemon.example:8443".into(),
+                api_key: Some(ApiKey::new("test-previous-secret")),
+                ..LocalSettings::default()
+            },
+            false,
+            "self-managed",
+        );
+        app
+    };
+    for payload in [
+        r#"{"scheme":"https","host":"another.example","port":8443,"api_key_mode":"keep"}"#,
+        r#"{"scheme":"https","host":"daemon.example","port":8444}"#,
+    ] {
+        let mut app = configured();
+        let result = app.dispatch("connection_apply_requested", payload, 6_000);
+        assert!(result.effects.is_empty());
+        assert!(result.error.is_some());
+        assert!(!app.state_json().unwrap().contains("test-previous-secret"));
+    }
+    let changed = configured().dispatch(
+        "connection_apply_requested",
+        r#"{"scheme":"https","host":"another.example","port":8443,"api_key_mode":"replace","api_key":"test-new-secret"}"#,
+        6_000,
+    );
+    assert!(matches!(
+        changed.effects.as_slice(),
+        [Effect::PersistSettings {
+            change: LocalSettingsChange::ConnectionApplied { api_key: Some(key), .. },
+            ..
+        }] if key.expose_secret() == "test-new-secret"
+    ));
+    for payload in [
+        r#"{"host":"127.0.0.1","port":3456,"api_key_mode":"keep"}"#,
+        r#"{"host":"::1","port":3456,"api_key_mode":"replace","api_key":"test-new-secret"}"#,
+    ] {
+        let local = configured().dispatch("connection_apply_requested", payload, 6_000);
+        assert!(matches!(
+            local.effects.as_slice(),
+            [Effect::PersistSettings {
+                change: LocalSettingsChange::ConnectionApplied { api_key: None, .. },
+                ..
+            }]
+        ));
+    }
 }
 
 #[test]
