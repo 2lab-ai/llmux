@@ -18,6 +18,17 @@ pub fn is_responses_path(path: &str) -> bool {
     matches!(path.split('?').next(), Some("/v1/responses" | "/responses"))
 }
 
+fn output_cap(v: &Value) -> Result<Option<u64>, String> {
+    match &v["max_output_tokens"] {
+        Value::Null => Ok(None),
+        cap => cap
+            .as_u64()
+            .filter(|&n| n > 0)
+            .map(Some)
+            .ok_or_else(|| "max_output_tokens must be a positive integer".into()),
+    }
+}
+
 pub fn validate(body: &[u8]) -> Result<Value, String> {
     let v: Value = serde_json::from_slice(body).map_err(|_| "body must be a JSON object")?;
     if !v.is_object() {
@@ -58,11 +69,7 @@ pub fn validate(body: &[u8]) -> Result<Value, String> {
     if v.get("tools").is_some_and(|x| !x.is_array()) {
         return Err("tools must be an array".into());
     }
-    if let Some(cap) = v.get("max_output_tokens") {
-        if !cap.as_u64().is_some_and(|n| n > 0) {
-            return Err("max_output_tokens must be a positive integer".into());
-        }
-    }
+    output_cap(&v)?;
     if let Some(instructions) = v.get("instructions") {
         if !instructions.is_null() && !instructions.is_string() {
             return Err("instructions must be a string".into());
@@ -408,11 +415,9 @@ pub(crate) fn translate(v: &Value, served: BackendGroup) -> Result<Translated, S
     }
     let mut result =
         json!({"model":v["model"],"messages":messages,"system":system,"tools":tools,"stream":true});
-    if let Some(cap) = v.get("max_output_tokens") {
-        if !cap.as_u64().is_some_and(|n| n > 0) {
-            return Err("max_output_tokens must be a positive integer".into());
-        }
-        result["max_tokens"] = cap.clone();
+    let cap = output_cap(v)?;
+    if let Some(cap) = cap {
+        result["max_tokens"] = json!(cap);
     }
     if let Some(effort) = v.pointer("/reasoning/effort").and_then(Value::as_str) {
         let effort = match effort {
@@ -460,7 +465,7 @@ pub(crate) fn translate(v: &Value, served: BackendGroup) -> Result<Translated, S
             report.omit("tools.web_search");
         }
     }
-    if sdk && v.get("max_output_tokens").is_some() && (format.is_some() || web_search) {
+    if sdk && cap.is_some() && (format.is_some() || web_search) {
         report.warn("max_output_tokens_semantics");
     }
     if let Some(choice) = v.get("tool_choice") {

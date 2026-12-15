@@ -382,6 +382,11 @@ A matching snapshot contributes just the missing suffix. A conflicting snapshot 
 an error, not a successful call with empty arguments. When the output cap ends a
 turn, llmux keeps the partial text and completed calls. An unfinished call stays
 inert even if its argument prefix is valid JSON (`completion_cap*`, 2026-12-15).
+A tool with `status: completed` can close before the response ends. Without a
+status, llmux holds the block stop until the terminal event can confirm or
+revoke the call. A malformed terminal batch releases none of its recovered
+calls. Older sequential streams match items independently of how many blocks
+they produced (`terminal_*` in `src/provider/responses.rs`, 2026-12-15).
 After a conversion error, llmux sends no further output. If the relay receives
 a terminal usage record, llmux still counts it once
 (`completion_rejected_tool_still_meters_the_first_terminal_once`, 2026-12-15).
@@ -525,7 +530,7 @@ Codex sends Responses and the following additional contracts apply:
 | Axis | Codex subscription backend | Claude Agent SDK backend |
 |---|---|---|
 | Endpoint/auth | Native gateway Responses, leased Codex token; ingress Bearer is a llmux key | Official SDK 0.3.321 (Claude Code 2.1.321, pinned 2026-11-21), isolated leased Claude OAuth/API key; no direct HTTP fallback |
-| Output cap | `max_output_tokens` omitted + headers; strict policy rejects | Mapped to SDK `CLAUDE_CODE_MAX_OUTPUT_TOKENS` |
+| Output cap | A positive `max_output_tokens` is omitted with headers; strict mode rejects it. `null` means no cap in either mode (`responses_native_null_cap_is_unset_in_both_modes`, 2026-12-15). | A positive cap maps to SDK `CLAUDE_CODE_MAX_OUTPUT_TOKENS`; `null` is unset. |
 | Reasoning | Native items/encrypted content preserved; existing model effort policy applies | SDK effort mapped; foreign reasoning history omitted + headers; private signatures are not fabricated |
 | Structured output | Native `text.format` reaches the gateway | SDK outputFormat validates the supplied JSON Schema; object and scalar/array/null results return as JSON text |
 | Tools/images | Native function/custom/namespace/additional-tools payloads preserved | Structured transcript and MCP definitions; caller executes tools in Codex; string custom inputs and namespaces restored; user/tool-result images retained |

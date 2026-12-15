@@ -2192,7 +2192,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 translated = Some(prepared.body);
             } else if ctx
                 .responses_input()
-                .is_some_and(|v| v.get("max_output_tokens").is_some())
+                .is_some_and(|v| !v["max_output_tokens"].is_null())
             {
                 // Already validated by Responses decode; native Codex omits it.
                 report.omit("max_output_tokens");

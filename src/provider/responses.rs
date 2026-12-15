@@ -191,6 +191,46 @@ enum BlockKind {
     ToolUse,
 }
 
+impl BlockKind {
+    fn from_item(item: &Value) -> Option<Self> {
+        match item["type"].as_str()? {
+            "function_call" => Some(Self::ToolUse),
+            "message" => Some(Self::Text),
+            "reasoning" => Some(Self::Thinking),
+            _ => None,
+        }
+    }
+}
+
+/// Old sequential streams can omit both IDs and indexes. Count items, not
+/// content blocks: one reasoning item can emit zero, one or several blocks.
+#[derive(Debug, Default)]
+struct LegacyItems {
+    kinds: Vec<BlockKind>,
+    active: Option<BlockKind>,
+}
+
+impl LegacyItems {
+    fn address(&mut self, event: &str, kind: Option<BlockKind>) -> Option<String> {
+        let kind = kind.or(self.active)?;
+        if event == "response.output_item.added" || self.active != Some(kind) {
+            self.kinds.push(kind);
+        }
+        self.active = (event != "response.output_item.done").then_some(kind);
+        Some(format!("legacy:{}", self.kinds.len() - 1))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockState {
+    Open,
+    /// Statusless output_item.done: valid unless the terminal contradicts it.
+    /// Do not release the block stop (which can trigger execution) just yet.
+    Provisional,
+    Done,
+    Interrupted,
+}
+
 /// The single byte appended to an interrupted tool call's arguments so the
 /// client's accumulated `partial_json` cannot parse into anything runnable.
 /// See the §3b contract in `docs/responses-compatibility/trace.md`.
@@ -220,8 +260,7 @@ fn tool_args_executable(args: &str) -> bool {
 #[derive(Debug)]
 struct AggBlock {
     kind: BlockKind,
-    /// Full part identity (`{item}#{part}`). `None` for legacy captures that
-    /// carry no identity at all.
+    /// Full part identity (`{item}#{part}`), including sequential legacy slots.
     key: Option<String>,
     /// Item identity without the part suffix, for item-level lifecycle events.
     item: Option<String>,
@@ -243,8 +282,7 @@ struct AggBlock {
     /// Bytes of the payload already emitted as deltas. Deltas are appended as
     /// whole strings, so this is always on a char boundary.
     emitted: usize,
-    /// Upstream `output_item.done` seen — no further content will arrive.
-    done: bool,
+    state: BlockState,
     /// `thinking.signature` for a block carrying the backend's own reasoning
     /// ([`super::responses_request::reasoning_signature`]); empty otherwise.
     signature: String,
@@ -291,7 +329,7 @@ impl AggBlock {
                 .strip_prefix(payload.as_str())
                 .ok_or("conflicting output snapshot")?;
         }
-        if (self.snapshot || self.done) && !bytes.is_empty() {
+        if (self.snapshot || self.state != BlockState::Open) && !bytes.is_empty() {
             return Err("output changed after completion");
         }
         self.snapshot |= full;
@@ -499,6 +537,7 @@ pub struct ResponsesSseConverter {
     phase_flavor: Option<ResponsesFlavor>,
     /// An event can address the same item by id, output index or both.
     items: Vec<(Option<String>, Option<u64>)>,
+    legacy: LegacyItems,
 }
 
 impl Default for ResponsesSseConverter {
@@ -538,6 +577,7 @@ impl ResponsesSseConverter {
             reasoning_flavor: None,
             phase_flavor: None,
             items: Vec::new(),
+            legacy: LegacyItems::default(),
         }
     }
 
@@ -609,7 +649,7 @@ impl ResponsesSseConverter {
         let pos = self.push_block(key, item_key.map(str::to_string), BlockKind::Thinking);
         self.blocks[pos].signature =
             super::responses_request::reasoning_signature(flavor, encrypted);
-        self.blocks[pos].done = true;
+        self.blocks[pos].state = BlockState::Done;
         self.flush_pending(out);
     }
 
@@ -734,7 +774,7 @@ impl ResponsesSseConverter {
             wire_index: None,
             wired: false,
             emitted: 0,
-            done: false,
+            state: BlockState::Open,
             signature: String::new(),
             signature_sent: false,
         });
@@ -782,15 +822,23 @@ impl ResponsesSseConverter {
         // An empty announcement is a placeholder, not a completed no-arg
         // call. Leave it open for the last snapshot or the cap marker.
         if !added {
-            // An explicitly interrupted call isn't a no-arg invocation, even
-            // when a gateway repeats an empty string on output_item.done.
-            if item["status"] == "incomplete" {
-                block.tool_args.push_str(TRUNCATION_MARKER);
-            } else if item.get("status").is_some_and(|s| s != "completed") {
-                return Err("invalid final tool status");
-            }
-            block.done = (block.snapshot || !block.tool_args.is_empty())
+            let runnable = (block.snapshot || !block.tool_args.is_empty())
                 && tool_args_executable(&block.tool_args);
+            block.state = match item.get("status") {
+                Some(s) if s == "incomplete" => {
+                    if block.state == BlockState::Done {
+                        return Err("conflicting final tool status");
+                    }
+                    BlockState::Interrupted
+                }
+                Some(s) if s != "completed" => return Err("invalid final tool status"),
+                _ if block.state == BlockState::Interrupted => {
+                    return Err("conflicting final tool status")
+                }
+                Some(_) if runnable => BlockState::Done,
+                None if runnable && block.state != BlockState::Done => BlockState::Provisional,
+                _ => block.state,
+            };
         }
         Ok(())
     }
@@ -810,20 +858,19 @@ impl ResponsesSseConverter {
             None if !added => self.open_pos,
             None => None,
         };
-        let kind = match item["type"].as_str() {
-            Some("function_call") => BlockKind::ToolUse,
-            Some("message") => BlockKind::Text,
-            Some("reasoning") => {
+        let kind = match BlockKind::from_item(item) {
+            Some(BlockKind::Thinking) => {
                 if !added || id.is_some() {
                     self.queue_reasoning(out, id, Some(item));
                 }
                 BlockKind::Thinking
             }
+            Some(kind) => kind,
+            None if item["type"].is_string() => return Ok(()),
             None if !added && item.is_object() => existing
                 .map(|p| self.blocks[p].kind)
                 .ok_or("unknown output item")?,
             None => return Err("missing output item type"),
-            _ => return Ok(()),
         };
         if existing.is_some_and(|p| self.blocks[p].kind != kind) {
             return Err("conflicting output item type");
@@ -847,11 +894,14 @@ impl ResponsesSseConverter {
             if kind != BlockKind::ToolUse {
                 for (pos, block) in self.blocks.iter_mut().enumerate() {
                     if Some(pos) == first || (id.is_some() && block.item.as_deref() == id) {
-                        block.done = true;
+                        block.state = BlockState::Done;
                     }
                 }
             }
-            if self.open_pos.is_some_and(|pos| self.blocks[pos].done) {
+            if self
+                .open_pos
+                .is_some_and(|pos| self.blocks[pos].state == BlockState::Done)
+            {
                 self.close_wire(out);
             }
             self.flush_pending(out);
@@ -920,26 +970,52 @@ impl ResponsesSseConverter {
             return Ok(());
         };
         let output = items.as_array().ok_or("invalid response output")?;
-        let legacy_blocks = if self.items.is_empty() {
-            self.blocks.len()
-        } else {
-            0
-        };
+        let mut legacy = 0;
+        let anonymous = self.items.is_empty();
         for (i, item) in output.iter().enumerate() {
-            // A capped response can contain a perfectly parseable prefix. Only
-            // an explicitly completed call can be recovered from its snapshot.
-            // Never announce the rest; already open calls are made inert below.
+            // Terminal-only items (e.g. a hidden reasoning item before a text
+            // delta) must not advance the cursor over live anonymous items.
+            let key = if anonymous
+                && self
+                    .legacy
+                    .kinds
+                    .get(legacy)
+                    .is_some_and(|&kind| Some(kind) == BlockKind::from_item(item))
+            {
+                legacy += 1;
+                Some(format!("legacy:{}", legacy - 1))
+            } else {
+                self.item_key(item.get("id"), Some(i as u64))?
+            };
             if capped && item["type"] == "function_call" && item["status"] != "completed" {
+                // A cap may revoke a provisional close. Do not announce a new
+                // call, or accept any argument bytes, from this snapshot.
+                if let Some(block) = self.blocks.iter_mut().find(|b| {
+                    b.kind == BlockKind::ToolUse && (b.item == key || item["call_id"] == b.tool_id)
+                }) {
+                    block.check_tool(item)?;
+                    if block.state == BlockState::Done {
+                        if item["status"] == "incomplete" {
+                            return Err("conflicting final tool status");
+                        }
+                    } else {
+                        block.state = BlockState::Interrupted;
+                    }
+                }
                 continue;
             }
-            let key = self.item_key(item.get("id"), Some(i as u64))?;
-            // Old sequential captures first supply indexes in the final array.
-            if i < legacy_blocks {
-                let block = &mut self.blocks[i];
-                block.item.clone_from(&key);
-                block.key = key.as_ref().map(|id| format!("{id}#0"));
-            }
             self.output_item(out, item, key.as_deref(), false)?;
+            // A completed item in a capped batch still owes a valid object.
+            // Treating it as interrupted would release earlier recovered calls
+            // even though the batch violated the completion contract.
+            if capped
+                && item["type"] == "function_call"
+                && !self.blocks.iter().any(|b| {
+                    b.item == key && b.kind == BlockKind::ToolUse && b.state == BlockState::Done
+                })
+            {
+                return Err("invalid completed tool in capped response");
+            }
         }
         Ok(())
     }
@@ -969,7 +1045,12 @@ impl ResponsesSseConverter {
             .get("output_index")
             .map(|i| i.as_u64().ok_or("invalid output index"))
             .transpose()?;
-        let item_id = self.item_key(value.get("item_id").or_else(|| item.get("id")), index)?;
+        let mut item_id = self.item_key(value.get("item_id").or_else(|| item.get("id")), index)?;
+        if item_id.is_none() && self.items.is_empty() {
+            item_id = self
+                .legacy
+                .address(ty, kind.or_else(|| BlockKind::from_item(item)));
+        }
         let id = item_id.as_deref();
         let Some(kind) = kind else {
             return self.output_item(out, item, id, ty.ends_with(".added"));
@@ -999,12 +1080,12 @@ impl ResponsesSseConverter {
         };
         self.blocks[pos].append(payload, full)?;
         if ty.ends_with("_part.done") && id.is_some() {
-            self.blocks[pos].done = true;
+            self.blocks[pos].state = BlockState::Done;
             if self.open_pos == Some(pos) {
                 self.close_wire(out);
             }
             self.flush_pending(out);
-        } else if !self.blocks[pos].done {
+        } else if self.blocks[pos].state != BlockState::Done {
             self.wire_and_pump(out, pos);
         }
         Ok(())
@@ -1153,7 +1234,7 @@ impl ResponsesSseConverter {
             };
             self.start_wire(out, pos);
             self.pump(out, pos);
-            if self.blocks[pos].done {
+            if self.blocks[pos].state == BlockState::Done {
                 self.close_wire(out);
             } else {
                 return;
@@ -1186,6 +1267,10 @@ impl ResponsesSseConverter {
         }
         // Stop delivery now, but the upstream may still report billable usage.
         self.error = Some(message.to_string());
+        // `out` belongs to one upstream event. A terminal may have staged
+        // several recovered calls before a later item failed validation. Never
+        // publish their block stops alongside the error.
+        out.clear();
         Self::emit(
             out,
             "error",
@@ -1300,7 +1385,9 @@ impl ResponsesSseConverter {
             // identically on both legs.
             None => {
                 if let Some(pos) = self.blocks.iter().position(|b| {
-                    b.kind == BlockKind::ToolUse && !tool_args_executable(&b.tool_args)
+                    b.kind == BlockKind::ToolUse
+                        && (b.state == BlockState::Interrupted
+                            || !tool_args_executable(&b.tool_args))
                 }) {
                     let tool = self.blocks[pos].tool_name.clone();
                     self.fail(
@@ -1380,7 +1467,7 @@ impl ResponsesSseConverter {
     fn mark_interrupted_tools(&mut self) {
         for block in &mut self.blocks {
             if block.kind == BlockKind::ToolUse
-                && !block.done
+                && matches!(block.state, BlockState::Open | BlockState::Interrupted)
                 && (block.tool_args.is_empty()
                     || serde_json::from_str::<Value>(&block.tool_args).is_ok())
             {
@@ -2646,6 +2733,101 @@ mod tests {
             converter.into_message_json().unwrap()["content"][0]["text"],
             "hello"
         );
+    }
+
+    #[test]
+    fn terminal_anonymous_items_do_not_count_emitted_blocks() {
+        let reasoning = json!({"type":"reasoning","summary":[]});
+        let call = json!({"type":"function_call","call_id":"c","name":"Read"});
+        let args = r#"{"file_path":"a"}"#;
+        let mut read = call.clone();
+        read["arguments"] = json!(args);
+        let (c, events) = run(&[
+            json!({"type":"response.output_item.added","item":reasoning}),
+            json!({"type":"response.output_item.done","item":reasoning}),
+            json!({"type":"response.output_item.added","item":call}),
+            json!({"type":"response.function_call_arguments.delta","delta":args}),
+            json!({"type":"response.output_item.done","item":read}),
+            json!({"type":"response.completed","response":{"output":[reasoning,read]}}),
+        ]);
+        assert_eq!(c.error_message(), None);
+        assert_eq!(streamed_tool_calls(&events), [("c".into(), "Read".into())]);
+        assert_eq!(partial_json(&events, 0), args);
+        assert_eq!(
+            aggregate_tool_calls(&c.into_message_json().unwrap()),
+            [("c".into(), json!({"file_path":"a"}))]
+        );
+
+        let (c, events) = run(&[
+            json!({"type":"response.output_text.delta","delta":"hel"}),
+            json!({"type":"response.completed","response":{"output":[reasoning,
+                {"type":"message","content":[{"type":"output_text","text":"hello"}]}]}}),
+        ]);
+        assert_eq!(streamed_text(&events), "hello");
+        assert_eq!(
+            c.into_message_json().unwrap()["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn terminal_cap_overrules_a_statusless_item_before_its_block_can_close() {
+        let frames = completed_with_tool_args(r#"{"x":1}"#);
+        let mut item = frames[3]["item"].clone();
+        item.as_object_mut().unwrap().remove("arguments");
+        let mut c = ResponsesSseConverter::new();
+        for frame in [
+            frames[1].clone(),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"x\":"}),
+            json!({"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":frames[2]["delta"]}),
+            json!({"type":"response.output_item.done","item":item}),
+        ] {
+            let batch = String::from_utf8(c.on_event(&event(&frame))).unwrap();
+            assert!(!batch.contains("content_block_stop"), "{batch}");
+        }
+        let mut terminal = incomplete_event(Some("max_output_tokens"));
+        item["status"] = json!("incomplete");
+        terminal["response"]["output"] = json!([item]);
+        let (c, events) = run_with(c, &[terminal]);
+        assert_eq!(partial_json(&events, 0), TRUNCATION_MARKER);
+        assert_eq!(
+            types(&events)
+                .iter()
+                .filter(|&&t| t == "content_block_stop")
+                .count(),
+            1
+        );
+        let message = c.into_message_json().unwrap();
+        assert_eq!(message["stop_reason"], "max_tokens");
+        assert!(aggregate_tool_calls(&message).is_empty());
+    }
+
+    #[test]
+    fn terminal_recovery_releases_no_calls_when_a_later_item_is_invalid() {
+        let frames = completed_with_tool_args(r#"{"x":1}"#);
+        let mut first = frames[3]["item"].clone();
+        first["status"] = json!("completed");
+        for mut terminal in [
+            frames[4].clone(),
+            incomplete_event(Some("max_output_tokens")),
+        ] {
+            for bad in [Value::Null, json!("[]"), json!("{")] {
+                terminal["response"]["output"] = json!([first,
+                    {"type":"function_call","id":"fc_2","name":"Read","call_id":"c2",
+                     "status":"completed","arguments":bad}]);
+                let (c, events) = run(&[frames[1].clone(), terminal.clone()]);
+                assert_eq!(
+                    types(&events),
+                    ["message_start", "content_block_start", "error"],
+                    "{terminal}"
+                );
+                assert_eq!(c.usage().output_tokens, 302);
+                assert!(c.into_message_json().is_none());
+            }
+        }
     }
 
     #[test]

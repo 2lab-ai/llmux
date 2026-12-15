@@ -6563,6 +6563,46 @@ async fn responses_native_cap_is_reported_or_rejected_under_strict() {
 }
 
 #[tokio::test]
+async fn responses_native_null_cap_is_unset_in_both_modes() {
+    let mock = MockUpstream::spawn().await;
+    let proxy =
+        Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
+    let client = reqwest::Client::new();
+    for (cap, status) in [
+        (serde_json::json!(0), 400),
+        (serde_json::json!("1"), 400),
+        (serde_json::Value::Null, 200),
+    ] {
+        for mode in ["strict", "compat"] {
+            let before = mock.seen().len();
+            if status == 200 {
+                mock.push(ScriptedResponse::sse_codex(CODEX_RESPONSES_SSE, 7, &[]));
+            }
+            let response = client
+                .post(proxy.url("/v1/responses"))
+                .bearer_auth(E2E_ADMIN_KEY)
+                .header("x-llmux-compatibility", mode)
+                .json(&serde_json::json!({"model":"sol","input":"hi","max_output_tokens":cap}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{mode}, cap={cap}");
+            assert!(!response.headers().contains_key("x-llmux-omitted-fields"));
+            assert!(!response
+                .headers()
+                .contains_key("x-llmux-compatibility-warnings"));
+            let _ = response.bytes().await.unwrap();
+            assert_eq!(mock.seen().len(), before + usize::from(status == 200));
+            if status == 200 {
+                let wire: serde_json::Value =
+                    serde_json::from_slice(&mock.seen()[before].body).unwrap();
+                assert!(wire.get("max_output_tokens").is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn responses_native_aggregate_uses_done_items_when_terminal_output_is_empty() {
     let mock = MockUpstream::spawn().await;
     let events=concat!("data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"real answer\"}]}}\n\n","data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n");
