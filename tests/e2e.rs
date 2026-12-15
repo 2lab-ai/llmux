@@ -9718,3 +9718,75 @@ async fn harness_title_request_gets_placeholder_not_refusal() {
         "[audio clip omitted: claude-haiku-5-5 does not take audio input]"
     );
 }
+
+/// The gate decides before any lease: with no codex account at all, a clip to
+/// a codex model without audio is still the audio refusal, not a pool error.
+#[tokio::test]
+async fn audio_refusal_does_not_depend_on_account_availability() {
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn_config(routing_config(
+        &mock,
+        vec![oauth_account("claude-acct", "at-claude")],
+        "error",
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let response = post_messages(&client, &proxy, &audio_request("gpt-6.2-sol", false)).await;
+    assert_eq!(response.status(), 400);
+    let body = response.text().await.expect("body");
+    assert!(
+        body.contains("`gpt-6.2-sol` does not take audio input"),
+        "{body}"
+    );
+    assert!(mock.seen().is_empty());
+}
+
+/// G4 on the real reroute: an astra session's title request carries the clip,
+/// is rerouted to the haiku-tier codex model (luna, no audio) and reaches it
+/// as placeholder text — no `input_audio` upstream, no refusal.
+#[tokio::test]
+async fn rerouted_harness_title_gets_placeholder_not_audio() {
+    let mock = MockUpstream::spawn().await;
+    for text in ["Hi", r#"{"title":"Pineapple"}"#] {
+        mock.push(ScriptedResponse::sse_plain(
+            &classifier_response_sse(text),
+            256,
+        ));
+    }
+    let proxy = Proxy::spawn_config(routing_config(
+        &mock,
+        vec![codex_account("cx", "at-codex")],
+        "error",
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let send = |body: serde_json::Value| {
+        client
+            .post(proxy.url("/v1/messages"))
+            .header("x-api-key", "client-supplied-key")
+            .json(&body)
+            .send()
+    };
+    let warmup = send(harness_warmup("audio-title", "astra")).await.unwrap();
+    assert_eq!(warmup.status(), 200);
+    warmup.bytes().await.unwrap();
+    let mut title = harness_title("audio-title", false);
+    title["messages"][0]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"type": "audio", "source": {
+            "type": "base64", "media_type": "audio/wav", "data": AUDIO_B64}}));
+    let response = send(title).await.unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    let sent = upstream_body(&mock, 1);
+    assert_eq!(sent["model"], resolved_alias("luna"));
+    let wire = sent.to_string();
+    assert!(
+        !wire.contains("input_audio") && !wire.contains(AUDIO_B64),
+        "{wire}"
+    );
+    assert!(
+        wire.contains("[audio clip omitted:") && wire.contains("does not take audio input"),
+        "{wire}"
+    );
+}

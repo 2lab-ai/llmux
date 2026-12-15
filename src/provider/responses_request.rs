@@ -1582,11 +1582,7 @@ mod tests {
 
     /// The `InvalidRequest` message for a body that must be refused.
     fn reject(body: &Value, flavor: ResponsesFlavor) -> String {
-        match build_responses_body(body, &plan("sess"), flavor) {
-            Err(ProviderError::InvalidRequest(message)) => message,
-            Err(other) => panic!("expected InvalidRequest, got {other:?}"),
-            Ok((upstream, _)) => panic!("expected InvalidRequest, got body {upstream}"),
-        }
+        reject_with(body, &plan("sess"), flavor)
     }
 
     fn image_block(media_type: &str, data: &str) -> Value {
@@ -2181,16 +2177,6 @@ mod tests {
         assert!(
             message.contains("audio/flac") && message.contains("wav, mp3, m4a, webm, or ogg"),
             "{message}"
-        );
-
-        let big = "A".repeat((crate::audio::MAX_AUDIO_BYTES / 3 + 2) * 4);
-        let over =
-            json!({"messages": [{"role": "user", "content": [audio_block("audio/wav", &big)]}]});
-        let message = reject_with(&over, &astra_plan(), Codex);
-        assert!(
-            message.contains("50 MiB") && !message.contains("AAAA"),
-            "{}",
-            &message[..message.len().min(160)]
         );
 
         let url = json!({"messages": [{"role": "user", "content": [

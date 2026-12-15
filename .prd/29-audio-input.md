@@ -96,6 +96,16 @@ client ─► forward::forward
   row's own modalities, so a claude row on an audio model's template does not inherit `audio`.
 - `/v1/models` rows carry `input_modalities` too.
 
-Placeholder rule (G4 and history): on a model without audio, a clip in the LAST message of a main request is refused;
-a clip only in earlier messages, or any clip in a harness request (title, status, quota, a rerouted tier request), is
-replaced by `[audio clip omitted: <model> does not take audio input]`.
+Placeholder rule (G4 and history): on a model without audio, a clip in the current turn of a main request — every
+Messages message after the last `assistant` one, every Responses item after the model's last output (assistant message,
+reasoning, `*_call`) — is refused; a clip only in earlier turns, or any clip in a harness request (title, status, quota,
+a rerouted tier request), is replaced by `[audio clip omitted: <model> does not take audio input]` (Responses:
+`input_text`). The pre-check on the raw body (`audio"` or any `\u` escape) is sound: an escaped tag needs a `\u`.
+
+Review round 1 (ROL on 65187a0): escaped tags bypassed the byte pre-check; only the last message counted as the turn;
+Responses history was refused after a model switch; the size was judged ±2 bytes before decoding; history payloads were
+cloned before being dropped; a `file_id` beside an `audio_url` passed; a non-user Responses item could carry audio; the
+synthesized OpenRouter row claimed images. All fixed with tests (`raw_precheck_finds_the_audio_type_however_it_is_spelled`,
+`audio_anywhere_in_the_current_turn_is_refused`, `responses_history_audio_becomes_placeholder`,
+`check_clip_size_is_exact_before_decoding`, `audio_refusal_does_not_depend_on_account_availability`,
+`rerouted_harness_title_gets_placeholder_not_audio`).

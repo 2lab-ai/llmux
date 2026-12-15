@@ -150,13 +150,17 @@ pub fn takes_audio(upstream_model: &str) -> bool {
     AUDIO_INPUT_MODELS.contains(&model)
 }
 
-fn input_modalities(group: &str, id: &str) -> &'static [&'static str] {
-    if group == "codex" && takes_audio(id) {
+fn codex_input_modalities(id: &str) -> &'static [&'static str] {
+    if takes_audio(id) {
         TEXT_IMAGE_AUDIO
     } else {
         TEXT_IMAGE
     }
 }
+
+/// A row whose model llmux knows nothing about (an out-of-catalog OpenRouter
+/// pin): text only, nothing more is claimed.
+const TEXT_ONLY: &[&str] = &["text"];
 
 /// Claude effort menu — the Claude Code `/effort` levels, per the user
 /// contract (llmux shapes no claude request PARAMETERS, only the outbound
@@ -1130,7 +1134,7 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
             efforts: OR_EFFORTS_NONE,
             max_context: None,
             group: "openrouter",
-            input_modalities: TEXT_IMAGE,
+            input_modalities: TEXT_ONLY,
         });
     }
 
@@ -1168,7 +1172,7 @@ fn codex_entry(
         efforts,
         max_context,
         group: "codex",
-        input_modalities: input_modalities("codex", id),
+        input_modalities: codex_input_modalities(id),
     }
 }
 
@@ -2248,11 +2252,22 @@ mod tests {
             let audio = entry.input_modalities.contains(&"audio");
             let base = entry.id.strip_suffix("[1m]").unwrap_or(&entry.id);
             assert_eq!(audio, base == "gpt-6.3-astra", "{}", entry.id);
-            assert_eq!(&entry.input_modalities[..2], TEXT_IMAGE, "{}", entry.id);
+            assert_eq!(
+                entry.input_modalities.first(),
+                Some(&"text"),
+                "{}",
+                entry.id
+            );
         }
         assert!(takes_audio("GPT-6.3-Astra[1m]"));
         assert!(!takes_audio("gpt-6.2-astra"));
         assert!(!takes_audio("astra"), "aliases resolve before the check");
+        // An out-of-catalog OpenRouter pin claims nothing past text.
+        let stale = catalog("grok-4.7", "", "stealth/ox-alpha");
+        assert_eq!(
+            find(&stale, "or-stealth/ox-alpha").input_modalities,
+            ["text"]
+        );
     }
 
     #[test]

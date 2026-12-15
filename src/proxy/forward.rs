@@ -1721,23 +1721,22 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
                                 | super::internal_requests::Task::Status
                         )
                     );
-                match crate::audio::gate_messages(&value, &served, takes_audio, helper) {
-                    crate::audio::Gate::Pass => {}
-                    crate::audio::Gate::Rewritten(rewritten) => {
-                        body = Bytes::from(rewritten.to_string());
+                let mut value = value;
+                match crate::audio::gate_messages(&mut value, &served, takes_audio, helper) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        body = Bytes::from(value.to_string());
                         if let Some(route) = auto_classifier.as_mut() {
-                            if let Ok(route_body) =
+                            if let Ok(mut route_body) =
                                 serde_json::from_slice::<serde_json::Value>(&route.body)
                             {
-                                route.body = Bytes::from(
-                                    crate::audio::strip_audio(&route_body, &served).to_string(),
-                                );
+                                if crate::audio::strip_audio(&mut route_body, &served) {
+                                    route.body = Bytes::from(route_body.to_string());
+                                }
                             }
                         }
                     }
-                    crate::audio::Gate::Refuse(detail) => {
-                        return early_error(StatusCode::BAD_REQUEST, &detail);
-                    }
+                    Err(detail) => return early_error(StatusCode::BAD_REQUEST, &detail),
                 }
             }
         }

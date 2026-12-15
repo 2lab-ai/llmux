@@ -43,7 +43,7 @@ Each element of `models` is a `ModelEntry`:
 | `efforts`     | array of strings    | Accepted `reasoning.effort` values, low→high (may be empty).  |
 | `max_context` | integer or `null`   | Context window in tokens; `null` when unpublished.            |
 | `group`       | string              | Backend group: `claude`, `codex`, `grok`, `openrouter`, or `gemini`. |
-| `input_modalities` | array of strings | What llmux delivers to the model: `text`, `image`, and `audio` on `gpt-6.3-astra` / `gpt-6.3-astra[1m]` only. |
+| `input_modalities` | array of strings | What llmux delivers to the model: `text`, `image`, and `audio` on `gpt-6.3-astra` / `gpt-6.3-astra[1m]` only. An out-of-catalog OpenRouter pin claims `text` only. |
 
 `max_context: null` means the context window is not published for that id —
 not that it is zero.
@@ -74,10 +74,12 @@ Wire shapes:
   natively. `file_id` audio is refused: llmux does not proxy the file upload.
 
 Any other model answers `400 invalid_request_error`, `model `…` does not take
-audio input`, before an account is leased. Two cases get placeholder text
-(`[audio clip omitted: <model> does not take audio input]`) instead of a refusal:
-a clip that is only in an earlier message (the session switched away from an
-audio model), and Claude Code's own title, status and rerouted tier requests.
+audio input`, before an account is leased, when the clip is in the current
+turn (every message after the model's last one). Two cases get placeholder
+text (`[audio clip omitted: <model> does not take audio input]`) instead of a
+refusal: a clip only in an earlier turn (the session switched away from an
+audio model — on both ingresses), and Claude Code's own title, status and
+rerouted tier requests.
 A bad format, an oversized clip, a non-base64 source or `count_tokens` with
 audio is refused with the reason.
 
