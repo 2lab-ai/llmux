@@ -180,7 +180,8 @@ rounds (disagreements sent back to each reviewer) are more prompts in the same p
   consensus. Review rounds, synthesis rules and verdict formats are yours.
 - **Collaboration is not wire parity.** Codex and Grok receive translated
   Messages requests: `max_tokens` is not sent to Codex at all, sampling
-  parameters are refused, and prior `thinking` blocks are dropped. See
+  parameters are refused, and only the originating provider can replay its own
+  encrypted reasoning. Switching providers keeps tool results, not that reasoning. See
   [provider-compatibility.md](provider-compatibility.md).
 - **No Gemini agents.** Google's Antigravity backend refused Claude Code
   requests (2026-10-15), so llmux does not forward Claude Code traffic,

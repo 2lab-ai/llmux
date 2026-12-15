@@ -899,28 +899,47 @@ impl ResponsesSseConverter {
                 return Err("upstream response did not complete");
             }
         }
-        if let Some(items) = response.and_then(|r| r.get("output")) {
-            let output = items.as_array().ok_or("invalid response output")?;
-            let legacy = self.items.is_empty();
-            for (i, item) in output.iter().enumerate() {
-                let key = self.item_key(item.get("id"), Some(i as u64))?;
-                // In old, strictly sequential captures only the final array
-                // supplies indexes. Bind existing blocks before reconciling.
-                if legacy {
-                    if let Some(block) = self.blocks.get_mut(i) {
-                        block.item.clone_from(&key);
-                        block.key = key.as_ref().map(|id| format!("{id}#0"));
-                    }
-                }
-                self.output_item(out, item, key.as_deref(), false)?;
-            }
-        }
+        self.reconcile_output(out, response, false)?;
         if self
             .blocks
             .iter()
             .any(|b| b.kind == BlockKind::ToolUse && b.tool_args.is_empty() && !b.snapshot)
         {
             return Err("missing final tool arguments");
+        }
+        Ok(())
+    }
+
+    fn reconcile_output(
+        &mut self,
+        out: &mut Vec<u8>,
+        response: Option<&Value>,
+        capped: bool,
+    ) -> Result<(), &'static str> {
+        let Some(items) = response.and_then(|r| r.get("output")) else {
+            return Ok(());
+        };
+        let output = items.as_array().ok_or("invalid response output")?;
+        let legacy_blocks = if self.items.is_empty() {
+            self.blocks.len()
+        } else {
+            0
+        };
+        for (i, item) in output.iter().enumerate() {
+            // A capped response can contain a perfectly parseable prefix. Only
+            // an explicitly completed call can be recovered from its snapshot.
+            // Never announce the rest; already open calls are made inert below.
+            if capped && item["type"] == "function_call" && item["status"] != "completed" {
+                continue;
+            }
+            let key = self.item_key(item.get("id"), Some(i as u64))?;
+            // Old sequential captures first supply indexes in the final array.
+            if i < legacy_blocks {
+                let block = &mut self.blocks[i];
+                block.item.clone_from(&key);
+                block.key = key.as_ref().map(|id| format!("{id}#0"));
+            }
+            self.output_item(out, item, key.as_deref(), false)?;
         }
         Ok(())
     }
@@ -1336,40 +1355,26 @@ impl ResponsesSseConverter {
             .and_then(|d| d.get("reason"))
             .and_then(Value::as_str);
         match reason {
-            Some("max_output_tokens") => self.complete(out, Some("max_tokens")),
+            Some("max_output_tokens") => match self.reconcile_output(out, response, true) {
+                Ok(()) => self.complete(out, Some("max_tokens")),
+                Err(message) => self.fail(out, message),
+            },
             Some(other) => self.fail(out, &format!("upstream response incomplete: {other}")),
             None => self.fail(out, "upstream response incomplete: reason missing"),
         }
     }
 
-    /// A capped turn's UNFINISHED tool calls must not be able to materialize as
-    /// runnable `{}` on the client side. When a call's accumulated arguments
-    /// would still parse into something — an empty buffer, or a scalar/array
-    /// that is valid JSON but not a valid `tool_use.input` — append one `{` so
-    /// the accumulation is unparseable for every client.
-    ///
-    /// The marker goes into the BUFFER, not straight onto the wire, so the
-    /// ordinary `pump` carries it whenever the block reaches the wire. That is
-    /// what covers calls still BUFFERED behind another tool when the cap fired:
-    /// the terminal flush wires them, and without a marker already in place
-    /// they would be emitted as pristine, runnable `input: {}`.
-    ///
-    /// A call closed by its own `output_item.done` before the cap is untouched:
-    /// it really finished, so a genuinely argument-less one stays `{}`.
+    /// A parseable prefix is not a completion signal. Mark unfinished calls
+    /// in the buffer before flushing, including those behind another tool.
+    /// An explicitly completed no-argument call stays runnable.
     fn mark_interrupted_tools(&mut self) {
-        for pos in 0..self.blocks.len() {
-            if self.blocks[pos].kind != BlockKind::ToolUse || self.blocks[pos].done {
-                continue;
-            }
-            let needed = match serde_json::from_str::<Value>(&self.blocks[pos].tool_args) {
-                // Parses, but only an object is a runnable `input`.
-                Ok(value) => !value.is_object(),
-                // Unparseable bytes are already inert; only "nothing streamed
-                // at all" can still be read as `{}`.
-                Err(_) => self.blocks[pos].tool_args.is_empty(),
-            };
-            if needed {
-                self.blocks[pos].tool_args.push_str(TRUNCATION_MARKER);
+        for block in &mut self.blocks {
+            if block.kind == BlockKind::ToolUse
+                && !block.done
+                && (block.tool_args.is_empty()
+                    || serde_json::from_str::<Value>(&block.tool_args).is_ok())
+            {
+                block.tool_args.push_str(TRUNCATION_MARKER);
             }
         }
     }
@@ -2534,6 +2539,45 @@ mod tests {
             assert_eq!(message["stop_reason"], "tool_use");
             assert_eq!(message["content"][1]["input"]["file_path"], "a");
         }
+    }
+
+    #[test]
+    fn completion_capped_snapshots_preserve_text_and_only_completed_calls() {
+        let text = json!({"type":"message","id":"m","status":"incomplete",
+            "content":[{"type":"output_text","text":"partial answer"}]});
+        let read = json!({"type":"function_call","id":"f","call_id":"ok","name":"Read",
+            "status":"completed","arguments":r#"{"file_path":"a"}"#});
+        let cut = json!({"type":"function_call","id":"u","call_id":"cut","name":"Read",
+            "status":"incomplete","arguments":"{}"});
+        for kind in ["response.incomplete", "response.completed"] {
+            let mut terminal = incomplete_event(Some("max_output_tokens"));
+            terminal["type"] = json!(kind);
+            terminal["response"]["output"] = json!([text, read, cut]);
+            let (converter, events) = run(&[
+                json!({"type":"response.output_text.delta","item_id":"m","delta":"part"}),
+                terminal,
+            ]);
+            assert_eq!(streamed_text(&events), "partial answer");
+            assert_eq!(partial_json(&events, 1), read["arguments"]);
+            assert!(serde_json::from_str::<Value>(&partial_json(&events, 2)).is_err());
+            let message = converter.into_message_json().unwrap();
+            assert_eq!(message["stop_reason"], "max_tokens");
+            assert_eq!(message["content"][0]["text"], "partial answer");
+            assert_eq!(message["content"][1]["id"], "ok");
+            assert_eq!(message["content"].as_array().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn completion_cap_cannot_approve_an_unfinished_object() {
+        let frames = completed_with_tool_args(r#"{"x":1}"#);
+        let (converter, events) = run(&[
+            frames[1].clone(),
+            frames[2].clone(),
+            incomplete_event(Some("max_output_tokens")),
+        ]);
+        assert!(serde_json::from_str::<Value>(&partial_json(&events, 0)).is_err());
+        assert!(aggregate_tool_calls(&converter.into_message_json().unwrap()).is_empty());
     }
 
     #[test]

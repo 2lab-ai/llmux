@@ -45,8 +45,9 @@ When Claude Code delegates to an agent whose `model:` is `gpt-6-astra[1m]` or
 take the **incoming Anthropic Messages → Codex/Grok** rows of the matrices below,
 with the same drops and refusals: `max_tokens` is not sent to Codex at all;
 non-null `temperature`/`top_p`/`top_k` and non-empty `stop_sequences` are refused
-with a local 400; prior `thinking` blocks are dropped and there is no reasoning
-continuity across turns. The parent (Claude) keeps the native Messages path.
+with a local 400. Only the originating provider can replay its own encrypted
+reasoning ([details](#reasoning-continuity-on-codexgrok)). The parent (Claude)
+keeps the native Messages path.
 An agent on `gemini` / a Gemini 4 alias (`argon`, `neon`, `carbon`, `hydrogen`) gets a local 400 instead: since 2026-10-15 llmux does not
 forward Claude Code traffic, subagents included, to the gemini group
 ([Gemini](#gemini-no-cap-sent-thought-signatures-replayed)).
@@ -365,10 +366,14 @@ tool stays a tool. It does not turn every response into a schema-constrained ans
 
 The stream translator accepts arguments and text in deltas or final snapshots. A
 matching snapshot contributes just the missing suffix. A conflicting snapshot is
-an error, not a successful call with empty arguments. Claude Code can also carry
-an explicit assistant phase on a text block (`llmux_phase`). Only the originating
-provider gets that phase back. Missing or unrecognized phases stay unset, and
-native Messages requests strip the extension when switching models.
+an error, not a successful call with empty arguments. When the output cap ends a
+turn, llmux keeps the partial text and completed calls. An unfinished call stays
+inert even if its argument prefix is valid JSON (`completion_cap*`, 2026-12-15).
+
+Claude Code can carry an explicit assistant phase on a text block (`llmux_phase`).
+Only the originating provider gets that phase back. A phase that arrives after
+the stream has opened a block cannot change its start event. Missing or unknown
+phases stay unset, and native Messages requests strip the extension.
 
 Evidence (2026-12-15): `coding_controls_*`, `completion_only_parallel_reads_keep_their_inputs`
 and `completion_phase_replay_is_opt_in_and_only_on_known_text`. These use local
