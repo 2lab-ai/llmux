@@ -630,7 +630,7 @@ pub(crate) fn event_data(event: &str) -> Option<std::borrow::Cow<'_, str>> {
     Some(data)
 }
 
-pub(super) fn event_json(event: &str) -> Option<serde_json::Value> {
+pub(crate) fn event_json(event: &str) -> Option<serde_json::Value> {
     serde_json::from_str(event_data(event)?.trim()).ok()
 }
 

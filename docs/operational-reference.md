@@ -410,6 +410,8 @@ Metric semantics (v1, deliberately conservative):
 The activity feed gains the same per-request view: a `t/s` column (e2e) on every completed row, and the click-expanded detail shows `e2e` / `est … post-delta` / `ttfb` / `first output` when recorded. Attach clients receive the same rows on `GET /llmux/dashboard` (`daily_perf`).
 
 Session history reads usage from JSON and complete Messages or Responses event streams.
+It joins multi-line `data:` fields and counts only the first terminal event, even if a
+second one reports different usage (`history_matches_the_first_terminal_across_sse_data_lines`, 2026-12-15).
 It keeps the client's `input_tokens` convention (fresh on Messages, cache-inclusive on
 Responses). A truncated stream without a terminal event contributes no tokens. This
 changes newly indexed records and legacy file reads; it does not rewrite older database
