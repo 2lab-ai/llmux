@@ -91,6 +91,18 @@ jobs:
             llmux-islands-linux LICENSE io.twolab.LlmuxIslands.{desktop,metainfo.xml,svg}
           tar -xzf "$ASSET" -C smoke
           timeout 20s smoke/llmux-islands-linux --smoke-test
+          # Loading QML alone cannot detect a window stuck at its closed size.
+          for style in Fusion org.kde.desktop; do
+            dir="$PWD/snapshots-$style"
+            QT_QUICK_CONTROLS_STYLE="$style" timeout 40s smoke/llmux-islands-linux \
+              --snapshot-dir "$dir" 2>&1 | tee "$dir.log"
+            if grep -Fq 'QML warning:' "$dir.log"; then exit 1; fi
+            for surface in usage usage-advanced statistics statistics-advanced receipts menu menu-advanced \
+                label-c0x0-p0 label-c3x2-p0 label-notch-c0x0-p0 label-notch-c3x2-p0; do
+              test -s "$dir/$surface.png"
+            done
+            test "$(sha256sum "$dir"/*.png | cut -d' ' -f1 | sort -u | wc -l)" -eq 11
+          done
           sha256sum "$ASSET" | tee "$ASSET.sha256" -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
