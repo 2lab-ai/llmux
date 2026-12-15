@@ -1,6 +1,6 @@
 # llmux Islands
 
-`llmux-islands` is the native macOS companion for llmux. It gives the same multi-account usage cockpit a glanceable floating-notch surface while keeping llmux as the only source of truth.
+`llmux-islands` is a native desktop companion for llmux. It shows account usage in a floating island on macOS and a Qt/KDE interface on Linux. Both read the same daemon data.
 
 The app does not read `~/.config/llmux.json` or provider credentials. It asks the installed llmux CLI for an endpoint-bound local control key through a private pipe, keeps it only in the HTTP executor, and reads usage from the daemon. Remote connections use their explicitly configured control key.
 
@@ -127,34 +127,61 @@ and `llmux-islands-linux/dev/kde-preview.sh` shows the KDE shell from a Mac.
 
 ## Requirements
 
-- macOS 14 or later and llmux installed on the same computer.
+- macOS 14 or later, or Linux (x86_64 or arm64) with Qt 6.8+, Kirigami 6 and LayerShellQt 6.
+  On Linux, install the [runtime packages for your distribution](../llmux-islands-linux/README.md#install-with-homebrew) first.
 - llmux CLI from the same release as the app (the cask installs it).
-- Claude Code or Codex installed to launch that coding app from Islands.
+- Claude Code or Codex installed to launch that coding app from Islands on macOS.
 - An existing Claude, ChatGPT, Grok, Google (Gemini) or API-key account to connect.
 
-No Xcode or manual daemon command is needed for the installed app. Islands starts
-its configured local daemon when necessary. Local control authentication requires
-an llmux build that includes the private Islands handoff; an older CLI shows an
-update instruction, rather than treating an unauthorized daemon as stopped.
+Islands starts its configured local daemon when necessary. The local CLI provides
+a control key only for its configured port. Keep the port in Islands aligned with
+`proxy.port` and use the matching CLI from the same channel.
 Node.js/npm are needed on a daemon serving Claude models to Codex through the
 Agent SDK; see [Codex frontend prerequisites](codex-frontend/README.md).
 
 ## Install
 
+On a fresh Homebrew installation, choose one channel. Naming the CLI formula
+and the cask explicitly lets Homebrew trust those two packages individually.
+
+**Stable**
+
 ```bash
-brew install --cask 2lab-ai/tap/llmux-islands
+brew install 2lab-ai/tap/llmux 2lab-ai/tap/llmux-islands
 ```
 
-The cask depends on the `llmux` formula, so it installs the matching CLI. The
-setup screens and launcher below ship on stable since v0.2.25 (2026-10-08).
-Already on 0.2.24? Run `llmux update`; it upgrades the formula and the cask on
-the current channel (and relaunches the app only if it was running).
+**Rolling preview**
 
-The rolling preview channel has its own cask, `llmux-islands-preview`, which
-depends on `llmux-preview`. The two casks conflict; switch with
-`llmux channel preview` or `llmux channel stable`, which mirrors the cask.
+```bash
+brew install 2lab-ai/tap/llmux-preview 2lab-ai/tap/llmux-islands-preview
+```
 
-Then launch `LlmuxIslands.app` from Applications, Spotlight, or Finder.
+If you already trust the matching CLI formula, install just the cask with
+`brew install --cask 2lab-ai/tap/llmux-islands` or
+`brew install --cask 2lab-ai/tap/llmux-islands-preview`. If Homebrew asks for
+trust, review its [tap trust guide](https://docs.brew.sh/Tap-Trust#installing-from-a-tap)
+before granting access to the named packages.
+
+Homebrew selects the app for this computer.
+
+- **macOS** installs `LlmuxIslands.app`. Launch it from Applications or Spotlight.
+  The setup screens and Start coding launcher below have shipped since v0.2.25.
+- **Linux** installs `llmux-islands-linux` for your CPU. Open **llmux Islands**
+  from the application menu or run `llmux-islands-linux`. Select **Add account**
+  on the Usage page to sign in.
+
+Use `llmux update` for the current channel. The casks conflict, so switch
+the installed cask and CLI together with `llmux channel preview` or
+`llmux channel stable`. Reopen the Linux app after an upgrade or channel switch.
+
+The switch uses short package names. On Homebrew 7, review and trust both
+target packages before switching if you have never installed that channel.
+For preview, grant trust to these two items. For stable, omit `-preview` from both names.
+
+```sh
+brew trust --formula 2lab-ai/tap/llmux-preview
+brew trust --cask 2lab-ai/tap/llmux-islands-preview
+```
 
 ### Stable 0.2.24
 
@@ -227,8 +254,8 @@ No project path is persisted by the launcher.
 
 ## Build and run from source
 
-Developers need Xcode 15+, XcodeGen (`brew install xcodegen`), and Rust via rustup.
-
+For Linux see [Build and run on Arch Linux](../llmux-islands-linux/README.md#build-and-run-on-arch-linux).
+On macOS you need Xcode 15+, XcodeGen (`brew install xcodegen`), and Rust via rustup.
 
 ```bash
 cd llmux-islands

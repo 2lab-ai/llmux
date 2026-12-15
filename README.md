@@ -18,23 +18,29 @@ Then let Claude, GPT and Grok work in the same Claude Code session.
 
 <sub>Real app UI with demo data, built from the Islands get-started source (PR #196, preview channel). Captured 2026-10-08.</sub>
 
-llmux Islands is a native macOS menu-bar and notch companion (with a KDE/Qt port). It shows every connected account, how much of its 7-day window is left, and when it resets. Underneath is llmux: a local proxy on `localhost:3456` that holds your accounts and routes each request by model name. Claude Code, Codex CLI and Google's Antigravity CLI (`agy`) talk to llmux instead of the provider, so one session can reach Claude, Codex (GPT), Grok and OpenRouter accounts; a Codex or agy session can also reach Gemini accounts (Claude Code cannot select gemini models).
+llmux Islands is a native desktop companion for macOS and Linux (KDE/Qt). It shows every connected account, how much of its 7-day window is left, and when it resets. Underneath is llmux: a local proxy on `localhost:3456` that holds your accounts and routes each request by model name. Claude Code, Codex CLI and Google's Antigravity CLI (`agy`) talk to llmux instead of the provider, so one session can reach Claude, Codex (GPT), Grok and OpenRouter accounts; a Codex or agy session can also reach Gemini accounts (Claude Code cannot select gemini models).
 
 ## Start with Islands
 
+The same Homebrew cask selects the macOS app or the Linux build for x86_64 or arm64.
+On Linux, install the [Qt and KDE runtime packages](llmux-islands-linux/README.md#install-with-homebrew) first.
+For a fresh install, name both packages so Homebrew can trust just these two items.
+
 ```bash
-brew install --cask 2lab-ai/tap/llmux-islands   # installs the app and the llmux CLI (stable 0.2.27)
+brew install 2lab-ai/tap/llmux 2lab-ai/tap/llmux-islands
 ```
 
-1. Open **llmux Islands**.
-2. Choose **Connect your first account** and sign in. Repeat for each subscription.
+Already using the stable CLI? Run `brew install --cask 2lab-ai/tap/llmux-islands`.
+
+1. Open **llmux Islands** from Applications on macOS or the application menu on Linux. On Linux you can also run `llmux-islands-linux`.
+2. Choose **Connect your first account** on macOS or **Add account** on Linux and sign in. Repeat for each subscription.
 3. See the remaining usage and reset time for each account.
 
-Optional: under **Start coding**, pick Claude Code or Codex, choose a project folder, then **Open in Terminal** (or **Copy command**).
+On macOS, **Start coding** lets you pick Claude Code or Codex, choose a project folder, then **Open in Terminal** (or **Copy command**).
 
 Guide: [llmux Islands](docs/llmux-islands.md).
 
-The first-run screens and the Start coding launcher ship on stable since v0.2.25 (2026-10-08). Already on 0.2.24? Run `llmux update`; the app and the CLI must come from the same release ([release availability](docs/operational-reference.md#release-availability)).
+The macOS first-run screens and Start coding launcher have shipped on stable since v0.2.25 (2026-10-08). Keep the app and CLI on the same release with `llmux update`.
 
 ## Claude implements, GPT reviews — inside the same Claude Code
 
@@ -165,12 +171,13 @@ Guide: [the accidental AI debugger](docs/ai-debugger.md).
 
 | You want | Command | Channel |
 | --- | --- | --- |
-| Islands app + CLI | `brew install --cask 2lab-ai/tap/llmux-islands` | stable (0.2.27, 2026-11-21) |
-| CLI only | `brew install 2lab-ai/tap/llmux` | stable (0.2.27, 2026-11-21) |
-| Rolling preview (CLI, or `--cask 2lab-ai/tap/llmux-islands-preview` for the app) | `brew install 2lab-ai/tap/llmux-preview` | preview |
+| Islands app + CLI | `brew install 2lab-ai/tap/llmux 2lab-ai/tap/llmux-islands` | [stable](https://github.com/2lab-ai/llmux/releases/latest) |
+| CLI only | `brew install 2lab-ai/tap/llmux` | stable |
+| Islands app + CLI | `brew install 2lab-ai/tap/llmux-preview 2lab-ai/tap/llmux-islands-preview` | preview |
+| CLI only | `brew install 2lab-ai/tap/llmux-preview` | preview |
 | Build from source | `git clone https://github.com/2lab-ai/llmux && cd llmux && just build` | your checkout |
 
-Each Islands cask depends on its channel's formula, and the two casks conflict. Switch an existing install with `llmux channel preview` or `llmux channel stable`; the switch is mirrored onto the Islands cask. What ships on which channel: [release availability](docs/operational-reference.md#release-availability). The KDE port of Islands is a [source build](llmux-islands-linux/README.md). `just build` runs `cargo build --release --locked`.
+Each Islands cask depends on its channel's formula, and the two casks conflict. Switch the CLI and installed cask together with `llmux channel preview` or `llmux channel stable`. See [Homebrew installation and trust](docs/llmux-islands.md#install), [release availability](docs/operational-reference.md#release-availability) and [Linux prerequisites](llmux-islands-linux/README.md#install-with-homebrew). `just build` runs `cargo build --release --locked`.
 
 From the terminal:
 
@@ -244,7 +251,7 @@ Details: [channels and updating](docs/operational-reference.md#channels-and-upda
 
 ## Docs
 
-- [llmux Islands](docs/llmux-islands.md) — macOS menu-bar/notch companion
+- [llmux Islands](docs/llmux-islands.md) — native desktop app for macOS and Linux
 - [multi-model agents](docs/multi-model-agents.md) — Claude Code custom agents on GPT and Grok models, with a live receipt
 - [the accidental AI debugger](docs/ai-debugger.md) — per-request receipts, raw request/response viewer, copy-as-curl, email masking
 - [docs index](docs/README.md) — map of all guides
