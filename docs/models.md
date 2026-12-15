@@ -26,7 +26,8 @@ to the admin-only control routes:
 ```
 
 `GET /v1/models` is a separate OpenAI-shaped catalog: `{ "object": "list",
-"data": [{ "id": "…", "object": "model", "created": 0, "owned_by": "claude" }] }`.
+"data": [{ "id": "…", "object": "model", "created": 0, "owned_by": "claude",
+"input_modalities": ["text", "image"] }] }`.
 It accepts Bearer or `x-api-key` llmux credentials and is served locally, not
 proxied upstream. Use `/llmux/models` for efforts, aliases and context metadata.
 
@@ -42,9 +43,43 @@ Each element of `models` is a `ModelEntry`:
 | `efforts`     | array of strings    | Accepted `reasoning.effort` values, low→high (may be empty).  |
 | `max_context` | integer or `null`   | Context window in tokens; `null` when unpublished.            |
 | `group`       | string              | Backend group: `claude`, `codex`, `grok`, `openrouter`, or `gemini`. |
+| `input_modalities` | array of strings | What llmux delivers to the model: `text`, `image`, and `audio` on `gpt-6.3-astra` / `gpt-6.3-astra[1m]` only. |
 
 `max_context: null` means the context window is not published for that id —
 not that it is zero.
+
+## Audio input
+
+Only the models whose `input_modalities` list `audio` take a clip: today
+`gpt-6.3-astra` and its `[1m]` row (aliases `astra`, `gpt-6.3`), the one model
+openai/codex `models.json` (@ 219674a394f6, 2026-12-11) gives `text, image,
+audio`. The formats and limits are Codex's (`codex-rs/utils/audio`):
+
+- **Formats**: wav (`audio/wav`, `audio/x-wav`, `audio/wave`, `audio/vnd.wave`),
+  mp3 (`audio/mpeg`, `audio/mp3`), m4a (`audio/mp4`, `audio/m4a`,
+  `audio/x-m4a`), `audio/webm`, `audio/ogg`. llmux sends the canonical type
+  (`audio/wav`, `audio/mpeg`, `audio/mp4`, `audio/webm`, `audio/ogg`).
+- **Size**: at most 50 MiB decoded per clip. Keep the whole request under the
+  daemon's `max_request_bytes` (64 MiB): base64 adds a third, and the clip is
+  sent again on every later turn of the conversation.
+- **Length**: at most 20 minutes per recording. llmux does not decode audio;
+  the client measures, and the upstream refuses a longer clip.
+
+Wire shapes:
+
+- **Messages** (Claude Code, soma-work): a user-message block
+  `{"type":"audio","source":{"type":"base64","media_type":"audio/wav","data":"…"}}`.
+  llmux sends it to Codex as `{"type":"input_audio","audio_url":"data:audio/wav;base64,…"}`.
+- **Responses** (Codex): `input_audio` with an `audio_url` data URL, served
+  natively. `file_id` audio is refused: llmux does not proxy the file upload.
+
+Any other model answers `400 invalid_request_error`, `model `…` does not take
+audio input`, before an account is leased. Two cases get placeholder text
+(`[audio clip omitted: <model> does not take audio input]`) instead of a refusal:
+a clip that is only in an earlier message (the session switched away from an
+audio model), and Claude Code's own title, status and rerouted tier requests.
+A bad format, an oversized clip, a non-base64 source or `count_tokens` with
+audio is refused with the reason.
 
 ## Alias semantics
 

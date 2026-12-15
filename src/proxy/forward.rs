@@ -1693,6 +1693,55 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
             }
         }
     }
+    // Audio input (`.prd/29-audio-input.md`): a clip reaches only a model
+    // whose catalog row lists `audio`, judged on the model that will serve
+    // the request — the harness reroute's target when there is one.
+    let mut native = native;
+    let mut body = body;
+    if crate::audio::may_carry_audio(&ingress_body) {
+        let (served, takes_audio) = audio_target(
+            state,
+            &body,
+            model.as_deref(),
+            group,
+            auto_classifier.as_ref(),
+        );
+        if let Some(ingress::NativeInput::Responses(input)) = native.as_mut() {
+            if let Err(detail) = crate::audio::gate_responses(input, &served, takes_audio) {
+                return early_error(StatusCode::BAD_REQUEST, &detail);
+            }
+        } else if native.is_none() {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
+                let helper = auto_classifier.is_some()
+                    || matches!(
+                        super::internal_requests::task(&value, classified.kind),
+                        Some(
+                            super::internal_requests::Task::Quota
+                                | super::internal_requests::Task::Title
+                                | super::internal_requests::Task::Status
+                        )
+                    );
+                match crate::audio::gate_messages(&value, &served, takes_audio, helper) {
+                    crate::audio::Gate::Pass => {}
+                    crate::audio::Gate::Rewritten(rewritten) => {
+                        body = Bytes::from(rewritten.to_string());
+                        if let Some(route) = auto_classifier.as_mut() {
+                            if let Ok(route_body) =
+                                serde_json::from_slice::<serde_json::Value>(&route.body)
+                            {
+                                route.body = Bytes::from(
+                                    crate::audio::strip_audio(&route_body, &served).to_string(),
+                                );
+                            }
+                        }
+                    }
+                    crate::audio::Gate::Refuse(detail) => {
+                        return early_error(StatusCode::BAD_REQUEST, &detail);
+                    }
+                }
+            }
+        }
+    }
     // Now that the body is classified, announce the in-flight row WITH its kind
     // so its `kind` column aligns with the completed rows (TUI UI-6 item 1).
     state.emit(ActivityEvent::RequestStarted {
@@ -1812,6 +1861,31 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
     } else {
         response
     }
+}
+
+/// The model that will serve this request and whether it takes audio
+/// (`.prd/29-audio-input.md`): the harness reroute's target, else the
+/// requested model's group — on codex the slug actually sent upstream
+/// (aliases and `[1m]` resolved). Only codex models take audio.
+fn audio_target(
+    state: &AppState,
+    body: &[u8],
+    model: Option<&str>,
+    group: Option<BackendGroup>,
+    route: Option<&super::auto_classifier::Route>,
+) -> (String, bool) {
+    if let Some(route) = route {
+        let (served, _, _) = route.meta();
+        let takes = route.group() == BackendGroup::Codex && crate::catalog::takes_audio(&served);
+        return (served, takes);
+    }
+    let group = group.unwrap_or_else(|| state.classifier.classify(model));
+    if group == BackendGroup::Codex {
+        let (served, _, _) = state.codex.request_meta(body);
+        let takes = crate::catalog::takes_audio(&served);
+        return (served, takes);
+    }
+    (model.unwrap_or("<none>").to_string(), false)
 }
 
 /// Poll (25 ms) until the request's session has a recorded main turn or

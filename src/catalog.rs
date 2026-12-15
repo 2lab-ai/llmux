@@ -108,7 +108,7 @@ use std::borrow::Cow;
 use serde::Serialize;
 
 /// One catalog row. Field order is the serialized JSON key order:
-/// `id, aliases, name, efforts, max_context, group`. `id`/`name` are `Cow`
+/// `id, aliases, name, efforts, max_context, group, input_modalities`. `id`/`name` are `Cow`
 /// so curated rows stay zero-alloc `&'static str` while a synthesized
 /// out-of-catalog pin row can own its slug.
 #[derive(Debug, Clone, Serialize)]
@@ -126,6 +126,36 @@ pub struct ModelEntry {
     pub max_context: Option<u64>,
     /// Backend group: `claude`, `codex`, `grok`, `openrouter`, or `gemini`.
     pub group: &'static str,
+    /// Input kinds llmux delivers to this model: `text`, `image`, and `audio`
+    /// on the models Codex lists with audio ([`takes_audio`]). Only `audio`
+    /// is enforced here (`.prd/29-audio-input.md`); images follow each
+    /// backend's translator.
+    pub input_modalities: &'static [&'static str],
+}
+
+/// The default `input_modalities` (Codex's `default_input_modalities`).
+pub const TEXT_IMAGE: &[&str] = &["text", "image"];
+const TEXT_IMAGE_AUDIO: &[&str] = &["text", "image", "audio"];
+
+/// Codex models whose `input_modalities` list `audio` (openai/codex
+/// models.json @ 219674a394f6, 2026-12-11): GPT-6.3 Astra only. Every other
+/// model is `text, image`.
+const AUDIO_INPUT_MODELS: &[&str] = &["gpt-6.3-astra"];
+
+/// Whether `upstream_model` (a codex slug; case and one `[1m]` suffix
+/// ignored) takes audio input.
+pub fn takes_audio(upstream_model: &str) -> bool {
+    let model = upstream_model.trim().to_ascii_lowercase();
+    let model = model.strip_suffix("[1m]").unwrap_or(&model);
+    AUDIO_INPUT_MODELS.contains(&model)
+}
+
+fn input_modalities(group: &str, id: &str) -> &'static [&'static str] {
+    if group == "codex" && takes_audio(id) {
+        TEXT_IMAGE_AUDIO
+    } else {
+        TEXT_IMAGE
+    }
 }
 
 /// Claude effort menu — the Claude Code `/effort` levels, per the user
@@ -747,6 +777,7 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
             efforts: claude_efforts(id),
             max_context: Some(ctx),
             group: "claude",
+            input_modalities: TEXT_IMAGE,
         });
     }
 
@@ -1045,6 +1076,7 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
             efforts: grok_efforts(id),
             max_context: Some(ctx),
             group: "grok",
+            input_modalities: TEXT_IMAGE,
         });
     }
 
@@ -1061,6 +1093,7 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
             efforts: grok_efforts(grok_pin),
             max_context: None,
             group: "grok",
+            input_modalities: TEXT_IMAGE,
         });
     }
 
@@ -1084,6 +1117,7 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
             efforts,
             max_context: Some(ctx),
             group: "openrouter",
+            input_modalities: TEXT_IMAGE,
         });
     }
     if !or_pin_owned {
@@ -1096,6 +1130,7 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
             efforts: OR_EFFORTS_NONE,
             max_context: None,
             group: "openrouter",
+            input_modalities: TEXT_IMAGE,
         });
     }
 
@@ -1112,6 +1147,7 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
             efforts: GEMINI_EFFORTS,
             max_context: Some(ctx),
             group: "gemini",
+            input_modalities: TEXT_IMAGE,
         });
     }
 
@@ -1132,6 +1168,7 @@ fn codex_entry(
         efforts,
         max_context,
         group: "codex",
+        input_modalities: input_modalities("codex", id),
     }
 }
 
@@ -1457,17 +1494,17 @@ mod tests {
         let json = serde_json::to_string(find(&entries, "gemini-4-argon-high")).unwrap();
         assert_eq!(
             json,
-            r#"{"id":"gemini-4-argon-high","aliases":["argon"],"name":"Gemini 4 Argon (High)","efforts":[],"max_context":1048576,"group":"gemini"}"#
+            r#"{"id":"gemini-4-argon-high","aliases":["argon"],"name":"Gemini 4 Argon (High)","efforts":[],"max_context":1048576,"group":"gemini","input_modalities":["text","image"]}"#
         );
         let json = serde_json::to_string(find(&entries, "gemini-4-neon-xhigh")).unwrap();
         assert_eq!(
             json,
-            r#"{"id":"gemini-4-neon-xhigh","aliases":[],"name":"Gemini 4 Neon (XHigh)","efforts":[],"max_context":524288,"group":"gemini"}"#
+            r#"{"id":"gemini-4-neon-xhigh","aliases":[],"name":"Gemini 4 Neon (XHigh)","efforts":[],"max_context":524288,"group":"gemini","input_modalities":["text","image"]}"#
         );
         let json = serde_json::to_string(find(&entries, "gemini-3.8-flash-low")).unwrap();
         assert_eq!(
             json,
-            r#"{"id":"gemini-3.8-flash-low","aliases":[],"name":"Gemini 3.8 Flash (Low)","efforts":[],"max_context":1048576,"group":"gemini"}"#
+            r#"{"id":"gemini-3.8-flash-low","aliases":[],"name":"Gemini 3.8 Flash (Low)","efforts":[],"max_context":1048576,"group":"gemini","input_modalities":["text","image"]}"#
         );
     }
 
@@ -2205,6 +2242,20 @@ mod tests {
     }
 
     #[test]
+    fn only_gpt_6_3_astra_takes_audio() {
+        let entries = catalog("grok-4.7", "", "");
+        for entry in &entries {
+            let audio = entry.input_modalities.contains(&"audio");
+            let base = entry.id.strip_suffix("[1m]").unwrap_or(&entry.id);
+            assert_eq!(audio, base == "gpt-6.3-astra", "{}", entry.id);
+            assert_eq!(&entry.input_modalities[..2], TEXT_IMAGE, "{}", entry.id);
+        }
+        assert!(takes_audio("GPT-6.3-Astra[1m]"));
+        assert!(!takes_audio("gpt-6.2-astra"));
+        assert!(!takes_audio("astra"), "aliases resolve before the check");
+    }
+
+    #[test]
     fn gpt_6_3_astra_owns_astra_and_its_generation_id() {
         // openai/codex models.json @ 219674a ("Add GPT-6.3 Astra to the Codex
         // model catalogs", 2026-12-11; fetched 2026-12-13): context_window
@@ -2460,7 +2511,15 @@ mod tests {
         let value = serde_json::to_value(find(&entries, "grok-4.5")).unwrap();
         let obj = value.as_object().unwrap();
         // Required keys present (additive evolution may add more).
-        for key in ["id", "aliases", "name", "efforts", "max_context", "group"] {
+        for key in [
+            "id",
+            "aliases",
+            "name",
+            "efforts",
+            "max_context",
+            "group",
+            "input_modalities",
+        ] {
             assert!(obj.contains_key(key), "missing key {key}");
         }
 
@@ -2469,7 +2528,7 @@ mod tests {
         let json = serde_json::to_string(find(&entries, "grok-4.5")).unwrap();
         assert_eq!(
             json,
-            r#"{"id":"grok-4.5","aliases":["grok"],"name":"Grok 4.5","efforts":["low","medium","high"],"max_context":500000,"group":"grok"}"#
+            r#"{"id":"grok-4.5","aliases":["grok"],"name":"Grok 4.5","efforts":["low","medium","high"],"max_context":500000,"group":"grok","input_modalities":["text","image"]}"#
         );
 
         // Same contract for the newer curated row, pinned so it owns the alias.
@@ -2477,7 +2536,7 @@ mod tests {
         let json = serde_json::to_string(find(&entries, "grok-4.6")).unwrap();
         assert_eq!(
             json,
-            r#"{"id":"grok-4.6","aliases":["grok"],"name":"Grok 4.6","efforts":["low","medium","high","xhigh"],"max_context":500000,"group":"grok"}"#
+            r#"{"id":"grok-4.6","aliases":["grok"],"name":"Grok 4.6","efforts":["low","medium","high","xhigh"],"max_context":500000,"group":"grok","input_modalities":["text","image"]}"#
         );
     }
 }

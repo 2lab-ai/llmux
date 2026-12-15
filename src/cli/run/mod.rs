@@ -130,6 +130,17 @@ struct CatalogRow {
     max_context: Option<u64>,
     #[serde(default)]
     group: String,
+    /// `text`, `image`, `audio` (`.prd/29-audio-input.md`). A daemon older
+    /// than the field sends none: Codex's default, `text, image`.
+    #[serde(default = "default_input_modalities")]
+    input_modalities: Vec<String>,
+}
+
+fn default_input_modalities() -> Vec<String> {
+    crate::catalog::TEXT_IMAGE
+        .iter()
+        .map(|m| (*m).to_string())
+        .collect()
 }
 
 /// `GET /llmux/models` response envelope.
@@ -374,6 +385,7 @@ mod tests {
             efforts: efforts.iter().map(|e| (*e).to_string()).collect(),
             max_context,
             group: group.into(),
+            input_modalities: default_input_modalities(),
         }
     }
 
