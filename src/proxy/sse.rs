@@ -722,6 +722,15 @@ pub struct UsageObserver {
 }
 
 impl UsageObserver {
+    /// The first Responses terminal closes both observations. Later events
+    /// still travel to the client byte-for-byte, but cannot change the outcome.
+    fn observe_relay(&mut self, event: &str, timing: &mut StreamTiming) {
+        if !self.responses_terminal {
+            timing.on_payload(event.as_bytes());
+            self.observe(event);
+        }
+    }
+
     /// Fold one complete SSE event. Malformed events are ignored.
     pub fn observe(&mut self, event: &str) {
         if self.responses_terminal {
@@ -940,6 +949,15 @@ impl StreamTiming {
 pub fn contains_error_event(payload: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(payload) else {
         return false;
+    };
+    // The relay normally supplies one normalized frame, but a transformed
+    // payload may contain several CRLF (or lone CR) separated events.
+    let normalized;
+    let text = if text.contains('\r') {
+        normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        text
     };
     for chunk in text.split("\n\n") {
         let failed =
@@ -1305,8 +1323,7 @@ where
                 Ok(chunk) => {
                     timing.on_chunk();
                     for event in events.push(&chunk) {
-                        timing.on_payload(event.as_bytes());
-                        usage.observe(&event);
+                        usage.observe_relay(&event, &mut timing);
                     }
                     // Backpressure: bounded channel; client disconnect drops
                     // the receiver and we stop polling upstream. Send FIRST,
@@ -1327,8 +1344,7 @@ where
         }
         timing.on_stream_end();
         if let Some(rest) = events.take_remainder() {
-            timing.on_payload(rest.as_bytes());
-            usage.observe(&rest);
+            usage.observe_relay(&rest, &mut timing);
         }
         if native_responses && !usage.responses_terminal && !timing.client_gone {
             timing.saw_error_event = true;
@@ -1640,6 +1656,14 @@ mod tests {
             assert_eq!(converter.raw_usage(), Some(&raw));
             assert_eq!(converter.usage(), expected, "translated: {raw}");
             assert_eq!(extract_usage(&event), Some(expected), "native: {raw}");
+        }
+    }
+
+    #[test]
+    fn native_first_terminal_error_detection_frames_crlf_before_joining_data() {
+        for kind in ["error", "response.failed"] {
+            let payload = format!("data: {{\"type\":\"response.output_text.delta\"}}\r\n\r\ndata: {{\"type\":\r\ndata: \"{kind}\"}}\r\n\r\n");
+            assert!(contains_error_event(payload.as_bytes()), "{kind}");
         }
     }
 

@@ -1420,6 +1420,68 @@ async fn wire_accounting_native_repeated_terminal_is_relayed_but_not_charged_twi
 }
 
 #[tokio::test]
+async fn native_first_terminal_controls_json_stream_and_activity() {
+    let completed = "data: {\"type\":\"response.completed\",\r\ndata: \"response\":{\"id\":\"ok\",\"status\":\"completed\",\"usage\":{\"input_tokens\":23,\"output_tokens\":7}}}";
+    let failed = "data: {\"type\":\"response.failed\",\r\ndata: \"response\":{\"id\":\"bad\",\"status\":\"failed\",\"error\":{\"message\":\"boom\"},\"usage\":{\"input_tokens\":99,\"output_tokens\":2}}}";
+    for (first, last, aborted) in [
+        (completed, failed, false),
+        (failed, completed, true),
+        (completed, "", false),
+        (failed, "", true),
+    ] {
+        for stream in [false, true] {
+            // A single terminal at EOF, or contradictory terminals; exercise both
+            // the normal frame loop and the final unterminated event.
+            let wire = if last.is_empty() {
+                first.to_owned()
+            } else {
+                format!(
+                    "{first}\r\n\r\n{last}{}",
+                    if stream { "" } else { "\r\n\r\n" }
+                )
+            };
+            let mock = MockUpstream::spawn().await;
+            mock.push(ScriptedResponse::sse_codex(&wire, 5, &[]));
+            let proxy =
+                Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")]))
+                    .await;
+            let response = reqwest::Client::new()
+                .post(proxy.url("/v1/responses"))
+                .bearer_auth(E2E_ADMIN_KEY)
+                .json(&serde_json::json!({"model":"gpt-6.3-astra","input":"hi","stream":stream}))
+                .send()
+                .await
+                .unwrap();
+            let (id, input, output) = if aborted {
+                ("bad", 99, 2)
+            } else {
+                ("ok", 23, 7)
+            };
+            assert_eq!(
+                response.status(),
+                if aborted && !stream { 502 } else { 200 }
+            );
+            if stream {
+                assert_eq!(response.bytes().await.unwrap().as_ref(), wire.as_bytes());
+            } else {
+                let json: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(json["id"], id);
+                assert_eq!(json["usage"]["input_tokens"], input);
+                assert_eq!(json["usage"]["output_tokens"], output);
+            }
+            let row = accounting_row(&proxy).await;
+            assert_eq!(row["tokens"]["input"], input);
+            assert_eq!(row["tokens"]["output"], output);
+            assert_eq!(
+                row["aborted"].as_bool().unwrap_or(false),
+                aborted,
+                "{stream}: {row}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn wire_accounting_grok_books_the_reported_model_not_the_stamp() {
     use serde_json::json;
     let build = "grok-4.7-build";

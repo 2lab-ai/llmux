@@ -3,6 +3,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import { once } from 'node:events';
 import { SessionIndex } from '../lib/sessions.mjs';
 import { avgPerRequest, priceRow, solveRates } from '../lib/pricing.mjs';
 
@@ -34,7 +36,7 @@ test('live price supersedes a matching history estimate once, in either arrival 
     ix.rates.set(model, rates);
     const hist = { ...row, id: 7, _hist: true, cost_usd: null, tokens: { input: 50000 },
       sub_usage: [{ model, tokens: { output: 2000 } }] };
-    const live = { ...row, id: 7, at_ms: 1003, cost_usd: price, tokens: hist.tokens, sub_usage: hist.sub_usage };
+    const live = { ...row, id: 7, cost_usd: price, tokens: hist.tokens, sub_usage: hist.sub_usage };
     for (const r of historyFirst ? [hist, live, live] : [live, hist, live]) ix.addRow(r);
     const bucket = hour(ix);
     assert.equal(bucket.n, 1);
@@ -60,9 +62,13 @@ test('persisted quotes replay; a current dashboard price replaces them without c
       close(ix.bucketCost(hour(ix)), 3.004);
       close(ix.card(ix.get('session')).costEst, 3.004);
       ix.addRow({ ...stored, tenant: 'other', user_id: null, cost_usd: 9 });
+      const other = ix.hourly.get('other').get(0);
+      assert.equal(other.n, 1);
+      close(ix.bucketCost(other), 9);
+      assert.equal(hour(ix).n, 3);
       close(ix.bucketCost(hour(ix)), 3.004);
     }
-    const live = { ...stored, at_ms: 1005, cost_usd: 0 };
+    const live = { ...stored, cost_usd: 0 };
     ix.addRow(live);
     if (!historyFirst) await ix.loadHistory(file);
     ix.addRow(live);
@@ -70,6 +76,27 @@ test('persisted quotes replay; a current dashboard price replaces them without c
     assert.equal(ix.rowsFor('session').length, 3);
     close(ix.bucketCost(hour(ix)), 0.004);
     close(ix.card(ix.get('session')).costEst, 0.004);
+  }
+});
+
+test('reused request ids never move charges between hours, sessions or tenants', () => {
+  for (const historyFirst of [true, false]) for (const [cost_usd, priced] of [[4, true], [0, true], [2, false]]) {
+    const ix = new SessionIndex();
+    const hist = { ...row, id: 1, at_ms: 3599999, cost_usd, priced, _hist: true };
+    const live = { ...row, id: 1, at_ms: 3600000, cost_usd: 0, priced: true, user_id: JSON.stringify({ session_id: 'next' }) };
+    const other = { ...live, tenant: 'other', cost_usd: 9, user_id: JSON.stringify({ session_id: 'other' }) };
+    for (const r of historyFirst ? [hist, live, other] : [other, live, hist]) ix.addRow(r);
+    ix.addRow({ ...live, cost_usd: 1 }); // exact timestamp: only the new quote changes
+    assert.equal(ix.rowsFor('session').length, 1);
+    assert.equal(ix.rowsFor('next').length, 1);
+    assert.equal(ix.card(ix.get('session')).costIncomplete, !priced);
+    close(ix.card(ix.get('session')).costEst, cost_usd);
+    close(ix.card(ix.get('next')).costEst, 1);
+    for (const [tenant, h, amount] of [['k', 0, cost_usd], ['k', 1, 1], ['other', 1, 9]]) {
+      const bucket = ix.hourly.get(tenant).get(h);
+      assert.equal(bucket.n, 1);
+      close(ix.bucketCost(bucket), amount);
+    }
   }
 });
 
@@ -92,7 +119,7 @@ test('web restart after dashboard eviction keeps the request quote despite a new
 
 test('a live missing rate removes a stale quote and rebuckets the request once in either order', () => {
   const history = { ...row, id: 8, model: 'vendor/override-only', _hist: true, priced: true, cost_usd: 3, tokens: { input: 1000 } };
-  const live = { ...history, _hist: false, at_ms: 1005, priced: false, cost_usd: 0 };
+  const live = { ...history, _hist: false, priced: false, cost_usd: 0 };
   for (const order of [[history, live], [live, history]]) {
     const ix = new SessionIndex();
     for (const r of [...order, live]) ix.addRow(r);
@@ -177,6 +204,44 @@ test('a managed picker card refreshes when its quote becomes complete', () => {
   assert.equal(hour(ix).n, 1);
 });
 
+test('session HTTP poll refreshes on quote-only and estimate-only changes', async t => {
+  // Use the real handler on an ephemeral loopback port, without contacting a daemon.
+  const request = globalThis.fetch;
+  const create = http.createServer;
+  let index, server;
+  const env = process.env;
+  process.env = { BIND: '127.0.0.1', PORT: '0', LLMUX_CONFIG: '/dev/null' };
+  t.after(() => { process.env = env; });
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ models: [] }));
+  t.mock.method(globalThis, 'setInterval', () => ({ unref() {} }));
+  t.mock.method(SessionIndex.prototype, 'loadHistory', async function () { index = this; });
+  t.mock.method(SessionIndex.prototype, 'refreshFiles', () => {});
+  t.mock.method(http, 'createServer', handler => (server = create(handler)));
+  await import('../server.mjs');
+  t.after(() => server.close());
+  if (!server.listening) await once(server, 'listening');
+  const sid = '12345678-1234-8678-9234-567812345678';
+  const call = { ...row, id: 25, endpoint: 'open_ai', user_id: null, codex_session_id: sid,
+    cost_usd: 4, priced: false, tokens: { input: 1e6 }, sub_usage: [{ model: 'unknown', tokens: { output: 5 } }] };
+  const url = `http://127.0.0.1:${server.address().port}/api/session/${sid}`;
+  const poll = async (v = '') => (await request(`${url}?v=${v}`)).json();
+  index.addRow(call);
+  const first = await poll();
+  assert.equal(first.card.costIncomplete, true);
+  assert.equal((await poll(first.v)).same, true);
+  index.addRow({ ...call, priced: true });
+  const updated = await poll(first.v);
+  assert.equal(updated.card.costIncomplete, false);
+  assert.equal(updated.card.costEst, 4);
+  index.addRow({ ...call, id: 26, sub_usage: [], cost_usd: 0 });
+  const unquoted = await poll();
+  index.ingest({ usage_stats: [{ gran: 'hour', model, tokens_in: 1e6, cost_usd: 3, priced: true }] });
+  const estimated = await poll(unquoted.v);
+  assert.equal(estimated.card?.costEst, 7);
+  assert.equal((await poll(estimated.v)).same, true);
+});
+
 test('a live subtotal replaces only its legacy estimate, leaving free and unquoted rows intact', () => {
   const ix = new SessionIndex();
   ix.rates.set(model, rates);
@@ -231,7 +296,7 @@ test('no session: charge averages only on unpriced requests with usage, never su
   ix.addRow(hist);
   ix.addRow({ ...hist, id: 2, status: 502, tokens: null });
   ix.addRow({ ...hist, id: 3 });
-  ix.addRow({ ...hist, at_ms: 1002, cost_usd: 0.25 });
+  ix.addRow({ ...hist, cost_usd: 0.25 });
   assert.equal(hour(ix).n, 3);
   assert.equal(hour(ix).err, 1);
   close(ix.bucketCost(hour(ix)), 2.25);

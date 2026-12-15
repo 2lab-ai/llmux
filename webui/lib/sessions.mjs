@@ -221,10 +221,10 @@ export class SessionIndex {
   }
 
   addRow(r) {
-    // The dashboard row (at_ms) and the activity.jsonl row (ts_ms) of one request differ by
-    // a few ms; ids are per daemon process, so match id within a 10 s window.
-    const seen = this.byId.get(r.id);
-    const match = seen?.find(e => e.tenant === r.tenant && Math.abs(e.at_ms - r.at_ms) < 10000);
+    // Dashboard at_ms and history ts_ms are the same finish instant. A quick
+    // daemon restart can reuse the same tenant's request id in the next ms.
+    const key = JSON.stringify([r.tenant, r.id, r.at_ms]);
+    const match = this.byId.get(key);
     if (match) {
       // An explicit missing rate is also a pricing update: remove the old quote
       // and put its counters back in the estimate. Legacy rows may omit both fields.
@@ -241,14 +241,13 @@ export class SessionIndex {
       return;
     }
     const { user_id, excerpt, client_name, ...row } = r;
-    this.byId.set(r.id, (seen || []).concat(row).slice(-4));
+    this.byId.set(key, row);
     if (this.byId.size > 200000) this.byId.delete(this.byId.keys().next().value);
     if (r.tenant && r.client_name) this.setUser(r.tenant, { name: r.client_name });
     this.agg(row);
     const p = rowSession(r); if (!p) return;
     const s = this.get(p.sid);
     if (p.device && !s.device) s.device = p.device;
-    const key = r.id + ':' + r.at_ms;
     s.rows.set(key, row);
     if (client_name) s.clients.add(client_name);
     if (r.tenant) s.tenants.set(r.tenant, (s.tenants.get(r.tenant) || 0) + 1);

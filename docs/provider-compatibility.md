@@ -289,6 +289,11 @@ standard 4.7 rates; `grok-4.7-build-fast` is a distinct model, not a service-tie
 `wire_accounting_conserves_prompt_on_both_responses_paths` and
 `wire_accounting_grok_books_the_reported_model_not_the_stamp`.
 
+For native Codex, the first terminal also determines the JSON result and the recorded stream
+outcome. A later contradictory event cannot turn a completed request into a failure or erase
+an earlier failure. Streaming clients still receive the original bytes, including repeats
+(2026-12-16, local test `native_first_terminal_controls_json_stream_and_activity`).
+
 ## Gemini: no cap sent, thought signatures replayed
 
 Gemini is the Antigravity subscription backend, translated Messages ↔ Cloud Code

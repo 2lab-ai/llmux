@@ -100,9 +100,12 @@ itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) 
 - Window usage on 사용자 comes from the daemon and is exact.
 - Session and hourly costs use each request's daemon price, including a known zero. The daemon
   replays the original `activity.jsonl` quote even if an override has changed. Restarting the web
-  server after that request leaves the live list therefore shows the same quote. A matching
-  dashboard update counts once, in either arrival order. An explicit missing rate (`priced: false`,
-  zero and no sub-inferences) removes a stale quote and restores the estimate.
+  server after that request leaves the live list therefore shows the same quote. A dashboard
+  update replaces a quote only for the same tenant, request ID and exact finish millisecond
+  (`at_ms` on the dashboard, `ts_ms` in history). IDs reused after restart count separately.
+  An explicit missing rate (`priced: false`, zero and no sub-inferences) removes a stale quote
+  and restores the estimate. Session detail refreshes when the quote becomes complete or a
+  newly learned rate changes the session estimate.
 - `priced: false` means the price is incomplete. The session and hour keep the known `cost_usd`
   subtotal, marked **일부 비용 미포함**
   (some costs excluded). The daemon does not identify which sub-inferences it priced, so the

@@ -5418,6 +5418,34 @@ mod tests {
     }
 
     #[test]
+    fn request_finish_timestamp_is_identical_in_history_live_and_replay() {
+        let path = hydrate_tmp("finish-ms");
+        let hub = DashboardHub::default();
+        hub.arm_persistence(Some(path.clone()));
+        let at = now() - Duration::from_nanos(123_456);
+        hub.apply_event(finished_for(7, "a"), at);
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let replay = DashboardHub::default();
+        replay.hydrate_persisted(Some(&path), u64::MAX);
+        let _ = std::fs::remove_file(path);
+        assert_eq!(stored["ts_ms"], NOW_SECS * 1000 - 1);
+        for h in [&hub, &replay] {
+            let doc = seeded_free_doc(h);
+            let row = doc
+                .activity
+                .completed
+                .iter()
+                .find_map(|r| match r {
+                    CompletedDoc::Request { id: 7, at_ms, .. } => Some(*at_ms),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(row, stored["ts_ms"]);
+        }
+    }
+
+    #[test]
     fn replay_preserves_request_quotes_when_overrides_change_or_disappear() {
         use crate::pricing::ModelPrice;
         let path = hydrate_tmp("request-quotes");
