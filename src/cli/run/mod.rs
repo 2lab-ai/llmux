@@ -130,6 +130,17 @@ struct CatalogRow {
     max_context: Option<u64>,
     #[serde(default)]
     group: String,
+    /// `text`, `image`, `audio` (`.prd/29-audio-input.md`). A daemon older
+    /// than the field sends none: Codex's default, `text, image`.
+    #[serde(default = "default_input_modalities")]
+    input_modalities: Vec<String>,
+}
+
+fn default_input_modalities() -> Vec<String> {
+    crate::catalog::TEXT_IMAGE
+        .iter()
+        .map(|m| (*m).to_string())
+        .collect()
 }
 
 /// `GET /llmux/models` response envelope.
@@ -374,6 +385,7 @@ mod tests {
             efforts: efforts.iter().map(|e| (*e).to_string()).collect(),
             max_context,
             group: group.into(),
+            input_modalities: default_input_modalities(),
         }
     }
 
@@ -389,6 +401,20 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         format!("http://127.0.0.1:{port}")
+    }
+
+    /// `.prd/29`: a daemon older than `input_modalities` sends none; its rows
+    /// read as Codex's default, text and image — never audio.
+    #[test]
+    fn catalog_rows_from_an_older_daemon_default_to_text_and_image() {
+        let doc: CatalogResponse = serde_json::from_value(serde_json::json!({"models": [
+            {"id": "gpt-6.3-astra", "name": "Astra", "group": "codex"},
+            {"id": "gpt-6.3-astra[1m]", "name": "Astra", "group": "codex",
+             "input_modalities": ["text", "image", "audio"]},
+        ]}))
+        .unwrap();
+        assert_eq!(doc.models[0].input_modalities, ["text", "image"]);
+        assert_eq!(doc.models[1].input_modalities, ["text", "image", "audio"]);
     }
 
     #[tokio::test]

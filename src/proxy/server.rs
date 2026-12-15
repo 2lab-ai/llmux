@@ -2935,7 +2935,7 @@ async fn openai_models_endpoint(State(state): State<AppState>) -> Response {
         &state.codex.model(),
         state.openrouter.model(),
     );
-    axum::Json(serde_json::json!({"object":"list","data": rows.iter().map(|row| serde_json::json!({"id":row.id,"object":"model","created":0,"owned_by":row.group})).collect::<Vec<_>>()})).into_response()
+    axum::Json(serde_json::json!({"object":"list","data": rows.iter().map(|row| serde_json::json!({"id":row.id,"object":"model","created":0,"owned_by":row.group,"input_modalities":row.input_modalities})).collect::<Vec<_>>()})).into_response()
 }
 
 /// Domain errors of the client-key admin surface (multi-tenant #22), mapped
