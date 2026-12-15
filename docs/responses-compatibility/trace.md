@@ -207,8 +207,8 @@ reason (contract §9):
 
 | `tool_args` | normal `completed` | `incomplete` / capped |
 | --- | --- | --- |
-| valid JSON **object** (`{"v":42}`) | `tool_use` with that input — unchanged | same (the cap landed after the JSON closed) |
-| empty string | `tool_use` with `{}` — a genuinely completed no-arg call, still supported | tool **never executable**: block dropped from the aggregate, and the stream is given a truncation marker (below) |
+| valid JSON **object** (`{"v":42}`) | `tool_use` with that input — unchanged | preserve completed calls only; a parseable prefix is not completion |
+| empty string | `tool_use` with `{}` — a genuinely completed no-arg call, still supported | confirmed no-arg call: `{}`; interrupted or unconfirmed: mark and drop |
 | non-empty, unparseable | **protocol error** — `event: error` / aggregate `None` / 502 | block dropped from the aggregate |
 | non-empty, parses to a non-object | **protocol error** | block dropped from the aggregate |
 
@@ -239,11 +239,12 @@ The marker is appended to the block's `tool_args` BUFFER (not emitted directly),
 ordinary `pump` delivers it whenever that block reaches the wire. It therefore covers
 tool items that were still BUFFERED when the cap fired as well as the one holding the
 wire — a buffered call would otherwise be wired by the terminal flush and emitted as a
-pristine `input: {}`. The condition is per tool item: marked when the item is NOT
-`done` and its accumulated arguments would still parse into something (an empty buffer,
-or a scalar/array that is valid JSON but not a valid `input`). A tool closed by its own
-`output_item.done` before the cap is untouched and keeps its arguments — including a
-genuinely argument-less one, which stays `{}` on both legs (T2 test 5).
+pristine `input: {}`. Mark open or interrupted items with empty or parseable
+arguments. A valid `output_item.done` without `status` is provisional: the stream
+waits to close its block until the terminal can revoke it. A cap with no contrary
+item keeps that finished call. An explicit `incomplete` makes it inert. A call
+explicitly marked `completed` may close immediately; a later contradictory status
+is a protocol error because a delivered stop cannot be taken back.
 
 This is the one place stream and aggregate legs differ in CONTENT; they never differ in
 `stop_reason`. Surfacing the partial arguments as a *labelled* non-executable block has
@@ -332,11 +333,10 @@ message item), so keying on the item alone still scrambles them into one block a
 `A1B1A2B2`. A block is therefore one (item, part) pair.
 
 ```
-event                                  → item_key(event)                  (new)
-  item_id                              → "id:{item_id}"
-  else item.id                         → "id:{item.id}"
-  else output_index                    → "idx:{output_index}"
-  else                                 → None  (legacy: "whatever is active")
+event                                  → item_key(event)
+  item_id or item.id / output_index    → intern both addresses in a shared slot
+  no addresses on a sequential stream  → LegacyItems::address counts items, not blocks
+  terminal output                      → align legacy slots by compatible item kind
 
 event                                  → part_index(event)                (new)
   content_index                        → that                (message content)
@@ -383,11 +383,11 @@ content_part.done(part_key)       → mark THAT part done; if it holds the wire:
   (+ reasoning_summary_part.done)   pump, close, release → flush_pending(), so a
                                     buffered sibling part starts streaming at once
                                     instead of draining at the terminal event
-output_item.done(item_key)        → mark EVERY part of that item done; if one of
-                                    them holds the wire: pump, close, release →
-                                    flush_pending()
-                                    (key absent → applies to the open block: legacy)
-terminal (complete/incomplete)    → flush_all() to exhaustion, then the tail
+output_item.done(item_key)        → close finished parts; provisional tools hold
+                                    the slot until confirmed or interrupted
+terminal (complete/incomplete)    → reconcile snapshots, validate, then flush_all()
+terminal validation error         → discard this event’s staged bytes; emit one
+                                    error, retaining the reported usage
 flush_pending()                   → while the wire is free and some block is PENDING,
                                     open it in ITEM/PART ORDER, pump; close it if it
                                     is already done, else leave it open for deltas
@@ -467,6 +467,9 @@ All in `src/provider/responses.rs::tests` *(new module)*; gate
 | 24 | `content_part_done_releases_the_wire_for_the_next_part` | T3 §3 arbitration | part-level `done` ignored → siblings drain only at the tail |
 | 25 | `a_buffered_argumentless_tool_call_still_reaches_the_stream` | T3 §3 pending | "pending = has bytes" → a zero-byte buffered call is in the aggregate but never on the wire |
 | 26 | `a_buffered_tool_call_interrupted_by_the_cap_is_inert_on_the_stream` | §3b marker | marking only the wire holder → a buffered call is flushed as a pristine runnable `{}` |
+| 27 | `terminal_anonymous_items_do_not_count_emitted_blocks` | T3 §3 | hidden reasoning shifting a later call or message |
+| 28 | `terminal_cap_overrules_a_statusless_item_before_its_block_can_close` | T2 §3b | an executable stop before the cap revokes a provisional call |
+| 29 | `terminal_recovery_releases_no_calls_when_a_later_item_is_invalid` | T3 §3 | releasing calls from a rejected terminal batch |
 
 ## File map
 
@@ -490,6 +493,11 @@ passed, 0 failed; `cargo fmt --check` → clean; `cargo test --lib` → 1177 pas
 `cargo clippy --all-targets -- -D warnings` → clean.
 
 ## Trace deviations
+
+- **MODIFIED (2026-12-15)** Anonymous output now gets sequential item slots, not
+  emitted block offsets. Hidden reasoning no longer binds to the next tool.
+- **ADDED (2026-12-15)** A provisional close waits for terminal validation. Only
+  the bytes from the rejected event are discarded, not prior text or usage.
 
 - **MODIFIED** `usage_fixture` output split. *before*: `output_tokens: 1024`,
   `reasoning_tokens: 0` (invented round numbers). *after*: `output_tokens: 302`,

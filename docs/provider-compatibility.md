@@ -371,6 +371,11 @@ A matching snapshot contributes just the missing suffix. A conflicting snapshot 
 an error, not a successful call with empty arguments. When the output cap ends a
 turn, llmux keeps the partial text and completed calls. An unfinished call stays
 inert even if its argument prefix is valid JSON (`completion_cap*`, 2026-12-15).
+A tool with `status: completed` can close before the response ends. Without a
+status, llmux holds the block stop until the terminal event can confirm or
+revoke the call. A malformed terminal batch releases none of its recovered
+calls. Older sequential streams match items independently of how many blocks
+they produced (`terminal_*` in `src/provider/responses.rs`, 2026-12-15).
 After a conversion error, llmux sends no further output. If the relay receives
 a terminal usage record, llmux still counts it once
 (`completion_rejected_tool_still_meters_the_first_terminal_once`, 2026-12-15).
