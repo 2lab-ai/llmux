@@ -549,84 +549,12 @@ impl ForwardContext {
         }
     }
 
-    /// The `(group, model, effort, fast)` shown in the activity log. Codex: the
-    /// PER-REQUEST resolved upstream model + effective effort/fast that went
-    /// upstream ([`CodexProvider::request_meta`]); Claude: the inbound model
-    /// (a superseded id recorded as the id that served it, see
-    /// [`recorded_claude_model`]) + the thinking budget, never fast. All
-    /// `None`/`false` before the provider path is chosen (early failures).
+    /// A harness override is known even before a lease. Otherwise use the
+    /// backend that served the request, not the originally selected group.
     fn finished_meta(&self, state: &AppState) -> FinishedMeta {
-        // The override is known even on a pre-lease failure (Codex exhausted).
-        if let Some(route) = &self.auto_classifier {
-            let (model, effort, fast) = route.meta();
-            return FinishedMeta {
-                group: Some(route.group().as_str().into()),
-                model: Some(model),
-                effort,
-                fast,
-            };
-        }
-        match self.served_by {
-            Some(BackendGroup::Codex) => {
-                // Per-request effective model + effort + fast (matches the
-                // wire), not the static shape defaults: a request for gpt-5.5
-                // under a gpt-5.6-sol pin records gpt-5.5, and a FAILED
-                // request still names the model that failed.
-                let (model, effort, fast) = self.codex_meta(state);
-                FinishedMeta {
-                    group: Some("codex".to_string()),
-                    model: Some(model),
-                    effort,
-                    fast,
-                }
-            }
-            Some(BackendGroup::Grok) => {
-                let (model, effort) = self.grok_meta(state);
-                FinishedMeta {
-                    group: Some("grok".to_string()),
-                    model: Some(model),
-                    effort,
-                    fast: false,
-                }
-            }
-            // OpenRouter is a PASSTHROUGH, so there is no per-request
-            // `request_meta` to consult — but the wire model still differs
-            // from the inbound one (`or-ox-alpha` → `stealth/ox-alpha`), and
-            // the activity log must name what actually went upstream. Effort
-            // is client metadata here exactly as on the claude passthrough.
-            Some(BackendGroup::OpenRouter) => FinishedMeta {
-                group: Some("openrouter".to_string()),
-                // The pin MUST come from the provider, not from raw config:
-                // `OpenRouterProvider::new` normalizes an advertised-id pin
-                // (`or-ox-alpha`) to its wire slug, and this metadata is what
-                // usage and pricing are booked against. Reading the raw config
-                // here would book a pinned request as `or-ox-alpha` while the
-                // wire carried `stealth/ox-alpha` — unpriced and misattributed.
-                model: Some(crate::provider::openrouter::resolve_model(
-                    self.model.as_deref(),
-                    state.openrouter.model(),
-                )),
-                effort: claude_effort(&self.body),
-                fast: false,
-            },
-            Some(BackendGroup::Claude) => FinishedMeta {
-                group: Some("claude".to_string()),
-                model: recorded_claude_model(self.model.as_deref(), self.superseded_float),
-                effort: claude_effort(&self.body),
-                fast: false,
-            },
-            // The provider-resolved UPSTREAM id for every alias form
-            // (`argon`, `gemini-4-argon[1m]` → `gemini-4-argon-high`) — codex
-            // parity; pricing keys off this string. No effort: the thinking
-            // level is baked into the gemini model id (a Gemini 4 family's
-            // client effort has become its `-<level>` suffix) and no effort
-            // field goes upstream (docs/gemini/spec.md §R3).
-            Some(BackendGroup::Gemini) => FinishedMeta {
-                group: Some("gemini".to_string()),
-                model: Some(state.gemini.request_meta(&self.body).0),
-                effort: None,
-                fast: false,
-            },
+        let override_group = self.auto_classifier.as_ref().map(|r| r.group());
+        match override_group.or(self.served_by) {
+            Some(served) => self.routed_meta(state, served),
             // An early failure classified to the claude group would have been
             // served through the same resolver, so it names the same model;
             // any other (or no) group keeps the inbound string.
@@ -647,9 +575,7 @@ impl ForwardContext {
     /// for the group of the leased credential: codex → the PER-REQUEST
     /// resolved upstream model + effective effort/fast; claude → the inbound
     /// model (a floated superseded id recorded as the served id, see
-    /// [`recorded_claude_model`]) + client effort, never fast. Mirrors
-    /// `finished_meta` so the in-flight row matches its eventual finish (same
-    /// badge while running as when done).
+    /// [`recorded_claude_model`]) + client effort, never fast. Also used at finish.
     fn routed_meta(&self, state: &AppState, served: BackendGroup) -> FinishedMeta {
         let (group, model, effort, fast) = match served {
             BackendGroup::Codex => {
@@ -662,8 +588,7 @@ impl ForwardContext {
             }
             BackendGroup::OpenRouter => (
                 Some("openrouter".to_string()),
-                // Provider-normalized pin — same reason as `finished_meta`:
-                // the in-flight row must name what actually goes on the wire.
+                // The provider normalizes advertised pins to billable wire slugs.
                 Some(crate::provider::openrouter::resolve_model(
                     self.model.as_deref(),
                     state.openrouter.model(),
@@ -677,8 +602,7 @@ impl ForwardContext {
                 claude_effort(&self.body),
                 false,
             ),
-            // Same contract as `finished_meta`'s gemini arm
-            // (provider-resolved upstream model, no effort).
+            // Gemini encodes the thinking level in its resolved model id.
             BackendGroup::Gemini => (
                 Some("gemini".to_string()),
                 Some(state.gemini.request_meta(&self.body).0),
@@ -5935,6 +5859,57 @@ mod tests {
             condense_error_body(anthropic),
             "rate_limit_error: slow down"
         );
+    }
+
+    #[test]
+    fn serving_meta_matches_at_route_and_finish_including_fallback_and_overrides() {
+        use crate::proxy::auto_classifier::Target;
+        use crate::proxy::internal_requests::{route, Task};
+        use BackendGroup::{Claude, Codex, Grok, OpenRouter};
+
+        let state = test_state("http://127.0.0.1:9", vec![]);
+        let mut shape = state.codex.shape();
+        shape.model = "gpt-5.5".into();
+        shape.effort = Some("max".into());
+        shape.fast = true;
+        state.codex.set_shape(shape);
+        let fields = |m: FinishedMeta| (m.group, m.model, m.effort, m.fast);
+        for (model, served, upstream, effort, fast) in [
+            ("opus", Codex, "gpt-5.5", "xhigh", true),
+            ("luna[1M]", Codex, "gpt-6-luna", "max", true),
+            ("grok-4.5[1m]", Grok, "grok-4.5", "low", false),
+            ("or", OpenRouter, state.openrouter.model(), "low", false),
+        ] {
+            let mut ctx = ctx_for_group(model, Claude);
+            ctx.body =
+                format!(r#"{{"model":"{model}","output_config":{{"effort":"low"}}}}"#).into();
+            let routed = ctx.routed_meta(&state, served);
+            assert_eq!(routed.group.as_deref(), Some(served.as_str()));
+            assert_eq!(routed.model.as_deref(), Some(upstream));
+            assert_eq!(routed.effort.as_deref(), Some(effort));
+            assert_eq!(routed.fast, fast);
+            ctx.served_by = Some(served);
+            assert_eq!(fields(ctx.finished_meta(&state)), fields(routed));
+        }
+        for target in [
+            Target::codex("luna", Some("medium".into())),
+            Target::grok("grok-4.5", Some("medium".into())),
+        ] {
+            let group = target.group();
+            let mut ctx = ctx_for_group("opus", group);
+            let early = ctx.finished_meta(&state);
+            assert_eq!(early.model.as_deref(), Some("opus"));
+            assert!(!early.fast);
+            ctx.auto_classifier =
+                Some(route(&serde_json::json!({}), Task::Helper, target).unwrap());
+            let routed = ctx.routed_meta(&state, group);
+            assert_eq!(routed.effort.as_deref(), Some("medium"));
+            assert!(!routed.fast);
+            let expected = fields(routed);
+            assert_eq!(fields(ctx.finished_meta(&state)), expected, "before lease");
+            ctx.served_by = Some(group);
+            assert_eq!(fields(ctx.finished_meta(&state)), expected);
+        }
     }
 
     /// Codex parity (`request_meta_records_gpt_6_astra_for_every_alias_form`):
