@@ -1,5 +1,5 @@
 # 29 — Audio input (GPT-6.3 Astra)
-Status: in-progress
+Status: shipped (preview 2026-12-15-1209-7be54b9, PR https://github.com/2lab-ai/llmux/pull/365)
 Date: 2026-12-15
 
 Original request and frozen scope: [audio-input/ssot.md](audio-input/ssot.md). Round log: [audio-input/loop.md](audio-input/loop.md).
