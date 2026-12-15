@@ -204,8 +204,51 @@ async fn picker_reads_user_and_profile_windows_without_forwarding_config() {
         home.join("link.config.toml"),
     )
     .unwrap();
+    let project = dir.join("project");
+    let nested = project.join("a/b");
+    let other = dir.join("unrelated");
+    for root in [&project, &other] {
+        std::fs::create_dir_all(root.join(".codex")).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+    }
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(
+        project.join(".codex/config.toml"),
+        "model_context_window = 456789",
+    )
+    .unwrap();
+    std::fs::write(
+        other.join(".codex/config.toml"),
+        "[other]\nmodel_context_window = 123456",
+    )
+    .unwrap();
+    let linked = other.join("link");
+    std::fs::create_dir(&linked).unwrap();
+    symlink(project.join(".codex"), linked.join(".codex")).unwrap();
+    let linked_file = other.join("link-file/.codex");
+    std::fs::create_dir_all(&linked_file).unwrap();
+    symlink(
+        project.join(".codex/config.toml"),
+        linked_file.join("config.toml"),
+    )
+    .unwrap();
+    let bad = other.join("malformed/.codex");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join("config.toml"), "[invalid").unwrap();
     for (args, expected) in [
         (&[][..], "500000"),
+        (&["-C", "../project"], "?"),
+        (&["--cd=../project/a/b", "-p", "wide"], "?"),
+        (&["--cd", "../project/a/b", "--ignore-rules"], "?"),
+        (&["-C../project", "--ignore-user-config"], "?"),
+        (
+            &["-C", "../project", "-c", "model_context_window=350000"],
+            "350000",
+        ),
+        (&["--cd", "link"], "?"),
+        (&["--cd", "link-file"], "?"),
+        (&["--cd", "malformed"], "?"),
+        (&["--", "--cd", "../project"], "500000"),
         (&["-p", "wide"], "400000"),
         (
             &["--profile=wide", "-c", "model_context_window=0x7a120"],
@@ -217,6 +260,7 @@ async fn picker_reads_user_and_profile_windows_without_forwarding_config() {
         (&["-c", "model_catalog_json = \"custom.json\""], ""),
     ] {
         let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_llmux"))
+            .current_dir(&other)
             .env_clear()
             .env("PATH", dir)
             .env("HOME", dir)
@@ -236,6 +280,10 @@ async fn picker_reads_user_and_profile_windows_without_forwarding_config() {
         let header = stdout.lines().find(|line| {
             line.starts_with("model_providers.llmux.http_headers.x-llmux-codex-windows=")
         });
+        assert!(
+            !header.unwrap_or_default().contains("456789"),
+            "never send the project value"
+        );
         if expected.is_empty() {
             assert!(header.is_none());
         } else {

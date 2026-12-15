@@ -120,6 +120,25 @@ fn cached_base_default_is_not_an_override_ceiling() {
         200000,
         600000,
     );
+    let mut higher = cached;
+    higher["models"][0]["context_window"] = json!(400000);
+    let doc = codex_catalog(&rows, Some(&higher));
+    check(&doc, "gpt-6.3-astra", 400000, 600000);
+    assert_eq!(picker_windows(&doc, Ok(None)), "gpt-6.3-astra=400000");
+    higher["models"][0]["context_window"] = json!(900000);
+    check(
+        &codex_catalog(&rows, Some(&higher)),
+        "gpt-6.3-astra",
+        600000,
+        600000,
+    );
+    let limited = [row("gpt-6.3-astra", "Astra", &[], Some(150000), "codex")];
+    check(
+        &codex_catalog(&limited, Some(&higher)),
+        "gpt-6.3-astra",
+        150000,
+        150000,
+    );
 }
 
 #[test]

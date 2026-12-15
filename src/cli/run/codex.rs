@@ -27,14 +27,16 @@ fn codex_windows(
     let field = |key: &str| native.and_then(|m| m[key].as_u64()).filter(|&n| n > 0);
     let default = field("context_window").unwrap_or(published);
     let ceiling = field("max_context_window").unwrap_or(maximum).min(maximum);
-    let mut max = served.min(ceiling);
-    let mut window = max;
-    if row.id == base {
-        window = window.min(default);
-        if served == published {
-            max = ceiling;
-        }
-    }
+    let max = if row.id == base && served == published {
+        ceiling
+    } else {
+        served.min(ceiling)
+    };
+    let window = if row.id == base {
+        default.min(max)
+    } else {
+        max
+    };
     (Some(window), Some(max))
 }
 
@@ -129,6 +131,7 @@ struct PickerSettings<'a> {
     custom_catalog: bool,
     ignore_user: bool,
     profile: Option<&'a str>,
+    cwd: Option<&'a str>,
     window: Option<&'a str>,
 }
 
@@ -151,6 +154,8 @@ impl<'a> PickerSettings<'a> {
             };
             if arg == "--ignore-user-config" {
                 out.ignore_user = true;
+            } else if let Some(cwd) = option("-C", "--cd") {
+                out.cwd = Some(cwd);
             } else if let Some(profile) = option("-p", "--profile") {
                 out.profile = Some(profile);
             } else if let Some((key, value)) =
@@ -170,6 +175,10 @@ impl<'a> PickerSettings<'a> {
         if let Some(raw) = self.window {
             return positive_window(&raw.parse::<toml::Value>().map_err(|_| ())?).map(Some);
         }
+        // Project settings can supersede the profile. Even --ignore-user-config
+        // doesn't preclude a separate trust grant. Never infer trust or send a
+        // project value; only an explicit CLI window wins unconditionally.
+        check_project_window(self.cwd, home)?;
         if self.ignore_user {
             return Ok(None);
         }
@@ -189,6 +198,47 @@ impl<'a> PickerSettings<'a> {
         }
         config_window(&home.join("config.toml"), true)
     }
+}
+
+/// Check only the effective working directory's project layers. We need to
+/// know whether a window *might* apply, not which directories Codex trusts.
+fn check_project_window(cwd: Option<&str>, codex_home: Option<&std::path::Path>) -> Result<(), ()> {
+    let start = std::fs::canonicalize(cwd.unwrap_or(".")).map_err(|_| ())?;
+    let user_home = dirs::home_dir();
+    let mut configs = 0;
+    for dir in start.ancestors().take(32) {
+        if dir.parent().is_none() || Some(dir) == user_home.as_deref() {
+            return Ok(());
+        }
+        let layer = dir.join(".codex");
+        if Some(layer.as_path()) == codex_home {
+            return Ok(());
+        }
+        match layer.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(meta) if meta.is_dir() => {
+                configs += 1;
+                if configs > 4 || config_window(&layer.join("config.toml"), true)?.is_some() {
+                    return Err(());
+                }
+            }
+            _ => return Err(()), // includes symlinked .codex directories
+        }
+        // A worktree has a .git file. An empty .git directory alone didn't
+        // stop Codex 0.177.4 from loading a higher project layer.
+        let git = dir.join(".git");
+        match git.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(meta) if meta.is_file() => return Ok(()),
+            Ok(meta) if meta.is_dir() => {
+                if git.join("HEAD").try_exists().map_err(|_| ())? {
+                    return Ok(());
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    Err(()) // no boundary within the search budget
 }
 
 fn positive_window(value: &toml::Value) -> Result<u64, ()> {
