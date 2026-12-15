@@ -66,6 +66,7 @@ pub(crate) struct InFlight {
     /// the RUNNING row keys the same derived session label as its eventual
     /// completed row (TUI UI-3 U2).
     pub user_id: Option<String>,
+    pub codex_session_id: Option<String>,
     /// KEYED tenant attribution id (`k-…` / `legacy` / `local`), known at
     /// start time. `None` only for starts emitted before this field existed
     /// — rendered blank, never coerced into `local`.
@@ -109,6 +110,8 @@ pub(crate) enum CompletedBody {
         group: Option<String>,
         model: Option<String>,
         context_model: Option<String>,
+        codex_context_window: Option<u64>,
+        codex_session_id: Option<String>,
         effort: Option<String>,
         /// The Fast tier was in effect (codex, or served Claude fast mode;
         /// `None` only for pre-field replayed history — "unknown", never
@@ -1017,6 +1020,10 @@ pub(crate) struct PersistedRequest {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_session_id: Option<String>,
     pub effort: Option<String>,
     /// The Fast tier was in effect (codex fast mode, or the served Claude
     /// fast mode; see `ActivityEvent::RequestFinished::fast`). Additive:
@@ -1095,6 +1102,8 @@ impl PersistedRequest {
             group,
             model,
             context_model,
+            codex_context_window,
+            codex_session_id,
             effort,
             fast,
             ttfb_ms,
@@ -1130,6 +1139,8 @@ impl PersistedRequest {
             group: group.clone(),
             model: model.clone(),
             context_model: context_model.clone(),
+            codex_context_window: *codex_context_window,
+            codex_session_id: codex_session_id.clone(),
             effort: effort.clone(),
             fast: *fast,
             ttfb_ms: *ttfb_ms,
@@ -1162,6 +1173,8 @@ impl PersistedRequest {
             group: self.group,
             model: self.model,
             context_model: self.context_model,
+            codex_context_window: self.codex_context_window,
+            codex_session_id: self.codex_session_id,
             effort: self.effort,
             fast: self.fast,
             ttfb_ms: self.ttfb_ms,
@@ -2253,6 +2266,7 @@ impl ActivityLog {
                 endpoint,
                 kind,
                 user_id,
+                codex_session_id,
                 tenant,
                 excerpt,
             } => {
@@ -2280,6 +2294,7 @@ impl ActivityLog {
                     fast: false,
                     kind,
                     user_id,
+                    codex_session_id,
                     tenant,
                     excerpt,
                     // Resolved by the doc builder, never here — key metadata
@@ -2321,6 +2336,8 @@ impl ActivityLog {
                 group,
                 model,
                 context_model,
+                codex_context_window,
+                codex_session_id,
                 effort,
                 fast,
                 ttfb_ms,
@@ -2484,6 +2501,8 @@ impl ActivityLog {
                         group,
                         model,
                         context_model,
+                        codex_context_window,
+                        codex_session_id,
                         effort,
                         fast,
                         ttfb_ms,
@@ -2622,6 +2641,8 @@ mod tests {
                 group: Some("claude".into()),
                 model: Some("claude-fable-5".into()),
                 context_model: None,
+                codex_context_window: None,
+                codex_session_id: None,
                 effort: None,
                 fast: Some(false),
                 ttfb_ms: None,
@@ -2679,6 +2700,7 @@ mod tests {
             endpoint: crate::tui::Endpoint::Anthropic,
             kind: None,
             user_id: None,
+            codex_session_id: None,
             tenant: None,
             excerpt: None,
         }
@@ -2693,6 +2715,7 @@ mod tests {
             endpoint: crate::tui::Endpoint::Anthropic,
             kind: Some("user".into()),
             user_id: Some(user_id.into()),
+            codex_session_id: None,
             tenant: None,
             excerpt: Some(excerpt.into()),
         }
@@ -2742,6 +2765,8 @@ mod tests {
             group: None,
             model: None,
             context_model: None,
+            codex_context_window: None,
+            codex_session_id: None,
             effort: None,
             fast: Some(false),
             ttfb_ms: None,
@@ -2783,6 +2808,8 @@ mod tests {
             group: Some(group.into()),
             model: Some(model.into()),
             context_model: None,
+            codex_context_window: None,
+            codex_session_id: None,
             effort: effort.map(str::to_string),
             fast: Some(false),
             ttfb_ms: None,
@@ -2823,6 +2850,8 @@ mod tests {
             group: None,
             model: None,
             context_model: None,
+            codex_context_window: None,
+            codex_session_id: None,
             effort: None,
             fast: Some(false),
             ttfb_ms: None,
@@ -2953,6 +2982,7 @@ mod tests {
                 endpoint: crate::tui::Endpoint::Anthropic,
                 kind: Some("user".into()),
                 user_id: Some("u1".into()),
+                codex_session_id: None,
                 tenant: Some("k-t1".into()),
                 excerpt: Some("hello".into()),
             },
@@ -3556,6 +3586,8 @@ mod tests {
                 group,
                 model,
                 context_model,
+                codex_context_window,
+                codex_session_id,
                 effort,
                 fast,
                 ttfb_ms,
@@ -3581,6 +3613,8 @@ mod tests {
                 group,
                 model,
                 context_model,
+                codex_context_window,
+                codex_session_id,
                 effort,
                 fast,
                 ttfb_ms,
@@ -4380,6 +4414,8 @@ mod tests {
             group: Some(group.into()),
             model: Some(model.into()),
             context_model: None,
+            codex_context_window: None,
+            codex_session_id: None,
             effort: effort.map(str::to_string),
             // Vary fast/timing by id so the persistence round-trip exercises
             // the perf-telemetry fields (Some/None mixes included).
@@ -4487,6 +4523,8 @@ mod tests {
             group: Some(group.into()),
             model: Some(model.into()),
             context_model: None,
+            codex_context_window: None,
+            codex_session_id: None,
             effort: None,
             fast: Some(false),
             ttfb_ms: None,
@@ -4824,6 +4862,8 @@ mod tests {
                 group: Some("codex".into()),
                 model: Some("gpt-5.5".into()),
                 context_model: None,
+                codex_context_window: None,
+                codex_session_id: None,
                 effort: None,
                 fast,
                 ttfb_ms,
@@ -4925,6 +4965,8 @@ mod tests {
             group: Some("codex".into()),
             model: Some("gpt-5.5".into()),
             context_model: None,
+            codex_context_window: None,
+            codex_session_id: None,
             effort: None,
             fast: Some(false),
             ttfb_ms: None,

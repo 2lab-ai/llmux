@@ -344,7 +344,11 @@ pub fn prefix_cache_key(upstream: &Value) -> String {
             hasher.update(instructions.to_string().as_bytes());
         }
     }
-    let digest = hasher.finalize();
+    digest_uuid(hasher.finalize().into())
+}
+
+/// Stable UUID-shaped identifiers; callers domain-separate their own inputs.
+pub(crate) fn digest_uuid(digest: [u8; 32]) -> String {
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     // RFC 9562 version 8 (custom) + variant bits: a well-formed UUID, the

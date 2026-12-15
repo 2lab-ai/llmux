@@ -23,6 +23,15 @@ export function parseUid(uid) {
   return m ? { sid: m[1], device: '', accountUuid: '' } : null;
 }
 
+// Managed Codex lacks metadata.user_id. The proxy supplies a tenant-scoped,
+// display-only thread key; never interpret prompt-cache affinity as a session.
+export function rowSession(row) {
+  if (row.user_id != null) return parseUid(row.user_id);
+  const sid = row.codex_session_id;
+  return row.endpoint === 'open_ai' && typeof sid === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(sid)
+    ? { sid, device: '', accountUuid: '' } : null;
+}
+
 // soma-work and Claude Code one-shot side calls (safety review, card titles, summaries, recaps,
 // next-prompt suggestions). Each opens its own 1–3 request "session"; they are not work a person did.
 export const AUX_RE = /SAFETY REVIEWER|Summarize this AI assistant response|<session-title-pending>|Output ONLY a JSON object|Recap in under \d+ words|\[SUGGESTION MODE|Generate a concise[^.\n]{0,40}title|Write a 5-10 word title|Use the Bash tool exactly once to run this exact command/i;
@@ -125,7 +134,7 @@ export class SessionIndex {
     }
     const live = new Map();
     for (const r of (doc.activity && doc.activity.in_flight) || []) {
-      const p = parseUid(r.user_id); if (!p) continue;
+      const p = rowSession(r); if (!p) continue;
       if (!live.has(p.sid)) live.set(p.sid, []);
       live.get(p.sid).push(r);
       if (r.tenant) { const s = this.get(p.sid); s.tenants.set(r.tenant, (s.tenants.get(r.tenant) || 0) || 1); }
@@ -148,7 +157,7 @@ export class SessionIndex {
     }
   }
 
-  contextWindow(model, endpoint) {
+  contextWindow(model, endpoint, pickerWindow) {
     const id = modelKey(model);
     if (!id) return null;
     const base = id.replace(/\[1m\]$/, '');
@@ -168,8 +177,13 @@ export class SessionIndex {
     if (row?.max_context == null && ['grok-4.7-build', 'grok-4.7-build-fast'].includes(served)) {
       row = this.models.get('grok-4.7');
     }
-    const win = endpoint === 'open_ai' ? row?.codex_context_window ?? row?.max_context : row?.max_context;
-    return Number.isSafeInteger(win) && win > 0 ? win : null;
+    const win = row?.max_context;
+    if (!Number.isSafeInteger(win) || win <= 0) return null;
+    // The public picker ceiling is not evidence that a picker was used.
+    if (endpoint === 'open_ai' && Number.isSafeInteger(pickerWindow) && pickerWindow > 0) {
+      return Math.min(win, row.codex_context_window ?? win, pickerWindow);
+    }
+    return win;
   }
 
   setUser(tenant, fields) {
@@ -197,7 +211,7 @@ export class SessionIndex {
     if (this.byId.size > 200000) this.byId.delete(this.byId.keys().next().value);
     if (r.tenant && r.client_name) this.setUser(r.tenant, { name: r.client_name });
     this.agg(r);
-    const p = parseUid(r.user_id); if (!p) return;
+    const p = rowSession(r); if (!p) return;
     const s = this.get(p.sid);
     if (p.device && !s.device) s.device = p.device;
     const key = r.id + ':' + r.at_ms;
@@ -286,7 +300,7 @@ export class SessionIndex {
       if (!line.startsWith('{')) continue;
       let o; try { o = JSON.parse(line); } catch { continue; }
       if (!o.ts_ms) continue;
-      this.addRow({ kind: 'request', id: o.id, at_ms: o.ts_ms, method: o.method, path: o.path, endpoint: o.endpoint, account: o.account, status: o.status, duration_ms: o.duration_ms, tokens: o.tokens, group: o.group, model: o.model, context_model: o.context_model, effort: o.effort, fast: o.fast, ttfb_ms: o.ttfb_ms, ttft_ms: o.ttft_ms, gen_ms: o.gen_ms, aborted: o.aborted, msg_kind: o.kind, tenant: o.tenant, user_id: o.user_id, excerpt: o.excerpt, sub_usage: o.sub_usage, price_class: o.price_class, cost_usd: null, _hist: true });
+      this.addRow({ kind: 'request', id: o.id, at_ms: o.ts_ms, method: o.method, path: o.path, endpoint: o.endpoint, account: o.account, status: o.status, duration_ms: o.duration_ms, tokens: o.tokens, group: o.group, model: o.model, context_model: o.context_model, codex_context_window: o.codex_context_window, codex_session_id: o.codex_session_id, effort: o.effort, fast: o.fast, ttfb_ms: o.ttfb_ms, ttft_ms: o.ttft_ms, gen_ms: o.gen_ms, aborted: o.aborted, msg_kind: o.kind, tenant: o.tenant, user_id: o.user_id, excerpt: o.excerpt, sub_usage: o.sub_usage, price_class: o.price_class, cost_usd: null, _hist: true });
       this.backfill.rows++;
     }
     this.backfill.state = 'done';
@@ -316,7 +330,7 @@ export class SessionIndex {
     const r = rows.findLast(measuredMain);
     if (!r || !modelKey(r.model)) return null;
     const model = r.context_model || r.model;
-    const window = this.contextWindow(model, r.endpoint);
+    const window = this.contextWindow(model, r.endpoint, r.codex_context_window);
     if (!window) return null;
     const t = r.tokens;
     const parts = { input: t.input || 0, cacheRead: t.cache_read || 0, cacheWrite: t.cache_creation || 0, output: t.output || 0 };

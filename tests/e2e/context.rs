@@ -26,11 +26,21 @@ async fn codex_context_variant_survives_activity_without_splitting_the_wire_mode
         let body: Value = serde_json::from_slice(&req.body).unwrap();
         assert_eq!(body["model"], base);
     }
+    for requests in records(&proxy, base, 5).await {
+        let hints = requests
+            .iter()
+            .map(|r| r["context_model"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(hints, [None, Some(twin), Some(twin), None, Some(twin)]);
+    }
+}
+
+async fn records(proxy: &Proxy, model: &str, count: usize) -> [Vec<Value>; 2] {
     let doc = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let res = get_dashboard(&proxy, Some(E2E_ADMIN_KEY)).await;
+            let res = get_dashboard(proxy, Some(E2E_ADMIN_KEY)).await;
             let doc: Value = res.json().await.unwrap();
-            if doc["model_usage"][0]["requests"] == 5 {
+            if doc["model_usage"][0]["requests"] == count {
                 break doc;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -39,17 +49,209 @@ async fn codex_context_variant_survives_activity_without_splitting_the_wire_mode
     .await
     .unwrap();
     let history = std::fs::read_to_string(proxy._tmp.path().join("activity.jsonl")).unwrap();
-    let persisted: Vec<Value> = history
+    let persisted = history
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
-    for rows in [doc["activity"]["completed"].as_array().unwrap(), &persisted] {
-        let mut requests: Vec<_> = rows.iter().filter(|r| r["model"] == base).collect();
-        requests.sort_by_key(|r| r["id"].as_u64());
-        let hints = requests
+    [
+        doc["activity"]["completed"].as_array().unwrap().clone(),
+        persisted,
+    ]
+    .map(|mut rows| {
+        rows.retain(|r| r["model"] == model);
+        assert_eq!(rows.len(), count);
+        rows.sort_by_key(|r| r["id"].as_u64());
+        rows
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn picker_window_travels_from_launch_to_activity_but_not_to_raw_clients() {
+    use std::os::unix::fs::PermissionsExt;
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-cx")])).await;
+    let dir = proxy._tmp.path();
+    let stub = dir.join("codex");
+    std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cache = json!({"models":[{"slug":"gpt-6.3-astra", "context_window":272000, "max_context_window":600000}]});
+    std::fs::write(dir.join("models_cache.json"), cache.to_string()).unwrap();
+    let launch = |args: &[&str]| {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_llmux"));
+        cmd.env_clear()
+            .env("PATH", dir)
+            .env("HOME", dir)
+            .env("TMPDIR", dir)
+            .env("LLMUX_CONFIG", &proxy.config_path)
+            .env("CODEX_HOME", dir)
+            .arg("--remote")
+            .arg(proxy.addr.to_string())
+            .args(["run", "--codex"])
+            .args(args);
+        cmd.output()
+    };
+    let header = "x-llmux-codex-windows";
+    let mut windows = None;
+    for args in [
+        &["--no-model-picker"][..],
+        &["--", "exec", "-c", "model_catalog_json=custom"],
+        &["--", "exec"],
+    ] {
+        let out = launch(args).await.unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let value = stdout.lines().find_map(|line| {
+            line.strip_prefix(&format!("model_providers.llmux.http_headers.{header}="))
+        });
+        if args == ["--", "exec"] {
+            windows = Some(
+                serde_json::from_str::<String>(value.expect("managed picker header")).unwrap(),
+            );
+        } else {
+            assert!(value.is_none());
+        }
+    }
+    let windows = windows.unwrap();
+    let client = reqwest::Client::new();
+    let uid = json!({"session_id":"12345678-1234-5678-1234-567812345678"}).to_string();
+    for (id, hint) in [
+        ("astra", Some(windows.as_str())),
+        ("gpt-6.3-astra", Some(windows.as_str())),
+        ("gpt-6.3-astra[1m]", None),
+        ("astra", Some("gpt-6.3-astra[1m]=9999999")),
+    ] {
+        mock.push(ScriptedResponse::sse_codex(CODEX_RESPONSES_SSE, 2048, &[]));
+        let mut req = client
+            .post(proxy.url("/v1/responses"))
+            .bearer_auth(E2E_ADMIN_KEY)
+            .json(&json!({"model":id,"input":"hi","stream":true,"metadata":{"user_id":uid}}));
+        if let Some(w) = hint {
+            req = req.header(header, w);
+        }
+        req.send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+    }
+    for rows in records(&proxy, "gpt-6.3-astra", 4).await {
+        assert!(rows.iter().all(|r| r["user_id"] == uid));
+        assert_eq!(rows[0]["codex_context_window"], 600000);
+        assert_eq!(rows[1]["codex_context_window"], 272000);
+        assert_eq!(rows[2]["context_model"], "gpt-6.3-astra[1m]");
+        assert!(rows[2..]
             .iter()
-            .map(|r| r["context_model"].as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(hints, [None, Some(twin), Some(twin), None, Some(twin)]);
+            .all(|r| r.get("codex_context_window").is_none()));
+    }
+}
+
+#[tokio::test]
+async fn managed_codex_without_user_metadata_keeps_a_separate_dashboard_session() {
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-cx")])).await;
+    let client = reqwest::Client::new();
+    let thread = "12345678-1234-5678-9234-567812345678";
+    let model = "gpt-6.3-astra";
+    for (id, picker, user) in [
+        (thread, true, false),
+        (thread, true, false),
+        ("12345678-1234-5678-9234-567812345679", true, false),
+        (thread, false, false),
+        ("not-a-thread", true, false),
+        (thread, true, true),
+    ] {
+        mock.push(ScriptedResponse::sse_codex(CODEX_RESPONSES_SSE, 2048, &[]));
+        let mut req = client
+            .post(proxy.url("/v1/responses"))
+            .bearer_auth(E2E_ADMIN_KEY)
+            .header("thread-id", id);
+        if picker {
+            req = req.header("x-llmux-codex-windows", "gpt-6.3-astra[1m]=600000");
+        }
+        let mut input = json!({"model":"gpt-6.3-astra[1m]","input":"hi","stream":true,"prompt_cache_key":"shared"});
+        if user {
+            input["metadata"] = json!({"user_id":"already-attributed"});
+        }
+        req.json(&input)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+    }
+    let [live, history] = records(&proxy, model, 6).await;
+    for rows in [&live, &history] {
+        let key = rows[0]["codex_session_id"]
+            .as_str()
+            .expect("managed Codex needs a card");
+        assert_eq!(key.len(), 36);
+        assert_ne!(key, thread);
+        assert_eq!(rows[1]["codex_session_id"], key);
+        assert_ne!(rows[2]["codex_session_id"], key);
+        assert!(rows[..5].iter().all(|r| r["user_id"].is_null()));
+        assert!(rows[3..].iter().all(|r| r["codex_session_id"].is_null()));
+        assert_eq!(rows[5]["user_id"], "already-attributed");
+    }
+    assert_eq!(live[0]["codex_session_id"], history[0]["codex_session_id"]);
+    for req in mock.seen() {
+        let sent: Value = serde_json::from_slice(&req.body).unwrap();
+        assert!(sent.get("codex_session_id").is_none());
+        assert_eq!(sent["prompt_cache_key"], "shared");
+    }
+}
+
+#[tokio::test]
+async fn claude_context_beta_is_an_exact_messages_opt_in_not_a_billing_model() {
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let client = reqwest::Client::new();
+    let model = "claude-opus-4-6";
+    for (beta, stream) in [
+        ("context-1m-2025-08-07-extra", false),
+        ("other, context-1m-2025-08-07", false),
+        ("context-1m-2025-08-07", true),
+    ] {
+        mock.push(if stream {
+            ScriptedResponse::sse_plain(
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                256,
+            )
+        } else {
+            ScriptedResponse::ok("{}")
+        });
+        client
+            .post(proxy.url("/v1/messages"))
+            .header("anthropic-beta", "other")
+            .header("anthropic-beta", beta)
+            .header("x-llmux-codex-windows", "gpt-6.3-astra=123")
+            .json(
+                &json!({"model":model,"messages":[{"role":"user","content":"hi"}],"stream":stream}),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+    }
+    for rows in records(&proxy, model, 3).await {
+        assert!(rows[0].get("context_model").is_none());
+        for r in &rows[1..] {
+            assert_eq!(r["context_model"], "claude-opus-4-6[1m]");
+        }
+        assert!(rows.iter().all(|r| r.get("codex_context_window").is_none()));
     }
 }

@@ -4000,8 +4000,8 @@ async fn models_endpoint(State(state): State<AppState>) -> Response {
         &state.codex.model(),
         state.openrouter.model(),
     );
-    // Keep the public window intact. Only the Codex picker caps extended
-    // rows; the dashboard can select the right denominator by ingress.
+    // Public picker ceiling only. A particular launcher can supply a
+    // smaller cached window; never infer picker use from ingress alone.
     let models: Vec<_> = models
         .iter()
         .map(|row| {

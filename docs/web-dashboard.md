@@ -115,10 +115,17 @@ itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) 
   do not replace it. Fresh input + cache reads + cache writes + output count once; extended writes
   are a subset. Unlike session totals, this excludes earlier turns and sub-inferences.
   The denominator is the selected `/llmux/models` row, not an auto-compaction threshold.
-  For Responses ingress, use `codex_context_window` when present (872,000 for extended
-  GPT-5.6 and GPT-6 rows). The same models on Messages retain their catalog window.
-  Client labels follow the incoming protocol, not the provider that answered. A custom
-  client catalog or lower local cap is not visible to the daemon.
+  The client label follows the incoming protocol, but `/v1/responses` alone does not
+  identify a Codex picker session. An injected picker reports its selected GPT window on
+  the activity row (`codex_context_window`), including lower local cache limits. For example,
+  500k of a 600k extended Astra picker row is 83% and triggers the warning. A raw SDK call
+  to the same endpoint uses public `max_context`: 750k of the 1M row is 75%. Older history,
+  custom catalogs and launches without the picker also use the public row when no hint is present.
+  Managed Codex 0.177.4 sends `thread-id` without `metadata.user_id`. For these turns, llmux
+  derives a tenant-scoped `codex_session_id` from the thread UUID so the same card works
+  in flight, after completion and on replay. This is only a display key: no synthetic client
+  identity is billed or sent upstream. Cache keys never identify a conversation. Without
+  either session signal the request counts toward usage but has no conversation card.
   For example, 300k on Grok 4.7 is 60%, including its `-build` and `-build-fast` names.
   Unknown capacity or no measurement hides the percentage. Usage above the catalog window can
   exceed 100%. Activity and history may carry `context_model` for lookup only; `model` still

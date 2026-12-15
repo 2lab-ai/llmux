@@ -1118,6 +1118,9 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
     entries
 }
 
+/// Session-only Codex provider header, used solely for dashboard estimates.
+pub(crate) const CODEX_WINDOWS_HEADER: &str = "x-llmux-codex-windows";
+
 /// Default and maximum from Codex 0.177.4 (models.json at 50c90d2e,
 /// 2026-12-15). These are picker limits, not the public API's window.
 pub(crate) fn codex_limits(base: &str) -> Option<(u64, u64)> {

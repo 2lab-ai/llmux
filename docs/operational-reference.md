@@ -584,6 +584,10 @@ llmux run --codex -- exec -m haiku 'Run the tests'
 Local readiness/version handling and `--force` match the Claude launcher; remote
 mode targets the configured daemon without starting or restarting a local one.
 Arguments after `--`, working directory and exit/signal status pass through.
+When the launcher injects a picker, it sets `x-llmux-codex-windows` on the session-only
+llmux provider. The header lists GPT picker ids and their generated windows, not credentials or
+prompts. The daemon uses the matching entry for [session estimates](web-dashboard.md#numbers)
+only and does not forward it upstream. No injected picker means no launcher hint.
 Claude-through-Codex needs Node.js 18+ and npm on the daemon host; the pinned SDK
 installs lazily from embedded assets. Caller tools execute in Codex. See the
 [frontend guide](codex-frontend/README.md), [model picker](models.md#codex-model-picker)

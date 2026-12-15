@@ -183,6 +183,8 @@ pub enum ActivityEvent {
         /// Mirrors `RequestFinished.user_id`; `None` when the body carried no
         /// identity (metered into the `unknown` bucket) or never parsed.
         user_id: Option<String>,
+        /// Same display-only picker thread as RequestFinished.
+        codex_session_id: Option<String>,
         /// KEYED tenant attribution id (`k-…` / `legacy` / `local`), decided
         /// before the request is forwarded, so the running row resolves the
         /// same client Name column as its completed row. Mirrors
@@ -245,6 +247,10 @@ pub enum ActivityEvent {
         /// Selected catalog id when it differs from the served model (e.g.
         /// Codex `[1m]`). Context lookup only, never a model accounting key.
         context_model: Option<String>,
+        /// Actual window from this request’s injected Codex picker, when known.
+        codex_context_window: Option<u64>,
+        /// Tenant-scoped picker thread for display only; never a metering identity.
+        codex_session_id: Option<String>,
         /// Reasoning effort (codex: the PER-REQUEST effective effort that went
         /// upstream, after the clamp; claude: thinking budget like `"16k"`),
         /// when known.

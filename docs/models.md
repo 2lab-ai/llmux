@@ -41,6 +41,7 @@ Each element of `models` is a `ModelEntry`:
 | `name`        | string              | Human-facing display name.                                    |
 | `efforts`     | array of strings    | Accepted `reasoning.effort` values, low→high (may be empty).  |
 | `max_context` | integer or `null`   | Context window in tokens; `null` when unpublished.            |
+| `codex_context_window` | optional integer | Published picker ceiling for extended GPT rows, not a particular client's selected window. |
 | `group`       | string              | Backend group: `claude`, `codex`, `grok`, `openrouter`, or `gemini`. |
 
 `max_context: null` means the context window is not published for that id —

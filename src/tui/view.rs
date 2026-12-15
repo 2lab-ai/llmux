@@ -368,6 +368,7 @@ impl DashboardView {
                 // row — dropping them here is exactly how the badge was lost
                 // before (issue #2 2a).
                 user_id: r.user_id.clone(),
+                codex_session_id: r.codex_session_id.clone(),
                 tenant: r.tenant.clone(),
                 excerpt: r.excerpt.clone(),
                 client_name: r.client_name.clone(),
@@ -393,6 +394,8 @@ impl DashboardView {
                     group,
                     model,
                     context_model,
+                    codex_context_window,
+                    codex_session_id,
                     effort,
                     fast,
                     ttfb_ms,
@@ -428,6 +431,8 @@ impl DashboardView {
                         group: group.clone(),
                         model: model.clone(),
                         context_model: context_model.clone(),
+                        codex_context_window: *codex_context_window,
+                        codex_session_id: codex_session_id.clone(),
                         effort: effort.clone(),
                         fast: *fast,
                         ttfb_ms: *ttfb_ms,
