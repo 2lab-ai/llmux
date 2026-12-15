@@ -319,10 +319,24 @@ mod sibling_calls {
             if end == "clean" && index == 1 {
                 continue;
             }
+            let name = if end == "custom_cap" && index == 1 {
+                "files__edit"
+            } else {
+                name
+            };
             events.extend([
                 json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","name":name,"id":id}}),
                 json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":args}}),
-                json!({"type":"content_block_stop","index":index}),
+            ]);
+            if end != "open_cap" || index != 1 {
+                events.push(json!({"type":"content_block_stop","index":index}));
+            }
+        }
+        if end == "missing_stop" {
+            // Even complete JSON is not confirmation without a block stop.
+            events.extend([
+                json!({"type":"content_block_start","index":9,"content_block":{"type":"tool_use","name":"files__read","id":"open"}}),
+                json!({"type":"content_block_delta","index":9,"delta":{"type":"input_json_delta","partial_json":r#"{"path":"unconfirmed"}"#}}),
             ]);
         }
         events.extend([
@@ -384,6 +398,28 @@ mod sibling_calls {
         (status, result)
     }
 
+    fn check_output_indices(chunks: &[Vec<Value>]) {
+        let events = chunks.iter().flatten().collect::<Vec<_>>();
+        let items = events.last().unwrap()["response"]["output"]
+            .as_array()
+            .unwrap();
+        let mut added = 0;
+        for (sequence, e) in events.iter().enumerate() {
+            assert_eq!(e["sequence_number"], sequence);
+            let Some(index) = e["output_index"].as_u64() else {
+                continue;
+            };
+            if e["type"] == "response.output_item.added" {
+                assert_eq!(index, added);
+                added += 1;
+            }
+            assert!(index < added, "event before item start: {e}");
+            let id = e.get("item_id").unwrap_or(&e["item"]["id"]);
+            assert_eq!(*id, items[index as usize]["id"], "{e}");
+        }
+        assert_eq!(added as usize, items.len());
+    }
+
     async fn fails_closed(responses: bool) {
         for end in ["tool_use", "end_turn", "error", "eof", "abort"] {
             for stream in [true, false] {
@@ -392,6 +428,7 @@ mod sibling_calls {
                 let last = chunks.last().unwrap().last().unwrap();
                 if responses && stream {
                     assert_eq!(last["type"], "response.failed");
+                    check_output_indices(&chunks);
                 } else {
                     assert!(last["error"].is_object(), "{last}");
                 }
@@ -423,7 +460,13 @@ mod sibling_calls {
 
     #[tokio::test]
     async fn responses_release_siblings_only_at_confirmed_cap() {
-        for end in ["max_tokens", "clean"] {
+        for end in [
+            "custom_cap",
+            "max_tokens",
+            "open_cap",
+            "missing_stop",
+            "clean",
+        ] {
             for stream in [true, false] {
                 let (status, chunks) = turn(true, stream, end).await;
                 assert_eq!(status, StatusCode::OK);
@@ -456,9 +499,17 @@ mod sibling_calls {
                 assert_eq!(items[4]["content"][0]["text"], "tail");
                 if stream {
                     let events: Vec<_> = chunks.iter().flatten().collect();
-                    for (i, e) in events.iter().enumerate() {
-                        assert_eq!(e["sequence_number"], i);
-                    }
+                    check_output_indices(&chunks);
+                    assert!(events.iter().all(|e| !matches!(
+                        e["item"]["call_id"].as_str(),
+                        Some("broken" | "open")
+                    )));
+                    let deltas: String = events
+                        .iter()
+                        .filter(|e| e["type"] == "response.function_call_arguments.delta")
+                        .map(|e| e["delta"].as_str().unwrap())
+                        .collect();
+                    assert_eq!(deltas, items[1]["arguments"]);
                     let done: Vec<_> = events
                         .iter()
                         .filter(|e| e["type"] == "response.output_item.done")
@@ -470,7 +521,7 @@ mod sibling_calls {
                         .find(|e| e["type"] == "response.function_call_arguments.done")
                         .unwrap();
                     assert_eq!(args["item_id"], items[1]["id"]);
-                    assert_eq!(args["output_index"], 2);
+                    assert_eq!(args["output_index"], 1);
                     assert_eq!(last.contains(args), end != "clean");
                 }
             }

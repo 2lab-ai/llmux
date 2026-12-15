@@ -379,16 +379,29 @@ tool stays a tool. It does not turn every response into a schema-constrained ans
 The stream translator ignores empty heartbeat frames. It accepts arguments and
 text in deltas or final snapshots. A confirmed empty argument string becomes an
 explicit `{}` in Messages; an empty announcement alone is not confirmation.
-A matching snapshot contributes just the missing suffix. A known `call_id`
-can complete a call or bind a missing item ID or output index, even before
-Claude Code sees the call. All supplied identifiers must agree. Ambiguous
-arguments or completions fail rather than picking the active call. Repeated
-announcements do not append arguments twice. A final argument snapshot with
-only a previously unknown index or ID can wait for an explicit link to an
-announced call; a missing link fails the turn. Older sequential streams match
-text by item kind, skipping hidden or unsupported output. Duplicate IDs in
-the final array invalidate the batch before any recovered call is released.
-A later usage record still counts once after a conversion error.
+A matching snapshot contributes just the missing suffix. If a final message
+omits its ID, llmux looks for one compatible text item rather than repeating
+streamed text. Repeated tool announcements do not append arguments twice.
+
+**Which call owns the input?** Item IDs, explicit output indexes and `call_id`
+must agree. If argument deltas or a snapshot arrive under a missing ID or
+index, llmux buffers them in order until the gateway links that address to
+an announced call. An unaddressed incremental fragment belongs only to the
+single call still open when it arrived, after applying any earlier queued
+closes. A full snapshot may be a retry for an earlier call, even if only
+one call remains open. Hidden reasoning and ignored items
+keep their identities. A shorter final array can omit them, so its positions
+are not output indexes. Only a verified full layout can supply a missing index.
+Even then, a tool snapshot without an address can only repeat complete input
+already received for that indexed call. It cannot introduce new arguments.
+A terminal-only call needs its own call ID and name.
+
+If a compact batch omits a same-name parallel call and both indexed calls
+still lack input, a call ID alone is not enough to introduce arguments: the
+snapshot needs an item ID or explicit index. Missing links, ambiguous matches
+and conflicting or duplicate IDs fail the turn (SSE `error` or HTTP 502)
+before any calls recovered from that batch are released. A later usage record
+still counts once. See the local `ownership_*` converter tests (2026-12-16).
 
 **Claude Code runs its own tools.** For `claude-cli/` Messages requests,
 including routed coding helpers, llmux waits to announce a tool until the

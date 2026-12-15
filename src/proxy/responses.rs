@@ -539,7 +539,9 @@ struct Converter {
     id: String,
     model: Value,
     sequence: u64,
-    output: BTreeMap<u64, Value>,
+    blocks: BTreeMap<u64, usize>,
+    output: Vec<Value>,
+    published: usize,
     custom: HashSet<String>,
     names: BTreeMap<String, (String, String)>,
     terminal: Option<Value>,
@@ -548,9 +550,6 @@ struct Converter {
     tokens: crate::tui::TokenCounts,
     done: bool,
     incomplete: bool,
-    // After malformed arguments, only a capped message_stop can authorize
-    // later calls. Keep the following events in wire order, not pre-numbered.
-    held: Option<Vec<(&'static str, Value)>>,
 }
 impl Converter {
     fn new(request: &Value) -> Self {
@@ -576,7 +575,9 @@ impl Converter {
             id: format!("resp_{}", ulid::Ulid::new()),
             model: request["model"].clone(),
             sequence: 0,
-            output: BTreeMap::new(),
+            blocks: BTreeMap::new(),
+            output: Vec::new(),
+            published: 0,
             custom: definitions
                 .iter()
                 .filter(|t| t["type"] == "custom")
@@ -588,7 +589,6 @@ impl Converter {
             tokens: Default::default(),
             done: false,
             incomplete: false,
-            held: None,
         }
     }
     fn restore_name(&self, item: &mut Value) {
@@ -599,7 +599,7 @@ impl Converter {
     }
 
     fn response(&self, status: &str) -> Value {
-        let mut output: Vec<_> = self.output.values().cloned().collect();
+        let mut output = self.output[..self.published].to_vec();
         for item in &mut output {
             self.restore_name(item);
         }
@@ -621,10 +621,6 @@ impl Converter {
         })
     }
     fn emit(&mut self, out: &mut Vec<u8>, kind: &'static str, mut data: Value) {
-        if let Some(held) = &mut self.held {
-            held.push((kind, data));
-            return;
-        }
         if let Some(item) = data.get_mut("item") {
             self.restore_name(item);
         }
@@ -633,32 +629,88 @@ impl Converter {
         self.sequence += 1;
         out.extend_from_slice(format!("event: {kind}\ndata: {data}\n\n").as_bytes());
     }
-    fn flush_held(&mut self, out: &mut Vec<u8>, capped: bool) {
-        let Some(held) = self.held.take() else { return };
-        // An open call may have a parseable prefix but no block stop. Custom
-        // calls in particular have no event at all until their wrapper closes.
-        self.output
-            .retain(|_, item| item["type"] != "function_call" || item["status"] == "completed");
-        for (kind, data) in held {
-            let Some(index) = data["output_index"].as_u64() else {
-                continue;
-            };
-            let Some(item) = self.output.get(&index) else {
-                continue;
-            };
-            if !capped && item.get("call_id").is_some() {
-                // The failed terminal also embeds output, including on JSON.
-                self.output.remove(&index);
-                continue;
+    // Only the published prefix owns public indices. An open tool blocks later
+    // items until validated. Keep one snapshot per block, not a second event log.
+    fn publish_ready(&mut self, out: &mut Vec<u8>) {
+        while let Some(item) = self.output.get(self.published) {
+            let index = self.published;
+            let completed = item["status"] == "completed";
+            if item["type"] == "function_call" && !completed {
+                break;
             }
-            self.emit(out, kind, data);
+            let mut start = item.clone();
+            // Items waiting behind a tool can already contain deltas. Replay
+            // the accumulated data once, after their own start, at release.
+            let delta = match item["type"].as_str() {
+                Some("function_call") => Some((
+                    "response.function_call_arguments.delta",
+                    std::mem::replace(&mut start["arguments"], json!("")),
+                )),
+                Some("message") => Some((
+                    "response.output_text.delta",
+                    std::mem::replace(&mut start["content"][0]["text"], json!("")),
+                )),
+                Some("reasoning") => {
+                    start["summary"] = json!([]);
+                    Some((
+                        "response.reasoning_summary_text.delta",
+                        item["summary"][0]["text"].clone(),
+                    ))
+                }
+                _ => None,
+            };
+            if delta.is_some() {
+                start["status"] = json!("in_progress");
+            }
+            self.published += 1;
+            self.emit(
+                out,
+                "response.output_item.added",
+                json!({"output_index":index,"item":start}),
+            );
+            if let Some((kind, Value::String(text))) = delta {
+                if !text.is_empty() {
+                    self.delta(out, index, kind, &text);
+                }
+            }
+            if completed {
+                self.close_item(out, index);
+            }
         }
+    }
+
+    fn delta(&mut self, out: &mut Vec<u8>, index: usize, kind: &'static str, text: &str) {
+        self.emit(out, kind, json!({"item_id":self.output[index]["id"],"output_index":index,"content_index":0,"summary_index":0,"delta":text}));
+    }
+
+    fn close_item(&mut self, out: &mut Vec<u8>, index: usize) {
+        let item = &self.output[index];
+        match item["type"].as_str() {
+            Some("function_call") => self.emit(out,"response.function_call_arguments.done",json!({"item_id":item["id"],"output_index":index,"arguments":item["arguments"]})),
+            Some("message") => self.emit(out,"response.output_text.done",json!({"item_id":item["id"],"output_index":index,"content_index":0,"text":item["content"][0]["text"]})),
+            _ => {}
+        }
+        self.emit(
+            out,
+            "response.output_item.done",
+            json!({"output_index":index,"item":self.output[index]}),
+        );
+    }
+
+    fn finish_pending(&mut self, out: &mut Vec<u8>, capped: bool) {
+        // Only the unpublished suffix can be compacted. On a failure keep its
+        // text but no calls. A confirmed cap can release closed siblings too.
+        let pending = self.output.split_off(self.published);
+        self.output.extend(pending.into_iter().filter(|item| {
+            item.get("call_id").is_none() || (capped && item["status"] == "completed")
+        }));
+        self.publish_ready(out);
     }
     fn fail(&mut self, out: &mut Vec<u8>, message: &str) {
         if self.done {
             return;
         }
-        self.flush_held(out, false);
+        self.finish_pending(out, false);
         self.done = true;
         let mut response = self.response("failed");
         response["error"] = json!({"code":"server_error","message":message});
@@ -698,110 +750,104 @@ impl Converter {
                     }
                     _ => return,
                 };
-                self.output.insert(index, item.clone());
-                // Custom/search inputs are JSON-wrapped internally. Defer the
-                // item until done so no executable partial wrapper escapes.
-                if !self.special(&item) {
-                    self.emit(
-                        out,
-                        "response.output_item.added",
-                        json!({"output_index":index,"item":item}),
-                    );
+                if self.blocks.insert(index, self.output.len()).is_some() {
+                    self.fail(out, "repeated Messages block index");
+                    return;
                 }
+                self.output.push(item);
+                self.publish_ready(out);
             }
             "content_block_delta" => {
-                let Some(item) = self.output.get_mut(&index) else {
+                let Some(&index) = self.blocks.get(&index) else {
                     return;
                 };
-                let id = item["id"].clone();
+                let item = &mut self.output[index];
+                if item["status"] != "in_progress" {
+                    return;
+                }
                 let (kind, field, delta) = match v["delta"]["type"].as_str() {
-                    Some("text_delta") => (
+                    Some("text_delta") if item["type"] == "message" => (
                         "response.output_text.delta",
                         "text",
                         v["delta"]["text"].as_str().unwrap_or(""),
                     ),
-                    Some("input_json_delta") => (
+                    Some("input_json_delta") if item["type"] == "function_call" => (
                         "response.function_call_arguments.delta",
                         "arguments",
                         v["delta"]["partial_json"].as_str().unwrap_or(""),
                     ),
-                    Some("thinking_delta") => (
+                    Some("thinking_delta") if item["type"] == "reasoning" => (
                         "response.reasoning_summary_text.delta",
                         "summary",
                         v["delta"]["thinking"].as_str().unwrap_or(""),
                     ),
                     _ => return,
                 };
-                if field == "text" {
-                    let old = item["content"][0]["text"].as_str().unwrap_or("");
-                    item["content"][0]["text"] = json!(format!("{old}{delta}"));
-                } else if field == "summary" {
-                    let old = item["summary"][0]["text"].as_str().unwrap_or("");
-                    item["summary"] =
-                        json!([{"type":"summary_text","text":format!("{old}{delta}")}]);
-                } else {
-                    let old = item[field].as_str().unwrap_or("");
-                    item[field] = json!(format!("{old}{delta}"));
+                let target = match field {
+                    "text" => &mut item["content"][0]["text"],
+                    "summary" => {
+                        if item["summary"][0].is_null() {
+                            item["summary"] = json!([{"type":"summary_text","text":""}]);
+                        }
+                        &mut item["summary"][0]["text"]
+                    }
+                    _ => &mut item["arguments"],
+                };
+                if let Value::String(text) = target {
+                    text.push_str(delta);
                 }
-                let special = self.special(&self.output[&index]);
-                if !special {
-                    self.emit(out,kind,json!({"item_id":id,"output_index":index,"content_index":0,"summary_index":0,"delta":delta}));
+                if index < self.published {
+                    self.delta(out, index, kind, delta);
                 }
             }
             "content_block_stop" => {
-                let Some(mut item) = self.output.remove(&index) else {
+                let Some(&index) = self.blocks.get(&index) else {
                     return;
                 };
-                item["status"] = json!("completed");
-                if item["type"] == "message" {
-                    if let Some(phase) = replay_phase(v, ResponsesFlavor::Grok) {
-                        item["phase"] = json!(phase);
-                    }
+                let item = &mut self.output[index];
+                if item["status"] != "in_progress" {
+                    return;
                 }
-                let args = if item["type"] == "function_call" {
-                    match serde_json::from_str::<Value>(item["arguments"].as_str().unwrap_or("")) {
+                if item["type"] == "function_call" {
+                    let args = match serde_json::from_str::<Value>(
+                        item["arguments"].as_str().unwrap_or(""),
+                    ) {
                         Ok(args) if args.is_object() => args,
                         _ => {
-                            // The Messages stop reason arrives after block_stop.
-                            // An interrupted call is not an upstream failure on a
-                            // capped turn. Don't complete it in either response.
-                            self.held.get_or_insert_default();
+                            // Wait for message_stop: a confirmed cap can still release later calls.
+                            item["status"] = json!("incomplete");
                             return;
                         }
-                    }
-                } else {
-                    Value::Null
-                };
-                if self.special(&item) {
-                    if item["name"] == "tool_search" && self.tool_search {
+                    };
+                    if self.tool_search && item["name"] == "tool_search" {
                         item["type"] = json!("tool_search_call");
                         item["arguments"] = args;
                         item["execution"] = json!("client");
-                    } else {
+                    } else if item["name"]
+                        .as_str()
+                        .is_some_and(|n| self.custom.contains(n))
+                    {
                         let Some(input) = args["input"].as_str() else {
                             self.fail(out, "malformed custom tool input from Claude SDK");
                             return;
                         };
                         item["type"] = json!("custom_tool_call");
                         item["input"] = json!(input);
-                        item.as_object_mut().map(|o| o.remove("arguments"));
+                        if let Some(fields) = item.as_object_mut() {
+                            fields.remove("arguments");
+                        }
                     }
-                    self.emit(
-                        out,
-                        "response.output_item.added",
-                        json!({"output_index":index,"item":item}),
-                    );
-                } else if item["type"] == "function_call" {
-                    self.emit(out,"response.function_call_arguments.done",json!({"item_id":item["id"],"output_index":index,"arguments":item["arguments"]}));
                 } else if item["type"] == "message" {
-                    self.emit(out,"response.output_text.done",json!({"item_id":item["id"],"output_index":index,"content_index":0,"text":item["content"][0]["text"]}));
+                    if let Some(phase) = replay_phase(v, ResponsesFlavor::Grok) {
+                        item["phase"] = json!(phase);
+                    }
                 }
-                self.emit(
-                    out,
-                    "response.output_item.done",
-                    json!({"output_index":index,"item":item}),
-                );
-                self.output.insert(index, item);
+                item["status"] = json!("completed");
+                if index < self.published {
+                    self.close_item(out, index);
+                } else {
+                    self.publish_ready(out);
+                }
             }
             "message_delta" => {
                 super::ingress::update_message_usage(&mut self.tokens, &v["usage"]);
@@ -810,11 +856,11 @@ impl Converter {
                 }
             }
             "message_stop" => {
-                if self.held.is_some() && !self.incomplete {
+                if self.published < self.output.len() && !self.incomplete {
                     self.fail(out, "malformed tool arguments in completed response");
                     return;
                 }
-                self.flush_held(out, self.incomplete);
+                self.finish_pending(out, self.incomplete);
                 let status = if self.incomplete {
                     "incomplete"
                 } else {
@@ -836,11 +882,6 @@ impl Converter {
             ),
             _ => {}
         }
-    }
-    fn special(&self, item: &Value) -> bool {
-        item["name"]
-            .as_str()
-            .is_some_and(|n| self.custom.contains(n) || (n == "tool_search" && self.tool_search))
     }
 }
 

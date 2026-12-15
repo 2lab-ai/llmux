@@ -128,11 +128,14 @@ has not been measured; this guide makes no claim about it.
   includes fresh, cache-read and cache-write tokens. `input_tokens_details`
   exposes `cached_tokens` and, when reported, `cache_write_tokens`.
   `total_tokens` adds `output_tokens` once. Native Codex usage stays native.
-- On translated Messages streams, malformed tool arguments put later calls on
-  hold. Only a final `message_stop` confirming a token cap releases completed
-  calls, in order, before `response.incomplete`. A normal stop, error or
-  disconnect instead discards the held calls, including from the failed JSON
-  result. Earlier completed calls are unaffected (`sibling_calls`, 2026-12-15).
+- On translated Messages streams, the adapter validates each call at block stop
+  before announcing it. Argument fragments arrive together after validation.
+  An unfinished or malformed call holds later items. A final `message_stop`
+  confirming a token cap drops the broken call and releases completed siblings
+  before `response.incomplete`. A normal stop, error or disconnect instead
+  discards held calls, including from the failed JSON result. Text and earlier
+  completed calls survive. Each streamed `output_index` points to the same item
+  in the final `response.output`, even if source blocks were skipped.
 - Errors after streaming starts end in `response.failed`. Invalid requests return
   400; client authentication returns 401, and upstream request errors retain their
   status. Malformed/truncated terminal streams fail aggregate JSON with 502.

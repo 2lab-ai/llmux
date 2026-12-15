@@ -332,12 +332,14 @@ message item), so keying on the item alone still scrambles them into one block a
 event                                  → OutputItems::event → bind
   item_id or item.id / output_index    → one stable slot; aliases may arrive later
   call_id on a function or arguments   → same slot even without item ID or index
-  done with only the missing address   → defer_snapshot until a later alias links it
-  any two addresses disagree           → protocol error, including on a cap
-  unaddressed tool data                → only the unique open tool, never the wire slot
+  sparse argument delta or snapshot    → PendingArguments → resolve_pending in receipt order
+  conflicting addresses or types       → protocol error, even for ignored items or on a cap
+  unaddressed legacy delta             → only the unique open tool, never the wire slot
+  unaddressed snapshot or completion   → count earlier, including provisional, calls too
   sequential content with no addresses → active item of the same kind
-  terminal output                      → validate each final ID and array index;
-                                          skip omitted or ignored kinds when aligning text
+  terminal output                      → reserve explicit owners, verify full_layout
+                                          before using offsets; otherwise match content
+                                          only to a unique compatible item
 
 event                                  → part_index(event)
   content_index                        → message content part
@@ -418,14 +420,25 @@ reach the wire, so indexes stay dense and monotonic. `saw_tool_use` is unchanged
 item announcement creates its part-0 block, so a delta for `content_index: 0` reuses
 it and no duplicate empty block is produced.
 
-**5. Error paths** — an unknown argument delta fails the turn. A full
-`function_call_arguments.done` with just the missing ID or index can wait for
-an explicit bridge to an already announced call. While it waits, no new tool
-can finish on the wire. A missing, contradictory or ambiguous link is a
-protocol error. A repeated announcement must match the original prefix.
-Unaddressed tool data requires a single open call. If two supplied identifiers
-refer to different items, no alias is rebound. An invalid terminal batch cannot
-release recovered calls, even on an output cap. See §3b for invalid JSON.
+**5. Error paths** — a missing item ID or index can wait only if an already
+announced call could own it. Queue later tool bytes and completions behind
+that gap; replay them through the same prefix and completion checks when the
+aliases link. Resolve legacy unaddressed deltas at their place in this queue:
+apply earlier closes first, excluding calls announced after the delta. A retry
+snapshot still checks every possible owner. Repeated announcements must match
+the original prefix. A missing, contradictory or
+ambiguous link is a protocol error, not permission to use the wire holder.
+
+The terminal batch must account for every streamed slot, including hidden
+items, before an offset can supply an index. A single anonymous tool entry
+can only repeat a complete, byte-identical input already linked to its indexed
+slot. Never assign two unidentified tools by position. In a partial batch,
+an item ID, explicit index or prior input must corroborate new arguments
+when a same-name indexed sibling with no input is omitted. The call ID
+alone cannot distinguish a mislabelled
+retry in this case. A new call needs its own name and call ID. An invalid
+terminal batch cannot release recovered calls, even on an output cap.
+See §3b for invalid JSON.
 
 **6. Output** — on success the client receives the original text and complete
 arguments. Anthropic indexes remain dense, every opened block closes exactly
@@ -481,12 +494,18 @@ All in `src/provider/responses.rs::tests`; gate
 | 36 | `sparse_tool_unlinked_snapshot_needs_a_later_address_bridge` | T3 §5 | missing or inventing an owner for a sparse completion |
 | 37 | `sparse_tool_repeated_announcement_is_not_an_argument_delta` | T3 §3 | duplicating a replayed argument prefix |
 | 38 | `sparse_tool_terminal_with_two_anonymous_owners_cannot_guess_by_position` | T3 §5 | assigning terminal arguments by order alone |
+| 39 | `ownership_sparse_deltas_wait_for_an_explicit_bridge`, `ownership_interleaved_sparse_arguments_keep_byte_and_call_order`, `ownership_joint_argument_address_can_bridge_two_sparse_prefixes` | T3 §3 | losing or reordering deltas before alias resolution |
+| 40 | `ownership_terminal_only_call_does_not_take_an_announced_slot`, `ownership_unrelated_terminal_item_cannot_inherit_an_unfinished_call`, `ownership_anonymous_terminal_can_only_repeat_complete_indexed_input` | T3 §5 | borrowing another call's identity or authorizing new input by offset |
+| 41 | `ownership_unaddressed_retry_cannot_supply_a_parallel_call`, `ownership_partial_parallel_batch_needs_evidence_for_new_arguments` | T3 §5 | a sibling running with another call's input |
+| 42 | `ownership_ignored_item_cannot_become_a_tool`, `ownership_untyped_terminal_requires_a_real_owner` | T3 §5 | type changes or unknown item completions |
+| 43 | `ownership_compact_*`, `ownership_full_layout_*`, `ownership_two_unidentified_*`, `ownership_terminal_explicit_index_*` | T3 §3 | confusing compact offsets with explicit indexes, or losing signed reasoning |
+| 44 | `ownership_anonymous_snapshot_finishes_addressed_text_once`, `ownership_ambiguous_text_is_not_replayed_as_a_third_message` | T3 §3 | replaying streamed text on an anonymous snapshot |
 
 ## File map
 
 | File | Change |
 | --- | --- |
-| `src/provider/responses/items.rs` | `OutputItems` resolves ID, index and call aliases, and validates pending snapshots independently of delivery. |
+| `src/provider/responses/items.rs` | `OutputItems` resolves explicit aliases, validates the terminal layout and replays pending arguments independently of delivery. |
 | `src/provider/responses.rs` | Token estimates, response state, `route`/`pump`/`flush_pending`, `AggBlock{item, part, wire_index, emitted, state}`, §3b terminal tool-argument rule and regression tests |
 | `docs/responses-compatibility/trace.md` | this file |
 
@@ -500,6 +519,7 @@ All in `src/provider/responses.rs::tests`; gate
 | U4 — `content_index` part axis + part-level `done` | **Verified** (tests 23-24 green) |
 | U5 — never-wired blocks are pending; marker covers buffered calls | **Verified** (tests 25-26 green) |
 | U6 — sparse tool addresses, legacy slots and terminal validation | **Verified** (tests 27-38) |
+| U7 — sparse arguments and terminal ownership | **Verified** (groups 39-44, `ownership_*`) |
 
 Run the focused tests with `cargo test --lib provider::responses::tests` and the
 full formatting, lint and regression gate with `just check`.
