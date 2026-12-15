@@ -548,7 +548,9 @@ struct Converter {
     tokens: crate::tui::TokenCounts,
     done: bool,
     incomplete: bool,
-    unfinished_tool: bool,
+    // After malformed arguments, only a capped message_stop can authorize
+    // later calls. Keep the following events in wire order, not pre-numbered.
+    held: Option<Vec<(&'static str, Value)>>,
 }
 impl Converter {
     fn new(request: &Value) -> Self {
@@ -586,7 +588,7 @@ impl Converter {
             tokens: Default::default(),
             done: false,
             incomplete: false,
-            unfinished_tool: false,
+            held: None,
         }
     }
     fn restore_name(&self, item: &mut Value) {
@@ -618,7 +620,11 @@ impl Converter {
             "incomplete_details": self.incomplete.then(|| json!({"reason":"max_output_tokens"})),
         })
     }
-    fn emit(&mut self, out: &mut Vec<u8>, kind: &str, mut data: Value) {
+    fn emit(&mut self, out: &mut Vec<u8>, kind: &'static str, mut data: Value) {
+        if let Some(held) = &mut self.held {
+            held.push((kind, data));
+            return;
+        }
         if let Some(item) = data.get_mut("item") {
             self.restore_name(item);
         }
@@ -627,10 +633,32 @@ impl Converter {
         self.sequence += 1;
         out.extend_from_slice(format!("event: {kind}\ndata: {data}\n\n").as_bytes());
     }
+    fn flush_held(&mut self, out: &mut Vec<u8>, capped: bool) {
+        let Some(held) = self.held.take() else { return };
+        // An open call may have a parseable prefix but no block stop. Custom
+        // calls in particular have no event at all until their wrapper closes.
+        self.output
+            .retain(|_, item| item["type"] != "function_call" || item["status"] == "completed");
+        for (kind, data) in held {
+            let Some(index) = data["output_index"].as_u64() else {
+                continue;
+            };
+            let Some(item) = self.output.get(&index) else {
+                continue;
+            };
+            if !capped && item.get("call_id").is_some() {
+                // The failed terminal also embeds output, including on JSON.
+                self.output.remove(&index);
+                continue;
+            }
+            self.emit(out, kind, data);
+        }
+    }
     fn fail(&mut self, out: &mut Vec<u8>, message: &str) {
         if self.done {
             return;
         }
+        self.flush_held(out, false);
         self.done = true;
         let mut response = self.response("failed");
         response["error"] = json!({"code":"server_error","message":message});
@@ -725,6 +753,11 @@ impl Converter {
                     return;
                 };
                 item["status"] = json!("completed");
+                if item["type"] == "message" {
+                    if let Some(phase) = replay_phase(v, ResponsesFlavor::Grok) {
+                        item["phase"] = json!(phase);
+                    }
+                }
                 let args = if item["type"] == "function_call" {
                     match serde_json::from_str::<Value>(item["arguments"].as_str().unwrap_or("")) {
                         Ok(args) if args.is_object() => args,
@@ -732,7 +765,7 @@ impl Converter {
                             // The Messages stop reason arrives after block_stop.
                             // An interrupted call is not an upstream failure on a
                             // capped turn. Don't complete it in either response.
-                            self.unfinished_tool = true;
+                            self.held.get_or_insert_default();
                             return;
                         }
                     }
@@ -777,10 +810,11 @@ impl Converter {
                 }
             }
             "message_stop" => {
-                if self.unfinished_tool && !self.incomplete {
+                if self.held.is_some() && !self.incomplete {
                     self.fail(out, "malformed tool arguments in completed response");
                     return;
                 }
+                self.flush_held(out, self.incomplete);
                 let status = if self.incomplete {
                     "incomplete"
                 } else {

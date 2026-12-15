@@ -38,7 +38,8 @@ structured output, tool replay and refusal/omission rules. In particular, Claude
 SDK requests preserve `[1m]`, execute caller tools in the Codex client and reject
 unsupported sampling/forced-tool controls. Native Codex Responses retains reasoning
 continuity; the Messages translation losses below do not apply universally.
-For Responses on Grok, operator items stay in place. Known assistant phases,
+For Responses on Grok, operator items stay in place. Text streams immediately;
+a phase supplied later appears on the completed item. Known assistant phases,
 named JSON schemas and function strictness survive, and disabling parallel calls
 works without naming a tool choice. Other translated routes report a lost
 `input.phase` or a moved instruction (`operator_position`). The Claude SDK and
@@ -378,27 +379,42 @@ tool stays a tool. It does not turn every response into a schema-constrained ans
 The stream translator ignores empty heartbeat frames. It accepts arguments and
 text in deltas or final snapshots. A confirmed empty argument string becomes an
 explicit `{}` in Messages; an empty announcement alone is not confirmation.
-A matching snapshot contributes just the missing suffix. A conflicting snapshot is
-an error, not a successful call with empty arguments. When the output cap ends a
-turn, llmux keeps the partial text and completed calls. An unfinished call stays
-inert even if its argument prefix is valid JSON (`completion_cap*`, 2026-12-15).
-A tool with `status: completed` can close before the response ends. Without a
-status, llmux holds the block stop until the terminal event can confirm or
-revoke the call. A malformed terminal batch releases none of its recovered
-calls. Older sequential streams match items independently of how many blocks
-they produced (`terminal_*` in `src/provider/responses.rs`, 2026-12-15).
-After a conversion error, llmux sends no further output. If the relay receives
-a terminal usage record, llmux still counts it once
-(`completion_rejected_tool_still_meters_the_first_terminal_once`, 2026-12-15).
+A matching snapshot contributes just the missing suffix. A known `call_id`
+can complete a call or bind a missing item ID or output index, even before
+Claude Code sees the call. All supplied identifiers must agree. Ambiguous
+arguments or completions fail rather than picking the active call. Repeated
+announcements do not append arguments twice. A final argument snapshot with
+only a previously unknown index or ID can wait for an explicit link to an
+announced call; a missing link fails the turn. Older sequential streams match
+text by item kind, skipping hidden or unsupported output. Duplicate IDs in
+the final array invalidate the batch before any recovered call is released.
+A later usage record still counts once after a conversion error.
 
-Claude Code can carry an explicit assistant phase on a text block (`llmux_phase`).
-Only the originating provider gets that phase back. A phase that arrives after
-the stream has opened a block cannot change its start event. Missing or unknown
-phases stay unset, and native Messages requests strip the extension.
+**Claude Code runs its own tools.** For `claude-cli/` Messages requests,
+including routed coding helpers, llmux waits to announce a tool until the
+arguments are valid and the provider confirms the item or completes the turn.
+An explicit `status: completed` can release the call before the turn ends.
+A cap does not confirm a statusless call, even with complete JSON. Partial
+text, reported usage and confirmed sibling calls survive. Other Messages
+clients can receive partial argument deltas: never run a block after a parse
+error or treat missing input as an empty object.
 
-Evidence (2026-12-15): `coding_controls_*`, `completion_only_parallel_reads_keep_their_inputs`
-and `completion_phase_replay_is_opt_in_and_only_on_known_text`. These use local
-fixtures, not a guarantee that a particular live gateway accepts every schema.
+**Assistant phases.** Claude Code echoes `llmux_phase` from a text block's
+start. Known phases travel directly. With a session identity, a block that
+starts without a phase streams immediately with an opaque reference. If a
+later snapshot supplies a phase, the daemon retains only its provider-qualified
+label and a fingerprint of the tenant, session and text (4,096 references,
+in memory). Restart, eviction or an edited block leaves that late phase unset.
+Without a usable session identity, llmux buffers unphased text and following
+blocks until the phase or the end of the response. Only the originating
+provider gets a phase back. Native Messages requests strip the extension.
+
+Evidence (2026-12-15): `coding_controls_*`, `terminal_*`, `review_cap_*`,
+`completion_rejected_tool_still_meters_the_first_terminal_once`,
+`scoped_phase_streams_the_first_delta_then_binds_only_a_validated_snapshot` and
+`claude_code_never_sees_an_interrupted_tool_or_loses_its_confirmed_sibling`.
+Local fixtures and Claude Code 2.1.347 with scripted responses do not establish
+live gateway acceptance of every schema.
 
 ## Reasoning continuity on Codex/Grok
 

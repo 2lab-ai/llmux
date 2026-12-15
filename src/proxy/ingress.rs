@@ -296,6 +296,225 @@ pub(crate) async fn adapt(
 }
 
 #[cfg(test)]
+mod sibling_calls {
+    use super::*;
+    use axum::body::Body;
+    use serde_json::json;
+    use tokio_stream::StreamExt;
+
+    // Each Messages event gets its own body chunk, so a premature release
+    // cannot hide behind a terminal event in the same read.
+    async fn turn(responses: bool, stream: bool, end: &str) -> (StatusCode, Vec<Vec<Value>>) {
+        let mut events = vec![
+            json!({"type":"message_start","message":{"id":"msg","usage":{"input_tokens":7}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"partial"}}),
+            json!({"type":"content_block_stop","index":0}),
+        ];
+        for (index, id, name, args) in [
+            (1, "broken", "bad", "{"),
+            (2, "b", "files__read", r#"{"path":"p"}"#),
+            (3, "c", "files__edit", r#"{"input":"change"}"#),
+            (4, "d", "tool_search", r#"{"query":"x"}"#),
+        ] {
+            if end == "clean" && index == 1 {
+                continue;
+            }
+            events.extend([
+                json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","name":name,"id":id}}),
+                json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":args}}),
+                json!({"type":"content_block_stop","index":index}),
+            ]);
+        }
+        events.extend([
+            json!({"type":"content_block_start","index":5,"content_block":{"type":"text","text":"tail"}}),
+            json!({"type":"content_block_stop","index":5}),
+            json!({"type":"message_delta","delta":{"stop_reason":match end {
+                "clean" | "tool_use" => "tool_use", "end_turn" => "end_turn", _ => "max_tokens"
+            }},"usage":{"output_tokens":9}}),
+        ]);
+        match end {
+            "error" => events.push(json!({"type":"error","error":{"message":"failed"}})),
+            "eof" | "abort" => (),
+            _ => events.push(json!({"type":"message_stop"})),
+        }
+        let mut chunks: Vec<_> = events
+            .iter()
+            .map(|e| Ok(Bytes::from(format!("data: {e}\n\n"))))
+            .collect();
+        if end == "abort" {
+            chunks.push(Err(std::io::Error::other("aborted")));
+        }
+        let response = Response::new(Body::from_stream(tokio_stream::iter(chunks)));
+        let client = if responses {
+            NativeInput::Responses(
+                json!({"model":"m","stream":stream,"tools":[{"type":"tool_search"},
+                {"type":"namespace","name":"files","tools":[{"type":"function","name":"read"},{"type":"custom","name":"edit"}]}]}),
+            )
+        } else {
+            NativeInput::GenAi {
+                model: "m".into(),
+                method: if stream {
+                    genai::Method::StreamGenerateContent
+                } else {
+                    genai::Method::GenerateContent
+                },
+                body: json!({}),
+            }
+        };
+        let out = adapt(response, client, None).await;
+        let status = out.status();
+        if !stream {
+            let bytes = axum::body::to_bytes(out.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            return (status, vec![vec![serde_json::from_slice(&bytes).unwrap()]]);
+        }
+        let mut chunks = out.into_body().into_data_stream();
+        let mut result = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            result.push(
+                std::str::from_utf8(&chunk.unwrap())
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|v| serde_json::from_str(v).unwrap())
+                    .collect(),
+            );
+        }
+        (status, result)
+    }
+
+    async fn fails_closed(responses: bool) {
+        for end in ["tool_use", "end_turn", "error", "eof", "abort"] {
+            for stream in [true, false] {
+                let (status, chunks) = turn(responses, stream, end).await;
+                assert_eq!(status.is_success(), stream);
+                let last = chunks.last().unwrap().last().unwrap();
+                if responses && stream {
+                    assert_eq!(last["type"], "response.failed");
+                } else {
+                    assert!(last["error"].is_object(), "{last}");
+                }
+                let body = json!(chunks).to_string();
+                assert!(
+                    !body.contains("functionCall")
+                        && !body.contains("arguments.done")
+                        && !body.contains("\"call_id\":\"b\"")
+                        && !body.contains("custom_tool_call")
+                        && !body.contains("tool_search_call"),
+                    "{end} stream={stream}: {body}"
+                );
+                if stream {
+                    assert!(body.contains("partial") && body.contains("tail"));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_discard_siblings_on_failure() {
+        fails_closed(true).await;
+    }
+
+    #[tokio::test]
+    async fn gemini_discards_siblings_on_failure() {
+        fails_closed(false).await;
+    }
+
+    #[tokio::test]
+    async fn responses_release_siblings_only_at_confirmed_cap() {
+        for end in ["max_tokens", "clean"] {
+            for stream in [true, false] {
+                let (status, chunks) = turn(true, stream, end).await;
+                assert_eq!(status, StatusCode::OK);
+                let last = chunks.last().unwrap();
+                let terminal = last.last().unwrap();
+                let response = if stream {
+                    &terminal["response"]
+                } else {
+                    terminal
+                };
+                assert_eq!(
+                    response["status"],
+                    if end == "clean" {
+                        "completed"
+                    } else {
+                        "incomplete"
+                    }
+                );
+                assert_eq!(response["usage"]["total_tokens"], 16);
+                let items = response["output"].as_array().unwrap();
+                assert_eq!(items.len(), 5);
+                assert_eq!(items[0]["content"][0]["text"], "partial");
+                assert_eq!(items[1]["arguments"], r#"{"path":"p"}"#);
+                assert_eq!(items[1]["namespace"], "files");
+                assert_eq!(items[2]["type"], "custom_tool_call");
+                assert_eq!(items[2]["namespace"], "files");
+                assert_eq!(items[2]["name"], "edit");
+                assert_eq!(items[2]["input"], "change");
+                assert_eq!(items[3]["type"], "tool_search_call");
+                assert_eq!(items[4]["content"][0]["text"], "tail");
+                if stream {
+                    let events: Vec<_> = chunks.iter().flatten().collect();
+                    for (i, e) in events.iter().enumerate() {
+                        assert_eq!(e["sequence_number"], i);
+                    }
+                    let done: Vec<_> = events
+                        .iter()
+                        .filter(|e| e["type"] == "response.output_item.done")
+                        .map(|e| e["item"].clone())
+                        .collect();
+                    assert_eq!(&done, items);
+                    let args = events
+                        .iter()
+                        .find(|e| e["type"] == "response.function_call_arguments.done")
+                        .unwrap();
+                    assert_eq!(args["item_id"], items[1]["id"]);
+                    assert_eq!(args["output_index"], 2);
+                    assert_eq!(last.contains(args), end != "clean");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_releases_siblings_only_at_confirmed_cap() {
+        for end in ["max_tokens", "clean"] {
+            for stream in [true, false] {
+                let (status, chunks) = turn(false, stream, end).await;
+                assert_eq!(status, StatusCode::OK);
+                let last = chunks.last().unwrap();
+                let terminal = last.last().unwrap();
+                assert_eq!(terminal["usageMetadata"]["totalTokenCount"], 16);
+                assert_eq!(
+                    terminal["candidates"][0]["finishReason"],
+                    if end == "clean" { "STOP" } else { "MAX_TOKENS" }
+                );
+                let parts: Vec<_> = chunks
+                    .iter()
+                    .flatten()
+                    .flat_map(|v| v["candidates"][0]["content"]["parts"].as_array().unwrap())
+                    .collect();
+                assert_eq!(parts[0]["text"], "partial");
+                assert_eq!(
+                    parts[1]["functionCall"],
+                    json!({"name":"files__read","id":"b","args":{"path":"p"}})
+                );
+                assert_eq!(parts[2]["functionCall"]["id"], "c");
+                assert_eq!(parts[3]["functionCall"]["id"], "d");
+                assert_eq!(parts[4]["text"], "tail");
+                if stream {
+                    assert_eq!(
+                        json!(last).to_string().contains("functionCall"),
+                        end != "clean"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

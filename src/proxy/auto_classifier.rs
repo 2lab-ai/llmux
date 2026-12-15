@@ -70,7 +70,7 @@ fn has_tools(body: &Value) -> bool {
         .is_some_and(|t| !t.is_empty())
 }
 
-fn identity(tenant: Option<&str>, body: &Value) -> Option<(String, String)> {
+pub(super) fn identity(tenant: Option<&str>, body: &Value) -> Option<(String, String)> {
     let tenant = tenant?;
     let raw = body.get("metadata")?.get("user_id")?.as_str()?;
     if raw.trim().is_empty() || raw.len() > 2048 || tenant.len() > 256 {

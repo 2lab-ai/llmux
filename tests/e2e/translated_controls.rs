@@ -109,6 +109,48 @@ async fn grok_assistant_phase_round_trips_without_exposing_the_messages_extensio
 }
 
 #[tokio::test]
+async fn grok_stream_preserves_a_terminal_only_phase_without_holding_the_first_delta() {
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn_config(CompatFlavor::Grok.config(&mock)).await;
+    let mut body = request();
+    body["stream"] = json!(true);
+    let text = json!({"type":"output_text","text":"hello"});
+    let item =
+        json!({"type":"message","role":"assistant","id":"m","content":[text],"phase":"commentary"});
+    let frames = [
+        json!({"type":"response.output_item.added","output_index":0,"item":{"id":"m","type":"message","role":"assistant"}}),
+        json!({"type":"response.output_text.delta","item_id":"m","delta":"hel"}),
+        json!({"type":"response.content_part.done","item_id":"m","part":text}),
+        json!({"type":"response.output_item.done","item":{"id":"m","type":"message"}}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[item]}}),
+    ];
+    let sse = frames
+        .iter()
+        .map(|f| format!("data: {f}\n\n"))
+        .collect::<String>();
+    mock.push(ScriptedResponse::sse_plain(&sse, 13));
+    let res = post(&proxy, &body, "strict").await;
+    assert_eq!(res.status(), 200);
+    let data = res.text().await.unwrap();
+    assert!(!data.contains("llmux_phase"));
+    let events = parse_anthropic_sse(&data);
+    let deltas: Vec<_> = events
+        .iter()
+        .filter(|(ty, _)| ty == "response.output_text.delta")
+        .map(|(_, v)| v["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(deltas, ["hel", "lo"]);
+    let item = &events
+        .iter()
+        .find(|(ty, _)| ty == "response.output_item.done")
+        .unwrap()
+        .1["item"];
+    assert_eq!(item["phase"], "commentary");
+    assert_eq!(item["content"][0]["text"], "hello");
+    assert_eq!(item, &events.last().unwrap().1["response"]["output"][0]);
+}
+
+#[tokio::test]
 async fn grok_checks_the_actual_effort_before_refresh() {
     let mock = MockUpstream::spawn().await;
     let proxy = Proxy::spawn_config(CompatFlavor::Grok.config_expiring(&mock)).await;

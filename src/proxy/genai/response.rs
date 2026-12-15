@@ -73,6 +73,8 @@ pub(crate) struct FromMessages {
     tokens: crate::tui::TokenCounts,
     stop_reason: Option<String>,
     malformed_tool: Option<String>,
+    // Once a call is held, later parts must not overtake it.
+    held_parts: Vec<Value>,
     done: bool,
 }
 
@@ -85,6 +87,7 @@ impl FromMessages {
             tokens: Default::default(),
             stop_reason: None,
             malformed_tool: None,
+            held_parts: Vec::new(),
             done: false,
         }
     }
@@ -109,8 +112,27 @@ impl FromMessages {
         usage
     }
 
+    fn part(&mut self, out: &mut Vec<Value>, part: Value) {
+        if !self.held_parts.is_empty()
+            || (self.malformed_tool.is_some() && part.get("functionCall").is_some())
+        {
+            self.held_parts.push(part);
+        } else {
+            out.push(self.content(part));
+        }
+    }
+
+    fn flush_held(&mut self, out: &mut Vec<Value>, capped: bool) {
+        for part in std::mem::take(&mut self.held_parts) {
+            if capped || part.get("functionCall").is_none() {
+                out.push(self.content(part));
+            }
+        }
+    }
+
     fn fail(&mut self, out: &mut Vec<Value>, kind: Option<&str>, message: &str) {
         if !self.done {
+            self.flush_held(out, false);
             self.done = true;
             out.push(stream_error(kind, message));
         }
@@ -138,13 +160,13 @@ impl FromMessages {
                 let opened = match block["type"].as_str() {
                     Some("text") => {
                         if let Some(text) = block["text"].as_str().filter(|t| !t.is_empty()) {
-                            out.push(self.content(json!({"text": text})));
+                            self.part(out, json!({"text": text}));
                         }
                         Block::Streamed
                     }
                     Some("thinking") => {
                         if let Some(text) = block["thinking"].as_str().filter(|t| !t.is_empty()) {
-                            out.push(self.content(json!({"text": text, "thought": true})));
+                            self.part(out, json!({"text": text, "thought": true}));
                         }
                         Block::Streamed
                     }
@@ -165,14 +187,12 @@ impl FromMessages {
                 match delta["type"].as_str() {
                     Some("text_delta") => {
                         if let Some(text) = delta["text"].as_str().filter(|t| !t.is_empty()) {
-                            let frame = self.content(json!({"text": text}));
-                            out.push(frame);
+                            self.part(out, json!({"text": text}));
                         }
                     }
                     Some("thinking_delta") => {
                         if let Some(text) = delta["thinking"].as_str().filter(|t| !t.is_empty()) {
-                            let frame = self.content(json!({"text": text, "thought": true}));
-                            out.push(frame);
+                            self.part(out, json!({"text": text, "thought": true}));
                         }
                     }
                     Some("input_json_delta") => {
@@ -196,7 +216,7 @@ impl FromMessages {
                             if !id.is_empty() {
                                 call["id"] = json!(id);
                             }
-                            out.push(self.content(json!({"functionCall": call})));
+                            self.part(out, json!({"functionCall": call}));
                         }
                         // The stop reason follows the block. A cap can interrupt
                         // the JSON; never emit that call as an empty object.
@@ -228,6 +248,7 @@ impl FromMessages {
                     );
                     return;
                 }
+                self.flush_held(out, finish == "MAX_TOKENS");
                 let mut last = self.content(json!({"text": ""}));
                 last["candidates"][0]["finishReason"] = json!(finish);
                 last["usageMetadata"] = self.usage();
@@ -416,7 +437,10 @@ pub(crate) async fn adapt(
                 "upstream stream ended before a terminal response",
             )});
             if streaming {
-                let out = frame(&failure);
+                let mut remaining = Vec::new();
+                converter.flush_held(&mut remaining, false);
+                remaining.push(failure);
+                let out: Vec<_> = remaining.iter().flat_map(frame).collect();
                 output_capture.push(&out);
                 let _ = tx.send(Ok(Bytes::from(out))).await;
             } else {

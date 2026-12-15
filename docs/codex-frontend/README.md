@@ -64,9 +64,11 @@ receives `parallel_tool_calls:false` even without an explicit `tool_choice`,
 function `strict`, and the original named JSON Schema `text.format`. A forwarded
 `max_output_tokens` carries the warning `max_output_tokens_semantics`: it is not
 a guaranteed total generation budget. Grok preserves known assistant phases
-(`commentary`, `partial_answer`, `final_answer`) on input and when available
-as an output text block starts. The Responses client sees `phase`, not the
-internal Messages extension. An unknown phase is reported as `input.phase`.
+(`commentary`, `partial_answer`, `final_answer`) on input and output. Text
+deltas stream before the phase is known. If the label arrives late, the
+completed item carries it. An unphased item's close and subsequent items can
+wait for the terminal snapshot. The Responses client sees `phase`, not the
+internal Messages extension. An unknown input phase is reported as `input.phase`.
 
 On Claude, Gemini and OpenRouter, llmux moves `developer` and `system` items to
 the prompt prefix. If they followed conversation content, the warning is
@@ -126,6 +128,11 @@ has not been measured; this guide makes no claim about it.
   includes fresh, cache-read and cache-write tokens. `input_tokens_details`
   exposes `cached_tokens` and, when reported, `cache_write_tokens`.
   `total_tokens` adds `output_tokens` once. Native Codex usage stays native.
+- On translated Messages streams, malformed tool arguments put later calls on
+  hold. Only a final `message_stop` confirming a token cap releases completed
+  calls, in order, before `response.incomplete`. A normal stop, error or
+  disconnect instead discards the held calls, including from the failed JSON
+  result. Earlier completed calls are unaffected (`sibling_calls`, 2026-12-15).
 - Errors after streaming starts end in `response.failed`. Invalid requests return
   400; client authentication returns 401, and upstream request errors retain their
   status. Malformed/truncated terminal streams fail aggregate JSON with 502.

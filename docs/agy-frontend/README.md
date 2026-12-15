@@ -213,8 +213,11 @@ cache reads + cache writes, `cachedContentTokenCount` = cache reads,
 `candidatesTokenCount` = output; no `thoughtsTokenCount` split — Messages output
 counts include thinking), `modelVersion`, `responseId`. When an output cap cuts off
 a tool's arguments, llmux keeps partial text and usage, reports `MAX_TOKENS` and
-does not emit that call. Malformed arguments on a completed turn still cause an
-error (`capped_tool_preserves_partial_text_without_a_call_or_error`, 2026-12-15).
+does not emit that call. After malformed arguments, later `functionCall` parts
+wait for `message_stop`. A confirmed cap releases completed calls in order;
+a normal stop, error or interrupted stream discards them and returns an error
+(`sibling_calls` and `capped_tool_preserves_partial_text_without_a_call_or_error`,
+2026-12-15).
 
 ### Native (gemini)
 
