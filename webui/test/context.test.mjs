@@ -9,7 +9,7 @@ const catalog = [
   { id: 'grok-4.7', aliases: ['grok'], max_context: 500000 },
   { id: 'grok-4.7[1m]', max_context: 500000 },
   { id: 'or-free', max_context: 200000 },
-  { id: 'gpt-6.3-astra[1m]', aliases: ['astra'], max_context: 1000000 },
+  { id: 'gpt-6.3-astra[1m]', aliases: ['astra'], max_context: 1000000, codex_context_window: 872000 },
   { id: 'gpt-6.3-astra', max_context: 272000 },
   { id: 'gpt-6.2-sol', aliases: ['sol'], max_context: 500000 },
   { id: 'gpt-6.2-sol[1m]', max_context: 1000000 },
@@ -67,6 +67,19 @@ test('variant-aware lookup follows alias ownership without merging twin windows 
   const c = card(row(1, 'gpt-6.2-sol', 10), row(2, 'gpt-6.2-sol', 20, { context_model: 'gpt-6.2-sol[1m]' }));
   assert.equal(c.context.window, 1000000);
   assert.deepEqual(c.models, { 'gpt-6.2-sol': 2 });
+});
+
+test('client protocol, not the serving backend, selects the Codex picker window and client label', () => {
+  const turn = { group: 'codex', context_model: 'gpt-6.3-astra[1m]' };
+  const via = endpoint => card(row(1, 'gpt-6.3-astra', 436000, { ...turn, endpoint }));
+  assert.equal(via('open_ai').context.pct, 0.5);
+  assert.equal(via('open_ai').kind, 'Codex');
+  assert.equal(via('anthropic').context.window, 1000000);
+  assert.equal(via('anthropic').kind, 'Claude Code');
+  assert.equal(via('google').kind, 'Antigravity');
+  const alternate = card(row(1, 'grok', 100000, { group: 'grok', endpoint: 'open_ai' }));
+  assert.equal(alternate.kind, 'Codex');
+  assert.equal(alternate.context.window, 500000);
 });
 
 test('missing data never invents a window or borrows a prior model’s capacity', () => {

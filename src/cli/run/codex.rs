@@ -19,18 +19,14 @@ fn codex_windows(
     let Some(served) = row.max_context.filter(|&n| n > 0) else {
         return (None, None);
     };
-    let published = match base {
-        "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra" => 500_000,
-        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna"
-        | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => 272_000,
-        _ => return (Some(served), Some(served)),
-    };
-    if row.group != "codex" {
+    let Some((published, maximum)) =
+        crate::catalog::codex_limits(base).filter(|_| row.group == "codex")
+    else {
         return (Some(served), Some(served));
-    }
+    };
     let field = |key: &str| native.and_then(|m| m[key].as_u64()).filter(|&n| n > 0);
     let default = field("context_window").unwrap_or(published);
-    let ceiling = field("max_context_window").unwrap_or(872_000).min(872_000);
+    let ceiling = field("max_context_window").unwrap_or(maximum).min(maximum);
     let mut max = served.min(ceiling);
     let mut window = max;
     if row.id == base {

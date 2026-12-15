@@ -1118,6 +1118,18 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
     entries
 }
 
+/// Default and maximum from Codex 0.177.4 (models.json at 50c90d2e,
+/// 2026-12-15). These are picker limits, not the public API's window.
+pub(crate) fn codex_limits(base: &str) -> Option<(u64, u64)> {
+    let default = match base {
+        "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra" => 500_000,
+        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna"
+        | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => 272_000,
+        _ => return None,
+    };
+    Some((default, 872_000))
+}
+
 fn codex_entry(
     id: &'static str,
     name: &'static str,

@@ -115,6 +115,10 @@ itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) 
   do not replace it. Fresh input + cache reads + cache writes + output count once; extended writes
   are a subset. Unlike session totals, this excludes earlier turns and sub-inferences.
   The denominator is the selected `/llmux/models` row, not an auto-compaction threshold.
+  For Responses ingress, use `codex_context_window` when present (872,000 for extended
+  GPT-5.6 and GPT-6 rows). The same models on Messages retain their catalog window.
+  Client labels follow the incoming protocol, not the provider that answered. A custom
+  client catalog or lower local cap is not visible to the daemon.
   For example, 300k on Grok 4.7 is 60%, including its `-build` and `-build-fast` names.
   Unknown capacity or no measurement hides the percentage. Usage above the catalog window can
   exceed 100%. Activity and history may carry `context_model` for lookup only; `model` still

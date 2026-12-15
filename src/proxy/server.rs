@@ -4000,6 +4000,25 @@ async fn models_endpoint(State(state): State<AppState>) -> Response {
         &state.codex.model(),
         state.openrouter.model(),
     );
+    // Keep the public window intact. Only the Codex picker caps extended
+    // rows; the dashboard can select the right denominator by ingress.
+    let models: Vec<_> = models
+        .iter()
+        .map(|row| {
+            let mut value = serde_json::json!(row);
+            if row.group == "codex" {
+                if let Some((_, max)) = row
+                    .id
+                    .strip_suffix("[1m]")
+                    .and_then(crate::catalog::codex_limits)
+                {
+                    value["codex_context_window"] =
+                        serde_json::json!(row.max_context.map(|n| n.min(max)));
+                }
+            }
+            value
+        })
+        .collect();
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
@@ -6630,6 +6649,8 @@ mod tests {
             serde_json::json!(["astra", "gpt-6.3"])
         );
         assert_eq!(by_id("gpt-6.3-astra[1m]")["max_context"], 1_000_000);
+        assert_eq!(by_id("gpt-6.3-astra[1m]")["codex_context_window"], 872_000);
+        assert!(by_id("grok-4.7").get("codex_context_window").is_none());
         assert_eq!(by_id("gpt-6.3-astra[1m]")["name"], "GPT-6.3-Astra [1M]");
         assert_eq!(by_id("gpt-6.3-astra")["aliases"], serde_json::json!([]));
         assert_eq!(by_id("gpt-6.3-astra")["max_context"], 272_000);

@@ -128,7 +128,7 @@ function cardOf(c) {
     statusText: c.status === 'stalled' ? '도구 응답 대기' : c.status === 'waiting' ? '입력 대기' : c.status === 'idle' ? '쉬는 중' : c.status === 'past' ? '지난 세션' : undefined,
     since: c.status === 'running' ? c.first_ms || undefined : c.last_ms || undefined,
     badge: c.owner ? { text: c.owner.short, hue: c.owner.hue == null ? 7 : c.owner.hue, title: `${c.owner.name}${c.owner.email ? ' · ' + c.owner.email : ''} · 키 ${c.owner.tenant}`, self: !!(who && who.user && c.owner.slack && who.user.slackUserId === c.owner.slack) } : undefined,
-    lead: { glyph: c.client === 'Codex' ? 'openai' : 'claude', title: `${c.client} · ${placeLong(c)}` },
+    lead: { glyph: c.kind === 'Codex' ? 'openai' : c.kind === 'Antigravity' ? 'gemini' : 'claude', title: `${c.client} · ${placeLong(c)}` },
     task: c.status === 'running' ? { label: stepText(c) } : undefined,
     agents: subRun ? { total: subRun, running: subRun } : undefined,
     costUsd: c.costEst,

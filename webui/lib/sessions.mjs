@@ -148,7 +148,7 @@ export class SessionIndex {
     }
   }
 
-  contextWindow(model) {
+  contextWindow(model, endpoint) {
     const id = modelKey(model);
     if (!id) return null;
     const base = id.replace(/\[1m\]$/, '');
@@ -168,7 +168,7 @@ export class SessionIndex {
     if (row?.max_context == null && ['grok-4.7-build', 'grok-4.7-build-fast'].includes(served)) {
       row = this.models.get('grok-4.7');
     }
-    const win = row?.max_context;
+    const win = endpoint === 'open_ai' ? row?.codex_context_window ?? row?.max_context : row?.max_context;
     return Number.isSafeInteger(win) && win > 0 ? win : null;
   }
 
@@ -316,7 +316,7 @@ export class SessionIndex {
     const r = rows.findLast(measuredMain);
     if (!r || !modelKey(r.model)) return null;
     const model = r.context_model || r.model;
-    const window = this.contextWindow(model);
+    const window = this.contextWindow(model, r.endpoint);
     if (!window) return null;
     const t = r.tokens;
     const parts = { input: t.input || 0, cacheRead: t.cache_read || 0, cacheWrite: t.cache_creation || 0, output: t.output || 0 };
@@ -354,9 +354,10 @@ export class SessionIndex {
     const aux = rows.length <= 3 && AUX_RE.test(probe) && s.prompts.every(p => AUX_RE.test(p.text));
     const place = (file && file.startsWith(SOMA_ROOT)) || SOMA_CWD.test(cwd || '') || (!file && s.device && this.somaDevices.has(s.device)) ? 'soma-work'
       : file ? 'host' : 'remote';
-    const codex = rows.some(r => r.group === 'codex');
+    const endpoint = (active || main.at(-1))?.endpoint;
     const entry = (t && t.entrypoint) || (rm && rm.entrypoint) || null;
-    const kind = codex ? 'Codex' : !entry || entry === 'cli' ? 'Claude Code' : /sdk/.test(entry) ? 'SDK' : 'Claude Code';
+    const kind = endpoint === 'open_ai' ? 'Codex' : endpoint === 'google' ? 'Antigravity'
+      : /sdk/.test(entry || '') ? 'SDK' : 'Claude Code';
     const client = place === 'soma-work' ? 'soma-work' : /\/soul\//.test(cwd || '') ? 'soma' : kind;
     const accounts = {}; for (const r of rows) if (r.account) accounts[r.account] = (accounts[r.account] || 0) + 1;
     const models = {}; for (const r of rows) if (r.model) models[r.model] = (models[r.model] || 0) + 1;
