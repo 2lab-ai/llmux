@@ -2237,9 +2237,8 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
-                counters_reported: true,
-                input_tokens: 12,
-                output_tokens: 5,
+                input_tokens: Some(12),
+                output_tokens: Some(5),
                 // No cached_tokens key in the payload → unavailable, not zero.
                 cache_read_input_tokens: None,
                 cache_creation_input_tokens: None,
@@ -2286,9 +2285,8 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
-                counters_reported: true,
-                input_tokens: 1_000,
-                output_tokens: 42,
+                input_tokens: Some(1_000),
+                output_tokens: Some(42),
                 cache_read_input_tokens: Some(199_000),
                 cache_creation_input_tokens: None,
                 cache_creation_extended: None,
@@ -2333,9 +2331,8 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
-                counters_reported: true,
-                input_tokens: 191_591,
-                output_tokens: 77,
+                input_tokens: Some(191_591),
+                output_tokens: Some(77),
                 cache_read_input_tokens: Some(100_864),
                 // `cache_write_tokens` was present (0) → explicit Some(0).
                 cache_creation_input_tokens: Some(0),
@@ -2367,7 +2364,7 @@ mod tests {
             }}}),
         ]);
         let usage = converter.usage();
-        assert_eq!(usage.input_tokens, 1_000);
+        assert_eq!(usage.input_tokens, Some(1_000));
         assert_eq!(usage.cache_creation_input_tokens, Some(7_000));
         assert_eq!(usage.cache_creation_extended, Some(4_000));
     }
@@ -2398,9 +2395,8 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
-                counters_reported: true,
-                input_tokens: 1_000,
-                output_tokens: 10,
+                input_tokens: Some(1_000),
+                output_tokens: Some(10),
                 cache_read_input_tokens: Some(4_000),
                 cache_creation_input_tokens: Some(7_000),
                 cache_creation_extended: None,
@@ -2438,9 +2434,8 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
-                counters_reported: true,
-                input_tokens: 0,
-                output_tokens: 3,
+                input_tokens: Some(0),
+                output_tokens: Some(3),
                 cache_read_input_tokens: Some(100),
                 cache_creation_input_tokens: None,
                 cache_creation_extended: None,
@@ -2474,9 +2469,8 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
-                counters_reported: true,
-                input_tokens: 500,
-                output_tokens: 9,
+                input_tokens: Some(500),
+                output_tokens: Some(9),
                 cache_read_input_tokens: Some(0),
                 cache_creation_input_tokens: None,
                 cache_creation_extended: None,
@@ -2876,9 +2870,8 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
-                counters_reported: true,
-                input_tokens: 8,
-                output_tokens: 5,
+                input_tokens: Some(8),
+                output_tokens: Some(5),
                 // The live payload reports input_tokens_details.cached_tokens=0,
                 // so cache-read is an explicit Some(0), not unavailable.
                 cache_read_input_tokens: Some(0),

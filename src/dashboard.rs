@@ -532,16 +532,7 @@ fn activity_price(
             }
         }
         (Some(g), Some(m), tokens) => {
-            let mut quote = crate::pricing::request_price(
-                g,
-                m,
-                class,
-                tokens.unwrap_or(&TokenCounts::default()),
-                sub_usage,
-                prices,
-            );
-            quote.priced &= tokens.is_some() || class.unbilled;
-            quote
+            crate::pricing::request_price(g, m, class, tokens, sub_usage, prices)
         }
         _ => Default::default(),
     }
@@ -1120,6 +1111,8 @@ pub struct DailyPerfDoc {
 /// absent in older docs → no usage rows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageStatDoc {
+    #[serde(default, skip_serializing_if = "crate::tui::MissingCounts::is_empty")]
+    pub missing: crate::tui::MissingCounts,
     pub gran: String,
     pub bucket: u64,
     pub label: String,
@@ -1146,10 +1139,8 @@ pub struct UsageStatDoc {
     pub price_classes: Vec<crate::pricing::ClassShare>,
     #[serde(default)]
     pub cost_usd: f64,
-    /// Whether a price was found for this row's `(group, model)` (config
-    /// override, built-in table, or group fallback). `false` means the `0.0`
-    /// in `cost_usd` is "no rate known", NOT "free" — the renderer shows `—`
-    /// instead of a fabricated `$0` (review R1 MUST-FIX 3).
+    /// A rate and complete measurements are both required. Otherwise
+    /// `cost_usd` holds only the known subtotal, which may be zero.
     #[serde(default = "default_true")]
     pub priced: bool,
 }
@@ -1443,6 +1434,8 @@ pub struct GlobalTotalsDoc {
 /// "unavailable" from an explicit zero.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelUsageDoc {
+    #[serde(default, skip_serializing_if = "crate::tui::MissingCounts::is_empty")]
+    pub missing: crate::tui::MissingCounts,
     pub group: String,
     pub model: String,
     pub requests: u64,
@@ -1486,7 +1479,8 @@ pub struct ModelUsageDoc {
     /// may recompute from the row's tokens as a fallback).
     #[serde(default)]
     pub cost_usd: f64,
-    /// None on older daemons; true includes explicit zero rates.
+    /// None on older daemons. True includes explicit zero rates; false can
+    /// still carry a subtotal from the measurements we have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priced: Option<bool>,
     /// The part of `cost_usd` booked from SUB-USAGES (#278: advisor /
@@ -1821,6 +1815,8 @@ pub enum CompletedDoc {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct TokensDoc {
+    #[serde(default, skip_serializing_if = "crate::tui::MissingCounts::is_empty")]
+    pub missing: crate::tui::MissingCounts,
     pub input: u64,
     pub output: u64,
     /// Cache-read / cache-write splits, when the upstream reported them.
@@ -1849,6 +1845,7 @@ impl From<&TokenCounts> for TokensDoc {
             cache_creation: t.cache_creation,
             cache_creation_extended: t.cache_creation_extended,
             web_search_requests: t.web_search_requests,
+            missing: t.missing,
         }
     }
 }
@@ -1862,6 +1859,7 @@ impl From<&TokensDoc> for TokenCounts {
             cache_creation: t.cache_creation,
             cache_creation_extended: t.cache_creation_extended,
             web_search_requests: t.web_search_requests,
+            missing: t.missing,
         }
     }
 }
@@ -1876,6 +1874,7 @@ impl ModelUsageDoc {
             cache_creation: self.cache_creation,
             cache_creation_extended: self.cache_creation_extended,
             web_search_requests: self.web_search_requests,
+            missing: self.missing,
         }
     }
 }
@@ -1890,6 +1889,7 @@ impl UsageStatDoc {
             cache_creation: Some(self.cache_creation),
             cache_creation_extended: Some(self.cache_creation_extended),
             web_search_requests: Some(self.web_search_requests),
+            missing: self.missing,
         }
     }
 }
@@ -2081,7 +2081,8 @@ fn model_usage_docs(
             price_classes,
             last_used_ms: epoch_ms(m.last_used),
             in_flight: 0,
-            priced: Some(cost_usd.is_some()),
+            missing: m.missing,
+            priced: Some(cost_usd.is_some() && m.missing.is_empty()),
             cost_usd: cost_usd.unwrap_or_default(),
             accounts: m
                 .accounts
@@ -2160,6 +2161,7 @@ fn model_usage_docs(
             // No completed request yet → no accumulated tokens to price.
             // The per-request cost lands on the row once the request finishes.
             cost_usd: 0.0,
+            missing: Default::default(),
             priced: Some(true),
             sub_cost_usd: 0.0,
         });
@@ -2471,7 +2473,7 @@ pub(crate) fn dashboard_doc(
                 &meta.pricing_overrides,
             );
             UsageStatDoc {
-                priced: cost.is_some(),
+                priced: cost.is_some() && r.missing.is_empty(),
                 cost_usd: cost.unwrap_or(0.0),
                 price_classes,
                 ..r.clone()
@@ -2962,6 +2964,7 @@ mod tests {
                 status: 200,
                 duration: Duration::from_millis(1_400),
                 tokens: Some(TokenCounts {
+                    missing: Default::default(),
                     input: 700,
                     output: 300,
                     cache_read: Some(120),
@@ -3648,6 +3651,7 @@ mod tests {
                     status: 200,
                     duration: Duration::from_millis(900),
                     tokens: Some(TokenCounts {
+                        missing: Default::default(),
                         input: 1_000_000,
                         output: 0,
                         cache_read: None,
@@ -4129,6 +4133,7 @@ mod tests {
         // Round-trip preserves the split; absent counters are omitted on the
         // wire (never serialized as null/0).
         let json = serde_json::to_string(&TokensDoc {
+            missing: Default::default(),
             input: 1,
             output: 2,
             cache_read: Some(3),
@@ -4310,6 +4315,7 @@ mod tests {
         // gpt-5.5 Fast rates {12.5, 75.0, 1.25} per 1e6 (2.5x Standard):
         // 0.00875 + 0.0225 + 0.00015 = 0.0314.
         let tokens = TokenCounts {
+            missing: Default::default(),
             input: 700,
             output: 300,
             cache_read: Some(120),
@@ -4351,6 +4357,7 @@ mod tests {
     fn per_request_costs_sum_to_the_model_rows_with_an_advisor() {
         let hub = seeded_hub();
         let executor = TokenCounts {
+            missing: Default::default(),
             input: 1_760,
             output: 531,
             cache_read: Some(412),
@@ -4361,6 +4368,7 @@ mod tests {
         let advisor = crate::tui::SubUsage {
             model: Some("claude-fable-5-1".into()),
             tokens: TokenCounts {
+                missing: Default::default(),
                 input: 823,
                 output: 1_612,
                 cache_read: Some(0),
@@ -5411,6 +5419,7 @@ mod tests {
             status: 200,
             duration: Duration::from_millis(10),
             tokens: Some(TokenCounts {
+                missing: Default::default(),
                 input: 10,
                 output: 5,
                 cache_read: None,
@@ -5487,6 +5496,80 @@ mod tests {
                 .collect::<Vec<_>>();
             rows.sort();
             assert_eq!(rows, [(1, Some(true)), (2, Some(false)), (3, Some(true))]);
+        }
+    }
+
+    #[test]
+    fn one_sided_quotes_keep_their_subtotals_and_gaps_across_hydration() {
+        let path = hydrate_tmp("partial-counters");
+        let writer = DashboardHub::default();
+        writer.arm_persistence(Some(path.clone()));
+        let event = |id, input, output| {
+            let mut e = finished_for(id, "a");
+            if let ActivityEvent::RequestFinished { model, tokens, .. } = &mut e {
+                *model = Some("claude-opus-5-5".into());
+                *tokens = Some(TokenCounts::measured(input, output));
+            }
+            e
+        };
+        writer.apply_event(event(1, Some(1_000_000), None), now());
+        writer.apply_event(event(2, None, Some(50_000)), now());
+        let stored = std::fs::read_to_string(&path).unwrap();
+        let records: Vec<serde_json::Value> = stored
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        for (r, side, usd) in [(&records[0], "output", 4.0), (&records[1], "input", 1.0)] {
+            assert_eq!(r["tokens"]["missing"][side], true);
+            assert_eq!(r["cost_usd"], usd);
+            assert_eq!(r["priced"], false);
+        }
+        let reader = DashboardHub::default();
+        reader.apply_event(event(3, Some(0), Some(0)), now());
+        reader.hydrate_persisted(Some(&path), u64::MAX);
+        writer.apply_event(event(3, Some(0), Some(0)), now());
+        let _ = std::fs::remove_file(path);
+        for h in [&writer, &reader] {
+            let doc = seeded_free_doc(h);
+            let mut rows: Vec<_> = doc
+                .activity
+                .completed
+                .iter()
+                .filter_map(|r| match r {
+                    CompletedDoc::Request {
+                        id,
+                        tokens: Some(t),
+                        cost_usd,
+                        priced,
+                        ..
+                    } => Some((*id, t.missing.input, t.missing.output, *cost_usd, *priced)),
+                    _ => None,
+                })
+                .collect();
+            rows.sort_by_key(|r| r.0);
+            assert_eq!(
+                rows,
+                [
+                    (1, false, true, 4.0, Some(false)),
+                    (2, true, false, 1.0, Some(false)),
+                    (3, false, false, 0.0, Some(true))
+                ]
+            );
+            let model = &doc.model_usage[0];
+            assert_eq!(
+                (model.requests, model.priced, model.cost_usd),
+                (3, Some(false), 5.0)
+            );
+            assert!(model.missing.input && model.missing.output);
+            assert_eq!(doc.usage_stats.len(), 3);
+            for bucket in &doc.usage_stats {
+                assert_eq!(
+                    (bucket.requests, bucket.priced, bucket.cost_usd),
+                    (3, false, 5.0)
+                );
+                assert_eq!(bucket.missing, model.missing);
+            }
         }
     }
 

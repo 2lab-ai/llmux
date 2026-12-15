@@ -271,6 +271,7 @@ impl ModelUsage {
     /// as the sum of its rows).
     pub fn token_counts(&self) -> TokenCounts {
         TokenCounts {
+            missing: Default::default(),
             input: self.tokens_in,
             output: self.tokens_out,
             cache_read: Some(self.cache_read),
@@ -740,6 +741,7 @@ impl UsageDb {
             // price classes of one (group, model) fold into one cell.
             if let (Some(group), Some(model)) = (row.group.clone(), row.model.clone()) {
                 let tokens = TokenCounts {
+                    missing: Default::default(),
                     input: row.tokens_in,
                     output: row.tokens_out,
                     cache_read: Some(row.cache_read),
@@ -1717,6 +1719,7 @@ mod tests {
             status: 200,
             duration: std::time::Duration::from_millis(5),
             tokens: Some(TokenCounts {
+                missing: Default::default(),
                 input: 100,
                 output: 50,
                 cache_read: Some(10),
@@ -1743,6 +1746,7 @@ mod tests {
                 crate::tui::SubUsage {
                     model: Some("claude-fable-5-1".into()),
                     tokens: TokenCounts {
+                        missing: Default::default(),
                         input: 823,
                         output: 1612,
                         cache_read: Some(0),
@@ -1755,6 +1759,7 @@ mod tests {
                 crate::tui::SubUsage {
                     model: None,
                     tokens: TokenCounts {
+                        missing: Default::default(),
                         input: 1000,
                         output: 100,
                         cache_read: None,
@@ -2018,6 +2023,7 @@ mod tests {
         } = &mut event
         {
             *tokens = Some(TokenCounts {
+                missing: Default::default(),
                 input: 100,
                 output: 50,
                 cache_read: Some(10),
@@ -2401,6 +2407,7 @@ mod tests {
             "codex",
             "gpt-6.1-terra",
             &TokenCounts {
+                missing: Default::default(),
                 input: 300_000,
                 output: 1_000,
                 cache_read: Some(0),

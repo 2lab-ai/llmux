@@ -19,6 +19,21 @@ function loadCore() {
   return ctx.X;
 }
 
+test('activity and chat distinguish partial subtotals, missing counts and a free request', () => {
+  const X = loadCore();
+  for (const [priced, cost_usd, tokens, out, cost] of [
+    [false, 0.5, { input: 120, output: 0, missing: { output: true } }, '—', '$0.500+?'],
+    [false, 0, null, '—', '—'],
+    [true, 0, { input: 0, output: 0 }, '0', '$0.000'],
+    [true, 0, null, '—', '$0.000'],
+  ]) {
+    const r = { kind: 'request', id: 1, status: 200, at_ms: 1234, tokens, cost_usd, priced };
+    const doc = { totals: {}, activity: { in_flight: [], completed: [r] } };
+    assert.ok(X.metric(r).endsWith(`${out} out · ${cost}</span>`), X.metric(r));
+    assert.ok(X.renderActivities(doc, {}).endsWith(`>${cost}</span></div>`));
+  }
+});
+
 // Every cause id the daemon can emit: the snake_case of each `label()` arm in
 // src/auth_cause.rs (the Rust test pins id == label with `_` for spaces).
 function daemonCauseIds() {

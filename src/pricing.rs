@@ -315,6 +315,20 @@ impl PriceClass {
         unbilled: true,
     };
 
+    /// Missing counters do not affect the price of a documented unbilled refusal.
+    pub(crate) fn missing_counts(self, tokens: Option<&TokenCounts>) -> crate::tui::MissingCounts {
+        if self.unbilled {
+            return Default::default();
+        }
+        tokens.map_or(
+            crate::tui::MissingCounts {
+                input: true,
+                output: true,
+            },
+            |t| t.missing,
+        )
+    }
+
     /// Whether this is the standard class.
     pub fn is_standard(&self) -> bool {
         *self == Self::STANDARD
@@ -1368,11 +1382,11 @@ pub fn request_cost_usd(
     sub_usage: &[crate::tui::SubUsage],
     overrides: &HashMap<String, ModelPrice>,
 ) -> f64 {
-    request_price(group, model, class, tokens, sub_usage, overrides).usd
+    request_price(group, model, class, Some(tokens), sub_usage, overrides).usd
 }
 
 /// Preserve a known subtotal for aggregation, but do not present that subtotal
-/// as the total price if any component has no rate.
+/// as the total price if any measurement or rate is missing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct RequestPrice {
     pub usd: f64,
@@ -1383,14 +1397,20 @@ pub(crate) fn request_price(
     group: &str,
     model: &str,
     class: PriceClass,
-    tokens: &TokenCounts,
+    tokens: Option<&TokenCounts>,
     sub_usage: &[crate::tui::SubUsage],
     overrides: &HashMap<String, ModelPrice>,
 ) -> RequestPrice {
-    let base = class_cost(group, model, class, tokens, overrides);
+    let base = class_cost(
+        group,
+        model,
+        class,
+        tokens.unwrap_or(&TokenCounts::default()),
+        overrides,
+    );
     let mut quote = RequestPrice {
         usd: base.unwrap_or_default(),
-        priced: base.is_some(),
+        priced: base.is_some() && class.missing_counts(tokens).is_empty(),
     };
     for sub in sub_usage {
         let charge = class_cost(
@@ -1401,7 +1421,7 @@ pub(crate) fn request_price(
             overrides,
         );
         quote.usd += charge.unwrap_or_default();
-        quote.priced &= charge.is_some();
+        quote.priced &= charge.is_some() && sub.tokens.missing.is_empty();
     }
     quote
 }
@@ -2143,6 +2163,7 @@ mod tests {
 
     fn tc(input: u64, output: u64, cr: Option<u64>, cc: Option<u64>) -> TokenCounts {
         TokenCounts {
+            missing: Default::default(),
             input,
             output,
             cache_read: cr,
@@ -3290,6 +3311,7 @@ mod tests {
         ] {
             for extended in [None, Some(0)] {
                 let t = TokenCounts {
+                    missing: Default::default(),
                     input: 123_457,
                     output: 9_876,
                     cache_read: Some(55_555),
@@ -3607,6 +3629,7 @@ mod tests {
         );
         // Haiku 5.5: 5x every rate, 5m and 1h writes included.
         let haiku = TokenCounts {
+            missing: Default::default(),
             input: 50_000,
             output: 1_000,
             cache_read: Some(40_000),
@@ -4118,7 +4141,8 @@ mod tests {
         }
         let usage = observer.finish();
         assert_eq!(
-            usage.input_tokens, 120_000,
+            usage.input_tokens,
+            Some(120_000),
             "the top level sums the executor"
         );
         let mut event = crate::tui::ActivityEvent::RequestFinished {
@@ -4131,8 +4155,8 @@ mod tests {
             status: 200,
             duration: std::time::Duration::from_millis(1),
             tokens: Some(TokenCounts {
-                input: usage.input_tokens,
-                output: usage.output_tokens,
+                input: usage.input_tokens.unwrap(),
+                output: usage.output_tokens.unwrap(),
                 ..Default::default()
             }),
             group: Some("claude".into()),
@@ -4333,7 +4357,7 @@ mod tests {
             "claude",
             "claude-opus-4-8-20260415",
             &TokenCounts {
-                input: usage.input_tokens,
+                input: usage.input_tokens.unwrap(),
                 ..Default::default()
             },
             usage.served_fast.unwrap_or(false),

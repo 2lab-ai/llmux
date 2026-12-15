@@ -1824,10 +1824,10 @@ impl GeminiSseConverter {
 
     fn usage_json(&self) -> Value {
         json!({
-            "input_tokens": self.usage.input_tokens,
+            "input_tokens": self.usage.input_tokens.unwrap_or(0),
             "cache_read_input_tokens": self.usage.cache_read_input_tokens.unwrap_or(0),
             "cache_creation_input_tokens": self.usage.cache_creation_input_tokens.unwrap_or(0),
-            "output_tokens": self.usage.output_tokens,
+            "output_tokens": self.usage.output_tokens.unwrap_or(0),
         })
     }
 
@@ -1986,9 +1986,11 @@ impl SseTransform for GeminiSseConverter {
         // the bare shape too.
         let response = value.get("response").unwrap_or(&value);
         self.ensure_started(&mut out, response);
-        if let Some(usage) = response.get("usageMetadata") {
+        if let Some(usage) = response
+            .get("usageMetadata")
+            .filter(|u| self.usage.update_gemini(u))
+        {
             self.raw_usage = Some(usage.clone());
-            self.usage.update_gemini(usage);
         }
         if let Some(reason) = response
             .get("promptFeedback")
@@ -3148,9 +3150,8 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
-                counters_reported: true,
-                input_tokens: 60,
-                output_tokens: 12,
+                input_tokens: Some(60),
+                output_tokens: Some(12),
                 cache_read_input_tokens: Some(40),
                 cache_creation_input_tokens: None,
                 cache_creation_extended: None,
@@ -3228,7 +3229,7 @@ mod tests {
             )],
         );
         assert_eq!(plain.usage().cache_read_input_tokens, Some(0));
-        assert_eq!(plain.usage().input_tokens, 9);
+        assert_eq!(plain.usage().input_tokens, Some(9));
     }
 
     #[test]

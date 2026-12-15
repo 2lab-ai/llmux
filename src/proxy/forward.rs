@@ -5561,15 +5561,8 @@ fn usage_from_json_body(body: &[u8]) -> sse::StreamUsage {
             .into_iter()
             .unzip();
     sse::StreamUsage {
-        counters_reported: sse::has_token_counts(usage),
-        input_tokens: usage
-            .get("input_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-        output_tokens: usage
-            .get("output_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
+        input_tokens: usage["input_tokens"].as_u64(),
+        output_tokens: usage["output_tokens"].as_u64(),
         // Cache counters present only when the upstream reported them (req8/9).
         cache_read_input_tokens: usage
             .get("cache_read_input_tokens")
@@ -5592,10 +5585,7 @@ fn usage_from_json_body(body: &[u8]) -> sse::StreamUsage {
             value
                 .pointer("/stop_details/category")
                 .and_then(serde_json::Value::as_str),
-            usage
-                .get("output_tokens")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
+            usage["output_tokens"].as_u64(),
             false,
         ),
         // Claude fast mode and US-only inference, as served.
@@ -5625,7 +5615,8 @@ fn served_class(unbilled_refusal: bool, us_inference: bool) -> crate::pricing::P
 /// Map observed stream usage into the activity-event token counts, carrying the
 /// optional cache counters through to the model-usage rows.
 fn reported_tokens(usage: &sse::StreamUsage) -> Option<TokenCounts> {
-    (usage.counters_reported
+    (usage.input_tokens.is_some()
+        || usage.output_tokens.is_some()
         || usage.cache_read_input_tokens.is_some()
         || usage.cache_creation_input_tokens.is_some()
         || usage.web_search_requests.is_some()
@@ -5635,12 +5626,11 @@ fn reported_tokens(usage: &sse::StreamUsage) -> Option<TokenCounts> {
 
 fn token_counts(usage: &sse::StreamUsage) -> TokenCounts {
     TokenCounts {
-        input: usage.input_tokens,
-        output: usage.output_tokens,
         cache_read: usage.cache_read_input_tokens,
         cache_creation: usage.cache_creation_input_tokens,
         cache_creation_extended: usage.cache_creation_extended,
         web_search_requests: usage.web_search_requests,
+        ..TokenCounts::measured(usage.input_tokens, usage.output_tokens)
     }
 }
 
@@ -5669,7 +5659,7 @@ mod tests {
         for category in [r#""cyber""#, "null"] {
             let usage = usage_from_json_body(body(category, 0).as_bytes());
             assert!(usage.unbilled_refusal, "{category}");
-            assert_eq!(usage.input_tokens, 412);
+            assert_eq!(usage.input_tokens, Some(412));
         }
         for category in crate::proxy::sse::BILLED_REFUSAL_CATEGORIES {
             let usage = usage_from_json_body(body(&format!("\"{category}\""), 0).as_bytes());
@@ -5739,6 +5729,7 @@ mod tests {
         assert_eq!(
             token_counts(&usage),
             TokenCounts {
+                missing: Default::default(),
                 input: 1760,
                 output: 531,
                 cache_read: Some(412),
@@ -5752,6 +5743,7 @@ mod tests {
             vec![crate::tui::SubUsage {
                 model: Some("claude-fable-5-1".into()),
                 tokens: TokenCounts {
+                    missing: Default::default(),
                     input: 823,
                     output: 1612,
                     cache_read: Some(0),
@@ -5790,7 +5782,10 @@ mod tests {
         };
         let unbilled = usage_from_json_body(body("cyber").as_bytes());
         assert_eq!(unbilled.served_model.as_deref(), Some("claude-opus-4-8"));
-        assert_eq!((unbilled.input_tokens, unbilled.output_tokens), (412, 264));
+        assert_eq!(
+            (unbilled.input_tokens, unbilled.output_tokens),
+            (Some(412), Some(264))
+        );
         assert!(unbilled.sub_usage.is_empty(), "{:?}", unbilled.sub_usage);
         let billed = usage_from_json_body(body("bio").as_bytes());
         assert_eq!(billed.served_model.as_deref(), Some("claude-opus-4-8"));
@@ -5799,6 +5794,7 @@ mod tests {
             vec![crate::tui::SubUsage {
                 model: Some("claude-fable-5".into()),
                 tokens: TokenCounts {
+                    missing: Default::default(),
                     input: 535,
                     output: 0,
                     cache_read: None,

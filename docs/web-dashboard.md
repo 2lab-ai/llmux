@@ -103,11 +103,14 @@ itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) 
   server after that request leaves the live list therefore shows the same quote. A dashboard
   update replaces a quote only for the same tenant, request ID and exact finish millisecond
   (`at_ms` on the dashboard, `ts_ms` in history). IDs reused after restart count separately.
-  An explicit missing rate (`priced: false`, zero and no sub-inferences) removes a stale quote
+  A missing rate on a fully measured request (`priced: false`, zero and no sub-inferences) removes a stale quote
   and restores the estimate. Session detail refreshes when the quote becomes complete or a
   newly learned rate changes the session estimate.
 - A response with no reported token counts has no measured main charge. Its quote stays
-  incomplete, unlike a provider reporting zero tokens or a local pre-routing rejection.
+  incomplete, unlike a provider reporting both zero counters or a local pre-routing rejection.
+  If only one side was reported, `tokens.missing.input` or `tokens.missing.output` marks
+  the gap. Keep the measured side and its subtotal, even when it costs zero. Activity and
+  chat show `+?` on positive subtotals and `—` instead of an unknown price.
 - `priced: false` means the price is incomplete. The session and hour keep the known `cost_usd`
   subtotal, marked **일부 비용 미포함**
   (some costs excluded). The daemon does not identify which sub-inferences it priced, so the
@@ -127,9 +130,11 @@ itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) 
   each class on the `price_classes` parts the daemon prices separately, and the standard rates on the
   rest of each row. A class with no solved rate falls back to the model's standard rates, which
   understates it; an unbilled refusal costs nothing (2026-11-12, #278, #283).
-- Context fill uses the latest successful main response with nonzero usage (`user`, `sdk` or
+- Context fill uses the latest successful main response with complete, nonzero usage (`user`, `sdk` or
   `other`, including tool continuations). Failed or aborted calls, subagents, recaps and compactions
-  do not replace it. Fresh input + cache reads + cache writes + output count once; extended writes
+  do not replace it. A partial measurement still counts toward session totals but cannot
+  replace a complete context reading. Legacy rows without a gap marker remain readable.
+  Fresh input + cache reads + cache writes + output count once; extended writes
   are a subset. Unlike session totals, this excludes earlier turns and sub-inferences.
   The denominator is the selected `/llmux/models` row, not an auto-compaction threshold.
   While the first main request is running, its protocol supplies the client label and icon,

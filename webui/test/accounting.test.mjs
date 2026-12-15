@@ -15,6 +15,31 @@ const rates = { in: 4e-6, out: 20e-6, cr: 0.2e-6, cc: 5e-6, ce: 8e-6, ws: 0.01 }
 const hour = ix => ix.hourly.get('k').get(0);
 const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-10, `${a} != ${b}`);
 
+test('a partial main turn keeps its measured cost, not a made-up context or a new rate', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'llmux-partial-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'activity.jsonl');
+  const rows = [
+    { ...row, id: 1, priced: true, cost_usd: 4, tokens: { input: 1000000, output: 0 } },
+    { ...row, id: 2, at_ms: 2000, priced: false, cost_usd: 0.1, tokens: { input: 0, output: 5000, missing: { input: true } } },
+    { ...row, id: 3, at_ms: 3000, priced: false, cost_usd: 0, tokens: { input: 8000, output: 0, missing: { output: true } } },
+  ];
+  await writeFile(file, rows.map(r => JSON.stringify({ ...r, kind: 'user', ts_ms: r.at_ms })).join('\n'));
+  for (const replay of [false, true]) {
+    const ix = new SessionIndex();
+    ix.setModels([{ id: model, max_context: 1000000 }]);
+    ix.rates.set(model, rates);
+    if (replay) await ix.loadHistory(file);
+    else for (const r of rows) ix.addRow(r);
+    const c = ix.card(ix.get('session'));
+    assert.equal(c.context.used, 1000000);
+    assert.equal(c.tokens_in + c.tokens_out, 1013000);
+    assert.equal(c.costIncomplete, true);
+    close(c.costEst, 4.1);
+    close(ix.bucketCost(hour(ix)), 4.1);
+  }
+});
+
 test('mixed hour prices only historical counters, including their own sub-usage classes', () => {
   const ix = new SessionIndex();
   const sub_usage = [{ tokens: { input: 2000 }, price_class: { fast: true } }];

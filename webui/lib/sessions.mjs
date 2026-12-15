@@ -43,7 +43,7 @@ export const AUX_RE = /SAFETY REVIEWER|Summarize this AI assistant response|<ses
 const MAIN_KINDS = new Set(['user', 'sdk', 'other']); // includes tool-result continuations
 const modelKey = id => typeof id === 'string' ? id.trim().toLowerCase() : '';
 const measuredMain = r => {
-  if (!MAIN_KINDS.has(r.msg_kind) || !(r.status >= 200 && r.status < 300) || r.aborted || r.price_class?.unbilled || !r.tokens) return false;
+  if (!MAIN_KINDS.has(r.msg_kind) || !(r.status >= 200 && r.status < 300) || r.aborted || r.price_class?.unbilled || !r.tokens || r.tokens.missing?.input || r.tokens.missing?.output) return false;
   const t = r.tokens;
   const counts = [t.input, t.cache_read, t.cache_creation, t.output];
   return counts.every(n => n == null || (Number.isSafeInteger(n) && n >= 0)) && counts.some(n => n > 0);
@@ -640,7 +640,7 @@ function joinMetrics(entries, rows) {
     }
     if (best) {
       used.add(best.id + ':' + best.at_ms);
-      const ref = { id: best.id, at_ms: best.at_ms, account: best.account, duration_ms: best.duration_ms, ttfb_ms: best.ttfb_ms, tokens: best.tokens, cost_usd: best.cost_usd, status: best.status, model: best.model };
+      const ref = { id: best.id, at_ms: best.at_ms, account: best.account, duration_ms: best.duration_ms, ttfb_ms: best.ttfb_ms, tokens: best.tokens, cost_usd: best.cost_usd, priced: best.priced, status: best.status, model: best.model };
       e.req = ref; lastReq = { rid: e.requestId, ref };
     }
   }

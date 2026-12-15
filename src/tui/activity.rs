@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::event::{ActivityEvent, SubUsage, TokenCounts};
+use super::event::{ActivityEvent, MissingCounts, SubUsage, TokenCounts};
 
 /// Completed-entry ring capacity (matches teamclaude's 200-line log).
 pub(crate) const LOG_CAPACITY: usize = 200;
@@ -279,6 +279,7 @@ const USAGE_DAILY_RETAIN_DAYS: u64 = 180;
 /// per-model row semantics.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UsageCell {
+    pub missing: MissingCounts,
     pub requests: u64,
     pub input: u64,
     pub output: u64,
@@ -303,6 +304,7 @@ impl UsageCell {
         tokens: Option<TokenCounts>,
         class: crate::pricing::PriceClass,
     ) {
+        self.missing = self.missing.union(class.missing_counts(tokens.as_ref()));
         if request {
             self.requests = self.requests.saturating_add(1);
         }
@@ -325,6 +327,7 @@ impl UsageCell {
 
     /// Merge another cell (history-behind hydration).
     fn merge(&mut self, other: &UsageCell) {
+        self.missing = self.missing.union(other.missing);
         self.requests = self.requests.saturating_add(other.requests);
         self.input = self.input.saturating_add(other.input);
         self.output = self.output.saturating_add(other.output);
@@ -488,6 +491,7 @@ impl PerfCell {
 /// optional — `None` until an upstream reports the field (req8/9).
 #[derive(Debug, Default, Clone)]
 struct ModelStats {
+    missing: MissingCounts,
     requests: u64,
     ok: u64,
     errors: u64,
@@ -522,6 +526,7 @@ impl ModelStats {
     /// hydration): every counter sums; `last_used` keeps the later of the two
     /// (history is older, so a live row's timestamp survives the merge).
     fn absorb(&mut self, other: ModelStats) {
+        self.missing = self.missing.union(other.missing);
         self.requests = self.requests.saturating_add(other.requests);
         self.ok = self.ok.saturating_add(other.ok);
         self.errors = self.errors.saturating_add(other.errors);
@@ -529,7 +534,7 @@ impl ModelStats {
         self.tokens_out = self.tokens_out.saturating_add(other.tokens_out);
         self.cache_read = crate::proxy::sse::add_opt(self.cache_read, other.cache_read);
         self.cache_creation = crate::proxy::sse::add_opt(self.cache_creation, other.cache_creation);
-        self.sub_tokens = add_tokens(self.sub_tokens, other.sub_tokens);
+        self.sub_tokens = self.sub_tokens.saturating_add(other.sub_tokens);
         self.cache_creation_extended =
             crate::proxy::sse::add_opt(self.cache_creation_extended, other.cache_creation_extended);
         self.web_search_requests =
@@ -554,29 +559,11 @@ impl ModelStats {
     }
 }
 
-/// Saturating sum of two token counts (optional cache counters present iff
-/// either side reported one).
-fn add_tokens(a: TokenCounts, b: TokenCounts) -> TokenCounts {
-    TokenCounts {
-        input: a.input.saturating_add(b.input),
-        output: a.output.saturating_add(b.output),
-        cache_read: crate::proxy::sse::add_opt(a.cache_read, b.cache_read),
-        cache_creation: crate::proxy::sse::add_opt(a.cache_creation, b.cache_creation),
-        cache_creation_extended: crate::proxy::sse::add_opt(
-            a.cache_creation_extended,
-            b.cache_creation_extended,
-        ),
-        web_search_requests: crate::proxy::sse::add_opt(
-            a.web_search_requests,
-            b.web_search_requests,
-        ),
-    }
-}
-
 /// A finished aggregated model row (snapshot of [`ModelStats`]). Timestamps are
 /// kept as `SystemTime`; the document builder converts to epoch ms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ModelUsage {
+    pub missing: MissingCounts,
     pub group: String,
     pub model: String,
     pub requests: u64,
@@ -611,6 +598,7 @@ impl ModelUsage {
             cache_creation: self.cache_creation,
             cache_creation_extended: self.cache_creation_extended,
             web_search_requests: self.web_search_requests,
+            missing: self.missing,
         }
     }
 }
@@ -1387,6 +1375,7 @@ impl UsageCell {
             cache_creation: Some(self.cache_creation),
             cache_creation_extended: Some(self.cache_creation_extended),
             web_search_requests: Some(self.web_search_requests),
+            missing: self.missing,
         }
     }
 }
@@ -1861,6 +1850,7 @@ impl ActivityLog {
                 cache_creation_extended: c.cache_creation_extended,
                 web_search_requests: c.web_search_requests,
                 price_classes: c.classes.shares(),
+                missing: c.missing,
                 // Priced at doc-build time (the log holds no pricing config);
                 // conservative `false` here so a row that ever bypasses the
                 // doc build renders `—`, never a fabricated $0.
@@ -1960,6 +1950,7 @@ impl ActivityLog {
             .models
             .entry((group.to_string(), normalize_model(model)))
             .or_default();
+        entry.missing = entry.missing.union(class.missing_counts(tokens.as_ref()));
         if let Some(status) = request {
             entry.requests += 1;
             if status < 400 {
@@ -1979,7 +1970,7 @@ impl ActivityLog {
                 crate::proxy::sse::add_opt(entry.cache_creation, t.cache_creation);
             entry.classes.add(class, &t);
             if request.is_none() {
-                entry.sub_tokens = add_tokens(entry.sub_tokens, t);
+                entry.sub_tokens = entry.sub_tokens.saturating_add(t);
                 entry.sub_classes.add(class, &t);
             }
             entry.cache_creation_extended = crate::proxy::sse::add_opt(
@@ -2158,6 +2149,7 @@ impl ActivityLog {
                     cache_read: stats.cache_read,
                     cache_creation: stats.cache_creation,
                     sub_tokens: stats.sub_tokens,
+                    missing: stats.missing,
                     cache_creation_extended: stats.cache_creation_extended,
                     web_search_requests: stats.web_search_requests,
                     classes: stats.classes.clone(),
@@ -2592,6 +2584,7 @@ mod tests {
                 status: 200,
                 duration: Duration::from_millis(100),
                 tokens: Some(TokenCounts {
+                    missing: Default::default(),
                     input: tok_in,
                     output: 10,
                     cache_read: None,
@@ -3200,6 +3193,7 @@ mod tests {
 
     fn tokens(input: u64, output: u64, cache_read: Option<u64>) -> Option<TokenCounts> {
         Some(TokenCounts {
+            missing: Default::default(),
             input,
             output,
             cache_read,
@@ -3612,6 +3606,7 @@ mod tests {
             None,
             200,
             Some(TokenCounts {
+                missing: Default::default(),
                 input: 0,
                 output: 1_000_000,
                 cache_read: None,
@@ -3698,6 +3693,7 @@ mod tests {
             None,
             200,
             Some(TokenCounts {
+                missing: Default::default(),
                 input: 100,
                 output: 50,
                 cache_read: Some(10),
@@ -3720,6 +3716,7 @@ mod tests {
                 SubUsage {
                     model: Some("claude-fable-5-1".into()),
                     tokens: TokenCounts {
+                        missing: Default::default(),
                         input: 823,
                         output: 1612,
                         cache_read: Some(0),
@@ -3732,6 +3729,7 @@ mod tests {
                 SubUsage {
                     model: None,
                     tokens: TokenCounts {
+                        missing: Default::default(),
                         input: 1000,
                         output: 100,
                         cache_read: None,
@@ -4365,6 +4363,7 @@ mod tests {
             status,
             duration: Duration::from_millis(1_234),
             tokens: Some(TokenCounts {
+                missing: Default::default(),
                 input,
                 output,
                 cache_read,
@@ -4818,6 +4817,7 @@ mod tests {
                 status,
                 duration: Duration::from_millis(duration_ms),
                 tokens: Some(TokenCounts {
+                    missing: Default::default(),
                     input: 10,
                     output,
                     cache_read: None,
@@ -4921,6 +4921,7 @@ mod tests {
             status: 200,
             duration: Duration::from_millis(1_000),
             tokens: Some(TokenCounts {
+                missing: Default::default(),
                 input: 1,
                 output: 10,
                 cache_read: None,

@@ -959,11 +959,11 @@ impl ResponsesSseConverter {
                 "type": "message_delta",
                 "delta": delta,
                 "usage": {
-                    "input_tokens": self.usage.input_tokens,
+                    "input_tokens": self.usage.input_tokens.unwrap_or(0),
                     "cache_read_input_tokens": self.usage.cache_read_input_tokens.unwrap_or(0),
                     "cache_creation_input_tokens":
                         self.usage.cache_creation_input_tokens.unwrap_or(0),
-                    "output_tokens": self.usage.output_tokens,
+                    "output_tokens": self.usage.output_tokens.unwrap_or(0),
                 },
             }),
         );
@@ -1111,11 +1111,11 @@ impl ResponsesSseConverter {
             "stop_reason": self.stop_reason.as_deref().unwrap_or("end_turn"),
             "stop_sequence": null,
             "usage": {
-                "input_tokens": self.usage.input_tokens,
+                "input_tokens": self.usage.input_tokens.unwrap_or(0),
                 "cache_read_input_tokens": self.usage.cache_read_input_tokens.unwrap_or(0),
                 "cache_creation_input_tokens":
                     self.usage.cache_creation_input_tokens.unwrap_or(0),
-                "output_tokens": self.usage.output_tokens,
+                "output_tokens": self.usage.output_tokens.unwrap_or(0),
             },
         });
         if let Some(results) = safeguard_results {
@@ -1784,9 +1784,8 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
-                counters_reported: true,
-                input_tokens: 56,
-                output_tokens: 302,
+                input_tokens: Some(56),
+                output_tokens: Some(302),
                 cache_read_input_tokens: Some(64),
                 cache_creation_input_tokens: None,
                 cache_creation_extended: None,
@@ -1814,9 +1813,8 @@ mod tests {
         // Same for a `response.completed` that fails our own tool-argument
         // check. The native passthrough already books these (sse.rs).
         let fixture = StreamUsage {
-            counters_reported: true,
-            input_tokens: 56,
-            output_tokens: 302,
+            input_tokens: Some(56),
+            output_tokens: Some(302),
             cache_read_input_tokens: Some(64),
             cache_creation_input_tokens: None,
             cache_creation_extended: None,

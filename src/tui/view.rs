@@ -1284,6 +1284,7 @@ mod tests {
                 assert_eq!(
                     *tokens,
                     Some(TokenCounts {
+                        missing: Default::default(),
                         input: 70,
                         output: 30,
                         cache_read: Some(12),

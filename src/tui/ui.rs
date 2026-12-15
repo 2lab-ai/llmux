@@ -1399,11 +1399,7 @@ fn draw_usage_overlay(
     }
 
     // Period totals for the title: every bucket of the selected granularity,
-    // all four token classes (same reasoning as `model_total`). Rows without
-    // a USABLE cost (unpriced — or an invalid amount from a pathological
-    // pricing override, review R2) contribute nothing to the sum and QUALIFY
-    // it, so a total can never read as "all traffic priced" while it
-    // silently dropped (or was reduced by) a component.
+    // all four token classes. Qualify the sum even when part of a row is known.
     let total_cost: f64 = buckets
         .iter()
         .flat_map(|(_, _, g)| g.iter())
@@ -1412,7 +1408,7 @@ fn draw_usage_overlay(
     let any_unpriced = buckets
         .iter()
         .flat_map(|(_, _, g)| g.iter())
-        .any(|r| usage_cost_valid(r).is_none());
+        .any(|r| !r.priced || usage_cost_valid(r).is_none());
     let total_tokens: u64 = buckets
         .iter()
         .flat_map(|(_, _, g)| g.iter())
@@ -1469,10 +1465,7 @@ fn draw_usage_overlay(
         // ONE accumulator pass per bucket (review CR): six parallel `.sum()`
         // sweeps were six lines nothing forced to stay in step with the
         // columns rendered below them.
-        // A row without a USABLE cost (unpriced, or an invalid amount) adds
-        // nothing to the bucket total and flips the `+?` qualifier — a
-        // negative component must not silently reduce a total that then
-        // reads as fully priced (review R2 MUST-FIX).
+        // A valid subtotal contributes to the sum but still requires `+?`.
         let (requests, tokens_in, tokens_out, cache_read, cache_creation, cost, bucket_unpriced) =
             group.iter().fold(
                 (0u64, 0u64, 0u64, 0u64, 0u64, 0f64, false),
@@ -1485,7 +1478,7 @@ fn draw_usage_overlay(
                         cr.saturating_add(r.cache_read),
                         cc.saturating_add(r.cache_creation),
                         cost + valid.unwrap_or(0.0),
-                        unpriced || valid.is_none(),
+                        unpriced || !r.priced || valid.is_none(),
                     )
                 },
             );
@@ -1528,7 +1521,11 @@ fn draw_usage_overlay(
                 // "no rate known" (or an invalid amount) renders as an
                 // explicit dash — a fabricated $0.0000 would read as "free"
                 // (review R1 MUST-FIX 3 / R2 MUST-FIX).
-                usage_cost_cell(usage_cost_valid(m), UsageCostTier::Detail, ""),
+                usage_cost_cell(
+                    usage_cost_valid(m),
+                    UsageCostTier::Detail,
+                    if m.priced { "" } else { "+?" },
+                ),
             ]));
         }
         trows.extend(bucket_rows.into_iter().skip(skip));
@@ -1607,15 +1604,11 @@ fn usage_row_tokens(r: &&crate::dashboard::UsageStatDoc) -> u64 {
         .saturating_add(r.cache_creation)
 }
 
-/// A usage row's cost when it is USABLE for display arithmetic: priced AND
-/// finite AND non-negative (a pathological config `pricing` override can
-/// push a negative rate through the doc build). `None` = the row renders
-/// the honesty dash AND every aggregate that would have included it carries
-/// the `+?` / `(+unpriced)` qualifier — validated per COMPONENT, before
-/// aggregation, so an invalid term can't hide inside a plausible-looking
-/// sum (review R2 MUST-FIX).
+/// Include positive subtotals without turning unreported costs into free
+/// usage. Invalid amounts never reduce another model's charge.
 fn usage_cost_valid(r: &crate::dashboard::UsageStatDoc) -> Option<f64> {
-    (r.priced && r.cost_usd.is_finite() && r.cost_usd >= 0.0).then_some(r.cost_usd)
+    ((r.priced || r.cost_usd > 0.0) && r.cost_usd.is_finite() && r.cost_usd >= 0.0)
+        .then_some(r.cost_usd)
 }
 
 /// Which display tier a Usage-table cost amount belongs to (ledger polish):
@@ -9737,21 +9730,20 @@ fn e2e_tps(tokens: Option<&TokenCounts>, duration: Duration) -> Option<f64> {
     Some(output as f64 / secs)
 }
 
-/// A finished request's per-request TOTALS (#278): every token it spent —
-/// its own top-level counters plus its sub-usages (advisor / compaction /
-/// billed fallback attempt) — and its API-equivalent cost with each
-/// sub-usage at its own model's rates. Only legacy docs need a local estimate.
+/// Keep a saved quote even without token counters. Only legacy rows need
+/// a local estimate; positive incomplete amounts are still useful subtotals.
 fn request_totals(
-    tokens: &TokenCounts,
+    tokens: Option<&TokenCounts>,
     sub_usage: &[crate::tui::SubUsage],
     group: Option<&str>,
     model: Option<&str>,
     class: crate::pricing::PriceClass,
     price: Option<crate::pricing::RequestPrice>,
-) -> (u64, Option<f64>) {
-    let total = tokens
-        .total()
-        .saturating_add(crate::tui::SubUsage::total(sub_usage));
+) -> (Option<u64>, crate::pricing::RequestPrice) {
+    let total = tokens.map(|t| {
+        t.total()
+            .saturating_add(crate::tui::SubUsage::total(sub_usage))
+    });
     let quote = price.or_else(|| {
         group.zip(model).map(|(group, model)| {
             crate::pricing::request_price(
@@ -9760,11 +9752,21 @@ fn request_totals(
                 class,
                 tokens,
                 sub_usage,
-                &std::collections::HashMap::new(),
+                &Default::default(),
             )
         })
     });
-    (total, quote.filter(|q| q.priced).map(|q| q.usd))
+    (total, quote.unwrap_or_default())
+}
+
+fn quote_label(quote: crate::pricing::RequestPrice) -> String {
+    if quote.priced {
+        format_cost(quote.usd)
+    } else if quote.usd > 0.0 {
+        format!("{}+?", format_cost(quote.usd))
+    } else {
+        "—".into()
+    }
 }
 
 /// Collapsed-row cell for the throughput column: `45t/s` / `7.2t/s`, `—`
@@ -9844,23 +9846,21 @@ impl RowMetrics {
             let meta = activity_meta_body(group.as_deref(), model.as_deref(), effort.as_deref());
             m.meta_w = m.meta_w.max(cells::width(&meta));
             m.dur_w = m.dur_w.max(format::elapsed_secs(*duration).len());
-            if let Some(tokens) = tokens {
-                let (total, cost) = request_totals(
-                    tokens,
-                    sub_usage,
-                    group.as_deref(),
-                    model.as_deref(),
-                    *price_class,
-                    *price,
-                );
+            let (total, quote) = request_totals(
+                tokens.as_ref(),
+                sub_usage,
+                group.as_deref(),
+                model.as_deref(),
+                *price_class,
+                *price,
+            );
+            if let Some(total) = total {
                 m.tok_w = m
                     .tok_w
                     .max(format!("{}tok", format::human_count(total)).len());
-                m.tps_w = m.tps_w.max(row_tps_label(Some(tokens), *duration).len());
-                if let Some(cost) = cost {
-                    m.cost_w = m.cost_w.max(format_cost(cost).len());
-                }
+                m.tps_w = m.tps_w.max(row_tps_label(tokens.as_ref(), *duration).len());
             }
+            m.cost_w = m.cost_w.max(cells::width(&quote_label(quote)));
         }
         m.meta_w = m.meta_w.min(META_W_MAX);
         m
@@ -10391,22 +10391,18 @@ fn completed_line(
             // (`POST /v1/messages?beta=true`); the expanded detail's
             // `request` line keeps the full form.
             let _ = (method, path);
-            let (tok, cost, cost_usd) = match tokens {
-                Some(tokens) => {
-                    let (total, usd) = request_totals(
-                        tokens,
-                        sub_usage,
-                        group.as_deref(),
-                        model.as_deref(),
-                        *price_class,
-                        *price,
-                    );
-                    let tok = format!("{}tok", format::human_count(total));
-                    let cost = usd.map(format_cost).unwrap_or_else(|| "—".to_string());
-                    (tok, cost, usd)
-                }
-                None => ("—".to_string(), "—".to_string(), None),
-            };
+            let (total, quote) = request_totals(
+                tokens.as_ref(),
+                sub_usage,
+                group.as_deref(),
+                model.as_deref(),
+                *price_class,
+                *price,
+            );
+            let tok = total
+                .map(|n| format!("{}tok", format::human_count(n)))
+                .unwrap_or_else(|| "—".into());
+            let cost = quote_label(quote);
             let mut spans = vec![stamp];
             spans.push(Span::styled(
                 format!("{:<8} ", kind.as_deref().unwrap_or("")),
@@ -10453,7 +10449,7 @@ fn completed_line(
             // Cost ≥ $1 shouts (TUI UI-6 item 5): the color boundary matches
             // format_cost's 2dp boundary. Below $1 (or unpriced) renders plain.
             let cost_cell = format!(" {}", pad_cells_left(&cost, m.cost_w));
-            if cost_usd.is_some_and(|usd| usd >= 1.0) {
+            if quote.usd >= 1.0 {
                 spans.push(Span::styled(
                     cost_cell,
                     Style::new().fg(THEME.warn).add_modifier(Modifier::BOLD),
@@ -10499,7 +10495,7 @@ fn completed_line(
 
 /// Indented detail lines for an expanded request row (Feature B): full
 /// method+path, account, status, duration, group/model/effort, the token
-/// breakdown, and the per-component + total API-equivalent cost via
+/// breakdown, and the daemon quote or legacy API-equivalent estimate via
 /// [`crate::pricing`]. Empty for notes (never expandable). `mask` = the
 /// email-anonymous display setting (the account line renders aliased).
 fn completed_detail_lines(
@@ -10665,132 +10661,67 @@ fn completed_detail_lines(
             lines.push(indent("perf", parts.join("  ·  ")));
         }
     }
-    match tokens {
-        Some(t) => {
-            // The request's own columns; `total` adds its sub-usages (#278),
-            // each listed below with its own model, tokens and cost.
-            let (total, request_cost) = request_totals(
-                t,
-                sub_usage,
-                group.as_deref(),
-                model.as_deref(),
-                *price_class,
-                *price,
-            );
-            // The extended-TTL write subset (Anthropic 1h / OpenAI 12h) and
-            // the web searches (#278) show only when the upstream reported
-            // them.
-            let extended = t
-                .cache_creation_extended
-                .map(|n| format!(" (extended {})", format::human_count(n)))
-                .unwrap_or_default();
-            let searches = t
-                .web_search_requests
-                .map(|n| format!(" · web_search {n}"))
-                .unwrap_or_default();
-            lines.push(indent(
-                "tokens",
-                format!(
-                    "in {} · out {} · cache_read {} · cache_creation {}{extended}{searches} · total {}",
-                    format::human_count(t.input),
-                    format::human_count(t.output),
-                    opt_count(t.cache_read),
-                    opt_count(t.cache_creation),
-                    format::human_count(total),
-                ),
-            ));
-            // An attach client never sees the daemon's override table. Show
-            // component prices only when the built-in total reconciles.
-            let empty = std::collections::HashMap::new();
-            let (g, m) = (
-                group.as_deref().unwrap_or(""),
-                model.as_deref().unwrap_or(""),
-            );
-            // Every component at the rates of the request's own price class
-            // (#278), so the parts still add up to the row's cost.
-            let part = |tokens: TokenCounts| {
-                crate::pricing::class_cost(g, m, *price_class, &tokens, &empty).unwrap_or(0.0)
-            };
-            let cost_in = part(TokenCounts {
-                input: t.input,
-                ..Default::default()
-            });
-            let cost_out = part(TokenCounts {
-                output: t.output,
-                ..Default::default()
-            });
-            let cost_cr = part(TokenCounts {
-                cache_read: t.cache_read,
-                ..Default::default()
-            });
-            let cost_cc = part(TokenCounts {
-                cache_creation: t.cache_creation,
-                cache_creation_extended: t.cache_creation_extended,
-                ..Default::default()
-            });
-            let cost_ws = part(TokenCounts {
-                web_search_requests: t.web_search_requests,
-                ..Default::default()
-            });
-            if !price_class.is_standard() {
-                lines.push(indent("rates", price_class.label()));
-            }
-            let local = crate::pricing::request_price(g, m, *price_class, t, sub_usage, &empty);
-            let show_parts = local.priced && request_cost == Some(local.usd);
-            let mut cost_sub = 0.0;
-            for sub in sub_usage {
-                let sub_model = sub.model.as_deref().unwrap_or(m);
-                let usd =
-                    crate::pricing::class_cost(g, sub_model, sub.price_class, &sub.tokens, &empty)
-                        .unwrap_or(0.0);
-                cost_sub += usd;
-                lines.push(indent(
-                    "sub",
-                    format!(
-                        "{sub_model} · in {} · out {} · cache_read {} · cache_creation {} · {}",
-                        format::human_count(sub.tokens.input),
-                        format::human_count(sub.tokens.output),
-                        opt_count(sub.tokens.cache_read),
-                        opt_count(sub.tokens.cache_creation),
-                        if show_parts {
-                            format_cost(usd)
-                        } else {
-                            "—".into()
-                        },
-                    ),
-                ));
-            }
-            if !show_parts {
-                lines.push(indent(
-                    "cost",
-                    request_cost.map(format_cost).unwrap_or_else(|| "—".into()),
-                ));
-            } else {
-                let search_part = if t.web_search_requests.is_some_and(|n| n > 0) {
-                    format!("web_search {} · ", format_cost(cost_ws))
-                } else {
-                    String::new()
-                };
-                let sub_part = if sub_usage.is_empty() {
-                    String::new()
-                } else {
-                    format!("sub {} · ", format_cost(cost_sub))
-                };
-                lines.push(Line::from(vec![
-                    Span::styled("       cost    ", dim()),
-                    Span::raw(format!(
-                    "in {} · out {} · cache_read {} · cache_creation {} · {search_part}{sub_part}",
-                    format_cost(cost_in),
-                    format_cost(cost_out),
-                    format_cost(cost_cr),
-                    format_cost(cost_cc),
-                )),
-                    Span::styled(format_cost(local.usd), Style::new().fg(palette::COST_TOTAL)),
-                ]));
-            }
-        }
-        None => lines.push(indent("tokens", "—".to_string())),
+    let (total, quote) = request_totals(
+        tokens.as_ref(),
+        sub_usage,
+        group.as_deref(),
+        model.as_deref(),
+        *price_class,
+        *price,
+    );
+    let counts = |t: &TokenCounts| {
+        format!(
+            "in {} · out {} · cache_read {} · cache_creation {}",
+            opt_count((!t.missing.input).then_some(t.input)),
+            opt_count((!t.missing.output).then_some(t.output)),
+            opt_count(t.cache_read),
+            opt_count(t.cache_creation),
+        )
+    };
+    if let (Some(t), Some(total)) = (tokens, total) {
+        let extended = t
+            .cache_creation_extended
+            .map(|n| format!(" (extended {})", format::human_count(n)))
+            .unwrap_or_default();
+        let searches = t
+            .web_search_requests
+            .map(|n| format!(" · web_search {n}"))
+            .unwrap_or_default();
+        let partial =
+            !t.missing.is_empty() || sub_usage.iter().any(|s| !s.tokens.missing.is_empty());
+        let mark = if partial { "+?" } else { "" };
+        lines.push(indent(
+            "tokens",
+            format!(
+                "{}{extended}{searches} · total {}{mark}",
+                counts(t),
+                format::human_count(total)
+            ),
+        ));
+    } else {
+        lines.push(indent("tokens", "—".into()));
     }
+    if !price_class.is_standard() {
+        lines.push(indent("rates", price_class.label()));
+    }
+    // The daemon supplies a total, not a rate breakdown. Even equal totals
+    // can arise from different per-component overrides.
+    for sub in sub_usage {
+        let sub_model = sub.model.as_deref().or(model.as_deref()).unwrap_or("—");
+        lines.push(indent(
+            "sub",
+            format!("{sub_model} · {}", counts(&sub.tokens)),
+        ));
+    }
+    let cost_style = if quote.priced {
+        Style::new().fg(palette::COST_TOTAL)
+    } else {
+        dim()
+    };
+    lines.push(Line::from(vec![
+        Span::styled("       cost    ", dim()),
+        Span::styled(quote_label(quote), cost_style),
+    ]));
     lines
         .into_iter()
         .map(|line| endpoint_line(line, *endpoint))
@@ -11900,7 +11831,14 @@ fn draw_model_detail(
         } else {
             dim()
         }),
-        Fact::maybe("cost", model_cost(m).map(twolab_tui::fact_table::money)),
+        Fact::maybe(
+            "cost",
+            if m.priced == Some(false) && m.cost_usd > 0.0 {
+                Some(format!("{}+?", twolab_tui::fact_table::money(m.cost_usd)))
+            } else {
+                model_cost(m).map(twolab_tui::fact_table::money)
+            },
+        ),
         Fact::new("tokens in", format::human_count(m.tokens_in)),
         Fact::new("tokens out", format::human_count(m.tokens_out)),
         Fact::maybe("cache read", m.cache_read.map(format::human_count)),
@@ -13147,6 +13085,7 @@ mod tests {
 
     fn model_row(group: &str, model: &str, tokens_in: u64, tokens_out: u64) -> ModelUsageDoc {
         ModelUsageDoc {
+            missing: Default::default(),
             group: group.into(),
             model: model.into(),
             requests: 3,
@@ -13709,6 +13648,7 @@ mod tests {
         assert_eq!(hits.table_scroll, None, "three sessions fit");
 
         let row = |bucket: u64, model: &str| crate::dashboard::UsageStatDoc {
+            missing: Default::default(),
             gran: "day".into(),
             bucket,
             label: format!("day-{bucket:02}"),
@@ -15802,6 +15742,7 @@ mod tests {
         cost_usd: f64,
     ) -> crate::dashboard::UsageStatDoc {
         crate::dashboard::UsageStatDoc {
+            missing: Default::default(),
             gran: gran.into(),
             bucket,
             label: label.into(),
@@ -16495,6 +16436,31 @@ mod tests {
         assert_eq!(group_thousands(0), "0");
         assert_eq!(group_thousands(999), "999");
         assert_eq!(group_thousands(1_000), "1,000");
+    }
+
+    #[test]
+    fn usage_overlay_retains_and_qualifies_partial_cost() {
+        let mut view = view_with(vec![]);
+        let mut row = usage_row(
+            "day",
+            20_000,
+            "2024-10-04",
+            "claude",
+            "partial",
+            10,
+            0,
+            0.42,
+        );
+        row.priced = false;
+        row.missing.output = true;
+        view.usage_stats = vec![
+            row,
+            usage_row("day", 20_000, "2024-10-04", "claude", "other", 20, 10, 1.0),
+        ];
+        let text = render(&view, &chrome_overlay(Overlay::Usage), 160, 30);
+        for label in ["$1.42+?", "$0.4200+?", "(+unpriced)"] {
+            assert!(text.contains(label), "missing {label}: {text}");
+        }
     }
 
     /// An invalid amount (negative rate via a pathological config `pricing`
@@ -18536,6 +18502,7 @@ mod tests {
                 status: 200,
                 duration: Duration::from_millis(10),
                 tokens: Some(super::super::TokenCounts {
+                    missing: Default::default(),
                     input: 0,
                     output: out,
                     cache_read: None,
@@ -18920,6 +18887,7 @@ mod tests {
                 status: 200,
                 duration: Duration::from_millis(3_100),
                 tokens: Some(super::super::TokenCounts {
+                    missing: Default::default(),
                     input: 100,
                     output: 169,
                     cache_read: None,
@@ -18997,16 +18965,22 @@ mod tests {
     #[test]
     fn request_cost_survives_doc_conversion_in_both_terminal_views() {
         let mut wire = serde_json::to_value(parity_doc()).unwrap();
-        for (priced, cost, label) in [
-            (true, 0.0, "$0.0000"),
-            (true, 8.25, "$8.25"),
-            (false, 0.0, "—"),
+        for (priced, cost, label, measured) in [
+            (true, 0.0, "$0.0000", true),
+            (true, 8.25, "$8.25", true),
+            (false, 0.0, "—", true),
+            (true, 0.0, "$0.0000", false),
+            (false, 8.25, "$8.25+?", true),
+            (false, 8.25, "$8.25+?", false),
         ] {
             wire["activity"]["completed"][0] = serde_json::json!({
                 "kind":"request", "at_ms":100, "method":"POST", "path":"/v1/messages",
                 "status":200, "duration_ms":900, "tokens":{"input":100000, "output":0},
                 "group":"codex", "model":"gpt-5.5", "priced":priced, "cost_usd":cost
             });
+            if !measured {
+                wire["activity"]["completed"][0]["tokens"] = serde_json::Value::Null;
+            }
             let view = DashboardView::from_doc(&serde_json::from_value(wire.clone()).unwrap());
             let entry = &view.completed[0];
             let metrics = RowMetrics::measure(160, UNIX_EPOCH, &[], &[entry]);
@@ -22342,6 +22316,7 @@ mod tests {
         use crate::scheduler::{AccountId, AccountSnapshot};
 
         let mut view = view_with(vec![crate::dashboard::ModelUsageDoc {
+            missing: Default::default(),
             group: "claude".into(),
             model: "claude-opus-4-8".into(),
             requests: 1,

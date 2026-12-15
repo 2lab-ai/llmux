@@ -23,6 +23,30 @@ pub enum Endpoint {
     Google,
 }
 
+/// An absent input or output is not a measured zero. Older numeric records
+/// had no marker and retain their original interpretation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct MissingCounts {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output: bool,
+}
+
+impl MissingCounts {
+    pub fn is_empty(&self) -> bool {
+        !self.input && !self.output
+    }
+
+    /// Across independent requests, a later measurement cannot fill an older gap.
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            input: self.input || other.input,
+            output: self.output || other.output,
+        }
+    }
+}
+
 /// Input/output token counts for one completed request, when the upstream
 /// response carried usage. `input`/`output` are the fresh (non-cached) prompt
 /// and completion counts; the optional cache counters feed the model-usage
@@ -30,6 +54,8 @@ pub enum Endpoint {
 /// explicit `Some(0)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct TokenCounts {
+    #[serde(default, skip_serializing_if = "MissingCounts::is_empty")]
+    pub missing: MissingCounts,
     pub input: u64,
     pub output: u64,
     pub cache_read: Option<u64>,
@@ -53,6 +79,18 @@ pub struct TokenCounts {
 }
 
 impl TokenCounts {
+    pub(crate) fn measured(input: Option<u64>, output: Option<u64>) -> Self {
+        Self {
+            input: input.unwrap_or(0),
+            output: output.unwrap_or(0),
+            missing: MissingCounts {
+                input: input.is_none(),
+                output: output.is_none(),
+            },
+            ..Self::default()
+        }
+    }
+
     /// Full context size for the single-number activity display: fresh input +
     /// cache reads + cache writes + output. Including the cached portion is
     /// essential — `input` is the FRESH (non-cached) prompt only, so when codex
@@ -73,6 +111,7 @@ impl TokenCounts {
     pub fn saturating_add(self, other: TokenCounts) -> TokenCounts {
         let add = crate::proxy::sse::add_opt;
         TokenCounts {
+            missing: self.missing.union(other.missing),
             input: self.input.saturating_add(other.input),
             output: self.output.saturating_add(other.output),
             cache_read: add(self.cache_read, other.cache_read),
@@ -91,6 +130,8 @@ impl TokenCounts {
     pub fn saturating_sub(self, other: TokenCounts) -> TokenCounts {
         let sub = |a: Option<u64>, b: Option<u64>| a.map(|a| a.saturating_sub(b.unwrap_or(0)));
         TokenCounts {
+            // Subtraction alone cannot identify which request lacked a counter.
+            missing: self.missing,
             input: self.input.saturating_sub(other.input),
             output: self.output.saturating_sub(other.output),
             cache_read: sub(self.cache_read, other.cache_read),

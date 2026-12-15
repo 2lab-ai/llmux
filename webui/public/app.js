@@ -602,7 +602,7 @@ const runOf = (r) => ({
   title: `${KIND_LABEL[r.msg_kind] || r.msg_kind || '요청'} · ${modelShort(r.model)}${r.effort ? ' · ' + r.effort : ''} · #${r.id}`,
   status: r.status >= 400 || r.aborted ? 'failed' : 'done',
   startedAt: r.at_ms - (r.duration_ms || 0), endedAt: r.at_ms, durationMs: r.duration_ms,
-  tokens: r.tokens ? { input: r.tokens.input, output: r.tokens.output, cacheRead: r.tokens.cache_read, cacheWrite: r.tokens.cache_creation } : undefined,
+  tokens: r.tokens ? { input: X.count(r.tokens, 'input'), output: X.count(r.tokens, 'output'), cacheRead: r.tokens.cache_read, cacheWrite: r.tokens.cache_creation } : undefined,
   costUsd: r.cost, approx: r.priced === false || r.cost_usd == null,
   canOpen: true,
   notes: [r.priced === false ? { label: '비용', value: INCOMPLETE_COST } : null, { label: '계정', value: X.short(r.account) }, { label: '첫 바이트', value: X.ms(r.ttfb_ms) }, r.status >= 400 ? { label: '상태', value: String(r.status) } : null].filter(Boolean),

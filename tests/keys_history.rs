@@ -882,6 +882,7 @@ impl Proxy {
                 status,
                 duration: Duration::from_millis(5),
                 tokens: Some(TokenCounts {
+                    missing: Default::default(),
                     input: 100,
                     output: 200,
                     cache_read: Some(10),

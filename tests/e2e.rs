@@ -1391,6 +1391,13 @@ async fn accounting_row(proxy: &Proxy) -> serde_json::Value {
     assert_eq!(model["requests"], 1);
     assert_eq!(model["model"], row["model"]);
     assert_eq!(model["cost_usd"], row["cost_usd"]);
+    assert_eq!(model["priced"], row["priced"], "{model} vs {row}");
+    let calendar = doc["usage_stats"].as_array().unwrap();
+    assert_eq!(calendar.len(), 3);
+    for bucket in calendar {
+        assert_eq!(bucket["cost_usd"], row["cost_usd"]);
+        assert_eq!(bucket["priced"], row["priced"], "{bucket} vs {row}");
+    }
     row.clone()
 }
 
@@ -1542,6 +1549,129 @@ async fn wire_accounting_absent_usage_is_not_an_explicit_zero() {
                 assert_eq!(row["cost_usd"], 0.0);
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn wire_accounting_one_sided_responses_preserve_only_the_known_charge() {
+    use serde_json::json;
+    for (model, native, rates) in [
+        ("gpt-6.3-astra", true, (8, 40)),
+        ("gpt-6.3-astra", false, (8, 40)),
+        ("grok-4.7", false, (2, 6)),
+    ] {
+        for stream in [false, true] {
+            for usage in [
+                json!({"input_tokens":0}),
+                json!({"output_tokens":0}),
+                json!({"input_tokens":12,"output_tokens":null}),
+                json!({"input_tokens":null,"output_tokens":3}),
+            ] {
+                let mock = MockUpstream::spawn().await;
+                let frame = json!({"type":"response.completed","response":{"id":"r","model":model,"status":"completed","output":[],"usage":usage}});
+                let wire = format!("data: {frame}\n\n");
+                let config = if model == "grok-4.7" {
+                    mock.push(ScriptedResponse::sse_plain(&wire, 13));
+                    let mut c = routing_config(&mock, vec![grok_routing_account(&mock)], "error");
+                    c.grok.upstream = mock.base_url();
+                    c
+                } else {
+                    mock.push(ScriptedResponse::sse_codex(&wire, 13, &[]));
+                    codex_config(&mock, vec![codex_account("cx", "at-codex")])
+                };
+                let proxy = Proxy::spawn_config(config).await;
+                let client = reqwest::Client::new();
+                let reply = if native {
+                    client
+                        .post(proxy.url("/v1/responses"))
+                        .bearer_auth(E2E_ADMIN_KEY)
+                        .json(&json!({"model":model,"input":"hi","stream":stream}))
+                        .send()
+                        .await
+                        .unwrap()
+                } else {
+                    let req = json!({"model":model,"stream":stream,"messages":[{"role":"user","content":"hi"}]});
+                    post_messages(&client, &proxy, &req.to_string()).await
+                };
+                assert_eq!(reply.status(), 200);
+                let _ = reply.bytes().await.unwrap();
+                let row = accounting_row(&proxy).await;
+                assert_eq!(
+                    row["priced"], false,
+                    "{model} {native} {stream} {usage}: {row}"
+                );
+                let input = usage["input_tokens"].as_u64();
+                let output = usage["output_tokens"].as_u64();
+                let usd =
+                    (input.unwrap_or(0) * rates.0 + output.unwrap_or(0) * rates.1) as f64 / 1e6;
+                assert!(
+                    (row["cost_usd"].as_f64().unwrap() - usd).abs() < 1e-12,
+                    "{row}"
+                );
+                assert_eq!(row["tokens"]["input"], input.unwrap_or(0));
+                assert_eq!(row["tokens"]["output"], output.unwrap_or(0));
+                let missing = if input.is_none() { "input" } else { "output" };
+                assert_eq!(row["tokens"]["missing"][missing], true, "{row}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn wire_accounting_messages_coverage_tracks_each_attempt() {
+    use serde_json::json;
+    for (usage, stream, complete, expected) in [
+        (json!({"input_tokens":12}), false, false, 48),
+        (json!({"output_tokens":3}), false, false, 60),
+        (json!({}), false, false, 0),
+        (json!({"input_tokens":0,"output_tokens":0}), false, true, 0),
+        (
+            json!({"input_tokens":12,"output_tokens":3}),
+            false,
+            true,
+            108,
+        ),
+        (json!({"output_tokens":3}), true, true, 108),
+        (json!({"output_tokens":0}), true, true, 48),
+        (json!({"input_tokens":15}), true, false, 60),
+        (
+            json!({"output_tokens":3,"iterations":[{"type":"fallback_message","model":"claude-opus-5-5","output_tokens":3}]}),
+            true,
+            false,
+            60,
+        ),
+        (
+            json!({"input_tokens":12,"output_tokens":3,"iterations":[{"type":"advisor_message","model":"claude-opus-5-5","input_tokens":2}]}),
+            false,
+            false,
+            116,
+        ),
+    ] {
+        let mock = MockUpstream::spawn().await;
+        let body = if stream {
+            let start = json!({"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":12}}});
+            let end =
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":usage});
+            format!("data: {start}\n\ndata: {end}\n\ndata: {{\"type\":\"message_stop\"}}\n\n")
+        } else {
+            json!({"type":"message","id":"m","model":"claude-opus-5-5","usage":usage}).to_string()
+        };
+        mock.push(if stream {
+            ScriptedResponse::sse_plain(&body, 7)
+        } else {
+            ScriptedResponse::ok(&body)
+        });
+        let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+        let req = json!({"model":"claude-opus-5-5","stream":stream,"messages":[{"role":"user","content":"hi"}]});
+        let reply = post_messages(&reqwest::Client::new(), &proxy, &req.to_string()).await;
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.text().await.unwrap(), body);
+        let row = accounting_row(&proxy).await;
+        assert_eq!(row["priced"], complete, "{usage}: {row}");
+        assert!(
+            (row["cost_usd"].as_f64().unwrap() - f64::from(expected) / 1e6).abs() < 1e-12,
+            "{usage}: {row}"
+        );
     }
 }
 

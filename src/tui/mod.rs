@@ -39,7 +39,7 @@ pub(crate) mod triage;
 mod ui;
 pub(crate) mod view;
 
-pub use event::{ActivityEvent, Endpoint, SubUsage, TokenCounts};
+pub use event::{ActivityEvent, Endpoint, MissingCounts, SubUsage, TokenCounts};
 
 /// Bound for the proxy→dashboard activity channel (`try_send` +
 /// drop-on-full on the sender side, so a stalled dashboard never
@@ -9471,6 +9471,7 @@ mod tests {
     #[test]
     fn usage_scroll_clamps_stored_offset_no_overscroll_debt() {
         let row = |bucket: u64| crate::dashboard::UsageStatDoc {
+            missing: Default::default(),
             gran: "day".into(),
             bucket,
             label: format!("day-{bucket}"),
@@ -10153,6 +10154,7 @@ mod tests {
     #[test]
     fn usage_table_scrollbar_reaches_the_last_rows() {
         let row = |bucket: u64, model: &str| crate::dashboard::UsageStatDoc {
+            missing: Default::default(),
             gran: "day".into(),
             bucket,
             label: format!("day-{bucket:02}"),
@@ -10232,6 +10234,7 @@ mod tests {
     #[test]
     fn usage_one_tall_bucket_scrolls_to_every_model() {
         let row = |i: usize| crate::dashboard::UsageStatDoc {
+            missing: Default::default(),
             gran: "day".into(),
             bucket: 7,
             label: "day-07".into(),
@@ -11755,6 +11758,7 @@ mod tests {
     fn stats_view() -> DashboardView {
         let mut v = empty_view();
         v.model_usage = vec![crate::dashboard::ModelUsageDoc {
+            missing: Default::default(),
             group: "codex".into(),
             model: "gpt-5.5".into(),
             requests: 1,

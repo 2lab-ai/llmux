@@ -210,8 +210,8 @@ impl UsageTotals {
         self.record(
             account,
             1,
-            usage.input_tokens.saturating_add(sub_in),
-            usage.output_tokens.saturating_add(sub_out),
+            usage.input_tokens.unwrap_or(0).saturating_add(sub_in),
+            usage.output_tokens.unwrap_or(0).saturating_add(sub_out),
         );
     }
 

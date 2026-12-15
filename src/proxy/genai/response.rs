@@ -580,9 +580,11 @@ impl SseTransform for NativeStream {
             return self.fail(&message, status);
         }
         let response = value.get("response").unwrap_or(&value);
-        if let Some(usage) = response.get("usageMetadata") {
+        if let Some(usage) = response
+            .get("usageMetadata")
+            .filter(|u| self.usage.update_gemini(u))
+        {
             self.raw_usage = Some(usage.clone());
-            self.usage.update_gemini(usage);
         }
         self.terminal |= is_terminal(response);
         frame(response)
@@ -877,7 +879,16 @@ mod tests {
             native.on_event(&frame);
             translated.on_event(&frame);
             assert_eq!(native.usage(), translated.usage(), "{metadata}");
-            assert_eq!(native.usage().counters_reported, measured, "{metadata}");
+            assert_eq!(
+                native.usage().input_tokens.is_some(),
+                measured,
+                "{metadata}"
+            );
+            assert_eq!(
+                native.usage().output_tokens.is_some(),
+                measured,
+                "{metadata}"
+            );
             assert_eq!(
                 native.usage().cache_read_input_tokens,
                 measured.then_some(0)
@@ -900,13 +911,14 @@ mod tests {
         );
         assert!(stream.on_end().is_empty(), "finishReason seen");
         let usage = stream.usage();
-        assert_eq!(usage.input_tokens, 40);
+        assert_eq!(usage.input_tokens, Some(40));
         assert_eq!(usage.cache_read_input_tokens, Some(60));
-        assert_eq!(usage.output_tokens, 8);
+        assert_eq!(usage.output_tokens, Some(8));
         assert_eq!(stream.events_seen(), 1);
         assert!(stream.raw_usage().is_some());
         stream.on_event(r#"data: {"response":{"usageMetadata":{}}}"#);
         assert_eq!(stream.usage(), usage);
+        assert_eq!(stream.raw_usage(), inner.get("usageMetadata"));
 
         let mut cut = NativeStream::default();
         cut.on_event(r#"data: {"response":{"candidates":[{"content":{"parts":[{"text":"x"}]}}]}}"#);

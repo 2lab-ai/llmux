@@ -37,6 +37,8 @@
   X.esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   X.n = (v) => { if (v == null || isNaN(v)) return '—'; const a = Math.abs(v); return a >= 1e9 ? (v / 1e9).toFixed(1) + 'G' : a >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : a >= 1e3 ? (v / 1e3).toFixed(1) + 'k' : String(Math.round(v)); };
   X.usd = (v) => v == null || isNaN(v) ? '—' : v >= 1000 ? '$' + X.n(v) : v >= 1 ? '$' + v.toFixed(2) : '$' + v.toFixed(3);
+  X.count = (tokens, side) => tokens?.missing?.[side] ? null : tokens?.[side];
+  const requestCost = r => r.priced !== false ? X.usd(r.cost_usd) : r.cost_usd > 0 ? `${X.usd(r.cost_usd)}+?` : '—';
   X.dur = (secs) => { if (secs == null || isNaN(secs)) return '—'; secs = Math.max(0, Math.round(secs)); const d = Math.floor(secs / 86400), h = Math.floor(secs % 86400 / 3600), m = Math.floor(secs % 3600 / 60), s = secs % 60; return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m ${s}s` : `${s}s`; };
   X.ms = (v) => v == null || isNaN(v) ? '—' : v >= 60000 ? X.dur(v / 1000) : v >= 1000 ? (v / 1000).toFixed(1) + 's' : Math.round(v) + 'ms';
   X.ago = (ms) => !ms ? '—' : (Date.now() - ms < 5000 ? 'now' : X.dur((Date.now() - ms) / 1000).split(' ')[0] + ' ago');
@@ -132,7 +134,7 @@
   /* ---------- chat (Claude Code transcript look) ---------- */
   const TOOL_LABEL = { mcp__slack: 'Slack', mcp__github: 'GitHub', mcp__filesystem: 'FS', 'mcp__model-command': 'cmd' };
   const toolName = (n) => { if (!n) return 'tool'; if (n.startsWith('mcp__')) { const p = n.split('__'); return `${p[1]}·${p.slice(2).join('_')}`; } return n; };
-  X.metric = (r) => !r ? '' : `<span class="x-metric" title="llmux request #${r.id} · ${X.esc(r.account || '')}">${X.esc(X.short(r.account))} · ${X.ms(r.duration_ms)} · ${X.n(r.tokens ? r.tokens.output : null)} out · ${X.usd(r.cost_usd)}</span>`;
+  X.metric = (r) => !r ? '' : `<span class="x-metric" title="llmux request #${r.id} · ${X.esc(r.account || '')}">${X.esc(X.short(r.account))} · ${X.ms(r.duration_ms)} · ${X.n(X.count(r.tokens, 'output'))} out · ${requestCost(r)}</span>`;
 
   X.renderChat = function (entries, opt = {}) {
     const showMeta = !!opt.showMeta, showThinking = opt.showThinking !== false;
@@ -310,7 +312,7 @@
         <span class="x-wl-t">${X.time(r.at_ms)}</span><span class="x-wl-k">${KIND_ICON[r.msg_kind] || '·'} ${X.esc(r.msg_kind || '')}</span>
         <span class="x-wl-m">${X.mark(r.model, r.group)}${X.esc(r.model || '')}</span><span class="x-wl-a">${X.esc(X.short(r.account))}</span>
         <span class="x-wl-s">${r._run ? '<span class="x-spin"></span>' : r.status}</span><span class="x-wl-n">${r._run ? X.ms(Date.now() - r.started_at_ms) : X.ms(r.duration_ms)}</span>
-        <span class="x-wl-n">${r._run ? '—' : X.n(r.tokens ? r.tokens.output : null)}</span><span class="x-wl-a">${X.esc(r.client_name || r.tenant || '')}</span><span class="x-wl-n">${r._run ? '—' : X.usd(r.cost_usd)}</span></div>`).join('')}`;
+        <span class="x-wl-n">${r._run ? '—' : X.n(X.count(r.tokens, 'output'))}</span><span class="x-wl-a">${X.esc(r.client_name || r.tenant || '')}</span><span class="x-wl-n">${r._run ? '—' : requestCost(r)}</span></div>`).join('')}`;
   };
 
   /* ---------- Keys view (per-tenant usage) ---------- */

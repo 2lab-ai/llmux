@@ -167,10 +167,10 @@ export function priceTokens(model, t, rates, avg, cls) {
 }
 
 // A partial quote is a subtotal, not permission to price every component again.
-// Only a lone unpriced request with no charge is unambiguously missing its rate.
+// A partial measurement may include a known zero. Never estimate over that subtotal.
 // With sub-usages even a zero can include an explicitly free component.
 export function reportedCost(row) {
-  if (row.priced === false && row.cost_usd === 0 && !row.sub_usage?.length) return null;
+  if (row.priced === false && row.cost_usd === 0 && !row.sub_usage?.length && !row.tokens?.missing) return null;
   return row.cost_usd ?? null;
 }
 
