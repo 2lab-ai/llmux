@@ -58,6 +58,12 @@ Known SDK organization, account-hold, verification and billing restrictions excl
 
 No. llmux is for one human using their own accounts. It is not for credential pooling, resale, or shared subscription brokerage.
 
+## Why does the dashboard show 60% when Claude Code shows more room?
+
+For Grok 4.7, 300,000 tokens fill 60% of the 500,000-token [catalog window](models.md#the-grok-1m-twin). The [web dashboard](web-dashboard.md#numbers) estimates fill from the latest successful main response with usage, not the whole session. Neither a `[1m]` suffix nor a large prompt raises Grok's catalog limit.
+
+In a local mock test (2026-12-15), Claude Code **2.1.347** reported `modelUsage.contextWindow = 1000000` for `grok`, `grok-4.7`, `grok-4.7[1m]`, `astra` and `gpt-6.3-astra[1m]`, even with `--autocompact 450000`. That verifies the reported window, **not** the compaction threshold or what the provider accepts. Claude Code controls compaction; llmux does not force a global threshold because `/model` can change mid-session.
+
 ## `gpt-5.5` stops around 265k context. What should I do?
 
 `gpt-5.5` left the catalog on 2026-11-19: the ChatGPT-account backend rejects it since 2026-10-14 ([#309](https://github.com/2lab-ai/llmux/issues/309)). Pick a current codex model such as `gpt-6.2-sol[1m]`. The record below is kept for the client-side compaction steps.
@@ -85,7 +91,7 @@ This does not change your llmux account configuration. It is a Claude Code sessi
 
 ## Why does `[1m]` matter in `/model gpt-6.2-sol[1m]`?
 
-Claude Code derives its displayed context window from the model-name string. A bare codex id such as `gpt-6.2-sol` can be treated as an unknown or smaller-window model by the client. The `[1m]` suffix tells Claude Code to use a 1M context display while llmux still routes the request by the `gpt-` prefix.
+`gpt-6.2-sol[1m]` selects the 1M **catalog** row instead of the 500k base row. Claude Code may already display 1M for an unrecognized bare id. In the separate [Codex CLI picker](models.md#codex-model-picker) the extended row uses at most 872,000 tokens.
 
 llmux strips one trailing `[1m]` before resolving the codex model, so the suffix never reaches upstream and works on any codex id or alias (`gpt-5.6-sol[1m]`, `sol[1m]`). `gpt-5.6-sol[1m]` and `gpt-5.6-terra[1m]` are also catalog rows advertising a 1000000 window — probed 2026-08-21 at 910,229 input tokens accepted / ~936k rejected against the ChatGPT-account backend (OpenAI publishes 1,050,000 total for the gpt-5.6 family). `gpt-5.5`, a 272k model for which `[1m]` was display-only, left the catalog on 2026-11-19 ([#309](https://github.com/2lab-ai/llmux/issues/309)).
 

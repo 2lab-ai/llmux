@@ -242,6 +242,9 @@ pub enum ActivityEvent {
         /// Model slug actually served (codex: the configured model; claude:
         /// the inbound model string), when known.
         model: Option<String>,
+        /// Selected catalog id when it differs from the served model (e.g.
+        /// Codex `[1m]`). Context lookup only, never a model accounting key.
+        context_model: Option<String>,
         /// Reasoning effort (codex: the PER-REQUEST effective effort that went
         /// upstream, after the clamp; claude: thinking budget like `"16k"`),
         /// when known.

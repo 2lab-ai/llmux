@@ -8,6 +8,40 @@ use std::convert::Infallible;
 use super::{fetch_catalog, row_description, spawn, CatalogRow, Frontend, SessionFile};
 use crate::cli::{CliError, Endpoint};
 
+/// Codex 0.177.4, models-manager/models.json @ 50c90d2e (2026-12-15).
+/// Only the published base default is a default, not a served cap. The
+/// public `[1m]` spelling opts into the native maximum, not the API window.
+fn codex_windows(
+    row: &CatalogRow,
+    base: &str,
+    native: Option<&serde_json::Value>,
+) -> (Option<u64>, Option<u64>) {
+    let Some(served) = row.max_context.filter(|&n| n > 0) else {
+        return (None, None);
+    };
+    let published = match base {
+        "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra" => 500_000,
+        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna"
+        | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => 272_000,
+        _ => return (Some(served), Some(served)),
+    };
+    if row.group != "codex" {
+        return (Some(served), Some(served));
+    }
+    let field = |key: &str| native.and_then(|m| m[key].as_u64()).filter(|&n| n > 0);
+    let default = field("context_window").unwrap_or(published);
+    let ceiling = field("max_context_window").unwrap_or(872_000).min(872_000);
+    let mut max = served.min(ceiling);
+    let mut window = max;
+    if row.id == base {
+        window = window.min(default);
+        if served == published && served == default {
+            max = ceiling;
+        }
+    }
+    (Some(window), Some(max))
+}
+
 /// Codex owns its model-specific coding prompts. Reuse its local catalog
 /// metadata when available and overlay only llmux's model identity/capacity.
 /// Only the models array is read; cache identity/account fields never leave it.
@@ -26,9 +60,11 @@ fn codex_catalog(models: &[CatalogRow], cached: Option<&serde_json::Value>) -> s
     let mut entries = Vec::new();
     for (priority, row) in models.iter().enumerate() {
         let base_id = row.id.strip_suffix("[1m]").unwrap_or(&row.id);
-        let template = native
-            .and_then(|a| a.iter().find(|m| m["slug"] == base_id))
-            .or(fallback);
+        let exact = native
+            .filter(|_| row.group == "codex")
+            .and_then(|a| a.iter().find(|m| m["slug"] == base_id));
+        let (window, max) = codex_windows(row, base_id, exact);
+        let template = exact.or(fallback);
         let mut entry=template.cloned().unwrap_or(json!({
             "shell_type":"unified_exec","visibility":"list","supported_in_api":true,"upgrade":null,
             "model_messages":{"instructions_template":"You are Codex, a coding assistant working with the user in their workspace. Read repository instructions before changes. Use the provided tools to inspect the actual state, make focused changes, and verify results. Preserve unrelated user work. Keep tool execution in the client sandbox and obey its permission decisions. Explain outcomes and remaining limitations clearly."},
@@ -36,14 +72,26 @@ fn codex_catalog(models: &[CatalogRow], cached: Option<&serde_json::Value>) -> s
             "truncation_policy":{"mode":"bytes","limit":10000},"experimental_supported_tools":[],
             "tool_mode":"direct","supports_search_tool":false,"use_responses_lite":false
         }));
+        let mut picker = row.clone();
+        picker.max_context = window;
+        if row.group == "codex" && row.id != base_id && window != row.max_context {
+            picker.name = row.name.replace("[1M]", "[extended]");
+        }
         entry["slug"] = json!(row.id);
-        entry["display_name"] = json!(row.name);
-        entry["description"] = json!(row_description(row));
+        entry["display_name"] = json!(picker.name);
+        entry["description"] = json!(row_description(&picker));
         entry["priority"] = json!(priority);
         entry["visibility"] = json!("list");
         entry["supported_in_api"] = json!(true);
-        entry["context_window"] = json!(row.max_context);
-        entry["max_context_window"] = json!(row.max_context);
+        entry["context_window"] = json!(window);
+        entry["max_context_window"] = json!(max);
+        if exact.is_none() {
+            entry["auto_compact_token_limit"] = serde_json::Value::Null;
+            entry["supports_experimental_context"] = json!(false);
+            if let Some(fields) = entry.as_object_mut() {
+                fields.remove("effective_context_window_percent");
+            }
+        }
         entry["supported_reasoning_levels"] = json!(row
             .efforts
             .iter()
@@ -62,7 +110,6 @@ fn codex_catalog(models: &[CatalogRow], cached: Option<&serde_json::Value>) -> s
             entry["supports_search_tool"] = json!(false);
             entry["use_responses_lite"] = json!(false);
             entry["supports_reasoning_effort_updates"] = json!(false);
-            entry["supports_experimental_context"] = json!(false);
         }
         entries.push(entry.clone());
         for alias in &row.aliases {
@@ -177,6 +224,9 @@ pub(super) async fn launch(
     command.args(args);
     spawn(command, Frontend::Codex, catalog.into_iter().collect()).await
 }
+
+#[cfg(test)]
+mod context_tests;
 
 #[cfg(test)]
 mod tests {

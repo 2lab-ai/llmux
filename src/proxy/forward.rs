@@ -836,6 +836,7 @@ impl ForwardContext {
         state.emit(ActivityEvent::RequestFinished {
             id: self.activity_id,
             endpoint: self.endpoint_origin,
+            context_model: self.context_model(model.as_deref()),
             method: self.method.to_string(),
             path: self.path_query.clone(),
             account: account.map(|a| a.0.clone()),
@@ -864,6 +865,35 @@ impl ForwardContext {
             sub_usage,
             price_class,
         });
+    }
+
+    /// Keep the picker row separate from the served model used for billing.
+    /// Never transfer a suffix from an unrecognized request to the fallback pin.
+    fn context_model(&self, served: Option<&str>) -> Option<String> {
+        let served = served?;
+        match self.served_by? {
+            BackendGroup::OpenRouter => crate::catalog::OPENROUTER_MODELS
+                .iter()
+                .find(|(_, slug, ..)| *slug == served)
+                .map(|(id, ..)| id.to_string()),
+            BackendGroup::Codex => {
+                // Codex alias ownership is static. A bare alias can belong to
+                // the twin (astra), or explicitly opt in (sol[1m]).
+                static ROWS: std::sync::LazyLock<Vec<crate::catalog::ModelEntry>> =
+                    std::sync::LazyLock::new(|| crate::catalog::catalog("", "", ""));
+                let requested = self.model.as_deref()?.trim().to_ascii_lowercase();
+                let bare = requested.strip_suffix("[1m]").unwrap_or(&requested);
+                let twin = ROWS
+                    .iter()
+                    .find(|r| r.group == "codex" && r.id.strip_suffix("[1m]") == Some(served))?;
+                let alias = |r: &crate::catalog::ModelEntry| r.aliases.iter().any(|a| a == bare);
+                let selected = alias(twin)
+                    || (bare != requested
+                        && (bare == served || ROWS.iter().any(|r| r.id == served && alias(r))));
+                selected.then(|| twin.id.to_string())
+            }
+            _ => None,
+        }
     }
 
     /// The pool a record names next to `account`: the served lane's, and
@@ -910,6 +940,7 @@ impl ForwardContext {
             account: account.map(|a| a.0.clone()),
             pool: self.pool_of(account),
             status: StatusCode::BAD_REQUEST.as_u16(),
+            context_model: None,
             duration: self.started.elapsed(),
             tokens: None,
             group: Some(BackendGroup::Gemini.as_str().to_string()),
@@ -1511,6 +1542,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
                 tokens: None,
                 group: None,
                 model: None,
+                context_model: None,
                 effort: None,
                 fast: Some(false),
                 ttfb_ms: None,
@@ -1546,6 +1578,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
             tokens: None,
             group: None,
             model: crate::routing::model_from_body(&body),
+            context_model: None,
             effort: None,
             fast: Some(false),
             ttfb_ms: None,
@@ -4322,6 +4355,7 @@ async fn relay(
         } = ctx.finished_meta(state);
         let user_id = ctx.user_id.clone();
         let tenant = ctx.tenant.clone();
+        let context_model = ctx.context_model(model.as_deref());
         let kind = ctx.kind.clone();
         let excerpt = ctx.excerpt.clone();
         // Raw-io capture (Feature B) for the Claude SSE passthrough: the request
@@ -4416,6 +4450,7 @@ async fn relay(
                 if let Some(events) = events {
                     let _ = events.try_send(ActivityEvent::RequestFinished {
                         id: activity_id,
+                        context_model,
                         endpoint: endpoint_origin,
                         method,
                         path,
@@ -4898,6 +4933,7 @@ async fn relay_translate(
         } = ctx.finished_meta(state);
         let user_id = ctx.user_id.clone();
         let tenant = ctx.tenant.clone();
+        let context_model = ctx.context_model(model.as_deref());
         let kind = ctx.kind.clone();
         let excerpt = ctx.excerpt.clone();
         // Raw-io capture (Feature B) for the codex streaming path: the request
@@ -5038,6 +5074,7 @@ async fn relay_translate(
                 if let Some(events) = events {
                     let _ = events.try_send(ActivityEvent::RequestFinished {
                         id: activity_id,
+                        context_model,
                         endpoint: endpoint_origin,
                         method,
                         path,

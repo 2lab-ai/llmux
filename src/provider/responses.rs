@@ -114,20 +114,22 @@ fn messages_chars(messages: &Value) -> u64 {
         .sum()
 }
 
-/// One content block's characters; a thinking block's own `signature` skipped.
+/// Count schema-like arguments as JSON, not just their string values. Only
+/// top-level reasoning blocks can carry opaque, non-prompt data.
 fn block_chars(block: &Value) -> u64 {
-    let thinking = matches!(
-        block.get("type").and_then(Value::as_str),
-        Some("thinking" | "redacted_thinking")
-    );
-    match block {
-        Value::Object(map) if thinking => map
-            .iter()
-            .filter(|(key, _)| key.as_str() != "signature")
-            .map(|(_, value)| section_chars(value))
-            .sum(),
-        other => section_chars(other),
-    }
+    let Some(fields) = block.as_object() else {
+        return section_chars(block);
+    };
+    let kind = block.get("type").and_then(Value::as_str);
+    fields
+        .iter()
+        .map(|(key, value)| match (kind, key.as_str()) {
+            (Some("thinking" | "redacted_thinking"), "signature")
+            | (Some("redacted_thinking"), "data") => 0,
+            (Some("tool_use"), "input") => serialized_chars(value),
+            _ => section_chars(value),
+        })
+        .sum()
 }
 
 /// Characters of the COMPACT serialized JSON of `value` — object keys,
@@ -138,9 +140,12 @@ fn serialized_chars(value: &Value) -> u64 {
     value.to_string().chars().count() as u64
 }
 
-/// chars/4 token estimate for one request section (e.g. just `system`, just
-/// `tools`, or just `messages`) so the trace can report the input breakdown
-/// per part. NOT floored — sum the parts, then floor the total if needed.
+/// Estimate a JSON schema or tool declaration, including its keys and scalars.
+pub(crate) fn estimate_json_tokens(value: &Value) -> u64 {
+    serialized_chars(value) / 4
+}
+
+/// Estimate a prose section such as `system`, without a minimum charge.
 pub fn estimate_section_tokens(value: &Value) -> u64 {
     section_chars(value) / 4
 }

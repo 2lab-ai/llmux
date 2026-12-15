@@ -401,9 +401,8 @@ with Claude Code 2.1.330 through the daemon: `grok` and `grok[1m]` both report
 `modelUsage.contextWindow` 1000000. On a current client the bare `grok` therefore
 carries the same 500k caveat as the twin; llmux has no guard for it yet.
 
-That 800k readout is **wrong about the backend**: xAI still cuts the request off
-at 500,000, so a session driven past 500k is rejected upstream while the client
-still shows headroom. The twin is therefore an **explicit opt-in**, not the
+The old 800k readout **overstates the published 500k window**. Requests can
+be rejected while the client still shows headroom. The twin is an **explicit opt-in**, not the
 face llmux puts on the family:
 
 - with the default pin `grok-4.7` the `grok` alias stays on the BASE row, so
@@ -424,8 +423,8 @@ face llmux puts on the family:
   it normalises a requested one, so the request still reaches xAI as
   `grok-4.7` (and still finds its effort menu).
 
-This is deliberately NOT the astra arrangement: there the alias sits on the
-`[1m]` row because the 1M figure matches the backend, here it would not.
+The `astra` alias instead sits on a `[1m]` row based on the published API window,
+not a live test of the subscription backend.
 
 ### The codex `[1m]` rows
 
@@ -464,9 +463,8 @@ advertise no aliases. Note this is the
 CATALOG window, not Claude Code's: the client sizes off the submitted id, so a
 bare `astra` was a 200k session before Claude Code 2.1.323 (type `astra[1m]` or
 pick the `[1M]` picker row for the 1M denominator) and is a 1M one since
-(measured 2026-11-21 with 2.1.330: `modelUsage.contextWindow` 1000000). The catalog
-also lists an 872,000 `max_context_window` for astra, which llmux does not
-advertise.
+(measured 2026-11-21 with 2.1.330: `modelUsage.contextWindow` 1000000). The
+[Codex picker](#codex-model-picker) uses the separate 872,000 `max_context_window`.
 
 `gpt-6.1-sol[1m]`, `gpt-6-sol[1m]` and `gpt-6-luna[1m]` (added 2026-10-06)
 follow the same pattern as astra's twin — 1000000 advertised on the strength of
@@ -477,8 +475,8 @@ is an explicit opt-in. models.json lists 272,000 / 872,000 for `gpt-6-sol` and
 `gpt-6-luna`; for `gpt-6.1-sol` it listed the same until commit `6c0cee5`
 (2026-11-17) raised the context_window to 500,000, which the base row
 advertises since 2026-11-18 (the Codex models page says the same: "GPT-6.1 Sol
-uses a default context window of 500,000 tokens in Codex"). llmux does not
-advertise the 872,000 `max_context_window`.
+uses a default context window of 500,000 tokens in Codex"). Only the temporary
+Codex picker supplies the separate 872,000 `max_context_window`.
 
 `gpt-6.1-terra[1m]` (added 2026-11-10) follows the same pattern: 1000000
 advertised on the strength of OpenAI's published 1,050,000 window (128K
@@ -633,6 +631,15 @@ Channel note: `haiku` → `claude-haiku-5-5[1m]` is on stable since v0.2.25
 (2026-10-08; [release availability](operational-reference.md#release-availability)).
 
 ## Codex model picker
+
+The **temporary Codex catalog** differs from the public `max_context` rows above.
+Checked 2026-12-15 against Codex 0.177.4, [models.json at 50c90d2e](https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/models-manager/models.json)
+and the [Codex models guide](https://learn.chatgpt.com/docs/models): the listed GPT-5.6 and GPT-6 family ids
+have a native `max_context_window` of **872,000**. Base `context_window` is **500,000** for
+6.2 Sol, 6.1 Sol and 6.1 Terra, **272,000** for the rest. `[1m]` selects the native maximum;
+`astra` follows its twin and `sol` its base. Smaller served caps and lower exact-model cache
+limits still apply. A fallback coding template does not set another model's window.
+These are client settings, not new measurements of the gateway or its compaction behavior.
 
 `llmux run --codex` fetches `/llmux/models` and supplies a temporary Codex catalog
 with backend groups, effort menus and context windows (every gemini row has an

@@ -891,6 +891,7 @@ impl Proxy {
                 }),
                 group: Some("claude".into()),
                 model: Some(model.into()),
+                context_model: None,
                 effort: None,
                 fast: Some(false),
                 ttfb_ms: None,

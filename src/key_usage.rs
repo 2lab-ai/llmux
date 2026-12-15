@@ -1726,6 +1726,7 @@ mod tests {
             }),
             group: Some("claude".into()),
             model: Some("claude-opus-5-5".into()),
+            context_model: None,
             effort: None,
             fast: Some(false),
             ttfb_ms: None,

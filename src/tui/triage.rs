@@ -1108,6 +1108,7 @@ mod tests {
                 tokens: None,
                 group: Some("claude".into()),
                 model: Some("opus".into()),
+                context_model: None,
                 effort: None,
                 fast: Some(false),
                 ttfb_ms: None,

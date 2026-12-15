@@ -110,8 +110,16 @@ itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) 
   each class on the `price_classes` parts the daemon prices separately, and the standard rates on the
   rest of each row. A class with no solved rate falls back to the model's standard rates, which
   understates it; an unbilled refusal costs nothing (2026-11-12, #278, #283).
-- Context fill is the newest main request's input plus cache plus output, set against the model window.
-  A session past 170k tokens counts as a 1M-window session.
+- Context fill uses the latest successful main response with nonzero usage (`user`, `sdk` or
+  `other`, including tool continuations). Failed or aborted calls, subagents, recaps and compactions
+  do not replace it. Fresh input + cache reads + cache writes + output count once; extended writes
+  are a subset. Unlike session totals, this excludes earlier turns and sub-inferences.
+  The denominator is the selected `/llmux/models` row, not an auto-compaction threshold.
+  For example, 300k on Grok 4.7 is 60%, including its `-build` and `-build-fast` names.
+  Unknown capacity or no measurement hides the percentage. Usage above the catalog window can
+  exceed 100%. Activity and history may carry `context_model` for lookup only; `model` still
+  groups usage. Without that hint (older logs or a client that stripped `[1m]`), only the
+  recorded id or alias is available. See [FAQ](faq.md#why-does-the-dashboard-show-60-when-claude-code-shows-more-room).
 
 ## Run it
 

@@ -1,0 +1,98 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { SessionIndex } from '../lib/sessions.mjs';
+
+const catalog = [
+  { id: 'grok-4.7', aliases: ['grok'], max_context: 500000 },
+  { id: 'grok-4.7[1m]', max_context: 500000 },
+  { id: 'or-free', max_context: 200000 },
+  { id: 'gpt-6.3-astra[1m]', aliases: ['astra'], max_context: 1000000 },
+  { id: 'gpt-6.3-astra', max_context: 272000 },
+  { id: 'gpt-6.2-sol', aliases: ['sol'], max_context: 500000 },
+  { id: 'gpt-6.2-sol[1m]', max_context: 1000000 },
+  { id: 'claude-fable-5-2[1m]', aliases: ['fable'], max_context: 1000000 },
+  { id: 'claude-opus-4-6[1m]', max_context: 1000000 },
+];
+const user_id = JSON.stringify({ session_id: 'window' });
+const row = (id, model, input, extra) => ({ id, user_id, kind: 'request', msg_kind: 'user',
+  at_ms: 1000 + id, status: 200, model, tokens: { input }, ...extra });
+function card(...completed) {
+  const ix = new SessionIndex();
+  ix.setModels(catalog);
+  ix.ingest({ activity: { completed } });
+  return ix.card(ix.get('window'));
+}
+
+test('300k of 500k is 60%; neither sub-usages nor earlier turns are current context', () => {
+  const c = card(row(1, 'grok-4.7', 100000), row(2, 'grok-4.7', 0, {
+    tokens: { input: 10000, cache_read: 245000, cache_creation: 40000, cache_creation_extended: 30000, output: 5000 },
+    sub_usage: [{ tokens: { input: 25000, output: 100 } }],
+  }));
+  assert.equal(c.tokens_in + c.tokens_out, 425100);
+  assert.equal(c.context.used, 300000);
+  assert.equal(c.context.pct, 0.6);
+  assert.deepEqual(c.context.parts, { input: 10000, cacheRead: 245000, cacheWrite: 40000, output: 5000 });
+});
+
+test('175k of 200k triggers the warning; crossing capacity does not enlarge it', () => {
+  const c = card(row(1, 'openrouter/free', 175000, { group: 'openrouter', context_model: 'or-free' }));
+  assert.equal(c.context.pct, 0.875);
+  assert.ok(c.flags.some(f => f.id === 'context'));
+  assert.equal(card(row(1, 'or-free', 220000)).context.pct, 1.1);
+});
+
+test('the latest measured main turn owns model, provider, effort and window after a switch', () => {
+  const side = ['count', 'quota', 'subagent', 'title', 'compact', 'recap', 'security', 'suggest', 'audit', 'summary', 'status'];
+  const c = card(...side.map((msg_kind, i) => row(20 + i, 'astra', 1, { msg_kind })),
+    row(10, 'astra', 50, { status: 500 }), row(9, 'astra', 20, { aborted: true }),
+    row(8, 'astra', 0), row(7, 'astra', 0, { tokens: null }),
+    row(6, 'grok-4.7-build', 300000, { msg_kind: 'other', group: 'grok', effort: 'low' }),
+    row(5, 'astra', 1, { at_ms: 1006, msg_kind: 'sdk', group: 'codex' }), row(1, 'astra', 1));
+  assert.deepEqual([c.model, c.group, c.effort], ['grok-4.7-build', 'grok', 'low']);
+  assert.equal(c.context.pct, 0.6);
+  assert.equal(c.mainRequests, 7);
+  assert.equal(c.sideRequests, side.length - 1);
+  assert.equal(c.subagentRequests, 1);
+});
+
+test('variant-aware lookup follows alias ownership without merging twin windows or prices', () => {
+  for (const [model, expected] of [[' ASTRA ', 1000000], ['gpt-6.3-astra', 272000], ['sol', 500000],
+    ['sol[1M]', 1000000], ['gpt-6.2-sol[1m]', 1000000], ['claude-fable-5-2', 1000000],
+    ['grok[1m]', 500000], ['grok-4.7[1m]', 500000], ['grok-4.7-build-fast', 500000], ['claude-opus-4-6[1m]', 1000000]]) {
+    assert.equal(card(row(1, model, 10)).context?.window, expected, model);
+  }
+  const c = card(row(1, 'gpt-6.2-sol', 10), row(2, 'gpt-6.2-sol', 20, { context_model: 'gpt-6.2-sol[1m]' }));
+  assert.equal(c.context.window, 1000000);
+  assert.deepEqual(c.models, { 'gpt-6.2-sol': 2 });
+});
+
+test('missing data never invents a window or borrows a prior model’s capacity', () => {
+  for (const model of [null, '', 'grok-4.7-builder', 'unknown[1m]', 'claude-opus-4-6', 'sol[1m][1m]']) {
+    assert.equal(card(row(1, 'grok', 5000), row(2, model, 200000)).context, null, String(model));
+  }
+  for (const extra of [{ status: 429 }, { aborted: true }, { tokens: null }, { tokens: {} }, { msg_kind: 'recap' }]) {
+    assert.equal(card(row(1, 'grok', 1000, extra)).context, null);
+  }
+  const ix = new SessionIndex();
+  ix.addRow(row(1, 'sol', 200000));
+  ix.setModels(catalog);
+  for (const max_context of [null, 0, -1, '500000']) {
+    ix.setModels([{ id: 'sol', max_context }]);
+    assert.equal(ix.card(ix.get('window')).context, null);
+  }
+});
+
+test('history restores the selected variant independently of the canonical served id', async t => {
+  const ix = new SessionIndex();
+  ix.setModels(catalog);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmux-context-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'activity.jsonl');
+  fs.writeFileSync(file, JSON.stringify({ ...row(1, 'gpt-6.3-astra', 150000), ts_ms: 1001,
+    kind: 'sdk', context_model: 'gpt-6.3-astra[1m]' }) + '\n');
+  await ix.loadHistory(file);
+  assert.equal(ix.card(ix.get('window')).context.pct, 0.15);
+});

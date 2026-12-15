@@ -394,6 +394,12 @@ Metric semantics (v1, deliberately conservative):
 
 The activity feed gains the same per-request view: a `t/s` column (e2e) on every completed row, and the click-expanded detail shows `e2e` / `est … post-delta` / `ttfb` / `first output` when recorded. Attach clients receive the same rows on `GET /llmux/dashboard` (`daily_perf`).
 
+Session history reads usage from JSON and complete Messages or Responses event streams.
+It keeps the client's `input_tokens` convention (fresh on Messages, cache-inclusive on
+Responses). A truncated stream without a terminal event contributes no tokens. This
+changes newly indexed records and legacy file reads; it does not rewrite older database
+rows. Session totals measure traffic, not the context left in the current turn.
+
 In the `sessions` tab, `o` cycles the sort (recent → tokens → requests), the mouse wheel moves the cursor, and a left-click selects the row under the pointer. When the sessions overflow, a scrollbar in the list's last column shows where you are; clicking its track or dragging its thumb scrolls the list by moving the cursor, as the wheel does. The `t/s` column is the honest per-session output rate — Σ output tokens over Σ recorded request durations (raw-io records now carry `duration_ms`; pre-field history shows `—`, never a wall-clock-span fake).
 
 ### Config tab (the config editor)
@@ -1180,14 +1186,11 @@ For account *selection*, the model string's only job is to choose the group. Any
 
 ### Context-window display for Codex models
 
-When you route to the Codex group with a bare codex id such as `gpt-6.2-sol`, Claude Code's **remaining context** indicator is wrong because the client computes the window from the **model-name string**. llmux can route and stream the request, but it cannot set Claude Code's local context-window table:
+Claude Code computes the window locally from the submitted id. Older versions assumed 200,000 tokens for an unknown id; since 2.1.323 the default assumption is 1,000,000. Neither the Messages response nor the web dashboard sets Claude Code's compaction threshold. See the [Claude Code 2.1.347 check](faq.md#why-does-the-dashboard-show-60-when-claude-code-shows-more-room).
 
-- Claude Code derives the context **window** from the model name, client-side.
-- A bare codex id can fall back to a **200,000** token window in Claude Code.
-- The Codex backend window is larger, and the `[1m]` spelling (`gpt-6.2-sol[1m]`) makes Claude Code display a **1,000,000** token window.
-- No `/v1/messages` response field or endpoint lets the proxy set the client's context window.
+`llmux run --codex` instead injects a [temporary Codex catalog](models.md#codex-model-picker). For the current GPT-5.6 and GPT-6 rows, base defaults are 272,000 or 500,000 and the native maximum is 872,000. The `[1m]` rows select up to that maximum, not a million tokens.
 
-Use the `[1m]` suffix when you want Claude Code to display a 1M window:
+To select the extended catalog row in Claude Code:
 
 ```text
 /model gpt-6.2-sol[1m]

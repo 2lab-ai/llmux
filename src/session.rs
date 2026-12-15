@@ -121,22 +121,43 @@ pub fn user_id_from_request_body(body: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Extract `(input_tokens, output_tokens)` from a persisted response body.
-///
-/// The non-streaming Anthropic Messages JSON carries a top-level `usage` object
-/// (`src/proxy/sse.rs` reads the same shape for the live path). A missing field
-/// counts as 0 so a partial/streamed body still folds without error; a non-JSON
-/// body yields `(0, 0)`. Metadata only — the body text itself is never retained.
+/// Keep the client protocol's `usage.input_tokens`: fresh input on Messages,
+/// cache-inclusive input on Responses. This is a history column, not a sum of
+/// context windows. Never turn a truncated stream's initial estimate into usage.
 pub(crate) fn tokens_from_response_body(body: &str) -> (u64, u64) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return (0, 0);
+    use serde_json::Value;
+    let counters = |usage: &Value, (input, output)| {
+        (
+            usage["input_tokens"].as_u64().unwrap_or(input),
+            usage["output_tokens"].as_u64().unwrap_or(output),
+        )
     };
-    let Some(usage) = value.get("usage") else {
-        return (0, 0);
-    };
-    let input = usage.get("input_tokens").and_then(|v| v.as_u64());
-    let output = usage.get("output_tokens").and_then(|v| v.as_u64());
-    (input.unwrap_or(0), output.unwrap_or(0))
+    if body.trim_start().starts_with('{') {
+        return serde_json::from_str::<Value>(body)
+            .map(|v| counters(&v["usage"], (0, 0)))
+            .unwrap_or_default();
+    }
+    let mut totals = (0, 0);
+    // Captured Messages/Responses streams put one JSON object on each data
+    // line. Skip the (often very large) text and tool deltas without decoding.
+    for data in body.lines().filter_map(|l| l.strip_prefix("data:")) {
+        if !data.contains("\"usage\"") && !data.contains("\"message_stop\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        match v["type"].as_str() {
+            Some("message_start") => totals = counters(&v["message"]["usage"], (0, 0)),
+            Some("message_delta") => totals = counters(&v["usage"], totals),
+            Some("message_stop") => return totals,
+            Some("response.completed" | "response.incomplete" | "response.failed") => {
+                return counters(&v["response"]["usage"], (0, 0));
+            }
+            _ => {}
+        }
+    }
+    (0, 0)
 }
 
 /// Mutable accumulator while folding; finalized into a [`Session`].
@@ -388,6 +409,20 @@ mod tests {
             user_id_from_request_body(r#"{"metadata":{"user_id":42}}"#),
             None
         );
+    }
+
+    #[test]
+    fn tokens_from_completed_streams_keep_wire_semantics_and_ignore_repeated_totals() {
+        let messages = concat!(
+            "event: message_start\r\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":20}}}\r\n\r\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}\n\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":8}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        assert_eq!(tokens_from_response_body(messages), (3, 8));
+        let response = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":23,\"input_tokens_details\":{\"cached_tokens\":20},\"output_tokens\":8}}}\n\n";
+        assert_eq!(tokens_from_response_body(&response.repeat(2)), (23, 8));
+        assert_eq!(tokens_from_response_body("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9}}}\n\n"), (0, 0));
     }
 
     #[test]
