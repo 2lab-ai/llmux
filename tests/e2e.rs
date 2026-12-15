@@ -9819,11 +9819,11 @@ async fn bridged_responses_audio_history_is_placeholder_and_new_audio_refused() 
     .await
     .unwrap();
     assert_eq!(refused.status(), 400);
-    assert!(refused
-        .text()
-        .await
-        .unwrap()
-        .contains("does not take audio input"));
+    let detail = refused.text().await.unwrap();
+    assert!(
+        detail.contains(&format!("`{model}` does not take audio input")),
+        "{detail}"
+    );
     assert!(mock.seen().is_empty());
 
     let history = post(serde_json::json!([

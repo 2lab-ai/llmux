@@ -158,11 +158,17 @@ pub fn gate_messages(body: &mut Value, model: &str, helper: bool) -> Result<bool
             "messages[{index}]: audio blocks are only supported on `user` messages"
         ));
     }
-    let current = messages
+    // A trailing assistant message is a prefill of the reply, not a finished
+    // turn: the current turn ends at the last user message.
+    let end = messages
+        .iter()
+        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .map_or(0, |i| i + 1);
+    let current = messages[..end]
         .iter()
         .rposition(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
         .map_or(0, |i| i + 1);
-    if !helper && messages[current..].iter().any(message_has_audio) {
+    if !helper && messages[current..end].iter().any(message_has_audio) {
         return Err(refusal(model));
     }
     Ok(strip_audio(body))
@@ -186,14 +192,25 @@ pub fn strip_audio(body: &mut Value) -> bool {
     replaced
 }
 
-/// An `input` item the model produced (its message, reasoning, a tool call):
-/// what comes after the last one is the current turn.
+/// An `input` item the model or the server produced (its message, reasoning,
+/// a tool call, a compaction, an MCP listing or approval request): what comes
+/// after the last one is the current turn.
 fn is_model_output(item: &Value) -> bool {
     item.get("role").and_then(Value::as_str) == Some("assistant")
-        || item
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t == "reasoning" || t.ends_with("_call"))
+        || item.get("type").and_then(Value::as_str).is_some_and(|t| {
+            matches!(
+                t,
+                "reasoning"
+                    | "compaction"
+                    | "compaction_summary"
+                    | "mcp_list_tools"
+                    | "mcp_approval_request"
+            ) || t.ends_with("_call")
+        })
+}
+
+fn is_input_audio(part: &Value) -> bool {
+    part.get("type").and_then(Value::as_str) == Some("input_audio")
 }
 
 /// Gate every `input_audio` part of a Responses request, in place, by the
@@ -206,14 +223,26 @@ pub fn gate_responses(input: &mut Value, model: &str, takes_audio: bool) -> Resu
     let Some(items) = input.get_mut("input").and_then(Value::as_array_mut) else {
         return Ok(());
     };
+    // A clip off a user item is refused before anything is rewritten, for
+    // any model: history replacement never hides a malformed request.
+    for (item_index, item) in items.iter().enumerate() {
+        let user = item.get("role").and_then(Value::as_str) == Some("user");
+        let parts = item.get("content").and_then(Value::as_array);
+        if let Some(part_index) = parts.and_then(|p| p.iter().position(is_input_audio)) {
+            if !user {
+                return Err(format!(
+                    "input[{item_index}].content[{part_index}]: input_audio is only supported on `user` items"
+                ));
+            }
+        }
+    }
     let current = items.iter().rposition(is_model_output).map_or(0, |i| i + 1);
     for (item_index, item) in items.iter_mut().enumerate() {
-        let user = item.get("role").and_then(Value::as_str) == Some("user");
         let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) else {
             continue;
         };
         for (part_index, part) in parts.iter_mut().enumerate() {
-            if part.get("type").and_then(Value::as_str) != Some("input_audio") {
+            if !is_input_audio(part) {
                 continue;
             }
             let path = format!("input[{item_index}].content[{part_index}]");
@@ -223,11 +252,6 @@ pub fn gate_responses(input: &mut Value, model: &str, takes_audio: bool) -> Resu
                 }
                 *part = json!({"type": "input_text", "text": PLACEHOLDER});
                 continue;
-            }
-            if !user {
-                return Err(format!(
-                    "{path}: input_audio is only supported on `user` items"
-                ));
             }
             if part.get("file_id").is_some() {
                 return Err(format!(
@@ -496,5 +520,44 @@ mod tests {
         ]});
         gate_responses(&mut input, "gpt-6.2-sol", false).unwrap();
         assert_eq!(input["input"][0]["content"][0]["text"], PLACEHOLDER);
+    }
+
+    /// A trailing assistant prefill does not end the turn: the clip before it
+    /// is the turn's own input.
+    #[test]
+    fn audio_before_an_assistant_prefill_is_the_current_turn() {
+        let mut body = json!({"messages": [
+            {"role": "user", "content": [audio_block()]},
+            {"role": "assistant", "content": "The clip says"},
+        ]});
+        assert!(gate_messages(&mut body, "claude-opus-5-5", false).is_err());
+    }
+
+    /// A compaction item is the server's output: a clip before it is history.
+    #[test]
+    fn responses_compaction_is_a_turn_boundary() {
+        let mut input = json!({"input": [
+            {"type": "message", "role": "user", "content": [responses_clip("audio/wav")]},
+            {"type": "compaction", "encrypted_content": "opaque"},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go on"}]},
+        ]});
+        gate_responses(&mut input, "gpt-6.2-sol", false).unwrap();
+        assert_eq!(input["input"][0]["content"][0]["text"], PLACEHOLDER);
+    }
+
+    /// The role check comes first: an assistant item's clip is refused even
+    /// where history replacement would otherwise have hidden it.
+    #[test]
+    fn responses_non_user_audio_is_refused_before_history_rewrite() {
+        let input = json!({"input": [
+            {"type": "message", "role": "assistant", "content": [responses_clip("audio/wav")]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "next"}]},
+        ]});
+        for takes in [true, false] {
+            assert!(gate_responses(&mut input.clone(), "m", takes)
+                .unwrap_err()
+                .contains("`user` items"));
+        }
     }
 }

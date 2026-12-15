@@ -99,7 +99,7 @@ client ─► forward::forward
 Placeholder rule (G4 and history): on a model without audio, a clip in the current turn of a main request — every
 Messages message after the last `assistant` one, every Responses item after the model's last output (assistant message,
 reasoning, `*_call`) — is refused; a clip only in earlier turns, or any clip in a harness request (title, status, quota,
-a rerouted tier request), is replaced by `[audio clip omitted: <model> does not take audio input]` (Responses:
+a rerouted tier request), is replaced by `[audio clip omitted: this model does not take audio input]` (Responses:
 `input_text`). The pre-check on the raw body (`audio"` or any `\u` escape) is sound: an escaped tag needs a `\u`.
 
 Review round 1 (ROL on 65187a0): escaped tags bypassed the byte pre-check; only the last message counted as the turn;
@@ -117,3 +117,9 @@ no longer parsed at entry. The claim that bridged Responses requests refuse hist
 rewrites the native input before the bridge converts it — and is now pinned by
 `bridged_responses_audio_history_is_placeholder_and_new_audio_refused`. Also `responses_tool_only_turn_treats_earlier_audio_as_history`,
 `catalog_rows_from_an_older_daemon_default_to_text_and_image`.
+
+Review round 3 (ROL on 7dab848): the Responses role check ran after history replacement (an assistant item's clip could
+pass as placeholder) → checked first for every item; `compaction` / `compaction_summary` / `mcp_list_tools` /
+`mcp_approval_request` items are turn boundaries; a trailing assistant prefill no longer pushes the user's clip into
+history (Messages). Tests: `responses_non_user_audio_is_refused_before_history_rewrite`,
+`responses_compaction_is_a_turn_boundary`, `audio_before_an_assistant_prefill_is_the_current_turn`.
