@@ -5,7 +5,7 @@ including Claude models served through the SDK; see [endpoint activity](../docs/
 Node.js/npm are required only on a daemon serving Claude-through-Codex, not by the
 native Islands UI itself.
 
-Native Qt 6/QML/Kirigami shell for Arch Linux and KDE Plasma. It uses the
+Native Qt 6/QML/Kirigami shell for Linux and KDE Plasma. It uses the
 same Rust semantic state, reducer, daemon protocol, privacy rules, and receipt
 projection as the cross-platform `llmux-islands-core`; QML only renders state
 and dispatches semantic actions.
@@ -13,6 +13,57 @@ and dispatches semantic actions.
 The live application starts as a compact closed island on Plasma Wayland and
 tray-only on other supported desktops, fetches the real daemon dashboard, and
 never hydrates production state from its checked-in test fixture.
+
+## Install with Homebrew
+
+The `llmux-islands` cask selects a prebuilt `llmux-islands-linux` for x86_64
+or arm64. It uses your distribution's Qt 6.8+, Kirigami 6 and LayerShellQt 6
+libraries and QML modules. Install the runtime packages first.
+
+**Arch Linux and CachyOS**
+
+```sh
+sudo pacman -S --needed gtk3 kirigami layer-shell-qt libcanberra libnotify \
+  qqc2-desktop-style qt6-base qt6-declarative qt6-svg qt6-wayland
+```
+
+**Debian 13**
+
+```sh
+sudo apt install liblayershellqtinterface6 layer-shell-qt qt6-wayland \
+  qt6-qpa-plugins qt6-svg-plugins qml6-module-org-kde-kirigami \
+  qml6-module-org-kde-desktop qml6-module-qt-labs-platform \
+  qml6-module-qtqml-workerscript
+```
+
+Choose one channel. Naming both packages grants [Homebrew trust](https://docs.brew.sh/Tap-Trust#installing-from-a-tap)
+to the matching CLI and cask.
+
+**Stable**
+
+```sh
+brew install 2lab-ai/tap/llmux 2lab-ai/tap/llmux-islands
+```
+
+**Rolling preview**
+
+```sh
+brew install 2lab-ai/tap/llmux-preview 2lab-ai/tap/llmux-islands-preview
+```
+
+Open **llmux Islands (Homebrew)** or **llmux Islands (Homebrew Preview)** in
+the application menu, or run `llmux-islands-linux`.
+The cask links the matching CLI beside the app for local daemon startup and
+authentication. To check Qt and QML loading independently of the display or
+daemon, run the installed binary directly.
+
+```sh
+QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QSG_RHI_BACKEND=software \
+  "$(brew --prefix)/bin/llmux-islands-linux" --smoke-test
+```
+
+Use `llmux update` to upgrade the app and CLI on the active channel. Switch
+both with `llmux channel preview` or `llmux channel stable`. Reopen the app after the change.
 
 ## Build and run on Arch Linux
 
@@ -73,9 +124,8 @@ Normal startup never loads the fixture: it starts empty, briefly opens the
 boot island, and closes it after one second only when a tray is available.
 
 `packaging/arch/PKGBUILD` builds the release binary and installs its desktop
-entry, AppStream metadata, SVG icon, and license. Package-owned installs never
-self-overwrite or invoke `sudo`, `pacman`, or an AUR helper from the app; the
-maintenance receipt instead gives the exact package-manager instruction.
+entry, AppStream metadata, SVG icon, and license. For pacman-owned installs,
+the app shows an update command for your package manager.
 The clean-container CI runs this PKGBUILD as an unprivileged `makepkg` user,
 installs the resulting package, and smoke-launches the installed binary.
 

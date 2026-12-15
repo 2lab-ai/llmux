@@ -419,14 +419,14 @@ The `misc` tab (`?`) carries the keybinding reference plus daemon facts. The ref
 
 ### Homebrew channels
 
-```bash
-brew install 2lab-ai/tap/llmux
-brew install --cask 2lab-ai/tap/llmux-islands    # app + CLI, stable
-brew install 2lab-ai/tap/llmux-preview
-brew install --cask 2lab-ai/tap/llmux-islands-preview
-```
+Pick one channel. On Linux, install the [Qt and KDE runtime packages](../llmux-islands-linux/README.md#install-with-homebrew) before the app.
 
-Use `llmux-preview` (and the `llmux-islands-preview` cask) for the rolling preview channel; use the stable `llmux` formula and `llmux-islands` cask for normal daily work. Which features landed in which release: [release availability](#release-availability).
+| Channel | App and CLI | CLI only |
+| --- | --- | --- |
+| Stable | `brew install 2lab-ai/tap/llmux 2lab-ai/tap/llmux-islands` | `brew install 2lab-ai/tap/llmux` |
+| Preview | `brew install 2lab-ai/tap/llmux-preview 2lab-ai/tap/llmux-islands-preview` | `brew install 2lab-ai/tap/llmux-preview` |
+
+Both channels select `LlmuxIslands.app` on macOS or `llmux-islands-linux` on Linux (x86_64 or arm64). See [installing Islands](llmux-islands.md#install) for cask-only installs, Homebrew trust and how to launch the app.
 
 ### Channels and updating
 
@@ -499,7 +499,7 @@ the upgrade is **unknown**; existing logs are not silently imported.
 
 ### Release availability
 
-Stable is v0.2.27 (2026-11-21). Preview is rolling and carries whatever landed on `main` after the last tag. This table says which release each user-visible feature needs.
+See the [latest stable release](https://github.com/2lab-ai/llmux/releases/latest) for the current version. Preview tracks `main`. The table below compares earlier stable releases through v0.2.27 with preview.
 
 | Feature | Stable 0.2.25 (2026-10-08) | Stable 0.2.26 (2026-10-26) | Stable 0.2.27 (2026-11-21) | Preview |
 |---|---|---|---|---|
@@ -531,9 +531,7 @@ Stable is v0.2.27 (2026-11-21). Preview is rolling and carries whatever landed o
 
 Note on 0.2.24 local control (an older stable, before the columns above): the 0.2.24 Islands app sends loopback requests without a key, while the daemon requires an admin credential on `/llmux/*`, so that app cannot read a daemon locally. This is confirmed from source (`LlmuxClient.swift`, `server.rs`), not reproduced in a running GUI. `llmux update` moves a 0.2.24 install to 0.2.25.
 
-Install per channel: `brew install --cask 2lab-ai/tap/llmux-islands` installs the app plus the stable CLI; `brew install 2lab-ai/tap/llmux` installs the stable CLI only; `brew install --cask 2lab-ai/tap/llmux-islands-preview` / `brew install 2lab-ai/tap/llmux-preview` are the preview equivalents; `llmux channel preview|stable` switches both.
-
-The Islands cask and formula must be on the same channel; a new app with an old CLI shows an update instruction.
+Use the [Homebrew channel commands](#homebrew-channels) to install the matching cask and formula. `llmux channel preview` and `llmux channel stable` switch both when the cask is installed.
 
 ### How a preview reaches brew
 

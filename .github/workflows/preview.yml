@@ -1,7 +1,7 @@
 name: Preview
 
-# Publishes a prerelease `preview-<YYYY-MM-DD-HHMM>-<sha12>` with 4 binaries
-# + SHA256SUMS on every push to main (and on demand). The tap's
+# Publishes a prerelease `preview-<YYYY-MM-DD-HHMM>-<sha12>` with four CLI
+# binaries, macOS and Linux Islands apps, and SHA256SUMS. The tap's
 # bump-llmux-preview job derives the brew version (YYYY.MM.DD.HHMM)
 # from this tag, so the tag format is load-bearing.
 
@@ -174,6 +174,9 @@ jobs:
             llmux-islands/LlmuxIslands-*.zip
             llmux-islands/LlmuxIslands-*.zip.sha256
 
+  islands-linux:
+    uses: ./.github/workflows/package-islands-linux.yml
+
   # The tap bump is part of publishing (a preview nobody can `brew upgrade` to
   # is not published), so its script is regression-tested before the release is
   # created — a broken bump script blocks the publish instead of shipping a
@@ -192,7 +195,7 @@ jobs:
         run: .github/scripts/tests/bump-tap-preview.test.sh
 
   publish:
-    needs: [preflight, build, islands, tap-bump-test]
+    needs: [preflight, build, islands, islands-linux, tap-bump-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -211,7 +214,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release
-          for asset in llmux-macos-aarch64 llmux-macos-x86_64 llmux-linux-x86_64 llmux-linux-aarch64; do
+          for asset in llmux-macos-aarch64 llmux-macos-x86_64 llmux-linux-x86_64 llmux-linux-aarch64 \
+              llmux-islands-linux-x86_64.tar.gz llmux-islands-linux-aarch64.tar.gz; do
             cp "artifacts/$asset/$asset" "release/$asset"
           done
           # islands app rides the same preview prerelease (from the `islands` job)
@@ -222,7 +226,7 @@ jobs:
             echo "Preview build \`${{ needs.preflight.outputs.build_id }}\` from ${{ needs.preflight.outputs.commit }}."
             echo
             echo "Install (daemon): \`brew install 2lab-ai/tap/llmux-preview\`"
-            echo "Install (menu-bar app): \`brew install 2lab-ai/tap/llmux-islands-preview\`"
+            echo "Install app and CLI on macOS or Linux with \`brew install 2lab-ai/tap/llmux-preview 2lab-ai/tap/llmux-islands-preview\`"
             echo
             echo '```'
             cat release/SHA256SUMS
@@ -243,6 +247,8 @@ jobs:
             release/llmux-macos-x86_64
             release/llmux-linux-x86_64
             release/llmux-linux-aarch64
+            release/llmux-islands-linux-x86_64.tar.gz
+            release/llmux-islands-linux-aarch64.tar.gz
             release/LlmuxIslands-*.zip
             release/SHA256SUMS
 
