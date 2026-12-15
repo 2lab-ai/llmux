@@ -369,6 +369,9 @@ matching snapshot contributes just the missing suffix. A conflicting snapshot is
 an error, not a successful call with empty arguments. When the output cap ends a
 turn, llmux keeps the partial text and completed calls. An unfinished call stays
 inert even if its argument prefix is valid JSON (`completion_cap*`, 2026-12-15).
+After a conversion error, llmux sends no further output. If the relay receives
+a terminal usage record, llmux still counts it once
+(`completion_rejected_tool_still_meters_the_first_terminal_once`, 2026-12-15).
 
 Claude Code can carry an explicit assistant phase on a text block (`llmux_phase`).
 Only the originating provider gets that phase back. A phase that arrives after

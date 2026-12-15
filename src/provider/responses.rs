@@ -1171,10 +1171,10 @@ impl ResponsesSseConverter {
     }
 
     fn fail(&mut self, out: &mut Vec<u8>, message: &str) {
-        if self.finished {
+        if self.finished || self.error.is_some() {
             return;
         }
-        self.finished = true;
+        // Stop delivery now, but the upstream may still report billable usage.
         self.error = Some(message.to_string());
         Self::emit(
             out,
@@ -1551,6 +1551,17 @@ impl SseTransform for ResponsesSseConverter {
             })
             .unwrap_or_default();
 
+        let terminal = matches!(
+            event_type.as_str(),
+            "response.completed" | "response.incomplete" | "response.failed"
+        );
+        if terminal {
+            self.record_usage(value.get("response"));
+        }
+        if self.error.is_some() {
+            self.finished = terminal;
+            return out;
+        }
         match event_type.as_str() {
             "response.created" => {
                 if let Some(id) = value
@@ -1578,7 +1589,6 @@ impl SseTransform for ResponsesSseConverter {
             }
             "response.completed" => {
                 let response = value.get("response");
-                self.record_usage(response);
                 // A `response.completed` envelope carrying `status:
                 // "incomplete"` contradicts itself; the status is the truth
                 // about what happened to the turn, so it wins.
@@ -1594,12 +1604,8 @@ impl SseTransform for ResponsesSseConverter {
                     self.complete(&mut out, None);
                 }
             }
-            "response.incomplete" => {
-                self.record_usage(value.get("response"));
-                self.incomplete(&mut out, value.get("response"));
-            }
+            "response.incomplete" => self.incomplete(&mut out, value.get("response")),
             "response.failed" => {
-                self.record_usage(value.get("response"));
                 // `error` may be the OpenAI object shape ({message}) or the
                 // xAI string shape (external review N4; same class as the
                 // HTTP-error condense fix — never flatten a string error to
@@ -1626,6 +1632,7 @@ impl SseTransform for ResponsesSseConverter {
                 }
             }
         }
+        self.finished = terminal;
         out
     }
 
@@ -2614,6 +2621,38 @@ mod tests {
             converter.into_message_json().unwrap()["content"][0]["text"],
             "hello"
         );
+    }
+
+    #[test]
+    fn completion_rejected_tool_still_meters_the_first_terminal_once() {
+        let frames = completed_with_tool_args(r#"{"x":1}"#);
+        for kind in [
+            "response.completed",
+            "response.incomplete",
+            "response.failed",
+        ] {
+            let (converter, events) = run(&[
+                frames[1].clone(),
+                json!({"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":null}),
+                json!({"type":"response.output_text.delta","delta":"must not escape"}),
+                json!({"type":kind,"response":{"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":20}}}),
+                json!({"type":"response.completed","response":{"usage":{"input_tokens":999,"output_tokens":999}}}),
+            ]);
+            assert_eq!(
+                types(&events),
+                ["message_start", "content_block_start", "error"]
+            );
+            let usage = converter.usage();
+            assert_eq!(
+                (
+                    usage.input_tokens,
+                    usage.cache_read_input_tokens,
+                    usage.output_tokens
+                ),
+                (60, Some(40), 20)
+            );
+            assert!(converter.into_message_json().is_none());
+        }
     }
 
     #[test]
