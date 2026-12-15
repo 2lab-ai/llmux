@@ -494,6 +494,10 @@ pub fn web_search_requests(usage: &serde_json::Value) -> Option<u64> {
         .and_then(serde_json::Value::as_u64)
 }
 
+pub(crate) fn response_failed(response: &serde_json::Value) -> bool {
+    response["status"] == "failed" || !response["error"].is_null()
+}
+
 /// Saturating add of two optional counters where `None` means "unavailable":
 /// the sum is present iff at least one operand reported a value. Shared by the
 /// stream-usage accumulator and the model-usage aggregation.

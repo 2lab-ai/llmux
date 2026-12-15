@@ -375,8 +375,11 @@ call, including its start. Other clients keep incremental argument deltas.
 ```
 output_item.added(function_call)  → bind the item, call ID and name; Claude Code
                                     waits for confirmation before the start
-output_item.added(message)        → attach a known phase, or a scoped reference
-                                    for a Claude Code session awaiting a phase
+output_item.added(message)        → append each initial text prefix once; validate repeats
+start_wire(text)                  → known phase, or a new scoped reference per segment;
+                                    without a session, stream without a reference
+close_wire(text)                  → record the exact byte range sent under that reference
+validated terminal                → remember each segment's scoped fingerprint and phase
 text/thinking delta               → accumulate; open the wire for it only if free
 function_call_arguments.delta     → accumulate; pump if that tool holds the wire
 content_part.done(part_key)       → mark THAT part done; if it holds the wire:
@@ -385,6 +388,7 @@ content_part.done(part_key)       → mark THAT part done; if it holds the wire:
                                     instead of draining at the terminal event
 output_item.done(item_key)        → close finished parts; provisional tools hold
                                     the slot until confirmed or interrupted
+terminal with failed status/error → record usage and fail before releasing any new call
 terminal (complete/incomplete)    → reconcile snapshots, validate, then flush_all()
 terminal validation error         → discard this event’s staged bytes; emit one
                                     error, retaining the reported usage
@@ -526,16 +530,23 @@ full formatting, lint and regression gate with `just check`.
 
 ## Trace deviations
 
+- **MODIFIED (2026-12-16)** A failed status or non-null provider error wins
+  over the outer event name and cap reason. Test:
+  `failed_terminal_cannot_release_a_tool_even_with_a_cap_reason`.
+
 - **MODIFIED (2026-12-15)** Claude Code must not see an unconfirmed tool start:
   a malformed JSON marker alone still produced a tool validation error on the
   next turn. See `claude_code_never_sees_an_interrupted_tool_or_loses_its_confirmed_sibling`
   and `claude_code_routed_helper_does_not_attempt_an_interrupted_read`.
-- **ADDED (2026-12-15)** A late assistant phase can arrive after text has
-  streamed. `PhaseSession` associates a reference on the block start with a
-  provider-qualified phase only after validation. Replay requires a matching
-  tenant, session and text fingerprint; no text or ciphertext is retained.
-  Without a session, unphased text waits for a snapshot or the terminal event.
-  See `scoped_phase_streams_the_first_delta_then_binds_only_a_validated_snapshot`.
+- **MODIFIED (2026-12-16)** Claude Code streams text without waiting for a
+  phase. With no usable session, send only labels known at block start. With
+  a session, each unresolved start gets a fresh reference. `PhaseSession`
+  binds it to the bytes sent under that wire index only after validation,
+  not to the aggregate text of a resumed item. An edited or joined fragment
+  cannot replay a reference. The next Claude Code request must match the
+  tenant, device/session and originating provider. The cache retains no text.
+  See `scoped_phase_streams_the_first_delta_then_binds_only_a_validated_snapshot`
+  and the `segments_*` tests.
 - **MODIFIED (2026-12-15)** Anonymous output now gets sequential item slots, not
   emitted block offsets. Hidden reasoning no longer binds to the next tool.
 - **ADDED (2026-12-15)** A provisional close waits for terminal validation. Only

@@ -396,19 +396,31 @@ including routed coding helpers, llmux waits to announce a tool until the
 arguments are valid and the provider confirms the item or completes the turn.
 An explicit `status: completed` can release the call before the turn ends.
 A cap does not confirm a statusless call, even with complete JSON. Partial
-text, reported usage and confirmed sibling calls survive. Other Messages
+text, reported usage and confirmed sibling calls survive. A failed status or
+non-null error takes precedence over the cap reason: llmux retains usage but
+does not release new calls from that terminal response. Other Messages
 clients can receive partial argument deltas: never run a block after a parse
 error or treat missing input as an empty object.
 
-**Assistant phases.** Claude Code echoes `llmux_phase` from a text block's
-start. Known phases travel directly. With a session identity, a block that
-starts without a phase streams immediately with an opaque reference. If a
-later snapshot supplies a phase, the daemon retains only its provider-qualified
-label and a fingerprint of the tenant, session and text (4,096 references,
-in memory). Restart, eviction or an edited block leaves that late phase unset.
-Without a usable session identity, llmux buffers unphased text and following
-blocks until the phase or the end of the response. Only the originating
-provider gets a phase back. Native Messages requests strip the extension.
+**Assistant phases.** Claude Code receives text without waiting for the
+upstream phase. If the phase is known when a text block starts, llmux sends
+it in `llmux_phase`. Without a usable tenant and `metadata.user_id`, llmux
+sends no reference and cannot add a later phase to an already streamed block.
+The non-streaming aggregate can still include a phase supplied at completion.
+
+With a session identity, each unphased text block gets its own opaque
+reference, even when an interleaved message resumes. After validating the
+turn, llmux stores the provider-qualified phase and a fingerprint of the
+tenant, session and exact text of that fragment (4,096 references in memory).
+Only unchanged assistant blocks echoed by Claude Code in the same scope can
+restore a late phase to the originating provider. Edited or joined fragments,
+failed turns, eviction and restarts leave the reference unresolved. Native
+Messages requests strip the extension. Repeated announcements of the same
+text prefix do not duplicate it; a changed prefix fails the turn.
+
+Local converter tests (2026-12-16): `segments_unscoped_client_streams_text_and_confirmed_tool_before_terminal`,
+`segments_split_text_replays_only_validated_wire_fragments_on_the_next_request`
+and `segments_repeated_text_announcement_validates_each_original_prefix`.
 
 Evidence (2026-12-15): `coding_controls_*`, `terminal_*`, `review_cap_*`,
 `completion_rejected_tool_still_meters_the_first_terminal_once`,

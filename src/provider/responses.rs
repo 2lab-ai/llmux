@@ -223,6 +223,23 @@ fn tool_args_executable(args: &str) -> bool {
             .unwrap_or(false)
 }
 
+/// The standalone phase-replay adapter can defer a start until its label is
+/// known. Client delivery must stream even when no session can be scoped.
+#[derive(Debug)]
+enum PhaseDelivery {
+    Buffered,
+    Client(Option<PhaseSession>),
+}
+
+/// One emitted fragment of an upstream text part. The same part can resume
+/// at a different wire index after another item claims the stream.
+#[derive(Debug)]
+struct PhaseSegment {
+    id: ulid::Ulid,
+    wire_index: usize,
+    bytes: std::ops::Range<usize>,
+}
+
 /// One upstream CONTENT PART's accumulated content. Blocks are keyed by
 /// upstream identity, not by arrival order: a part keeps its own buffer while
 /// a different one holds the single Anthropic wire slot, so interleaved
@@ -237,15 +254,17 @@ struct AggBlock {
     /// `None` identifies the signed reasoning block, separate from summaries.
     part: Option<u64>,
     phase: Option<String>,
-    phase_ref: Option<ulid::Ulid>,
+    /// Each wire start can cover only a slice of this upstream part. Record
+    /// byte ranges, not copies of the text; publish only on a valid terminal.
+    phase_segments: Vec<PhaseSegment>,
     /// A full snapshot may repeat, but no later event may revise it.
     snapshot: bool,
     text: String,
     tool_id: String,
     tool_name: String,
     tool_args: String,
-    /// The announcement's prefix is already in `tool_args`; retain only its length.
-    announced_bytes: usize,
+    /// The original announcement is a prefix of the accumulated payload.
+    announced_bytes: Option<usize>,
     /// Anthropic index of the wire block currently carrying this item.
     /// `None` while the item is buffered or already closed.
     wire_index: Option<usize>,
@@ -289,6 +308,25 @@ impl AggBlock {
             block[super::responses_request::PHASE_FIELD] = json!(phase);
         }
         block
+    }
+
+    /// Repeated announcements must match the original prefix, not the
+    /// growing payload. An announcement can also arrive after the first delta.
+    fn announce(&mut self, data: &Value) -> Result<(), &'static str> {
+        let prefix = data.as_str().ok_or("expected a string output payload")?;
+        if let Some(len) = self.announced_bytes {
+            if self.payload().get(..len) != Some(prefix) {
+                return Err("conflicting output announcement");
+            }
+        } else {
+            if self.payload().is_empty() {
+                self.append(data, false)?;
+            } else if !self.payload().starts_with(prefix) {
+                return Err("conflicting output announcement");
+            }
+            self.announced_bytes = Some(prefix.len());
+        }
+        Ok(())
     }
 
     /// Deltas append; a snapshot includes the bytes already delivered. Never
@@ -538,7 +576,7 @@ pub struct ResponsesSseConverter {
     /// [`Self::with_reasoning_replay`].
     reasoning_flavor: Option<ResponsesFlavor>,
     phase_flavor: Option<ResponsesFlavor>,
-    phase_session: Option<PhaseSession>,
+    phase_delivery: PhaseDelivery,
     confirmed_tools_only: bool,
     items: OutputItems,
 }
@@ -579,7 +617,7 @@ impl ResponsesSseConverter {
             announced_tool_ids: Vec::new(),
             reasoning_flavor: None,
             phase_flavor: None,
-            phase_session: None,
+            phase_delivery: PhaseDelivery::Buffered,
             confirmed_tools_only: false,
             items: OutputItems::default(),
         }
@@ -634,7 +672,7 @@ impl ResponsesSseConverter {
         phase_session: Option<PhaseSession>,
     ) -> Self {
         self.confirmed_tools_only = confirmed_tools_only;
-        self.phase_session = phase_session;
+        self.phase_delivery = PhaseDelivery::Client(phase_session);
         self
     }
 
@@ -731,13 +769,13 @@ impl ResponsesSseConverter {
             part,
             item,
             phase,
-            phase_ref: None,
+            phase_segments: Vec::new(),
             snapshot: false,
             text: String::new(),
             tool_id: String::new(),
             tool_name: String::new(),
             tool_args: String::new(),
-            announced_bytes: 0,
+            announced_bytes: None,
             wire_index: None,
             wired: false,
             emitted: 0,
@@ -771,23 +809,14 @@ impl ResponsesSseConverter {
         }
         let block = &mut self.blocks[pos];
         block.check_tool(item)?;
-        if added && !initial {
-            // Repeated announcements are not deltas, even after more bytes
-            // have arrived. Only the original prefix may be repeated.
-            if let Some(args) = item.get("arguments") {
-                if args.as_str() != block.tool_args.get(..block.announced_bytes) {
-                    return Err("conflicting tool announcement");
-                }
-            }
-            return Ok(());
-        }
         if !added {
             return self.items.tool_data(block, ToolData::Completion, item);
         }
         if let Some(args) = item.get("arguments") {
-            block.append(args, false)?;
+            block.announce(args)?;
+        } else if initial {
+            block.announced_bytes = Some(0);
         }
-        block.announced_bytes = block.tool_args.len();
         Ok(())
     }
 
@@ -877,7 +906,11 @@ impl ResponsesSseConverter {
                 } else {
                     self.route(id, i as u64, BlockKind::Text)
                 };
-                self.blocks[pos].append(&part["text"], !added)?;
+                if added {
+                    self.blocks[pos].announce(&part["text"])?;
+                } else {
+                    self.blocks[pos].append(&part["text"], true)?;
+                }
             }
         }
         Ok(())
@@ -1061,8 +1094,15 @@ impl ResponsesSseConverter {
         let content_block = match block.kind {
             BlockKind::Text => {
                 let mut start = block.text_block("");
-                if self.phase_session.is_some() && block.phase.is_none() {
-                    let id = block.phase_ref.get_or_insert_with(ulid::Ulid::new);
+                if matches!(self.phase_delivery, PhaseDelivery::Client(Some(_)))
+                    && block.phase.is_none()
+                {
+                    let id = ulid::Ulid::new();
+                    block.phase_segments.push(PhaseSegment {
+                        id,
+                        wire_index: index,
+                        bytes: block.emitted..block.emitted,
+                    });
                     start[super::responses_request::PHASE_FIELD] = json!(format!("ref:{id}"));
                 }
                 start
@@ -1118,7 +1158,14 @@ impl ResponsesSseConverter {
         if let Some(index) = self.blocks[pos].wire_index.take() {
             // A confirmed no-argument call has no deltas. Spell its empty
             // object explicitly for clients that parse only partial_json.
-            let block = &self.blocks[pos];
+            let block = &mut self.blocks[pos];
+            if let Some(segment) = block
+                .phase_segments
+                .last_mut()
+                .filter(|s| s.wire_index == index)
+            {
+                segment.bytes.end = block.emitted;
+            }
             if block.kind == BlockKind::ToolUse && block.snapshot && block.tool_args.is_empty() {
                 self.delta(
                     out,
@@ -1149,7 +1196,8 @@ impl ResponsesSseConverter {
     // A block start cannot be retracted or amended. Keep later blocks behind
     // an unresolved start so parallel calls and assistant text stay in order.
     fn awaiting_confirmation(&self, pos: usize) -> bool {
-        let hold_text = self.phase_flavor.is_some() && self.phase_session.is_none();
+        let hold_text =
+            self.phase_flavor.is_some() && matches!(self.phase_delivery, PhaseDelivery::Buffered);
         let unlinked = self.items.has_pending();
         (hold_text || self.confirmed_tools_only || unlinked)
             && self.blocks[..=pos].iter().rev().any(|b| {
@@ -1403,10 +1451,12 @@ impl ResponsesSseConverter {
         self.flush_all(out);
         // Publish only after validating the whole turn, before the caller can
         // see message_stop. A rejected snapshot must never seed a replay.
-        if let Some(session) = &self.phase_session {
+        if let PhaseDelivery::Client(Some(session)) = &self.phase_delivery {
             for block in &self.blocks {
-                if let (Some(id), Some(phase)) = (block.phase_ref, &block.phase) {
-                    session.remember(id, &block.text, phase);
+                if let Some(phase) = &block.phase {
+                    for segment in &block.phase_segments {
+                        session.remember(segment.id, &block.text[segment.bytes.clone()], phase);
+                    }
                 }
             }
         }
@@ -1650,6 +1700,15 @@ impl SseTransform for ResponsesSseConverter {
                             .or_else(|| l.strip_prefix("event:"))
                     })
                     .map(|s| s.trim().to_string())
+            })
+            .map(|kind| {
+                if matches!(kind.as_str(), "response.completed" | "response.incomplete")
+                    && crate::proxy::sse::response_failed(&value["response"])
+                {
+                    "response.failed".to_string()
+                } else {
+                    kind
+                }
             })
             .unwrap_or_default();
 
@@ -2666,6 +2725,37 @@ mod tests {
     }
 
     #[test]
+    fn failed_terminal_cannot_release_a_tool_even_with_a_cap_reason() {
+        for kind in ["response.completed", "response.incomplete"] {
+            for failure in [
+                json!({"status":"failed"}),
+                json!({"error":{"message":"not complete"}}),
+            ] {
+                let mut event = incomplete_event(Some("max_output_tokens"));
+                event["type"] = json!(kind);
+                let response = &mut event["response"];
+                response
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(failure.as_object().unwrap().clone());
+                response["output"] = json!([{"type":"function_call","id":"f","call_id":"bad",
+                    "name":"Read","arguments":"{}","status":"completed"}]);
+                let (converter, events) = run(&[event]);
+                assert!(
+                    !events
+                        .iter()
+                        .any(|(_, e)| e["content_block"]["type"] == "tool_use"),
+                    "{events:?}"
+                );
+                assert!(!types(&events).contains(&"message_stop"));
+                assert!(types(&events).contains(&"error"));
+                assert_eq!(converter.raw_usage(), Some(&usage_fixture()));
+                assert!(converter.into_message_json().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn completion_capped_snapshots_preserve_text_and_only_completed_calls() {
         let text = json!({"type":"message","id":"m","status":"incomplete",
             "content":[{"type":"output_text","text":"partial answer"}]});
@@ -2903,6 +2993,186 @@ mod tests {
                 c.into_message_json().unwrap()["content"][0]["llmux_phase"],
                 "codex:commentary"
             );
+        }
+    }
+
+    #[test]
+    fn segments_unscoped_client_streams_text_and_confirmed_tool_before_terminal() {
+        for flavor in [ResponsesFlavor::Codex, ResponsesFlavor::Grok] {
+            for known in [false, true] {
+                let mut c = ResponsesSseConverter::new()
+                    .with_client_delivery(true, None)
+                    .with_phase_replay(Some(flavor));
+                let mut frames = text_only_turn();
+                if known {
+                    frames[1]["item"]["phase"] = json!("commentary");
+                }
+                let mut early = Vec::new();
+                for frame in &frames[..3] {
+                    early.extend(c.on_event(&event(frame)));
+                }
+                let early = String::from_utf8(early).unwrap();
+                assert!(
+                    early.contains("text_delta") && early.contains("hello"),
+                    "{early}"
+                );
+                assert_eq!(early.contains("llmux_phase"), known);
+                assert!(!early.contains("ref:"));
+                frames[3]["item"]["phase"] = json!("commentary");
+                c.on_event(&event(&frames[3]));
+                let call = json!({"type":"response.output_item.done","item":{"type":"function_call",
+                    "call_id":"c","name":"Read","arguments":"{}","status":"completed"}});
+                let tool = String::from_utf8(c.on_event(&event(&call))).unwrap();
+                assert!(tool.contains("tool_use") && tool.contains("content_block_stop"));
+                let (c, rest) = run_with(c, &frames[4..]);
+                assert!(!types(&rest).contains(&"content_block_start"));
+                assert_eq!(
+                    c.into_message_json().unwrap()["content"][0]["llmux_phase"],
+                    format!("{}:commentary", flavor.label())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn segments_repeated_text_announcement_validates_each_original_prefix() {
+        let added = json!({"type":"response.output_item.added","item":{"type":"message","id":"m",
+            "content":[{"type":"output_text","text":"한"},{"type":"output_text","text":"two"}]}});
+        let more = json!({"type":"response.output_text.delta","item_id":"m","delta":"글"});
+        let end = json!({"type":"response.completed"});
+        let snapshot = json!({"type":"response.output_item.done","item":{"type":"message","id":"m",
+            "content":[{"type":"output_text","text":"한글"},{"type":"output_text","text":"two"}]}});
+        for with_snapshot in [false, true] {
+            let mut frames = vec![added.clone(), added.clone(), more.clone(), added.clone()];
+            if with_snapshot {
+                frames.push(snapshot.clone());
+            }
+            frames.push(end.clone());
+            let (c, events) = run(&frames);
+            assert_eq!(c.error_message(), None);
+            assert_eq!(streamed_text(&events), "한글two");
+            assert_eq!(
+                c.into_message_json().unwrap()["content"],
+                json!([{"type":"text","text":"한글"},{"type":"text","text":"two"}])
+            );
+        }
+        for (part, replacement) in [(0, "한글"), (1, "different")] {
+            let mut changed = added.clone();
+            changed["item"]["content"][part]["text"] = json!(replacement);
+            let (c, events) = run(&[added.clone(), more.clone(), changed, end.clone()]);
+            assert_eq!(types(&events).last(), Some(&"error"));
+            assert!(c.into_message_json().is_none());
+        }
+    }
+
+    #[test]
+    fn segments_split_text_replays_only_validated_wire_fragments_on_the_next_request() {
+        let cache = std::sync::Arc::new(LatePhases::default());
+        let scope = |tenant: &str, session: &str| {
+            PhaseSession::new(cache.clone(), (tenant.into(), session.into()))
+        };
+        let plan = RequestPlan {
+            upstream_model: "test-model",
+            effort: None,
+            priority_tier: false,
+            include_encrypted_reasoning: false,
+            session_id: "session",
+        };
+        for (flavor, other) in [
+            (ResponsesFlavor::Codex, ResponsesFlavor::Grok),
+            (ResponsesFlavor::Grok, ResponsesFlavor::Codex),
+        ] {
+            for phase_at_resume in [false, true] {
+                let mut frames = vec![
+                    json!({"type":"response.output_item.added","item":{"type":"message","id":"a"}}),
+                    json!({"type":"response.output_text.delta","item_id":"a","delta":"한"}),
+                    json!({"type":"response.output_item.added","item":{"type":"message","id":"b"}}),
+                    json!({"type":"response.output_text.delta","item_id":"b","delta":"middle"}),
+                    json!({"type":"response.output_item.done","item":{"type":"message","id":"b","phase":"partial_answer"}}),
+                ];
+                if !phase_at_resume {
+                    frames.push(
+                        json!({"type":"response.output_text.delta","item_id":"a","delta":"글"}),
+                    );
+                }
+                frames.push(
+                    json!({"type":"response.output_item.done","item":{"type":"message","id":"a",
+                    "content":[{"type":"output_text","text":"한글!"}],"phase":"commentary"}}),
+                );
+                for valid in [true, false] {
+                    let mut turn = frames.clone();
+                    turn.push(if valid {
+                        json!({"type":"response.completed"})
+                    } else {
+                        json!({"type":"response.completed","response":{"output":[
+                            {"id":"a","type":"message","content":[{"type":"output_text","text":"changed"}]}]}})
+                    });
+                    let (c, events) = run_with(
+                        ResponsesSseConverter::new()
+                            .with_phase_replay(Some(flavor))
+                            .with_client_delivery(true, Some(scope("tenant", "session"))),
+                        &turn,
+                    );
+                    assert_eq!(c.error_message().is_none(), valid);
+                    let mut echoed = Vec::new();
+                    for (kind, data) in events {
+                        if kind == "content_block_start" {
+                            echoed.push(data["content_block"].clone());
+                        } else if kind == "content_block_delta" {
+                            let block = &mut echoed[data["index"].as_u64().unwrap() as usize];
+                            block["text"] = json!(format!(
+                                "{}{}",
+                                block["text"].as_str().unwrap(),
+                                data["delta"]["text"].as_str().unwrap()
+                            ));
+                        }
+                    }
+                    assert_eq!(
+                        echoed
+                            .iter()
+                            .map(|b| b["text"].as_str().unwrap())
+                            .collect::<Vec<_>>(),
+                        ["한", "middle", "글!"]
+                    );
+                    let mut body = json!({"messages":[{"role":"user","content":"start"},
+                        {"role":"assistant","content":echoed},{"role":"user","content":"next"}]});
+                    assert!(!scope("other", "session").restore(&mut body));
+                    assert!(!scope("tenant", "other").restore(&mut body));
+                    let session = scope("tenant", "session");
+                    let mut joined = json!({"messages":[{"role":"assistant","content":[
+                        {"type":"text","text":"한글!","llmux_phase":echoed[0]["llmux_phase"]}]}]});
+                    assert!(
+                        !session.restore(&mut joined),
+                        "a fragment reference cannot attest the aggregate"
+                    );
+                    assert_eq!(session.restore(&mut body), valid);
+                    if !valid {
+                        continue;
+                    }
+                    assert_ne!(echoed[0]["llmux_phase"], echoed[2]["llmux_phase"]);
+                    let aggregate = c.into_message_json().unwrap();
+                    assert_eq!(aggregate["content"][0]["text"], "한글!");
+                    let (wire, _) = build_responses_body(&body, &plan, flavor).unwrap();
+                    assert!(!wire.to_string().contains("llmux_phase"));
+                    for (i, (text, phase)) in [
+                        ("한", "commentary"),
+                        ("middle", "partial_answer"),
+                        ("글!", "commentary"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        assert_eq!(wire["input"][i + 1]["content"][0]["text"], *text);
+                        assert_eq!(wire["input"][i + 1]["phase"], *phase);
+                    }
+                    let (foreign, _) = build_responses_body(&body, &plan, other).unwrap();
+                    assert!(foreign["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|v| v.get("phase").is_none()));
+                }
+            }
         }
     }
 
@@ -3678,6 +3948,21 @@ mod tests {
         }
     }
 
+    // Verify what the proxy actually books, even when conversion rejects
+    // the response. The cache-read subset must not count as fresh input.
+    fn booked_usage(converter: &ResponsesSseConverter) -> (u64, Option<u64>, u64) {
+        let totals = crate::proxy::server::UsageTotals::default();
+        let account = crate::scheduler::AccountId("fixture".into());
+        let usage = converter.usage();
+        totals.record_usage(&account, &usage);
+        let booked = totals.get(&account);
+        (
+            booked.input_tokens,
+            usage.cache_read_input_tokens,
+            booked.output_tokens,
+        )
+    }
+
     #[test]
     fn sparse_tool_legacy_terminal_validates_every_id_before_releasing_calls() {
         let f = two_tool_calls();
@@ -3696,7 +3981,7 @@ mod tests {
                         terminal,
                     ],
                 );
-                assert_eq!(c.usage().output_tokens, 302);
+                assert_eq!(booked_usage(&c), (56, Some(64), 302));
                 if second_id == "fc_2" {
                     assert_eq!(partial_json(&events, 0), f[2]["delta"]);
                     assert_eq!(partial_json(&events, 1), f[5]["delta"]);
@@ -3812,7 +4097,7 @@ mod tests {
                     ["message_start", "content_block_start", "error"],
                     "{terminal}"
                 );
-                assert_eq!(c.usage().output_tokens, 302);
+                assert_eq!(booked_usage(&c), (56, Some(64), 302));
                 assert!(c.into_message_json().is_none());
             }
         }
@@ -3837,15 +4122,7 @@ mod tests {
                 types(&events),
                 ["message_start", "content_block_start", "error"]
             );
-            let usage = converter.usage();
-            assert_eq!(
-                (
-                    usage.input_tokens,
-                    usage.cache_read_input_tokens,
-                    usage.output_tokens
-                ),
-                (60, Some(40), 20)
-            );
+            assert_eq!(booked_usage(&converter), (60, Some(40), 20));
             assert!(converter.into_message_json().is_none());
         }
     }
