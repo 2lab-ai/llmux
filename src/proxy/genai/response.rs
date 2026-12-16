@@ -863,12 +863,15 @@ mod tests {
     #[test]
     fn wire_accounting_gemini_requires_a_numeric_counter_on_both_paths() {
         use crate::provider::gemini::GeminiSseConverter;
-        for (metadata, measured) in [
-            (Value::Null, false),
-            (json!({}), false),
-            (json!({"promptTokenCount":null}), false),
-            (json!({"promptTokenCount":0,"candidatesTokenCount":0}), true),
-            (json!({"thoughtsTokenCount":3}), true),
+        for (metadata, output) in [
+            (Value::Null, None),
+            (json!({}), None),
+            (json!({"promptTokenCount":null}), None),
+            (
+                json!({"promptTokenCount":0,"candidatesTokenCount":0}),
+                Some(0),
+            ),
+            (json!({"thoughtsTokenCount":3}), Some(3)),
         ] {
             let frame = format!(
                 "data: {}",
@@ -878,20 +881,14 @@ mod tests {
             let mut translated = GeminiSseConverter::with_model("m".into());
             native.on_event(&frame);
             translated.on_event(&frame);
-            assert_eq!(native.usage(), translated.usage(), "{metadata}");
+            let usage = native.usage();
+            assert_eq!(usage, translated.usage(), "{metadata}");
+            assert_eq!(usage.input_tokens, output.map(|_| 0), "{metadata}");
+            assert_eq!(usage.output_tokens, output, "{metadata}");
             assert_eq!(
-                native.usage().input_tokens.is_some(),
-                measured,
+                usage.cache_read_input_tokens,
+                output.map(|_| 0),
                 "{metadata}"
-            );
-            assert_eq!(
-                native.usage().output_tokens.is_some(),
-                measured,
-                "{metadata}"
-            );
-            assert_eq!(
-                native.usage().cache_read_input_tokens,
-                measured.then_some(0)
             );
         }
     }

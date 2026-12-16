@@ -332,8 +332,10 @@ local estimate or refusal before any inference attempt costs zero even after
 routing. Native Claude token counting is also free, even though it goes to
 Anthropic. `price_class.non_inference` keeps both kinds of request out of
 inference averages and token totals on replay. An empty response to a sent
-inference does not prove the work was free. When only one side was measured, `tokens.missing`
-identifies the gap; model and calendar rows keep it even after other requests
+inference does not prove the work was free. `tokens.missing` identifies each
+unreported input or output count. Even if both are missing, numeric Responses
+cache reads and writes still contribute to the subtotal, not to a complete
+context reading. Model and calendar rows keep the gap even after other requests
 add measured tokens. Both local and attached
 views use the daemon's quote. A legacy document without a quote can fall back
 to local rates. The expanded view lists token components, not invented dollar

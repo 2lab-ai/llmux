@@ -604,7 +604,9 @@ impl ResponsesSseConverter {
                     "content": [],
                     "stop_reason": null,
                     "stop_sequence": null,
-                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                    // Clients merge this with the terminal delta. A placeholder
+                    // zero would survive if the upstream omits that counter.
+                    "usage": {},
                 },
             }),
         );
@@ -901,6 +903,24 @@ impl ResponsesSseConverter {
         }
     }
 
+    /// The terminal Messages delta and JSON reply carry the same sparse
+    /// counters. In particular, a cache report does not imply zero fresh input.
+    fn message_usage(&self) -> Value {
+        let u = &self.usage;
+        let mut usage = json!({});
+        for (field, count) in [
+            ("input_tokens", u.input_tokens),
+            ("cache_read_input_tokens", u.cache_read_input_tokens),
+            ("cache_creation_input_tokens", u.cache_creation_input_tokens),
+            ("output_tokens", u.output_tokens),
+        ] {
+            if let Some(count) = count {
+                usage[field] = count.into();
+            }
+        }
+        usage
+    }
+
     /// Terminal Anthropic tail (`message_delta` + `message_stop`) for one
     /// upstream response. Its `usage` is already folded by
     /// [`Self::record_usage`]. `forced_stop` overrides the
@@ -958,13 +978,7 @@ impl ResponsesSseConverter {
             &json!({
                 "type": "message_delta",
                 "delta": delta,
-                "usage": {
-                    "input_tokens": self.usage.input_tokens.unwrap_or(0),
-                    "cache_read_input_tokens": self.usage.cache_read_input_tokens.unwrap_or(0),
-                    "cache_creation_input_tokens":
-                        self.usage.cache_creation_input_tokens.unwrap_or(0),
-                    "output_tokens": self.usage.output_tokens.unwrap_or(0),
-                },
+                "usage": self.message_usage(),
             }),
         );
         Self::emit(out, "message_stop", &json!({"type": "message_stop"}));
@@ -1110,13 +1124,7 @@ impl ResponsesSseConverter {
             "content": content,
             "stop_reason": self.stop_reason.as_deref().unwrap_or("end_turn"),
             "stop_sequence": null,
-            "usage": {
-                "input_tokens": self.usage.input_tokens.unwrap_or(0),
-                "cache_read_input_tokens": self.usage.cache_read_input_tokens.unwrap_or(0),
-                "cache_creation_input_tokens":
-                    self.usage.cache_creation_input_tokens.unwrap_or(0),
-                "output_tokens": self.usage.output_tokens.unwrap_or(0),
-            },
+            "usage": self.message_usage(),
         });
         if let Some(results) = safeguard_results {
             message["safeguard_results"] = results;
@@ -1764,6 +1772,40 @@ mod tests {
                 event,
             ]);
             assert_eq!(converter.usage().served_fast, None, "{tier}");
+        }
+    }
+
+    #[test]
+    fn wire_accounting_sparse_cache_usage_survives_messages_translation() {
+        for (raw, expected) in [
+            (
+                json!({"input_tokens":null,"output_tokens":10,"input_tokens_details":{
+                    "cached_tokens":null,"cache_write_tokens":7000,
+                    "cache_write_tokens_details":{"ttl_12h_tokens":9000}
+                }}),
+                json!({"cache_creation_input_tokens":7000,"output_tokens":10}),
+            ),
+            (
+                json!({"input_tokens_details":{"cached_tokens":90,"cache_write_tokens":0}}),
+                json!({"cache_read_input_tokens":90,"cache_creation_input_tokens":0}),
+            ),
+        ] {
+            let (converter, events) = run(&[
+                json!({"type":"response.created","response":{"id":"r"}}),
+                json!({"type":"response.completed","response":{"id":"r","status":"completed","output":[],"usage":raw}}),
+            ]);
+            assert_eq!(converter.raw_usage(), Some(&raw));
+            assert_eq!(find(&events, "message_delta")["usage"], expected);
+            assert_eq!(converter.into_message_json().unwrap()["usage"], expected);
+            // Messages clients merge the start with the cumulative delta. A
+            // placeholder at start would survive when the delta has no input.
+            let mut observer = crate::proxy::sse::UsageObserver::default();
+            for (_, frame) in events {
+                observer.observe(&event(&frame));
+            }
+            let observed = observer.finish();
+            assert_eq!(observed.input_tokens, None);
+            assert_eq!(observed.output_tokens, raw["output_tokens"].as_u64());
         }
     }
 

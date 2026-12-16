@@ -624,32 +624,30 @@ impl EventBuffer {
 }
 
 /// Responses includes both cache subsets in the prompt and reasoning in
-/// output. Clamp each subset against the remaining total, not just fresh
-/// input: every counter is priced independently. A missing field isn't zero.
+/// output. Without a numeric prompt, the subsets are still measurements,
+/// but neither a bound on them nor the fresh count is known.
 pub(crate) fn responses_usage(usage: &serde_json::Value, provider: &str) -> StreamUsage {
     let input = usage["input_tokens"].as_u64();
-    let total = input.unwrap_or(0);
     let details = &usage["input_tokens_details"];
-    let subset = |field: &str, limit| {
-        // Without a prompt total, a cache subset cannot establish a measured zero.
-        input.and_then(|_| details[field].as_u64()).map(|count| {
-            if count > limit {
-                tracing::warn!(
-                    provider,
-                    field,
-                    count,
-                    limit,
-                    "clamping malformed Responses usage"
-                );
-            }
-            count.min(limit)
-        })
+    let subset = |field: &str, limit: Option<u64>| {
+        let count = details[field].as_u64()?;
+        if let Some(limit) = limit.filter(|&limit| count > limit) {
+            tracing::warn!(
+                provider,
+                field,
+                count,
+                limit,
+                "clamping malformed Responses usage"
+            );
+            return Some(limit);
+        }
+        Some(count)
     };
-    let read = subset("cached_tokens", total);
-    let remaining = total - read.unwrap_or(0);
+    let read = subset("cached_tokens", input);
+    let remaining = input.map(|total| total - read.unwrap_or(0));
     let write = subset("cache_write_tokens", remaining);
     StreamUsage {
-        input_tokens: input.map(|_| remaining - write.unwrap_or(0)),
+        input_tokens: remaining.map(|n| n - write.unwrap_or(0)),
         output_tokens: usage["output_tokens"].as_u64(),
         cache_read_input_tokens: read,
         cache_creation_input_tokens: write,
@@ -674,23 +672,36 @@ pub(crate) fn event_json(event: &str) -> Option<serde_json::Value> {
     serde_json::from_str(event_data(event)?.trim()).ok()
 }
 
-/// A malformed terminal still ends the request. JSON aggregation must reject
-/// it, and the relay must report failure even when its type says completed.
-pub(super) fn native_terminal(
-    event: &serde_json::Value,
-) -> Option<Result<&serde_json::Value, &'static str>> {
+/// The first terminal owns the usage, even if its response cannot be delivered.
+fn terminal_payload(event: &serde_json::Value) -> Option<&serde_json::Value> {
     match event["type"].as_str()? {
         "response.completed" | "response.incomplete" | "response.failed" => {
-            let response = &event["response"];
-            Some(
-                response
-                    .is_object()
-                    .then_some(response)
-                    .ok_or("invalid terminal response"),
-            )
+            Some(&event["response"])
         }
         _ => None,
     }
+}
+
+/// A sparse gateway completion can omit the output array (use item.done) or
+/// return an explicit completed array without an ID. An empty object is neither.
+pub(super) fn native_terminal(
+    event: &serde_json::Value,
+) -> Option<Result<&serde_json::Value, &'static str>> {
+    let response = terminal_payload(event)?;
+    let valid = if !response.is_object() {
+        false
+    } else if event["type"] == "response.completed" && !response_failed(response) {
+        let identified = match response.get("id") {
+            Some(id) => id.as_str().is_some_and(|s| !s.trim().is_empty()),
+            None => response["status"] == "completed" && response["output"].is_array(),
+        };
+        identified
+            && response.get("status").is_none_or(|s| s == "completed")
+            && response.get("output").is_none_or(|v| v.is_array())
+    } else {
+        true
+    };
+    Some(valid.then_some(response).ok_or("invalid terminal response"))
 }
 
 /// Usage from one complete Messages or Responses event, best-effort.
@@ -722,8 +733,8 @@ fn usage_in_event(value: &serde_json::Value) -> Option<StreamUsage> {
             ..Default::default()
         }),
         _ => {
-            let usage = responses_usage(native_terminal(value)?.ok()?.get("usage")?, "codex");
-            (usage.input_tokens.is_some() || usage.output_tokens.is_some()).then_some(usage)
+            let usage = responses_usage(terminal_payload(value)?.get("usage")?, "codex");
+            (usage != StreamUsage::default()).then_some(usage)
         }
     }
 }
@@ -774,7 +785,7 @@ impl UsageObserver {
         let Some(v) = event_json(event) else {
             return;
         };
-        self.responses_terminal = native_terminal(&v).is_some();
+        self.responses_terminal = terminal_payload(&v).is_some();
         match v["type"].as_str() {
             Some("message_delta") => {
                 if let Some(reason) = v
@@ -1644,38 +1655,47 @@ mod tests {
     fn wire_accounting_conserves_prompt_on_both_responses_paths() {
         use crate::provider::responses::ResponsesSseConverter;
         use serde_json::json;
-        for (details, fresh, read, write, extended) in [
-            (json!({}), 100, None, None, None),
+        let split = json!({"cached_tokens":4000,"cache_write_tokens":7000,
+            "cache_write_tokens_details":{"ttl_12h_tokens":9000}});
+        for (prompt, details, fresh, read, write, extended) in [
+            (Some(100), json!({}), Some(100), None, None, None),
             (
+                Some(100),
                 json!({"cached_tokens":0,"cache_write_tokens":0}),
-                100,
+                Some(100),
                 Some(0),
                 Some(0),
                 None,
             ),
             (
+                Some(100),
                 json!({"cached_tokens":60,"cache_write_tokens":90,"cache_write_tokens_details":{"ttl_12h_tokens":80}}),
-                0,
+                Some(0),
                 Some(60),
                 Some(40),
                 Some(40),
             ),
             (
+                Some(100),
                 json!({"cached_tokens":u64::MAX,"cache_write_tokens":1}),
-                0,
+                Some(0),
                 Some(100),
                 Some(0),
                 None,
             ),
+            // Zero bounds both cache counts. Null only leaves fresh input
+            // unknown; the TTL split is still bounded by the write count.
+            (Some(0), split.clone(), Some(0), Some(0), Some(0), Some(0)),
+            (None, split, None, Some(4000), Some(7000), Some(7000)),
         ] {
-            let raw = json!({"input_tokens":100,"input_tokens_details":details,
+            let raw = json!({"input_tokens":prompt,"input_tokens_details":details,
                 "output_tokens":302,"output_tokens_details":{"reasoning_tokens":286}});
             let event = format!(
                 "data: {}",
-                json!({"type":"response.completed","response":{"usage":raw}})
+                json!({"type":"response.completed","response":{"id":"r","status":"completed","output":[],"usage":raw}})
             );
             let expected = StreamUsage {
-                input_tokens: Some(fresh),
+                input_tokens: fresh,
                 output_tokens: Some(302),
                 cache_read_input_tokens: read,
                 cache_creation_input_tokens: write,

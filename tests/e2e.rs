@@ -1567,6 +1567,9 @@ async fn native_first_terminal_controls_json_stream_and_activity() {
     let unmetered =
         r#"data: {"type":"response.completed","response":{"id":"empty","status":"completed"}}"#;
     let malformed = r#"data: {"type":"response.completed","response":null}"#;
+    let empty = r#"data: {"type":"response.completed","response":{}}"#;
+    let invalid = r#"data: {"type":"response.completed","response":{"id":42,"status":"completed","usage":{"input_tokens":2,"output_tokens":8}}}"#;
+    let bad_output = r#"data: {"type":"response.completed","response":{"id":"bad","output":{}}}"#;
     let nested = r#"data: {"type":"response.completed","response":{"id":"nested","status":"failed","usage":{"input_tokens":2,"output_tokens":3}}}"#;
     let with_error = r#"data: {"type":"response.completed","response":{"id":"err","error":{"message":"bad"},"usage":{"input_tokens":5,"output_tokens":1}}}"#;
     let zero = r#"data: {"type":"response.completed","response":{"id":"zero","status":"completed","usage":{"input_tokens":0,"output_tokens":0}}}"#;
@@ -1581,6 +1584,10 @@ async fn native_first_terminal_controls_json_stream_and_activity() {
         (unmetered, failed, false, "empty", 0, 0),
         (malformed, failed, true, "", 0, 0),
         (malformed, "", true, "", 0, 0),
+        (empty, failed, true, "", 0, 0),
+        (empty, "", true, "", 0, 0),
+        (invalid, completed, true, "", 2, 8),
+        (bad_output, completed, true, "", 0, 0),
     ] {
         for stream in [false, true] {
             // A single terminal at EOF, or contradictory terminals; exercise both
@@ -1613,12 +1620,15 @@ async fn native_first_terminal_controls_json_stream_and_activity() {
                 assert_eq!(response.bytes().await.unwrap().as_ref(), wire.as_bytes());
             } else {
                 let json: serde_json::Value = response.json().await.unwrap();
-                if first == malformed {
+                if id.is_empty() {
                     assert_eq!(json["error"]["message"], "invalid terminal response");
                 } else {
                     assert_eq!(json["id"], id);
                 }
-                if first == malformed || first == unmetered {
+                if !aborted {
+                    assert_eq!(json["status"], "completed");
+                }
+                if id.is_empty() || first == unmetered {
                     assert!(json.get("usage").is_none());
                 } else {
                     assert_eq!(json["usage"]["input_tokens"], input);
@@ -1626,7 +1636,7 @@ async fn native_first_terminal_controls_json_stream_and_activity() {
                 }
             }
             let row = accounting_row(&proxy).await;
-            let measured = first != malformed && first != unmetered;
+            let measured = first == invalid || (!id.is_empty() && first != unmetered);
             assert_eq!(row["priced"], measured, "{row}");
             if measured {
                 assert_eq!(row["tokens"]["input"], input);
@@ -1652,7 +1662,10 @@ async fn wire_accounting_absent_usage_is_not_an_explicit_zero() {
                 serde_json::Value::Null,
                 json!({}),
                 json!({"input_tokens":null}),
-                json!({"input_tokens_details":{"cached_tokens":90,"cache_write_tokens":3}}),
+                // A TTL split alone is not a write count. Numeric cache-only
+                // reports are metered by the partial-usage cases below.
+                json!({"input_tokens_details":{"cached_tokens":null,"cache_write_tokens":null,
+                    "cache_write_tokens_details":{"ttl_12h_tokens":3}}}),
                 json!({"input_tokens":0,"output_tokens":0}),
             ] {
                 let mock = MockUpstream::spawn().await;
@@ -1689,17 +1702,36 @@ async fn wire_accounting_absent_usage_is_not_an_explicit_zero() {
 #[tokio::test]
 async fn wire_accounting_one_sided_responses_preserve_only_the_known_charge() {
     use serde_json::json;
-    for (model, native, rates) in [
-        ("gpt-6.3-astra", true, (8, 40)),
-        ("gpt-6.3-astra", false, (8, 40)),
-        ("grok-4.7", false, (2, 6)),
+    for (model, native) in [
+        ("gpt-6.3-astra", true),
+        ("gpt-6.3-astra", false),
+        ("grok-4.7", false),
     ] {
         for stream in [false, true] {
-            for usage in [
-                json!({"input_tokens":0}),
-                json!({"output_tokens":0}),
-                json!({"input_tokens":12,"output_tokens":null}),
-                json!({"input_tokens":null,"output_tokens":3}),
+            // Expected microdollars (fresh/output/read/write/12h per million):
+            // Astra 8/40/0.40/10/20, Grok 2/6/0.50/2/2.
+            for (usage, astra, grok) in [
+                (json!({"input_tokens":0}), 0, 0),
+                (json!({"output_tokens":0}), 0, 0),
+                (json!({"input_tokens":12,"output_tokens":null}), 96, 24),
+                (json!({"input_tokens":null,"output_tokens":3}), 120, 18),
+                (
+                    json!({"input_tokens_details":{"cached_tokens":90,"cache_write_tokens":3}}),
+                    66,
+                    51,
+                ),
+                (
+                    json!({"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":null}}),
+                    0,
+                    0,
+                ),
+                (
+                    json!({"input_tokens":null,"output_tokens":10,"input_tokens_details":{
+                        "cache_write_tokens":7000,"cache_write_tokens_details":{"ttl_12h_tokens":4000}
+                    }}),
+                    110_400,
+                    14_060,
+                ),
             ] {
                 let mock = MockUpstream::spawn().await;
                 let frame = json!({"type":"response.completed","response":{"id":"r","model":model,"status":"completed","output":[],"usage":usage}});
@@ -1734,18 +1766,32 @@ async fn wire_accounting_one_sided_responses_preserve_only_the_known_charge() {
                     row["priced"], false,
                     "{model} {native} {stream} {usage}: {row}"
                 );
-                let input = usage["input_tokens"].as_u64();
-                let output = usage["output_tokens"].as_u64();
-                let usd =
-                    (input.unwrap_or(0) * rates.0 + output.unwrap_or(0) * rates.1) as f64 / 1e6;
+                let usd = f64::from(if model == "grok-4.7" { grok } else { astra }) / 1e6;
                 assert!(
                     (row["cost_usd"].as_f64().unwrap() - usd).abs() < 1e-12,
-                    "{row}"
+                    "{model} native={native} stream={stream} {usage}: expected {usd}, got {row}"
                 );
-                assert_eq!(row["tokens"]["input"], input.unwrap_or(0));
-                assert_eq!(row["tokens"]["output"], output.unwrap_or(0));
-                let missing = if input.is_none() { "input" } else { "output" };
-                assert_eq!(row["tokens"]["missing"][missing], true, "{row}");
+                let details = &usage["input_tokens_details"];
+                let saved: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(proxy.config_path.with_file_name("activity.jsonl")).unwrap(),
+                )
+                .unwrap();
+                for key in ["id", "cost_usd", "priced"] {
+                    assert_eq!(saved[key], row[key]);
+                }
+                for tokens in [&row["tokens"], &saved["tokens"]] {
+                    for (side, field) in [("input", "input_tokens"), ("output", "output_tokens")] {
+                        let count = usage[field].as_u64();
+                        assert_eq!(tokens[side], count.unwrap_or(0));
+                        assert_eq!(tokens["missing"][side] == true, count.is_none(), "{tokens}");
+                    }
+                    assert_eq!(tokens["cache_read"], details["cached_tokens"]);
+                    assert_eq!(tokens["cache_creation"], details["cache_write_tokens"]);
+                    assert_eq!(
+                        tokens["cache_creation_extended"],
+                        details["cache_write_tokens_details"]["ttl_12h_tokens"]
+                    );
+                }
             }
         }
     }

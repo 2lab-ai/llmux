@@ -295,9 +295,12 @@ or JSON label. An unfamiliar label is not a pricing key (2026-12-16, local test
 `grok_created_stamp_is_independent_of_the_metered_model`).
 
 For native Codex, the first terminal determines the JSON result and recorded stream outcome.
-A missing or non-object `response`, a nested failed status or a non-null response error
-means HTTP 502 for JSON and a failed activity entry. Reported usage is still priced. No
-later terminal can supply missing usage or rewrite the result. Native streaming clients
+A missing, non-object or empty success envelope, a nested failure or a non-null response
+error means HTTP 502 for JSON and a failed activity entry. A completion needs a nonempty
+response ID or, when the ID is absent, `status: completed` with an output array. An
+explicit status must agree with completion and `output`, if present, must be an array.
+Reported usage is still priced, even if the envelope fails validation. No later terminal
+can supply missing usage or rewrite the result. Native streaming clients
 still receive the original bytes, including repeats
 (2026-12-16, local test `native_first_terminal_controls_json_stream_and_activity`).
 
@@ -305,11 +308,17 @@ For Messages translated to Codex or Grok, a nested failed status or error also w
 a completion or token-cap event. JSON returns 502 and the stream ends in an error, not a
 successful turn. Activity records the failure and keeps its reported usage.
 
-A Responses terminal without numeric input or output counts is unmetered, even if it
-lists cache subsets. Native and translated activity records leave `tokens` absent or null
-and mark that quote incomplete. If only one side is reported, the measured tokens and
-estimated charge survive. The missing side is marked under `tokens.missing`; it is not a
-measured zero. Explicit numeric zeros on both sides at known rates remain a complete zero.
+A missing or null Responses `input_tokens` leaves fresh input unknown. Native Codex and
+translated Codex/Grok still count numeric `cached_tokens` and `cache_write_tokens`, even
+if neither input nor output is reported. Only a numeric prompt total bounds the cache
+counts; 12-hour writes always require and cannot exceed the reported write count.
+Translated Messages JSON and the final stream delta omit unknown counters and keep
+explicit zeros. Activity marks each missing side under `tokens.missing` and keeps the
+known subtotal with `priced: false`. Without any numeric input, output, read or write
+count, `tokens` stays absent or null. Explicit input and output zeros at known rates
+remain a complete zero (2026-12-16, local tests
+`wire_accounting_one_sided_responses_preserve_only_the_known_charge` and
+`wire_accounting_sparse_cache_usage_survives_messages_translation`).
 Messages streams combine prompt counts with cumulative completion updates. A serving
 fallback replaces the previous attempt’s counts. Local token estimates and refusals cost
 zero even after account selection if no inference was attempted. Native Claude
