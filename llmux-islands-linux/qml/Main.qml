@@ -63,6 +63,7 @@ Kirigami.ApplicationWindow {
     readonly property real bottomCurve: silhouette.bottomRadius
     property int reservedWidth: 0
     property int reservedHeight: 0
+    property bool shrinkAfterFrame: false
     // X11 displays the old pixmap at the new left edge until the next
     // repaint. Keep the horizontal centre fixed there and let the mask
     // pass the transparent wings through. Wayland commits atomically.
@@ -252,6 +253,7 @@ Kirigami.ApplicationWindow {
     }
 
     function settlePanel() {
+        shrinkAfterFrame = false
         reservedWidth = 0
         reservedHeight = 0
         if (!semanticOpen && selectedSurface !== "usage")
@@ -742,7 +744,22 @@ Kirigami.ApplicationWindow {
     IslandMotion {
         id: motion
         reduced: root.reducedMotion
-        onSettled: root.settlePanel()
+        onSettled: {
+            // On X11 an immediate resize and mask change can leave the old
+            // pixmap on the desktop. Submit the compact frame first. The
+            // artwork and its input region still change without animation.
+            if (root.reducedMotion && controller.surfaceMode === "x11-positioned"
+                    && root.visible && !root.panelPresented && root.noTrayFallback
+                    && root.reservedHeight > root.preferredWindowContentHeight)
+                root.shrinkAfterFrame = true
+            else
+                root.settlePanel()
+        }
+    }
+
+    onFrameSwapped: {
+        if (shrinkAfterFrame)
+            settlePanel()
     }
 
     // Prepare the likely next destination off the click path. Discard the
