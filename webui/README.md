@@ -1,34 +1,189 @@
-# llmux web dashboard (`webui/`)
+# llmux web console
 
-Admin-only web view of one llmux daemon: sessions as task cards, per-user (issued key) usage, requests and accounts.
-Contract: [`.prd/26-web-session-dashboard.md`](../.prd/26-web-session-dashboard.md). User guide: [`docs/web-dashboard.md`](../docs/web-dashboard.md).
-See it: ▶ [llmux film, 48 s](https://github.com/2lab-ai/llmux/releases/download/v0.2.26/llmux-intro-en.mp4) (accounts, requests, the raw viewer; [Korean](https://github.com/2lab-ai/llmux/releases/download/v0.2.26/llmux-intro-ko.mp4)).
+Run this Node service next to **one** llmux daemon. The browser speaks to the
+console at the same origin. Only the service uses the daemon's admin key. See
+the [user guide](../docs/web-dashboard.md) for roles, account assignment,
+settings and how to read the numbers. [Console contract](../.prd/30-web-console.md).
 
-- `server.mjs` — Node ≥ 20, no dependencies. Reads the daemon admin API with `proxy.api_key` from `~/.config/llmux.json`
-  (server side only, never sent to the browser), replays `activity.jsonl`, reads Claude Code transcripts on this host.
-- `lib/sessions.mjs` — session index (owner = key, origin, side-call folding, Q4 flags, users view).
-- `lib/rawmeta.mjs` — what a raw-io request says about a remote Claude Code session (cwd, branch, version, OS, MCP, prompts).
-- `lib/overview.mjs` — instructions → tools, files, requests, cost.
-- `lib/pricing.mjs` — per-token rates solved from the daemon's `usage_stats`, per model and price class.
-- `public/app.html`, `app.js`, `app.css` — the page, built from `@2lab.ai/ui` elements served at `/ui/*` from `UI_DIST`
-  (default: the host's soma-work install; falls back to jsDelivr `@2lab.ai/ui@0.42.1`). `core.js`/`core.css` keep the
-  activity and account renderers. `ccview.js`/`ccview.css` draw the Claude Code screen; `rawview.js` is the raw viewer
-  (`GET /api/raw-full`). Requests page through `GET /api/session/:sid/requests?limit=&kind=` with cursor `before=<at_ms:id>` (the next
-  older page, loaded as the list scrolls) or `after=<at_ms:id>` (new requests of a running session); `offset=` still works.
-- `public/provider.js` — which provider a model belongs to (`X.providerOf(model, group)`); the mark beside each model
-  name is `@2lab.ai/ui`'s model mark, served by `GET /ui/llmux-model-mark.js` (`lib/uishim.mjs`: the one mark chunk,
-  not the whole library).
+## Install the UI
 
-Run locally: `PORT=4780 node server.mjs` (no auth, 127.0.0.1). Behind the soma-work login: `deploy/` (LaunchAgent + Caddy).
-Tests: `node --test webui/test/`.
+From the llmux source root, use Git, npm and Node.js 22.12+ or 20.x from 20.19.
+The server uses Node built-ins. The component library needs a one-time build.
 
-| env | default | |
-|---|---|---|
-| `PORT` / `BIND` | `4780` / `127.0.0.1` | wildcard binds are refused |
-| `LLMUX_URL` | `http://127.0.0.1:3456` | daemon |
-| `LLMUX_CONFIG` | `~/.config/llmux.json` | admin key source |
-| `LLMUX_ACTIVITY` | `~/.local/state/llmux/activity.jsonl` | history replay (last 160 MB) |
-| `SOMA_CLAUDE_ROOT` | `/opt/soma-work/dev/.claude/projects` | soma-work transcripts (origin = soma-work) |
-| `TRANSCRIPT_ROOTS` | `~/.claude/projects,$SOMA_CLAUDE_ROOT` | transcript search path |
-| `UI_DIST` | `/opt/soma-work/dev/node_modules/@2lab.ai/ui/dist` | `@2lab.ai/ui` build |
-| `AUTH=soma`, `SOMA_AUTH_ME`, `SSO_ORIGIN`, `PUBLIC_ORIGIN`, `COOKIE_DOMAIN` | off | soma-work single sign-on (admins only) |
+```sh
+node webui/prepare-ui.mjs
+```
+
+This fetches [@2lab.ai/ui 0.53.0](https://github.com/2lab-ai/ui/tree/867b1e5dcc285ac8a6e65988a1961aa075cffdec)
+at commit `867b1e5dcc285ac8a6e65988a1961aa075cffdec`, checks its version, runs
+`npm ci --include=dev --ignore-scripts --no-audit --no-fund` and `npm run build`
+in a fresh checkout, then checks the console's imports, including
+`resource-picker.js`. The build is installed at `webui/ui-dist/` only after
+those checks pass. This revision is sourced from Git. No npm release of this
+version, CDN or change to another application's dependencies is required.
+
+- To use an existing clone at that commit, run
+  `node webui/prepare-ui.mjs /absolute/path/to/ui`. Only committed sources enter
+  the build. npm still needs registry access or a populated cache.
+- For a staged upgrade, set `UI_DIST` to a **new** absolute directory under an
+  existing, trusted parent. Run the installer, then point the service at the
+  same path and restart the web service. The installer refuses existing paths
+  and links. Keep the previous build with its matching console for rollback.
+- When copying the runtime, keep `server.mjs`, `prepare-ui.mjs`, `lib/`,
+  `public/` and the entire generated `ui-dist/` together under `webui/`.
+  Keep config and access files outside both
+  asset directories. The server serves the kit from `/ui/` and revalidates
+  assets. A missing picker returns HTTP 503 on page loads.
+- Run `node webui/prepare-ui.mjs --check` with the service's `UI_DIST` to check
+  the required entry files after copying. This reads files offline and leaves
+  the installation untouched. The build step verifies source provenance.
+
+## Local, single-user use
+
+Start the daemon and run `node webui/server.mjs`. Open
+`http://127.0.0.1:4780/`. With `AUTH` unset, every local visitor has
+**administrator privileges**. The peer and Host must be loopback. Never
+publish this mode through a tunnel or reverse proxy. An SSO owner pin also
+blocks local access. Use the shared setup below on a multi-user host.
+
+## Shared installation
+
+1. Run as the account that owns the daemon. Set `LLMUX_CONFIG` to the absolute
+   **server** config path used by that daemon (mode `0600`), with its existing
+   `proxy.api_key`. Leave credentials there. A client-only remote profile does
+   not supply the server config. Use the same loopback port for `LLMUX_URL`
+   as the daemon. The console only reads saved settings when the daemon reports
+   that path and the key matches. Changes go through the daemon API.
+2. Configure the [access file](#access-file) before exposing the service.
+3. For account manager sign-in to providers, or on a host without a desktop,
+   build the [login helper](#provider-sign-in-without-a-host-desktop) before
+   startup. The LaunchAgent example assumes the default Cargo output path.
+4. Adapt [the LaunchAgent](deploy/ai.2lab.llmux-webui.plist.example) or set its
+   environment in your service manager. Replace `HOME_DIR`, `PARENT_DOMAIN`,
+   the source directory and the Node executable path. Keep `BIND=127.0.0.1`,
+   `AUTH=soma` and a private, trusted `SOMA_AUTH_ME`. Keep credentials out of
+   the service definition.
+5. Configure DNS and HTTPS for both hosts in the [Caddy example](deploy/Caddyfile.example).
+   Keep the bridge and logout routes on the existing sign-in host. Serve the
+   console on its own origin. Set `PUBLIC_ORIGIN` and `SSO_ORIGIN` to their
+   exact HTTPS origins including any nonstandard port, with no path. Preserve
+   the browser Origin. Do not cache authenticated responses or log cookies,
+   authorization headers, callback URLs or request bodies.
+6. In separate fresh sessions, check the pinned owner, a member, an account
+   manager and an unlisted identity against the [role table](../docs/web-dashboard.md#roles).
+   Confirm a revoked grant stops working in an existing session. A 401 means
+   sign-in is needed, 403 means the operation is denied, and 503 may indicate
+   an unavailable issuer or access file. Reload after a 409 from an access edit.
+
+The bridge validates the host session at `/auth/me` and sets an HttpOnly,
+Secure, SameSite=Lax `llmux_sso` cookie. With a parent `COOKIE_DOMAIN`,
+**all sibling subdomains receive this credential**. Use this layout only
+inside a domain where every subdomain is trusted. Keep the matching logout
+cookie rule in Caddy. API requests recheck the issuer and current grants.
+Writes also require the exact origin, JSON and a session-bound CSRF token.
+
+### Access file
+
+Set `LLMUX_WEBUI_ACCESS_FILE` explicitly to a private, writable path, for
+example `$HOME/.config/llmux-webui/access.json`. Use a directory owned by the
+service account (mode `0700`) and a regular file (mode `0600`) without symlinks
+or hard links.
+The service creates a lock and atomically replaces the file on edits. Start
+with the following shape, substituting identities verified with your issuer.
+Use `"grants": []` if only the owner should be admitted initially.
+
+```json
+{
+  "version": 1,
+  "revision": 0,
+  "admins": [
+    { "email": "owner@example.test", "subject": "OWNER_SUBJECT" }
+  ],
+  "grants": [
+    { "email": "member@example.test", "role": "member" },
+    { "email": "manager@example.test", "subject": "MANAGER_SUBJECT", "role": "account_manager" }
+  ]
+}
+```
+
+- With `AUTH=soma` and an explicit file, include at least one administrator
+  with both `email` and `subject`. A pinned owner must also have
+  `isAdmin: true` upstream. Other upstream administrators need their own grant
+  to enter. A missing or invalid required file prevents startup and denies
+  access if it becomes invalid later. Configure owners on the server. The web
+  editor can grant only `member` and `account_manager`.
+- A subject is the issuer's stable, case-sensitive `user.slackUserId` from
+  `/auth/me`. Verify it independently. A pinned grant matches by subject
+  alone. Never take a subject from a browser form or an unverified address.
+  Use subject bindings for Slack or Microsoft sign-ins. An email-only grant
+  works for Google sign-in through an issuer that verifies the address.
+- Keep addresses and subjects unique. When editing manually, preserve
+  bindings, increment `revision` and replace the file atomically while the
+  console is stopped. The web editor preserves subject bindings on role changes.
+- For legacy installations without an explicit path, the default is
+  `<LLMUX_CONFIG>.web-access.json`. When absent, upstream administrators can
+  sign in. Use an explicit pinned file for shared production installations.
+
+### Provider sign-in without a host desktop
+
+Build the optional helper from the **same source revision** as the console.
+
+```sh
+cargo build --locked --release --example webui-login
+export LLMUX_WEBUI_LOGIN_HELPER="$PWD/target/release/examples/webui-login"
+```
+
+Pass the absolute executable path to the service. Protect the executable from
+modification by other users. The helper accepts only a literal loopback daemon
+URL (`http://127.0.0.1:3456` or `http://[::1]:3456` with the actual port),
+an absolute config path and the provider's default endpoints. For Gemini
+configure the [OAuth client](../docs/configuration.md) on the server. If using
+environment credentials, supply `LLMUX_GEMINI_CLIENT_ID` and
+`LLMUX_GEMINI_CLIENT_SECRET` privately to the web process as well.
+
+The operator completes sign-in in their own browser. The helper keeps provider
+tokens server-side and supplies the authorized account to the local daemon
+only after the console rechecks the original session and grant. See the
+[browser handoff](../docs/web-dashboard.md#connect-a-subscription) for
+the one-time redirect or Grok device flow.
+
+SSO account managers require this helper for provider sign-in. Without it,
+administrators can use the daemon's desktop sign-in flow. To use that mode,
+remove the `LLMUX_WEBUI_LOGIN_HELPER` entry from the LaunchAgent example
+when the helper is not installed.
+
+On a daemon predating `web_login_name`, a newly connected subscription's
+display label includes a `~` and a random suffix to avoid collisions. Existing
+identities retain their labels when signing in again. Updated daemons check
+provider and account ID and reject a label collision with a different identity
+(HTTP 409). This compatibility suffix does not change routing or web roles.
+
+For **Anthropic API key** creation, the console checks a fresh roster and
+reserves the same 23-character suffix. It sends the requested label in
+`web_login_name`, `create_only: true`, and a separate random fallback name.
+Updated daemons check the requested label under the config write lock.
+Older daemons store the unique fallback, including its suffix, so a
+concurrent writer cannot turn the typed label into an upsert target.
+This applies to web creation only. The daemon's CLI behavior is unchanged.
+
+## Environment reference
+
+| Variable | Default or purpose |
+|---|---|
+| `PORT`, `BIND` | `4780`, `127.0.0.1`. Wildcard binds are refused. |
+| `LLMUX_URL` | `http://127.0.0.1:3456` |
+| `LLMUX_CONFIG` | `~/.config/llmux.json` |
+| `LLMUX_WEBUI_ACCESS_FILE` | See [access file](#access-file). |
+| `LLMUX_WEBUI_LOGIN_HELPER` | Absolute executable path. Unset uses the administrator-only daemon login flow. |
+| `LLMUX_ACTIVITY` | `$XDG_STATE_HOME/llmux/activity.jsonl`, falling back to `~/.local/state/llmux/activity.jsonl`. Reads the last 160 MiB. |
+| `SOMA_CLAUDE_ROOT` | `/opt/soma-work/dev/.claude/projects` |
+| `TRANSCRIPT_ROOTS` | Comma-separated roots, default `~/.claude/projects,$SOMA_CLAUDE_ROOT`. Limit these to transcripts the administrators should see. |
+| `UI_DIST` | `webui/ui-dist` alongside `server.mjs` |
+| `AUTH`, `SOMA_AUTH_ME` | Unset for local use. Set `AUTH=soma` for SSO. Issuer defaults to `http://127.0.0.1:33000/auth/me`. |
+| `SSO_ORIGIN`, `PUBLIC_ORIGIN`, `COOKIE_DOMAIN` | Sign-in host, console host and shared cookie domain for the two-host configuration. |
+
+## Verification
+
+From the repository root, run `node --test webui/test/*.test.mjs` and
+`cargo test --locked --example webui-login`. The HTTP and helper fixtures
+use isolated test data and require no live provider grants.

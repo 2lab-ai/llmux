@@ -540,25 +540,41 @@ pub async fn login_gemini_interactive(
 
     let code = oauth::run_callback_server(listener, GEMINI_CALLBACK_PATH, Some(&state)).await?;
     let tokens = exchange_gemini_code(client, oauth, token_url, &code, &redirect_uri).await?;
+    let (account, warning) = finish_gemini_login(client, tokens, base, user_agent).await?;
+    if let Some(err) = warning {
+        eprintln!("{}", project_unresolved_warning(&err));
+    }
+    Ok(account)
+}
+
+/// Return the optional project-resolution warning to the interactive caller.
+/// A server login must never print an upstream error body.
+pub async fn finish_gemini_login(
+    client: &reqwest::Client,
+    tokens: OAuthTokens,
+    base: &str,
+    user_agent: &str,
+) -> Result<(AccountConfig, Option<AuthError>), AuthError> {
     // Checked before any further call: without a refresh token the account
     // would die at the first access-token expiry (grok N1 contract).
     let refresh_token = login_refresh_token(&tokens)?;
     let email = fetch_email(client, &tokens.access_token).await?;
-    let project_id = match resolve_project(client, base, user_agent, &tokens.access_token).await {
-        Ok(project_id) => project_id,
-        Err(err) => {
-            eprintln!("{}", project_unresolved_warning(&err));
-            String::new()
-        }
-    };
+    let (project_id, warning) =
+        match resolve_project(client, base, user_agent, &tokens.access_token).await {
+            Ok(project_id) => (project_id, None),
+            Err(err) => (String::new(), Some(err)),
+        };
 
-    Ok(gemini_account(
-        email,
-        tokens.access_token,
-        refresh_token,
-        tokens.expires_at_ms,
-        project_id,
-        Some(now_ms()),
+    Ok((
+        gemini_account(
+            email,
+            tokens.access_token,
+            refresh_token,
+            tokens.expires_at_ms,
+            project_id,
+            Some(now_ms()),
+        ),
+        warning,
     ))
 }
 

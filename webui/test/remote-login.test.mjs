@@ -1,0 +1,221 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createControl } from '../lib/control.mjs';
+import { installHelper } from './fixtures/remote-login.mjs';
+
+async function setup(t, options = {}) {
+  const dir = await mkdtemp(join(tmpdir(),'webui-login-'));
+  const helper = join(dir,'login');
+  const configPath = join(dir,'config.json');
+  await installHelper(helper);
+  const calls = [];
+  let keyRequest;
+  const server = http.createServer(async (req,res) => {
+    calls.push(req.url);
+    if (req.url === '/llmux/add-account') {
+      let raw='';
+      for await (const chunk of req) raw+=chunk;
+      keyRequest=JSON.parse(raw);
+      res.writeHead(200).end(JSON.stringify({ok:true,name:'sample',type:'apikey',added:true}));
+      return;
+    }
+    if (req.url === '/llmux/dashboard') await delay(10);
+    const body = {
+      '/llmux/dashboard': {accounts:[],pools:[]},
+      '/llmux/keys': {keys:[]},
+      '/llmux/status': {default_pools:[]},
+      '/llmux/login/start': {ok:true,state:'desktop',provider:'codex'}
+    }[req.url];
+    res.writeHead(body ? 200 : 404).end(JSON.stringify(body || {}));
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(async () => {
+    server.closeAllConnections();
+    server.close();
+    await rm(dir,{recursive:true,force:true});
+  });
+  const mode = value => writeFile(configPath,JSON.stringify({mode:value}));
+  await mode('ok');
+  const control = createControl({
+    daemon:'http://127.0.0.1:' + server.address().port, configPath, adminKey:()=>'PRIVATE-admin',
+    loginHelper:helper, ...options
+  });
+  const post = (action,body,options = {}) => control({action:'login/' + action, method:'POST', role:'account_manager',
+    sessionId:'one', revision:1, authorizeLogin:async () => true, body,...options});
+  const start = (provider = 'codex',options) => post('start',{provider},options);
+  return {start,post,mode,control,calls,keyRequest:()=>keyRequest,committed:()=>readFile(configPath + '.committed','utf8')};
+}
+
+const callback = 'http://localhost:1455/auth/callback?code=PRIVATE&state=' + 'S'.repeat(43);
+async function denied(result, status) {
+  await assert.rejects(result, err => {
+    if (status) assert.equal(err.status,status);
+    assert.ok(err.publicBody?.code);
+    assert.doesNotMatch(JSON.stringify(err), /PRIVATE/);
+    return true;
+  });
+}
+
+test('browser handoff is scoped, single-use, has no desktop fallback and never exposes the verifier', async t => {
+  const f = await setup(t);
+  assert.equal((await f.control({role:'account_manager',method:'GET',action:''})).remote_login,true);
+  process.env.LLMUX_TEST_SENTINEL = 'PRIVATE';
+  t.after(() => { delete process.env.LLMUX_TEST_SENTINEL; });
+  const start = await f.start();
+  assert.equal(start.provider,'codex');
+  assert.equal(start.ok,true);
+  assert.match(start.state,/^[\w-]{32,}$/);
+  const {state} = start;
+  assert.notEqual(state,new URL(start.authorize_url).searchParams.get('state'));
+  assert.doesNotMatch(JSON.stringify(start), /PRIVATE|verifier/);
+  await denied(f.post('complete',{state,callback},{sessionId:'two'}),403);
+  await denied(f.post('cancel',{state},{sessionId:'two'}),403);
+  await denied(f.post('complete',{state,callback},{role:'member'}),403);
+  await denied(f.post('complete',{state,callback,daemon:'localhost'}),400);
+  await denied(f.post('complete',{state,callback:'PRIVATE\ncommit'}),400);
+  let checks = 0;
+  const done = await f.post('complete',{state,callback},{authorizeLogin:async () => { checks++; return true; }});
+  assert.deepEqual(done,{phase:'done',account:'kept-label'});
+  assert.equal(checks,1);
+  assert.equal(await f.committed(),'codex');
+  await denied(f.post('complete',{state,callback}),410);
+  assert.ok(f.calls.every(path=>!path.includes('login')));
+});
+
+test('Grok exposes only a device link and user code, registration waits for an authorized poll', async t => {
+  const f = await setup(t);
+  const {state,authorize_url} = await f.start('grok');
+  assert.equal(authorize_url,undefined);
+  assert.deepEqual(await f.post('status',{state}),{phase:'pending',verification_uri:'https://accounts.x.ai/device',user_code:'ABCD-1234'});
+  await denied(f.post('complete',{state,callback}),400);
+  await delay(160);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+  await denied(f.post('status',{state},{sessionId:'two'}),403);
+  assert.deepEqual(await f.post('status',{state}),{phase:'done',account:'kept-label'});
+  assert.deepEqual(f.calls,[]);
+});
+
+test('role and grant changes invalidate pending logins and OpenRouter is admin only', async t => {
+  const f = await setup(t);
+  await denied(f.start('openrouter'),403);
+  const admin = {role:'admin'};
+  const {state} = await f.start('openrouter',admin);
+  await denied(f.post('complete',{state,callback}),403);
+  await denied(f.post('complete',{state,callback},admin),410);
+  const second = await f.start();
+  await denied(f.post('complete',{state:second.state,callback},{revision:3}),403);
+  const third = await f.start();
+  await denied(f.post('complete',{state:third.state,callback},{authorizeLogin:async () => false}),403);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+});
+
+test('cancellation wins while authorization is being rechecked and a callback can never run twice', async t => {
+  const f = await setup(t);
+  const {state} = await f.start();
+  let unblock, signal;
+  const entered = new Promise(resolve=>{signal=resolve;});
+  const paused = new Promise(resolve=>{unblock=resolve;});
+  const attempt = f.post('complete',{state,callback},{authorizeLogin:() => {signal();return paused;}});
+  await Promise.race([entered,attempt]);
+  await denied(f.post('complete',{state,callback}),409);
+  assert.deepEqual(await f.post('cancel',{state}),{ok:true,cancelled:true});
+  unblock(true);
+  await denied(attempt,410);
+  await denied(f.post('complete',{state,callback}),410);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+});
+
+test('malformed, unsafe, missing or timing-out helpers cannot open the daemon browser', async t => {
+  const f = await setup(t);
+  for (const mode of ['code','missing','bad','flood','evil','leak','echo','error','early']) {
+    await f.mode(mode);
+    await denied(f.start());
+  }
+  assert.deepEqual(f.calls,[]);
+  const stalled = await setup(t,{loginTimeoutMs:150});
+  await stalled.mode('hang');
+  await denied(stalled.start());
+  for (const options of [{loginHelper:'/missing/webui-login'}, {loginHelper:'relative'}, {daemon:'https://127.0.0.1@host.example'}]) {
+    const failed = await setup(t,options);
+    await denied(failed.start(),503);
+    assert.deepEqual(failed.calls,[]);
+  }
+});
+
+test('expired jobs and credential-shaped replies never report a successful login', async t => {
+  const f = await setup(t);
+  const {state} = await f.start();
+  const future = Date.now() + 300001;
+  t.mock.method(Date,'now',()=>future);
+  await denied(f.post('complete',{state,callback}),410);
+  await f.mode('token');
+  const next = await f.start();
+  await denied(f.post('complete',{state:next.state,callback}));
+});
+
+test('pending remote login can only be replaced explicitly in its own session before commit', async t => {
+  const f = await setup(t,{loginTimeoutMs:20000});
+  const {state} = await f.start();
+  await assert.rejects(f.start(),err=>err.status===409 && err.publicBody?.code==='login_pending');
+  await denied(f.post('start',{provider:'codex',replace:false}),400);
+  await denied(f.post('start',{provider:'codex',replace:true},{sessionId:'two'}),409);
+  const next = await f.post('start',{provider:'grok',replace:true});
+  assert.notEqual(next.state,state);
+  await denied(f.post('complete',{state,callback}),410);
+  assert.deepEqual(await f.post('cancel',{state:next.state}),{ok:true,cancelled:true});
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+
+  const desktop = await setup(t,{loginHelper:null});
+  await denied(desktop.post('start',{provider:'codex',replace:true}),400);
+  assert.deepEqual(desktop.calls,[]);
+});
+
+test('replacement cannot interrupt registration once the helper receives commit', async t => {
+  const f = await setup(t,{loginTimeoutMs:20000});
+  await f.mode('slow');
+  const {state} = await f.start();
+  const attempt = f.post('complete',{state,callback});
+  for (let i=0;i<100 && !await f.committed().catch(()=>false);i++) await delay(10);
+  assert.equal(await f.committed(),'codex');
+  const result = await Promise.allSettled([f.post('start',{provider:'codex',replace:true}),attempt]);
+  assert.deepEqual(result[1].value,{phase:'done',account:'kept-label'});
+  assert.equal(result[0].reason.status,409);
+  assert.equal(result[0].reason.publicBody.code,'busy');
+});
+
+test('Grok denial and unexpected transport exit are sanitized terminal outcomes visible once only to their owner', async t => {
+  const f = await setup(t,{loginTimeoutMs:20000});
+  for (const mode of ['denied','disconnect']) {
+    await f.mode(mode);
+    const {state} = await f.start('grok');
+    await delay(100);
+    await denied(f.post('status',{state},{sessionId:'two'}),403);
+    await denied(f.post('complete',{state,callback}),400);
+    const result = await f.post('status',{state});
+    assert.equal(result.phase,'error');
+    assert.equal(typeof result.error,'string');
+    assert.doesNotMatch(JSON.stringify(result),/PRIVATE|ABCD|expired/);
+    await denied(f.post('status',{state}),410);
+  }
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+});
+
+test('web API key creation is always create-only, including after a slow dashboard read', async t => {
+  const f = await setup(t);
+  const payload = {name:'sample',api_key:'PRIVATE-key'};
+  const post = (body,role) => f.control({action:'add-account',method:'POST',role,body,sessionId:'one'});
+  await denied(post(payload,'account_manager'),403);
+  await denied(post({...payload,create_only:false},'admin'),400);
+  assert.deepEqual(f.calls,[]);
+  assert.deepEqual(await post(payload,'admin'),{ok:true,type:'apikey',added:true,name:'sample'});
+  const wire=f.keyRequest();
+  assert.match(wire.name,/^sample~[A-Za-z0-9_-]{22}$/);
+  assert.deepEqual(wire,{...payload,name:wire.name,web_login_name:'sample',create_only:true});
+});

@@ -16,11 +16,13 @@ export const SOMA_ROOT = process.env.SOMA_CLAUDE_ROOT || '/opt/soma-work/dev/.cl
 export const ROOTS = (process.env.TRANSCRIPT_ROOTS || [path.join(HOME, '.claude/projects'), SOMA_ROOT].join(','))
   .split(',').map(s => s.trim()).filter(Boolean);
 
+const SID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 export function parseUid(uid) {
   if (!uid) return null;
-  try { const j = JSON.parse(uid); return j && j.session_id ? { sid: j.session_id, device: j.device_id || '', accountUuid: j.account_uuid || '' } : null; } catch {}
+  try { const j = JSON.parse(uid); return j && typeof j.session_id === 'string' && SID.test(j.session_id) ? { sid: j.session_id, device: j.device_id || '', accountUuid: j.account_uuid || '' } : null; } catch {}
   const m = /session_([0-9a-f-]{36})/.exec(uid);
-  return m ? { sid: m[1], device: '', accountUuid: '' } : null;
+  return m && SID.test(m[1]) ? { sid: m[1], device: '', accountUuid: '' } : null;
 }
 
 // soma-work and Claude Code one-shot side calls (safety review, card titles, summaries, recaps,
@@ -375,20 +377,20 @@ export class SessionIndex {
     };
   }
 
-  list({ limit = 400, aux = false } = {}) {
+  list({ limit = 400, aux = false, queueMeta = true } = {}) {
     this.refreshFiles();
     const now = Date.now();
     const cards = [];
     const auxBy = {};
     for (const s of this.sessions.values()) {
       if (!s.rows.size && !s.inflight.length && !this.files.has(s.sid)) continue; // label-only, nothing to show
-      let c; try { c = this.card(s, now); } catch (e) { console.error('[sessions] card', s.sid, e.message); continue; }
+      let c; try { c = this.card(s, now); } catch { console.error('[sessions] card unavailable'); continue; }
       if (c.aux) { const k = (c.owner && c.owner.tenant) || 'local'; auxBy[k] = (auxBy[k] || 0) + 1; if (!aux) continue; }
       cards.push(c);
     }
     cards.sort((a, b) => (b.last_ms || 0) - (a.last_ms || 0));
     const out = cards.slice(0, limit);
-    this.queueMeta(out, now);
+    if (queueMeta) this.queueMeta(out, now);
     return { cards: out, auxBy, total: cards.length };
   }
 
@@ -425,7 +427,7 @@ export class SessionIndex {
   async drainMeta() {
     if (this.metaBusy || !this.metaQueue.length) return;
     this.metaBusy = true;
-    try { await this.loadMeta(this.metaQueue.shift()); } catch (e) { console.error('[sessions] meta', e.message); } finally { this.metaBusy = false; }
+    try { await this.loadMeta(this.metaQueue.shift()); } catch { console.error('[sessions] metadata unavailable'); } finally { this.metaBusy = false; }
   }
 
   droppedFor(sid) { const s = this.sessions.get(sid); return (s && s.dropped) || 0; }

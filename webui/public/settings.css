@@ -1,0 +1,139 @@
+/* The kit supplies the controls, theme and phone sheets. Keep the section index in
+   reach while reading, and leave room for the edit summary at the bottom. */
+.cfg-layout {
+  display: grid;
+  grid-template-columns: clamp(205px, 20%, 248px) minmax(0, 1fr);
+  align-items: start;
+  gap: clamp(24px, 4vw, 64px);
+}
+.cfg-layout ui-settings-nav { position: sticky; top: 76px; }
+.cfg-fields, .cfg-fields section { scroll-margin-block-start: 80px; }
+.cfg-fields section + section { margin-top: 32px; }
+.cfg-fields h2, .grant-heading h2 {
+  margin: 0 0 12px;
+  font-size: 17px;
+  font-weight: 650;
+  line-height: 1.45;
+  letter-spacing: -.02em;
+}
+.cfg-fields .ui-card { box-shadow: none; }
+.cfg-fields ui-setting-row { scroll-margin-block: 100px; }
+.cfg-fields ui-setting-row::part(row) { padding: 18px 20px; }
+.cfg-fields ui-setting-row::part(label) { font-size: 14px; }
+.cfg-fields ui-setting-row::part(description) { margin-top: 5px; font-size: 13px; }
+.cfg-fields ui-setting-row::part(hints) { color: var(--ui-text-secondary); font-size: 12.5px; }
+.cfg-fields ui-setting-row[data-pending]::part(hints) { color: color-mix(in srgb, var(--ui-yellow) 80%, var(--ui-text)); }
+.cfg-fields ui-setting-row::part(slot) { gap: 6px 12px; min-height: 36px; }
+.cfg-fields .ui-switch { min-width: 80px; }
+.cfg-fields select { width: min(100%, 260px); }
+.cfg-number { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ui-text-secondary); }
+.cfg-number input { width: 118px; text-align: right; }
+.cfg-undo { border: 0; background: none; padding: 6px 0; color: var(--ui-accent); font-size: 12.5px; }
+.cfg-undo:hover { text-decoration: underline; text-underline-offset: 3px; }
+.cfg-save {
+  position: sticky;
+  bottom: max(12px, env(safe-area-inset-bottom));
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  width: min(100%, 480px);
+  min-height: 58px;
+  margin: 20px auto 0;
+  padding: 10px 12px 10px 20px;
+  box-shadow: var(--ui-ib-shadow-raised);
+}
+.cfg-save > span { margin-inline-end: auto; font-size: 14px; font-weight: 600; }
+.cfg-review-group + .cfg-review-group { margin-top: 24px; }
+.cfg-review-group h3, .grant-scope h3 {
+  margin: 0 0 6px;
+  color: var(--ui-text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+}
+.cfg-change { padding: 12px 0; color: var(--ui-text); border-top: 1px solid var(--ui-border); }
+.cfg-diff { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; margin-top: 4px; color: var(--ui-text-secondary); }
+.cfg-diff strong { color: var(--ui-text); font-weight: 600; }
+.cfg-change p { margin: 4px 0 0; color: color-mix(in srgb, var(--ui-yellow) 80%, var(--ui-text)); font-size: 13px; }
+.cfg-notices > * { margin: 0 0 18px; }
+.cfg-pending {
+  color: var(--ui-text-secondary);
+  background: color-mix(in srgb, var(--ui-st-wait) 8%, var(--ui-surface));
+  border: 1px solid color-mix(in srgb, var(--ui-st-wait) 30%, var(--ui-border));
+  border-radius: var(--ui-radius);
+  padding: 12px 16px;
+  font-size: 13px;
+}
+.cfg-pending summary { color: color-mix(in srgb, var(--ui-yellow) 80%, var(--ui-text)); font-weight: 600; cursor: pointer; }
+.cfg-pending p { margin: 8px 0; }
+.cfg-pending div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; padding-top: 6px; }
+
+/* Web access is separate from daemon users. Keep email and scope visible together. */
+.grant-admin, .grant-admin > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; min-width: 0; }
+.grant-admin { font-size: 13px; color: var(--ui-text-secondary); gap: 6px 16px; margin-bottom: 20px; }
+.grant-admin strong, .grant-admin b { font-weight: 600; color: var(--ui-text); }
+.grant-admin span { overflow-wrap: anywhere; }
+.grant-tools, .grant-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.grant-tools { gap: 12px; justify-content: space-between; margin-bottom: 28px; }
+.grant-tools .ui-input { width: min(100%, 300px); }
+.grant-heading h2 span { color: var(--ui-text-tertiary); font-size: 14px; font-weight: 500; }
+.grant-list ul { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--ui-border); }
+.grant-list li {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) minmax(125px, 20%) auto;
+  gap: 8px 24px;
+  padding: 16px 2px;
+  border-bottom: 1px solid var(--ui-border);
+}
+.grant-identity { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.grant-identity b { color: var(--ui-text); font-weight: 600; font-size: 14px; }
+.grant-identity span, .grant-role, .grant-empty { color: var(--ui-text-secondary); font-size: 13px; }
+.grant-empty { margin: 0; padding: 32px 0; border-bottom: 1px solid var(--ui-border); }
+.grant-actions [data-revoke]:hover { color: var(--ui-st-fail-text); }
+.grant-scope { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 32px; margin-top: 36px; }
+.grant-scope h3 { color: var(--ui-text); font-size: 14px; }
+.grant-scope p, .grant-hint { color: var(--ui-text-secondary); margin: 0; font-size: 13px; line-height: 1.55; }
+.grant-form { display: grid; gap: 20px; overflow-wrap: anywhere; }
+.grant-form p { margin: 0; }
+.grant-form .grant-label { display: block; margin-bottom: 8px; font-weight: 600; font-size: 14px; color: var(--ui-text); }
+.grant-form .ui-input + p, .grant-form details { margin-top: 8px; }
+.grant-form summary { color: var(--ui-accent); cursor: pointer; font-size: 13px; }
+.grant-form ui-resource-picker { display: block; }
+.grant-form [data-people] { margin-top: 12px; }
+.grant-error { color: var(--ui-st-fail-text); font-size: 13px; }
+
+@media (max-width: 839px) {
+  .cfg-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .cfg-layout ui-settings-nav {
+    top: 56px;
+    z-index: 1;
+    margin: -8px 0;
+    padding: 8px 0;
+    background: var(--ui-surface);
+  }
+  .cfg-fields, .cfg-fields section { scroll-margin-block-start: 192px; }
+  .cfg-fields ui-setting-row { scroll-margin-block-start: 192px; }
+  .grant-scope { grid-template-columns: 1fr; gap: 16px; margin-top: 24px; }
+}
+@media (max-width: 639px) {
+  .cfg-fields ui-setting-row::part(row) { padding: 16px; }
+  .cfg-fields select, .grant-tools .ui-input { width: 100%; }
+  .cfg-undo { min-height: 44px; }
+  .cfg-save { padding: 8px 10px; gap: 0; }
+  .cfg-save > span { font-size: 13px; }
+  .cfg-save .ui-btn { padding-inline: 10px; }
+  .grant-admin { display: grid; gap: 2px; }
+  .grant-tools { margin-bottom: 22px; }
+  .grant-tools ui-segmented { width: 100%; }
+  .grant-tools ui-segmented::part(group) { display: grid; }
+  .grant-list li { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; padding: 14px 0; }
+  .grant-identity { grid-column: 1 / -1; }
+  .grant-actions { gap: 4px; }
+  .grant-actions .ui-btn { min-height: 44px; }
+}
+@media (max-height: 560px) {
+  .cfg-layout ui-settings-nav { position: static; }
+  .cfg-fields, .cfg-fields section { scroll-margin-block-start: 64px; }
+}

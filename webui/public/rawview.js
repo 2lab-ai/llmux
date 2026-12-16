@@ -121,7 +121,7 @@
     const keyHtml = k == null ? '' : `<span class="jt-key">${typeof k === 'number' ? k : E(JSON.stringify(k))}</span>: `;
     if (!v || typeof v !== 'object') return `<div class="jt-row" style="--d:${depth}">${keyHtml}${prim(v, path, tree)}</div>`;
     const open = tree.open.has(path);
-    let html = `<div class="jt-row jt-c" style="--d:${depth}" data-p="${E(path)}"><span class="jt-caret">${open ? '▾' : '▸'}</span>${keyHtml}<span class="jt-sum">${E(summary(v))}</span></div>`;
+    let html = `<div class="jt-row jt-c" role="button" tabindex="0" aria-expanded="${open}" style="--d:${depth}" data-p="${E(path)}"><span class="jt-caret">${open ? '▾' : '▸'}</span>${keyHtml}<span class="jt-sum">${E(summary(v))}</span></div>`;
     if (!open) return html;
     const entries = Array.isArray(v) ? [...v.entries()] : Object.entries(v);
     const lim = tree.limit.get(path) || PAGE;
@@ -152,14 +152,14 @@
     const base = `http://localhost:${rec.port || 3456}`;
     const method = (row && row.method) || 'POST', path = (row && row.path) || '/v1/messages';
     const clientCurl = curl(method, base + path, rec.request_headers, rec.request_body);
-    const legs = [{ label: 'Request', sub: 'Claude Code → llmux', headers: rec.request_headers, body: rec.request_body || '', response: false, curl: clientCurl, general: true }];
+    const legs = [{ label: 'Request', sub: '클라이언트 → llmux', headers: rec.request_headers, body: rec.request_body || '', response: false, curl: clientCurl, general: true }];
     const up = rec.upstream;
     if (up) {
       const upCurl = curl(method, up.url || '<upstream url not captured>', up.request_headers, up.request_body || '');
       if (up.url || up.request_body != null || up.request_headers) legs.push({ label: 'Upstream Req', sub: 'llmux → api', url: up.url, headers: up.request_headers, body: up.request_body || '', response: false, curl: upCurl });
       if (up.response_body != null || up.response_headers) legs.push({ label: 'Upstream Resp', sub: 'api → llmux', headers: up.response_headers, body: up.response_body || '', response: true, curl: upCurl });
     }
-    legs.push({ label: 'Response', sub: 'llmux → Claude Code', headers: rec.response_headers, body: rec.response_body || '', response: true, curl: clientCurl, status: rec.status });
+    legs.push({ label: 'Response', sub: 'llmux → 클라이언트', headers: rec.response_headers, body: rec.response_body || '', response: true, curl: clientCurl, status: rec.status });
     for (const l of legs) { l.model = bodyModel(l.body, l.response); }
     return legs;
   }
@@ -203,27 +203,51 @@
     if (!st.rec) return;
     const l = st.legs[st.leg];
     const canTree = l.model.kind === 'json' || l.model.kind === 'sse';
+    const active = document.activeElement;
+    const restore = host.contains(active) && ['leg', 'mode', 'act', 'p', 's', 'more'].find(k => Object.hasOwn(active.dataset, k));
     host.innerHTML = `<div class="rv">
       <div class="rv-bar">
-        <div class="rv-tabs" role="tablist">${st.legs.map((x, i) => `<button type="button" role="tab" aria-selected="${i === st.leg}" class="${i === st.leg ? 'on' : ''}" data-leg="${i}">${E(x.label)}<small>${E(x.sub)}</small></button>`).join('')}</div>
+        <div class="rv-tabs" role="tablist" aria-label="전송 구간">${st.legs.map((x, i) => `<button type="button" role="tab" tabindex="${i === st.leg ? 0 : -1}" aria-selected="${i === st.leg}" class="${i === st.leg ? 'on' : ''}" data-leg="${i}">${E(x.label)}<small>${E(x.sub)}</small></button>`).join('')}</div>
         <div class="rv-acts">
           <span class="rv-seg">${[['tree', '트리'], ['raw', '원문'], ['pretty', '원문(정렬)']].map(([k, t]) => `<button type="button" data-mode="${k}" class="${(canTree ? st.mode : 'raw') === k ? 'on' : ''}" ${!canTree && k !== 'raw' ? 'disabled' : ''}>${t}</button>`).join('')}</span>
           ${canTree && st.mode === 'tree' ? '<button type="button" class="ui-btn" data-act="collapse">모두 접기</button><button type="button" class="ui-btn" data-act="last">마지막 메시지만</button>' : ''}
           <button type="button" class="ui-btn" data-act="copy">복사</button>
           <button type="button" class="ui-btn" data-act="curl">curl 복사</button>
           <button type="button" class="ui-btn" data-act="all">전체 복사</button>
-          <button type="button" class="ui-btn" data-act="save">기록 저장</button>
+          <button type="button" class="ui-btn" data-act="part">구간 저장</button>
+          <button type="button" class="ui-btn" data-act="save">전체 저장</button>
         </div>
       </div>
+      <div class="rv-dim">본문에는 민감한 정보가 있을 수 있습니다. 복사하거나 저장하기 전에 확인하세요.</div>
       ${l.general ? `<div class="rv-sec">general</div>${general(st.rec, st.row)}` : ''}
       ${l.url ? `<div class="rv-sec">url</div><div class="rv-url">${E(l.url)}</div>` : ''}
       ${l.status != null ? `<div class="rv-sec">status</div><div>${E(l.status)}</div>` : ''}
       <details class="rv-hd" ${st.hdrOpen ? 'open' : ''}><summary class="rv-sec">headers · ${l.headers ? l.headers.length : 0}</summary>${hdrTable(l.headers)}</details>
       ${bodyHtml(st.leg)}
     </div>`;
+    if (restore) {
+      const value = CSS.escape(active.dataset[restore]);
+      host.querySelector(`[data-${restore}="${value}"]`)?.focus({ preventScroll: true });
+    }
   }
 
-  function copy(text, what) { navigator.clipboard && navigator.clipboard.writeText(text); X.toast(`${what} 복사했습니다 (${text.length.toLocaleString()}자)`); }
+  function copy(text, what) { X.copy(text, what); }
+
+  document.addEventListener('keydown', event => {
+    const sheet = document.getElementById('raw-sheet');
+    if (!sheet?.hasAttribute('open') || !st.rec || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+    const target = event.target;
+    if ((event.key === ' ' || event.key === 'Enter') && target.matches('.jt-c')) {
+      event.preventDefault();
+      target.click();
+    } else if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      if (!target.matches('[role=tab]')) return;
+      event.preventDefault();
+      st.leg = (st.leg + (event.key === 'ArrowRight' ? 1 : -1) + st.legs.length) % st.legs.length;
+      paint();
+      sheet.querySelector('[role=tab][aria-selected=true]')?.focus();
+    }
+  });
 
   document.addEventListener('click', (e) => {
     const host = document.getElementById('raw-body');
@@ -241,27 +265,50 @@
     if (a.dataset.act === 'copy') copy(l.body, `${l.label} 본문`);
     else if (a.dataset.act === 'curl') copy(l.curl, 'curl 명령');
     else if (a.dataset.act === 'all') copy(st.legs.map(x => `── ${x.label} ──\n${x.body}\n\n`).join(''), '모든 구간');
-    else if (a.dataset.act === 'save') {
-      const blob = new Blob([JSON.stringify(st.rec, null, 2)], { type: 'application/json' });
-      const u = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = u; link.download = `llmux-raw-${st.rec.id}-${st.rec.ts_ms}.json`; link.click(); setTimeout(() => URL.revokeObjectURL(u), 2000);
+    else if (a.dataset.act === 'save' || a.dataset.act === 'part') {
+      const part = a.dataset.act === 'part';
+      const blob = part ? new Blob([l.body], { type: 'text/plain;charset=utf-8' })
+        : new Blob([JSON.stringify(st.rec, null, 2)], { type: 'application/json' });
+      const u = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = u; link.download = `llmux-raw-${st.row.id}-${st.row.at_ms}${part ? `-${st.leg + 1}.txt` : '.json'}`; link.click(); setTimeout(() => URL.revokeObjectURL(u), 2000);
     } else if (a.dataset.act === 'collapse') { st.trees[st.leg] = { open: new Set(['']), strOpen: new Set(), limit: new Map([['/messages', 6], ['/input', 6], ['/events', 20]]) }; paint(); }
     else if (a.dataset.act === 'last') { delete st.trees[st.leg]; paint(); }
   });
 
-  /** Open the viewer for one llmux request row ({id, at_ms, method, path, msg_kind, effort, fast, tokens …}). */
-  X.openRaw = async function (row) {
-    const sheet = document.getElementById('raw-sheet');
-    document.getElementById('raw-head').textContent = `요청 원문 #${row.id}`;
-    document.getElementById('raw-body').innerHTML = '<div class="ui-skeleton is-block"></div>';
-    if (sheet.show) sheet.show(); else sheet.setAttribute('open', '');
-    st.rec = null; st.trees = {}; st.rawShown = {}; st.leg = 0; st.mode = 'tree'; st.row = row;
-    const q = new URLSearchParams(location.search).has('anon') ? '&anon' : '';
-    const r = await fetch(`/api/raw-full?id=${row.id}&at_ms=${row.at_ms}${q}`, { cache: 'no-store' });
-    const rec = await r.json().catch(() => ({ error: '응답을 읽을 수 없습니다' }));
-    if (!r.ok || rec.error) { document.getElementById('raw-body').innerHTML = `<div class="ui-empty">${E(rec.error || 'HTTP ' + r.status)}</div>`; return; }
-    st.rec = rec; st.legs = buildLegs(rec, row);
-    paintHead();
-    paint();
+  let generation = 0;
+  const sheet = document.getElementById('raw-sheet');
+  const body = document.getElementById('raw-body');
+  const head = document.getElementById('raw-head');
+  X.closeRaw = () => {
+    generation++;
+    Object.assign(st, { rec: null, row: null, legs: [], trees: {}, rawShown: {}, hdrOpen: false });
+    sheet.hide?.();
+    body.replaceChildren();
+    head.textContent = '요청 원문';
+  };
+  sheet.addEventListener('ui-close', X.closeRaw);
+
+  /** Open the viewer for a completed request from a verified administrator context. */
+  X.openRaw = async function (row, ctx) {
+    if (!ctx?.who.isAdmin || !sheet.isConnected || !Number.isSafeInteger(row.id) || !Number.isSafeInteger(row.at_ms)) return;
+    const token = ++generation;
+    head.textContent = `요청 원문 #${row.id}`;
+    body.innerHTML = '<div class="ui-skeleton is-block"></div>';
+    sheet.show();
+    Object.assign(st, { rec: null, row, trees: {}, legs: [], rawShown: {}, leg: 0, mode: 'tree', hdrOpen: false });
+    try {
+      const rec = await ctx.get(`/api/raw-full?id=${row.id}&at_ms=${row.at_ms}`);
+      if (token !== generation || !sheet.isConnected) return;
+      if (rec.error) throw new Error();
+      st.legs = buildLegs(rec, row);
+      st.rec = rec;
+      paintHead();
+      paint();
+    } catch (err) {
+      if (token !== generation || !sheet.isConnected) return;
+      st.rec = null;
+      body.textContent = err.status === 404 ? '기록이 없거나 보관 기간이 지났습니다. 원문 기록 설정을 확인해 주세요.'
+        : '원문을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.';
+    }
   };
   function paintHead() {
     const rec = st.rec;

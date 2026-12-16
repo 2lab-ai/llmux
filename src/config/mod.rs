@@ -41,6 +41,8 @@ pub enum ConfigError {
     PersistenceUnavailable,
     #[error("invalid import data: {0}")]
     Invalid(String),
+    #[error("account name or identity already exists")]
+    AccountConflict,
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> ConfigError {
@@ -435,8 +437,20 @@ pub fn update_path<F>(path: &Path, mutate: F) -> Result<Config, ConfigError>
 where
     F: FnOnce(&mut Config),
 {
+    try_update_path(path, |cfg| {
+        mutate(cfg);
+        Ok(())
+    })
+}
+
+/// Validate against the merged snapshot before saving. An error must not
+/// replace the file, including a rejected web login after a slow exchange.
+pub(crate) fn try_update_path(
+    path: &Path,
+    mutate: impl FnOnce(&mut Config) -> Result<(), ConfigError>,
+) -> Result<Config, ConfigError> {
     let mut config = load_path(path)?;
-    mutate(&mut config);
+    mutate(&mut config)?;
     save_path(path, &config)?;
     Ok(config)
 }
