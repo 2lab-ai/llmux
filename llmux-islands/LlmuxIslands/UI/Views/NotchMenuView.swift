@@ -15,6 +15,7 @@ import ServiceManagement
 
 struct NotchMenuView: View {
     @ObservedObject var viewModel: NotchViewModel
+    @ObservedObject private var usage = IslandUsageModel.shared
     @ObservedObject private var screenSelector = ScreenSelector.shared
     @ObservedObject private var soundSelector = SoundSelector.shared
     @State private var launchAtLogin: Bool = false
@@ -35,11 +36,13 @@ struct NotchMenuView: View {
                 viewModel.showUsage()
             }
 
-            // Statistics (issue #68 v2): the #62 analytics — overview totals,
-            // models, clients, health — live here, NOT in the default Usage
-            // panel (which stays the v0.2.14 account tile view).
-            MenuRow(icon: "chart.bar.xaxis", label: "Statistics") {
-                viewModel.showStats()
+            if usage.canAdministerServer {
+                // Statistics (issue #68 v2): the #62 analytics — overview totals,
+                // models, clients, health — live here, NOT in the default Usage
+                // panel (which stays the v0.2.14 account tile view).
+                MenuRow(icon: "chart.bar.xaxis", label: "Statistics") {
+                    viewModel.showStats()
+                }
             }
 
             Divider()
@@ -50,18 +53,20 @@ struct NotchMenuView: View {
             ScreenPickerRow(screenSelector: screenSelector)
             SoundPickerRow(soundSelector: soundSelector)
 
-            // Pixelize emails in the Usage area (todo item 3: "email anonymous").
-            // The setting is SERVER-owned when the connected daemon supports it
-            // (llmux 0.2.10+): the toggle POSTs `/llmux/settings` and the row
-            // reflects the daemon's ack (mirrored into the @AppStorage key by
-            // IslandUsageModel, so this row and every mosaic re-render). On an
-            // older daemon the toggle stays local-only, exactly as before.
-            MenuToggleRow(
-                icon: "eye.slash",
-                label: "Email anonymous",
-                isOn: emailAnonymousEnabled
-            ) {
-                Task { await IslandUsageModel.shared.toggleEmailAnonymous() }
+            if usage.canAdministerServer {
+                // Pixelize emails in the Usage area (todo item 3: "email anonymous").
+                // The setting is SERVER-owned when the connected daemon supports it
+                // (llmux 0.2.10+): the toggle POSTs `/llmux/settings` and the row
+                // reflects the daemon's ack (mirrored into the @AppStorage key by
+                // IslandUsageModel, so this row and every mosaic re-render). On an
+                // older daemon the toggle stays local-only, exactly as before.
+                MenuToggleRow(
+                    icon: "eye.slash",
+                    label: "Email anonymous",
+                    isOn: emailAnonymousEnabled
+                ) {
+                    Task { await IslandUsageModel.shared.toggleEmailAnonymous() }
+                }
             }
 
             // Show the temporary Fable weekly (7d) usage row on each tile.
@@ -76,17 +81,26 @@ struct NotchMenuView: View {
                 Task { await IslandUsageModel.shared.setShowFableWeekly(!showFableWeekly) }
             }
 
-            // The key-icon row on each tile (access-token time left). Off by
-            // default; a local view preference, so it flips the @AppStorage
-            // key directly — no daemon or shared-core round-trip.
-            MenuToggleRow(
-                icon: "key",
-                label: "Show token expiry",
-                isOn: showTokenExpiry
-            ) {
-                showTokenExpiry.toggle()
+            if usage.canAdministerServer {
+                // The key-icon row on each tile (access-token time left). Off by
+                // default; a local view preference, so it flips the @AppStorage
+                // key directly — no daemon or shared-core round-trip.
+                MenuToggleRow(
+                    icon: "key",
+                    label: "Show token expiry",
+                    isOn: showTokenExpiry
+                ) {
+                    showTokenExpiry.toggle()
+                }
             }
 
+            if usage.subscriptionsOnly {
+                Label("Account Manager · Subscriptions", systemImage: "person.badge.key")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+            }
             LlmuxConnectionSection(expanded: $viewModel.connectionSettingsExpanded)
 
             Divider()
@@ -96,8 +110,10 @@ struct NotchMenuView: View {
             // llmux CLI maintenance: self-update + release channel switch.
             LlmuxMaintenanceSection()
 
-            // Operator events (daemon-owned list, /llmux/events).
-            LlmuxEventsSection()
+            if usage.canAdministerServer {
+                // Operator events (daemon-owned list, /llmux/events).
+                LlmuxEventsSection()
+            }
 
             Divider()
                 .background(Color.white.opacity(0.08))
@@ -389,6 +405,10 @@ private struct LlmuxConnectionSection: View {
 
             if expanded {
                 VStack(spacing: 6) {
+                    Text("Use the WebUI HTTPS host on port 443 with an Account Manager key. Local connections use the llmux CLI.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .fixedSize(horizontal: false, vertical: true)
                     field(placeholder: "Host", text: $host)
                     HStack(spacing: 6) {
                         field(placeholder: "Port", text: $port)

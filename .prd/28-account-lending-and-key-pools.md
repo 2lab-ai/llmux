@@ -67,6 +67,12 @@ Key            a client key. Uses its dedicated pool first, then its extra pools
 
 ## Where the operator sets and sees it
 
+The [web console](30-web-console.md) adds the same assignment and loan
+semantics to **구독**. An administrator or account manager assigns one
+subscription to a client key, named pool or shared, or edits the ordered
+extra pools on a key. A grant of web access never changes that order.
+
+
 | Surface | See | Set |
 |---|---|---|
 | TUI first dashboard | A `pool` column on every subscription row: `global`, the key's name or a pool name, plus `until 09:00` while lent with an end time | — |

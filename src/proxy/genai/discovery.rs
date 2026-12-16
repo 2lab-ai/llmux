@@ -512,6 +512,7 @@ mod tests {
                 efforts: leaked,
                 max_context: Some(1),
                 group,
+                input_modalities: crate::catalog::TEXT_IMAGE,
             })
             .collect();
         let ids = ids(&models(&rows, "gpt-x-29"));
@@ -545,6 +546,7 @@ mod tests {
             efforts: menu,
             max_context: Some(1),
             group,
+            input_modalities: crate::catalog::TEXT_IMAGE,
         };
         let mut rows: Vec<ModelEntry> = (0..40)
             .map(|i| row("codex", format!("gpt-x-{i}")))

@@ -1,6 +1,10 @@
 //! axum listener + routing: `/llmux/status`, raw `/v1/oauth/token`
 //! relay, and a catch-all that forwards everything else upstream (FR1).
 
+mod managed;
+#[cfg(unix)]
+pub mod registration;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -568,6 +572,7 @@ pub struct AppState {
     /// the single in-flight browser login the daemon runs on behalf of an HTTP
     /// client (`llmux-islands`), behind `/llmux/login/{start,status,cancel}`.
     pub logins: Arc<super::login::LoginRegistry>,
+    managed_logins: Arc<managed::Logins>,
     /// Daemon-owned usage-control state (`.prd/16-codex-usage-controls.md`):
     /// per-account reset counters / last-refresh / sanitized error, the
     /// pending-redemption registry, and the per-account control try-lock.
@@ -710,6 +715,7 @@ impl AppState {
             started: Instant::now(),
             shutdown: Arc::new(tokio::sync::Notify::new()),
             logins: Arc::new(super::login::LoginRegistry::default()),
+            managed_logins: Arc::default(),
             usage_controls: Arc::new(super::usage_controls::UsageControlStore::default()),
             plans: Arc::new(super::plans::PlanStore::default()),
             // `<state dir>/usage-resets.json`, derived from the activity log's
@@ -889,13 +895,22 @@ impl AppState {
         name: Option<&str>,
         api_key: &str,
     ) -> Result<(String, crate::config::Upsert), crate::config::ConfigError> {
+        self.add_apikey_account_checked(name, api_key, false)
+    }
+
+    fn add_apikey_account_checked(
+        &self,
+        name: Option<&str>,
+        api_key: &str,
+        create_only: bool,
+    ) -> Result<(String, crate::config::Upsert), crate::config::ConfigError> {
         let Some(path) = &self.config_path else {
             return Err(crate::config::ConfigError::NoConfigDir);
         };
         let mut resolved = String::new();
         let mut outcome = crate::config::Upsert::Added;
         let _config_write = crate::config::write_lock();
-        let merged = crate::config::update_path(path, |c| {
+        let merged = crate::config::try_update_path(path, |c| {
             resolved = match name {
                 Some(n) => n.to_string(),
                 None => {
@@ -908,12 +923,21 @@ impl AppState {
                     format!("api-{next}")
                 }
             };
+            if create_only
+                && c.accounts.iter().any(|row| {
+                    row.name == resolved
+                        || legacy_account_label(&row.name) == Some(resolved.as_str())
+                })
+            {
+                return Err(crate::config::ConfigError::AccountConflict);
+            }
             outcome = c.upsert_account(AccountConfig {
                 name: resolved.clone(),
                 credential: AccountCredential::Apikey {
                     api_key: api_key.to_string(),
                 },
             });
+            Ok(())
         })?;
         self.apply_roster(&merged);
         // Names are not credentials; the api key never reaches a log line.
@@ -935,12 +959,26 @@ impl AppState {
         name: &str,
         paused: bool,
     ) -> Result<bool, crate::config::ConfigError> {
+        self.set_account_paused_checked(name, paused, &AccountGuard::default(), None)
+    }
+
+    fn set_account_paused_checked(
+        &self,
+        name: &str,
+        paused: bool,
+        guard: &AccountGuard,
+        permit: Option<&managed::Permit>,
+    ) -> Result<bool, crate::config::ConfigError> {
         let Some(path) = &self.config_path else {
             return Err(crate::config::ConfigError::NoConfigDir);
         };
         let mut known = false;
         let _config_write = crate::config::write_lock();
-        let merged = crate::config::update_path(path, |c| {
+        let merged = crate::config::try_update_path(path, |c| {
+            if let Some(permit) = permit {
+                permit.authorize(c, Some(name))?;
+            }
+            guard.check(self, c, name)?;
             known = c.accounts.iter().any(|a| a.name == name);
             if known {
                 if paused {
@@ -949,6 +987,7 @@ impl AppState {
                     c.paused_accounts.remove(name);
                 }
             }
+            Ok(())
         })?;
         if known {
             self.apply_roster(&merged);
@@ -1012,6 +1051,16 @@ impl AppState {
         email: Option<String>,
         kind: crate::config::ClientKeyKind,
     ) -> Result<(crate::config::ClientKey, String), KeyAdminError> {
+        self.issue_scoped_client_key(name, email, kind, false)
+    }
+
+    fn issue_scoped_client_key(
+        &self,
+        name: &str,
+        email: Option<String>,
+        kind: crate::config::ClientKeyKind,
+        manager: bool,
+    ) -> Result<(crate::config::ClientKey, String), KeyAdminError> {
         let name = name.trim();
         if name.is_empty() {
             return Err(KeyAdminError::NameRequired);
@@ -1043,6 +1092,7 @@ impl AppState {
                 kind,
                 key_prefix: prefix,
                 key_digest: digest,
+                account_manager_grant: manager.then(|| ulid::Ulid::new().to_string()),
                 retired_digests: Vec::new(),
                 suspended: false,
                 created_at_ms: now_epoch_ms(),
@@ -1075,6 +1125,10 @@ impl AppState {
             if suspended && is_active_admin && Self::active_admin_credentials(c) <= 1 {
                 return Err(KeyAdminError::LastAdmin);
             }
+            if suspended && c.client_keys[i].account_manager_grant.is_some() {
+                // A pending authorization must not survive suspension and resumption.
+                c.client_keys[i].account_manager_grant = Some(ulid::Ulid::new().to_string());
+            }
             c.client_keys[i].suspended = suspended;
             Ok(c.client_keys[i].clone())
         })?;
@@ -1104,6 +1158,7 @@ impl AppState {
                 return Err(KeyAdminError::LastAdmin);
             }
             c.client_keys[i].revoked_at_ms = Some(now_epoch_ms());
+            c.client_keys[i].account_manager_grant = None;
             let key = c.client_keys[i].clone();
             let returned = crate::proxy::pool_admin::release_key(c, &id);
             Ok((key, returned))
@@ -1371,6 +1426,17 @@ impl AppState {
         pool: &str,
         until: Option<pool_admin::UntilRequest>,
     ) -> Result<pool_admin::Assigned, PoolAdminError> {
+        self.assign_pool_checked(account, pool, until, &AccountGuard::default(), None)
+    }
+
+    fn assign_pool_checked(
+        &self,
+        account: &str,
+        pool: &str,
+        until: Option<pool_admin::UntilRequest>,
+        guard: &AccountGuard,
+        permit: Option<&managed::Permit>,
+    ) -> Result<pool_admin::Assigned, PoolAdminError> {
         let now = SystemTime::now();
         let weekly_reset = self
             .pool
@@ -1381,6 +1447,14 @@ impl AppState {
             .and_then(|a| a.seven_day.as_ref())
             .map(|window| epoch_secs(window.resets_at));
         let assigned = self.mutate_pool_config(|c| {
+            if let Some(permit) = permit {
+                permit
+                    .authorize(c, Some(account))
+                    .map_err(PoolAdminError::Config)?;
+            }
+            guard
+                .check(self, c, account)
+                .map_err(PoolAdminError::Config)?;
             pool_admin::assign(c, account, pool, until, weekly_reset, epoch_secs(now))
         })?;
         let until = match (assigned.entry.until, &assigned.entry.until_source) {
@@ -1404,7 +1478,27 @@ impl AppState {
         name: &str,
         mode: Option<crate::config::SchedulerMode>,
     ) -> Result<bool, PoolAdminError> {
-        let created = self.mutate_pool_config(|c| pool_admin::upsert_pool(c, name, mode))?;
+        self.upsert_pool_checked(name, mode, false)
+    }
+
+    fn upsert_pool_checked(
+        &self,
+        name: &str,
+        mode: Option<crate::config::SchedulerMode>,
+        create_only: bool,
+    ) -> Result<bool, PoolAdminError> {
+        let created = self.mutate_pool_config(|c| {
+            // The same lock covers this fresh lookup, insertion and save.
+            // Returning false without an edit also skips the live re-apply.
+            if create_only && c.pools.contains_key(name) {
+                pool_admin::validate_pool_name(name).map_err(PoolAdminError::Invalid)?;
+                return Ok(false);
+            }
+            pool_admin::upsert_pool(c, name, mode)
+        })?;
+        if create_only && !created {
+            return Ok(false);
+        }
         tracing::info!(
             pool = %name,
             mode = mode.map_or("global", |m| m.label()),
@@ -1516,13 +1610,27 @@ impl AppState {
     }
 
     pub fn remove_account(&self, name: &str) -> Result<bool, crate::config::ConfigError> {
+        self.remove_account_checked(name, &AccountGuard::default(), None)
+    }
+
+    fn remove_account_checked(
+        &self,
+        name: &str,
+        guard: &AccountGuard,
+        permit: Option<&managed::Permit>,
+    ) -> Result<bool, crate::config::ConfigError> {
         let Some(path) = &self.config_path else {
             return Err(crate::config::ConfigError::NoConfigDir);
         };
         let mut removed = false;
         let _config_write = crate::config::write_lock();
-        let merged = crate::config::update_path(path, |c| {
+        let merged = crate::config::try_update_path(path, |c| {
+            if let Some(permit) = permit {
+                permit.authorize(c, Some(name))?;
+            }
+            guard.check(self, c, name)?;
             removed = c.remove_account(name);
+            Ok(())
         })?;
         if removed {
             self.apply_roster(&merged);
@@ -1548,6 +1656,15 @@ impl AppState {
     pub fn inject_account(
         &self,
         account: AccountConfig,
+    ) -> Result<(String, crate::config::Upsert), crate::config::ConfigError> {
+        self.inject_account_checked(account, None, None)
+    }
+
+    fn inject_account_checked(
+        &self,
+        account: AccountConfig,
+        web_login_name: Option<&str>,
+        permit: Option<&managed::Permit>,
     ) -> Result<(String, crate::config::Upsert), crate::config::ConfigError> {
         if matches!(account.credential, AccountCredential::Apikey { .. }) {
             return Err(crate::config::ConfigError::Invalid(
@@ -1575,11 +1692,47 @@ impl AppState {
         let mut outcome = crate::config::Upsert::Added;
         let mut name = account.name.clone();
         let _config_write = crate::config::write_lock();
-        let merged = crate::config::update_path(path, |c| {
+        let merged = crate::config::try_update_path(path, |c| {
+            if web_login_name.is_some() || permit.is_some() {
+                let provider = crate::proxy::login::LoginProvider::parse(kind)
+                    .ok_or(crate::config::ConfigError::ProviderChanged)?;
+                if !crate::auth::remote::compatible(provider, &self.config, c) {
+                    return Err(crate::config::ConfigError::ProviderChanged);
+                }
+            }
+            if let Some(permit) = permit {
+                permit.authorize(c, None)?;
+                if !managed::subscription(kind) {
+                    return Err(crate::config::ConfigError::AccountConflict);
+                }
+            }
             let mut account = account.clone();
             if let AccountCredential::OpenRouter { api_key, label } = &account.credential {
                 let (api_key, label) = (api_key.clone(), label.clone());
                 account.name = crate::cli::login::openrouter_account_name(c, &label, &api_key);
+            } else if let Some(preferred) = web_login_name {
+                // The legacy CLI intentionally permits name-based replacement.
+                // A browser login may replace only this provider's stable ID.
+                // This must be checked under the same lock, on the very Config
+                // passed to upsert_account, not on the helper's earlier read.
+                if preferred.trim().is_empty()
+                    || preferred.len() > 512
+                    || preferred.chars().any(char::is_control)
+                {
+                    return Err(crate::config::ConfigError::Invalid(
+                        "invalid login name".into(),
+                    ));
+                }
+                account.name = preferred.to_string();
+                if let Some(index) = c.find_account(&account) {
+                    let prior = &c.accounts[index].credential;
+                    if prior.kind() != kind
+                        || prior.account_uuid().is_none()
+                        || prior.account_uuid() != account.credential.account_uuid()
+                    {
+                        return Err(crate::config::ConfigError::AccountConflict);
+                    }
+                }
             }
             // Resolve the name from the MERGED roster, not from the request:
             // a uuid-matched re-login keeps the established name
@@ -1591,6 +1744,7 @@ impl AppState {
                 .find_account(&probe)
                 .map(|idx| c.accounts[idx].name.clone())
                 .unwrap_or(probe.name);
+            Ok(())
         })?;
         let previous = self.pool.fingerprint(&AccountId(name.clone()));
         self.apply_roster(&merged);
@@ -1975,6 +2129,24 @@ pub async fn serve(
         .map_err(|source| ProxyError::Bind { port, source })?;
     let local_addr = listener.local_addr().map_err(ProxyError::Io)?;
     state.bound_port.store(local_addr.port(), Ordering::Relaxed);
+    #[cfg(unix)]
+    let registration = if state
+        .config
+        .proxy
+        .api_key
+        .as_deref()
+        .is_some_and(|k| !k.is_empty())
+    {
+        match registration::start(&state, local_addr.port()) {
+            Ok(service) => Some(service),
+            Err(err) => {
+                tracing::debug!(kind=?err.kind(),"WebUI registration socket unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
     if let Some(ready) = ready {
         let _ = ready.send(local_addr);
     }
@@ -2184,6 +2356,8 @@ pub async fn serve(
     )
     .with_graceful_shutdown(async move {
         shutdown.notified().await;
+        #[cfg(unix)]
+        drop(registration);
         on_shutdown.stop_all();
         // A long legacy import/archive runs on the blocking pool, which the
         // runtime waits for at exit: ask it to stop at its next committed
@@ -2546,6 +2720,13 @@ pub fn router(state: AppState) -> Router {
         .route("/llmux/keys", get(keys_list_endpoint))
         .route("/llmux/keys/usage", get(keys_usage_endpoint))
         .route("/llmux/keys/new", post(keys_new_endpoint))
+        .route("/llmux/keys/role", post(managed::change_role))
+        // The middleware handles this namespace. Never forward a miss to a provider.
+        .route(
+            "/llmux/islands/{*rest}",
+            axum::routing::any(StatusCode::NOT_FOUND),
+        )
+        .route("/llmux/login/complete", post(StatusCode::NOT_FOUND))
         .route("/llmux/keys/suspend", post(keys_suspend_endpoint))
         .route("/llmux/keys/remove", post(keys_remove_endpoint))
         .route("/llmux/keys/rotate", post(keys_rotate_endpoint))
@@ -2779,6 +2960,18 @@ async fn client_auth(
                     return refuse(StatusCode::UNAUTHORIZED, RETIRED_KEY_MESSAGE);
                 }
             }
+            let native = req.uri().path().starts_with("/llmux/islands/");
+            if native
+                || (control && !tenant.admin && !is_key_holder_view(req.method(), req.uri().path()))
+            {
+                if let Some(permit) = managed::Permit::resolve(&state, &tenant, presented) {
+                    return managed::handle(&state, permit, req).await;
+                }
+                return auth_error(
+                    StatusCode::FORBIDDEN,
+                    "admin credential required for llmux control endpoints",
+                );
+            }
             if control && !tenant.admin {
                 // The one opening (`.prd/28` T4): a live issued key reads its
                 // own view. Keyless `local` has no key to describe.
@@ -2938,7 +3131,7 @@ async fn openai_models_endpoint(State(state): State<AppState>) -> Response {
         &state.codex.model(),
         state.openrouter.model(),
     );
-    axum::Json(serde_json::json!({"object":"list","data": rows.iter().map(|row| serde_json::json!({"id":row.id,"object":"model","created":0,"owned_by":row.group})).collect::<Vec<_>>()})).into_response()
+    axum::Json(serde_json::json!({"object":"list","data": rows.iter().map(|row| serde_json::json!({"id":row.id,"object":"model","created":0,"owned_by":row.group,"input_modalities":row.input_modalities})).collect::<Vec<_>>()})).into_response()
 }
 
 /// Domain errors of the client-key admin surface (multi-tenant #22), mapped
@@ -2996,10 +3189,7 @@ fn client_key_json(key: &crate::config::ClientKey) -> serde_json::Value {
         "id": key.id,
         "name": key.name,
         "email": key.email,
-        "kind": match key.kind {
-            crate::config::ClientKeyKind::Admin => "admin",
-            crate::config::ClientKeyKind::Default => "default",
-        },
+        "kind": key.role(),
         "key_prefix": key.key_prefix,
         "suspended": key.suspended,
         "created_at_ms": key.created_at_ms,
@@ -3012,7 +3202,7 @@ struct KeyNewRequest {
     name: String,
     #[serde(default)]
     email: Option<String>,
-    /// `"default"` (the default) or `"admin"`.
+    /// "default", "account_manager" or "admin".
     #[serde(default)]
     kind: Option<String>,
 }
@@ -3025,16 +3215,21 @@ async fn keys_new_endpoint(
     body: axum::extract::Json<KeyNewRequest>,
 ) -> Response {
     let kind = match body.kind.as_deref() {
-        None | Some("default") => crate::config::ClientKeyKind::Default,
+        None | Some("default" | "account_manager") => crate::config::ClientKeyKind::Default,
         Some("admin") => crate::config::ClientKeyKind::Admin,
         Some(other) => {
             return relay_error(
                 StatusCode::BAD_REQUEST,
-                &format!("unknown key kind {other:?} (expected \"default\" or \"admin\")"),
+                &format!("unknown key kind {other:?} (expected \"default\", \"account_manager\" or \"admin\")"),
             )
         }
     };
-    match state.issue_client_key(&body.name, body.email.clone(), kind) {
+    match state.issue_scoped_client_key(
+        &body.name,
+        body.email.clone(),
+        kind,
+        body.kind.as_deref() == Some("account_manager"),
+    ) {
         Ok((row, secret)) => {
             let mut json = client_key_json(&row);
             // Shown once: the caller must store it now (only the digest is kept).
@@ -3079,7 +3274,8 @@ async fn keys_list_endpoint(State(state): State<AppState>) -> Response {
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
-        serde_json::json!({ "keys": keys }).to_string(),
+        serde_json::json!({ "keys": keys, "account_management": true,"guarded_writes":true })
+            .to_string(),
     )
         .into_response()
 }
@@ -4363,12 +4559,29 @@ async fn settings_endpoint(
         .into_response()
 }
 
+/// Legacy web registrations have a tilde and a 22-character base64url suffix.
+fn legacy_account_label(name: &str) -> Option<&str> {
+    let (label, suffix) = name.rsplit_once('~')?;
+    (suffix.len() == 22
+        && suffix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'))
+    .then_some(label)
+}
+
 /// Request body for `POST /llmux/add-account` — an API-key account
 /// (issue #3; OAuth/codex login-from-dashboard is issue #4, out of scope).
 /// `name` is optional: when omitted the server assigns the next `api-N` name,
 /// mirroring `cli::login::login_api`.
 #[derive(serde::Deserialize)]
 struct AddAccountRequest {
+    /// The supplied name is a unique fallback for daemons that predate
+    /// create_only. New daemons reserve this human label under the write lock.
+    #[serde(default)]
+    web_login_name: Option<String>,
+    /// Web creation is never a request to overwrite an existing account.
+    #[serde(default)]
+    create_only: bool,
     #[serde(default)]
     name: Option<String>,
     api_key: String,
@@ -4390,13 +4603,27 @@ async fn add_account_endpoint(
     if api_key.is_empty() {
         return relay_error(StatusCode::BAD_REQUEST, "api_key is required");
     }
-    let requested_name = body
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty());
+    let requested_name = if let Some(preferred) = body.web_login_name.as_deref() {
+        if !body.create_only
+            || preferred.is_empty()
+            || preferred.trim() != preferred
+            || preferred.encode_utf16().count() > 489
+            || preferred.chars().any(char::is_control)
+            || preferred.contains(api_key)
+            || legacy_account_label(preferred).is_some()
+            || body.name.as_deref().and_then(legacy_account_label) != Some(preferred)
+        {
+            return relay_error(StatusCode::BAD_REQUEST, "invalid create-only account name");
+        }
+        Some(preferred)
+    } else {
+        body.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+    };
 
-    match state.add_apikey_account(requested_name, api_key) {
+    match state.add_apikey_account_checked(requested_name, api_key, body.create_only) {
         Ok((name, outcome)) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
@@ -4411,6 +4638,10 @@ async fn add_account_endpoint(
             .to_string(),
         )
             .into_response(),
+        Err(crate::config::ConfigError::AccountConflict) => relay_error(
+            StatusCode::CONFLICT,
+            "account name or identity already exists",
+        ),
         Err(crate::config::ConfigError::NoConfigDir) => relay_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "config persistence disabled; cannot add account",
@@ -4433,6 +4664,10 @@ async fn add_account_endpoint(
 /// accounts use `/llmux/add-account`, which never needs a browser.
 #[derive(serde::Deserialize)]
 struct InjectAccountRequest {
+    /// Present only for web subscription logins. Old daemons ignore this
+    /// field and receive an independently randomized fallback label in name.
+    #[serde(default)]
+    web_login_name: Option<String>,
     #[serde(flatten)]
     account: AccountConfig,
 }
@@ -4476,7 +4711,7 @@ async fn inject_account_endpoint(
     };
     let kind = account.credential.kind();
 
-    match state.inject_account(account) {
+    match state.inject_account_checked(account, body.0.web_login_name.as_deref(), None) {
         Ok((name, outcome)) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
@@ -4491,6 +4726,14 @@ async fn inject_account_endpoint(
         )
             .into_response(),
         Err(crate::config::ConfigError::Invalid(msg)) => relay_error(StatusCode::BAD_REQUEST, &msg),
+        Err(crate::config::ConfigError::ProviderChanged) => relay_error(
+            StatusCode::PRECONDITION_FAILED,
+            "provider configuration changed; apply pending settings and restart sign-in",
+        ),
+        Err(crate::config::ConfigError::AccountConflict) => relay_error(
+            StatusCode::CONFLICT,
+            "account name or identity already exists",
+        ),
         Err(crate::config::ConfigError::NoConfigDir) => relay_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "config persistence disabled; cannot inject account",
@@ -4754,11 +4997,76 @@ async fn login_cancel_endpoint(
         .into_response()
 }
 
+/// A manager's roster read can race a CLI replacement. Check the live
+/// generation and the credential in the freshly merged file while holding
+/// the same write lock used to apply the mutation.
+#[derive(serde::Deserialize, Default)]
+struct AccountGuard {
+    expected_type: Option<String>,
+    expected_revision: Option<String>,
+}
+
+impl AccountGuard {
+    fn revision(expected_revision: Option<String>) -> Self {
+        Self {
+            expected_type: None,
+            expected_revision,
+        }
+    }
+
+    fn check(
+        &self,
+        state: &AppState,
+        cfg: &Config,
+        name: &str,
+    ) -> Result<(), crate::config::ConfigError> {
+        use crate::config::ConfigError::AccountConflict;
+        if self.expected_type.is_none() && self.expected_revision.is_none() {
+            return Ok(());
+        }
+        let mut rows = cfg.accounts.iter().filter(|row| row.name == name);
+        let account = rows.next().ok_or(AccountConflict)?;
+        if rows.next().is_some()
+            || self
+                .expected_type
+                .as_deref()
+                .is_some_and(|t| t != account.credential.kind())
+        {
+            return Err(AccountConflict);
+        }
+        if let Some(expected) = &self.expected_revision {
+            let live = state
+                .pool
+                .fingerprint(&AccountId(name.to_string()))
+                .ok_or(AccountConflict)?;
+            if &live.revision() != expected
+                || live.identity != crate::scheduler::credential_identity(&account.credential)
+                || live.digest != crate::scheduler::credential_digest(&account.credential)
+            {
+                return Err(AccountConflict);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn stale_account_response() -> Response {
+    (
+        StatusCode::CONFLICT,
+        axum::Json(serde_json::json!({
+            "type":"error","error":{"type":"stale","message":"account changed"}
+        })),
+    )
+        .into_response()
+}
+
 /// Request body for `POST /llmux/remove-account`. `confirm` must be `true` —
 /// a destructive delete requires explicit confirmation (matches the CLI's
 /// `remove --yes` gate); the TUI supplies it via a second-key confirm.
 #[derive(serde::Deserialize)]
 struct RemoveAccountRequest {
+    #[serde(flatten)]
+    guard: AccountGuard,
     name: String,
     #[serde(default)]
     confirm: bool,
@@ -4785,7 +5093,7 @@ async fn remove_account_endpoint(
         );
     }
 
-    match state.remove_account(&name) {
+    match state.remove_account_checked(&name, &body.guard, None) {
         Ok(true) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
@@ -4796,6 +5104,7 @@ async fn remove_account_endpoint(
             StatusCode::NOT_FOUND,
             &format!("account {name:?} not found"),
         ),
+        Err(crate::config::ConfigError::AccountConflict) => stale_account_response(),
         Err(crate::config::ConfigError::NoConfigDir) => relay_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "config persistence disabled; cannot remove account",
@@ -4809,6 +5118,8 @@ async fn remove_account_endpoint(
 
 #[derive(serde::Deserialize)]
 struct PauseAccountRequest {
+    #[serde(flatten)]
+    guard: AccountGuard,
     /// Account name (real id, e.g. `claude:x@y`).
     account: String,
     /// `true` to pause (exclude from selection), `false` to resume.
@@ -4826,7 +5137,7 @@ async fn pause_account_endpoint(
     if name.is_empty() {
         return relay_error(StatusCode::BAD_REQUEST, "account is required");
     }
-    match state.set_account_paused(&name, body.paused) {
+    match state.set_account_paused_checked(&name, body.paused, &body.guard, None) {
         Ok(true) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
@@ -4837,6 +5148,7 @@ async fn pause_account_endpoint(
             StatusCode::NOT_FOUND,
             &format!("account {name:?} not found"),
         ),
+        Err(crate::config::ConfigError::AccountConflict) => stale_account_response(),
         Err(crate::config::ConfigError::NoConfigDir) => relay_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "config persistence disabled; cannot pause account",
@@ -4930,6 +5242,9 @@ fn pool_write_response<T>(
             serde_json::json!({ "ok": true, "entry": entry(value) }).to_string(),
         )
             .into_response(),
+        Err(PoolAdminError::Config(crate::config::ConfigError::AccountConflict)) => {
+            stale_account_response()
+        }
         Err(PoolAdminError::Invalid(reason)) => relay_error(StatusCode::BAD_REQUEST, &reason),
         Err(PoolAdminError::Config(crate::config::ConfigError::NoConfigDir)) => relay_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -4944,6 +5259,8 @@ fn pool_write_response<T>(
 
 #[derive(serde::Deserialize)]
 struct PoolAssignRequest {
+    #[serde(flatten)]
+    guard: AccountGuard,
     /// Account name (as in `/llmux/status`).
     account: String,
     /// `shared`, `key:<live key id>`, or a named pool.
@@ -4973,13 +5290,16 @@ async fn pools_assign_endpoint(
         Ok(until) => until,
         Err(reason) => return relay_error(StatusCode::BAD_REQUEST, &reason),
     };
-    pool_write_response(state.assign_pool(account, pool, until), |assigned| {
-        assigned.to_json()
-    })
+    pool_write_response(
+        state.assign_pool_checked(account, pool, until, &body.guard, None),
+        |assigned| assigned.to_json(),
+    )
 }
 
 #[derive(serde::Deserialize)]
 struct PoolUpsertRequest {
+    #[serde(default)]
+    create_only: bool,
     name: String,
     /// `default` / `round-robin`; absent / `null` follows the global mode.
     #[serde(default)]
@@ -5001,7 +5321,17 @@ async fn pools_upsert_endpoint(
         Err(reason) => return relay_error(StatusCode::BAD_REQUEST, &reason),
     };
     let name = body.name.trim();
-    pool_write_response(state.upsert_pool(name, mode), |created| {
+    let result = state.upsert_pool_checked(name, mode, body.create_only);
+    if body.create_only && matches!(result, Ok(false)) {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "type":"error","error":{"type":"duplicate","message":"pool already exists"}
+            })),
+        )
+            .into_response();
+    }
+    pool_write_response(result, |created| {
         serde_json::json!({
             "name": name,
             "mode": mode.map(|m| m.label()),
@@ -7157,6 +7487,8 @@ mod tests {
         let response = add_account_endpoint(
             State(state.clone()),
             axum::extract::Json(AddAccountRequest {
+                create_only: false,
+                web_login_name: None,
                 name: Some("api-mine".into()),
                 api_key: "sk-ant-api03-SUPERSECRETVALUE".into(),
             }),
@@ -7211,6 +7543,8 @@ mod tests {
         let response = add_account_endpoint(
             State(state),
             axum::extract::Json(AddAccountRequest {
+                create_only: false,
+                web_login_name: None,
                 name: None,
                 api_key: "sk-ant-api03-ANOTHERONE".into(),
             }),
@@ -7231,6 +7565,8 @@ mod tests {
         let response = add_account_endpoint(
             State(state),
             axum::extract::Json(AddAccountRequest {
+                create_only: false,
+                web_login_name: None,
                 name: None,
                 api_key: "   ".into(),
             }),
@@ -7254,6 +7590,7 @@ mod tests {
         let response = remove_account_endpoint(
             State(state.clone()),
             axum::extract::Json(RemoveAccountRequest {
+                guard: AccountGuard::default(),
                 name: "b".into(),
                 confirm: true,
             }),
@@ -7289,6 +7626,7 @@ mod tests {
         let response = remove_account_endpoint(
             State(state),
             axum::extract::Json(RemoveAccountRequest {
+                guard: AccountGuard::default(),
                 name: "a".into(),
                 confirm: false,
             }),
@@ -7310,6 +7648,7 @@ mod tests {
         let response = remove_account_endpoint(
             State(state),
             axum::extract::Json(RemoveAccountRequest {
+                guard: AccountGuard::default(),
                 name: "ghost".into(),
                 confirm: true,
             }),
@@ -7362,6 +7701,262 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn web_create_only_pool_preserves_a_concurrent_writers_mode() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let state = endpoint_state(&path, Vec::new());
+        let guarded = || {
+            serde_json::from_value::<PoolUpsertRequest>(serde_json::json!({
+                "name":"studio","mode":"default","create_only":true
+            }))
+            .unwrap()
+        };
+
+        // The operator creates the pool after the browser's roster check.
+        let request = guarded();
+        state
+            .upsert_pool("studio", Some(crate::config::SchedulerMode::RoundRobin))
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let r = pools_upsert_endpoint(State(state.clone()), pool_request(request)).await;
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert_eq!(response_json(r).await["error"]["type"], "duplicate");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // The original CLI/API contract still replaces the mode.
+        let plain =
+            serde_json::from_value(serde_json::json!({"name":"studio","mode":"default"})).unwrap();
+        let r = pools_upsert_endpoint(State(state.clone()), pool_request(plain)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(response_json(r).await["entry"]["created"], false);
+        state.remove_pool("studio").unwrap();
+        let r = pools_upsert_endpoint(State(state), pool_request(guarded())).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(r).await["entry"],
+            serde_json::json!({"name":"studio","mode":"default","created":true})
+        );
+    }
+
+    #[tokio::test]
+    async fn web_expected_type_rechecks_all_manager_writes_against_the_merged_config() {
+        use serde_json::json;
+        for replacement in [
+            Some(apikey_account("seat")),
+            Some(codex_account("seat", "other")),
+            None,
+        ] {
+            for action in ["pause", "remove", "assign"] {
+                let dir = TempDir::new();
+                let path = dir.path().join("llmux.json");
+                let state = endpoint_state(&path, vec![oauth_account("seat")]);
+                // The live dashboard has the original subscription. A second
+                // writer changed the file before the guarded operation.
+                crate::config::update_path(&path, |c| {
+                    c.accounts = replacement.clone().into_iter().collect();
+                })
+                .unwrap();
+                let before = std::fs::read(&path).unwrap();
+                let response = match action {
+                    "pause" => {
+                        pause_account_endpoint(
+                            State(state),
+                            axum::extract::Json(
+                                serde_json::from_value(json!({
+                                    "account":"seat","paused":true,"expected_type":"oauth"
+                                }))
+                                .unwrap(),
+                            ),
+                        )
+                        .await
+                    }
+                    "remove" => {
+                        remove_account_endpoint(
+                            State(state),
+                            axum::extract::Json(
+                                serde_json::from_value(json!({
+                                    "name":"seat","confirm":true,"expected_type":"oauth"
+                                }))
+                                .unwrap(),
+                            ),
+                        )
+                        .await
+                    }
+                    _ => {
+                        pools_assign_endpoint(
+                            State(state),
+                            pool_request(
+                                serde_json::from_value(json!({
+                                    "account":"seat","pool":"shared","expected_type":"oauth"
+                                }))
+                                .unwrap(),
+                            ),
+                        )
+                        .await
+                    }
+                };
+                assert_eq!(response.status(), StatusCode::CONFLICT, "{action}");
+                assert_eq!(response_json(response).await["error"]["type"], "stale");
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+            }
+        }
+    }
+
+    fn web_injection(
+        account: AccountConfig,
+        preferred: &str,
+    ) -> axum::extract::Json<InjectAccountRequest> {
+        let mut body = serde_json::to_value(account).unwrap();
+        body["web_login_name"] = preferred.into();
+        axum::extract::Json(serde_json::from_value(body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn web_guard_preserves_identity_and_normal_names_without_an_upsert_by_label() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let state = endpoint_state(&path, Vec::new());
+        let first = web_injection(codex_account("codex:me~first", "one"), "codex:me");
+        let r = inject_account_endpoint(State(state.clone()), first).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = response_json(r).await;
+        assert_eq!(body["name"], "codex:me");
+        assert_eq!(body["added"], true);
+
+        let mut replacement = codex_account("codex:changed~second", "one");
+        if let AccountCredential::Codex {
+            access_token,
+            refresh_token,
+            ..
+        } = &mut replacement.credential
+        {
+            *access_token = "new-session".into();
+            *refresh_token = "new-refresh".into();
+        }
+        let again = web_injection(replacement, "codex:changed");
+        let r = inject_account_endpoint(State(state.clone()), again).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = response_json(r).await;
+        assert_eq!(body["name"], "codex:me");
+        assert_eq!(body["added"], false);
+        let saved = crate::config::load_path(&path).unwrap().accounts;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "codex:me");
+        assert!(
+            matches!(&saved[0].credential,AccountCredential::Codex{access_token,refresh_token,..}
+            if access_token=="new-session" && refresh_token=="new-refresh")
+        );
+
+        // The ordinary TUI/CLI contract still permits an upsert by local name.
+        state
+            .inject_account(codex_account("codex:me", "two"))
+            .unwrap();
+        let rows = crate::config::load_path(&path).unwrap().accounts;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].credential.account_uuid(), Some("two"));
+    }
+
+    #[tokio::test]
+    async fn browser_login_checks_live_and_pending_upstreams_independently() {
+        for live in [true, false] {
+            let dir = TempDir::new();
+            let path = dir.path().join("llmux.json");
+            let mut state = endpoint_state(&path, Vec::new());
+            let custom = "https://custom-backend.example.test";
+            if live {
+                state.config.codex.upstream = custom.into();
+            } else {
+                crate::config::update_path(&path, |c| c.codex.upstream = custom.into()).unwrap();
+            }
+            let before = std::fs::read(&path).unwrap();
+            let injection = web_injection(codex_account("codex:sample", "new"), "codex:sample");
+            let result = inject_account_endpoint(State(state), injection).await;
+            assert_eq!(result.status(), StatusCode::PRECONDITION_FAILED);
+            assert_eq!(before, std::fs::read(&path).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn web_guard_refuses_collisions_introduced_after_a_stale_snapshot() {
+        for winner in [
+            codex_account("codex:shared", "other"),
+            apikey_account("codex:shared"),
+            oauth_account_realistic("claude:old", "same-id"),
+        ] {
+            let dir = TempDir::new();
+            let path = dir.path().join("llmux.json");
+            let state = endpoint_state(&path, Vec::new());
+            let stale = web_injection(
+                codex_account("codex:shared~random", "same-id"),
+                "codex:shared",
+            );
+            // Another writer lands between the helper's preflight and injection.
+            crate::config::update_path(&path, |cfg| cfg.accounts.push(winner.clone())).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let r = inject_account_endpoint(State(state), stale).await;
+            assert_eq!(r.status(), StatusCode::CONFLICT);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn web_guard_create_only_protects_both_subscription_and_api_key() {
+        for winner in [apikey_account("taken"), codex_account("taken", "stable")] {
+            let dir = TempDir::new();
+            let path = dir.path().join("llmux.json");
+            let state = endpoint_state(&path, Vec::new());
+            crate::config::update_path(&path, |cfg| cfg.accounts.push(winner.clone())).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let guarded: AddAccountRequest = serde_json::from_value(serde_json::json!({
+                "name":"taken","api_key":"new-key","create_only":true
+            }))
+            .unwrap();
+            let r = add_account_endpoint(State(state.clone()), axum::extract::Json(guarded)).await;
+            assert_eq!(r.status(), StatusCode::CONFLICT);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            let (_, outcome) = state.add_apikey_account(Some("taken"), "new-key").unwrap();
+            assert_eq!(outcome, crate::config::Upsert::Updated);
+        }
+    }
+
+    #[tokio::test]
+    async fn web_guard_create_only_uses_requested_label_and_reserves_legacy_names() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let mut legacy = apikey_account("previous~abcdefghijklmnopqrstuv");
+        legacy.credential = AccountCredential::Apikey {
+            api_key: "prior-key".into(),
+        };
+        let state = endpoint_state(&path, vec![legacy, codex_account("taken", "stable")]);
+        for (preferred, status) in [
+            ("taken", StatusCode::CONFLICT),
+            ("previous", StatusCode::CONFLICT),
+            ("fresh", StatusCode::OK),
+            ("fresh", StatusCode::CONFLICT),
+        ] {
+            let request: AddAccountRequest = serde_json::from_value(serde_json::json!({
+                "name":format!("{preferred}~ABCDEFGHIJKLMNOPQRSTUV"),
+                "api_key":"synthetic-key","create_only":true,"web_login_name":preferred
+            }))
+            .unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let r = add_account_endpoint(State(state.clone()), axum::extract::Json(request)).await;
+            assert_eq!(r.status(), status);
+            if status == StatusCode::OK {
+                let body = response_json(r).await;
+                assert_eq!(body["added"], true);
+                assert_eq!(body["name"], "fresh");
+            } else {
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+            }
+        }
+        let rows = crate::config::load_path(&path).unwrap().accounts;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].name, "fresh");
+        assert_eq!(rows[1].credential.kind(), "codex");
+    }
+
     /// `/llmux/inject-account` must not let a caller-supplied name decide
     /// openrouter identity, and must cope with `run_login` handing over an
     /// EMPTY name (it defers naming here on purpose, so it never computes one
@@ -7382,7 +7977,10 @@ mod tests {
         async fn inject(state: AppState, account: AccountConfig) -> serde_json::Value {
             let r = inject_account_endpoint(
                 State(state),
-                axum::extract::Json(InjectAccountRequest { account }),
+                axum::extract::Json(InjectAccountRequest {
+                    web_login_name: None,
+                    account,
+                }),
             )
             .await;
             assert_eq!(r.status(), StatusCode::OK);
@@ -7448,6 +8046,7 @@ mod tests {
         let response = inject_account_endpoint(
             State(state.clone()),
             axum::extract::Json(InjectAccountRequest {
+                web_login_name: None,
                 account: injected.clone(),
             }),
         )
@@ -7508,6 +8107,7 @@ mod tests {
         let response = inject_account_endpoint(
             State(state.clone()),
             axum::extract::Json(InjectAccountRequest {
+                web_login_name: None,
                 account: codex_account("codex:me@example.com", "chatgpt-acct-1"),
             }),
         )
@@ -7551,7 +8151,10 @@ mod tests {
         }
         let response = inject_account_endpoint(
             State(state.clone()),
-            axum::extract::Json(InjectAccountRequest { account: relogin }),
+            axum::extract::Json(InjectAccountRequest {
+                web_login_name: None,
+                account: relogin,
+            }),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -7585,6 +8188,7 @@ mod tests {
         let response = inject_account_endpoint(
             State(state),
             axum::extract::Json(InjectAccountRequest {
+                web_login_name: None,
                 account: apikey_account("api-1"),
             }),
         )
@@ -7604,7 +8208,10 @@ mod tests {
         acct.name = "   ".into();
         let response = inject_account_endpoint(
             State(state),
-            axum::extract::Json(InjectAccountRequest { account: acct }),
+            axum::extract::Json(InjectAccountRequest {
+                web_login_name: None,
+                account: acct,
+            }),
         )
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -8397,6 +9004,7 @@ mod tests {
             kind: crate::config::ClientKeyKind::Default,
             key_prefix: "lmk-test".into(),
             key_digest: format!("sha256:{id}"),
+            account_manager_grant: None,
             retired_digests: Vec::new(),
             suspended: false,
             created_at_ms: 1,
@@ -8868,6 +9476,7 @@ mod tests {
         until: serde_json::Value,
     ) -> PoolBody<PoolAssignRequest> {
         pool_request(PoolAssignRequest {
+            guard: AccountGuard::default(),
             account: account.into(),
             pool: pool.into(),
             until: Some(until),
@@ -8945,6 +9554,7 @@ mod tests {
             let response = pools_upsert_endpoint(
                 State(state.clone()),
                 pool_request(PoolUpsertRequest {
+                    create_only: false,
                     name: name.into(),
                     mode: mode.map(str::to_string),
                 }),
@@ -9203,6 +9813,7 @@ mod tests {
         let response = pools_upsert_endpoint(
             State(state.clone()),
             pool_request(PoolUpsertRequest {
+                create_only: false,
                 name: "team".into(),
                 mode: Some("round-robin".into()),
             }),
@@ -9376,6 +9987,7 @@ mod tests {
         let response = remove_account_endpoint(
             State(state.clone()),
             axum::extract::Json(RemoveAccountRequest {
+                guard: AccountGuard::default(),
                 name: "b".into(),
                 confirm: true,
             }),

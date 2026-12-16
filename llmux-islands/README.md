@@ -79,6 +79,11 @@ hide it.
 | Lend a subscription to a key, or return it to Global (tile menu **Pool** / **Until next reset**); keys come from the dashboard's `client_keys` | `POST /llmux/pools/assign` |
 | Email anonymity and operator events | `POST /llmux/settings`, `POST /llmux/events` |
 
+An issued key with the Account Manager grant opens a subscription-only
+projection on macOS. The native executor reserves a loopback callback before
+starting browser login. The daemon holds the PKCE verifier, validates the
+return and stores the credential. See [remote setup](../docs/llmux-islands.md#remote-daemon).
+
 Remote daemons require HTTPS and an `x-api-key`; redirects are denied. llmux itself does not terminate TLS; put an HTTPS reverse proxy in front of a remote daemon. Loopback may use HTTP and authenticates through the private `llmux islands-connection --port N` handoff. The CLI reads only its owned config; the native executor receives only a matching local endpoint/control key through bounded Process pipes. It never receives provider credentials, persists the key, or sends a configured remote key to loopback. HTTP 401/403 prevents daemon spawning. Remote-key reuse is restricted to the same endpoint.
 
 ## Layout

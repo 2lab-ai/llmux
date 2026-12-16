@@ -72,6 +72,7 @@ fn settings_and_platform_controls_dispatch_only_semantic_actions() {
     );
 
     for action in [
+        "navigation_selected",
         "screen_selected",
         "sound_selected",
         "sound_preview_requested",
@@ -244,7 +245,7 @@ fn kde_capabilities_about_and_external_actions_are_explicit() {
         "objectName: \"accessibility-capability\"",
         "qsTr(\"Accessibility\")",
         "Not required on Plasma; no global pointer monitoring",
-        "Quit Islands",
+        "qsTr(\"Quit\")",
     ] {
         assert!(
             qml.contains(marker),
@@ -280,14 +281,16 @@ fn terminal_menu_operations_have_a_visible_verification_receipt_region() {
 }
 
 #[test]
-fn common_settings_stay_reachable_and_advanced_hides_technical_groups_locally() {
+fn common_settings_stay_reachable_and_diagnostics_expand_locally() {
     let qml = read("qml/Menu.qml");
 
     for common in [
         "Screen",
         "Sound",
-        "Privacy",
-        "Launch Islands at login",
+        "Email anonymous",
+        "Show Fable weekly (7d)",
+        "Show token expiry",
+        "Launch at Login",
         "Test notification",
         "objectName: \"menu-connection-attention\"",
         "visible: menuPage.connectionNeedsAttention()",
@@ -301,7 +304,7 @@ fn common_settings_stay_reachable_and_advanced_hides_technical_groups_locally() 
     for advanced in [
         "property bool advancedVisible: false",
         "objectName: \"menu-advanced-disclosure\"",
-        "onClicked: menuPage.advancedVisible = checked",
+        "onClicked: menuPage.advancedVisible = !menuPage.advancedVisible",
         "objectName: \"connection-settings\"",
         "objectName: \"platform-diagnostics\"",
         "objectName: \"events-settings\"",
@@ -323,4 +326,80 @@ fn common_settings_stay_reachable_and_advanced_hides_technical_groups_locally() 
         .and_then(|tail| tail.split("            }").next())
         .expect("settings disclosure block");
     assert!(!disclosure.contains("dispatchRequested"));
+}
+
+#[test]
+fn compact_menu_follows_the_native_row_order_and_keeps_local_disclosures_interactive() {
+    let qml = read("qml/Menu.qml");
+    let mut tail = qml.as_str();
+    for label in [
+        "Usage",
+        "Statistics",
+        "Screen",
+        "Notification Sound",
+        "Email anonymous",
+        "Show Fable weekly (7d)",
+        "Show token expiry",
+        "llmux connection",
+        "Update now",
+        "Release channel",
+        "Events",
+        "Launch at Login",
+        "llmux on GitHub",
+        "Quit",
+    ] {
+        let next = format!("qsTr(\"{label}\")");
+        tail = tail
+            .split_once(&next)
+            .unwrap_or_else(|| panic!("row missing or out of order: {label}"))
+            .1;
+    }
+    for marker in [
+        "IslandIcon {",
+        "property bool showTokenExpiry: false",
+        "signal tokenExpiryRequested(bool enabled)",
+        "menuPage.tokenExpiryRequested(",
+        "navigation: \"usage\"",
+        "navigation: \"statistics\"",
+        "connectionExpanded",
+        "Window.window.openConnectionSettings = false",
+        "connectionHostField.forceActiveFocus(Qt.TabFocusReason)",
+        "eventsExpanded",
+        "readonly property bool blocksIslandClose:",
+        "preferredContentHeight:",
+        "onActiveFocusItemChanged",
+    ] {
+        assert!(
+            qml.contains(marker),
+            "missing desktop interaction: {marker}"
+        );
+    }
+    assert!(
+        !qml.contains("Kirigami.Icon"),
+        "the menu needs a theme-independent symbol for each action"
+    );
+}
+
+#[test]
+fn display_preferences_and_inter_are_app_private_and_keep_a_system_fallback() {
+    let qt = read("src/qt_runtime.cpp");
+    let theme = read("qml/IslandTheme.qml");
+    let resources = read("resources/icons.qrc");
+    let controller = read("src/controller.rs");
+    assert_eq!(qt.matches("QFontDatabase::addApplicationFont(").count(), 1);
+    assert!(qt.contains(":/fonts/Inter.ttf"));
+    assert!(theme.contains("Qt.fontFamilies()") && theme.contains("Qt.application.font.family"));
+    for asset in ["fonts/Inter.ttf", "fonts/OFL.txt"] {
+        assert!(resources.contains(asset));
+        assert!(crate_path(&format!("resources/{asset}")).is_file());
+    }
+    let license = read("resources/fonts/OFL.txt");
+    assert!(
+        license.contains("The Inter Project Authors") && license.contains("SIL OPEN FONT LICENSE")
+    );
+    assert!(qt.contains("Display/showTokenExpiry"));
+    assert!(controller.contains("show_token_expiry: snapshot_request.is_none()"));
+    assert!(controller.contains("&& !smoke_mode"));
+    assert!(controller
+        .contains("if *self.smoke_mode() || *self.snapshot_mode() || *self.show_token_expiry()"));
 }

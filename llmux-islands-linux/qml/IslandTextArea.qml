@@ -1,23 +1,30 @@
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.Basic as Basic
 
-TextArea {
+Basic.TextArea {
     id: control
 
+    textFormat: TextEdit.PlainText
     leftPadding: IslandTheme.controlPaddingX
     rightPadding: IslandTheme.controlPaddingX
-    topPadding: 9
-    bottomPadding: 9
+    topPadding: 7
+    bottomPadding: 7
     color: IslandTheme.primaryText
-    selectionColor: IslandTheme.primaryText
-    selectedTextColor: IslandTheme.panel
+    selectionColor: IslandTheme.blue
+    selectedTextColor: "#ffffff"
     placeholderTextColor: IslandTheme.tertiaryText
+    font.family: IslandTheme.fontFamily
     font.pixelSize: 12
+    selectByMouse: true
+    clip: true
 
     background: Rectangle {
         radius: IslandTheme.controlRadius
         color: IslandTheme.field
-        border.color: control.activeFocus ? IslandTheme.focus : IslandTheme.border
-        border.width: control.activeFocus ? 2 : 1
+        border.color: control.activeFocus ? IslandTheme.focus : "transparent"
+        border.width: 1
+        Behavior on border.color {
+            ColorAnimation { duration: IslandTheme.motion(control, IslandTheme.hoverDuration) }
+        }
     }
 }

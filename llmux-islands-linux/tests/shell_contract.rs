@@ -28,45 +28,59 @@ fn qml_shell_exposes_every_primary_surface() {
 }
 
 #[test]
-fn qml_visual_system_uses_the_inverted_openai_reference_without_system_chrome() {
+fn qml_visual_system_matches_the_native_island_and_uses_local_symbols() {
     let theme = read("qml/IslandTheme.qml");
     for marker in [
         r##"panel: "#000000""##,
-        r##"surface: "#000000""##,
-        r##"primaryText: "#ffffff""##,
-        "secondaryText: Qt.rgba(1, 1, 1, 0.60)",
-        "tertiaryText: Qt.rgba(1, 1, 1, 0.50)",
-        "disabledText: Qt.rgba(1, 1, 1, 0.44)",
-        r##"focus: "#ffffff""##,
-        r##"green: "#66bf73""##,
-        r##"amber: "#ffb300""##,
-        r##"red: "#ff4d4d""##,
-        "cardRadius: 0",
-        "controlRadius: 0",
+        "surface: Qt.rgba(1, 1, 1, 0.065)",
+        "primaryText: Qt.rgba(1, 1, 1, 0.95)",
+        "secondaryText: Qt.rgba(1, 1, 1, 0.70)",
+        "tertiaryText: Qt.rgba(1, 1, 1, 0.48)",
+        "disabledText:",
+        "focus:",
+        r##"green: "#62c474""##,
+        r##"blue: "#0a84ff""##,
+        "amber:",
+        "red:",
+        "cardRadius: 11",
+        "controlRadius: 6",
         "providerAccent(provider)",
         "quotaAccent(remaining, constraining, warningLevel)",
+        "fontFamily:",
         r#"monoFamily: "monospace""#,
+        "hoverDuration:",
+        "pressDuration:",
+        "slideDuration:",
     ] {
         assert!(
             theme.contains(marker),
-            "missing inverted OpenAI token {marker}"
-        );
-    }
-    for forbidden in ["blue:", "blueTint:", "magenta:", "cyan:"] {
-        assert!(
-            !theme.contains(forbidden),
-            "normal visual tokens must not carry chromatic accent {forbidden}"
+            "missing native island token {marker}"
         );
     }
 
     let button = read("qml/IslandButton.qml");
-    assert_eq!(
-        button
-            .matches("color: !control.enabled ? IslandTheme.disabledText")
-            .count(),
-        2,
-        "disabled checked buttons must keep both icon and text visible on the black surface"
+    assert!(button.contains("IslandIcon {") && !button.contains("Kirigami.Icon"));
+    assert!(button.contains("!enabled ? IslandTheme.disabledText"));
+    assert!(button.contains("visualFocus"));
+    assert!(button.contains("Behavior on scale"));
+    let icon = read("qml/IslandIcon.qml");
+    assert!(icon.contains("data:image/svg+xml") && icon.contains("Screen.devicePixelRatio"));
+    assert!(icon.contains("encodeURIComponent(") && icon.contains("antialiasing: true"));
+    assert!(
+        !icon.contains("layer.enabled"),
+        "software icon layers can disappear at 2× scale"
     );
+    for name in [
+        "usage",
+        "stats",
+        "close",
+        "screen",
+        "sound",
+        "chevron-down",
+        "check",
+    ] {
+        assert!(icon.contains(&format!("\"{name}\"")), "missing icon {name}");
+    }
 
     let build = read("build.rs");
     assert!(
@@ -76,6 +90,7 @@ fn qml_visual_system_uses_the_inverted_openai_reference_without_system_chrome() 
     for component in [
         "IslandCard.qml",
         "IslandButton.qml",
+        "IslandIcon.qml",
         "IslandTextField.qml",
         "IslandComboBox.qml",
         "IslandItemDelegate.qml",
@@ -93,11 +108,11 @@ fn qml_visual_system_uses_the_inverted_openai_reference_without_system_chrome() 
 
     let main = read("qml/Main.qml");
     for marker in [
-        "color: semanticOpen ? IslandTheme.panel",
+        "color: \"transparent\"",
         "palette.window: IslandTheme.panel",
-        "IslandSegmentedControl",
-        "color: IslandTheme.panel",
-        "border.color: IslandTheme.border",
+        "NotchShape {",
+        "CrabIcon {",
+        "toggleMenu()",
     ] {
         assert!(main.contains(marker), "dark shell must contain {marker}");
     }
@@ -105,7 +120,6 @@ fn qml_visual_system_uses_the_inverted_openai_reference_without_system_chrome() 
     for page in ["qml/Usage.qml", "qml/Statistics.qml", "qml/Menu.qml"] {
         let source = read(page);
         for marker in [
-            "padding: IslandTheme.pagePadding",
             "background: Rectangle { color: IslandTheme.panel }",
             "palette.windowText: IslandTheme.primaryText",
         ] {
@@ -133,17 +147,19 @@ fn linux_alignment_contract_binds_shared_geometry_tokens() {
         "spaceSm: 8",
         "spaceMd: 12",
         "spaceLg: 16",
-        "pagePadding: 24",
-        "sectionSpacing: 24",
-        "cardPadding: 16",
-        "fieldLabelWidth: 104",
-        "controlHeight: 32",
-        "controlPaddingX: spaceMd",
+        "pagePadding: 12",
+        "sectionSpacing: 14",
+        "cardPadding: 12",
+        "fieldLabelWidth: 88",
+        "controlHeight: 26",
+        "controlPaddingX: 10",
         "iconTextGap: 6",
         "segmentInset: 2",
-        "segmentItemHeight: 28",
-        "headerHeight: 56",
-        "navigationWidth: 300",
+        "segmentItemHeight: 22",
+        "headerHeight: 38",
+        "titleSize: 15",
+        "statusDot: 6",
+        "menuRowHeight: 36",
     ] {
         assert!(
             theme.contains(marker),
@@ -157,7 +173,8 @@ fn linux_alignment_contract_binds_shared_geometry_tokens() {
             &[
                 "implicitHeight: IslandTheme.controlHeight",
                 "IslandTheme.controlPaddingX",
-                "spacing: IslandTheme.iconTextGap",
+                "AbstractButton.IconOnly ? 0 : IslandTheme.iconTextGap",
+                "Layout.fillWidth: control.display === AbstractButton.IconOnly",
                 "verticalAlignment: Text.AlignVCenter",
             ][..],
         ),
@@ -172,6 +189,7 @@ fn linux_alignment_contract_binds_shared_geometry_tokens() {
         (
             "qml/IslandComboBox.qml",
             &[
+                "Basic.ComboBox {",
                 "implicitHeight: IslandTheme.controlHeight",
                 "leftPadding: IslandTheme.controlPaddingX",
                 "verticalAlignment: Text.AlignVCenter",
@@ -218,11 +236,10 @@ fn linux_alignment_contract_binds_shared_geometry_tokens() {
 
     let main = read("qml/Main.qml");
     for marker in [
-        "implicitHeight: IslandTheme.headerHeight",
-        "padding: 0",
-        "spacing: IslandTheme.spaceMd",
-        "Layout.preferredWidth: IslandTheme.navigationWidth",
-        "Layout.rightMargin: IslandTheme.pagePadding",
+        "id: expandedHeader",
+        "height: IslandTheme.headerHeight",
+        "id: menuButton",
+        "id: headerCrab",
     ] {
         assert!(
             main.contains(marker),
@@ -233,26 +250,26 @@ fn linux_alignment_contract_binds_shared_geometry_tokens() {
     let usage = read("qml/Usage.qml");
     let statistics = read("qml/Statistics.qml");
     let menu = read("qml/Menu.qml");
+    assert!(usage.contains("padding: 0") && usage.contains("objectName: \"add-account-panel\""));
+    assert!(menu.contains("horizontalPadding: IslandTheme.pagePadding"));
     assert!(usage.contains("uniformCellWidths: true"));
     assert!(usage.contains("columnSpacing: IslandTheme.peerGap"));
-    assert!(statistics.matches("uniformCellWidths: true").count() >= 4);
-    assert!(statistics.contains("columnSpacing: IslandTheme.peerGap"));
+    assert!(statistics.contains("uniformCellWidths: true"));
+    assert!(statistics.contains("columns: statisticsPage.compact ? 2 : 4"));
+    assert!(statistics.contains("columnSpacing: IslandTheme.spaceSm"));
     assert!(menu.contains("columnSpacing: IslandTheme.formColumnGap"));
     assert!(menu.contains("rowSpacing: IslandTheme.spaceSm"));
+    for menu_link in ["open-releases", "menu-github", "menu-quit"] {
+        let anchor = format!("objectName: \"{menu_link}\"");
+        assert!(
+            menu.contains(&anchor),
+            "missing native action row {menu_link}"
+        );
+    }
 
     for (source, object_names) in [
-        (
-            &usage,
-            &["usage-verification-actions", "usage-add-dialog-actions"][..],
-        ),
-        (
-            &menu,
-            &[
-                "event-card-actions",
-                "about-actions",
-                "event-dialog-actions",
-            ][..],
-        ),
+        (&usage, &["usage-verification-actions"][..]),
+        (&menu, &["event-card-actions", "event-dialog-actions"][..]),
     ] {
         for object_name in object_names {
             let anchor = format!("objectName: \"{object_name}\"");
@@ -272,41 +289,73 @@ fn linux_alignment_contract_binds_shared_geometry_tokens() {
 fn production_surfaces_use_provider_quota_segment_and_receipt_hierarchy() {
     let usage = read("qml/Usage.qml");
     for marker in [
-        "IslandTheme.providerAccent(accountCard.account.provider)",
-        "IslandTheme.quotaAccent(",
-        "IslandProgressBar",
-        "accentColor: usagePage.gaugeColor(",
-        "IslandSegmentedControl",
+        "uiState.usage",
+        "usagePage.providerMark(accountCard.account.provider)",
+        "NameLabel {",
+        "sourceItem: nameLabel.masked ? nameText : null",
+        "UsageGauge {",
+        "showTokenExpiry: usagePage.showTokenExpiry",
+        "StartCoding {",
+        "columns: width >= 470 ? 2 : 1",
+        "usagePage.visibleUsageReceipts()",
     ] {
-        assert!(usage.contains(marker), "Usage must contain {marker}");
+        assert!(usage.contains(marker), "missing workspace feature {marker}");
+    }
+
+    let gauge = read("qml/UsageGauge.qml");
+    for marker in [
+        "segmentCount: 10",
+        "model: gauge.segmentCount",
+        "remaining_fraction",
+        "Math.max(0, Math.min(1, value))",
+        "gauge.fableQuota",
+        "gauge.resetSeconds",
+        "gauge.tokenExpiry.lifetime_ms",
+    ] {
+        assert!(
+            gauge.contains(marker),
+            "missing native quota gauge {marker}"
+        );
     }
 
     let statistics = read("qml/Statistics.qml");
     for marker in [
+        "uiState.statistics",
         "property int selectedSection: 0",
-        "IslandSegmentedControl",
-        "IslandSectionLabel",
+        "statistics-section-picker",
+        "IslandTheme.amber",
+        "SectionLabel {",
+        "Gauge {",
         "font.family: IslandTheme.monoFamily",
         "id: receiptEvidenceSection",
+        "statisticsPage.activityReceipts",
+        "statisticsPage.verificationReceipts",
+        "statisticsPage.receiptBackground(request.receipt)",
     ] {
         assert!(
             statistics.contains(marker),
-            "Statistics must contain {marker}"
+            "missing native statistics hierarchy {marker}"
         );
     }
 
     let menu = read("qml/Menu.qml");
     for marker in [
-        "IslandCard",
+        "uiState.settings",
+        "MenuRow {",
+        "IslandIcon {",
         "IslandButton",
         "IslandComboBox",
         "IslandSegmentedControl",
-        "IslandSwitch",
+        "Accessible.CheckBox",
+        "IslandTheme.statusDot",
         "IslandTextField",
         "IslandDialog",
         "font.family: IslandTheme.monoFamily",
     ] {
-        assert!(menu.contains(marker), "Menu must contain {marker}");
+        assert!(
+            menu.contains(marker),
+            "missing native settings row {marker}"
+        );
     }
 }
 
@@ -329,10 +378,28 @@ fn offscreen_snapshot_controls_keep_labels_explicit_and_account_actions_discover
     );
 
     let menu = read("qml/Menu.qml");
-    assert!(
-        menu.matches("IslandFieldLabel").count() >= 18,
-        "every production settings row needs an explicit visible field label"
-    );
+    // The two full-row selectors label themselves. The connection form keeps
+    // visible labels even when the input is populated or its hint elides.
+    for label in [
+        "Screen",
+        "Notification Sound",
+        "Protocol",
+        "Host",
+        "Port",
+        "API key",
+        "Stored key",
+    ] {
+        assert!(
+            menu.contains(&format!("qsTr(\"{label}\")")),
+            "missing label {label}"
+        );
+    }
+    for field in ["Host", "Port", "API key"] {
+        assert!(menu.contains(&format!("Accessible.name: qsTr(\"{field}\")")));
+    }
+    assert!(menu.contains("Accessible.checked: toggle && isOn"));
+    assert!(menu.contains("connectionHostField.forceActiveFocus(Qt.TabFocusReason)"));
+    assert!(menu.contains("echoMode: TextInput.Password"));
     for forbidden in ["Kirigami.FormLayout", "Kirigami.FormData"] {
         assert!(
             !menu.contains(forbidden),
@@ -346,7 +413,11 @@ fn offscreen_snapshot_controls_keep_labels_explicit_and_account_actions_discover
         "text: \"⋯\"",
         "display: AbstractButton.TextOnly",
         "Accessible.name: qsTr(\"Account actions\")",
-        "visible: usagePage.advancedVisible",
+        "opacity: accountCard.lifted || visualFocus || usagePage.advancedVisible",
+        "Keys.onMenuPressed: openActions(",
+        "Keys.onReturnPressed: openActions(",
+        "Accessible.onPressAction: openActions(",
+        "acceptedButtons: Qt.RightButton",
     ] {
         assert!(
             usage.contains(marker),
@@ -513,6 +584,12 @@ fn kde_tray_contract_wires_activation_refresh_and_quit() {
 #[test]
 fn layer_shell_has_a_compact_semantic_closed_and_dynamic_open_surface() {
     let main = read("qml/Main.qml");
+    // Kirigami 6.13 clears the initial window bindings in Component.onCompleted.
+    let (_, configured) = main.split_once("onSurfaceConfiguredChanged:").unwrap();
+    let (before_open, _) = configured.split_once("beginSnapshotRun()").unwrap();
+    for property in ["width", "height"] {
+        assert!(before_open.contains(&format!("root.{property} = Qt.binding(")));
+    }
     for marker in [
         "objectName: \"compact-closed-island\"",
         "controller.surfaceMode === \"wayland-layer-shell\"",
@@ -522,6 +599,8 @@ fn layer_shell_has_a_compact_semantic_closed_and_dynamic_open_surface() {
         "open_requested",
         "close_requested",
         "window_metrics_changed",
+        "width: 260",
+        "height: 44",
         "windowState.width",
         "windowState.content_height",
         "preferredContentHeight",
@@ -533,7 +612,11 @@ fn layer_shell_has_a_compact_semantic_closed_and_dynamic_open_surface() {
             "semantic window shell must contain {marker}"
         );
     }
-    for forbidden in ["Behavior on width", "Behavior on height", "NumberAnimation"] {
+    for forbidden in [
+        "Behavior on width",
+        "Behavior on height",
+        "target: root; property: \"width\"",
+    ] {
         assert!(
             !main.contains(forbidden),
             "frequent open/close geometry must not animate through {forbidden}"
@@ -548,6 +631,61 @@ fn layer_shell_has_a_compact_semantic_closed_and_dynamic_open_surface() {
             "{page} must expose dynamic content height"
         );
     }
+}
+
+#[test]
+fn notch_motion_preserves_top_anchor_reversibility_and_guarded_hover() {
+    let main = read("qml/Main.qml");
+    let native = read("src/qt_runtime.cpp");
+    let mac = read("../llmux-islands/LlmuxIslands/Core/IslandHoverMachine.swift");
+    for (name, seconds) in [("hoverOpenDelay", "0.3"), ("leaveCloseDelay", "0.5")] {
+        assert!(mac.contains(&format!("{name}: TimeInterval = {seconds}")));
+        let millis = (seconds.parse::<f64>().unwrap() * 1000.0) as u32;
+        assert!(main.contains(&format!("{name}: {millis}")));
+    }
+    for marker in [
+        "id: silhouette",
+        "topRadius: 6 + 13",
+        "bottomRadius: 14 + 10",
+        "id: leaveCloseTimer",
+        "pinIsland()",
+        "root.hoverOpened",
+        "root.blocksAutoClose",
+        "root.reducedMotion",
+        "root.toggleMenu()",
+        "root.previousPage",
+        "transformOrigin: Item.Top",
+    ] {
+        assert!(main.contains(marker), "missing notch interaction {marker}");
+    }
+    assert!(native.contains("setMask("));
+    assert!(native.contains("LLMUX_ISLANDS_REDUCE_MOTION"));
+    assert!(!main.contains("width !== 960"));
+}
+
+#[test]
+fn only_the_inner_island_animates_and_the_picker_owns_its_layer() {
+    let main = read("qml/Main.qml");
+    let motion = read("qml/IslandMotion.qml");
+    let native = read("src/qt_runtime.cpp");
+    let usage = read("qml/Usage.qml");
+    assert!(motion.contains("startWidth = panelWidth"));
+    assert!(motion.contains("startHeight = panelHeight"));
+    assert!(motion.contains("startReveal = reveal"));
+    assert!(motion.contains("if (reduced"));
+    assert!(!motion.contains("window_metrics_changed"));
+    assert!(!motion.contains("controller.dispatch"));
+    assert!(main.contains("root.backingWidth"));
+    assert!(main.contains("semanticOpen && !yieldingToPicker"));
+    assert!(usage.contains("choosingFolder: coding.choosingFolder"));
+    assert!(native.contains("LayerShellQt::Window::LayerBottom"));
+    assert!(native.contains("LayerShellQt::Window::LayerOverlay"));
+    assert!(native.contains("yieldingToPicker"));
+    assert!(main.contains("onYieldingToPickerChanged"));
+    // In the live shell sparse Stats tabs must not collapse the frame.
+    assert!(main.contains("Math.min(640, screenHeight - 72)"));
+    assert!(main.contains("Overlay.overlay.activeFocus"));
+    assert!(!main.contains("Overlay.overlay.visibleChildren.length"));
 }
 
 #[test]
@@ -619,7 +757,7 @@ fn explicit_snapshot_cli_renders_full_surfaces_and_a_receipt_detail() {
     }
     for marker in [
         "snapshotSurfaces: [\"usage\", \"usage-advanced\", \"statistics\", \"statistics-advanced\", \"receipts\", \"menu\", \"menu-advanced\"]",
-        "snapshotTarget.grabToImage(saveResult, Qt.size(960, height))",
+        "snapshotTarget.grabToImage(saveResult, Qt.size(width, height))",
         "result.saveToFile(outputPath)",
         "controller.failHeadless(message)",
         "controller.exitHeadless(0)",
@@ -628,8 +766,8 @@ fn explicit_snapshot_cli_renders_full_surfaces_and_a_receipt_detail() {
         "Snapshot run timed out",
         "snapshotCaptureAttempts >= 50",
         "function retrySnapshot(message)",
-        "function snapshotPreferredContentHeight()",
-        "Math.ceil(pageHeight) + headerHeight + 32",
+        "function expandedPreferredContentHeight()",
+        "Math.ceil(pageHeight)",
         "function snapshotRoute(name)",
         "name === \"usage-advanced\"",
         "name === \"statistics-advanced\" || name === \"receipts\"",
@@ -678,8 +816,8 @@ fn explicit_snapshot_cli_renders_full_surfaces_and_a_receipt_detail() {
     for marker in [
         "--snapshot-dir",
         "89504e470d0a1a0a",
-        "000003c0*",
-        "test \"$size\" -gt 20000",
+        "00000296",
+        "0000021e",
         "receipts.png",
         "sha256sum",
         "SHA256SUMS",
@@ -699,7 +837,7 @@ fn explicit_snapshot_cli_renders_full_surfaces_and_a_receipt_detail() {
 }
 
 #[test]
-fn t6_advanced_disclosure_is_local_monochrome_and_keeps_common_failures_visible() {
+fn advanced_disclosure_is_local_and_keeps_common_failures_visible() {
     let usage = read("qml/Usage.qml");
     let statistics = read("qml/Statistics.qml");
     let menu = read("qml/Menu.qml");
@@ -719,13 +857,12 @@ fn t6_advanced_disclosure_is_local_monochrome_and_keeps_common_failures_visible(
         (
             &menu,
             "menu-advanced-disclosure",
-            "onClicked: menuPage.advancedVisible = checked",
+            "onClicked: menuPage.advancedVisible = !menuPage.advancedVisible",
         ),
     ] {
         assert!(source.contains("property bool advancedVisible: false"));
         assert!(source.contains(&format!("objectName: \"{object_name}\"")));
         assert!(source.contains("text: qsTr(\"Advanced\")"));
-        assert!(source.contains("checkable: true"));
         assert!(source.contains(local_toggle));
 
         let disclosure = source
@@ -744,7 +881,7 @@ fn t6_advanced_disclosure_is_local_monochrome_and_keeps_common_failures_visible(
         "visible: usagePage.advancedVisible && providerCounterRepeater.count > 0",
         "model: usagePage.advancedVisible",
         "visible: usagePage.visibleUsageReceipts().length > 0",
-        "objectName: \"usage-offline-state\"",
+        "usagePage.isOffline ? \"usage-offline-state\"",
         "accountCard.account.healthy === false",
         "accountCard.tokenExpiry.state === \"expired\"",
         "return verificationReceipts.filter",
@@ -756,11 +893,13 @@ fn t6_advanced_disclosure_is_local_monochrome_and_keeps_common_failures_visible(
     }
 
     for marker in [
-        "objectName: \"statistics-account-overview\"",
-        "visible: statisticsPage.effectiveAdvancedVisible",
+        "statistics-account-overview",
+        "checked: statisticsPage.effectiveAdvancedVisible",
+        "visible: !statisticsPage.hasDashboard",
+        "visible: statisticsPage.offline && statisticsPage.hasDashboard",
         "property bool receiptSnapshotMode: false",
         "advancedVisible || receiptSnapshotMode",
-        "visible: statisticsPage.receiptSnapshotMode",
+        "!statisticsPage.receiptSnapshotMode",
         "healthSummaryReason",
     ] {
         assert!(
@@ -788,13 +927,22 @@ fn t6_advanced_disclosure_is_local_monochrome_and_keeps_common_failures_visible(
         );
     }
 
-    assert!(main.contains("model: [qsTr(\"Usage\"), qsTr(\"Statistics\"), qsTr(\"Settings\")]"));
-    assert!(main.contains("index === 2 ? \"menu\" : \"usage\""));
+    assert!(main.contains("root.toggleMenu()"));
+    assert!(main.contains("root.previousPage"));
 
+    assert!(main.contains("root.routeDispatch(action, payloadJson)"));
+    assert!(main.contains("Math.min(640, screenHeight - 72)"));
+    assert!(main.contains("Math.min(desired, available)"));
+    assert!(main.contains("controller.saveTokenExpiry(enabled)"));
+    let controller = read("src/controller.rs");
+    assert!(controller.contains("show_token_expiry: snapshot_request.is_none()"));
+    assert!(controller
+        .contains("*self.smoke_mode() || *self.snapshot_mode() || *self.show_token_expiry()"));
     for source in [&usage, &statistics, &menu] {
-        assert!(!source.contains("IslandTheme.blue"));
-        assert!(!source.contains("gradient"));
-        assert!(!source.contains("shadow"));
+        assert!(source.contains("Text.PlainText"));
+        assert!(source.contains("signal dispatchRequested(string action, string payloadJson)"));
+        assert!(!source.contains("Qt.openUrlExternally"));
+        assert!(!source.contains("Qt.quit()"));
     }
 }
 

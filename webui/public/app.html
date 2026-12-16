@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>llmux · 세션</title>
+<title>llmux · 작업</title>
 <link rel="stylesheet" href="/ui/tokens.css">
 <link rel="stylesheet" href="/ui/ui-kit.css">
-<link rel="stylesheet" href="core.css">
-<link rel="stylesheet" href="app.css">
-<link rel="stylesheet" href="ccview.css">
+<link rel="stylesheet" href="/core.css">
+<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/ccview.css">
 <script>try { const t = localStorage.getItem('llmux-theme'); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; } catch {}</script>
 <script type="module" src="/ui/app-bar.js"></script>
 <script type="module" src="/ui/agent-inbox.js"></script>
@@ -25,43 +25,41 @@
 <script type="module" src="/ui/compact-breakdown.js"></script>
 <script type="module" src="/ui/bar-chart.js"></script>
 <script type="module" src="/ui/segmented.js"></script>
+<script type="module" src="/ui/dialog.js"></script>
+<script type="module" src="/ui/resource-picker.js"></script>
+<script type="module" src="/ui/meter.js"></script>
+<script type="module" src="/ui/settings-nav.js"></script>
+<script type="module" src="/ui/setting-row.js"></script>
+<script type="module" src="/ui/line-chart.js"></script>
+<link rel="stylesheet" href="/settings.css">
+<link rel="stylesheet" href="/subscriptions.css">
+<link rel="stylesheet" href="/analytics.css">
 </head>
 <body>
-<ui-app-bar id="bar" lang="ko"></ui-app-bar>
-<div class="offline" id="offline" role="status" hidden></div>
-<main id="main">
-  <section id="v-sessions" class="view">
-    <div class="tb">
-      <div class="tb-row">
-        <h1 class="crumb">세션 <small id="s-count"></small></h1>
-        <span class="sp"></span>
-        <ui-segmented id="s-origin" lang="ko" label="출처"></ui-segmented>
-        <input class="ui-input search" id="s-q" type="search" placeholder="제목·폴더·지시 검색" aria-label="세션 검색">
-      </div>
-      <div class="chips" id="s-users" role="toolbar" aria-label="사용자"></div>
-      <div class="attn" id="s-attn" hidden></div>
-      <div class="auxline" id="s-aux"></div>
-    </div>
-    <ui-agent-inbox id="board" view="board" lang="ko"></ui-agent-inbox>
-  </section>
-  <section id="v-users" class="view" hidden>
-    <div class="tb"><div class="tb-row"><h1 class="crumb">사용자 <small id="u-count"></small></h1><span class="sp"></span><span class="hint" id="u-src"></span></div></div>
-    <ui-stat-strip id="u-stats" lang="ko"></ui-stat-strip>
-    <div class="u-grid">
-      <div class="ui-card u-list" id="u-list"></div>
-      <div class="u-side">
-        <ui-compact-breakdown id="u-break" lang="ko"></ui-compact-breakdown>
-        <ui-bar-chart id="u-chart" lang="ko"></ui-bar-chart>
-      </div>
-    </div>
-  </section>
-  <section id="v-activity" class="view" hidden><div class="x-panel" id="acts"></div><div class="x-panel" id="act-raw"></div></section>
-  <section id="v-accounts" class="view" hidden><div id="accounts"></div></section>
+<a href="#main" class="skip-link">본문으로 건너뛰기</a>
+<ui-app-bar id="bar" lang="ko" hidden></ui-app-bar>
+<main id="main" tabindex="-1">
+  <div id="gate" role="status"><span class="ui-spinner" aria-hidden="true"></span> 로그인 확인 중…</div>
+  <section id="v-sessions" class="view" hidden></section>
+  <section id="v-users" class="view" hidden></section>
+  <section id="v-activity" class="view" hidden></section>
+  <section id="v-accounts" class="view" hidden></section>
+  <section id="v-pools" class="view" hidden></section>
+  <section id="v-settings" class="view" hidden></section>
+  <section id="v-keys" class="view" hidden></section>
+  <section id="v-access" class="view" hidden></section>
 </main>
-
-<ui-drawer id="panel" dock-at="1180" width="760" min-width="460" max-width="1200" resizable lang="ko" label="세션 상세">
+<dialog id="account" aria-labelledby="account-name">
+  <form method="dialog"><button class="ui-icon-btn" aria-label="닫기" type="submit">×</button></form>
+  <strong id="account-name"></strong>
+  <p id="account-email" class="hint"></p>
+  <p id="account-role"></p>
+  <nav id="account-links" aria-label="계정 메뉴"></nav>
+</dialog>
+<ui-drawer id="panel" mode="sheet" width="760" min-width="320" max-width="1200" resizable lang="ko" label="작업 상세">
   <div slot="header" class="ph" id="ph"></div>
   <div class="pbody" id="pbody">
+    <div id="p-error" class="ui-notice" data-tone="fail" hidden></div>
     <ui-status-bar id="p-status" lang="ko"></ui-status-bar>
     <ui-tabs id="p-tabs" lang="ko" panel-focus="none">
       <div slot="ov" id="t-ov" class="tpanel"></div>
@@ -72,14 +70,13 @@
       <div slot="agents" id="t-agents" class="tpanel"><ui-agent-tree id="p-tree" lang="ko"></ui-agent-tree><div class="x-chat" id="p-agent"></div></div>
     </ui-tabs>
   </div>
-  <div class="pbody" id="ubody" hidden></div>
 </ui-drawer>
-<ui-drawer id="raw-sheet" mode="sheet" width="1180" min-width="600" max-width="1500" resizable lang="ko" label="요청 원문"><span slot="header" id="raw-head">요청 원문</span><div id="raw-body"></div></ui-drawer>
+<ui-drawer id="raw-sheet" mode="sheet" width="1180" min-width="320" max-width="1500" resizable lang="ko" label="요청 원문"><span slot="header" id="raw-head">요청 원문</span><div id="raw-body"></div></ui-drawer>
 
-<script src="core.js"></script>
-<script src="provider.js"></script>
-<script src="ccview.js"></script>
-<script src="rawview.js"></script>
-<script type="module" src="app.js"></script>
+<script src="/core.js"></script>
+<script src="/provider.js"></script>
+<script src="/ccview.js"></script>
+<script src="/rawview.js"></script>
+<script type="module" src="/app.js"></script>
 </body>
 </html>

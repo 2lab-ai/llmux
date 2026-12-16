@@ -3,6 +3,7 @@
 //! for the contract this crate implements.
 
 pub mod account_history;
+pub mod audio;
 pub mod auth;
 pub mod auth_cause;
 pub mod build_info;

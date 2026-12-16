@@ -21,20 +21,21 @@
     {
       "name": "alice@example.com",
       "type": "oauth",
+      "plan": { "label": "max20", "account_type": "personal" },
       "status": "ready",
       "order": 1,
       "blocked": null,
       "healthy": true,
       "seven_day": {
         "utilization": 0.8,
-        "resets_at": 2000003600,
-        "resets_in_secs": 7200,
+        "resets_at": 1700277200,
+        "resets_in_secs": 277200,
         "fetched_at_ms": 1700000000000,
         "source": "headers"
       },
       "fable_weekly": {
         "utilization": 0.97,
-        "resets_at": 2000007200,
+        "resets_at": 1700010800,
         "resets_in_secs": 10800,
         "severity": "critical",
         "is_active": true,
@@ -54,6 +55,7 @@
     {
       "name": "codex@example.com",
       "type": "codex",
+      "plan": { "label": "plus", "account_type": "personal" },
       "status": "paused",
       "order": 2,
       "blocked": "paused",

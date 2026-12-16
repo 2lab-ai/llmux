@@ -203,6 +203,12 @@ fn content(v: &Value) -> Result<Vec<Value>, String> {
                 };
                 Ok(json!({"type":"image","source":source}))
             }
+            // Only codex models take audio, and they are served natively; a
+            // bridged backend never gets it (`.prd/29-audio-input.md`).
+            Some("input_audio") => Err(
+                "input_audio: this model does not take audio input (input_modalities without \"audio\")"
+                    .into(),
+            ),
             _ => Err("unsupported input.content type".into()),
         })
         .collect()

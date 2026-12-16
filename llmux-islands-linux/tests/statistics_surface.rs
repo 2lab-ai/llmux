@@ -44,7 +44,6 @@ fn every_statistics_surface_has_an_explicit_renderer() {
         "statistics-heatmaps",
         "statistics-models",
         "statistics-clients",
-        "statistics-health",
         "statistics-activity-receipts",
     ] {
         assert!(
@@ -79,26 +78,27 @@ fn overview_heatmap_model_client_and_health_rows_cover_the_inventory() {
         "overview.tokens_out",
         "overview.errors",
         "overview.cost_usd",
-        "models.slice(0, 3)",
-        "[\"24h\", \"72h\"]",
+        "topModels",
+        "Math.max(1, Number(overview.requests))",
+        "heatmap.window",
         "heatmap.cells",
-        "heatCell.modelData.account_display",
-        "heatCell.modelData.requests",
-        "heatCell.modelData.errors",
-        "modelCard.modelData.requests",
-        "modelCard.modelData.ok",
-        "modelCard.modelData.errors",
-        "modelCard.modelData.in_flight",
-        "modelCard.modelData.last_used_ms",
-        "modelCard.modelData.cache_read",
-        "modelCard.modelData.cache_creation",
-        "modelCard.modelData.cost_usd",
-        "modelData.accounts",
-        "clientCard.modelData.client",
-        "clientCard.modelData.requests",
-        "clientCard.modelData.errors",
-        "clientCard.modelData.cost_usd",
-        "clientCard.modelData.last_seen_ms",
+        "cell.account_display",
+        "cell.requests",
+        "cell.errors",
+        "row.requests",
+        "row.ok",
+        "row.errors",
+        "row.in_flight",
+        "row.last_used_ms",
+        "row.cache_read",
+        "row.cache_creation",
+        "row.cost_usd",
+        "row.accounts",
+        "statisticsPage.clientLabel(row.client)",
+        "clientCard.row.requests",
+        "clientCard.row.errors",
+        "clientCard.row.cost_usd",
+        "clientCard.row.last_seen_ms",
         "credential_type",
         "cooldown_until_ms",
         "blocked_reason",
@@ -191,11 +191,23 @@ fn common_statistics_path_has_summary_and_accounts_with_local_advanced_details()
         "objectName: \"statistics-advanced-disclosure\"",
         "onClicked: statisticsPage.advancedVisible = checked",
         "objectName: \"statistics-overview\"",
-        "objectName: \"statistics-account-overview\"",
+        "objectName: detailed ? \"statistics-health\" : \"statistics-account-overview\"",
         "function healthSummaryReason(row)",
-        "visible: statisticsPage.effectiveAdvancedVisible",
-        "model: [qsTr(\"Models\"), qsTr(\"Clients\"), qsTr(\"Health\"), qsTr(\"Receipts\")]",
-        "visible: statisticsPage.receiptSnapshotMode",
+        "statisticsPage.effectiveAdvancedVisible",
+        "objectName: \"statistics-section-picker\"",
+        "objectName: \"statistics-refresh\"",
+        "statisticsPage.dispatchRequested(\"refresh\",",
+        "Behavior on x",
+        "statisticsPage.selectedSection",
+        "qsTr(\"Overview\")",
+        "qsTr(\"Models\")",
+        "qsTr(\"Clients\")",
+        "qsTr(\"Health\")",
+        "qsTr(\"Token heat\")",
+        "qsTr(\"Recent activity\")",
+        "qsTr(\"Top models\")",
+        "qsTr(\"Account health\")",
+        "!statisticsPage.receiptSnapshotMode",
     ] {
         assert!(
             qml.contains(marker),
@@ -252,5 +264,74 @@ fn activity_endpoint_background_is_independent_of_backend_provider() {
     assert!(qml.contains("receipt.kind !== \"note\" && receipt.endpoint === \"open_ai\""));
     assert!(qml.contains("? \"#282828\""));
     assert!(qml.contains("receipt.kind !== \"note\" && receipt.endpoint === \"google\""));
-    assert!(qml.contains("? \"#1c2434\" : IslandTheme.surface"));
+    assert!(qml.contains("? \"#1c2434\" : \"transparent\""));
+}
+
+#[test]
+fn stats_details_keep_actions_bound_to_the_selected_account_and_render_only_plain_text() {
+    let qml = read("qml/Statistics.qml");
+    for marker in [
+        "function clientLabel",
+        "function modelIdentity",
+        "function renderedHeatmapCellCount()",
+        "function renderedServingAccountCount()",
+        "textFormat: Text.PlainText",
+        "statisticsPage.dispatchRequested(\"pause_account_requested\"",
+        "objectName: \"statistics-remove-confirmation\"",
+        "statisticsPage.pendingAccount",
+        "statisticsPage.accountActionEnabled",
+        "standardButtons: Dialog.Cancel | Dialog.Ok",
+        "receipt.client_name",
+        "receipt.account_display",
+        "receipt.receipt_id",
+        "show_fable_weekly",
+        "fable_weekly",
+        "seven_day",
+        "used_fraction",
+        "gauge.constraining",
+    ] {
+        assert!(
+            qml.contains(marker),
+            "missing Statistics action/detail {marker}"
+        );
+    }
+    let (before, accepted) = qml.split_once("onAccepted:").unwrap();
+    assert!(!before.contains("remove_account_confirmed"));
+    assert!(accepted.contains("remove_account_confirmed"));
+    assert!(!qml.contains("Text.RichText"));
+    assert!(!qml.contains("Text.AutoText"));
+    assert!(!qml.contains("text: account.id"));
+}
+
+#[test]
+fn initial_zeroes_are_never_a_dashboard_and_names_follow_anonymity() {
+    let qml = read("qml/Statistics.qml");
+    assert!(qml.contains("hasDashboard: online || (isNumber(connection.last_success_ms)"));
+    for area in ["statistics-overview", "statistics-last-dashboard"] {
+        let (_, tail) = qml.split_once(&format!("objectName: \"{area}\"")).unwrap();
+        let visible = tail.lines().find(|line| line.contains("visible:")).unwrap();
+        assert!(visible.contains("statisticsPage.hasDashboard"));
+    }
+    assert!(qml.contains("visible: !statisticsPage.hasDashboard"));
+    assert!(qml.contains("settings.email_anonymous === true"));
+    assert!(qml.contains("return qsTr(\"Anonymous account\")"));
+    assert!(qml.contains("statisticsPage.accountLabel(cell.account_display)"));
+    assert!(qml.contains("statisticsPage.accountLabel(statisticsPage.pendingAccount.display_name)"));
+    assert!(!qml.contains("text: account.row.display_name"));
+}
+
+#[test]
+fn privacy_switch_discards_account_identity_before_a_removal_can_be_accepted() {
+    let qml = read("qml/Statistics.qml");
+    let (_, changed) = qml.split_once("onAnonymousChanged: {").unwrap();
+    let (changed, _) = changed.split_once("\n    }").unwrap();
+    assert!(changed.contains(r#"expandedAccount = """#));
+    let (clear, _) = changed.split_once("removeDialog.reject()").unwrap();
+    assert!(clear.contains(r#"removalId = """#));
+    let (before_open, _) = qml.split_once("removeDialog.open()").unwrap();
+    assert!(before_open.contains("statisticsPage.removalAnonymous = statisticsPage.anonymous"));
+    assert!(qml.contains("removalId && anonymous === removalAnonymous"));
+    let (_, accepted) = qml.split_once("onAccepted:").unwrap();
+    let (guard, _) = accepted.split_once("remove_account_confirmed").unwrap();
+    assert!(guard.contains("accountActionEnabled(statisticsPage.pendingAccount)"));
 }
