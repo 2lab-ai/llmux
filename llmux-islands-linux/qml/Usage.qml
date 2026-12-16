@@ -1616,20 +1616,61 @@ Basic.Page {
         return String(receipt.id) + ":" + receipt.started_at_ms
     }
 
+    // Basic.MenuItem normally fills with palette.light/midlight and paints
+    // text with windowText. Those roles can all be white on a light desktop.
+    component AccountMenuItem: Basic.MenuItem {
+        id: row
+        property bool destructive: false
+        // The menu moves highlighted with the pointer and arrow keys. Hover
+        // alone can stay on the previous item after keyboard navigation.
+        readonly property bool selected: enabled && (highlighted || down)
+        readonly property color ink: !enabled ? "#a5a5aa"
+            : destructive ? (selected ? "#ffe3e1" : "#ff756f")
+            : selected ? "#ffffff" : IslandTheme.primaryText
+        hoverEnabled: true
+        implicitHeight: 27
+        verticalPadding: 0
+        leftPadding: 8 + (mirrored ? (subMenu ? 16 : 0) : (checkable ? 18 : 0))
+        rightPadding: 8 + (mirrored ? (checkable ? 18 : 0) : (subMenu ? 16 : 0))
+        contentItem: Text {
+            text: row.text
+            textFormat: Text.PlainText
+            font.family: IslandTheme.fontFamily
+            font.pixelSize: 13
+            color: row.ink
+            verticalAlignment: Text.AlignVCenter
+            elide: Text.ElideMiddle
+        }
+        indicator: IslandIcon {
+            visible: row.checkable && row.checked
+            x: row.mirrored ? row.width - width - 8 : 8
+            anchors.verticalCenter: parent.verticalCenter
+            name: "check"
+            size: 13
+            weight: 2
+            color: row.ink
+        }
+        arrow: IslandIcon {
+            visible: !!row.subMenu
+            x: row.mirrored ? 8 : row.width - width - 8
+            anchors.verticalCenter: parent.verticalCenter
+            name: row.mirrored ? "chevron-left" : "chevron-right"
+            size: 11
+            weight: 2
+            color: row.ink
+        }
+        background: Rectangle {
+            radius: 6
+            color: !row.selected ? "transparent"
+                : row.destructive ? (row.down ? "#73212b" : "#8c2630")
+                : row.down ? "#004da6" : "#0861c9"
+        }
+    }
+
     component AccountMenu: Basic.Menu {
-        id: menu
         width: Math.min(235, Math.max(140, usagePage.width - 20))
         padding: 4
-        palette.text: IslandTheme.primaryText
-        palette.windowText: IslandTheme.primaryText
-        palette.buttonText: IslandTheme.primaryText
-        palette.highlightedText: "white"
-        palette.highlight: IslandTheme.blue
-        delegate: Basic.MenuItem {
-            implicitHeight: 27
-            font.family: IslandTheme.fontFamily
-            font.pixelSize: 12
-        }
+        delegate: AccountMenuItem {}
         background: Rectangle {
             color: IslandTheme.popover
             radius: 10
@@ -1640,7 +1681,7 @@ Basic.Page {
     AccountMenu {
         id: accountMenu
         objectName: "account-menu"
-        Basic.MenuItem {
+        AccountMenuItem {
             text: usagePage.selectedAccount.paused === true ? qsTr("Resume") : qsTr("Pause")
             enabled: usagePage.actionEnabled
             onTriggered: if (usagePage.actionEnabled) usagePage.dispatchRequested("pause_account_requested",
@@ -1653,7 +1694,7 @@ Basic.Page {
             enabled: usagePage.actionEnabled
             Instantiator {
                 model: usagePage.poolChoices(usagePage.selectedAccount)
-                delegate: Basic.MenuItem {
+                delegate: AccountMenuItem {
                     id: poolItem
                     required property var modelData
                     text: modelData.title
@@ -1678,7 +1719,7 @@ Basic.Page {
             enabled: usagePage.actionEnabled && usagePage.poolKeys.length > 0
             Instantiator {
                 model: usagePage.untilResetChoices(usagePage.selectedAccount, true)
-                delegate: Basic.MenuItem {
+                delegate: AccountMenuItem {
                     id: untilResetItem
                     required property var modelData
                     text: modelData.title
@@ -1696,11 +1737,15 @@ Basic.Page {
                 onObjectRemoved: function(index, object) { untilResetMenu.removeItem(object) }
             }
         }
-        Basic.MenuSeparator {}
-        Basic.MenuItem {
+        Basic.MenuSeparator {
+            horizontalPadding: 8
+            verticalPadding: 4
+            contentItem: Rectangle { implicitHeight: 1; color: "#545458" }
+        }
+        AccountMenuItem {
             text: qsTr("Remove…")
             enabled: usagePage.actionEnabled
-            palette.text: IslandTheme.red
+            destructive: true
             onTriggered: if (usagePage.actionEnabled) removeDialog.open()
         }
     }
