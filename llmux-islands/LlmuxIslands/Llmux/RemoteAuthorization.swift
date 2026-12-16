@@ -14,27 +14,41 @@ struct RemoteAuthorization: Sendable {
         let endpoint: String
         let ports: ClosedRange<UInt16>
         let callbackPath: String
-        let extra: Set<String>
+        let required: [String: String]
+        let scopes: String
         switch provider {
         case "claude":
             endpoint = "https://claude.ai/oauth/authorize"
             ports = 49152...65535
             callbackPath = "/callback"
-            extra = ["code"]
+            required = ["client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e", "code": "true"]
+            scopes = "org:create_api_key "
+                + "user:profile "
+                + "user:inference "
+                + "user:sessions:claude_code "
+                + "user:mcp_servers "
+                + "user:file_upload"
         case "codex":
             endpoint = "https://auth.openai.com/oauth/authorize"
             ports = 1455...1457
             callbackPath = "/auth/callback"
-            extra = ["id_token_add_organizations", "codex_cli_simplified_flow", "originator"]
+            required = ["client_id": "app_EMoamEEZ73f0CkXaXp7hrann", "id_token_add_organizations": "true",
+                        "codex_cli_simplified_flow": "true", "originator": "codex_cli_rs"]
+            scopes = "openid profile email offline_access api.connectors.read api.connectors.invoke"
         case "gemini":
             endpoint = "https://accounts.google.com/o/oauth2/v2/auth"
             ports = 51121...51121
             callbackPath = "/oauth-callback"
-            extra = ["access_type", "prompt"]
+            required = ["access_type": "offline", "prompt": "consent"]
+            scopes = "https://www.googleapis.com/auth/cloud-platform "
+                + "https://www.googleapis.com/auth/userinfo.email "
+                + "https://www.googleapis.com/auth/userinfo.profile "
+                + "https://www.googleapis.com/auth/cclog "
+                + "https://www.googleapis.com/auth/experimentsandconfigs"
         default:
             throw LlmuxError.invalidResponse
         }
-        let allowed = extra.union(["client_id", "redirect_uri", "response_type", "scope",
+        let allowed = Set(required.keys).union(["client_id", "redirect_uri", "response_type", "scope",
                                    "state", "code_challenge", "code_challenge_method"])
         guard raw.utf8.count <= 8192, raw.hasPrefix(endpoint + "?"),
               let components = URLComponents(string: raw), components.fragment == nil,
@@ -48,7 +62,10 @@ struct RemoteAuthorization: Sendable {
             else { throw LlmuxError.invalidResponse }
             params[item.name] = value
         }
+        // The server chooses a Google desktop client, but never additional
+        // scopes. Match the exact subscription request from the Rust issuer.
         guard params["response_type"] == "code", params["client_id"] != nil,
+              params["scope"] == scopes, required.allSatisfy({ params[$0.key] == $0.value }),
               params["code_challenge_method"] == "S256",
               let nonce = params["state"], Self.validNonce(nonce),
               let challenge = params["code_challenge"], Self.validNonce(challenge),
@@ -140,7 +157,7 @@ final class RemoteCallbackReceiver {
     static func reserve(provider: String) async throws -> RemoteCallbackReceiver {
         let ports: [UInt16]
         switch provider {
-        case "claude": ports = [0, 0, 0]
+        case "claude": ports = (0..<8).map { _ in UInt16.random(in: 49152...65535) }
         case "codex": ports = [1455, 1457]
         case "gemini": ports = [51121]
         default: throw LlmuxError.invalidResponse
@@ -156,7 +173,7 @@ final class RemoteCallbackReceiver {
         let (v4, assigned) = try Self.listen(on: candidate, family: AF_INET)
         let v6: Int32
         do {
-            guard candidate != 0 || assigned >= 49152 else { throw LlmuxError.callbackUnavailable }
+            guard assigned == candidate else { throw LlmuxError.callbackUnavailable }
             (v6, _) = try Self.listen(on: assigned, family: AF_INET6)
         } catch {
             Darwin.close(v4)

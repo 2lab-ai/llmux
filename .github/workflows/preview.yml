@@ -67,9 +67,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             name: llmux-linux-aarch64
-    # Keep the native ARM first run. Hosted ARM capacity can expire before
-    # a job starts, so a rerun can use the standard Intel macOS image.
-    runs-on: ${{ github.run_attempt > 1 && matrix.os == 'macos-latest' && 'macos-26-intel' || matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
       LLMUX_BUILD_CHANNEL: preview
@@ -88,7 +86,7 @@ jobs:
       - name: Restore cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: preview-${{ matrix.target }}-${{ runner.arch }}
+          key: preview-${{ matrix.target }}
 
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -120,8 +118,7 @@ jobs:
     needs: preflight
     permissions:
       contents: read
-    # Rerun on a second standard macOS pool if ARM capacity is exhausted.
-    runs-on: ${{ github.run_attempt > 1 && 'macos-26-intel' || 'macos-latest' }}
+    runs-on: macos-latest
     timeout-minutes: 30
     env:
       LLMUX_BUILD_ID: ${{ needs.preflight.outputs.build_id }}

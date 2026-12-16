@@ -8,7 +8,24 @@ final class RemoteSubscriptionTests: XCTestCase {
         let base = ["claude": "https://claude.ai/oauth/authorize",
                     "codex": "https://auth.openai.com/oauth/authorize",
                     "gemini": "https://accounts.google.com/o/oauth2/v2/auth"][provider]!
-        return base + "?response_type=code&client_id=test&redirect_uri=" +
+        let additions = [
+            "claude": "code=true",
+            "codex": "originator=codex_cli_rs&id_token_add_organizations=true&codex_cli_simplified_flow=true",
+            "gemini": "access_type=offline&prompt=consent"
+        ]
+        let clients = [
+            "claude": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+            "codex": "app_EMoamEEZ73f0CkXaXp7hrann",
+            "gemini": "test-client-id",
+        ]
+        let scopes = [
+            "claude": "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload",
+            "codex": "openid profile email offline_access api.connectors.read api.connectors.invoke",
+            "gemini": "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs",
+        ]
+        let scope = scopes[provider]!.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+        let query = "?response_type=code&client_id=" + clients[provider]! + "&scope=" + scope + "&" + additions[provider]!
+        return base + query + "&redirect_uri=" +
             redirect.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! +
             "&state=" + nonce + "&code_challenge=" + nonce + "&code_challenge_method=S256" + extra
     }
@@ -54,6 +71,13 @@ final class RemoteSubscriptionTests: XCTestCase {
             XCTAssertThrowsError(try RemoteAuthorization(provider: provider, raw: link(provider, "http://untrusted.example/callback")))
             XCTAssertThrowsError(try RemoteAuthorization(provider: provider, raw: raw + "&state=other"))
             XCTAssertThrowsError(try RemoteAuthorization(provider: provider, raw: raw + "&access_token=never"))
+            for altered in [
+                raw.replacingOccurrences(of: "&scope=", with: "&scope=drive%20"),
+                raw.replacingOccurrences(of: "&scope=", with: "&another="),
+                raw + "&scope=drive"
+            ] { XCTAssertThrowsError(try RemoteAuthorization(provider: provider, raw: altered)) }
+            let field = provider == "gemini" ? "&prompt=" : "&client_id="
+            XCTAssertThrowsError(try RemoteAuthorization(provider:provider,raw:raw.replacingOccurrences(of:field,with:field+"changed")))
         }
     }
 

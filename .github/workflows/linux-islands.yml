@@ -94,8 +94,7 @@ jobs:
 
   macos-shell:
     name: macOS shared-core shell
-    # Rerun on a second standard macOS pool if ARM capacity is exhausted.
-    runs-on: ${{ github.run_attempt > 1 && 'macos-26-intel' || 'macos-latest' }}
+    runs-on: macos-latest
     timeout-minutes: 40
     steps:
       - name: Checkout
@@ -114,7 +113,7 @@ jobs:
           workspaces: |
             llmux-islands-core
             llmux-islands-macos-bridge
-          key: macos-islands-bridge-${{ runner.arch }}
+          key: macos-islands-bridge
 
       - name: Install XcodeGen
         run: brew install xcodegen

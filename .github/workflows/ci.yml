@@ -21,9 +21,7 @@ jobs:
       matrix:
         # macOS first because aarch64-apple-darwin is the platform that ships first.
         os: [macos-latest, ubuntu-latest]
-    # Keep the native ARM first run. Hosted ARM capacity can expire before
-    # a job starts, so a rerun can use the standard Intel macOS image.
-    runs-on: ${{ github.run_attempt > 1 && matrix.os == 'macos-latest' && 'macos-26-intel' || matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -37,13 +35,7 @@ jobs:
       - name: Restore cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: ci-${{ matrix.os }}-${{ runner.arch }}
-
-      - name: Check Apple Silicon targets on Intel reruns
-        if: runner.os == 'macOS' && runner.arch == 'X64'
-        run: |
-          rustup target add aarch64-apple-darwin
-          cargo check --all-targets --locked --target aarch64-apple-darwin
+          key: ci-${{ matrix.os }}
 
       - name: cargo fmt
         run: cargo fmt --check

@@ -1382,16 +1382,20 @@ final class IslandUsageModel: ObservableObject {
                 let callback = try await listener.receive(flow) { NSWorkspace.shared.open($0) }
                 guard self.sharedCore === runtime, self.canonicalState?.operation?.id == operationID,
                       !Task.isCancelled else { return }
-                self.activeAttempt = nil
+                // Keep the correlation through the terminal poll. Cleanup by
+                // attempt only removes an unconsumed challenge.
                 try await client.completeLogin(state: started.state, callback: callback)
             } catch {
                 guard !Task.isCancelled, self.sharedCore === runtime,
                       self.canonicalState?.operation?.id == operationID else { return }
-                _ = try? await client.cancelLogin(state: started.state)
-                guard !Task.isCancelled else { return }
+                self.loginPollTask?.cancel()
+                self.loginPollTask = nil
+                // The browser failure is authoritative. Record it before
+                // best-effort cleanup so a late 404 cannot overwrite it.
                 await self.reduceLoginStatus(operationID: operationID,
                     status: ["phase": "failed", "message": Self.friendlyError(error)],
                     runtime: runtime, client: client)
+                Task { _ = try? await client.cancelLogin(state: started.state) }
             }
         }
     }
