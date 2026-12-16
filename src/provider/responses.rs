@@ -14,7 +14,7 @@ use crate::proxy::sse::{SseTransform, StreamUsage};
 
 mod items;
 mod phases;
-use items::{OutputItems, ToolData};
+use items::{OutputItems, TextData, ToolData};
 pub(crate) use phases::{LatePhases, PhaseSession};
 
 /// Request-side surface, re-exported so `provider::responses` stays the single
@@ -203,6 +203,8 @@ enum BlockState {
     /// item completion. A cap alone cannot confirm it.
     /// Do not release the block stop (which can trigger execution) just yet.
     Provisional,
+    /// The item has closed. Only a final argument snapshot may fill its input.
+    AwaitingInput,
     Done,
     Interrupted,
 }
@@ -293,10 +295,8 @@ impl AggBlock {
         }
     }
 
-    fn check_tool(&self, item: &Value) -> Result<(), &'static str> {
-        if item.get("call_id").is_some_and(|id| id != &self.tool_id)
-            || item.get("name").is_some_and(|n| n != &self.tool_name)
-        {
+    fn check_tool_name(&self, item: &Value) -> Result<(), &'static str> {
+        if item.get("name").is_some_and(|n| n != &self.tool_name) {
             return Err("conflicting tool identity");
         }
         Ok(())
@@ -342,7 +342,11 @@ impl AggBlock {
                 .strip_prefix(payload.as_str())
                 .ok_or("conflicting output snapshot")?;
         }
-        if (self.snapshot || self.state != BlockState::Open) && !bytes.is_empty() {
+        // An item close ends delta routing, but may still owe a full snapshot.
+        let owes_snapshot = self.kind == BlockKind::Text || self.state == BlockState::AwaitingInput;
+        if !bytes.is_empty()
+            && (self.snapshot || (self.state != BlockState::Open && !(full && owes_snapshot)))
+        {
             return Err("output changed after completion");
         }
         self.snapshot |= full;
@@ -355,24 +359,29 @@ impl AggBlock {
         (self.snapshot || !self.tool_args.is_empty()) && tool_args_executable(&self.tool_args)
     }
 
-    fn finish_tool(&mut self, item: &Value) -> Result<(), &'static str> {
+    fn apply_tool_item(&mut self, item: &Value, added: bool) -> Result<(), &'static str> {
+        if self.state == BlockState::Done && item.get("status").is_some_and(|s| s != "completed") {
+            return Err("conflicting final tool status");
+        }
+        if added {
+            if let Some(args) = item.get("arguments") {
+                self.announce(args)?;
+            }
+            return Ok(());
+        }
         if let Some(args) = item.get("arguments") {
             self.append(args, true)?;
         }
         let runnable = self.has_complete_input();
         self.state = match item.get("status") {
-            Some(s) if s == "incomplete" => {
-                if self.state == BlockState::Done {
-                    return Err("conflicting final tool status");
-                }
-                BlockState::Interrupted
-            }
+            Some(s) if s == "incomplete" => BlockState::Interrupted,
             Some(s) if s != "completed" => return Err("invalid final tool status"),
             _ if self.state == BlockState::Interrupted => {
                 return Err("conflicting final tool status")
             }
             Some(_) if runnable => BlockState::Done,
-            None if runnable && self.state != BlockState::Done => BlockState::Provisional,
+            _ if !runnable => BlockState::AwaitingInput,
+            None if self.state != BlockState::Done => BlockState::Provisional,
             _ => self.state,
         };
         Ok(())
@@ -808,16 +817,12 @@ impl ResponsesSseConverter {
             self.saw_tool_use = true;
         }
         let block = &mut self.blocks[pos];
-        block.check_tool(item)?;
-        if !added {
-            return self.items.tool_data(block, ToolData::Completion, item);
-        }
-        if let Some(args) = item.get("arguments") {
-            block.announce(args)?;
-        } else if initial {
+        block.check_tool_name(item)?;
+        if initial && added && item.get("arguments").is_none() {
             block.announced_bytes = Some(0);
         }
-        Ok(())
+        // A repeated announcement can contradict a close still in the queue.
+        self.items.tool_data(block, ToolData::Item { added }, item)
     }
 
     /// Announcements, item snapshots and the terminal output array share the
@@ -848,7 +853,7 @@ impl ResponsesSseConverter {
             if kind == BlockKind::ToolUse {
                 self.tool_item(pos, item, added)?;
             } else {
-                self.message_item(pos, item, id, added)?;
+                self.message_item(item, id, added)?;
             }
             if added && existing.is_none() {
                 self.claim_wire(out, pos);
@@ -861,25 +866,12 @@ impl ResponsesSseConverter {
                     block.state = BlockState::Done;
                 }
             }
-            if self.open_pos.is_some_and(|pos| {
-                let block = &self.blocks[pos];
-                block.state == BlockState::Done
-                    && (block.kind != BlockKind::ToolUse || !self.items.has_pending())
-            }) {
-                self.close_wire(out);
-            }
             self.flush_pending(out);
         }
         Ok(())
     }
 
-    fn message_item(
-        &mut self,
-        first: usize,
-        item: &Value,
-        id: usize,
-        added: bool,
-    ) -> Result<(), &'static str> {
+    fn message_item(&mut self, item: &Value, id: usize, added: bool) -> Result<(), &'static str> {
         if let (Some(flavor), Some(phase)) = (self.phase_flavor, item["phase"].as_str()) {
             if super::responses_request::known_phase(phase) {
                 let phase = format!("{}:{phase}", flavor.label());
@@ -901,11 +893,7 @@ impl ResponsesSseConverter {
         let parts = content.as_array().ok_or("invalid message content")?;
         for (i, part) in parts.iter().enumerate() {
             if part["type"] == "output_text" {
-                let pos = if i == 0 {
-                    first
-                } else {
-                    self.route(id, i as u64, BlockKind::Text)
-                };
+                let pos = self.route(id, i as u64, BlockKind::Text);
                 if added {
                     self.blocks[pos].announce(&part["text"])?;
                 } else {
@@ -937,59 +925,37 @@ impl ResponsesSseConverter {
         Ok(())
     }
 
-    /// The common address resolver has already verified the aliases. An
-    /// untyped cap still has to validate the name and status of a known tool.
-    fn capped_tool_position(
-        &self,
-        item: &Value,
-        key: usize,
-    ) -> Result<Option<usize>, &'static str> {
-        if self.items.kind(key) != Some(BlockKind::ToolUse) {
-            return Ok(None);
-        }
-        if item.get("type").is_some_and(|ty| ty != "function_call") {
-            return Err("conflicting output item type");
-        }
-        let pos = self.position_of(key, Some(0));
-        if let Some(pos) = pos {
-            self.blocks[pos].check_tool(item)?;
-        }
-        Ok(pos)
-    }
-
     fn reconcile_output(
         &mut self,
         out: &mut Vec<u8>,
         response: Option<&Value>,
         capped: bool,
     ) -> Result<(), &'static str> {
-        let Some(items) = response.and_then(|r| r.get("output")) else {
-            return Ok(());
+        let output = match response.and_then(|r| r.get("output")) {
+            Some(items) => items
+                .as_array()
+                .ok_or("invalid response output")?
+                .as_slice(),
+            None => &[],
         };
-        let output = items.as_array().ok_or("invalid response output")?;
-        let keys = self.items.terminal(output, &self.blocks)?;
+        let keys = self.items.terminal(output, &self.blocks, capped)?;
+        self.replay_text(None)?;
         self.items.resolve_pending(&mut self.blocks)?;
         for (item, key) in output.iter().zip(keys) {
-            let capped_call = if capped {
-                let pos = self.capped_tool_position(item, key)?;
-                let is_call = pos.is_some() || item["type"] == "function_call";
-                if is_call && item["status"] != "completed" {
-                    // A sparse snapshot can confirm neither type nor status by
-                    // supplying parseable bytes. Do not announce a new call.
-                    if let Some(pos) = pos {
-                        let block = &mut self.blocks[pos];
-                        if block.state != BlockState::Done {
-                            block.state = BlockState::Interrupted;
-                        } else if item["status"] == "incomplete" {
-                            return Err("conflicting final tool status");
-                        }
-                    }
+            let capped_call = capped && self.items.kind(key) == Some(BlockKind::ToolUse);
+            if capped_call && item["status"] != "completed" {
+                // Only a repeat of an already confirmed call can omit status.
+                // Pass those repeats to the ordinary status and snapshot checks.
+                let Some(pos) = self.position_of(key, Some(0)) else {
+                    continue;
+                };
+                let block = &mut self.blocks[pos];
+                if block.state != BlockState::Done {
+                    block.check_tool_name(item)?;
+                    block.state = BlockState::Interrupted;
                     continue;
                 }
-                is_call
-            } else {
-                false
-            };
+            }
             self.output_item(out, item, key, false)?;
             // A completed item in a capped batch still owes a valid object.
             // Treating it as interrupted would release earlier recovered calls
@@ -1000,6 +966,27 @@ impl ResponsesSseConverter {
                 })
             {
                 return Err("invalid completed tool in capped response");
+            }
+        }
+        Ok(())
+    }
+
+    fn replay_text(&mut self, linked: Option<usize>) -> Result<(), &'static str> {
+        for (id, part, data) in self.items.take_text(linked)? {
+            let pos = self.route(id, part, BlockKind::Text);
+            match data {
+                TextData::Delta(bytes) => self.blocks[pos].append(&Value::String(bytes), false)?,
+                TextData::Snapshot(data) => self.blocks[pos].append(&data, true)?,
+                TextData::PartDone(data) => {
+                    self.blocks[pos].append(&data, true)?;
+                    self.blocks[pos].state = BlockState::Done;
+                }
+                TextData::ItemDone(item) => {
+                    self.message_item(&item, id, false)?;
+                    for block in self.blocks.iter_mut().filter(|b| b.item == id) {
+                        block.state = BlockState::Done;
+                    }
+                }
             }
         }
         Ok(())
@@ -1030,9 +1017,12 @@ impl ResponsesSseConverter {
             return Err("invalid tool argument part");
         }
         let Some(id) = self.items.event(&self.blocks, ty, value, kind)? else {
-            return Ok(()); // Waiting for an explicit link to an announced call.
+            return Ok(()); // Deferred arguments or a repeated anonymous close.
         };
         self.items.resolve_pending(&mut self.blocks)?;
+        if self.items.kind(id) == Some(BlockKind::Text) {
+            self.replay_text(Some(id))?;
+        }
         let Some(kind) = kind else {
             return self.output_item(out, &value["item"], id, ty.ends_with(".added"));
         };
@@ -1040,7 +1030,7 @@ impl ResponsesSseConverter {
             let pos = self
                 .position_of(id, Some(part))
                 .ok_or("arguments for unknown tool")?;
-            self.blocks[pos].check_tool(value)?;
+            self.blocks[pos].check_tool_name(value)?;
             pos
         } else {
             self.ensure_started(out);
@@ -1069,9 +1059,6 @@ impl ResponsesSseConverter {
         }
         if ty.ends_with("_part.done") {
             self.blocks[pos].state = BlockState::Done;
-            if self.open_pos == Some(pos) {
-                self.close_wire(out);
-            }
             self.flush_pending(out);
         } else if self.blocks[pos].state != BlockState::Done {
             self.wire_and_pump(out, pos);
@@ -1214,17 +1201,21 @@ impl ResponsesSseConverter {
 
     /// Put `pos` on the wire if the slot is free, then emit its tail.
     fn wire_and_pump(&mut self, out: &mut Vec<u8>, pos: usize) {
+        if self.open_pos.is_some_and(|i| {
+            i != pos
+                && self.blocks[i].kind == BlockKind::Text
+                && self.blocks[i].state == BlockState::Done
+        }) {
+            self.close_wire(out);
+        }
         if self.open_pos.is_none() && !self.awaiting_confirmation(pos) {
             self.start_wire(out, pos);
         }
         self.pump(out, pos);
     }
 
-    /// Hand the wire to a newly announced item, preempting the current holder
-    /// — UNLESS that holder is a tool block. A tool call must never be split
-    /// across two Anthropic blocks: two halves of one call are two malformed
-    /// calls. Text and thinking split harmlessly (clients concatenate text
-    /// blocks, and the aggregate re-joins by item), so they yield.
+    /// A new announcement can preempt text or thinking, but never split one
+    /// upstream call into two malformed Messages tool blocks.
     fn claim_wire(&mut self, out: &mut Vec<u8>, pos: usize) {
         if self.awaiting_confirmation(pos) {
             return;
@@ -1233,8 +1224,14 @@ impl ResponsesSseConverter {
             if open == pos {
                 return;
             }
-            if self.blocks[open].kind == BlockKind::ToolUse {
-                return; // stays buffered until the tool finishes
+            if self.blocks[open].kind == BlockKind::ToolUse
+                || (self.blocks[open].kind == BlockKind::Text
+                    && self.blocks[open].text.is_empty()
+                    && self.blocks[pos].kind == BlockKind::Text
+                    && self.blocks[pos].text.is_empty())
+            {
+                // Don't split calls or reorder two still-empty message starts.
+                return;
             }
             self.close_wire(out);
         }
@@ -1259,6 +1256,16 @@ impl ResponsesSseConverter {
     /// as the slot is free. An item that upstream has already finished is
     /// closed immediately; one still receiving deltas is left open for them.
     fn flush_pending(&mut self, out: &mut Vec<u8>) {
+        if self.open_pos.is_some_and(|pos| {
+            let block = &self.blocks[pos];
+            block.state == BlockState::Done
+                && (block.kind != BlockKind::ToolUse || !self.items.has_pending())
+                && (block.kind != BlockKind::Text
+                    || block.snapshot
+                    || self.next_pending().is_some())
+        }) {
+            self.close_wire(out);
+        }
         while self.open_pos.is_none() {
             let Some(pos) = self.next_pending() else {
                 return;
@@ -1409,7 +1416,9 @@ impl ResponsesSseConverter {
         if self.finished {
             return;
         }
-        if self.items.has_pending() {
+        if self.items.has_pending()
+            && (forced_stop.is_none() || !self.items.discard_unfinished(&self.blocks))
+        {
             self.fail(out, "unlinked tool arguments");
             return;
         }
@@ -1679,8 +1688,18 @@ impl SseTransform for ResponsesSseConverter {
         if matches!(data.trim(), "" | "[DONE]") {
             return out;
         }
+        let event_name = || {
+            event
+                .lines()
+                .rev()
+                .find_map(|line| line.strip_prefix("event:").map(str::trim))
+        };
         let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
-            if self.started || event.contains("event: response.") {
+            // Only an explicitly named heartbeat can carry arbitrary bytes mid-turn.
+            let name = event_name().unwrap_or_default();
+            if !matches!(name, "ping" | "heartbeat")
+                && (self.started || name.starts_with("response."))
+            {
                 self.fail(&mut out, "malformed upstream SSE payload");
             }
             return out;
@@ -1691,16 +1710,8 @@ impl SseTransform for ResponsesSseConverter {
         let event_type = value
             .get("type")
             .and_then(Value::as_str)
+            .or_else(event_name)
             .map(str::to_string)
-            .or_else(|| {
-                event
-                    .lines()
-                    .find_map(|l| {
-                        l.strip_prefix("event: ")
-                            .or_else(|| l.strip_prefix("event:"))
-                    })
-                    .map(|s| s.trim().to_string())
-            })
             .map(|kind| {
                 if matches!(kind.as_str(), "response.completed" | "response.incomplete")
                     && crate::proxy::sse::response_failed(&value["response"])
@@ -1788,8 +1799,13 @@ impl SseTransform for ResponsesSseConverter {
                 self.fail(&mut out, &message);
             }
             _ => {
+                let had_pending = self.items.has_pending();
                 if let Err(message) = self.output_event(&mut out, &event_type, &value) {
                     self.fail(&mut out, message);
+                } else if had_pending && !self.items.has_pending() {
+                    // Linking addresses can replay a queued item close. Release
+                    // it only after validating the linking event's own payload.
+                    self.flush_pending(&mut out);
                 }
             }
         }
@@ -1977,6 +1993,10 @@ mod tests {
             emitted.extend_from_slice(&converter.on_event(&event(e)));
         }
         emitted.extend_from_slice(&converter.on_end());
+        (converter, parse_events(emitted))
+    }
+
+    fn parse_events(emitted: Vec<u8>) -> Vec<(String, Value)> {
         let text = String::from_utf8(emitted).expect("utf8");
         let mut parsed = Vec::new();
         for chunk in text.split("\n\n").filter(|c| !c.trim().is_empty()) {
@@ -1994,7 +2014,7 @@ mod tests {
             let value: Value = serde_json::from_str(&data).expect("data is json");
             parsed.push((event_type, value));
         }
-        (converter, parsed)
+        parsed
     }
 
     fn types(events: &[(String, Value)]) -> Vec<&str> {
@@ -2363,6 +2383,45 @@ mod tests {
     }
 
     #[test]
+    fn completion_named_heartbeats_keep_the_turn_open_for_tools() {
+        let f = two_tool_calls();
+        let mut c = ResponsesSseConverter::new().with_client_delivery(true, None);
+        c.on_event(&event(&f[0]));
+        for frame in ["event: ping\ndata: ping", "event:heartbeat\r\ndata: alive"] {
+            assert!(c.on_event(frame).is_empty(), "{frame:?}");
+        }
+        assert_eq!(c.events_seen(), 1);
+        let (c, events) = run_with(c, &f[1..]);
+        assert_closed_blocks(&events);
+        assert_eq!(streamed_tool_calls(&events).len(), 2);
+        assert!(c.into_message_json().is_some());
+    }
+
+    #[test]
+    fn completion_malformed_data_is_not_a_named_heartbeat() {
+        for frame in [
+            "data: ping",
+            "event: response.function_call_arguments.done\ndata: ping",
+            "event: response.output_item.done\ndata: {",
+            "event: ping.more\ndata: ping",
+            ": event: ping\ndata: ping",
+            "event: ping\nevent: response.completed\ndata: {",
+        ] {
+            let mut c = ResponsesSseConverter::new().with_client_delivery(true, None);
+            c.on_event(&event(&json!({"type":"response.created"})));
+            assert!(
+                String::from_utf8(c.on_event(frame))
+                    .unwrap()
+                    .contains("event: error"),
+                "{frame:?}"
+            );
+            let (c, events) = run_with(c, &two_tool_calls());
+            assert!(events.is_empty());
+            assert!(c.into_message_json().is_none());
+        }
+    }
+
+    #[test]
     fn argumentless_tool_call_still_aggregates_to_empty_input() {
         // Guard against over-correcting the rule above: a call whose upstream
         // `arguments` really is empty is a legitimate no-arg invocation.
@@ -2647,7 +2706,7 @@ mod tests {
             json!({"type":"function_call", "id":format!("f{n}"),
                               "call_id":format!("c{n}"), "name":"Read"})
         };
-        let (converter, events) = run(&[
+        let frames = [
             json!({"type":"response.output_item.added","output_index":0,"item":read(1)}),
             json!({"type":"response.output_item.added","output_index":1,"item":read(2)}),
             json!({"type":"response.function_call_arguments.done","item_id":"f2",
@@ -2657,14 +2716,24 @@ mod tests {
                    "arguments":r#"{"file_path":"a"}"#}),
             json!({"type":"response.output_item.done","output_index":0,"item":read(1)}),
             json!({"type":"response.completed","response":{"output":[read(1),read(2)]}}),
-        ]);
-        let message = converter.into_message_json().unwrap();
-        assert_eq!(streamed_tool_calls(&events).len(), 2);
-        for (i, path) in ["a", "b"].iter().enumerate() {
-            let input = json!({"file_path":path});
-            assert_eq!(partial_json(&events, i as u64), input.to_string());
-            assert_eq!(message["content"][i]["input"], input);
-            assert_eq!(message["content"][i]["id"], format!("c{}", i + 1));
+        ];
+        for hold in [false, true] {
+            let (converter, events) = run_with(
+                ResponsesSseConverter::new().with_client_delivery(hold, None),
+                &frames,
+            );
+            assert_closed_blocks(&events);
+            assert_eq!(
+                streamed_tool_calls(&events),
+                [("c1".into(), "Read".into()), ("c2".into(), "Read".into())]
+            );
+            let message = converter.into_message_json().unwrap();
+            for (i, path) in ["a", "b"].iter().enumerate() {
+                let input = json!({"file_path":path});
+                assert_eq!(partial_json(&events, i as u64), input.to_string());
+                assert_eq!(message["content"][i]["input"], input);
+                assert_eq!(message["content"][i]["id"], format!("c{}", i + 1));
+            }
         }
     }
 
@@ -2756,6 +2825,98 @@ mod tests {
     }
 
     #[test]
+    fn buffered_completed_call_requires_a_consistent_final_status() {
+        let f = two_tool_calls();
+        // c1 is unresolved; c2 arrives only at completion and cannot start yet.
+        let mut done = f[6].clone();
+        done["item"]["status"] = json!("completed");
+        let mut first = f[3]["item"].clone();
+        first["status"] = json!("completed");
+        for status in [
+            json!("in_progress"),
+            json!("failed"),
+            json!("incomplete"),
+            Value::Null,
+            json!("nonsense"),
+            json!(false),
+        ] {
+            for mut retry in [done["item"].clone(), json!({"call_id":"c2"})] {
+                retry["status"] = status.clone();
+                let reject = |end| {
+                    assert_rejected_before_delivery(&[f[1].clone(), done.clone(), end]);
+                };
+                let mut cap = incomplete_event(Some("max_output_tokens"));
+                cap["response"]["output"] = json!([retry]);
+                reject(cap.clone());
+                cap["type"] = json!("response.completed");
+                reject(cap);
+                // Even confirming c1 first must not leak staged calls from a bad batch.
+                for batch in [json!([first, retry]), json!([retry, first])] {
+                    for end in terminal_batches(batch) {
+                        reject(end);
+                    }
+                }
+                assert_rejected_before_delivery(&[
+                    f[1].clone(),
+                    done.clone(),
+                    json!({"type":"response.output_item.done","item":retry}),
+                    json!({"type":"response.completed","response":{"output":[first]}}),
+                ]);
+            }
+        }
+    }
+
+    #[test]
+    fn buffered_completed_call_cannot_be_reannounced_as_in_progress() {
+        let mut f = two_tool_calls();
+        f[6]["item"]["status"] = json!("completed");
+        let mut retry = f[4].clone();
+        retry["item"]["status"] = json!("in_progress");
+        assert_rejected_before_delivery(&[
+            f[1].clone(),
+            f[4].clone(),
+            f[6].clone(),
+            retry,
+            incomplete_event(Some("max_output_tokens")),
+        ]);
+    }
+
+    #[test]
+    fn buffered_completed_call_rejects_a_changed_snapshot_even_without_status() {
+        let mut f = two_tool_calls();
+        f[6]["item"]["status"] = json!("completed");
+        for end in terminal_batches(json!([{"id":"fc_2","arguments":"{}"}])) {
+            assert_rejected_before_delivery(&[f[1].clone(), f[6].clone(), end]);
+        }
+    }
+
+    #[test]
+    fn buffered_completed_call_survives_omission_but_not_conflicting_ids() {
+        let f = two_tool_calls();
+        let mut done = f[6].clone();
+        done["item"]["status"] = json!("completed");
+        for item in [json!({"id":"fc_2"}), done["item"].clone()] {
+            let mut cap = incomplete_event(Some("max_output_tokens"));
+            cap["response"]["output"] = json!([item]);
+            let (c, events) = run_with(
+                ResponsesSseConverter::new().with_client_delivery(true, None),
+                &[f[1].clone(), done.clone(), cap.clone()],
+            );
+            assert_eq!(streamed_tool_calls(&events), [("c2".into(), "Read".into())]);
+            assert_eq!(partial_json(&events, 0), f[5]["delta"]);
+            let message = c.into_message_json().unwrap();
+            assert_eq!(message["stop_reason"], "max_tokens");
+            assert_eq!(
+                aggregate_tool_calls(&message),
+                [("c2".into(), json!({"path":"/a"}))]
+            );
+
+            cap["response"]["output"][0]["call_id"] = json!("c1");
+            assert_rejected_before_delivery(&[f[1].clone(), done.clone(), cap]);
+        }
+    }
+
+    #[test]
     fn completion_capped_snapshots_preserve_text_and_only_completed_calls() {
         let text = json!({"type":"message","id":"m","status":"incomplete",
             "content":[{"type":"output_text","text":"partial answer"}]});
@@ -2773,7 +2934,7 @@ mod tests {
             ]);
             assert_eq!(streamed_text(&events), "partial answer");
             assert_eq!(partial_json(&events, 1), read["arguments"]);
-            assert!(serde_json::from_str::<Value>(&partial_json(&events, 2)).is_err());
+            assert_eq!(streamed_tool_calls(&events), [("ok".into(), "Read".into())]);
             let message = converter.into_message_json().unwrap();
             assert_eq!(message["stop_reason"], "max_tokens");
             assert_eq!(message["content"][0]["text"], "partial answer");
@@ -3191,15 +3352,8 @@ mod tests {
                 .with_client_delivery(true, Some(scope()));
             let mut frames = text_only_turn();
             c.on_event(&event(&frames[0]));
-            let start = String::from_utf8(c.on_event(&event(&frames[1]))).unwrap();
-            let mut text = serde_json::from_str::<Value>(
-                start
-                    .lines()
-                    .find_map(|l| l.strip_prefix("data: "))
-                    .unwrap(),
-            )
-            .unwrap()["content_block"]
-                .clone();
+            let start = parse_events(c.on_event(&event(&frames[1])));
+            let mut text = find(&start, "content_block_start")["content_block"].clone();
             let first = String::from_utf8(c.on_event(&event(&frames[2]))).unwrap();
             assert!(first.contains("hello"), "must not wait for item.done");
             text["text"] = json!("hello");
@@ -3287,7 +3441,8 @@ mod tests {
             ResponsesSseConverter::new().with_client_delivery(true, None),
             frames,
         );
-        assert!(streamed_tool_calls(&events).is_empty(), "{frames:?}");
+        assert_eq!(streamed_tool_calls(&events), [], "{frames:?}");
+        assert!(!types(&events).contains(&"message_stop"), "{frames:?}");
         assert_eq!(types(&events).last(), Some(&"error"), "{frames:?}");
         assert!(c.into_message_json().is_none());
     }
@@ -3443,6 +3598,425 @@ mod tests {
                 [("c1".into(), json!({"n":1})), ("c2".into(), json!({"n":2}))]
             );
         }
+    }
+
+    #[test]
+    fn sparse_text_id_close_can_confirm_its_own_bytes_but_not_an_unrelated_prefix() {
+        let empty = json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","phase":"commentary"}});
+        let delta = json!({"type":"response.output_text.delta","item_id":"x","delta":"fi"});
+        let close = json!({"type":"response.output_item.done","item":{"type":"message","id":"x","phase":"final_answer"}});
+        for end in [
+            incomplete_event(Some("max_output_tokens")),
+            json!({"type":"response.completed"}),
+        ] {
+            let (c, events) = run_with(
+                ResponsesSseConverter::new().with_phase_replay(Some(ResponsesFlavor::Grok)),
+                &[empty.clone(), delta.clone(), close.clone(), end.clone()],
+            );
+            assert_eq!(c.error_message(), None);
+            assert_eq!(streamed_text(&events), "fi");
+            let m = c.into_message_json().unwrap();
+            assert_eq!(m["content"][0]["llmux_phase"], "grok:commentary");
+            assert_eq!(m["content"][1]["llmux_phase"], "grok:final_answer");
+            assert_eq!(m["content"][1]["text"], "fi");
+            assert_rejected_before_delivery(&[empty.clone(), delta.clone(), end.clone()]);
+            let other =
+                json!({"type":"response.output_text.delta","output_index":0,"delta":"other"});
+            assert_rejected_before_delivery(&[other, delta.clone(), close.clone(), end]);
+        }
+    }
+
+    #[test]
+    fn sparse_text_compact_or_absent_output_needs_one_corroborating_snapshot() {
+        let x =
+            json!({"type":"message","id":"x","content":[{"type":"output_text","text":"first"}]});
+        let y = json!({"type":"message","id":"y","content":x["content"]});
+        let start = json!({"type":"response.output_text.delta","item_id":"x","delta":"fi"});
+        let other = json!({"type":"response.output_text.delta","item_id":"y","delta":"fi"});
+        let suffix = json!({"type":"response.output_text.delta","output_index":4,"delta":"rs"});
+        let bad = json!({"type":"response.output_text.delta","output_index":4,"delta":"zz"});
+        let finish = json!({"type":"response.output_text.done","output_index":4,"text":"first"});
+        for end in terminal_batches(json!([x])) {
+            let (c, events) = run(&[start.clone(), suffix.clone(), end.clone()]);
+            assert_eq!(c.error_message(), None);
+            assert_eq!(streamed_text(&events), "first");
+            assert_eq!(
+                c.into_message_json().unwrap()["content"],
+                json!([{"type":"text","text":"first"}])
+            );
+            assert_rejected_before_delivery(&[start.clone(), bad.clone(), end]);
+        }
+        for end in terminal_batches(json!([x, y])) {
+            assert_rejected_before_delivery(&[
+                start.clone(),
+                other.clone(),
+                suffix.clone(),
+                end.clone(),
+            ]);
+            let (c, events) = run(&[start.clone(), other.clone(), end]);
+            assert_eq!(streamed_text(&events), "firstfirst");
+            assert_eq!(
+                c.into_message_json().unwrap()["content"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+        let no_output = json!({"type":"response.completed"});
+        let (c, events) = run(&[start.clone(), suffix.clone(), finish, no_output.clone()]);
+        assert_eq!(streamed_text(&events), "first");
+        assert_eq!(
+            c.into_message_json().unwrap()["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_rejected_before_delivery(&[start, suffix, no_output]);
+    }
+
+    #[test]
+    fn sparse_text_waits_for_a_real_bridge_even_after_a_part_snapshot() {
+        let start =
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message"}});
+        let delta = json!({"type":"response.output_text.delta","item_id":"x","delta":"fi"});
+        let msg =
+            json!({"type":"message","id":"x","content":[{"type":"output_text","text":"first"}]});
+        let finish = json!({"type":"response.output_item.done","output_index":0,"item":msg});
+        for mid in [
+            json!({"type":"response.output_text.done","item_id":"x","text":"first"}),
+            json!({"type":"response.content_part.done","item_id":"x","part":msg["content"][0]}),
+            json!({"type":"response.output_item.done","item":{"type":"message","id":"x"}}),
+        ] {
+            let prefix = [start.clone(), delta.clone(), mid.clone()];
+            for end in terminal_batches(json!([msg])) {
+                let mut frames = prefix.to_vec();
+                frames.extend([finish.clone(), end]);
+                let (c, events) = run(&frames);
+                assert_eq!(c.error_message(), None, "{mid:?}");
+                assert_eq!(streamed_text(&events), "first");
+                assert_eq!(
+                    c.into_message_json().unwrap()["content"],
+                    json!([{"type":"text","text":"first"}])
+                );
+            }
+            let mut invalid = prefix.to_vec();
+            invalid.extend([
+                delta.clone(),
+                finish.clone(),
+                json!({"type":"response.completed"}),
+            ]);
+            assert_rejected_before_delivery(&invalid);
+        }
+    }
+
+    #[test]
+    fn sparse_tool_cap_preserves_text_without_guessing_an_unlinked_prefix() {
+        let mut f = two_tool_calls();
+        f[1].as_object_mut().unwrap().remove("output_index");
+        let separate =
+            json!({"type":"response.function_call_arguments.delta","output_index":4,"delta":"{"});
+        let text = json!({"type":"message","id":"reply","content":[{"type":"output_text","text":"partial"}]});
+        for terminal_only in [true, false] {
+            let mut cap = incomplete_event(Some("max_output_tokens"));
+            let mut frames = vec![f[1].clone(), separate.clone()];
+            if terminal_only {
+                cap["response"]["output"] = json!([text]);
+            } else {
+                frames.push(json!({"type":"response.output_text.delta","item_id":"reply","delta":"partial"}));
+            }
+            frames.push(cap.clone());
+            let (c, events) = run_with(
+                ResponsesSseConverter::new().with_client_delivery(true, None),
+                &frames,
+            );
+            assert_eq!(c.error_message(), None);
+            assert_eq!(streamed_text(&events), "partial");
+            assert!(streamed_tool_calls(&events).is_empty());
+            let m = c.into_message_json().unwrap();
+            assert_eq!(m["stop_reason"], "max_tokens");
+            assert_eq!(m["content"], json!([{"type":"text","text":"partial"}]));
+            *frames.last_mut().unwrap() = f[7].clone();
+            assert_rejected_before_delivery(&frames);
+            cap["response"]["output"] = json!([{"output_index":4,"type":"message","id":"other"}]);
+            *frames.last_mut().unwrap() = cap;
+            assert_rejected_before_delivery(&frames);
+        }
+    }
+
+    #[test]
+    fn sparse_tool_item_close_ends_delta_routing_before_final_arguments() {
+        let f = two_tool_calls();
+        for status in [Some("completed"), None] {
+            let mut close = json!({"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1"}});
+            if let Some(s) = status {
+                close["item"]["status"] = json!(s);
+            }
+            let loose =
+                json!({"type":"response.function_call_arguments.delta","delta":f[5]["delta"]});
+            let end = json!({"type":"response.completed","response":{"output":[f[3]["item"],f[6]["item"]]}});
+            let (c, events) = run_with(
+                ResponsesSseConverter::new().with_client_delivery(true, None),
+                &[
+                    f[1].clone(),
+                    close.clone(),
+                    f[4].clone(),
+                    loose.clone(),
+                    end.clone(),
+                ],
+            );
+            assert_eq!(c.error_message(), None);
+            assert_eq!(partial_json(&events, 0), f[2]["delta"]);
+            assert_eq!(partial_json(&events, 1), f[5]["delta"]);
+            assert_eq!(
+                aggregate_tool_calls(&c.into_message_json().unwrap()).len(),
+                2
+            );
+            assert_rejected_before_delivery(&[
+                f[1].clone(),
+                close.clone(),
+                f[2].clone(),
+                end.clone(),
+            ]);
+            assert_rejected_before_delivery(&[f[1].clone(), f[4].clone(), loose, end]);
+        }
+    }
+
+    #[test]
+    fn sparse_text_does_not_claim_an_independent_empty_message() {
+        let x =
+            json!({"type":"message","id":"x","content":[{"type":"output_text","text":"first"}]});
+        let y =
+            json!({"type":"message","id":"y","content":[{"type":"output_text","text":"second"}]});
+        let x0 = json!({"type":"response.output_item.done","output_index":0,"item":x});
+        let y1 = json!({"type":"response.output_item.done","output_index":1,"item":y});
+        let zero =
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message"}});
+        for frames in [
+            vec![
+                zero.clone(),
+                json!({"type":"response.output_text.delta","item_id":"y","delta":"se"}),
+                y1.clone(),
+                x0.clone(),
+            ],
+            vec![
+                json!({"type":"response.output_item.added","item":{"type":"message","id":"x"}}),
+                json!({"type":"response.output_text.delta","output_index":1,"delta":"se"}),
+                y1.clone(),
+                x0.clone(),
+            ],
+            vec![
+                zero.clone(),
+                json!({"type":"response.output_item.added","output_index":1,"item":{"type":"message"}}),
+                json!({"type":"response.output_text.delta","item_id":"x","delta":"fi"}),
+                x0.clone(),
+                y1.clone(),
+            ],
+        ] {
+            for end in terminal_batches(json!([x, y])) {
+                let mut turn = frames.clone();
+                turn.push(end);
+                let (c, events) = run_with(
+                    ResponsesSseConverter::new().with_client_delivery(true, None),
+                    &turn,
+                );
+                assert_eq!(c.error_message(), None, "{turn:?}");
+                assert_eq!(streamed_text(&events), "firstsecond", "{turn:?}");
+                assert_eq!(
+                    c.into_message_json().unwrap()["content"],
+                    json!([{"type":"text","text":"first"},{"type":"text","text":"second"}])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_text_replays_both_addresses_in_arrival_order() {
+        let x =
+            json!({"type":"message","id":"x","content":[{"type":"output_text","text":"first"}]});
+        let prefix = json!({"type":"response.output_text.delta","output_index":0,"delta":"f"});
+        let more = json!({"type":"response.output_text.delta","item_id":"x","delta":"i"});
+        for frames in [
+            vec![
+                json!({"type":"response.output_text.delta","delta":"f"}),
+                more.clone(),
+                json!({"type":"response.output_item.done","item":x}),
+            ],
+            vec![
+                prefix.clone(),
+                more.clone(),
+                json!({"type":"response.output_text.delta","output_index":0,"delta":"r"}),
+                json!({"type":"response.output_text.delta","item_id":"x","delta":"s"}),
+                json!({"type":"response.output_item.done","output_index":0,"item":x}),
+            ],
+            vec![
+                prefix.clone(),
+                more.clone(),
+                json!({"type":"response.output_text.delta","item_id":"x","output_index":0,"delta":"r"}),
+            ],
+        ] {
+            for end in terminal_batches(json!([x])) {
+                let mut turn = frames.clone();
+                turn.push(end);
+                let (c, events) = run(&turn);
+                assert_eq!(c.error_message(), None, "{turn:?}");
+                assert_eq!(streamed_text(&events), "first");
+                assert_eq!(
+                    c.into_message_json().unwrap()["content"],
+                    json!([{"type":"text","text":"first"}])
+                );
+            }
+        }
+        let call = json!({"type":"response.output_item.done","item":{"type":"function_call","id":"x","call_id":"call","name":"Read","arguments":"{}","status":"completed"}});
+        assert_rejected_before_delivery(&[prefix.clone(), more.clone(), call]);
+        let bad = json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"x","content":[{"type":"output_text","text":"foo"}]}});
+        assert_rejected_before_delivery(&[prefix, more, bad]);
+    }
+
+    #[test]
+    fn sparse_text_close_can_still_receive_the_first_snapshot_but_not_more_deltas() {
+        let mut f = text_only_turn();
+        f[2]["delta"] = json!("한");
+        let final_item =
+            json!({"type":"message","id":"msg_1","content":[{"type":"output_text","text":"한글"}]});
+        for end in terminal_batches(json!([final_item])) {
+            f[4] = end;
+            let (c, events) = run_with(
+                ResponsesSseConverter::new().with_client_delivery(true, None),
+                &f,
+            );
+            assert_eq!(c.error_message(), None);
+            assert_eq!(streamed_text(&events), "한글");
+            assert_eq!(
+                types(&events)
+                    .iter()
+                    .filter(|&&ty| ty == "content_block_start")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                c.into_message_json().unwrap()["content"],
+                json!([{"type":"text","text":"한글"}])
+            );
+            let mut illegal = f.clone();
+            illegal.insert(
+                4,
+                json!({"type":"response.output_text.delta","item_id":"msg_1","delta":"글"}),
+            );
+            assert_rejected_before_delivery(&illegal);
+            let mut frozen = f.clone();
+            frozen[3]["item"]["content"] = json!([{"type":"output_text","text":"한"}]);
+            assert_rejected_before_delivery(&frozen);
+        }
+    }
+
+    #[test]
+    fn sparse_text_addresses_join_one_open_message_not_a_different_explicit_id() {
+        let final_item =
+            json!({"type":"message","id":"m","content":[{"type":"output_text","text":"hello"}]});
+        let delta = json!({"type":"response.output_text.delta","delta":"hel"});
+        let done = json!({"type":"response.output_item.done","output_index":4,"item":final_item});
+        for prefix in [
+            vec![
+                delta.clone(),
+                json!({"type":"response.output_text.done","item_id":"m","text":"hello"}),
+            ],
+            vec![delta.clone(), done.clone()],
+            vec![
+                json!({"type":"response.output_item.added","output_index":4,"item":{"type":"message"}}),
+                json!({"type":"response.output_text.delta","item_id":"m","delta":"hel"}),
+                done.clone(),
+            ],
+            vec![
+                json!({"type":"response.output_item.added","item":{"id":"m","type":"message"}}),
+                json!({"type":"response.output_text.delta","output_index":4,"delta":"hel"}),
+                done.clone(),
+            ],
+        ] {
+            for end in terminal_batches(json!([final_item])) {
+                let mut frames = prefix.clone();
+                frames.push(end);
+                let (c, events) = run(&frames);
+                assert_eq!(c.error_message(), None, "{frames:?}");
+                assert_eq!(streamed_text(&events), "hello");
+                assert_eq!(
+                    c.into_message_json().unwrap()["content"],
+                    json!([{"type":"text","text":"hello"}])
+                );
+            }
+        }
+        let (c, events) = run(&[
+            json!({"type":"response.output_text.delta","item_id":"other","delta":"hel"}),
+            done,
+            json!({"type":"response.completed"}),
+        ]);
+        assert_eq!(streamed_text(&events), "helhello");
+        assert_eq!(
+            c.into_message_json().unwrap()["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn sparse_text_survives_reasoning_and_a_retried_anonymous_close() {
+        let delta = json!({"type":"response.output_text.delta","delta":"he"});
+        let last = json!({"type":"response.output_text.delta","delta":"llo"});
+        let message = json!({"type":"message","content":[{"type":"output_text","text":"hello"}]});
+        let done = json!({"type":"response.output_item.done","item":message});
+        let reasoning =
+            json!({"type":"response.reasoning_summary_text.delta","item_id":"r","delta":"why"});
+        let (c, events) = run(&[
+            delta,
+            reasoning,
+            last,
+            json!({"type":"response.completed","response":{"output":[message]}}),
+        ]);
+        assert_eq!(streamed_text(&events), "hello");
+        let body = c.into_message_json().unwrap();
+        assert_eq!(body["content"][0]["text"], "hello");
+        assert_eq!(body["content"][1]["thinking"], "why");
+        let added = json!({"type":"response.output_item.added","item":{"type":"message"}});
+        let (c, events) = run(&[
+            added.clone(),
+            done.clone(),
+            done.clone(),
+            added,
+            done,
+            json!({"type":"response.completed"}),
+        ]);
+        assert_eq!(streamed_text(&events), "hellohello");
+        assert_eq!(
+            c.into_message_json().unwrap()["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn sparse_text_cap_discards_uncorroborated_partial_arguments_but_not_text() {
+        let mut f = two_tool_calls();
+        f[1]["item"]["name"] = json!("Read");
+        let mut cap = incomplete_event(Some("max_output_tokens"));
+        let text =
+            json!({"type":"message","id":"m","content":[{"type":"output_text","text":"partial"}]});
+        cap["response"]["output"] = json!([text,{"type":"function_call","name":"Read","call_id":"c2","status":"incomplete","arguments":"{"}]);
+        let (c, events) = run_with(
+            ResponsesSseConverter::new().with_client_delivery(true, None),
+            &[f[1].clone(), f[4].clone(), cap.clone()],
+        );
+        assert_eq!(streamed_text(&events), "partial");
+        assert!(streamed_tool_calls(&events).is_empty());
+        let body = c.into_message_json().unwrap();
+        assert_eq!(body["stop_reason"], "max_tokens");
+        assert!(aggregate_tool_calls(&body).is_empty());
+        cap["response"]["output"][1]["id"] = json!("fc_1");
+        assert_rejected_before_delivery(&[f[1].clone(), f[4].clone(), cap]);
     }
 
     #[test]
@@ -3690,6 +4264,57 @@ mod tests {
             c.into_message_json().unwrap()["content"],
             json!([{"type":"text","text":"one"},{"type":"text","text":"two"}])
         );
+    }
+
+    #[test]
+    fn confirmed_tool_closes_on_the_validated_argument_bridge_before_text() {
+        let mut f = two_tool_calls();
+        f[4].as_object_mut().unwrap().remove("output_index");
+        let args = json!({"type":"response.function_call_arguments.done",
+            "output_index":1,"arguments":f[5]["delta"]});
+        let mut bridge = args.clone();
+        bridge["item_id"] = json!("fc_2");
+        let mut frames = [
+            f[4].clone(),
+            args,
+            json!({"type":"response.output_item.done","item":{"id":"fc_2","status":"completed"}}),
+            bridge,
+            json!({"type":"response.output_text.delta","item_id":"m","delta":"after"}),
+            f[7].clone(),
+        ];
+        let mut repeat = frames[0].clone();
+        repeat["output_index"] = json!(1);
+        for link in [&frames[3], &repeat] {
+            let mut c = ResponsesSseConverter::new().with_client_delivery(true, None);
+            for frame in &frames[..3] {
+                let bytes = String::from_utf8(c.on_event(&event(frame))).unwrap();
+                assert!(!bytes.contains("content_block_start"));
+            }
+            let early = String::from_utf8(c.on_event(&event(link))).unwrap();
+            assert!(
+                early.contains("tool_use") && early.contains("content_block_stop"),
+                "{link}: {early:?}"
+            );
+            let (c, rest) = run_with(c, &frames[4..]);
+            assert!(streamed_tool_calls(&rest).is_empty());
+            assert_eq!(streamed_text(&rest), "after");
+            assert_eq!(
+                aggregate_tool_calls(&c.into_message_json().unwrap()),
+                [("c2".into(), json!({"path":"/a"}))]
+            );
+        }
+        // A retry before the bridge must respect the queued close as well.
+        let mut pending = frames.to_vec();
+        let mut retry = frames[0].clone();
+        retry["item"]["status"] = json!("in_progress");
+        pending.insert(3, retry);
+        assert_rejected_before_delivery(&pending);
+
+        frames[3]["arguments"] = json!("{}");
+        assert_rejected_before_delivery(&frames);
+        repeat["item"]["status"] = json!("failed");
+        frames[3] = repeat;
+        assert_rejected_before_delivery(&frames);
     }
 
     #[test]
@@ -4277,9 +4902,14 @@ mod tests {
     #[test]
     fn anthropic_block_indexes_stay_dense_and_each_block_closes_once() {
         let (_, events) = run(&interleaved_stream());
+        assert_closed_blocks(&events);
+    }
+
+    fn assert_closed_blocks(events: &[(String, Value)]) {
+        assert_eq!(types(events).last(), Some(&"message_stop"));
         let mut open: Vec<u64> = Vec::new();
         let mut expected_next = 0u64;
-        for (kind, value) in &events {
+        for (kind, value) in events {
             match kind.as_str() {
                 "content_block_start" => {
                     let index = value["index"].as_u64().expect("index");

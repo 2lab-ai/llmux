@@ -228,9 +228,12 @@ rather than to run anything.
 without `status` is provisional. A successful turn can confirm it. A cap, even
 one without `response.output`, keeps only explicitly completed calls. An item
 with `status: completed` and valid arguments can finish before the terminal.
-A later contradiction is an error: a delivered stop cannot be taken back.
-A missing `type` cannot bypass the cap rule. Item and call identifiers must
-agree. Unaddressed argument data cannot choose between parallel calls.
+An omitted status can preserve Done. An explicit status other than `completed`
+(including null) contradicts Done, even on a retry or cap. Validate repeated
+arguments too. Fail before releasing buffered calls; previously delivered
+stops cannot be taken back. A missing `type` cannot bypass the cap rule.
+Item and call identifiers must agree. Unaddressed argument data cannot choose
+between parallel calls.
 
 **Claude Code:** `translate_converter` enables confirmed-only delivery for
 Messages requests from `claude-cli/`, including rerouted helpers. Hold the
@@ -381,6 +384,8 @@ start_wire(text)                  → known phase, or a new scoped reference per
 close_wire(text)                  → record the exact byte range sent under that reference
 validated terminal                → remember each segment's scoped fingerprint and phase
 text/thinking delta               → accumulate; open the wire for it only if free
+address bridge                    → replay queued arguments, closes and retries in order;
+                                    validate this event, then flush_pending()
 function_call_arguments.delta     → accumulate; pump if that tool holds the wire
 content_part.done(part_key)       → mark THAT part done; if it holds the wire:
   (+ reasoning_summary_part.done)   pump, close, release → flush_pending(), so a
@@ -410,9 +415,19 @@ wires-and-closes a block, which permanently removes it from the pending set.
 
 Tool blocks hold the wire rather than yielding to interleaved text because a tool
 block **cannot be split**: two Anthropic `tool_use` blocks for one upstream call would
-be two half-written calls. A text block splits harmlessly — clients concatenate text
-blocks — and the AGGREGATE merges by key, so the text stays whole and in item order
-there regardless of how the wire sliced it.
+be two half-written calls. Some clients display only the last text block. After
+an ID-only close, keep the text block available for its first snapshot unless
+another item needs the wire. An interleaved message can still span several wire
+blocks. The aggregate joins them by item and part, in original item order.
+
+Text and reasoning use separate legacy cursors. For a message addressed first
+by index and later by ID, retain the unresolved writes in receipt order. A
+linking event can release them immediately. At terminal, accept a missing
+alias only if exactly one candidate's accumulated prefix and deltas fit the
+full text. With no output array, an explicitly named and closed message can
+stand alone beside an empty announcement without borrowing its phase. Never
+use this fallback for arguments. Consecutive identical anonymous closes are
+retries; a new announcement starts another message.
 
 **Upstream text is relayed verbatim.** Deltas are appended byte-for-byte; there is no
 regex, no scrub, no filter. Literal XML, `<…>`-looking text, or anything else
@@ -430,8 +445,12 @@ that gap; replay them through the same prefix and completion checks when the
 aliases link. Resolve legacy unaddressed deltas at their place in this queue:
 apply earlier closes first, excluding calls announced after the delta. A retry
 snapshot still checks every possible owner. Repeated announcements must match
-the original prefix. A missing, contradictory or
-ambiguous link is a protocol error, not permission to use the wire holder.
+the original prefix. A tool that has closed without arguments can receive
+its final snapshot, but not the next call's incremental input. On a cap an
+unlinked queue may be discarded if it can affect only unfinished calls and
+contains no explicit completion or conflicting status. A missing link on
+success, ambiguity or a contradiction is a protocol error, not permission
+to use the wire holder.
 
 The terminal batch must account for every streamed slot, including hidden
 items, before an offset can supply an index. A single anonymous tool entry
