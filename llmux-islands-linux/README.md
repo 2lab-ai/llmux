@@ -1,147 +1,157 @@
 # llmux Islands for Linux
 
-Activity receipts distinguish incoming OpenAI requests with dark gray backgrounds,
-including Claude models served through the SDK; see [endpoint activity](../docs/codex-frontend/activity.md).
-Node.js/npm are required only on a daemon serving Claude-through-Codex, not by the
-native Islands UI itself.
+**Preview** brings the macOS workspace layout to Linux with a native Qt Quick panel.
+Linux stable v0.2.28 keeps the earlier layout. Both use the same daemon API.
+See [Islands](../docs/llmux-islands.md) for account setup and usage controls.
+The shared [Rust core](../llmux-islands-core/) projects usage, privacy settings,
+actions and receipts. Dark gray activity rows identify [OpenAI requests](../docs/codex-frontend/activity.md),
+including those served by Claude.
 
-Native Qt 6/QML/Kirigami shell for Arch Linux and KDE Plasma. It uses the
-same Rust semantic state, reducer, daemon protocol, privacy rules, and receipt
-projection as the cross-platform `llmux-islands-core`; QML only renders state
-and dispatches semantic actions.
+## Install with Homebrew
 
-The live application starts as a compact closed island on Plasma Wayland and
-tray-only on other supported desktops, fetches the real daemon dashboard, and
-never hydrates production state from its checked-in test fixture.
+The cask selects a prebuilt `llmux-islands-linux` for x86_64 or arm64.
+You need glibc 2.39+, Qt 6.8+, Kirigami 6, LayerShellQt 6 and the Qt modules
+below. Install these through your distribution first.
+
+**Arch Linux and CachyOS**
+
+```sh
+sudo pacman -S --needed gtk3 kirigami layer-shell-qt libcanberra libnotify \
+  qqc2-desktop-style qt6-base qt6-declarative qt6-svg qt6-wayland
+```
+
+**Debian 13**
+
+```sh
+sudo apt install liblayershellqtinterface6 layer-shell-qt qt6-wayland \
+  qt6-qpa-plugins qt6-svg-plugins qml6-module-org-kde-kirigami \
+  qml6-module-org-kde-desktop qml6-module-qt-labs-platform \
+  qml6-module-qtqml-workerscript
+```
+
+Choose one channel. Naming both packages grants [Homebrew trust](https://docs.brew.sh/Tap-Trust#installing-from-a-tap)
+to the matching CLI and cask.
+
+**Stable**
+
+```sh
+brew install 2lab-ai/tap/llmux 2lab-ai/tap/llmux-islands
+```
+
+**Rolling preview**
+
+```sh
+brew install 2lab-ai/tap/llmux-preview 2lab-ai/tap/llmux-islands-preview
+```
+
+Open **llmux Islands (Homebrew)** or **llmux Islands (Homebrew Preview)** in
+the application menu, or run `llmux-islands-linux`.
+The cask links the matching CLI beside the app for local daemon startup and
+authentication. Run `llmux update` to update both on the active channel.
+[Switch channels](../docs/llmux-islands.md#install) with `llmux channel preview`
+or `llmux channel stable`. Reopen Islands after an upgrade or switch.
+
+## Desktop behavior
+
+On Plasma Wayland, LayerShellQt anchors the island to the chosen screen’s top
+edge with on-demand focus. X11 uses a frameless, always-on-top window centered
+at the top. Other Wayland desktops control placement of a regular window.
+Outside Plasma Wayland, use the tray to reopen a closed panel. If no tray is
+available the window stays accessible. The tray also offers Refresh and Quit.
+With a tray available, the startup panel closes after one second unless you interact.
+Normal launch reads live daemon data. Only the explicit snapshot mode loads a fixture.
+
+In **preview**, click the closed label or hover for 300 ms. Leaving a hover-opened
+panel starts a 500 ms grace period. Move back to cancel or click inside to pin.
+Click the top center or press Esc to close. While editing, the first Esc leaves
+the field. The next opening starts on Usage. To reduce motion, disable desktop
+animations in KDE or launch with `LLMUX_ISLANDS_REDUCE_MOTION=1 llmux-islands-linux`.
+
+- **Usage** (`Ctrl+1`) shows account tiles and live reset times. Select the account
+  count for details. Right-click a tile or use **⋯** to pause, assign a pool or
+  remove an account. Removal requires confirmation.
+- **Start coding** on Usage needs a local connection, Claude Code or Codex and
+  a [supported terminal](../docs/llmux-islands.md#first-launch). Select a folder
+  and choose **Open in Terminal** or **Copy command**. The launcher passes the
+  directory and arguments separately. It keeps the folder in memory across page
+  switches until quit. On Plasma Wayland the panel folds while you pick a folder.
+- **Statistics** (`Ctrl+2`) opens Overview. Expand rows for activity and operation
+  details, or choose Models, Clients or Health. Arrow keys move between focused tabs.
+- **☰** (`Ctrl+,`) opens the menu. Choose a page, screen or notification sound.
+  Toggle email masking, Fable weekly or token expiry. Expand **llmux connection**
+  to edit the endpoint, **Events** to manage entries, or **Advanced** for
+  diagnostics, version information and notification testing. **×** returns to the previous page.
+
+Usage and Statistics allow 600 logical pixels of content width. The menu
+allows 480. Statistics keeps its height between tabs. The menu expands for
+connection, event and diagnostic details. Long lists scroll inside the panel.
+
+Plasma’s StatusNotifierItem integration provides the [Qt tray](https://doc.qt.io/qt-6/qml-qt-labs-platform-systemtrayicon.html).
+Its tooltip and menu show provider counts and connection health. Notifications
+can reopen the island. Optional freedesktop sounds use `canberra-gtk-play`.
+**Launch at Login** manages an XDG autostart entry and verifies the result.
+
+## Connection and privacy
+
+Local control uses the sibling CLI’s private, port-bound handoff. A remote
+endpoint needs HTTPS and an admin key. Under **llmux connection**, choose
+whether to keep, replace or clear the stored key. A cleared remote key leaves
+the connection unauthenticated until you supply another. Only HTTP loopback
+endpoints can start a local sibling daemon, after a probe of `/llmux/status`.
+
+The app stores settings in `$XDG_CONFIG_HOME/llmux/islands.json` (default
+`~/.config/llmux/islands.json`, mode `0600`, parent `0700`). Qt stores the
+**Show token expiry** preference separately. QML clears newly entered keys
+after dispatch and never receives a stored key. The desktop app needs no
+Node.js or npm. See the [daemon prerequisites](../docs/codex-frontend/README.md)
+for Claude through Codex.
 
 ## Build and run on Arch Linux
 
-From the repository root:
+From the repository root, build the matching CLI next to the desktop binary.
 
 ```sh
 sudo pacman -S --needed base-devel cargo clang gtk3 kirigami layer-shell-qt \
   libcanberra libnotify qqc2-desktop-style qt6-base qt6-declarative qt6-svg \
   qt6-tools qt6-wayland rust
-cd llmux-islands-linux
-QMAKE=/usr/bin/qmake6 cargo run --locked
+cargo build --locked --target-dir llmux-islands-linux/target
+QMAKE=/usr/bin/qmake6 cargo run --locked --manifest-path llmux-islands-linux/Cargo.toml \
+  --target-dir llmux-islands-linux/target
 ```
 
-The application uses `$XDG_CONFIG_HOME/llmux/islands.json` (or
-`$HOME/.config/llmux/islands.json`) with directory mode `0700` and file mode
-`0600`. Loopback HTTP is allowed. Remote endpoints require HTTPS and an API
-key for requests. The connection editor exposes explicit keep, replace, and
-clear semantics; clearing a remote key persists an honestly unauthenticated
-configuration until a replacement is set. A stored credential is never
-projected back into QML or semantic state; newly entered secret fields are
-cleared immediately after dispatch.
+[PKGBUILD](packaging/arch/PKGBUILD) installs the binary, desktop entry, icon,
+AppStream metadata and license. Pacman-owned installs show an update command
+for your package manager.
 
-The clean Arch build used by CI must use the repository root as its Docker
-context because the Linux crate depends on the sibling core and daemon crates:
+For a clean Arch build, use the repository root as the Docker context so
+the build can read the daemon, bridge assets and sibling core.
 
 ```sh
-docker build --platform linux/amd64 \
-  -f llmux-islands-linux/packaging/arch/Dockerfile \
+docker build --platform linux/amd64 -f llmux-islands-linux/packaging/arch/Dockerfile \
   -t llmux-islands-linux-port .
 ```
 
-The bounded offscreen startup receipt is:
-
-```sh
-cd llmux-islands-linux
-QMAKE=/usr/bin/qmake6 QT_QPA_PLATFORM=offscreen \
-  QT_QUICK_BACKEND=software QSG_RHI_BACKEND=software \
-  cargo run --locked -- --smoke-test
-```
-
-Generate deterministic fixture-backed PNG receipts without contacting a live
-daemon:
-
-```sh
-cd llmux-islands-linux
-QMAKE=/usr/bin/qmake6 cargo run --locked -- \
-  --snapshot-dir /tmp/llmux-islands-snapshots
-```
-
-This explicit mode forces Qt's offscreen software renderer and writes
-`usage.png`, `statistics.png`, and `menu.png`, plus the closed island at 2x in
-four states (`label-c0x0-p0.png`, `label-c3x2-p0.png`, `label-notch-c0x0-p0.png`,
-`label-notch-c3x2-p0.png`: idle and 3 Claude + 2 Codex sessions, without and
-beside a physical notch), the same states the macOS app renders with
-`LLMUX_ISLANDS_SNAPSHOT_KIND=label`, for side-by-side comparison. Directory creation, fixture
-hydration, capture, and file-save failures return a nonzero process status.
-Normal startup never loads the fixture: it starts empty, briefly opens the
-boot island, and closes it after one second only when a tray is available.
-
-`packaging/arch/PKGBUILD` builds the release binary and installs its desktop
-entry, AppStream metadata, SVG icon, and license. Package-owned installs never
-self-overwrite or invoke `sudo`, `pacman`, or an AUR helper from the app; the
-maintenance receipt instead gives the exact package-manager instruction.
-The clean-container CI runs this PKGBUILD as an unprivileged `makepkg` user,
-installs the resulting package, and smoke-launches the installed binary.
-
-## See it from a Mac (preview container)
-
-In short: `dev/kde-preview.sh` builds and renders this shell inside an Arch Linux
-container, so you can look at it from a Mac (or any Docker host) without a Linux
-machine. The first build takes about 7 minutes on Apple silicon (amd64 under
-Rosetta); after that a change renders in about 35 seconds.
-
-```sh
-llmux-islands-linux/dev/kde-preview.sh snapshot   # fixture PNGs of every surface -> target/kde-preview/
-llmux-islands-linux/dev/kde-preview.sh wayland    # the live shell on a headless Wayland desktop -> target/kde-preview/screen.png
-llmux-islands-linux/dev/kde-preview.sh shell      # a shell in the container
-```
-
-- The image (`dev/Dockerfile.preview`) carries the same Qt 6, Kirigami and
-  LayerShellQt packages as the Arch/CachyOS target, Noto and Inter fonts, a headless
-  wlroots compositor (sway, pixman renderer, no GPU) and `grim`, `wf-recorder`,
-  `ffmpeg`, ImageMagick for captures.
-- The container (`llmux-kde`) mounts this checkout at `/src` and keeps cargo caches in
-  the `llmux-kde-target` and `llmux-kde-cargo` volumes. Moving the checkout recreates
-  the container.
-- `wayland` starts the shell without a daemon, so it shows the offline state; use
-  `snapshot` for populated surfaces.
-- Limits: software rendering differs from a GPU-composited Plasma session in
-  anti-aliasing, and KWin's own effects are absent (the island draws no blur). Text
-  cannot match macOS pixel for pixel: the macOS system font does not ship on Linux.
-
-## KDE platform mapping
-
-- The tray uses `Qt.labs.platform.SystemTrayIcon`, backed by Qt's
-  StatusNotifierItem integration on Plasma. Its menu provides Show/Hide,
-  Refresh, and Quit.
-- Plasma/KDE Wayland sessions identified conservatively from XDG session and
-  desktop capabilities use LayerShellQt as a top overlay with on-demand
-  keyboard focus. Other Wayland sessions use the regular-window fallback;
-  Wayland deliberately avoids unsupported absolute coordinates.
-- X11 uses a frameless, always-on-top tool window positioned at the top center
-  of the selected `QScreen`.
-- Offscreen and unknown platforms use an honest regular-window fallback.
-- Screens come from `QGuiApplication::screens()` and the stored selection is
-  applied to the native window; sound choices map to freedesktop sound-theme
-  events.
-- Notifications use Qt's native tray message API so activation can reopen the
-  semantic island; optional sounds use `canberra-gtk-play`.
-- The portable Qt tray API has no StatusNotifierItem attention-status setter,
-  so provider grouping, total in-flight work, and connection/account health
-  are exposed in its tooltip and menu, with the desktop theme's warning icon
-  used when attention is required.
-- XDG autostart is atomic and idempotent, rejects symlink paths, and is read
-  back before the UI reports success.
-- A sibling `llmux server --port <selected-port> --no-tui` may start only for
-  an HTTP loopback endpoint after `/llmux/status` probing. Remote endpoints
-  never spawn it.
-
-Relevant upstream contracts:
-
-- [Kirigami](https://develop.kde.org/docs/getting-started/kirigami/)
-- [CXX-Qt](https://kdab.github.io/cxx-qt/book/)
-- [LayerShellQt](https://api.kde.org/legacy/plasma/layer-shell-qt/html/dir_f3eec1e9e98e02e34c8efeb863b66c5f.html)
-- [Qt SystemTrayIcon](https://doc.qt.io/qt-6/qml-qt-labs-platform-systemtrayicon.html)
-
 ## Verification
 
-Fast platform-independent gates:
+Check the installed app without contacting a daemon or opening a terminal.
+
+```sh
+app="$(brew --prefix)/bin/llmux-islands-linux"
+QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QSG_RHI_BACKEND=software \
+  "$app" --smoke-test
+"$app" --snapshot-dir /tmp/llmux-islands-snapshots
+```
+
+Smoke mode loads the native shell. Snapshot mode uses synthetic data and disables
+motion. The 11 PNGs cover Usage, Statistics and Menu with and without details,
+a receipt view and four closed labels. The expanded views follow their content
+height. The 2× labels cover idle and busy states, with and without a simulated
+notch. Compare `label-c0x0-p0.png`, `label-c3x2-p0.png` and their `label-notch-`
+variants against the macOS `LLMUX_ISLANDS_SNAPSHOT_KIND=label` captures.
+From source, pass the same arguments to `QMAKE=/usr/bin/qmake6 cargo run --locked --`
+in this directory. Rendering and file errors return a nonzero exit status.
+
+Run the Linux tests from this directory.
 
 ```sh
 cargo fmt --all -- --check
@@ -149,10 +159,22 @@ cargo clippy --no-default-features --all-targets --locked -- -D warnings
 cargo test --no-default-features --locked
 ```
 
-The Arch container additionally compiles the CXX-Qt GUI, validates the desktop
-and AppStream files, lints all four QML surfaces, runs the Linux tests, executes
-the bounded offscreen smoke receipt, builds and installs the real Arch package,
-and verifies that the snapshot CLI writes three distinct 960x760 PNGs and the four
-closed-island PNGs from the statically embedded QML module. CI uploads those
-images and their `SHA256SUMS`
-manifest as `llmux-islands-kde-snapshots`.
+[Debian packaging](../.github/workflows/package-islands-linux.yml) checks the
+extracted application with Fusion and KDE styles on both CPUs. [Arch CI](../.github/workflows/linux-islands.yml)
+also validates desktop and AppStream files, lints QML, runs `makepkg` as an
+unprivileged user, installs and smoke-tests the package, then uploads
+`llmux-islands-kde-snapshots` with checksums.
+
+## See it from a Mac (preview container)
+
+Use [the preview script](dev/kde-preview.sh) on a Docker host from the repository
+root. The Wayland preview runs a virtual compositor without a daemon. Font
+metrics and compositing can differ from a live Plasma desktop.
+The container mounts this checkout at `/src` and keeps its build caches in
+`llmux-kde-target` and `llmux-kde-cargo`. Moving the checkout recreates the container.
+
+```sh
+llmux-islands-linux/dev/kde-preview.sh snapshot
+llmux-islands-linux/dev/kde-preview.sh wayland
+llmux-islands-linux/dev/kde-preview.sh shell
+```

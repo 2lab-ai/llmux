@@ -19,6 +19,7 @@ Item {
     /// 0..1 position in the 3 s colour loop; animated while there is activity.
     property real hueLoopPhase: 0
     property bool active: true
+    property bool framed: true
     property string fontFamily: "Inter"
 
     readonly property int totalCount: claudeCount + codexCount + grokCount + geminiCount
@@ -32,7 +33,7 @@ Item {
         + horizontalPadding * 2
 
     NumberAnimation on hueLoopPhase {
-        running: island.active && island.totalCount > 0
+        running: island.active && !island.offline && island.totalCount > 0
         from: 0; to: 1; duration: 3000; loops: Animation.Infinite
     }
 
@@ -55,6 +56,7 @@ Item {
     }
 
     NotchShape {
+        visible: island.framed
         anchors.fill: parent
         topRadius: 6
         bottomRadius: 14

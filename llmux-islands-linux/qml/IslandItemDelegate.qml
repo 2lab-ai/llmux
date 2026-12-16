@@ -1,41 +1,40 @@
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.Basic as Basic
 
-ItemDelegate {
+Basic.ItemDelegate {
     id: control
 
+    property bool selected: false
     implicitHeight: IslandTheme.controlHeight
     leftPadding: IslandTheme.controlPaddingX
-    rightPadding: IslandTheme.controlPaddingX
+    rightPadding: selected ? 24 : IslandTheme.controlPaddingX
     topPadding: 0
     bottomPadding: 0
     hoverEnabled: true
 
-    contentItem: Label {
+    contentItem: Text {
         text: control.text
-        color: control.highlighted ? IslandTheme.panel : IslandTheme.primaryText
+        textFormat: Text.PlainText
+        color: IslandTheme.primaryText
+        font.family: IslandTheme.fontFamily
         font.pixelSize: 12
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight
     }
 
     background: Rectangle {
-        color: control.highlighted ? IslandTheme.primaryText
-            : control.hovered ? IslandTheme.surfaceHover : "transparent"
-        radius: 0
-        border.color: control.visualFocus
-            ? (control.highlighted ? IslandTheme.panel : IslandTheme.focus)
-            : "transparent"
-        border.width: control.visualFocus ? 2 : 0
-
-        Rectangle {
-            anchors.fill: parent
-            anchors.margins: -3
-            visible: control.visualFocus
-            color: "transparent"
-            border.color: IslandTheme.focus
-            border.width: 2
-            radius: 0
+        color: control.highlighted || control.hovered ? IslandTheme.blue : "transparent"
+        radius: IslandTheme.controlRadius
+        border.color: IslandTheme.focus
+        border.width: control.visualFocus ? 1 : 0
+        IslandIcon {
+            visible: control.selected
+            anchors.right: parent.right
+            anchors.rightMargin: 7
+            anchors.verticalCenter: parent.verticalCenter
+            name: "check"
+            size: 12
+            color: IslandTheme.primaryText
         }
     }
 }

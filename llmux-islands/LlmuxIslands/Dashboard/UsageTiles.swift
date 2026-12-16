@@ -100,6 +100,25 @@ struct UsageAccountTile: Identifiable {
     var pool: String? = nil
     var poolLabel: String? = nil
     var poolUntil: Date? = nil
+    var revision: String? = nil
+    var connection = UUID()
+    var selection: AccountSelection {
+        .init(handle: accountId, label: label, revision: revision, connection: connection)
+    }
+}
+
+private extension View {
+    func confirmRemoval(_ target: Binding<AccountSelection?>, perform: ((AccountSelection) -> Void)?) -> some View {
+        alert("Remove this account?", isPresented: Binding(
+            get: { target.wrappedValue != nil },
+            set: { if !$0 { target.wrappedValue = nil } }
+        ), presenting: target.wrappedValue) { selected in
+            Button("Remove", role: .destructive) { perform?(selected) }
+            Button("Cancel", role: .cancel) {}
+        } message: { selected in
+            Text("Remove \(selected.label) from this llmux server? This does not cancel the provider subscription.")
+        }
+    }
 }
 
 private struct UsageAccountTileRowHeightsPreferenceKey: PreferenceKey {
@@ -120,12 +139,13 @@ struct UsageAccountTileGrid: View {
     var onClearClaudeCodeToken: ((String) -> Void)? = nil
     var claudeCodeTokenStatusByAccountId: [String: ClaudeCodeTokenStatus] = [:]
     var onSetClaudeCodeTokenEnabled: ((String, Bool) -> Void)? = nil
-    var onRemove: ((String) -> Void)? = nil
-    var onSetPaused: ((String, Bool) -> Void)? = nil
+    var onRemove: ((AccountSelection) -> Void)? = nil
+    @State private var pendingRemoval: AccountSelection?
+    var onSetPaused: ((AccountSelection, Bool) -> Void)? = nil
     /// Keys the Pool menus offer, and the action: (account handle, pool id,
     /// until next reset).
     var poolKeys: [SharedKeyOption] = []
-    var onAssignPool: ((String, String, Bool) -> Void)? = nil
+    var onAssignPool: ((AccountSelection, String, Bool) -> Void)? = nil
 
     @State private var rowHeights: [Int: CGFloat] = [:]
 
@@ -156,20 +176,21 @@ struct UsageAccountTileGrid: View {
                 .contextMenu {
                     if let onSetPaused {
                         Button(indexed.tile.paused ? "Resume \(indexed.tile.label)" : "Pause \(indexed.tile.label)") {
-                            onSetPaused(indexed.tile.accountId, !indexed.tile.paused)
+                            onSetPaused(indexed.tile.selection, !indexed.tile.paused)
                         }
                     }
                     if let onAssignPool {
                         poolMenus(for: indexed.tile, assign: onAssignPool)
                     }
-                    if let onRemove {
+                    if onRemove != nil {
                         Button("Remove \(indexed.tile.label)", role: .destructive) {
-                            onRemove(indexed.tile.accountId)
+                            pendingRemoval = indexed.tile.selection
                         }
                     }
                 }
             }
         }
+        .confirmRemoval($pendingRemoval, perform: onRemove)
         .onPreferenceChange(UsageAccountTileRowHeightsPreferenceKey.self) { newHeights in
             if rowHeights != newHeights {
                 rowHeights = newHeights
@@ -189,13 +210,13 @@ struct UsageAccountTileGrid: View {
     @ViewBuilder
     private func poolMenus(
         for tile: UsageAccountTile,
-        assign: @escaping (String, String, Bool) -> Void
+        assign: @escaping (AccountSelection, String, Bool) -> Void
     ) -> some View {
         Menu("Pool") {
             ForEach(PoolMenu.poolChoices(currentPool: tile.pool, currentLabel: tile.poolLabel, keys: poolKeys)) { choice in
                 Toggle(choice.title, isOn: Binding(
                     get: { choice.checked },
-                    set: { _ in assign(tile.accountId, choice.pool, false) }
+                    set: { _ in assign(tile.selection, choice.pool, false) }
                 ))
                 .disabled(!choice.enabled)
             }
@@ -208,7 +229,7 @@ struct UsageAccountTileGrid: View {
             )) { choice in
                 Toggle(choice.title, isOn: Binding(
                     get: { choice.checked },
-                    set: { _ in assign(tile.accountId, choice.pool, true) }
+                    set: { _ in assign(tile.selection, choice.pool, true) }
                 ))
             }
         }
@@ -919,21 +940,23 @@ private extension String {
 /// Usage panel keeps the v0.2.14 `UsageAccountTileGrid`.
 struct UsageAccountCompactList: View {
     let tiles: [UsageAccountTile]
-    var onRemove: ((String) -> Void)? = nil
+    var onRemove: ((AccountSelection) -> Void)? = nil
+    @State private var pendingRemoval: AccountSelection?
 
     var body: some View {
         VStack(spacing: 4) {
             ForEach(tiles) { tile in
                 UsageAccountCompactRow(tile: tile)
                     .contextMenu {
-                        if let onRemove {
+                        if onRemove != nil {
                             Button("Remove \(tile.label)", role: .destructive) {
-                                onRemove(tile.accountId)
+                                pendingRemoval = tile.selection
                             }
                         }
                     }
             }
         }
+        .confirmRemoval($pendingRemoval, perform: onRemove)
     }
 }
 

@@ -87,7 +87,7 @@ impl PkcePair {
 /// 32 CSPRNG bytes, base64url without padding (43 chars). Used for both the
 /// PKCE verifier and the CSRF `state`; exposed crate-wide so the Codex login
 /// flow reuses the exact same entropy source.
-pub(crate) fn random_b64url_32() -> String {
+pub fn random_b64url_32() -> String {
     let mut bytes = [0u8; 32];
     if let Err(err) = getrandom::fill(&mut bytes) {
         // A failing OS CSPRNG must never degrade to weaker entropy for an
@@ -303,6 +303,46 @@ fn parse_pasted_code(input: &str, expected_state: Option<&str>) -> Result<String
     Ok(input.to_string())
 }
 
+/// Browser handoff across machines. Only the *exact* registered redirect is
+/// accepted here. The interactive CLI separately allows pasting a bare code.
+pub fn remote_callback_code(
+    input: &str,
+    redirect: &str,
+    expected_state: Option<&str>,
+) -> Result<String, AuthError> {
+    if input.len() > 8192
+        || input.contains(['#', '\\'])
+        || input.chars().any(|c| c.is_whitespace() || c.is_control())
+        || input.split_once('?').map(|(base, _)| base) != Some(redirect)
+    {
+        return Err(AuthError::StateMismatch);
+    }
+    let url = reqwest::Url::parse(input).map_err(|_| AuthError::StateMismatch)?;
+    let mut code = None;
+    let mut state = None;
+    for (name, value) in url.query_pairs() {
+        match name.as_ref() {
+            "code"
+                if code.is_none()
+                    && !value.is_empty()
+                    && !value
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace() || c == '\u{fffd}') =>
+            {
+                code = Some(value.into_owned())
+            }
+            "state" if state.is_none() => state = Some(value.into_owned()),
+            "code" | "state" | "error" | "access_token" | "refresh_token" | "id_token"
+            | "code_verifier" => return Err(AuthError::StateMismatch),
+            _ => {}
+        }
+    }
+    if state.as_deref() != expected_state {
+        return Err(AuthError::StateMismatch);
+    }
+    code.ok_or(AuthError::StateMismatch)
+}
+
 fn parse_query(query: &str) -> HashMap<String, String> {
     query
         .split('&')
@@ -426,7 +466,7 @@ pub async fn exchange_code(
 
 /// Code exchange with an injectable endpoint (tests) and optional `state`
 /// echo (teamclaude includes it; `login_interactive` always has one).
-async fn exchange_code_with_state(
+pub async fn exchange_code_with_state(
     client: &reqwest::Client,
     token_url: &str,
     code: &str,
@@ -734,6 +774,42 @@ mod tests {
         assert_eq!(
             pair.challenge,
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[test]
+    fn remote_callback_requires_registered_url_and_unique_code_and_state() {
+        let redirect = "http://localhost:1455/auth/callback";
+        let parse = |s: &str| remote_callback_code(s, redirect, Some("abc"));
+        for raw in [
+            "raw-token",
+            "https://localhost:1455/auth/callback?state=abc&code=one",
+            "http://localhost:1457/auth/callback?state=abc&code=one",
+            "http://127.0.0.1:1455/auth/callback?state=abc&code=one",
+            "http://evil@localhost:1455/auth/callback?state=abc&code=one",
+            "http://localhost:1455/other/../auth/callback?state=abc&code=one",
+            "http://localhost:1455/auth/callback?state=abc&code=one#",
+            "http://localhost:1455/auth/callback?state=abc&code=one&code=two",
+            "http://localhost:1455/auth/callback?state=abc&code=one&%73tate=abc",
+            "http://localhost:1455/auth/callback?code=one",
+            "http://localhost:1455/auth/callback?code=one&state=wrong",
+            "http://localhost:1455/auth/callback?code=&state=abc",
+            "http://localhost:1455/auth/callback?state=abc&code=one&error=denied",
+            "http://localhost:1455/auth/callback?state=abc&code=one&access_token=two",
+            "http://localhost:1455/auth/callback?state=abc&code=one%0Acommit",
+        ] {
+            assert!(parse(raw).is_err());
+        }
+        assert_eq!(
+            parse(&format!("{redirect}?iss=ok&state=abc&code=one%2Btwo")).unwrap(),
+            "one+two"
+        );
+        assert!(
+            remote_callback_code(&format!("{redirect}?code=x&state=abc"), redirect, None).is_err()
+        );
+        assert_eq!(
+            remote_callback_code(&format!("{redirect}?code=x"), redirect, None).unwrap(),
+            "x"
         );
     }
 

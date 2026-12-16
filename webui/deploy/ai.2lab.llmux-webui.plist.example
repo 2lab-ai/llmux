@@ -1,17 +1,23 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Copy to ~/Library/LaunchAgents/ai.2lab.llmux-webui.plist, replace HOME_DIR / PARENT_DOMAIN, then
-     launchctl bootstrap gui/$(id -u) (or user/$(id -u) on a host with no GUI login) ~/Library/LaunchAgents/ai.2lab.llmux-webui.plist -->
+<!-- Build the UI and login helper first. Create the private access file per webui/README.md.
+     Replace HOME_DIR, PARENT_DOMAIN, checkout and Node paths. Install the edited file in
+     ~/Library/LaunchAgents/ai.2lab.llmux-webui.plist. Keep secrets out of this file. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>ai.2lab.llmux-webui</string>
   <key>ProgramArguments</key><array><string>/opt/homebrew/bin/node</string><string>server.mjs</string></array>
-  <key>WorkingDirectory</key><string>HOME_DIR/llmux-webui</string>
+  <key>WorkingDirectory</key><string>HOME_DIR/llmux/webui</string>
   <key>EnvironmentVariables</key><dict>
     <key>HOME</key><string>HOME_DIR</string>
     <key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin</string>
     <key>BIND</key><string>127.0.0.1</string>
     <key>PORT</key><string>4780</string>
+    <key>LLMUX_URL</key><string>http://127.0.0.1:3456</string>
+    <key>LLMUX_CONFIG</key><string>HOME_DIR/.config/llmux.json</string>
+    <key>LLMUX_WEBUI_ACCESS_FILE</key><string>HOME_DIR/.config/llmux-webui/access.json</string>
+    <key>LLMUX_WEBUI_LOGIN_HELPER</key><string>HOME_DIR/llmux/target/release/examples/webui-login</string>
+    <key>UI_DIST</key><string>HOME_DIR/llmux/webui/ui-dist</string>
     <key>AUTH</key><string>soma</string>
     <key>SOMA_AUTH_ME</key><string>http://127.0.0.1:33000/auth/me</string>
     <key>SSO_ORIGIN</key><string>https://agents.PARENT_DOMAIN</string>
@@ -21,7 +27,7 @@
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>3</integer>
-  <key>StandardOutPath</key><string>HOME_DIR/llmux-webui/server.log</string>
-  <key>StandardErrorPath</key><string>HOME_DIR/llmux-webui/server.log</string>
+  <key>StandardOutPath</key><string>HOME_DIR/llmux/webui/server.log</string>
+  <key>StandardErrorPath</key><string>HOME_DIR/llmux/webui/server.log</string>
 </dict>
 </plist>

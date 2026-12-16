@@ -317,6 +317,7 @@ mod tests {
                 kind,
                 key_prefix: issued.prefix.clone(),
                 key_digest: issued.digest.clone(),
+                account_manager_grant: None,
                 retired_digests: Vec::new(),
                 suspended,
                 created_at_ms: 1,

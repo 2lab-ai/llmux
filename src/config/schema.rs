@@ -398,6 +398,10 @@ pub struct ClientKey {
     pub email: Option<String>,
     #[serde(default)]
     pub kind: ClientKeyKind,
+    /// A new opaque grant identity for each promotion. Old builds decode
+    /// this as an ordinary model key and never infer management from email.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_manager_grant: Option<String>,
     /// First characters of the issued secret (`lmk-xxxx`), display only.
     pub key_prefix: String,
     /// `sha256:<hex>` of the full issued secret; the auth gate compares
@@ -435,6 +439,21 @@ pub struct RetiredDigest {
 }
 
 impl ClientKey {
+    /// Public scope label, with no credential or grant material.
+    pub fn role(&self) -> &'static str {
+        if self.kind == ClientKeyKind::Admin {
+            "admin"
+        } else if self
+            .account_manager_grant
+            .as_deref()
+            .is_some_and(|g| !g.is_empty())
+        {
+            "account_manager"
+        } else {
+            "default"
+        }
+    }
+
     /// Replace the current secret digest with `digest` (a rotation): the old
     /// one joins `retired_digests`, entries past the grace window are dropped,
     /// and only the newest [`crate::config::RETIRED_DIGESTS_MAX`] are kept.

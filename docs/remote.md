@@ -49,7 +49,7 @@ independently (see
 
 A default issued key reaches the data plane (`/v1/*` and `/models`) plus one
 read of its own, `GET /llmux/me`. That covers `run`, `run --codex`, `env`, and
-`me`. `dashboard`, `status`, and `accounts` read the rest of the daemon's
+`me`. Full `dashboard`, `status`, and `accounts` read the rest of the daemon's
 `/llmux/*` control plane and need an admin-scope credential:
 a key issued with `--admin`, or the remote daemon's own `proxy.api_key` (read
 from the server host's config). The `proxy.api_key` is the daemon's admin
@@ -85,12 +85,15 @@ travel with it, so a `3xx` is an error that names the host it pointed to. Use re
 WireGuard)** — ownership is not encryption, so a LAN alone is not enough.
 llmux does not terminate TLS.
 
-The CLI has no HTTPS requirement. The llmux Islands app does: it enforces HTTPS
-for any non-loopback endpoint and denies redirects. That is an app rule, not a
-daemon feature. To connect Islands to a remote daemon, put an HTTPS reverse
-proxy in front of the daemon and give Islands an admin-scope key (a key issued
-with `--admin`, or the daemon's `proxy.api_key`). Project launch from Islands
-is local-only.
+Islands requires HTTPS for non-loopback endpoints and rejects redirects.
+For subscription access from a Mac, use the [WebUI HTTPS host](web-dashboard.md#delegate-one-api-key)
+and a key granted **Account Manager**. The WebUI forwards only the native
+subscription operations to the local daemon with the caller's key.
+A dedicated TLS proxy in front of the daemon also works. Use a full admin
+key only when you need full control on such a dedicated proxy.
+Project launch from Islands is local-only. Keep the CLI and model clients
+pointed at their configured daemon, since the WebUI host need only serve
+the dashboard and its subscription API.
 
 ## Multi-tenant client keys
 
@@ -98,5 +101,5 @@ In practice this means per-computer attribution for one person's machines;
 llmux is not for sharing accounts across people (see the README's [Compliance & caveats](../README.md#compliance--caveats)).
 
 Full key lifecycle — issue, suspend/resume, revoke, rotate, scopes
-(`default` vs `admin`), and the dashboard keys tab:
+(`default`, `account_manager`, `admin`), and the dashboard keys tab:
 [operational-reference.md](operational-reference.md#multi-tenant-client-keys).

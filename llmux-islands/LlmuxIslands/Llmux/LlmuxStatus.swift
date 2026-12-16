@@ -86,6 +86,11 @@ struct LoginStartResponse: Decodable {
     let ok: Bool
     let state: String
     let provider: String?
+    let authorizeURL: String?
+    private enum CodingKeys: String, CodingKey {
+        case ok, state, provider
+        case authorizeURL = "authorize_url"
+    }
 }
 
 struct LoginStatusResponse: Decodable {

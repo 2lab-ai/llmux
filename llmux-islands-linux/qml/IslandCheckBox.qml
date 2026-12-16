@@ -1,7 +1,7 @@
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.Basic as Basic
 
-CheckBox {
+Basic.CheckBox {
     id: control
 
     implicitHeight: IslandTheme.controlHeight
@@ -10,44 +10,46 @@ CheckBox {
     topPadding: 0
     bottomPadding: 0
     spacing: IslandTheme.spaceSm
+    hoverEnabled: true
+    focusPolicy: Qt.StrongFocus
+    opacity: enabled ? 1 : 0.5
 
     indicator: Rectangle {
-        implicitWidth: 18
-        implicitHeight: 18
-        x: 0
-        y: parent.height / 2 - height / 2
-        radius: 0
-        color: control.checked ? IslandTheme.primaryText : IslandTheme.field
-        border.color: control.activeFocus
-            ? (control.checked ? IslandTheme.panel : IslandTheme.focus)
-            : IslandTheme.borderStrong
-        border.width: control.activeFocus ? 2 : 1
-
-        Text {
-            anchors.centerIn: parent
-            visible: control.checked
-            text: "✓"
-            color: IslandTheme.panel
-            font.pixelSize: 12
-            font.bold: true
+        implicitWidth: 15
+        implicitHeight: 15
+        y: (control.height - height) / 2
+        radius: 4
+        color: control.checked ? IslandTheme.blue
+            : control.hovered ? IslandTheme.surfaceRaised : IslandTheme.field
+        border.color: control.visualFocus ? IslandTheme.focus : IslandTheme.borderStrong
+        border.width: control.visualFocus ? 2 : 1
+        Behavior on color {
+            ColorAnimation { duration: IslandTheme.motion(control, IslandTheme.hoverDuration) }
         }
-
-        Rectangle {
-            anchors.fill: parent
-            anchors.margins: -3
-            visible: control.activeFocus
-            color: "transparent"
-            border.color: IslandTheme.focus
-            border.width: 2
-            radius: 0
+        IslandIcon {
+            anchors.centerIn: parent
+            name: "check"
+            color: "#ffffff"
+            size: 12
+            weight: 2
+            scale: control.checked ? 1 : 0
+            Behavior on scale {
+                NumberAnimation {
+                    duration: IslandTheme.motion(control, IslandTheme.hoverDuration)
+                    easing.type: Easing.OutCubic
+                }
+            }
         }
     }
 
-    contentItem: Label {
+    contentItem: Text {
         text: control.text
-        color: control.enabled ? IslandTheme.primaryText : IslandTheme.disabledText
-        font.pixelSize: 12
+        textFormat: Text.PlainText
+        color: IslandTheme.secondaryText
+        font.family: IslandTheme.fontFamily
+        font.pixelSize: 11
         verticalAlignment: Text.AlignVCenter
         leftPadding: control.indicator.width + control.spacing
+        elide: Text.ElideRight
     }
 }

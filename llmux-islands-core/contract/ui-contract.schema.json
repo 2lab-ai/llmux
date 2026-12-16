@@ -158,6 +158,8 @@
       "properties": {
         "id": { "type": "string" },
         "display_name": { "type": "string" },
+        "plan_label": { "type": ["string", "null"] },
+        "account_type": { "enum": ["personal", "team", null] },
         "provider": {
           "enum": ["claude", "codex", "grok", "gemini", "api", "unknown"]
         },
@@ -204,6 +206,7 @@
       "properties": {
         "state": { "type": "string" },
         "expires_at_ms": { "type": "integer", "minimum": 0 },
+        "lifetime_ms": { "type": ["integer", "null"], "minimum": 1 },
         "countdown_text": { "type": "string" }
       },
       "additionalProperties": true

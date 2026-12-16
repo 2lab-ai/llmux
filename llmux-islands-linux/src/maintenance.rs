@@ -16,6 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use llmux_islands_core::ReleaseChannel;
 use sha2::{Digest, Sha256};
 
 const MAX_TEMP_ATTEMPTS: usize = 32;
@@ -204,14 +205,14 @@ pub fn execute_maintenance(executable: &Path, intent: MaintenanceIntent) -> Main
         report.message = "Invalid maintenance command; no files were changed".to_string();
         return report;
     }
-    let Some(program) = resolve_homebrew_llmux(executable) else {
+    let Some(mut program) = resolve_homebrew_llmux(executable) else {
         report.disposition = MaintenanceDisposition::Failed;
         report.message =
             "Could not verify the installed Homebrew llmux command; no files were changed"
                 .to_string();
         return report;
     };
-    match Command::new(program).args(&command).output() {
+    match program.args(&command).output() {
         Ok(output) if output.status.success() => {
             report.disposition = MaintenanceDisposition::Completed;
             report.message = summarized_process_output(&output.stdout, "Maintenance completed");
@@ -228,15 +229,83 @@ pub fn execute_maintenance(executable: &Path, intent: MaintenanceIntent) -> Main
     report
 }
 
-fn resolve_homebrew_llmux(executable: &Path) -> Option<PathBuf> {
+struct CaskRelease {
+    prefix: PathBuf,
+    channel: ReleaseChannel,
+    version: String,
+    formula: &'static str,
+}
+
+// Only recognize the exact layout under an already recognized Homebrew prefix.
+// A directory named Caskroom is never sufficient evidence to run brew.
+fn cask_release(executable: &Path) -> Option<CaskRelease> {
+    let prefix = infer_homebrew_prefix(executable)?;
+    let mut parts = executable
+        .strip_prefix(prefix.join("Caskroom"))
+        .ok()?
+        .iter();
+    let (channel, formula, fields) = match parts.next()?.to_str()? {
+        "llmux-islands" => (ReleaseChannel::Stable, "llmux", 3),
+        "llmux-islands-preview" => (ReleaseChannel::Preview, "llmux-preview", 4),
+        _ => return None,
+    };
+    let version = parts.next()?.to_str()?;
+    if parts.next()? != "llmux-islands-linux"
+        || parts.next().is_some()
+        || version.split('.').count() != fields
+        || version
+            .split('.')
+            .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(CaskRelease {
+        prefix,
+        channel,
+        version: version.into(),
+        formula,
+    })
+}
+
+pub(crate) fn installed_release(
+    owner: &str,
+    channel: ReleaseChannel,
+) -> (ReleaseChannel, &'static str) {
+    static CASK: std::sync::OnceLock<Option<CaskRelease>> = std::sync::OnceLock::new();
+    if owner == "homebrew" {
+        if let Some(cask) = CASK.get_or_init(|| cask_release(&std::env::current_exe().ok()?)) {
+            return (cask.channel, &cask.version);
+        }
+    }
+    (channel, env!("CARGO_PKG_VERSION"))
+}
+
+pub(crate) fn cask_autostart_link(executable: &Path) -> Option<PathBuf> {
+    let link = cask_release(executable)?
+        .prefix
+        .join("bin/llmux-islands-linux");
+    let metadata = link.symlink_metadata().ok()?;
+    (metadata.is_symlink()
+        && metadata.uid() == executable.metadata().ok()?.uid()
+        && link.canonicalize().ok()? == executable.canonicalize().ok()?)
+    .then_some(link)
+}
+
+fn resolve_homebrew_llmux(executable: &Path) -> Option<Command> {
     let prefix = infer_homebrew_prefix(executable)?;
     let canonical_prefix = prefix.canonicalize().ok()?;
+    let cask = executable.iter().any(|name| name == "Caskroom");
+    let formula = if cask {
+        cask_release(executable)?.formula
+    } else {
+        "llmux"
+    };
     let brew = canonical_prefix.join("bin/brew");
-    if !brew.is_file() {
+    if !brew.is_file() || (cask && !brew.canonicalize().ok()?.starts_with(&canonical_prefix)) {
         return None;
     }
     let output = Command::new(&brew)
-        .args(["--prefix", "llmux"])
+        .args(["--prefix", formula])
         .env("LC_ALL", "C")
         .output()
         .ok()?;
@@ -257,7 +326,23 @@ fn resolve_homebrew_llmux(executable: &Path) -> Option<PathBuf> {
         return None;
     }
     let cli = canonical_formula.join("bin/llmux").canonicalize().ok()?;
-    (cli.starts_with(&canonical_prefix) && cli.is_file()).then_some(cli)
+    if !cli.starts_with(&canonical_prefix) || !cli.is_file() {
+        return None;
+    }
+    let mut program = Command::new(&cli);
+    if cask {
+        let cellar = canonical_prefix.join("Cellar").join(formula);
+        if !canonical_formula.starts_with(cellar) || !cli.starts_with(canonical_formula) {
+            return None;
+        }
+        // Desktop launchers may omit brew from PATH. The CLI calls it by name.
+        let mut path = vec![canonical_prefix.join("bin")];
+        if let Some(original) = std::env::var_os("PATH") {
+            path.extend(std::env::split_paths(&original));
+        }
+        program.env("PATH", std::env::join_paths(path).ok()?);
+    }
+    Some(program)
 }
 
 fn infer_homebrew_prefix(executable: &Path) -> Option<PathBuf> {
@@ -569,7 +654,39 @@ impl std::error::Error for MaintenanceError {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_pacman_owner;
+    use super::{cask_release, parse_pacman_owner, ReleaseChannel};
+    use std::path::Path;
+
+    #[test]
+    fn cask_identity_is_bound_to_the_prefix_token_and_version() {
+        let root = Path::new("/home/linuxbrew/.linuxbrew/Caskroom");
+        for (token, version, channel, formula) in [
+            ("llmux-islands", "0.2.28", ReleaseChannel::Stable, "llmux"),
+            (
+                "llmux-islands-preview",
+                "2026.12.15.0849",
+                ReleaseChannel::Preview,
+                "llmux-preview",
+            ),
+        ] {
+            let path = root.join(token).join(version).join("llmux-islands-linux");
+            let release = cask_release(&path).unwrap();
+            assert_eq!(
+                (release.channel, release.version.as_str(), release.formula),
+                (channel, version, formula)
+            );
+        }
+        for invalid in [
+            "/tmp/Caskroom/llmux-islands/0.2.28/llmux-islands-linux",
+            "another-cask/0.2.28/llmux-islands-linux",
+            "llmux-islands-preview/0.2.28/llmux-islands-linux",
+            "llmux-islands/0.x.28/llmux-islands-linux",
+            "llmux-islands/0.2.28/other",
+            "llmux-islands/0.2.28/bin/llmux-islands-linux",
+        ] {
+            assert!(cask_release(&root.join(invalid)).is_none());
+        }
+    }
 
     #[test]
     fn parses_the_package_name_from_pacman_qo() {

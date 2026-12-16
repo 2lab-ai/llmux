@@ -9574,3 +9574,366 @@ async fn me_forgets_a_pool_removed_from_the_keys_order() {
         })
     );
 }
+
+// ---- audio input (.prd/29-audio-input.md) ----
+
+/// "RIFF" — a stand-in clip; llmux checks format, size and base64, not codec.
+const AUDIO_B64: &str = "UklGRg==";
+
+fn audio_request(model: &str, history: bool) -> String {
+    let clip = serde_json::json!({"type": "audio", "source": {
+        "type": "base64", "media_type": "audio/x-wav", "data": AUDIO_B64}});
+    let messages = if history {
+        serde_json::json!([
+            {"role": "user", "content": [{"type": "text", "text": "listen"}, clip]},
+            {"role": "assistant", "content": "It says pineapple."},
+            {"role": "user", "content": "thanks"},
+        ])
+    } else {
+        serde_json::json!([
+            {"role": "user", "content": [{"type": "text", "text": "What is the secret word?"}, clip]},
+        ])
+    };
+    serde_json::json!({"model": model, "max_tokens": 64, "stream": true, "messages": messages})
+        .to_string()
+}
+
+/// G2: Messages `audio` → Codex `input_audio` with Codex's canonical MIME
+/// type, for the model whose catalog row lists audio (alias and `[1m]` too).
+#[tokio::test]
+async fn audio_reaches_gpt_6_3_astra_as_input_audio() {
+    for model in ["gpt-6.3-astra[1m]", "astra"] {
+        let mock = MockUpstream::spawn().await;
+        mock.push(ScriptedResponse::sse_codex(CODEX_LIVE_SSE, 64, &[]));
+        let proxy = Proxy::spawn_config(routing_config(
+            &mock,
+            vec![
+                oauth_account("claude-acct", "at-claude"),
+                codex_account("codex-acct", "at-codex"),
+            ],
+            "error",
+        ))
+        .await;
+        let client = reqwest::Client::new();
+        let response = post_messages(&client, &proxy, &audio_request(model, false)).await;
+        assert_eq!(response.status(), 200, "{model}");
+        let _ = response.bytes().await.expect("body");
+        let seen = mock.seen();
+        assert_eq!(seen.len(), 1, "{model}");
+        let upstream: serde_json::Value = serde_json::from_slice(&seen[0].body).expect("json");
+        assert_eq!(upstream["model"], "gpt-6.3-astra", "{model}");
+        let parts = upstream["input"][0]["content"].as_array().expect("parts");
+        assert!(
+            parts.contains(&serde_json::json!({
+                "type": "input_audio",
+                "audio_url": format!("data:audio/wav;base64,{AUDIO_B64}"),
+            })),
+            "{model}: {upstream}"
+        );
+    }
+}
+
+/// G3: the turn's own clip to a model without audio is a 400 naming the
+/// model, before any account is leased or anything is sent upstream.
+#[tokio::test]
+async fn audio_to_a_model_without_audio_is_refused_before_upstream() {
+    for model in ["claude-opus-5-5", "gpt-6.2-sol", "gpt-6-luna"] {
+        let mock = MockUpstream::spawn().await;
+        let proxy = Proxy::spawn_config(routing_config(
+            &mock,
+            vec![
+                oauth_account("claude-acct", "at-claude"),
+                codex_account("codex-acct", "at-codex"),
+            ],
+            "error",
+        ))
+        .await;
+        let client = reqwest::Client::new();
+        let response = post_messages(&client, &proxy, &audio_request(model, false)).await;
+        assert_eq!(response.status(), 400, "{model}");
+        let body = response.text().await.expect("body");
+        assert!(
+            body.contains("does not take audio input"),
+            "{model}: {body}"
+        );
+        assert!(mock.seen().is_empty(), "{model}: nothing went upstream");
+    }
+}
+
+/// A clip only in history (the session switched away from an audio model)
+/// reaches a model without audio as placeholder text, so the session goes on.
+#[tokio::test]
+async fn audio_in_history_reaches_a_model_without_audio_as_placeholder() {
+    const UPSTREAM_BODY: &str = r#"{"id":"msg_opus","type":"message"}"#;
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::ok(UPSTREAM_BODY));
+    let proxy = Proxy::spawn_config(routing_config(
+        &mock,
+        vec![
+            oauth_account("claude-acct", "at-claude"),
+            codex_account("codex-acct", "at-codex"),
+        ],
+        "error",
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let response = post_messages(&client, &proxy, &audio_request("claude-opus-5-5", true)).await;
+    assert_eq!(response.status(), 200);
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 1);
+    let upstream: serde_json::Value = serde_json::from_slice(&seen[0].body).expect("json");
+    assert_eq!(
+        upstream["messages"][0]["content"][1],
+        serde_json::json!({"type": "text",
+            "text": llmux::audio::PLACEHOLDER})
+    );
+    assert!(!String::from_utf8_lossy(&seen[0].body).contains(AUDIO_B64));
+}
+
+/// G5: Codex's `input_audio` on the Responses ingress — canonicalized and
+/// served natively for an audio model, refused for any other.
+#[tokio::test]
+async fn responses_input_audio_is_gated_by_model() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::sse_codex(CODEX_RESPONSES_SSE, 7, &[]));
+    let proxy =
+        Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
+    let client = reqwest::Client::new();
+    let body = |model: &str| {
+        serde_json::json!({"model": model, "stream": true, "store": false, "input": [
+            {"role": "user", "content": [
+                {"type": "input_text", "text": "What is the secret word?"},
+                {"type": "input_audio", "audio_url": format!("data:audio/x-wav;base64,{AUDIO_B64}")},
+            ]},
+        ]})
+    };
+    let refused = client
+        .post(proxy.url("/v1/responses"))
+        .bearer_auth(E2E_ADMIN_KEY)
+        .json(&body("gpt-6.2-sol"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 400);
+    let text = refused.text().await.unwrap();
+    assert!(
+        text.contains("`gpt-6.2-sol` does not take audio input"),
+        "{text}"
+    );
+    assert!(mock.seen().is_empty());
+
+    let served = client
+        .post(proxy.url("/v1/responses"))
+        .bearer_auth(E2E_ADMIN_KEY)
+        .json(&body("gpt-6.3-astra"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.status(), 200);
+    let _ = served.text().await.unwrap();
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 1);
+    let upstream: serde_json::Value = serde_json::from_slice(&seen[0].body).unwrap();
+    assert_eq!(
+        upstream["input"][0]["content"][1]["audio_url"],
+        format!("data:audio/wav;base64,{AUDIO_B64}")
+    );
+}
+
+/// G1: both catalog endpoints carry `input_modalities`.
+#[tokio::test]
+async fn catalog_endpoints_carry_input_modalities() {
+    let mock = MockUpstream::spawn().await;
+    let proxy =
+        Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
+    let client = reqwest::Client::new();
+    let get = |path: &'static str| {
+        client
+            .get(proxy.url(path))
+            .bearer_auth(E2E_ADMIN_KEY)
+            .header("x-api-key", E2E_ADMIN_KEY)
+            .send()
+    };
+    let llmux: serde_json::Value = get("/llmux/models").await.unwrap().json().await.unwrap();
+    let openai: serde_json::Value = get("/v1/models").await.unwrap().json().await.unwrap();
+    let row = |doc: &serde_json::Value, key: &str, id: &str| {
+        doc[key]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["id"] == id).cloned())
+            .unwrap_or_else(|| panic!("{id} missing from {key}"))
+    };
+    for (doc, key) in [(&llmux, "models"), (&openai, "data")] {
+        for id in ["gpt-6.3-astra", "gpt-6.3-astra[1m]"] {
+            assert_eq!(
+                row(doc, key, id)["input_modalities"],
+                serde_json::json!(["text", "image", "audio"]),
+                "{key} {id}"
+            );
+        }
+        for id in ["claude-opus-5-5", "gpt-6.2-sol"] {
+            assert_eq!(
+                row(doc, key, id)["input_modalities"],
+                serde_json::json!(["text", "image"]),
+                "{key} {id}"
+            );
+        }
+    }
+}
+
+/// G4: Claude Code's own title request carries the clip to a model without
+/// audio — it gets placeholder text, never a refusal of the user's turn.
+#[tokio::test]
+async fn harness_title_request_gets_placeholder_not_refusal() {
+    const UPSTREAM_BODY: &str = r#"{"id":"msg_title","type":"message"}"#;
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::ok(UPSTREAM_BODY));
+    let proxy = Proxy::spawn_config(routing_config(
+        &mock,
+        vec![oauth_account("claude-acct", "at-claude")],
+        "error",
+    ))
+    .await;
+    let body = serde_json::json!({
+        "model": "claude-haiku-5-5",
+        "max_tokens": 64,
+        "system": [{"type": "text", "text": format!("{} Reply with a title.",
+            "You are naming a coding session so the user can pick it out of a long list of sessions.")}],
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "listen"},
+            {"type": "audio", "source": {"type": "base64", "media_type": "audio/wav", "data": AUDIO_B64}},
+        ]}],
+    });
+    let client = reqwest::Client::new();
+    let response = post_messages(&client, &proxy, &body.to_string()).await;
+    assert_eq!(response.status(), 200);
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 1);
+    let upstream: serde_json::Value = serde_json::from_slice(&seen[0].body).expect("json");
+    assert_eq!(
+        upstream["messages"][0]["content"][1]["text"],
+        llmux::audio::PLACEHOLDER
+    );
+}
+
+/// The gate decides before any lease: with no codex account at all, a clip to
+/// a codex model without audio is still the audio refusal, not a pool error.
+#[tokio::test]
+async fn audio_refusal_does_not_depend_on_account_availability() {
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn_config(routing_config(
+        &mock,
+        vec![oauth_account("claude-acct", "at-claude")],
+        "error",
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let response = post_messages(&client, &proxy, &audio_request("gpt-6.2-sol", false)).await;
+    assert_eq!(response.status(), 400);
+    let body = response.text().await.expect("body");
+    assert!(
+        body.contains("`gpt-6.2-sol` does not take audio input"),
+        "{body}"
+    );
+    assert!(mock.seen().is_empty());
+}
+
+/// G4 on the real reroute: an astra session's title request carries the clip,
+/// is rerouted to the haiku-tier codex model (luna, no audio) and reaches it
+/// as placeholder text — no `input_audio` upstream, no refusal.
+#[tokio::test]
+async fn rerouted_harness_title_gets_placeholder_not_audio() {
+    let mock = MockUpstream::spawn().await;
+    for text in ["Hi", r#"{"title":"Pineapple"}"#] {
+        mock.push(ScriptedResponse::sse_plain(
+            &classifier_response_sse(text),
+            256,
+        ));
+    }
+    let proxy = Proxy::spawn_config(routing_config(
+        &mock,
+        vec![codex_account("cx", "at-codex")],
+        "error",
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let send = |body: serde_json::Value| {
+        client
+            .post(proxy.url("/v1/messages"))
+            .header("x-api-key", "client-supplied-key")
+            .json(&body)
+            .send()
+    };
+    let warmup = send(harness_warmup("audio-title", "astra")).await.unwrap();
+    assert_eq!(warmup.status(), 200);
+    warmup.bytes().await.unwrap();
+    let mut title = harness_title("audio-title", false);
+    title["messages"][0]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"type": "audio", "source": {
+            "type": "base64", "media_type": "audio/wav", "data": AUDIO_B64}}));
+    let response = send(title).await.unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    let sent = upstream_body(&mock, 1);
+    assert_eq!(sent["model"], resolved_alias("luna"));
+    let wire = sent.to_string();
+    assert!(
+        !wire.contains("input_audio") && !wire.contains(AUDIO_B64),
+        "{wire}"
+    );
+    assert!(wire.contains(llmux::audio::PLACEHOLDER), "{wire}");
+}
+
+/// The Responses ingress bridged to another backend (grok here): a clip in
+/// history becomes placeholder text before the bridge converts the request,
+/// and the turn's own clip is the audio refusal — nothing reaches grok.
+#[tokio::test]
+async fn bridged_responses_audio_history_is_placeholder_and_new_audio_refused() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::sse_plain(
+        &classifier_response_sse("ok"),
+        256,
+    ));
+    let mut config = routing_config(&mock, vec![grok_routing_account(&mock)], "error");
+    config.grok.upstream = mock.base_url();
+    let model = config.grok.default_model.clone();
+    let proxy = Proxy::spawn_config(config).await;
+    let client = reqwest::Client::new();
+    let clip = serde_json::json!({"type": "input_audio",
+        "audio_url": format!("data:audio/wav;base64,{AUDIO_B64}")});
+    let post = |input: serde_json::Value| {
+        client
+            .post(proxy.url("/v1/responses"))
+            .bearer_auth(E2E_ADMIN_KEY)
+            .json(&serde_json::json!({"model": model, "stream": true, "store": false, "input": input}))
+            .send()
+    };
+
+    let refused = post(serde_json::json!([
+        {"type": "message", "role": "user", "content": [clip.clone()]},
+    ]))
+    .await
+    .unwrap();
+    assert_eq!(refused.status(), 400);
+    let detail = refused.text().await.unwrap();
+    assert!(
+        detail.contains(&format!("`{model}` does not take audio input")),
+        "{detail}"
+    );
+    assert!(mock.seen().is_empty());
+
+    let history = post(serde_json::json!([
+        {"type": "message", "role": "user", "content": [clip]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "pineapple"}]},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "thanks"}]},
+    ]))
+    .await
+    .unwrap();
+    assert_eq!(history.status(), 200, "{}", history.text().await.unwrap());
+    let wire = String::from_utf8_lossy(&mock.seen()[0].body).to_string();
+    assert!(
+        !wire.contains("input_audio") && !wire.contains(AUDIO_B64),
+        "{wire}"
+    );
+    assert!(wire.contains(llmux::audio::PLACEHOLDER), "{wire}");
+}
