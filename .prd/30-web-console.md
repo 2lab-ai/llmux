@@ -2,7 +2,7 @@
 Status: shipped · implemented contract
 Date: 2026-12-16
 
-[User journeys](webui-console/trace.md) · [Terminal parity](webui-console/parity.md)
+[User journeys](webui-console/trace.md) · [Terminal parity](webui-console/parity.md) · [Delegated keys](31-islands-key-access.md)
 
 ## 01 · Purpose
 

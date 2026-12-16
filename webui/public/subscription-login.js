@@ -7,7 +7,7 @@ import { loginCallback,loginLink,loginMethod,poolName,providerID,providers,roste
 export function createLogin(page) {
   const {edit,admin} = page;
   const {open,close,commit,drawer,fieldOf,showError} = edit;
-  const connected = async (name,owns) => {
+  const connected = async (name,owns,warning) => {
     try {
       if (!await page.reload(owns) || !owns()) return;
     } catch {
@@ -23,6 +23,7 @@ export function createLogin(page) {
       return;
     }
     open('구독 연결 완료',`<strong class="su-name">${esc(a.name)}</strong>
+      ${warning === 'project_unresolved' ? hint('Gemini 프로젝트를 아직 확인하지 못했습니다. 첫 요청에서 자동으로 다시 확인합니다.') : ''}
       ${hint('현재 배정 · '+poolName(page.doc,a.pool))}${hint('공용 풀의 구독은 모든 사용자가 쓸 수 있습니다. 특정 사용자에게만 배정하려면 풀을 변경하세요.')}`,
       button('done','닫기')+button('assign','풀 배정','is-primary'),{
         done:close, assign:() => page.pools.assign(a,() => page.account(a.name))
@@ -82,7 +83,7 @@ export function createLogin(page) {
       if (result?.phase !== 'done' || !result.account) return expired('로그인에 실패했습니다. 새로 시작하세요.');
       finish();
       open(title,hint('연결된 계정을 확인하고 있습니다.'),button('cancel','닫기'),{cancel:close},cancel);
-      await connected(result.account,edit.owner());
+      await connected(result.account,edit.owner(),result.warning);
     }
     const link = (url,text) => `<a class="ui-btn is-primary" autofocus target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" href="${esc(loginLink(provider,url))}">${text} ${icon('external')}</a>`;
     const cancelButton = button('cancel','로그인 취소');
@@ -104,8 +105,13 @@ export function createLogin(page) {
               await done(await page.post('login/complete',{state,callback}));
             } catch (err) {
               if (!owns() || !pending) return;
-              if (err.status === 404 || err.status === 410) expired(err.message);
-              else throw err;
+              if (err.status === 404 || err.status === 410) return expired(err.message);
+              if (err.status && err.status < 500) throw err;
+              // A lost completion response does not imply a failed login.
+              // Recover the receipt without ever replaying the callback.
+              const status = await page.post('login/status',{state}).catch(()=>null);
+              if (status?.phase === 'done') return done(status);
+              throw new Error('연결 결과를 확인하지 못했습니다. 다시 인증하기 전에 구독 목록을 새로고침하세요.');
             }
           }
         },cancel);

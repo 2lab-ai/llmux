@@ -13,6 +13,9 @@ struct LlmuxClient: Sendable {
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.urlCredentialStorage = nil
         return URLSession(
             configuration: configuration,
             delegate: NoRedirectURLSessionDelegate.shared,
@@ -89,7 +92,7 @@ struct LlmuxClient: Sendable {
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.timeoutInterval = 10
+        req.timeoutInterval = path == "/llmux/login/complete" || path == "/llmux/login/start" ? 50 : 10
         let requestIsRemote = url.host.map { !Self.isLoopback($0) } ?? true
         if requestIsRemote, let apiKey, !apiKey.isEmpty {
             req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
@@ -164,8 +167,10 @@ struct LlmuxClient: Sendable {
     }
 
     /// `POST /llmux/remove-account` — remove an account by name (FR3).
-    func remove(name: String) async throws {
-        let data = try await send(makeRequest("/llmux/remove-account", method: "POST", json: ["name": name, "confirm": true]))
+    func remove(name: String, revision: String? = nil) async throws {
+        var body: [String: Any] = ["name": name, "confirm": true]
+        if let revision { body["expected_revision"] = revision }
+        let data = try await send(makeRequest("/llmux/remove-account", method: "POST", json: body))
         struct Ack: Decodable { let ok: Bool; let removed: Bool }
         let ack = try JSONDecoder().decode(Ack.self, from: data)
         guard ack.ok, ack.removed else { throw LlmuxError.invalidResponse }
@@ -174,8 +179,10 @@ struct LlmuxClient: Sendable {
     /// `POST /llmux/pause-account` — pause/resume one account. The daemon
     /// persists the flag and the scheduler skips a paused account until it is
     /// resumed.
-    func setPaused(name: String, paused: Bool) async throws {
-        let data = try await send(makeRequest("/llmux/pause-account", method: "POST", json: ["account": name, "paused": paused]))
+    func setPaused(name: String, paused: Bool, revision: String? = nil) async throws {
+        var body: [String: Any] = ["account": name, "paused": paused]
+        if let revision { body["expected_revision"] = revision }
+        let data = try await send(makeRequest("/llmux/pause-account", method: "POST", json: body))
         struct Ack: Decodable { let ok: Bool; let paused: Bool }
         let ack = try JSONDecoder().decode(Ack.self, from: data)
         guard ack.ok, ack.paused == paused else { throw LlmuxError.invalidResponse }
@@ -185,9 +192,10 @@ struct LlmuxClient: Sendable {
     /// (`shared`, `key:<id>` or a named pool), optionally `until: "reset"`.
     /// A refused write (400) throws `LlmuxError.refused` with the daemon's
     /// reason; the Rust core sanitizes it before any receipt.
-    func assignPool(name: String, pool: String, until: String?) async throws {
+    func assignPool(name: String, pool: String, until: String?, revision: String? = nil) async throws {
         var body: [String: Any] = ["account": name, "pool": pool]
         if let until { body["until"] = until }
+        if let revision { body["expected_revision"] = revision }
         let data = try await send(
             makeRequest("/llmux/pools/assign", method: "POST", json: body),
             refusalReason: true
@@ -234,21 +242,37 @@ struct LlmuxClient: Sendable {
     }
 
     /// `POST /llmux/login/start` — begin a daemon-run OAuth login (FR4).
-    func startLogin(provider: String) async throws -> LoginStartResponse {
-        let data = try await send(makeRequest("/llmux/login/start", method: "POST", json: ["provider": provider]))
+    func startLogin(provider: String, clientCallback: Bool = false, callbackPort: UInt16? = nil) async throws -> LoginStartResponse {
+        var body: [String: Any] = ["provider": provider]
+        if clientCallback { body["client_callback"] = true }
+        if let callbackPort { body["callback_port"] = callbackPort }
+        let data = try await send(makeRequest("/llmux/login/start", method: "POST", json: body))
         let response = try JSONDecoder().decode(LoginStartResponse.self, from: data)
-        guard response.ok, !response.state.isEmpty, response.provider == provider else {
+        guard response.ok, !response.state.isEmpty, response.provider == provider,
+              !clientCallback || RemoteAuthorization.validNonce(response.state) else {
             throw LlmuxError.invalidResponse
         }
         return response
     }
 
+    /// Only the one-time callback goes to the server with the original key.
+    func completeLogin(state: String, callback: String) async throws -> LoginStatusResponse {
+        let data = try await send(makeRequest("/llmux/login/complete", method: "POST",
+                                              json: ["state": state, "callback": callback]))
+        return try JSONDecoder().decode(LoginStatusResponse.self, from: data)
+    }
+
     /// `GET /llmux/login/status?state=…` — poll an in-progress login (FR4).
     func loginStatus(state: String) async throws -> LoginStatusResponse {
-        let encoded = state.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? state
+        guard let encoded = state.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_"))) else {
+            throw LlmuxError.invalidResponse
+        }
         let data = try await send(makeRequest("/llmux/login/status?state=\(encoded)"))
         let response = try JSONDecoder().decode(LoginStatusResponse.self, from: data)
         if let verificationURI = response.verificationUri {
+            if try isRemoteEndpoint(), !RemoteAuthorization.validDeviceLink(verificationURI) {
+                throw LlmuxError.invalidResponse
+            }
             guard let components = URLComponents(string: verificationURI),
                   components.user == nil,
                   components.password == nil,
@@ -363,9 +387,17 @@ enum LlmuxError: LocalizedError {
     case insecureRemoteEndpoint
     case missingRemoteApiKey
     case invalidResponse
+    case callbackUnavailable
+    case browserUnavailable
 
     var errorDescription: String? {
         switch self {
+        case .http(409, _):
+            return "The account changed. Refresh the list and try again."
+        case .http(403, _):
+            return "This key cannot manage subscriptions. Ask an admin to grant Account Manager in WebUI, or use another key."
+        case .callbackUnavailable: return "The sign-in port on this Mac is busy. Close the other sign-in and retry."
+        case .browserUnavailable: return "Could not open the browser on this Mac."
         case let .http(code, _): return "HTTP \(code): request failed"
         case let .refused(reason): return reason
         case .invalidEndpoint: return "Invalid llmux endpoint."
@@ -374,6 +406,20 @@ enum LlmuxError: LocalizedError {
         case .missingRemoteApiKey:
             return "Remote llmux endpoints require an API key."
         case .invalidResponse: return "The llmux daemon returned an invalid response."
+        }
+    }
+
+    var deniesAccess: Bool {
+        switch self {
+        case .http(401, _), .http(403, _), .missingRemoteApiKey: true
+        default: false
+        }
+    }
+
+    var stopsLogin: Bool {
+        switch self {
+        case .http(400, _), .http(404, _), .http(410, _), .invalidResponse: true
+        default: deniesAccess
         }
     }
 

@@ -152,11 +152,14 @@ administrators can use the daemon's desktop sign-in flow. To use that mode,
 remove the `LLMUX_WEBUI_LOGIN_HELPER` entry from the LaunchAgent example
 when the helper is not installed.
 
-On a daemon predating `web_login_name`, a newly connected subscription's
-display label includes a `~` and a random suffix to avoid collisions. Existing
-identities retain their labels when signing in again. Updated daemons check
-provider and account ID and reject a label collision with a different identity
-(HTTP 409). This compatibility suffix does not change routing or web roles.
+Use a matching daemon for browser registration, pause/resume, removal,
+pool creation and subscription assignments. A compatible server advertises
+`guarded_writes`. Each edited row has an opaque version, checked with the
+live roster and the merged configuration while holding the write lock.
+An account replaced under the same label requires a refresh. Browser login
+checks the running and saved provider endpoints and the upstream account
+identity. A lost completion reply can be retrieved for 30 seconds by the
+initiating browser session while its grant is unchanged.
 
 For **Anthropic API key** creation, the console checks a fresh roster and
 reserves the same 23-character suffix. It sends the requested label in
@@ -165,6 +168,22 @@ Updated daemons check the requested label under the config write lock.
 Older daemons store the unique fallback, including its suffix, so a
 concurrent writer cannot turn the typed label into an upsert target.
 This applies to web creation only. The daemon's CLI behavior is unchanged.
+
+## macOS Islands over the same HTTPS hostname
+
+Enable the existing SSO deployment with the exact `PUBLIC_ORIGIN` and
+a trusted loopback TLS reverse proxy. Forward `/llmux/*` to this Node service
+as well as the browser routes. Replace `X-Forwarded-Proto` and
+`X-Forwarded-Host` at the proxy. Never log API keys or login query strings.
+Keep `LLMUX_URL` on a literal loopback HTTP address. The adapter accepts
+only the native dashboard and subscription operations with an issued
+`x-api-key`. It rejects browser cookies, cross-origin requests and redirects.
+Each operation uses the original key at the daemon's restricted
+`/llmux/islands/` endpoints. Even a full administrator key is limited to
+the subscription projection on this host. No model inference proxy is added.
+
+Manage grants in [API 키 권한](../docs/web-dashboard.md#delegate-one-api-key).
+Use a dedicated key per device to make revocation independent.
 
 ## Environment reference
 

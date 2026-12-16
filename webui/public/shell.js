@@ -1,7 +1,7 @@
 // Pure view rules shared by the shell, the task list and the request inspector.
 export const pages = {
   sessions: '작업', users: '사용량', activity: '요청', accounts: '구독', pools: '사용자별 풀',
-  settings: '설정', access: '접근 권한',
+  settings: '설정', access: '웹 접근 권한', keys: 'API 키 권한',
 };
 export const roles = { admin: '관리자', account_manager: '계정 관리자', member: '일반 멤버' };
 export const isAdmin = who => who?.role === 'admin' && who.isAdmin === true;

@@ -2,6 +2,7 @@
 // Serves ./public, @2lab.ai/ui from UI_DIST at /ui/*, and JSON views over the daemon's admin API.
 // The admin key is read from ~/.config/llmux.json on the server side only; it is
 // never sent to the browser. Binds only to the hosts in BIND (no 0.0.0.0).
+import { islands } from './lib/islands.mjs';
 import { authorize, createRoster, fail, publicRoster } from './lib/access.mjs';
 import { createControl } from './lib/control.mjs';
 import { fail as controlError } from './lib/control-schema.mjs';
@@ -235,7 +236,7 @@ async function getDoc() {
 }
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json' };
-const ADMIN_PAGES = new Set(['/settings', '/access', '/activity', '/users']);
+const ADMIN_PAGES = new Set(['/settings', '/access', '/keys', '/activity', '/users']);
 const MANAGEMENT_PAGES = new Set(['/accounts', '/pools']);
 const MANAGEMENT_ACTIONS = new Set(['login/start', 'login/complete', 'login/status', 'login/cancel', 'pause-account', 'remove-account', 'pools/assign', 'keys/pools']);
 const UI_DIST = process.env.UI_DIST || path.join(ROOT, '..', 'ui-dist');
@@ -404,6 +405,13 @@ async function handler(req, res) {
     res.writeHead(status, { ...sec, 'content-type': 'application/json' });
     res.end(method === 'HEAD' ? undefined : JSON.stringify(obj));
   };
+  if (p.startsWith('/llmux/')) {
+    return islands(req,url,{origin:AUTH ? PUBLIC_ORIGIN : '', daemon:DAEMON, readBody:jsonBody},(value,status)=>{
+      if (status === 200 && (req.method === 'POST' || value.phase === 'done') &&
+          (!p.includes('/login/') || value.phase === 'done')) invalidate();
+      return json(value,status);
+    });
+  }
   const reject = status => {
     if (isApi) return json({ error: reason(status) }, status);
     res.writeHead(status, { ...sec, 'content-type': 'text/html; charset=utf-8' });

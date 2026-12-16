@@ -4,26 +4,27 @@ import { randomBytes } from 'node:crypto';
 import { createRemoteLogin } from './remote-login.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { check, containsKey, fail, fresh, identifier, isSubscription, label, legacyLabel, namedPool, operation, publicLabel,
-  record, settings, verify } from './control-schema.mjs';
+  record, settings, validRevision, verify } from './control-schema.mjs';
 import { accounts, codexModels, creditFields, liveKeys, poolRows, readControl, usageFields, warnings } from './control-view.mjs';
 
 const daemonErrors = new Set(['invalid_request','unknown_account','unsupported','busy','account_changed',
   'no_credit_available','switch_refused','upstream_error','persistence_error']);
 
 function daemonRequest(daemon, key, { authorizeWrite, beforePost }) {
-  return async function request(path, body, expectedType) {
+  return async function request(path, body, expectedAccount) {
     const consume = path === '/llmux/reset-credits/consume';
     const uncertain = () => fail(502, 'uncertain', {request_id:body.redeem_request_id});
     // The web caller must still have the same grant after any roster or
     // catalog reads. A preflight rejection is not an uncertain redemption.
     if (body && authorizeWrite && !await authorizeWrite()) fail(403, 'forbidden');
-    if (expectedType) {
-      // Older daemons ignore expected_type. Re-read after SSO and every
-      // other slow preflight, then submit without another async step.
-      const target = body.account ?? body.name;
-      const latest = accounts(await request('/llmux/dashboard'));
-      fresh(latest.some(row => row.name === target && row.type === expectedType));
-      body = {...body, expected_type:expectedType};
+    if (expectedAccount) {
+      // Bind the confirmed row to its process-scoped revision. An older
+      // daemon accepts unknown JSON fields, so require explicit support.
+      const latest = await request('/llmux/dashboard');
+      if (latest.guarded_writes !== true) fail(503,'upgrade_required');
+      fresh(accounts(latest).some(row => row.name === expectedAccount.name &&
+        row.type === expectedAccount.type && row.revision === expectedAccount.revision));
+      body = {...body, expected_type:expectedAccount.type, expected_revision:expectedAccount.revision};
     }
     // No await between this local grant check and dispatch. The account
     // type lookup above may have outlasted the caller's authorization.
@@ -56,7 +57,7 @@ function daemonRequest(daemon, key, { authorizeWrite, beforePost }) {
       if (consume && (code === 'uncertain' || !daemonErrors.has(code))) uncertain();
       verify(response.status >= 400);
       if (response.status === 409 && (path === '/llmux/add-account' || path === '/llmux/pools')) fail(409,'duplicate');
-      if (response.status === 409 && expectedType) fail(409,'stale');
+      if (response.status === 409 && expectedAccount) fail(409,'stale');
       if (response.status === 401 || response.status === 403) fail(503,'unavailable');
       fail(response.status, daemonErrors.has(code) ? code : 'refused');
     }
@@ -100,7 +101,7 @@ function poolTarget(doc, keys, id) {
   else if (id !== 'shared') fresh(namedPool(id) && poolRows(doc).some(p => p.name === id));
 }
 
-async function poolChange(request, doc, action, path, body, expectedType) {
+async function poolChange(request, doc, action, path, body, expectedAccount) {
   const keys = body.id || body.pool?.startsWith('key:') ? liveKeys(await request('/llmux/keys')) : [];
   if (body.pool) poolTarget(doc, keys, body.pool);
   if (body.id) fresh(keys.some(k => k.id === body.id));
@@ -110,6 +111,7 @@ async function poolChange(request, doc, action, path, body, expectedType) {
   let payload = body;
   switch (action) {
     case 'pools':
+      if (doc.guarded_writes !== true) fail(503,'upgrade_required');
       if (poolRows(doc).some(p => p.name === body.name)) fail(409, 'duplicate');
       payload = {...body,create_only:true};
       expected = {name:body.name, mode:body.mode ?? null, created:true};
@@ -123,7 +125,7 @@ async function poolChange(request, doc, action, path, body, expectedType) {
     case 'pools/assign': expected = {account:body.account, pool:body.pool}; break;
     default: expected = body;
   }
-  const { ok, entry } = await request(path,payload,expectedType);
+  const { ok, entry } = await request(path,payload,expectedAccount);
   verify(ok === true && record(entry) && Object.entries(expected).every(([k,v]) => isDeepStrictEqual(entry[k],v)));
   if (action === 'pools/assign') {
     // A reset-based loan can legitimately have no end yet, until the next poll.
@@ -193,17 +195,19 @@ async function rosterChange(request, admin, action, path, body) {
   const doc = await request('/llmux/dashboard');
   const rows = accounts(doc);
   const target = body.account || (action === 'remove-account' && body.name);
-  let expectedType;
+  let expectedAccount;
   if (target) {
     const account = rows.find(row => row.name === target);
     fresh(account);
-    if (!admin) {
-      if (!isSubscription(account.type)) fail(403, 'forbidden');
-      if (['pause-account','remove-account','pools/assign'].includes(action)) expectedType = account.type;
+    if (!admin && !isSubscription(account.type)) fail(403, 'forbidden');
+    if (['pause-account','remove-account','pools/assign'].includes(action)) {
+      if (doc.guarded_writes !== true || !validRevision(account.revision)) fail(503,'upgrade_required');
+      fresh(!body.expected_revision || body.expected_revision === account.revision);
+      expectedAccount = account;
     }
   }
   if (action === 'pools' || action.startsWith('pools/') || action === 'keys/pools') {
-    return poolChange(request, doc, action, path, body, expectedType);
+    return poolChange(request, doc, action, path, body, expectedAccount);
   }
   if (action === 'refresh-usage' || action.startsWith('reset-credits')) return usage(request, action, path, body, rows);
 
@@ -218,7 +222,7 @@ async function rosterChange(request, admin, action, path, body) {
       (reply.name === body.name || reply.name === fallback) && publicLabel(reply.name));
     return {ok:true, name:reply.name, type:'apikey', added:true};
   }
-  const reply = await request(path,body,expectedType);
+  const reply = await request(path,body,expectedAccount);
   verify(reply.ok === true);
   switch (action) {
     case 'remove-account':
@@ -257,6 +261,7 @@ export function createControl(options) {
   async function loginAction(request, {action, body, sessionId, role, revision}, path) {
     if (action === 'login/complete') fail(410,'login_expired');
     if (!sessionId) fail(403,'forbidden');
+    if (role !== 'admin') fail(503,'login_unavailable');
     if (action === 'login/start') {
       check(!body.replace);
       const reply = await request(path,body);
@@ -303,10 +308,28 @@ export function createControl(options) {
         if (remote) view.remote_login = true;
         return view;
       }
+      case 'keys/role': {
+        const directory = await request('/llmux/keys');
+        if (directory.account_management !== true) fail(422,'unsupported');
+        const current = liveKeys(directory,true).find(k => k.id === body.id);
+        fresh(current && current.role === body.expected_role && body.role !== current.role &&
+          (!current.suspended || body.role === 'default'));
+        const reply = await request(path,body);
+        verify(reply.ok === true && reply.id === body.id && reply.role === body.role);
+        return {ok:true, id:reply.id, role:reply.role};
+      }
       case 'login/complete':
       case 'login/start':
       case 'login/status':
-      case 'login/cancel': return remote ? remote(input,key) : loginAction(request,input,path);
+      case 'login/cancel': {
+        if (!remote) return loginAction(request,input,path);
+        // Check daemon capability before the last SSO grant check. A
+        // pre-upgrade daemon would ignore the browser registration guard.
+        return remote({...input,authorizeLogin:async () => {
+          if ((await request('/llmux/keys')).guarded_writes !== true) fail(503,'upgrade_required');
+          return input.authorizeLogin();
+        }},key);
+      }
       case 'settings': return settingsReceipt(body,await request(path,body));
       case 'scheduler-mode': {
         const reply = await request(path,body);

@@ -137,3 +137,19 @@
   .cfg-layout ui-settings-nav { position: static; }
   .cfg-fields, .cfg-fields section { scroll-margin-block-start: 64px; }
 }
+
+#v-keys .key-intro { display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; margin-bottom:24px; }
+#v-keys .key-intro h2 { font-size:18px; font-weight:650; margin:0; letter-spacing:-.02em; }
+#v-keys .key-intro p, #v-keys .key-footnote { margin:5px 0 0; color:var(--ui-text-secondary); font-size:14px; line-height:1.6; }
+#v-keys .grant-role[data-kind="account_manager"] { color:var(--ui-accent); font-weight:600; }
+#v-keys .grant-actions { justify-content:flex-end; min-width:90px; }
+#v-keys .grant-identity code { font:12px var(--ui-mono); }
+#v-keys .grant-form dd { overflow-wrap:anywhere; font-family:var(--ui-mono); }
+#v-keys .key-footnote { font-size:13px; margin-top:18px; }
+@media (max-width:639px) {
+  #v-keys .key-intro { gap:10px; }
+  #v-keys .key-intro p { font-size:13px; }
+  #v-keys .key-intro .ui-btn { width:100%; }
+  :is(#v-access,#v-keys,#v-settings) .subnav { column-gap:14px; }
+  :is(#v-access,#v-keys,#v-settings) .subnav button { font-size:13px; }
+}

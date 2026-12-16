@@ -132,6 +132,8 @@ export function createSubscriptions(ctx) {
         if (![doc?.accounts,doc?.keys,doc?.pools,doc?.default_pools].every(Array.isArray)) throw new Error('구독 목록을 확인할 수 없습니다.');
         if (!admin) doc.accounts = doc.accounts.filter(a => subscription(a.type));
         page.doc = doc;
+        if (doc.upgrade_required) notice('구독과 풀을 안전하게 변경하려면 데몬 업데이트가 필요합니다.');
+        else if (doc.hidden_accounts) notice('표시할 수 없는 계정 '+doc.hidden_accounts+'개가 있습니다. CLI에서 이름을 확인하세요.');
         paint();
         return true;
       } catch (err) {

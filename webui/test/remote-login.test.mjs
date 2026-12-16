@@ -28,7 +28,7 @@ async function setup(t, options = {}) {
     if (req.url === '/llmux/dashboard') await delay(10);
     const body = {
       '/llmux/dashboard': {accounts:[],pools:[]},
-      '/llmux/keys': {keys:[]},
+      '/llmux/keys': {keys:[],guarded_writes:options.guarded !== false},
       '/llmux/status': {default_pools:[]},
       '/llmux/login/start': {ok:true,state:'desktop',provider:'codex'}
     }[req.url];
@@ -85,7 +85,13 @@ test('browser handoff is scoped, single-use, has no desktop fallback and never e
   assert.deepEqual(done,{phase:'done',account:'kept-label'});
   assert.equal(checks,1);
   assert.equal(await f.committed(),'codex');
-  await denied(f.post('complete',{state,callback}),410);
+  assert.deepEqual(await f.post('complete',{state,callback}),done);
+  assert.deepEqual(await f.post('status',{state}),done);
+  await denied(f.post('status',{state},{sessionId:'two'}),403);
+  assert.equal(await f.committed(),'codex');
+  const future = Date.now() + 31000;
+  t.mock.method(Date,'now',()=>future);
+  await denied(f.post('status',{state}),410);
   assert.ok(f.calls.every(path=>!path.includes('login')));
 });
 
@@ -99,7 +105,7 @@ test('Grok exposes only a device link and user code, registration waits for an a
   await assert.rejects(f.committed(),{code:'ENOENT'});
   await denied(f.post('status',{state},{sessionId:'two'}),403);
   assert.deepEqual(await f.post('status',{state}),{phase:'done',account:'kept-label'});
-  assert.deepEqual(f.calls,[]);
+  assert.deepEqual(f.calls,['/llmux/keys']);
 });
 
 test('role and grant changes invalidate pending logins and OpenRouter is admin only', async t => {
@@ -173,7 +179,8 @@ test('pending remote login can only be replaced explicitly in its own session be
   await assert.rejects(f.committed(),{code:'ENOENT'});
 
   const desktop = await setup(t,{loginHelper:null});
-  await denied(desktop.post('start',{provider:'codex',replace:true}),400);
+  await denied(desktop.post('start',{provider:'codex',replace:true}),503);
+  await denied(desktop.post('start',{provider:'codex',replace:true},{role:'admin'}),400);
   assert.deepEqual(desktop.calls,[]);
 });
 
@@ -218,4 +225,11 @@ test('web API key creation is always create-only, including after a slow dashboa
   const wire=f.keyRequest();
   assert.match(wire.name,/^sample~[A-Za-z0-9_-]{22}$/);
   assert.deepEqual(wire,{...payload,name:wire.name,web_login_name:'sample',create_only:true});
+});
+
+test('the helper receives no commit permission on an unguarded daemon',async t=>{
+  const f=await setup(t,{guarded:false});
+  const {state}=await f.start();
+  await denied(f.post('complete',{state,callback}),503);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
 });

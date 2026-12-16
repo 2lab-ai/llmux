@@ -26,7 +26,8 @@ function dashboard() {
   const now = Date.now(), day = Math.floor(now / 86400000), hour = Math.floor(now / 3600000);
   const uid = session_id => JSON.stringify({ session_id, device_id: canary });
   return {
-    accounts: [{ name: 'seat', type: 'oauth', paused: false, pool: 'shared', healthy: true, status: 'ok' }],
+    guarded_writes: true,
+    accounts: [{ name: 'seat', revision:'x'.repeat(43), type: 'oauth', paused: false, pool: 'shared', healthy: true, status: 'ok' }],
     pools: [{ name: 'shared', members: ['seat'] }], config_path: canary, session_labels: { [uid(sid)]: canary },
     client_keys: [{ id: canary, name: canary, email: 'secret@example.test' }],
     activity: {
@@ -80,7 +81,7 @@ async function fixture(t, { local = false, explicit = true, remoteLogin = false 
     state.calls.push(req.url);
     await state.onDaemon?.(url.pathname, req.method);
     if (req.headers['x-api-key'] !== 'proxy-key-for-tests') return json(401, {});
-    if (url.pathname === '/llmux/keys') return json(200, { keys: state.keys || [] });
+    if (url.pathname === '/llmux/keys') return json(200, { keys: state.keys || [], guarded_writes:true });
     if (url.pathname === '/llmux/keys/pools') return json(200, { ok: true, entry: { id: 'k-one', pools: [] } });
     if (url.pathname === '/llmux/status') return json(200, { default_pools: [] });
     if (url.pathname === '/llmux/login/start') return json(200, { ok: true, provider: 'grok', state: 'login-task' });
@@ -436,7 +437,7 @@ test('remote login requires the original manager, trusted origin and a fresh gra
   const done = await post('complete',next);
   assert.equal(done.status,200);
   assert.deepEqual(await done.json(),{phase:'done',account:'kept-label'});
-  assert.equal((await post('complete',next)).status,410);
+  assert.deepEqual(await (await post('complete',next)).json(),{phase:'done',account:'kept-label'});
   assert.equal(fs.readFileSync(f.config+'.committed','utf8'),'codex');
   assert.equal(f.calls.some(url=>url.includes('/llmux/login/')),false);
 });

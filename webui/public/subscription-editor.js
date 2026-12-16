@@ -202,6 +202,10 @@ export function editor(page) {
   async function commit(action,body,success,after) {
     if (!page.alive()) return;
     progress('변경 중…');
+    if (['pause-account','remove-account','pools/assign'].includes(action)) {
+      const selected = page.doc.accounts.find(row => row.name === (body.account ?? body.name));
+      if (selected?.revision) body = {...body,expected_revision:selected.revision};
+    }
     const reply = await page.post(action,body);
     if (!page.alive()) return;
     progress('적용 확인 중…');

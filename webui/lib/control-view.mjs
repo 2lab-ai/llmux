@@ -2,7 +2,7 @@
 // record, even for admins. In particular, errors can contain upstream bodies.
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { containsKey, publicLabel as clean, identifier, isSubscription, label, mode, namedPool, poolOrder, record, settings, upstream, verify } from './control-schema.mjs';
+import { containsKey, publicLabel as clean, identifier, isSubscription, label, mode, namedPool, poolOrder, record, settings, upstream, validRevision, verify } from './control-schema.mjs';
 
 const bool = v => typeof v === 'boolean';
 const numeric = v => Number.isFinite(v);
@@ -55,6 +55,7 @@ export function warnings(doc) {
 
 function accountView(row, admin, defaultWeeklyMax) {
   const view = pick(row, 'name type pool pool_label', 'order pool_until cooldown_until', 'healthy paused');
+  if (validRevision(row.revision)) view.revision = row.revision;
   if (['active','ok','auth_failed','cooldown'].includes(row.status)) view.status = row.status;
   view.seven_day = quota(row.seven_day);
   view.fable_weekly = quota(row.fable_weekly);
@@ -78,16 +79,21 @@ function accountView(row, admin, defaultWeeklyMax) {
 }
 
 export function accounts(doc) {
-  verify(Array.isArray(doc.accounts) && doc.accounts.every(a => clean(a?.name) && identifier(a.type)));
-  verify(new Set(doc.accounts.map(a => a.name)).size === doc.accounts.length);
-  return doc.accounts;
+  verify(Array.isArray(doc.accounts));
+  const rows = doc.accounts.filter(a => clean(a?.name) && identifier(a.type));
+  verify(new Set(rows.map(a => a.name)).size === rows.length);
+  return rows;
 }
 
-export function liveKeys(doc) {
+export function liveKeys(doc, includeRole = false) {
   verify(Array.isArray(doc.keys));
   const rows = doc.keys.filter(k => k?.revoked_at_ms == null);
   verify(rows.every(k => identifier(k?.id) && clean(k.name) && bool(k.suspended) && (k.pools == null || poolOrder(k.pools))));
-  return rows.map(k => ({ ...pick(k, 'id name email', '', 'suspended'), pools:k.pools ?? null }));
+  return rows.map(k => ({
+    ...pick(k, 'id name email', '', 'suspended'), pools:k.pools ?? null,
+    ...(includeRole && doc.account_management === true && ['admin','default','account_manager'].includes(k.kind)
+      ? {role:k.kind} : {})
+  }));
 }
 
 export function poolRows(doc) {
@@ -147,18 +153,22 @@ export async function readControl(request, admin, configPath, key) {
   const [doc, keyData, status] = await Promise.all([
     request('/llmux/dashboard'), request('/llmux/keys'), request('/llmux/status')
   ]);
-  const rows = accounts(doc).filter(a => admin || isSubscription(a.type));
+  const visible = accounts(doc);
+  const rows = visible.filter(a => admin || isSubscription(a.type));
   const names = new Set(rows.map(a => a.name));
-  const keys = liveKeys(keyData);
+  const keys = liveKeys(keyData, admin);
   const pools = poolRows(doc)
     .filter(p => p.name === 'shared' || namedPool(p.name) || keys.some(k => p.name === 'key:' + k.id))
     .map(p => ({ name:p.name, mode:p.mode ?? null, members:p.members.filter(name => names.has(name)) }));
   verify(poolOrder(status.default_pools));
   const view = { accounts:rows.map(a => accountView(a,admin,doc.select_params?.seven_day_max)), keys, pools, default_pools:status.default_pools };
+  if (doc.guarded_writes !== true) view.upgrade_required = true;
+  if (admin && visible.length < doc.accounts.length) view.hidden_accounts = doc.accounts.length - visible.length;
   const [saved, models] = await Promise.all([
     savedSettings(configPath, doc.config_path, key, admin, view.accounts), admin ? codexModels(request) : undefined
   ]);
   if (!admin) return redactKey(view, key);
+  view.account_management = keyData.account_management === true;
   if (saved) view.saved_settings = saved;
   view.codex_models = models;
   Object.assign(view, pick(doc,'version current quota_display','port refresh_ahead_secs evaluate_tick_secs',

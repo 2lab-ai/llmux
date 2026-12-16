@@ -12,7 +12,7 @@ const root = document.documentElement;
 const scheme = matchMedia('(prefers-color-scheme: dark)');
 const previewMode = url => url.searchParams.has('anon') || url.searchParams.has('shot');
 const preview = previewMode(new URL(location.href));
-const primary = { pools: 'accounts', access: 'settings' };
+const primary = { pools: 'accounts', access: 'settings', keys: 'settings' };
 const pathOf = view => view === 'sessions' ? '/' : '/' + view;
 const roleDescription = {
   member: '팀 전체의 작업 상태를 볼 수 있습니다.',
@@ -62,7 +62,7 @@ bar.addEventListener('ui-account', event => {
     : roles[role] + ' · ' + roleDescription[role];
   const nav = $('account-links');
   nav.replaceChildren();
-  for (const key of ['pools', 'access']) {
+  for (const key of ['pools', 'access', 'keys']) {
     if (!modules.has(key)) continue;
     const button = document.createElement('button');
     button.type = 'button';
@@ -210,6 +210,7 @@ function mount(who) {
     const settings = createSettings(ctx);
     modules.set('settings', settings);
     modules.set('access', settings);
+    modules.set('keys', settings);
   }
   $('gate').hidden = true;
   renderRoute();

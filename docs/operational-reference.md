@@ -21,7 +21,8 @@ This is the detailed, operational half of the docs: every command, the daemon/da
 | `accounts resets ACCOUNT` | List the account's upstream rate-limit reset entitlements. Read-only — it can never redeem. |
 | `accounts reset ACCOUNT [--credit-id ID] [--request-id ID] [--yes]` | Redeem exactly ONE rate-limit reset. A TTY confirmation names the account and the reset; a non-TTY requires `--yes`. The request id is minted by the client, printed before the send, and must be REUSED (`--request-id`) to retry an uncertain attempt. |
 | `remove <name> [--yes]` | Remove an account by name. |
-| `key new --name L [--email E] [--admin]` | Issue a downstream client key (multi-tenant). The secret is printed once and never stored. |
+| `key new --name L [--email E] [--account-manager\|--admin]` | Issue a downstream client key (multi-tenant). The secret is printed once and never stored. |
+| `key role <id-or-name> account-manager\|default` | Grant or remove subscription management on a single ordinary key. An administrator can also use **설정 → API 키 권한** in WebUI. |
 | `key list` | List issued client keys (id, name, email, kind, state, prefix). A key whose pre-rotation secret was sent since the daemon started gets a second line with the count and how long ago the last one came. |
 | `key suspend\|resume\|remove\|rotate <id\|name>` | Suspend/resume/revoke/rotate a key. Takes effect on the very next request — no restart. `remove` is a soft-revoke: usage history keeps its name/email. `rotate` issues a new secret under the same attribution id; for 7 days the old secret is still metered to the key when a client on the daemon's own machine sends it to `/v1/messages`, and refused everywhere else (see [Multi-tenant client keys](#multi-tenant-client-keys)). |
 | `key pools <id\|name> [POOL…]` | Set the key's extra pools, walked after its own pool and before `shared`; no pools clears the key's order so it follows the default order (see [Subscription pools](#subscription-pools)). |
@@ -648,18 +649,25 @@ usage is recorded per tenant (name + email) instead of one anonymous pool.
   `{ "remote": { "host": "<server>", "api_key": "lmk-…" } }` — `llmux run`
   then works unchanged and every request is attributed to that key.
 - Authorization is two-axis: the key decides the *tenant* (attribution), its
-  kind decides the *scope*. `default` keys reach the data plane
+  role decides the *scope*. Plain `default` keys reach the data plane
   (`/v1/*`, `/models`) and one read of their own, `GET /llmux/me` — the pools
   the key walks ([Your own pools](#your-own-pools-llmux-me)); `admin` keys (and
   the config's own `proxy.api_key`) also unlock the rest of the `/llmux/*`
   control plane — key management, account mutation, dashboard/status
   reads. Loopback is NOT a privilege: control
-  calls need an admin credential even from localhost (the local CLI presents
+  calls need an appropriate credential even from localhost (the local CLI presents
   `proxy.api_key` automatically). Keyless requests are loopback-only and are
   metered as the `local` tenant; keyless remote is refused. Every `/llmux/*`
   answer except `/llmux/models` — refusals included — carries
   `Cache-Control: no-store` and `Vary: x-api-key, authorization`, so a cache
   in front of the daemon never replays one credential's answer to another.
+- With `llmux key new --name laptop --account-manager` or
+  `llmux key role laptop account-manager`, the key also gets a scoped
+  dashboard, provider sign-in, pause/resume, removal, subscription assignment
+  and key pool order. `llmux key role laptop default` removes this grant. The
+  secret, attribution and model routing stay intact. Full administrator
+  credentials cannot be granted or edited through this role selector.
+  See [remote subscriptions](llmux-islands.md#remote-daemon).
 - `suspend`/`remove`/`rotate` bite on the next request without a restart
   (the daemon keeps a live key registry; disk and memory update together).
 - After `rotate`, a client on the daemon's own machine that still sends the
@@ -894,7 +902,7 @@ What each credential sees:
 - **Names the key holder does see:** its own key name and the names of the pools in its order, both chosen by the operator — name pools with that in mind.
 - **An admin key or `proxy.api_key`:** the same view with account names as labels. `proxy.api_key` walks the default order, then `shared`.
 - **No key, or a key the daemon does not know, from the daemon's own machine:** `403` — there is no key to describe. A revoked, suspended or rotated-out key gets `401`.
-- Everything else under `/llmux/` still needs an admin credential. A default key gets `403` on `/llmux/status`, `/llmux/keys`, `POST /llmux/me` and any `/llmux/me/…` path; an admin gets `405` for that `POST` and `404` under `/llmux/me/`.
+- Beyond the self view, model catalog and explicitly delegated subscription operations, `/llmux/` requires an administrator. A default key gets `403` on `/llmux/status`, `/llmux/keys`, `POST /llmux/me` and any `/llmux/me/…` path; an admin gets `405` for that `POST` and `404` under `/llmux/me/`.
 
 ## Daemon and dashboard
 
@@ -912,7 +920,7 @@ Only one process can own port 3456 — normally the background daemon created by
 - `llmux server`, when a llmux daemon already owns the port, prints `daemon already running (pid N) — attaching…` and enters attach mode instead of failing with `Address already in use`.
 - A foreign process on the port remains a clean error and is never overwritten.
 
-Both attach paths read `GET /llmux/dashboard`, a control-plane route that needs an admin credential: the local CLI presents `proxy.api_key` automatically, and a remote client needs an admin-scope issued key or the daemon's `proxy.api_key`. Attach mode's mutations (manual account switch, usage refresh, scheduler mode, config-tab edits) go through the same `/llmux/*` control plane with that credential; attach mode never binds the port or starts a daemon.
+Both full attach paths read `GET /llmux/dashboard`. Full dashboard data needs an admin credential. The account manager projection has only subscriptions and pool targets. For full access, the local CLI presents `proxy.api_key` automatically, and a remote client needs an admin-scope issued key or the daemon's `proxy.api_key`. Attach mode's mutations (manual account switch, usage refresh, scheduler mode, config-tab edits) go through the same `/llmux/*` control plane with that credential; attach mode never binds the port or starts a daemon.
 
 ## Demo, recording, and privacy modes
 

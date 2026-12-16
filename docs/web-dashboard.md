@@ -21,7 +21,7 @@ open a private task URL, even for their own work. A verified Google viewer
 may see **나** next to an owner alias when the address matches an unrevoked
 client key. This hint grants no additional access.
 
-To delegate, open **설정 → 접근 권한** (`/access`), select **권한 추가**, enter
+To delegate, open **설정 → 웹 접근 권한** (`/access`), select **권한 추가**, enter
 the sign-in email, choose a role and review its scope before confirming.
 Email-only grants require verified Google sign-in. No invitation is sent.
 For Slack or Microsoft, have the operator bind the verified issuer subject
@@ -33,6 +33,24 @@ Web roles, [client keys](operational-reference.md#multi-tenant-client-keys)
 and subscription assignment are independent. A web grant issues no key.
 Removing a grant leaves CLI access and pool routing unchanged. Review them
 separately when a user leaves.
+
+## Delegate one API key
+
+1. Open **설정 → API 키 권한** (`/keys`) as an administrator. Search for
+   the name, email or key ID. Verify the ID when a user has several devices.
+2. Choose **권한 변경 → 계정 관리자** and confirm. Only that key gets
+   subscription management. Every device using that key gets the same scope.
+   The console shows the saved role after checking it with the daemon.
+3. Open **다른 Mac에서 연결** for the host and port to use in
+   [Islands](llmux-islands.md#remote-daemon). Use the secret saved at issue
+   time. The key editor never shows or resets it.
+4. Select **모델 호출** to withdraw management and retain inference.
+   Suspend or revoke the key separately to stop new requests altogether.
+
+A web invitation, the API key grant, and a subscription assignment are
+independent. A delegated key can manage the server's subscriptions and
+user pool assignments. It cannot grant access or read individual requests.
+The administrator key type is managed separately by the CLI.
 
 ## Follow team tasks
 

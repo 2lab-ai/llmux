@@ -206,14 +206,35 @@ The app capture needs a one-time macOS **Screen Recording** grant for the termin
 
 The local control handoff requires a local CLI configuration. It shipped on macOS in v0.2.25 and on Linux in the first Homebrew build. The key stays out of view state, preferences, logs and the clipboard.
 
-A remote connection needs two things you provide:
+### Manage subscriptions from another Mac
 
-- **An HTTPS endpoint.** This is the app's own rule: any non-loopback endpoint must use HTTPS, HTTP is allowed only for loopback, and redirects are denied. llmux does not terminate TLS; the CLI's remote mode is plain HTTP over a trusted overlay. Put an HTTPS reverse proxy in front of the remote daemon.
-- **An admin-scope key.** Control reads such as dashboard and status require admin scope; keys issued by default are data-plane only and fail here.
+1. Update the daemon, WebUI and macOS app together. Ask a WebUI administrator to
+   [grant Account Manager to your issued key](web-dashboard.md#delegate-one-api-key).
+2. In the Islands menu expand **llmux connection**. Enter the WebUI hostname,
+   the HTTPS port (usually 443) and that key. Choose **Apply & reconnect**.
+   HTTPS is mandatory outside loopback and redirects are refused. Changing
+   the host or port requires a replacement key. Returning to local discards it.
+3. The **Subscriptions** panel lists the connected server's subscriptions.
+   Use **Connect account** for Claude, ChatGPT, Gemini or Grok. Complete
+   sign-in in the browser on this Mac. Islands reserves the loopback return
+   before opening the provider page. Grok uses a device approval link and code.
+   The remote server stores the subscription. Only connect accounts you
+   are authorized to place on that server.
+4. Use the existing tile menu to pause, resume, remove or assign a subscription
+   to a user's pool. Refresh after a conflict. Administrators can adjust a
+   user's complete pool order in WebUI.
 
-Set the HTTPS host, port and control key in **Connection settings** (**llmux connection** in the Linux preview menu). A stored remote key is bound to that endpoint: changing host/port requires an explicit replacement, and switching to local discards it.
+An ordinary inference key cannot open the panel. A delegated key cannot
+inspect request details, change global settings, add raw API credentials
+or manage other keys. A new dashboard read reflects revocation, and each
+operation checks access on the server. Browser handoffs expire after five
+minutes. A different key, a replacement secret or a new grant cannot finish
+the old login.
 
-Do not expose mutating llmux endpoints to an untrusted network without the API key.
+The direct daemon also supports HTTPS via a separate reverse proxy.
+A full admin key on that endpoint retains full controls. The local CLI
+handoff still supplies admin access without pasting a key. The remote
+browser callback described here is available in the macOS app.
 
 ## Troubleshooting
 

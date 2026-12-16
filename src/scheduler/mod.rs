@@ -711,7 +711,24 @@ pub struct AccountFingerprint {
     pub digest: String,
 }
 
+/// A process-scoped, opaque version for control clients. Computed solely
+/// from the entry generation, never from a name, token or credential hash.
+/// Restarting invalidates outstanding versions even if the counter repeats.
+fn control_revision(generation: u64) -> String {
+    use sha2::{Digest, Sha256};
+    static INSTANCE: std::sync::LazyLock<ulid::Ulid> = std::sync::LazyLock::new(ulid::Ulid::new);
+    let mut hash = Sha256::new();
+    hash.update(INSTANCE.to_bytes());
+    hash.update(generation.to_le_bytes());
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash.finalize())
+}
+
 impl AccountFingerprint {
+    pub(crate) fn revision(&self) -> String {
+        control_revision(self.generation)
+    }
+
     fn of(account: &AccountState) -> Self {
         Self {
             identity: credential_identity(&account.credential),
@@ -1530,6 +1547,18 @@ impl AccountPool {
 
     pub fn snapshot(&self) -> PoolSnapshot {
         self.read().snapshot()
+    }
+
+    /// Read the roster and its versions under the same guard. This stays
+    /// out of the scheduler's per-request snapshot path.
+    pub(crate) fn control_snapshot(&self) -> (PoolSnapshot, BTreeMap<String, String>) {
+        let state = self.read();
+        let versions = state
+            .accounts
+            .iter()
+            .map(|a| (a.id.0.clone(), control_revision(a.generation)))
+            .collect();
+        (state.snapshot(), versions)
     }
 
     /// Credential of one account, cloned (the usage poller needs the live

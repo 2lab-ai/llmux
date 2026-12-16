@@ -72,6 +72,45 @@ export function publicRoster({ revision, grants }) {
   return { revision, grants: grants.map(({ email, role }) => ({ email, role })) };
 }
 
+// Publish the lock and its unique owner marker atomically. POSIX rename
+// cannot replace a nonempty directory. Only prune the exact marker of a
+// dead writer, never an active or unrecognized owner. A successor's marker
+// has a different name even when two processes race to recover.
+function acquire(lock) {
+  const owner = process.pid + '-' + crypto.randomUUID();
+  const staging = lock + '.' + owner;
+  fs.mkdirSync(staging, {mode:0o700});
+  try {
+    fs.writeFileSync(path.join(staging,owner),'',{flag:'wx',mode:0o600});
+    for (let i=0;i<3;i++) {
+      try {
+        fs.renameSync(staging,lock);
+        return () => {
+          fs.unlinkSync(path.join(lock,owner));
+          try { fs.rmdirSync(lock); }
+          catch (err) { if (!['ENOENT','ENOTEMPTY','EEXIST'].includes(err.code)) throw err; }
+        };
+      } catch (err) {
+        if (!['ENOTEMPTY','EEXIST'].includes(err.code)) throw err;
+      }
+      try {
+        if (!fs.lstatSync(lock).isDirectory()) fail(503);
+        const entries = fs.readdirSync(lock);
+        if (!entries.length) continue;
+        const match = entries.length === 1 && /^([1-9]\d{0,9})-[a-f\d-]{36}$/.exec(entries[0]);
+        if (!match) fail(409);
+        try { process.kill(Number(match[1]),0); fail(409); }
+        catch (err) { if (err.code !== 'ESRCH') fail(409); }
+        fs.unlinkSync(path.join(lock,entries[0]));
+      } catch (err) { if (err.code !== 'ENOENT') throw err; }
+    }
+    fail(409);
+  } finally {
+    fs.rmSync(path.join(staging,owner),{force:true});
+    try { fs.rmdirSync(staging); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+  }
+}
+
 export function createRoster({ file, required, requireAdmins = false, configPath, publicDirs }) {
   const real = p => fs.realpathSync(p);
   const location = path.resolve(file);
@@ -79,7 +118,12 @@ export function createRoster({ file, required, requireAdmins = false, configPath
   function read() {
     let fd;
     try {
-      const dir = real(path.dirname(location));
+      let dir;
+      try { dir = real(path.dirname(location)); }
+      catch (err) {
+        if (err.code === 'ENOENT' && !required && !pinned) return {version:1,revision:0,grants:[]};
+        throw err;
+      }
       const target = path.join(dir, path.basename(location));
       if (target === path.resolve(configPath) || publicDirs.some(root => {
         if (!fs.existsSync(root)) return false;
@@ -111,10 +155,10 @@ export function createRoster({ file, required, requireAdmins = false, configPath
     // adjacent exclusive lock also serializes separate server processes.
     const lock = location + '.lock';
     const tmp = location + '.' + crypto.randomUUID() + '.tmp';
-    let locked = false, created = false;
+    let release, created = false;
     try {
-      fs.mkdirSync(lock, { mode: 0o700 });
-      locked = true;
+      if (!required && !pinned) fs.mkdirSync(path.dirname(location),{recursive:true,mode:0o700});
+      release = acquire(lock);
       const doc = read();
       if (actor.me && authorize(doc, actor.me).role !== 'admin') fail(403);
       if (actor.user.email === email || doc.admins?.some(a => a.email === email)) fail(400);
@@ -139,7 +183,7 @@ export function createRoster({ file, required, requireAdmins = false, configPath
       fail(err.code === 'EEXIST' ? 409 : 503);
     } finally {
       if (created) fs.rmSync(tmp, { force: true });
-      if (locked) fs.rmdirSync(lock);
+      release?.();
     }
   }
   return { read, change };

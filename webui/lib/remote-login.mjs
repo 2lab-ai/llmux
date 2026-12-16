@@ -25,7 +25,7 @@ function authorizeURL(provider, raw, key) {
   const params = new URL(raw).searchParams;
   const router = provider === 'openrouter';
   const fields = router ? ['callback_url'] : ['client_id','response_type','redirect_uri','scope','state'];
-  if (provider !== 'gemini') fields.push('code_challenge','code_challenge_method');
+  fields.push('code_challenge','code_challenge_method');
   verify(fields.every(name=>params.has(name)) && (router || params.get('response_type') === 'code'));
   for (const [name,value] of params) {
     // Claude's literal code=true is the only "code" allowed on an outgoing link.
@@ -35,7 +35,7 @@ function authorizeURL(provider, raw, key) {
   const uri = params.get(router ? 'callback_url' : 'redirect_uri');
   verify(redirect.test(uri) && Number(new URL(uri).port) > 0 && !params.has(router ? 'redirect_uri' : 'callback_url'));
   verify(router ? !params.has('state') : random(params.get('state')));
-  if (provider !== 'gemini') verify(random(params.get('code_challenge')) && params.get('code_challenge_method') === 'S256');
+  verify(random(params.get('code_challenge')) && params.get('code_challenge_method') === 'S256');
   return raw;
 }
 
@@ -94,9 +94,10 @@ function startProcess({loginHelper,daemon,configPath},provider,key) {
     async result() {
       child.stdin.end('commit\n');
       const reply = await read();
-      verify(Object.keys(reply).length === 1 && publicLabel(reply.account) &&
+      const unresolved = provider === 'gemini' && reply.warning === 'project_unresolved';
+      verify(Object.keys(reply).length === (unresolved ? 2 : 1) && publicLabel(reply.account) &&
         (await stream.next()).done && await closed);
-      return {phase:'done',account:reply.account};
+      return {phase:'done',account:reply.account,...(unresolved ? {warning:'project_unresolved'} : {})};
     }
   };
 }
@@ -127,8 +128,8 @@ export function createRemoteLogin(options,deviceCode) {
   async function start({body:{provider,replace},sessionId,role,revision},key) {
     const previous = [...jobs.values()].find(job=>job.sessionId === sessionId);
     if (previous) {
-      if (previous.committing) fail(409,'busy');
-      const pending = !previous.failed && previous.deadline > Date.now() &&
+      if (previous.committing && !previous.receipt) fail(409,'busy');
+      const pending = !previous.receipt && !previous.failed && previous.deadline > Date.now() &&
         previous.role === role && previous.revision === revision;
       if (pending && !replace) fail(409,'login_pending');
       stop(previous);
@@ -183,6 +184,11 @@ export function createRemoteLogin(options,deviceCode) {
         stop(job);
         fail(403,'forbidden');
       }
+      if (job.receipt) {
+        active(job);
+        if (action === 'login/cancel') return {ok:true,cancelled:false};
+        return job.receipt;
+      }
       if (job.failed) {
         active(job);
         check(action === 'login/status' || action === 'login/cancel');
@@ -211,8 +217,18 @@ export function createRemoteLogin(options,deviceCode) {
         job.committing = true;
         clearTimeout(job.timer);
         job.timer = setTimeout(()=>stop(job),15000);
-        return await job.proc.result();
-      } finally { stop(job); }
+        const receipt = await job.proc.result();
+        active(job);
+        // A dropped reply may be retried or polled by the same verified
+        // session. Retain only the receipt; do not exchange the code again.
+        dispose(job);
+        job.receipt = receipt;
+        clearTimeout(job.timer);
+        job.deadline = Date.now()+30000;
+        job.timer = setTimeout(()=>stop(job),30000);
+        job.timer.unref();
+        return receipt;
+      } finally { if (!job.receipt) stop(job); }
     } catch (err) {
       // The SSO resolver throws a status-only error (no control DTO).
       if (err.publicBody || [401,403,503].includes(err.status)) throw err;

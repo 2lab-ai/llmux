@@ -1,4 +1,5 @@
 import { display, edit, resetKey, rows, saveSettings, sections, timingLabel } from './settings-model.js';
+import { renderKeyRoles } from './settings-keys.js';
 import { renderAccess } from './settings-access.js';
 
 function editor(row) {
@@ -273,7 +274,7 @@ export function createSettings(ctx) {
   }
   async function show(view) {
     hide();
-    if (!ctx.who?.isAdmin || ctx.who.role !== 'admin' || ctx.preview || !['access', 'settings'].includes(view)) return;
+    if (!ctx.who?.isAdmin || ctx.who.role !== 'admin' || ctx.preview || !['access', 'settings', 'keys'].includes(view)) return;
     const token = generation;
     const root = mounted = document.getElementById('v-' + view);
     const current = () => token === generation && root.isConnected && ctx.who.isAdmin && ctx.who.role === 'admin';
@@ -283,7 +284,8 @@ export function createSettings(ctx) {
       </div></header>
       <nav class="subnav" aria-label="설정 메뉴">
         <button type="button" data-view="settings">데몬 설정</button>
-        <button type="button" data-view="access">접근 권한</button>
+        <button type="button" data-view="access">웹 접근 권한</button>
+        <button type="button" data-view="keys">API 키 권한</button>
       </nav><div class="cfg-content"><p role="status">불러오는 중…</p></div>`;
     for (const button of root.querySelectorAll('[data-view]')) {
       if (button.dataset.view === view) button.setAttribute('aria-current', 'page');
@@ -298,6 +300,7 @@ export function createSettings(ctx) {
       ]);
       if (!current()) return;
       if (view === 'settings') renderConfig(ctx, root, data, state, current, kit.applySettingsFilter);
+      else if (view === 'keys') renderKeyRoles(ctx, root, data, current);
       else renderAccess(ctx, root, data, current);
     } catch {
       if (current()) root.querySelector('.cfg-content').innerHTML =

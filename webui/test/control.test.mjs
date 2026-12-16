@@ -8,7 +8,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const subscription = { name: 'sub+one@example.test', type: 'oauth', status: 'active', order: 1,
+const subscription = { revision:'x'.repeat(43), name: 'sub+one@example.test', type: 'oauth', status: 'active', order: 1,
   healthy: true, paused: false, pool: 'shared', pool_label: 'global',
   seven_day: { utilization: 0.73, resets_at: 2100000000, extra: 'PRIVATE' },
   fable_weekly: null, plan: { label: 'pro', secret: 'PRIVATE' },
@@ -28,6 +28,7 @@ async function setup(t) {
     tui_gradient: { speed: 2 }, accounts: [{ access_token: 'PRIVATE' }] };
   await writeFile(configPath, JSON.stringify(config));
   const dashboard = {
+    guarded_writes:true,
     accounts: [structuredClone(subscription), { name: 'private-api', type: 'apikey', pool: 'team-a' },
       { name: 'private-or', type: 'openrouter', pool: 'team-a' }],
     pools: [{ name: 'shared', mode: null, members: [subscription.name] },
@@ -396,32 +397,34 @@ test('daemon login is session-bound, denies API-key providers to managers and sa
   await refused(post('login/start',{provider:'anthropic'},manager),400);
   await refused(post('login/start',{provider:'claude'},manager,''),403);
   assert.equal(calls.length,0);
-  const started = await post('login/start',{provider:'grok'},manager);
+  await refused(post('login/start',{provider:'grok'},manager),503,'login_unavailable');
+  assert.equal(calls.length,0);
+  const started = await post('login/start',{provider:'grok'},'admin');
   assert.deepEqual(started,{ok:true,provider:'grok',state});
-  await refused(post('login/status',{state},manager,'two'),403);
-  await refused(post('login/cancel',{state:'other'},manager),403);
+  await refused(post('login/status',{state},'admin','two'),403);
+  await refused(post('login/cancel',{state:'other'},'admin'),403);
   assert.equal(calls.length,1);
   for (const verification_uri of ['javascript:alert(1)','https://x.ai.example.test/','https://PRIVATE@auth.x.ai/device']) {
     routes[status] = {phase:'pending',verification_uri,user_code:'ABCD-EFGH'};
-    await refused(post('login/status',{state},manager),502);
+    await refused(post('login/status',{state},'admin'),502);
   }
   routes[status] = {phase:'pending',verification_uri:'https://x.ai/device?code=ABCD-EFGH',user_code:'ABCD-EFGH'};
-  assert.deepEqual(await post('login/status',{state},manager),routes[status]);
+  assert.deepEqual(await post('login/status',{state},'admin'),routes[status]);
   assert.equal(calls.at(-1).method,'GET');
   routes[status] = {phase:'done',account,token:'PRIVATE'};
-  assert.deepEqual(await post('login/status',{state},manager),{phase:'done',account});
-  await refused(post('login/status',{state},manager),403);
+  assert.deepEqual(await post('login/status',{state},'admin'),{phase:'done',account});
+  await refused(post('login/status',{state},'admin'),403);
   routes['/llmux/login/cancel'] = {ok:true,cancelled:true};
   for (const provider of ['claude','codex','gemini','openrouter']) {
-    const role = provider === 'openrouter' ? 'admin' : manager;
+    const role = 'admin';
     await post('login/start',{provider},role);
-    if (provider === 'openrouter') await refused(post('login/status',{state},manager),403);
+    if (provider === 'openrouter') await refused(post('login/status',{state},manager),503);
     assert.equal((await post('login/cancel',{state},role)).cancelled,true);
     await refused(post('login/cancel',{state},role),403);
   }
-  await post('login/start',{provider:'claude'},manager);
+  await post('login/start',{provider:'claude'},'admin');
   routes[status] = {phase:'error',error:'PRIVATE'};
-  const rejected = await post('login/status',{state},manager);
+  const rejected = await post('login/status',{state},'admin');
   assert.equal(rejected.phase,'error');
   noSecret(rejected);
 });
@@ -455,22 +458,22 @@ test('credential-like input and credential echoes in allowed output fields stay 
   noSecret(await get());
   routes['/llmux/login/start'] = {ok:true,state:'S1',provider:'claude'};
   routes['/llmux/login/status?state=S1'] = {phase:'done',account:'PRIVATE-admin'};
-  await post('login/start',{provider:'claude'},manager);
-  await refused(post('login/status',{state:'S1'},manager),502);
+  await post('login/start',{provider:'claude'},'admin');
+  await refused(post('login/status',{state:'S1'},'admin'),502);
 });
 
 test('expired login clears ownership and a cancelled-false race still allows the owner to read the result', async t => {
   const { post, routes } = await setup(t);
   routes['/llmux/login/start'] = {ok:true,state:'S1',provider:'claude'};
   routes['/llmux/login/status?state=S1'] = [404,{error:'PRIVATE'}];
-  await post('login/start',{provider:'claude'},manager);
-  await refused(post('login/status',{state:'S1'},manager),404,'login_expired');
-  await refused(post('login/status',{state:'S1'},manager),403);
+  await post('login/start',{provider:'claude'},'admin');
+  await refused(post('login/status',{state:'S1'},'admin'),404,'login_expired');
+  await refused(post('login/status',{state:'S1'},'admin'),403);
   routes['/llmux/login/cancel'] = {ok:true,cancelled:false};
   routes['/llmux/login/status?state=S1'] = {phase:'done',account};
-  await post('login/start',{provider:'claude'},manager);
-  assert.equal((await post('login/cancel',{state:'S1'},manager)).cancelled,false);
-  assert.equal((await post('login/status',{state:'S1'},manager)).account,account);
+  await post('login/start',{provider:'claude'},'admin');
+  assert.equal((await post('login/cancel',{state:'S1'},'admin')).cancelled,false);
+  assert.equal((await post('login/status',{state:'S1'},'admin')).account,account);
 });
 
 test('API key creation accepts only the requested name or its own random fallback', async t => {
@@ -522,10 +525,82 @@ test('manager type is rechecked after authorization and sent only by the server'
     dashboard.accounts[0].type='oauth';
     await post(action,body,manager);
     assert.deepEqual(calls.slice(-2).map(r=>r.url),['/llmux/dashboard',path]);
-    assert.deepEqual(writes().at(-1).body,{...body,expected_type:'oauth'});
+    assert.deepEqual(writes().at(-1).body,{...body,expected_type:'oauth',expected_revision:subscription.revision});
     await post(action,body);
-    assert.deepEqual(writes().at(-1).body,body);
+    assert.deepEqual(writes().at(-1).body,{...body,expected_type:'oauth',expected_revision:subscription.revision});
     routes[path]=[409,{error:{type:'stale',message:'PRIVATE'}}];
     await refused(post(action,body,manager),409,'stale');
   }
+});
+
+test('admin changes only the selected default key, with no secret or web grant transfer', async t => {
+  const {get,post,routes,keys,writes}=await setup(t);
+  const payload={id:'k-one',role:'account_manager',expected_role:'default'};
+  keys[0].kind='default'; keys[0].suspended=false;
+  keys.push({...keys[0], id:'k-two', name:'Two', kind:'admin'});
+  routes['/llmux/keys'].account_management=true;
+  routes['/llmux/keys/role']=call=>{
+    assert.deepEqual(call.body,payload);
+    keys[0].kind='account_manager';
+    return {ok:true,id:'k-one',role:'account_manager',secret:'PRIVATE'};
+  };
+  const list=await get();
+  assert.equal(list.account_management,true);
+  assert.equal(list.keys[0].role,'default');
+  assert.equal(list.keys[1].role,'admin');
+  noSecret(list);
+  for (const r of ['member','account_manager']) await refused(post('keys/role',payload,r),403);
+  await refused(post('keys/role',{...payload,role:'admin'}),400);
+  await refused(post('keys/role',{...payload,id:'k-two'}),409);
+  await refused(post('keys/role',{...payload,id:'old'}),409);
+  keys[0].suspended=true;
+  await refused(post('keys/role',payload),409);
+  keys[0].suspended=false;
+  assert.equal(writes().length,0);
+  assert.deepEqual(await post('keys/role',payload),{ok:true,id:'k-one',role:'account_manager'});
+  await refused(post('keys/role',payload),409);
+  assert.equal(writes().length,1);
+  assert.equal((await get()).keys[0].role,'account_manager');
+  const limited=await get('account_manager');
+  assert.equal(limited.keys[0].role,undefined);
+  assert.equal(limited.account_management,undefined);
+  assert.equal(keys[1].kind,undefined);
+  assert.equal(keys[2].kind,'admin');
+});
+
+test('old daemon never receives a key role write and an unexpected acknowledgment fails closed', async t=>{
+  const {keys,post,routes,writes}=await setup(t);
+  keys[0].kind='default'; keys[0].suspended=false;
+  const payload={id:'k-one',role:'account_manager',expected_role:'default'};
+  await refused(post('keys/role',payload),422);
+  assert.equal(writes().length,0);
+  routes['/llmux/keys'].account_management=true;
+  routes['/llmux/keys/role']={ok:true,id:'wrong',role:'account_manager'};
+  await refused(post('keys/role',payload),502);
+});
+
+test('legacy servers cannot upsert a pool or mutate a replacement account through WebUI', async t => {
+  const {get,post,dashboard,writes,control}=await setup(t);
+  delete dashboard.guarded_writes;
+  assert.equal((await get(manager)).upgrade_required,true);
+  for (const [action,body] of [['pause-account',{account,paused:true}],['remove-account',{name:account,confirm:true}],
+    ['pools/assign',{account,pool:'team-b'}]]) await refused(post(action,body,manager),503,'upgrade_required');
+  await refused(post('pools',{name:'other'}),503,'upgrade_required');
+  dashboard.guarded_writes=true;
+  const body={account,paused:true,expected_revision:'r'.repeat(43)};
+  await refused(post('pause-account',body,manager),409,'stale');
+  await refused(control({method:'POST',action:'pause-account',role:manager,sessionId:'one',
+    body:{...body,expected_revision:subscription.revision},
+    authorizeWrite:async()=>{dashboard.accounts[0].revision=body.expected_revision;return true;}}),409,'stale');
+  assert.equal(writes().length,0);
+});
+
+test('a malformed legacy name is hidden without disabling other accounts', async t=>{
+  const {get,dashboard}=await setup(t);
+  dashboard.accounts.push({type:'oauth',name:'Bearer PRIVATE'});
+  const view=await get();
+  assert.equal(view.hidden_accounts,1);
+  assert.equal(view.accounts.length,3);
+  noSecret(view);
+  assert.equal((await get(manager)).accounts.length,1);
 });

@@ -85,13 +85,21 @@ struct LlmuxDashboard: Decodable {
 struct LlmuxDashboardWireDocument: Decodable {
     let dashboard: LlmuxDashboard
     let hasEmailAnonymousField: Bool
+    let subscriptionsOnly: Bool
 
     private enum CodingKeys: String, CodingKey {
         case emailAnonymous = "email_anonymous"
+        case accessRole = "access_role"
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        subscriptionsOnly = container.contains(.accessRole)
+        if subscriptionsOnly {
+            guard try container.decode(String.self, forKey: .accessRole) == "account_manager" else {
+                throw LlmuxError.invalidResponse
+            }
+        }
         hasEmailAnonymousField = container.contains(.emailAnonymous)
         dashboard = try LlmuxDashboard(from: decoder)
     }
@@ -103,6 +111,8 @@ struct LlmuxDashboardWireDocument: Decodable {
 struct LlmuxDashboardWireNormalization {
     let dashboardJSON: Data
     let serverOwnsEmailSetting: Bool
+    let subscriptionsOnly: Bool
+    let revisions: [String: String]
 }
 
 enum LlmuxDashboardWireNormalizer {
@@ -114,10 +124,20 @@ enum LlmuxDashboardWireNormalizer {
             LlmuxDashboardWireDocument.self,
             from: dashboardJSON
         )
+        var revisions: [String: String] = [:]
+        for row in wire.dashboard.accounts {
+            if let revision = row.revision {
+                guard RemoteAuthorization.validNonce(revision), revisions[row.name] == nil
+                else { throw LlmuxError.invalidResponse }
+                revisions[row.name] = revision
+            }
+        }
         guard !wire.hasEmailAnonymousField else {
             return LlmuxDashboardWireNormalization(
                 dashboardJSON: dashboardJSON,
-                serverOwnsEmailSetting: true
+                serverOwnsEmailSetting: true,
+                subscriptionsOnly: wire.subscriptionsOnly,
+                revisions: revisions
             )
         }
 
@@ -132,7 +152,9 @@ enum LlmuxDashboardWireNormalizer {
         object["email_anonymous"] = localEmailAnonymous
         return LlmuxDashboardWireNormalization(
             dashboardJSON: try JSONSerialization.data(withJSONObject: object),
-            serverOwnsEmailSetting: false
+            serverOwnsEmailSetting: false,
+            subscriptionsOnly: wire.subscriptionsOnly,
+            revisions: revisions
         )
     }
 }
@@ -141,6 +163,7 @@ enum LlmuxDashboardWireNormalizer {
 /// `group`, which the dashboard doc does not carry; the provider split falls
 /// back to `type == "codex"`, which is exactly how the daemon derives group).
 struct LlmuxDashboardAccount: Decodable {
+    var revision: String? = nil
     let name: String
     let type: String            // "oauth" | "apikey" | "codex"
     let status: String?         // "active" | "ok" | "cooldown" | "auth_failed"
@@ -159,7 +182,7 @@ struct LlmuxDashboardAccount: Decodable {
     let paused: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case name, type, status, blocked, healthy, paused
+        case name, type, status, blocked, healthy, paused, revision
         case sevenDay = "seven_day"
         case fableWeekly = "fable_weekly"
         case cooldownUntil = "cooldown_until"

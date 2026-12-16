@@ -625,6 +625,10 @@ fn trace_event(event: &ActivityEvent) {
 /// contract, one renderer. Fields are additive only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardDoc {
+    /// Supports account revision checks, atomic create-only writes, and
+    /// browser login upstream validation on the active daemon.
+    #[serde(default)]
+    pub guarded_writes: bool,
     pub version: String,
     pub pid: u32,
     pub uptime_secs: u64,
@@ -1160,6 +1164,8 @@ impl From<&SelectParamsDoc> for SelectParams {
 /// `cooldown_source`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountDoc {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     pub name: String,
     #[serde(rename = "type")]
     pub kind: String,
@@ -1548,6 +1554,7 @@ pub struct KeyRowDoc {
     pub email: Option<String>,
     /// `"default"` or `"admin"`.
     pub kind: String,
+    #[serde(default)]
     pub key_prefix: String,
     pub suspended: bool,
     pub created_at_ms: u64,
@@ -2168,6 +2175,7 @@ pub(crate) fn dashboard_doc(
                 .copied()
                 .unwrap_or_default();
             AccountDoc {
+                revision: None,
                 name: account.id.0.clone(),
                 kind: account.credential_kind.to_string(),
                 status: status.to_string(),
@@ -2487,6 +2495,7 @@ pub(crate) fn dashboard_doc(
     });
 
     DashboardDoc {
+        guarded_writes: false,
         version: crate::build_info::version_string(),
         pid: meta.pid,
         uptime_secs: meta.uptime_secs,
@@ -2580,10 +2589,7 @@ pub fn key_row_docs(state: &AppState) -> Vec<KeyRowDoc> {
             id: k.id.clone(),
             name: k.name.clone(),
             email: k.email.clone(),
-            kind: match k.kind {
-                crate::config::ClientKeyKind::Admin => "admin".to_string(),
-                crate::config::ClientKeyKind::Default => "default".to_string(),
-            },
+            kind: k.role().to_owned(),
             key_prefix: k.key_prefix.clone(),
             suspended: k.suspended,
             created_at_ms: k.created_at_ms,
@@ -2594,7 +2600,7 @@ pub fn key_row_docs(state: &AppState) -> Vec<KeyRowDoc> {
 }
 
 pub(crate) fn build_doc(state: &AppState, now: SystemTime) -> DashboardDoc {
-    let snapshot = state.pool.snapshot();
+    let (snapshot, mut revisions) = state.pool.control_snapshot();
     let params = state.select_params();
     let hub = state.hub.view(now);
     let codex_shape = state.codex.shape();
@@ -2693,7 +2699,12 @@ pub(crate) fn build_doc(state: &AppState, now: SystemTime) -> DashboardDoc {
         usage_controls: state.usage_controls.all(),
         plans: state.plans.all(),
     };
-    dashboard_doc(&snapshot, &hub, &state.totals, &params, now, &meta)
+    let mut doc = dashboard_doc(&snapshot, &hub, &state.totals, &params, now, &meta);
+    doc.guarded_writes = true;
+    for row in &mut doc.accounts {
+        row.revision = revisions.remove(&row.name);
+    }
+    doc
 }
 
 #[cfg(test)]

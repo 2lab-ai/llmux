@@ -17,6 +17,7 @@ const messages = {
   login_expired: '로그인 요청이 만료되었습니다. 다시 시작하세요.',
   refused: '데몬이 요청을 거부했습니다.',
   unknown_account: '계정을 찾을 수 없습니다.',
+  upgrade_required: '데몬을 업데이트한 뒤 구독과 풀을 변경할 수 있습니다.',
   unsupported: '이 구독에서 지원하지 않는 작업입니다.',
   busy: '진행 중인 작업이 있습니다.',
   account_changed: '계정의 인증 정보가 변경되었습니다.',
@@ -47,6 +48,7 @@ export const containsKey = (value, key) => typeof value === 'string' &&
 export const legacyLabel = name => name.replace(/~[A-Za-z0-9_-]{22}$/,'');
 const apiLabel = name => publicLabel(name) && name.length <= 489 && legacyLabel(name) === name;
 export const identifier = v => label(v) && /^[A-Za-z0-9_.:-]+$/.test(v);
+export const validRevision = v => typeof v === 'string' && /^[A-Za-z0-9_-]{43}$/.test(v);
 const bool = v => typeof v === 'boolean';
 const oneOf = (...values) => v => values.includes(v);
 const integer = (min, max) => v => Number.isSafeInteger(v) && v >= min && v <= max;
@@ -111,9 +113,10 @@ const operations = {
   'reset-credits': ['/llmux/reset-credits', { account:label }],
   'reset-credits/consume': ['/llmux/reset-credits/consume', { account:label, redeem_request_id:identifier,
     credit_id:identifier, confirm:confirmed }, ['account','redeem_request_id','confirm']],
-  'pause-account': ['/llmux/pause-account', { account:label, paused:bool }],
-  'remove-account': ['/llmux/remove-account', { name:label, confirm:confirmed }],
-  'pools/assign': ['/llmux/pools/assign', { account:label, pool:target, until:nullable(duration) }, ['account','pool']],
+  'pause-account': ['/llmux/pause-account', { account:label, paused:bool, expected_revision:validRevision }, ['account','paused']],
+  'remove-account': ['/llmux/remove-account', { name:label, confirm:confirmed, expected_revision:validRevision }, ['name','confirm']],
+  'pools/assign': ['/llmux/pools/assign', { account:label, pool:target, until:nullable(duration), expected_revision:validRevision }, ['account','pool']],
+  'keys/role': ['/llmux/keys/role', { id:identifier, role:oneOf('default','account_manager'), expected_role:oneOf('default','account_manager') }],
   'keys/pools': ['/llmux/keys/pools', { id:identifier, pools:nullable(poolOrder) }],
   'pools': ['/llmux/pools', { name:namedPool, mode:nullable(mode) }, ['name']],
   'pools/mode': ['/llmux/pools/mode', { pool, mode:nullable(mode) }],

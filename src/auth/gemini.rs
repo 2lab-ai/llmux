@@ -143,13 +143,28 @@ pub async fn exchange_gemini_code(
     code: &str,
     redirect_uri: &str,
 ) -> Result<OAuthTokens, AuthError> {
-    let form_body = format!(
+    exchange_gemini_with_pkce(client, oauth, token_url, code, redirect_uri, None).await
+}
+
+pub(crate) async fn exchange_gemini_with_pkce(
+    client: &reqwest::Client,
+    oauth: &GeminiOAuthClient,
+    token_url: &str,
+    code: &str,
+    redirect_uri: &str,
+    verifier: Option<&str>,
+) -> Result<OAuthTokens, AuthError> {
+    let mut form_body = format!(
         "code={}&client_id={}&client_secret={}&redirect_uri={}&grant_type=authorization_code",
         urlencode(code),
         urlencode(&oauth.id),
         urlencode(&oauth.secret),
         urlencode(redirect_uri),
     );
+    if let Some(value) = verifier {
+        form_body.push_str("&code_verifier=");
+        form_body.push_str(&urlencode(value));
+    }
     let response = post_form(client, token_endpoint(token_url), form_body)
         .await
         .map_err(|err| AuthError::Network(err.to_string()))?;

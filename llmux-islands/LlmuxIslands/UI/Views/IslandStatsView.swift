@@ -28,8 +28,12 @@ struct IslandStatsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
-            StatsSegmentedControl(selection: $section)
-            content
+            if model.canAdministerServer {
+                StatsSegmentedControl(selection: $section)
+                content
+            } else {
+                Button("Back to subscriptions") { viewModel.showUsage() }
+            }
         }
         .onReceive(clock) {
             if snapshotNow == nil { now = $0 }

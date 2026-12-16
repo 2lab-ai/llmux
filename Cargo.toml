@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [[example]]
 name = "webui-login"
-path = "webui/login-helper.rs"
+path = "src/cli/webui_login.rs"
 test = true
 
 [dependencies]

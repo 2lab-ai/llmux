@@ -4,7 +4,11 @@
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use llmux::{
-    auth::{codex, gemini, grok, oauth, openrouter, profile, AuthError},
+    auth::{
+        grok, oauth,
+        remote::{trusted, Challenge, RemoteError},
+        AuthError,
+    },
     cli::login,
     config::{self, AccountConfig, AccountCredential, Config},
     proxy::{logging::mask_credentials, login::LoginProvider as Provider},
@@ -28,6 +32,16 @@ enum Failure {
 }
 
 type Result<T> = std::result::Result<T, Failure>;
+impl From<RemoteError> for Failure {
+    fn from(err: RemoteError) -> Self {
+        match err {
+            RemoteError::Unconfigured => Self::Unconfigured,
+            RemoteError::GeminiMissing => Self::GeminiMissing,
+            RemoteError::BadCallback => Self::BadCallback,
+            RemoteError::Provider => Self::Provider,
+        }
+    }
+}
 impl From<AuthError> for Failure {
     fn from(_: AuthError) -> Self {
         Self::Provider
@@ -86,24 +100,6 @@ fn http_client() -> Result<Client> {
         .map_err(|_| Failure::Unconfigured)
 }
 
-// A new credential must not travel to a custom issuer, profile or backend.
-fn trusted(provider: Provider, cfg: &Config) -> bool {
-    let defaults = Config::default();
-    match provider {
-        Provider::Claude => cfg.upstream == defaults.upstream,
-        Provider::Codex => {
-            cfg.codex.token_url == defaults.codex.token_url
-                && cfg.codex.upstream == defaults.codex.upstream
-        }
-        Provider::Gemini => {
-            cfg.gemini.token_url == defaults.gemini.token_url
-                && cfg.gemini.upstream == defaults.gemini.upstream
-        }
-        Provider::OpenRouter => cfg.openrouter.upstream == defaults.openrouter.upstream,
-        Provider::Grok => cfg.grok.upstream == defaults.grok.upstream,
-    }
-}
-
 struct Login {
     provider: Provider,
     config_path: PathBuf,
@@ -155,7 +151,7 @@ impl Login {
         client: &Client,
         cfg: &Config,
         pipe: &mut Pipe<R, W>,
-    ) -> Result<String> {
+    ) -> Result<Value> {
         let account = if self.provider == Provider::Grok {
             // The daemon's built-in device flow also opens its local browser.
             // Request and poll here so no host desktop is involved.
@@ -164,7 +160,13 @@ impl Login {
         } else {
             self.browser(client, cfg, pipe).await?
         };
-        self.commit(client, account, pipe).await
+        let warn = matches!(&account.credential, AccountCredential::Gemini{project_id,..} if project_id.is_empty());
+        let account = self.commit(client, account, pipe).await?;
+        Ok(if warn {
+            json!({"account":account,"warning":"project_unresolved"})
+        } else {
+            json!({"account":account})
+        })
     }
 
     async fn commit<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
@@ -194,8 +196,10 @@ impl Login {
             let random = oauth::random_b64url_32();
             let prefix = &account.name[..account.name.floor_char_boundary(489)];
             payload["name"] = format!("{prefix}~{}", &random[..22]).into();
-            payload["web_login_name"] = account.name.clone().into();
         }
+        // OpenRouter also needs the daemon's active-backend guard, even
+        // though the daemon derives its name.
+        payload["web_login_name"] = account.name.clone().into();
         let response = client
             .post(&self.endpoint)
             .timeout(Duration::from_secs(10))
@@ -245,99 +249,11 @@ impl Login {
         cfg: &Config,
         pipe: &mut Pipe<R, W>,
     ) -> Result<AccountConfig> {
-        // Any high port is valid for Claude/OpenRouter. Never bind a server
-        // port on behalf of a remote browser.
-        let redirect = match self.provider {
-            Provider::Codex => format!(
-                "http://localhost:{}{}",
-                codex::CODEX_CALLBACK_PORTS[0],
-                codex::CODEX_CALLBACK_PATH
-            ),
-            Provider::Gemini => format!(
-                "http://localhost:{}{}",
-                gemini::GEMINI_CALLBACK_PORT,
-                gemini::GEMINI_CALLBACK_PATH
-            ),
-            Provider::Claude | Provider::OpenRouter => {
-                let port = 49152 + getrandom::u32().map_err(|_| Failure::Unconfigured)? % 16384;
-                format!("http://localhost:{port}/callback")
-            }
-            Provider::Grok => return Err(Failure::Unconfigured),
-        };
-        let pkce = oauth::PkcePair::generate();
-        let state = oauth::random_b64url_32();
-        let google = || {
-            cfg.gemini
-                .oauth_client()
-                .map_err(|_| Failure::GeminiMissing)
-        };
-        let url = match self.provider {
-            Provider::Claude => oauth::authorize_url(&pkce, &state, &redirect),
-            Provider::Codex => codex::codex_authorize_url(&pkce, &state, &redirect),
-            Provider::Gemini => gemini::gemini_authorize_url(&google()?, &state, &redirect),
-            Provider::OpenRouter => openrouter::authorize_url(&pkce.challenge, &redirect),
-            Provider::Grok => return Err(Failure::Unconfigured),
-        };
-        pipe.send(json!({"authorize_url":url})).await?;
-        let expected = (self.provider != Provider::OpenRouter).then_some(state.as_str());
-        let code = oauth::remote_callback_code(&pipe.receive().await?, &redirect, expected)
-            .map_err(|_| Failure::BadCallback)?;
-        match self.provider {
-            Provider::Claude => {
-                let tokens = oauth::exchange_code_with_state(
-                    client,
-                    oauth::TOKEN_URL,
-                    &code,
-                    expected,
-                    &pkce,
-                    &redirect,
-                )
-                .await?;
-                let profile =
-                    profile::fetch_profile(client, &cfg.upstream, &tokens.access_token).await?;
-                login::claude_account(tokens, profile).map_err(|_| Failure::Provider)
-            }
-            Provider::Codex => Ok(codex::finish_codex_login(
-                client,
-                &cfg.codex.token_url,
-                &code,
-                &redirect,
-                &pkce,
-            )
-            .await?),
-            Provider::Gemini => {
-                let tokens = gemini::exchange_gemini_code(
-                    client,
-                    &google()?,
-                    &cfg.gemini.token_url,
-                    &code,
-                    &redirect,
-                )
-                .await?;
-                let (account, _) = gemini::finish_gemini_login(
-                    client,
-                    tokens,
-                    &cfg.gemini.upstream,
-                    &cfg.gemini.user_agent,
-                )
-                .await?;
-                Ok(account)
-            }
-            Provider::OpenRouter => {
-                let api_key =
-                    openrouter::exchange_code(client, openrouter::KEYS_URL, &code, &pkce.verifier)
-                        .await?;
-                let label = openrouter::fetch_key_label(client, openrouter::KEY_INFO_URL, &api_key)
-                    .await
-                    .filter(|v| !login::label_is_key_shaped(v) && !v.contains(&api_key))
-                    .unwrap_or_default();
-                Ok(AccountConfig {
-                    name: String::new(),
-                    credential: AccountCredential::OpenRouter { api_key, label },
-                })
-            }
-            Provider::Grok => Err(Failure::Unconfigured),
-        }
+        let challenge = Challenge::start(self.provider, cfg)?;
+        pipe.send(json!({"authorize_url":challenge.url})).await?;
+        Ok(challenge
+            .finish(client, cfg, &pipe.receive().await?)
+            .await?)
     }
 }
 
@@ -420,7 +336,7 @@ fn receipt(reply: &Value, kind: &str, name: &str) -> Result<()> {
 
 async fn execute<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     pipe: &mut Pipe<R, W>,
-) -> Result<String> {
+) -> Result<Value> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [name, daemon] = args.as_slice() else {
         return Err(Failure::Unconfigured);
@@ -448,7 +364,7 @@ async fn main() {
     };
     let outcome = tokio::time::timeout(Duration::from_secs(320), execute(&mut pipe)).await;
     let frame = match outcome {
-        Ok(Ok(account)) => json!({"account":account}),
+        Ok(Ok(receipt)) => receipt,
         Ok(Err(error)) => json!({"error":error}),
         Err(_) => json!({"error":Failure::Aborted}),
     };
@@ -533,6 +449,7 @@ mod tests {
                 Json(json!({"id_token":format!("header.{jwt}.signature"),"access_token":"PRIVATE-access","refresh_token":"PRIVATE-refresh","expires_in":3600}))
             }))
             .route("/llmux/inject-account",post(move |headers:HeaderMap,Json(body):Json<Value>| async move {
+                assert_eq!(headers["x-api-key"],"PRIVATE-rotated");
                 writes.send((headers,body)).await.unwrap();
                 Json(json!({"ok":true,"name":"old-label","added":false,"type":"codex","access_token_masked":"PRIVATE"}))
             }));
@@ -597,10 +514,13 @@ mod tests {
         );
         assert!(!url.as_str().contains(&*sent["code_verifier"]));
         assert!(writes_rx.try_recv().is_err());
+        let mut rotated = fixture;
+        rotated["proxy"]["api_key"] = "PRIVATE-rotated".into();
+        std::fs::write(&config_path, rotated.to_string()).unwrap();
         browser.get_mut().write_all(b"commit\n").await.unwrap();
-        assert_eq!(task.await.unwrap().unwrap(), "old-label");
+        assert_eq!(task.await.unwrap().unwrap(), json!({"account":"old-label"}));
         let (headers, account) = writes_rx.recv().await.unwrap();
-        assert_eq!(headers["x-api-key"], "PRIVATE-admin");
+        assert_eq!(headers["x-api-key"], "PRIVATE-rotated");
         assert_eq!(account["account_id"], "stable-id");
         assert_eq!(account["web_login_name"], "codex:name@example.test");
         let wire = account["name"].as_str().unwrap();
@@ -614,6 +534,65 @@ mod tests {
         assert_eq!(account["access_token"], "PRIVATE-access");
         assert_eq!(account["refresh_token"], "PRIVATE-refresh");
         assert!(writes_rx.try_recv().is_err());
+        assert!(received.try_recv().is_err());
+        server.abort();
+        std::fs::remove_file(config_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_the_handoff_after_ready_cannot_register_an_account() {
+        let (writes, mut received) = tokio::sync::mpsc::channel(1);
+        let app = Router::new().route(
+            "/llmux/inject-account",
+            post(move || async move {
+                writes.send(()).await.unwrap();
+                Json(json!({"ok":true,"name":"sample","added":true,"type":"codex"}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint =
+            injection_url(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config_path =
+            std::env::temp_dir().join(format!("llmux-abort-{}.json", oauth::random_b64url_32()));
+        std::fs::write(
+            &config_path,
+            json!({"proxy":{"api_key":"test-fixture"}}).to_string(),
+        )
+        .unwrap();
+        let login = Login {
+            provider: Provider::Codex,
+            config_path: config_path.clone(),
+            endpoint,
+        };
+        let account =
+            serde_json::from_value(json!({"name":"sample","type":"codex","account_id":"one",
+            "access_token":"dummy-access","refresh_token":"dummy-refresh","expires_at_ms":600}))
+            .unwrap();
+        let (peer, helper) = duplex(2048);
+        let (input, output) = tokio::io::split(helper);
+        let task = tokio::spawn(async move {
+            let mut pipe = Pipe {
+                input: BufReader::new(input),
+                output,
+            };
+            login
+                .commit(&http_client().unwrap(), account, &mut pipe)
+                .await
+        });
+        let mut browser = BufReader::new(peer);
+        let mut line = String::new();
+        browser.read_line(&mut line).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({"ready":true})
+        );
+        drop(browser);
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(Failure::Aborted)));
         assert!(received.try_recv().is_err());
         server.abort();
         std::fs::remove_file(config_path).unwrap();
