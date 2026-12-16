@@ -13,6 +13,7 @@ pub mod oauth;
 pub mod openrouter;
 pub mod plan;
 pub mod profile;
+pub mod remote;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {

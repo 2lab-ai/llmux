@@ -1,0 +1,4 @@
+# qmltestrunner loads the source files without build.rs's singleton registration.
+singleton IslandTheme 1.0 ../../../qml/IslandTheme.qml
+Usage 1.0 ../../../qml/Usage.qml
+Statistics 1.0 ../../../qml/Statistics.qml

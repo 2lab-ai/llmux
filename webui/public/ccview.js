@@ -114,7 +114,7 @@
     }
   }
 
-  const tip = (e) => [e.ts ? new Date(e.ts).toLocaleString('ko-KR') : '', e.req ? `${X.short(e.req.account)} · ${X.ms(e.req.duration_ms)} · ${X.usd(e.req.cost_usd)}` : ''].filter(Boolean).join(' · ');
+  const tip = (e) => [e.ts ? new Date(e.ts).toLocaleString('ko-KR') : '', e.req ? `${X.short(e.req.account)} · ${X.ms(e.req.duration_ms)} · ${X.requestCost(e.req)}` : ''].filter(Boolean).join(' · ');
 
   /**
    * @param entries chat entries (lib/transcript.mjs messagesToEntries)
@@ -148,7 +148,7 @@
       }
     }
     const status = opt.status === 'running' ? `<div class="cc-working"><span class="cc-spin">✻</span> Working… <span class="cc-dim">(esc to interrupt)</span></div>` : '';
-    const ctx = opt.context ? ` · Catalog context used (estimate): ${Math.round(opt.context.pct * 100)}%` : '';
+    const ctx = opt.context ? ` · Context used (estimate): ${Math.round(opt.context.pct * 100)}%` : '';
     out.push(`${status}<div class="cc-input"><span class="cc-gt">&gt;</span><span class="cc-caret"></span></div><div class="cc-foot"><span>? for shortcuts</span><span>${E([opt.model, opt.branch && opt.branch !== 'HEAD' ? '⎇ ' + opt.branch : ''].filter(Boolean).join(' · '))}${E(ctx)}</span></div>`);
     return `<div class="cc">${out.join('')}</div>`;
   };

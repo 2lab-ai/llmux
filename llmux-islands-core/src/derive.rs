@@ -208,8 +208,37 @@ fn account_tile(
     };
     AccountTile {
         id: exposed_id,
+        revision: account.revision.clone().filter(|s| {
+            s.len() == 43
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        }),
         display_name: display_account(&account.name, document.email_anonymous),
         provider,
+        plan_label: account
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.label.as_deref())
+            .filter(|label| {
+                matches!(
+                    *label,
+                    "max20"
+                        | "max5"
+                        | "max"
+                        | "pro"
+                        | "promax"
+                        | "plus"
+                        | "go"
+                        | "free"
+                        | "team"
+                        | "business"
+                        | "enterprise"
+                        | "edu"
+                        | "k12"
+                )
+            })
+            .map(str::to_owned),
+        account_type: account.plan.as_ref().and_then(|plan| plan.account_type),
         current,
         paused: account.paused,
         healthy: account.healthy,
@@ -218,7 +247,7 @@ fn account_tile(
         in_flight: account.in_flight,
         token_expiry: account
             .token_expires_at_ms
-            .map(|expires_at_ms| token_expiry(expires_at_ms, now_ms)),
+            .map(|expires_at_ms| token_expiry(expires_at_ms, account.last_refresh_ms, now_ms)),
         gauges,
         warning_level,
         busy_action: None,
@@ -320,7 +349,7 @@ fn scoped_gauge(window: Option<&ScopedWindowDoc>) -> Gauge {
     }
 }
 
-fn token_expiry(expires_at_ms: u64, now_ms: u64) -> TokenExpiry {
+fn token_expiry(expires_at_ms: u64, last_refresh_ms: Option<u64>, now_ms: u64) -> TokenExpiry {
     let remaining_secs = expires_at_ms.saturating_sub(now_ms) / 1_000;
     let state = if expires_at_ms <= now_ms {
         "expired"
@@ -332,6 +361,9 @@ fn token_expiry(expires_at_ms: u64, now_ms: u64) -> TokenExpiry {
     TokenExpiry {
         state: state.to_string(),
         expires_at_ms,
+        lifetime_ms: last_refresh_ms
+            .filter(|&start| start > 0 && start <= now_ms && start < expires_at_ms)
+            .map(|start| expires_at_ms - start),
         countdown_text: format_duration(remaining_secs),
     }
 }
@@ -381,7 +413,7 @@ fn client_rows(document: &DashboardDoc) -> Vec<Value> {
         .client_usage
         .iter()
         .map(|row| {
-            json!({
+            let mut client = json!({
                 "client": sanitize_text(&row.client),
                 "requests": row.requests,
                 "ok": row.ok,
@@ -390,7 +422,11 @@ fn client_rows(document: &DashboardDoc) -> Vec<Value> {
                 "tokens_out": row.tokens_out,
                 "cost_usd": row.cost_usd.max(0.0),
                 "last_seen_ms": row.last_seen_ms
-            })
+            });
+            if let Some(priced) = row.priced {
+                client["priced"] = Value::Bool(priced);
+            }
+            client
         })
         .collect()
 }

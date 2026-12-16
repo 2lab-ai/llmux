@@ -36,7 +36,10 @@ JSON (`{"long_context":true}`, `{"fast":true}`,
 for the standard class, which is what every older row means. It is what the
 row is priced at ([models.md](models.md#per-request-price-classes)). The
 PostgreSQL schema adds it as `text NOT NULL DEFAULT ''` and the loader copies
-it.
+it verbatim. Preserve optional facts such as `non_inference` and
+`"missing":{"output":true}` in this JSON. The latter marks an unreported
+counter stored numerically as zero; it does not select a different rate.
+Rows written before the marker cannot distinguish a missing count from zero.
 
 Bookkeeping tables (`meta`, `metrics_jsonl_imports`, `metrics_exports`,
 `metrics_day_rev`) describe the SQLite files and their archives. They are not

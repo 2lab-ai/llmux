@@ -1,136 +1,69 @@
 # llmux Islands
 
-`llmux-islands` is a native desktop companion for llmux. It shows account usage in a floating island on macOS and a Qt/KDE interface on Linux. Both read the same daemon data.
+Islands shows account usage and reset times in a native panel on macOS and Linux.
+The Linux **preview** adds the compact workspace, project launcher and four Statistics tabs.
+Linux stable v0.2.28 keeps the previous layout. [Choose a channel](#install).
 
-The app does not read `~/.config/llmux.json` or provider credentials. It asks the installed llmux CLI for an endpoint-bound local control key through a private pipe, keeps it only in the HTTP executor, and reads usage from the daemon. Remote connections use their explicitly configured control key.
+Both apps read the daemon dashboard. For local control they request a key for the configured port through a private pipe to the installed CLI. The apps never read `~/.config/llmux.json` or stored provider credentials.
 
 ![llmux Islands workspace with four accounts, usage bars, reset timers, and the Start coding row (captured before the 5-hour window was retired on 2026-11-10)](../screenshots/llmux-islands-workspace.png)
 
-*Real app UI with demo data, built from the Islands get-started source (PR #196, preview channel). Captured 2026-10-08.*
+*macOS with demo data, captured 2026-10-08 (PR #196).*
 
 Older recording (2026-07-02, previous UI): [GIF](../screenshots/llmux-islands-demo.gif), [original MOV](../screenshots/llmux-islands-demo.mov)
 
 ## What it shows
 
-- Per-account Claude / Codex / Grok / Gemini / API-key usage from the llmux daemon.
-- The 7-day quota window with reset timing (no provider reports a 5-hour window since 2026-11).
-  When the daemon reports a **Fable weekly** limit for a Claude account, it rides the same
-  7d row (2026-11-26): the text reads `60% (40%)` — 7d left, then Fable left in brackets —
-  and Fable is the same segmented bar in lavender, one layer down: behind the 7d bar and shifted
-  down and to the right, so its lower and right edges show like a card stacked behind it, with the segments Fable has used up drawn as dashed outlines
-  (2026-11-27; it never covers the 7d fill). It runs past the 7d fill when Fable has more left
-  than the week, and turns red while the daemon marks Fable as the limiting window. Hover the row
-  for both values and both resets. ☰ → **Show Fable weekly (7d)** turns the Fable bar and the
-  `(40%)` off.
-- Token/auth health and degraded accounts. The key-icon row (time left on each account's
-  access token) is hidden by default since 2026-11-26; turn it on with ☰ → **Show token expiry**.
-- A **NEEDS ATTENTION** box at the top of the panel when an account needs re-login, has run
-  out of its 7d quota, is close to it, or is degraded. Its top-right buttons:
-  **–** moves the box under the account tiles and keeps it there — a problem that appears
-  later shows on top again, alone; **×** dismisses the rows in that box until their problem
-  clears and comes back (a row is forgotten 15 minutes after its problem is gone). These
-  choices are kept on this Mac only. Since 2026-11-27 the closed island shows no warning chip
-  (`AUTH 3`, `LIMIT 2`, `7d 8%`); warnings are here, in NEEDS ATTENTION.
-- A **Start coding** row (preview channel) that opens Claude Code or Codex in a chosen project folder through llmux.
-  **Choose project folder** opens the folder picker above the island and without blocking it
-  (2026-11-27): the island keeps responding and stays open while the picker is up.
-- A closed floating island label:
+- **Usage** shows Claude, Codex, Grok, Gemini and API-key accounts. Compare the remaining 7-day quota with the live reset countdown. A missing reading shows `--`. In Linux preview, select the account count for in-flight work, token information and operation results.
+- **Fable weekly** appears behind the main bar when available. In `60% (40%)`, 60% remains for the account and 40% for Fable. The lavender segments show what is left, dashed outlines show what was used, and red indicates a limiting window. Hover to compare both resets. Use ☰ → **Show Fable weekly (7d)** to hide the second reading.
+- **Show token expiry** in ☰ adds the key row. The setting defaults to off. Expiration warnings remain visible.
+- **NEEDS ATTENTION** groups sign-in failures, exhausted or low quota, and degraded accounts. **–** moves the current rows below the tiles. **×** dismisses them. New issues appear above the tiles. A recurring issue can return after 90 successful checks without it. Linux keeps these choices in memory until quit. macOS saves them on that Mac.
+- **Start coding** opens a local project in Claude Code or Codex. See [First launch](#first-launch).
+- The **closed island** shows a pixel crab and color-cycling provider counts for work in flight. The crab walks and hops during Claude activity. The label hides zero counts. When the daemon is unreachable, `offline` replaces the counts and the crab dims.
 
-```text
-Llmux Islands [mascot] [Claude activity] [Codex activity] [Grok activity] [Gemini activity]
-```
+Use `llmux login --openrouter` or the dashboard’s **n** provider picker for OpenRouter. Islands shows that provider as unknown.
 
-Activity counters are hidden when the count is zero. When one or more sessions
-are active, the counter animates with a rainbow loop; the mascot stays still.
-
-**OpenRouter accounts are not modeled yet** (2026-08-21). The shared UI
-contract has no openrouter provider case, so an `or:*` account surfaces here
-with an `unknown` provider, and Islands cannot start an OpenRouter login — the
-shared core rejects that provider. Add the account elsewhere instead
-(`llmux login --openrouter`, or the TUI dashboard's `n` provider picker, which
-does carry OpenRouter); the daemon, CLI, and TUI serve it normally. The
-Swift shell needs tolerant provider decoding plus an icon before Islands can
-carry the fourth backend group.
-
-**Gemini accounts** (2026-10-15, preview channel) use the same account tiles.
-Google reports one 7-day quota window for them, like every provider now. The
-account provider list includes **Sign in to Google (Gemini)**, which runs the
-daemon-owned Google login like the other sign-ins. Google states that using
-Antigravity through third-party tools or proxies violates its terms and has
-suspended accounts for it; read [Gemini accounts](configuration.md#gemini-accounts)
-before you connect one.
+**Sign in to Google (Gemini)** starts the daemon’s Google login. Google states that using Antigravity through third-party tools or proxies violates its terms and has suspended accounts for it. Read [Gemini accounts](configuration.md#gemini-accounts) first.
 
 Recent-activity rows use a dark gray background for requests received through the OpenAI Responses endpoint, including when served by a Claude model. Anthropic endpoint requests retain their existing background, regardless of backend. This distinction is shared by macOS and Linux; historical records without endpoint metadata retain the original background.
 
 ## Lend a subscription to a key (pools)
 
-Each subscription serves either every key (**Global**) or one client key first
-([subscription pools](operational-reference.md#subscription-pools)). Choose it from the
-account's menu: right-click the tile on macOS, or open the card's **⋯** menu on KDE
-(shown with **Advanced**).
+With a [pool-aware daemon](operational-reference.md#subscription-pools), right-click a tile or use **⋯** on Linux. On Linux v0.2.28, first select **Advanced**.
 
-- **Pool → Global** returns the subscription to global use (the default).
-- **Pool → a key's name** lends it to that key: the key uses it before the global
-  subscriptions, and no other key can use it.
-- **Until next reset → a key's name** lends it the same way, with an end time one hour
-  before the subscription's weekly reset. The daemon refuses this less than an hour
-  before the reset; Islands shows the daemon's reason under the tiles on macOS and in
-  the operation receipts on KDE.
+In Linux preview, pointing at an action or moving to it with the arrow keys highlights it in blue. **Remove…** uses red and asks for confirmation.
 
-The current choice has a check mark. A subscription in a named pool (set with
-`llmux pool assign`) shows that pool checked and greyed out; named pools are set from
-the CLI or HTTP. Revoked keys are not offered; suspended keys are. A subscription that
-is not global shows its key or pool name on the tile (the card on KDE), plus
-`until HH:MM` (local time, with the date when the end is more than a day away) when
-the loan has an end time, so you can see it without opening the menu. A lent subscription that its key is using is marked current like the
-global current (the card's **Current** label on KDE; macOS tiles have no current marker).
+- **Pool → Global** makes the subscription available to every key.
+- **Pool → a key** gives that key exclusive access before it uses global subscriptions.
+- **Until next reset → a key** ends the loan one hour before reset. With less time left, the daemon refuses the loan and the app shows the reason.
 
-The menu needs a daemon with pools (not on a stable release yet; see
-[release availability](operational-reference.md#release-availability)). An older daemon
-reports no pools, so every tile reads as global and a choice fails with the daemon's
-HTTP status.
+The current choice is checked. Set named pools with `llmux pool assign` or HTTP. They appear disabled in this menu. Revoked keys are omitted and suspended keys remain listed. The tile shows the pool or key name and the local loan end time, including the date when more than a day away. Linux account details mark a subscription **Current** when its pool uses it. A daemon without pool support shows every tile as global and rejects assignment.
 
 ## Native presentation boundaries
 
-The shells share semantic state and behavior, not a cross-platform widget tree.
+macOS uses SwiftUI and AppKit. Linux preview uses Qt Quick and Kirigami with the same workspace layout. Both consume the shared Rust account state, actions and privacy rules.
 
-- macOS retains the shipped SwiftUI/AppKit presentation from before the UI
-  renewal: the colored quota mosaic, rounded account tiles, Statistics surface,
-  and native menu hierarchy. Receipt metadata remains available in Statistics.
-- KDE uses a black canvas, white opacity tiers, square controls, and equal-width
-  data grids. Buttons, fields, selectors, switches, and labels follow one 32px
-  control row and the exact 4/8px alignment rhythm documented in the port's
-  `design.md`.
+On Linux preview, open **☰** and select **Usage** or **Statistics**. **×** returns to the previous page. The workspace and Statistics use up to 600 logical pixels of content width. The menu uses up to 480. Scroll inside a panel to reach longer lists.
 
-On KDE, credential metadata, secondary quota windows, analytics detail, request
-receipts, daemon configuration, events, maintenance, diagnostics, and build
-metadata live in a labelled, local-only **Advanced** disclosure. Offline,
-authentication, warning, failure, and destructive-confirmation states are
-never hidden there. macOS intentionally keeps its original information
-hierarchy rather than copying this Linux disclosure.
+| Linux shortcut | Action |
+| --- | --- |
+| `Ctrl+1` | Usage |
+| `Ctrl+2` | Statistics |
+| `Ctrl+,` | Toggle the menu |
+| `Esc` | Leave an editor or dismiss a popup first, then close the panel |
 
-Privacy masking, actions, and receipts come from the shared Rust UI state on
-both platforms. Opening Linux Advanced does not dispatch an action, touch the
-daemon, or persist state.
+**Statistics** opens on **Overview**. Expand activity or verification rows for details. **Models**, **Clients** and **Health** group the data by model, client and account. Select the count beside Statistics to see additional metrics. **Advanced** in the menu contains desktop diagnostics, notification testing and operation results. Opening details changes only the view. Connection failures stay visible when collapsed.
 
-The closed island is the one surface both shells draw alike (2026-11-27, the
-start of pixel parity for the Linux port): the notch-shaped black pill with
-`Llmux Islands`, the pixel crab (it walks and hops while Claude sessions run),
-one icon and rainbow count per provider with sessions in flight, and an
-`offline` chip when the daemon is unreachable (the provider counts are then
-hidden, the crab dimmed). Beside a physical notch the label splits around it
-(see below). Sizes, spacing and timing are the
-macOS values; text uses Inter spaced to the SF Pro Rounded widths. Both shells
-render the same four closed states in snapshot mode for side-by-side
-comparison (KDE: `--snapshot-dir`; macOS: `LLMUX_ISLANDS_SNAPSHOT_KIND=label`),
-and `llmux-islands-linux/dev/kde-preview.sh` shows the KDE shell from a Mac.
+In **Statistics → Clients**, costs are API-equivalent estimates, not subscription charges. `$0.00` means the daemon confirmed zero cost. `—` means the price is unknown, and `$1.25+?` means the daemon could price only part of the usage. Positive amounts below one cent show as `<$0.01`. With older daemons that omit the `priced` flag, Islands shows positive costs as before and leaves zero or missing costs blank.
+
+See the [Linux guide](../llmux-islands-linux/README.md#desktop-behavior) for tray behavior and reduced motion.
 
 ## Requirements
 
-- macOS 14 or later on Apple silicon (the v0.2.28 app is arm64 only), or Linux (x86_64 or arm64) with Qt 6.8+, Kirigami 6 and LayerShellQt 6.
+- macOS 14 or later on Apple silicon (the v0.2.28 app is arm64 only), or Linux (x86_64 or arm64) with glibc 2.39+, Qt 6.8+, Kirigami 6 and LayerShellQt 6.
   On Linux, install the [runtime packages for your distribution](../llmux-islands-linux/README.md#install-with-homebrew) first.
 - llmux CLI from the same release as the app (the cask installs it).
-- Claude Code or Codex installed to launch that coding app from Islands on macOS.
+- For Start coding, install Claude Code or Codex and a [supported terminal](#first-launch).
 - An existing Claude, ChatGPT, Grok, Google (Gemini) or API-key account to connect.
 
 Islands starts its configured local daemon when necessary. The local CLI provides
@@ -168,8 +101,7 @@ Homebrew selects the app for this computer.
   The setup screens and Start coding launcher below have shipped since v0.2.25.
 - **Linux** installs `llmux-islands-linux` for your CPU. Open **llmux Islands (Homebrew)**
   or **llmux Islands (Homebrew Preview)** from the application menu, or run
-  `llmux-islands-linux`. Select **Add account**
-  on the Usage page to sign in.
+  `llmux-islands-linux`. Choose **Connect account** in preview or **Add account** on stable v0.2.28.
 
 Use `llmux update` to upgrade both the CLI and the app on the active channel. The casks conflict, so switch
 the installed cask and CLI together with `llmux channel preview` or
@@ -184,74 +116,21 @@ brew trust --formula 2lab-ai/tap/llmux-preview
 brew trust --cask 2lab-ai/tap/llmux-islands-preview
 ```
 
-### Stable 0.2.24
-
-The macOS 0.2.24 app (2026-10-07) predates these screens and cannot authenticate local
-control: it adds `x-api-key` only to remote requests, while the daemon requires an
-admin credential on `/llmux/*` even from loopback (confirmed from source, not
-reproduced in a running app). Upgrade with `llmux update`.
-Per-release status: [Release availability](operational-reference.md#release-availability).
-
 ## When the island opens and closes
 
-In short: it opens when you point at the notch or click it, and closes when you
-leave it, click elsewhere, or press Esc. Nothing else opens it, except setup on a
-first launch with no accounts. (Rules as of 2026-11-26.)
+Where the closed label is visible, click it or hover for 0.3 seconds. A hover-opened panel closes 0.5 seconds after you leave. Moving back cancels the close. Clicking inside pins the panel. Click the top center or press Esc to close it. Clicking outside also closes a focused panel when it loses focus. Open dialogs, the project picker and active editors take priority.
 
-**Opens**
-
-- Rest the pointer on the notch for 0.3 seconds (hover-open).
-- Click the notch.
-- First launch only: a short open-and-close at start-up, and setup when the
-  workspace has no accounts. A display change (a remote screen resized, a display
-  waking, a monitor added) no longer replays the start-up animation, and keeps the
-  window when the screen geometry did not change.
-
-**Closes**
-
-- A hover-opened island closes 0.5 seconds after the pointer leaves it, unless you
-  are typing in one of its fields.
-- Clicking inside pins it: it then stays open until one of the next three.
-- A click outside the island.
-- A click on the notch.
-- Esc.
-
-While a window the island opened is up — the project-folder picker — the island
-neither opens nor closes by itself. That picker now opens above the island.
-
-These rules follow what the common open-source notch apps do (checked 2026-11-27):
-boring.notch and Atoll open on a 0.3-second hover and close shortly after the pointer
-leaves; NotchDrop and Claude Island close only on an outside click; none of them
-replays its intro animation when a display changes.
-
-**Closed island on a display with a camera notch.** The label's items — the
-mascot, then one icon and count per provider — split around the notch where the
-two wings come out closest in width (`crab ✳4 | ◎1 G1`), each item at the outer
-end of its wing like the iPhone Dynamic Island, so spare width sits next to the
-notch and reads as notch. A small dot stands in when there is nothing to show.
-There is no warning chip (2026-11-27). Before 2026-11-26
-the closed island was hidden on these displays, so the label never showed.
+On Linux preview, the overlay stays visible when closed on Plasma Wayland. On desktops with a tray and no layer shell, reopen the panel from the tray. On a Mac with a camera notch the mascot and provider counts split around the camera. The short startup animation runs once at launch, including when you subsequently change displays.
 
 ## First launch
 
-Open the floating notch at the top of your screen by clicking or hovering over it.
-An empty or unavailable workspace opens setup once at launch. The screen separates
-connecting, ready with no accounts, connection failure, and connected accounts.
+1. Choose **Connect your first account** and select a provider. Follow the browser or device-code instructions. On Linux stable v0.2.28, use **Add account**.
+2. On macOS or Linux preview, choose **Claude Code** or **Codex** under **Start coding**. Select **Choose project folder**. On macOS the picker appears above the island. On Plasma Wayland the island folds while the picker is active and returns when you choose or cancel. Choosing a folder starts no coding session.
+3. Select **Open in Terminal** to request `llmux run` or `llmux run --codex` in that folder. **Copy command** puts the quoted command on the clipboard instead. Check the terminal for the client’s result.
 
-1. Choose **Connect your first account**, then the account provider. The existing
-   daemon-owned sign-in flow opens the provider authentication page.
-2. Once the account appears, choose **Claude Code** or **Codex**, then **Choose
-   project folder**. Folder selection starts no process.
-3. Choose **Open in Terminal**. A new Terminal session runs `llmux run` or
-   `llmux run --codex` in that folder. **Copy command** is an alternative.
+Linux preview detects Konsole, GNOME Terminal, kitty, Alacritty, WezTerm, foot, Xfce Terminal and xterm. macOS uses Terminal. If no supported terminal is available or macOS denies Automation, use **Copy command**. A missing client has a separate **Copy install command** action.
 
-After the first account appears, the tiles show each account's 7-day usage with reset timers — this is the view most people install Islands for.
-
-The app reports Terminal dispatch, not a completed model request. Missing tools
-have a copyable installation command. A Terminal permission refusal leaves the
-copy-command route available. Project launch currently supports local connections;
-remote users launch their existing CLI with their configured remote connection.
-No project path is persisted by the launcher.
+Project launch requires a local connection. For a remote daemon, use your configured CLI directly. The Linux launcher remembers the client and folder across page changes for the current session only. It does not save the path to app settings.
 
 ## Build and run from source
 
@@ -271,18 +150,11 @@ Click the notch again or click outside it to hide the island. macOS has no menu-
 
 ## Email anonymous mode
 
-Use **Email anonymous** in the Islands menu when recording or screen-sharing real usage.
-
-When enabled, email addresses in the Usage area are post-processed into a pixelized mosaic so the layout remains faithful but the text is unreadable. Non-email placeholders remain readable.
-
-This is different from demo mode:
-
-- **Email anonymous mode** preserves your real live usage state and pixelizes emails in the UI.
-- **Demo mode** replaces displayed identities with stable fake addresses and keeps the notch open. It still uses the live daemon; use fixture snapshots for isolated media.
+Turn on **Email anonymous** in ☰ before screen sharing. The live Usage view masks identities and keeps the actual readings. Linux preview pixelates the already masked names. For synthetic data, use fixture captures.
 
 ## Privacy-safe screen captures
 
-For fixture-only production-view PNGs, run the built executable directly:
+On Linux use [fixture snapshots](../llmux-islands-linux/README.md#verification). On macOS run the built executable directly.
 
 ```bash
 LLMUX_ISLANDS_SNAPSHOT_DIR=/tmp/islands-captures \
@@ -301,7 +173,7 @@ Islands app and should not be used to capture an unrelated active session.
 
 ## Demo and recording mode
 
-For public screenshots or GIFs, launch the app with demo mode:
+On macOS, launch the app in demo mode.
 
 ```bash
 open -na /path/to/LlmuxIslands.app --args --demo
@@ -334,24 +206,45 @@ The app capture needs a one-time macOS **Screen Recording** grant for the termin
 
 ## Remote daemon
 
-Local control requests are authenticated too. The private CLI handoff returns only the control key for the matching configured proxy port and refuses a remote CLI configuration. The handoff is available on macOS from v0.2.25 and on Linux from the first Homebrew build. Use the matching CLI from the same channel. The key never enters view state, saved app preferences, logs, or clipboard. HTTP 401/403 means the daemon is already running and does not trigger a spawn/restart.
+The local control handoff requires a local CLI configuration. It shipped on macOS in v0.2.25 and on Linux in the first Homebrew build. The key stays out of view state, preferences, logs and the clipboard.
 
-A remote connection needs two things you provide:
+### Manage subscriptions from another Mac
 
-- **An HTTPS endpoint.** This is the app's own rule: any non-loopback endpoint must use HTTPS, HTTP is allowed only for loopback, and redirects are denied. llmux does not terminate TLS; the CLI's remote mode is plain HTTP over a trusted overlay. Put an HTTPS reverse proxy in front of the remote daemon.
-- **An admin-scope key.** Control reads such as dashboard and status require admin scope; keys issued by default are data-plane only and fail here.
+1. Update the daemon, WebUI and macOS app together. Ask a WebUI administrator to
+   [grant Account Manager to your issued key](web-dashboard.md#delegate-one-api-key).
+2. In the Islands menu expand **llmux connection**. Enter the WebUI hostname,
+   the HTTPS port (usually 443) and that key. Choose **Apply & reconnect**.
+   HTTPS is mandatory outside loopback and redirects are refused. Changing
+   the host or port requires a replacement key. Returning to local discards it.
+3. The **Subscriptions** panel lists the connected server's subscriptions.
+   Use **Connect account** for Claude, ChatGPT, Gemini or Grok. Complete
+   sign-in in the browser on this Mac. Islands reserves the loopback return
+   on both IPv4 and IPv6 before opening the provider page. Grok uses a device approval link and code.
+   The remote server stores the subscription. Only connect accounts you
+   are authorized to place on that server.
+4. Use the existing tile menu to pause, resume, remove or assign a subscription
+   to a user's pool. Removal requires confirmation. An account replaced
+   during confirmation is left intact. If a change fails, read the notice above
+   the accounts. Choose **Refresh** to check the latest state without resubmitting. Administrators can adjust a
+   user's complete pool order in WebUI.
 
-Configure the HTTPS host/port and that control `x-api-key` in **Connection settings**. A stored remote key is bound to that endpoint: changing host/port requires an explicit replacement, and switching to local discards it.
+An ordinary inference key cannot open the panel. A delegated key cannot
+inspect request details, change global settings, add raw API credentials
+or manage other keys. A new dashboard read reflects revocation, and each
+operation checks access on the server. Browser handoffs expire after five
+minutes. A different key, a replacement secret or a new grant cannot finish
+the old login.
 
-Project launch is local only. Remote users launch their existing CLI with their configured remote connection.
-
-Do not expose mutating llmux endpoints to an untrusted network without the API key.
+The direct daemon also supports HTTPS via a separate reverse proxy.
+A full admin key on that endpoint retains full controls. The local CLI
+handoff still supplies admin access without pasting a key. The remote
+browser callback described here is available in the macOS app.
 
 ## Troubleshooting
 
 ### The island cannot connect
 
-- On macOS v0.2.24, run `llmux update` to upgrade the app and CLI together.
+- macOS v0.2.24 predates authenticated local control. Run `llmux update` to upgrade the app and CLI together.
 - Use **Retry** or **Connection settings**.
 - If the private local helper is missing, use **Copy update command** to update
   both llmux and Islands on the app’s release channel (preview date version or

@@ -19,7 +19,7 @@ function loadCore() {
   return ctx.X;
 }
 
-test('activity and chat distinguish partial subtotals, missing counts and a free request', () => {
+test('chat metrics distinguish partial subtotals, missing counts and a free request', () => {
   const X = loadCore();
   for (const [priced, cost_usd, tokens, out, cost] of [
     [false, 0.5, { input: 120, output: 0, missing: { output: true } }, '—', '$0.500+?'],
@@ -28,9 +28,8 @@ test('activity and chat distinguish partial subtotals, missing counts and a free
     [true, 0, null, '—', '$0.000'],
   ]) {
     const r = { kind: 'request', id: 1, status: 200, at_ms: 1234, tokens, cost_usd, priced };
-    const doc = { totals: {}, activity: { in_flight: [], completed: [r] } };
     assert.ok(X.metric(r).endsWith(`${out} out · ${cost}</span>`), X.metric(r));
-    assert.ok(X.renderActivities(doc, {}).endsWith(`>${cost}</span></div>`));
+    assert.ok(X.renderChat([{ kind: 'assistant', text: 'ok', req: r }]).includes(X.metric(r)));
   }
 });
 
@@ -121,22 +120,12 @@ test('the plan and personal / team come from the daemon plan object', () => {
   assert.deepEqual([...X.accountPlan({ type: 'grok' })], ['-', '-', ''], 'no plans on this provider');
 });
 
-test('the accounts table has plan and type columns and marks a team seat', () => {
+test('the plan distinguishes personal and team access even with the same tier label', () => {
   const X = loadCore();
-  const now = Date.now() / 1000;
-  const account = (name, type, plan) => ({ name, type, plan, healthy: true, status: 'ok', paused: false,
-    seven_day: { utilization: 0.5, resets_at: now + 3600 }, session: { requests: 1, errors: 0 }, in_flight: 0 });
-  const html = X.renderAccounts({
-    select_params: { mode: 'drain', seven_day_max: 0.99 },
-    current_by_group: {},
-    accounts: [
-      account('claude:seat@x.com', 'oauth', { label: 'max5', account_type: 'team', organization_type: 'claude_team' }),
-      account('claude:me@x.com', 'oauth', { label: 'max20', account_type: 'personal', organization_type: 'claude_max' }),
-      account('grok:me@x.com', 'grok', null),
-    ],
-  });
-  assert.match(html, /<th>account<\/th><th>plan<\/th><th>type<\/th><th>state<\/th>/);
-  assert.match(html, />max5<\/td>\s*<td><span class="x-pill team">Team<\/span>/);
-  assert.match(html, />max20<\/td>\s*<td><span class="x-pill mute">Personal<\/span>/);
-  assert.match(html, /colspan="10"/);
+  const plan = { label: 'Pro', account_type: 'team', plan_name: 'Team' };
+  const a = { type: 'codex', plan };
+  assert.deepEqual([...X.accountPlan(a)], ['Pro', 'team', 'named "Team"']);
+  assert.deepEqual([...X.accountPlan({ ...a, plan: { ...plan, account_type: 'personal', plan_name: null } })],
+    ['Pro', 'personal', '']);
+  assert.deepEqual([...X.accountPlan({ ...a, type: 'apikey' })], ['-', '-', '']);
 });

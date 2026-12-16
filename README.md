@@ -16,13 +16,13 @@ Then let Claude, GPT and Grok work in the same Claude Code session.
 
 ![llmux Islands: "Your AI workspace · 4 accounts", a Start coding row, and four account tiles with usage bars and reset timers (captured before the 5-hour window was retired on 2026-11-10)](screenshots/llmux-islands-workspace.png)
 
-<sub>Real app UI with demo data, built from the Islands get-started source (PR #196, preview channel). Captured 2026-10-08.</sub>
+<sub>macOS app with demo data, captured 2026-10-08 (PR #196).</sub>
 
 llmux Islands is a native desktop companion for macOS and Linux (KDE/Qt). It shows every connected account, how much of its 7-day window is left, and when it resets. Underneath is llmux: a local proxy on `localhost:3456` that holds your accounts and routes each request by model name. Claude Code, Codex CLI and Google's Antigravity CLI (`agy`) talk to llmux instead of the provider, so one session can reach Claude, Codex (GPT), Grok and OpenRouter accounts; a Codex or agy session can also reach Gemini accounts (Claude Code cannot select gemini models).
 
 ## Start with Islands
 
-The same Homebrew cask selects the macOS app or the Linux build for x86_64 or arm64.
+One Homebrew cask selects the macOS app for Apple silicon or the Linux build for x86_64 or arm64.
 On Linux, install the [Qt and KDE runtime packages](llmux-islands-linux/README.md#install-with-homebrew) first.
 For a fresh install, name both packages so Homebrew can trust just these two items.
 
@@ -32,15 +32,11 @@ brew install 2lab-ai/tap/llmux 2lab-ai/tap/llmux-islands
 
 Already using the stable CLI? Run `brew install --cask 2lab-ai/tap/llmux-islands`.
 
-1. Open **llmux Islands** from Applications on macOS or the application menu on Linux. On Linux you can also run `llmux-islands-linux`.
-2. Choose **Connect your first account** on macOS or **Add account** on Linux and sign in. Repeat for each subscription.
-3. See the remaining usage and reset time for each account.
+1. Open **llmux Islands** from Applications on macOS or your application menu on Linux. On Linux you can also run `llmux-islands-linux`.
+2. Choose **Connect your first account** (**Add account** on Linux v0.2.28) and sign in. Repeat for each subscription.
+3. Check each account’s weekly quota and reset time. With a local daemon, **Start coding** opens Claude Code or Codex in a project folder you choose.
 
-On macOS, **Start coding** lets you pick Claude Code or Codex, choose a project folder, then **Open in Terminal** (or **Copy command**).
-
-Guide: [llmux Islands](docs/llmux-islands.md).
-
-The macOS first-run screens and Start coding launcher have shipped on stable since v0.2.25 (2026-10-08). Keep the app and CLI on the same release with `llmux update`.
+**Start coding** ships on macOS since v0.2.25 and on Linux in [preview](#install). Linux stable v0.2.28 keeps the earlier layout. See the [Islands guide](docs/llmux-islands.md#first-launch) for terminal support and setup.
 
 ## Claude implements, GPT reviews — inside the same Claude Code
 
@@ -157,7 +153,7 @@ Protocol, mapping and receipts: [agy frontend](docs/agy-frontend/README.md).
 - **Keep your harness, change the model.** Claude Code keeps its own tools, permissions and project conventions. `/model fable`, `/model gpt-6-astra[1m]` or `/model grok-4.7` selects the backend. [Why llmux exists](docs/why-llmux.md).
 - **Codex CLI too.** `llmux run --codex` launches Codex against the same account pool and routing. Claude models on that path need Node.js 18+ and npm on the daemon host. llmux does not synchronize settings, hooks or skills between Claude Code and Codex. [Codex frontend](docs/codex-frontend/README.md).
 - **Antigravity CLI too.** `llmux run --agy` launches Google's `agy` in its official gateway mode against llmux's Gemini API ingress: no Google sign-in, every backend group selectable, gemini served natively ([above](#antigravity-cli-every-account-from-agy)). [agy frontend](docs/agy-frontend/README.md).
-- **One daemon for several computers (optional).** Manage accounts on one computer and connect other computers over a trusted overlay such as Tailscale or WireGuard. Issued per-computer keys attribute usage to each computer. The CLI uses plain HTTP; the Islands app requires HTTPS for non-loopback endpoints. [Remote daemon](docs/remote.md).
+- **One daemon for several computers (optional).** Manage accounts on one computer and connect other computers over a trusted overlay such as Tailscale or WireGuard. Issued per-computer keys attribute usage to each computer. An administrator can [delegate subscription management to a selected key](docs/web-dashboard.md#delegate-one-api-key) for a remote Mac running Islands. The CLI uses plain HTTP; the Islands app requires HTTPS for non-loopback endpoints. [Remote daemon](docs/remote.md).
 
 ## See what was actually sent to the model
 

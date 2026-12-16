@@ -37,7 +37,7 @@ fn current_fixture_derives_accounts_gauges_and_activity_without_reordering() {
     assert_eq!(state.usage.accounts[0].gauges[0].kind, GaugeKind::SevenDay);
     assert_eq!(
         state.usage.accounts[0].gauges[0].resets_at,
-        Some(2_000_003_600_000),
+        Some(1_700_277_200_000),
         "semantic UI timestamps use epoch milliseconds"
     );
     assert_eq!(state.window.provider_in_flight.get("claude"), Some(&2));
@@ -81,6 +81,44 @@ fn fable_visibility_does_not_remove_the_semantic_gauge_data() {
     assert!(gauge.available);
     assert_eq!(gauge.used_fraction, 0.97);
     assert!(gauge.constraining);
+}
+
+#[test]
+fn account_badges_use_only_known_plan_words_and_verified_lifetimes() {
+    let mut doc = read_fixture("current");
+    doc.accounts[1].plan = None;
+    let account = &mut doc.accounts[0];
+    account.plan = Some(
+        serde_json::from_value(serde_json::json!({
+            "label": "max20",
+            "account_type": "team",
+            "plan_name": "never-project-this",
+            "rate_limit_tier": "do-not-expose",
+        }))
+        .expect("team fixture"),
+    );
+    account.last_refresh_ms = Some(1_700_000_000_000);
+    account.token_expires_at_ms = Some(1_700_003_600_000);
+    let tiles = |doc: &DashboardDoc| {
+        serde_json::to_value(
+            derive_ui_state(doc, &options(), 1_700_000_003_000)
+                .usage
+                .accounts,
+        )
+        .expect("account tiles")
+    };
+    let projected = tiles(&doc);
+    assert_eq!(projected[0]["plan_label"], "max20");
+    assert_eq!(projected[0]["account_type"], "team");
+    assert_eq!(projected[0]["token_expiry"]["lifetime_ms"], 3_600_000);
+    assert!(!projected.to_string().contains("never-project-this"));
+    assert!(!projected.to_string().contains("do-not-expose"));
+    assert!(projected[1].get("plan_label").is_none());
+    doc.accounts[0].plan.as_mut().unwrap().label = Some("person@example.com".into());
+    doc.accounts[0].last_refresh_ms = Some(1_700_003_600_001);
+    let projected = tiles(&doc);
+    assert!(projected[0].get("plan_label").is_none());
+    assert!(projected[0]["token_expiry"].get("lifetime_ms").is_none());
 }
 
 #[test]

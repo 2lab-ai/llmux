@@ -281,9 +281,18 @@ pub(crate) struct UsageCoverage {
 
 impl UsageCoverage {
     fn record(&mut self, class: crate::pricing::PriceClass, tokens: Option<&TokenCounts>) {
+        self.record_group(class, tokens, 1);
+    }
+
+    pub(crate) fn record_group(
+        &mut self,
+        class: crate::pricing::PriceClass,
+        tokens: Option<&TokenCounts>,
+        requests: u64,
+    ) {
         self.merge(Self {
             missing: class.missing_counts(tokens),
-            non_inference_requests: u64::from(class.non_inference),
+            non_inference_requests: if class.non_inference { requests } else { 0 },
             has_inference: !class.non_inference,
         });
     }
@@ -294,6 +303,10 @@ impl UsageCoverage {
             .non_inference_requests
             .saturating_add(other.non_inference_requests);
         self.has_inference |= other.has_inference;
+    }
+
+    pub(crate) fn priced(self, cost: Option<f64>) -> bool {
+        self.non_inference_only() || (cost.is_some() && self.missing.is_empty())
     }
 
     pub fn non_inference_only(self) -> bool {
@@ -1368,6 +1381,8 @@ pub(crate) struct TenantStats {
     /// Only requests attributed to a served model land here (pre-routing
     /// failures keep group/model `None` and count in `totals` only).
     pub models: BTreeMap<(String, String), UsageCell>,
+    /// An unassigned inference cannot be priced from the named cells alone.
+    pub unattributed_inference: bool,
 }
 
 impl TenantStats {
@@ -1395,6 +1410,7 @@ impl TenantStats {
 
     fn merge(&mut self, other: Self) {
         self.add_totals(&other.totals, other.first_ms, other.last_ms);
+        self.unattributed_inference |= other.unattributed_inference;
         for (key, cell) in other.models {
             self.models.entry(key).or_default().merge(&cell);
         }
@@ -1423,6 +1439,7 @@ pub(crate) struct ClientStats {
     pub totals: Totals,
     pub last_ms: u64,
     pub cost_usd: f64,
+    pub incomplete: bool,
 }
 
 impl ClientStats {
@@ -1430,6 +1447,7 @@ impl ClientStats {
         self.totals.add(&other.totals);
         self.last_ms = self.last_ms.max(other.last_ms);
         self.cost_usd += other.cost_usd;
+        self.incomplete |= other.incomplete;
     }
 }
 
@@ -1514,10 +1532,7 @@ impl ActivityLog {
                 .zip(record.priced)
                 .map(|(usd, priced)| crate::pricing::RequestPrice { usd, priced });
             let (event, ts) = record.into_event();
-            // Only the activity row keeps its original quote. Aggregate the
-            // recorded classes at this daemon's prices, outside the hub lock.
-            let current = crate::dashboard::event_price(&event, prices);
-            self.apply_with_price(event, ts, price, current.usd);
+            self.apply_recorded(event, ts, price, prices);
         }
         Ok(())
     }
@@ -2213,18 +2228,31 @@ impl ActivityLog {
 
     #[cfg(test)]
     fn apply(&mut self, event: ActivityEvent, now: SystemTime) {
-        let current = crate::dashboard::event_price(&event, &HashMap::new());
-        self.apply_with_price(event, now, None, current.usd);
+        self.apply_recorded(event, now, None, &HashMap::new());
     }
 
-    /// `price` belongs to the individual row; `client_usd` includes all its
+    /// Recover pre-marker operations before pricing the client aggregate.
+    /// Never recompute the recorded tier, rate day or saved request quote.
+    fn apply_recorded(
+        &mut self,
+        mut event: ActivityEvent,
+        now: SystemTime,
+        price: Option<crate::pricing::RequestPrice>,
+        prices: &HashMap<String, crate::pricing::ModelPrice>,
+    ) {
+        crate::pricing::classify_operation(&mut event);
+        let current = crate::dashboard::event_price(&event, prices);
+        self.apply_with_price(event, now, price, current);
+    }
+
+    /// `price` belongs to the individual row; `client_price` includes all its
     /// sub-inferences at the prices used for the current aggregate reports.
     pub(crate) fn apply_with_price(
         &mut self,
         event: ActivityEvent,
         now: SystemTime,
         price: Option<crate::pricing::RequestPrice>,
-        client_usd: f64,
+        client_price: crate::pricing::RequestPrice,
     ) {
         // Backstop against a dropped `RequestFinished`: any row older than the
         // stale threshold is presumed finished before we fold the next event.
@@ -2329,9 +2357,6 @@ impl ActivityLog {
                     .map(|i| self.in_flight.remove(i))
                     .and_then(|r| r.account);
                 let account = account.or(routed);
-                // Pre-marker history bypasses classify_finished. Recover the
-                // operation, not today's rates, and keep any saved quote.
-                let price_class = price_class.for_operation(&method, &path, tokens.as_ref());
                 let (sub_in, sub_out) = SubUsage::input_output(&sub_usage);
                 let counts = Totals {
                     requests: 1,
@@ -2344,7 +2369,8 @@ impl ActivityLog {
                 self.client_stats(user_id.as_deref()).merge(ClientStats {
                     totals: counts,
                     last_ms: at,
-                    cost_usd: client_usd,
+                    cost_usd: client_price.usd,
+                    incomplete: !client_price.priced,
                 });
                 let key = tenant
                     .as_deref()
@@ -2352,6 +2378,12 @@ impl ActivityLog {
                     .unwrap_or(UNKNOWN_CLIENT);
                 let stats = self.tenants.entry(key.to_owned()).or_default();
                 stats.add_totals(&counts, at, at);
+                if group.is_none() || model.is_none() {
+                    stats.unattributed_inference |= !price_class.non_inference
+                        || sub_usage
+                            .iter()
+                            .any(|s| group.is_none() || s.model.is_none());
+                }
                 if let Some(g) = group.as_deref() {
                     if let Some(m) = model.as_deref() {
                         stats.record_model(g, m, true, tokens, price_class);

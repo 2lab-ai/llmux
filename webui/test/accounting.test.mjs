@@ -9,7 +9,8 @@ import { SessionIndex } from '../lib/sessions.mjs';
 import { avgPerRequest, priceRow, solveRates } from '../lib/pricing.mjs';
 
 const model = 'claude-opus-5-5';
-const user_id = JSON.stringify({ session_id: 'session' });
+const sessionId = '40db15d3-b714-404c-a246-91500216eaf1';
+const user_id = JSON.stringify({ session_id: sessionId });
 const row = { model, user_id, tenant: 'k', at_ms: 1000, status: 200, msg_kind: 'user' };
 const rates = { in: 4e-6, out: 20e-6, cr: 0.2e-6, cc: 5e-6, ce: 8e-6, ws: 0.01 };
 const hour = ix => ix.hourly.get('k').get(0);
@@ -31,7 +32,7 @@ test('a partial main turn keeps its measured cost, not a made-up context or a ne
     ix.rates.set(model, rates);
     if (replay) await ix.loadHistory(file);
     else for (const r of rows) ix.addRow(r);
-    const c = ix.card(ix.get('session'));
+    const c = ix.card(ix.get(sessionId));
     assert.equal(c.context.used, 1000000);
     assert.equal(c.tokens_in + c.tokens_out, 1013000);
     assert.equal(c.costIncomplete, true);
@@ -52,7 +53,7 @@ test('mixed hour prices only historical counters, including their own sub-usage 
   ix.rates.set(model, rates);
   ix.rates.set(`${model}|fast`, { ...rates, in: 8e-6 });
   close(ix.bucketCost(hour(ix)), 4.0495);
-  close(ix.card(ix.get('session')).costEst, 4.0495);
+  close(ix.card(ix.get(sessionId)).costEst, 4.0495);
 });
 
 test('live price supersedes a matching history estimate once, in either arrival order', () => {
@@ -65,9 +66,9 @@ test('live price supersedes a matching history estimate once, in either arrival 
     for (const r of historyFirst ? [hist, live, live] : [live, hist, live]) ix.addRow(r);
     const bucket = hour(ix);
     assert.equal(bucket.n, 1);
-    assert.equal(ix.rowsFor('session').length, 1);
+    assert.equal(ix.rowsFor(sessionId).length, 1);
     close(ix.bucketCost(bucket), price);
-    close(ix.card(ix.get('session')).costEst, price);
+    close(ix.card(ix.get(sessionId)).costEst, price);
   }
 });
 
@@ -85,7 +86,7 @@ test('persisted quotes replay; a current dashboard price replaces them without c
     if (historyFirst) {
       await ix.loadHistory(file);
       close(ix.bucketCost(hour(ix)), 3.004);
-      close(ix.card(ix.get('session')).costEst, 3.004);
+      close(ix.card(ix.get(sessionId)).costEst, 3.004);
       ix.addRow({ ...stored, tenant: 'other', user_id: null, cost_usd: 9 });
       const other = ix.hourly.get('other').get(0);
       assert.equal(other.n, 1);
@@ -98,25 +99,27 @@ test('persisted quotes replay; a current dashboard price replaces them without c
     if (!historyFirst) await ix.loadHistory(file);
     ix.addRow(live);
     assert.equal(hour(ix).n, 3);
-    assert.equal(ix.rowsFor('session').length, 3);
+    assert.equal(ix.rowsFor(sessionId).length, 3);
     close(ix.bucketCost(hour(ix)), 0.004);
-    close(ix.card(ix.get('session')).costEst, 0.004);
+    close(ix.card(ix.get(sessionId)).costEst, 0.004);
   }
 });
 
 test('reused request ids never move charges between hours, sessions or tenants', () => {
+  const nextId = '40db15d3-b714-404c-a246-91500216eaf2';
   for (const historyFirst of [true, false]) for (const [cost_usd, priced] of [[4, true], [0, true], [2, false]]) {
     const ix = new SessionIndex();
     const hist = { ...row, id: 1, at_ms: 3599999, cost_usd, priced, _hist: true };
-    const live = { ...row, id: 1, at_ms: 3600000, cost_usd: 0, priced: true, user_id: JSON.stringify({ session_id: 'next' }) };
-    const other = { ...live, tenant: 'other', cost_usd: 9, user_id: JSON.stringify({ session_id: 'other' }) };
+    const live = { ...row, id: 1, at_ms: 3600000, cost_usd: 0, priced: true, user_id: JSON.stringify({ session_id: nextId }) };
+    const other = { ...live, tenant: 'other', cost_usd: 9, user_id: JSON.stringify({ session_id: '40db15d3-b714-404c-a246-91500216eaf3' }) };
     for (const r of historyFirst ? [hist, live, other] : [other, live, hist]) ix.addRow(r);
     ix.addRow({ ...live, cost_usd: 1 }); // exact timestamp: only the new quote changes
-    assert.equal(ix.rowsFor('session').length, 1);
-    assert.equal(ix.rowsFor('next').length, 1);
-    assert.equal(ix.card(ix.get('session')).costIncomplete, !priced);
-    close(ix.card(ix.get('session')).costEst, cost_usd);
-    close(ix.card(ix.get('next')).costEst, 1);
+    assert.equal(ix.rowsFor(sessionId).length, 1);
+    assert.equal(ix.rowsFor(nextId).length, 1);
+    assert.equal(ix.sessions.size, 3);
+    assert.equal(ix.card(ix.get(sessionId)).costIncomplete, !priced);
+    close(ix.card(ix.get(sessionId)).costEst, cost_usd);
+    close(ix.card(ix.get(nextId)).costEst, 1);
     for (const [tenant, h, amount] of [['k', 0, cost_usd], ['k', 1, 1], ['other', 1, 9]]) {
       const bucket = ix.hourly.get(tenant).get(h);
       assert.equal(bucket.n, 1);
@@ -138,7 +141,7 @@ test('web restart after dashboard eviction keeps the request quote despite a new
     assert.equal(ix.rates.get(model).in, 0);
     assert.equal(hour(ix).n, 1);
     close(ix.bucketCost(hour(ix)), 4);
-    close(ix.card(ix.get('session')).costEst, 4);
+    close(ix.card(ix.get(sessionId)).costEst, 4);
   }
 });
 
@@ -148,7 +151,7 @@ test('a live missing rate removes a stale quote and rebuckets the request once i
   for (const order of [[history, live], [live, history]]) {
     const ix = new SessionIndex();
     for (const r of [...order, live]) ix.addRow(r);
-    const card = () => ix.card(ix.get('session'), 2000);
+    const card = () => ix.card(ix.get(sessionId), 2000);
     const bucket = () => ix.usersView(null, [], 2000)[0].hourly.at(-1);
     assert.equal(bucket().req, 1);
     assert.equal(card().requests, 1);
@@ -181,7 +184,7 @@ test('partial main and sub-inference quotes survive replay and live updates with
     if (replay) await ix.loadHistory(file);
     else ix.ingest({ activity: { completed: live } });
     const check = (cost, incomplete) => {
-      const card = ix.card(ix.get('session'), 2000);
+      const card = ix.card(ix.get(sessionId), 2000);
       const bucket = ix.usersView(null, [card], 2000)[0].hourly.at(-1);
       assert.equal(bucket.req, 2);
       assert.equal(card.requests, 2);
@@ -192,8 +195,8 @@ test('partial main and sub-inference quotes survive replay and live updates with
       assert.equal(bucket.costIncomplete, incomplete);
     };
     check(6, true);
-    assert.equal(ix.rowsFor('session')[0].priced, false);
-    assert.equal(ix.rowsFor('session')[0].cost_usd, 4);
+    assert.equal(ix.rowsFor(sessionId)[0].priced, false);
+    assert.equal(ix.rowsFor(sessionId)[0].cost_usd, 4);
     // The aggregate doesn't say which components were included, even if rates arrive later.
     ix.rates.set(model, rates);
     ix.rates.set('unknown', rates);
@@ -203,7 +206,7 @@ test('partial main and sub-inference quotes survive replay and live updates with
     check(6, true);
     ix.addRow({ ...main, priced: true }); // same dollar amount, but now complete
     ix.addRow({ ...main, priced: true });
-    assert.equal(ix.get('session').quoteVersion, 1);
+    assert.equal(ix.get(sessionId).quoteVersion, 1);
     check(6, true);
     ix.addRow({ ...sub, priced: true });
     check(6, false);
@@ -257,10 +260,15 @@ test('session HTTP poll refreshes on quote-only and estimate-only changes', asyn
   assert.equal(first.card.sid, `c-${sid}`);
   assert.equal(first.card.costIncomplete, true);
   assert.equal(first.card.costEst, 0);
-  assert.deepEqual((await (await request(`${url}/requests`)).json()).rows.map(r => r.id), [25]);
+  const requests = async () => (await (await request(`${url}/requests`)).json()).rows;
+  const firstPage = await requests();
+  assert.deepEqual(firstPage.map(r => [r.id, r.cost, r.costIncomplete]), [[25, 0, true]]);
+  assert.doesNotMatch(JSON.stringify(firstPage), /user_id|codex_session_id|"sid"/);
   assert.equal((await poll(first.v)).same, true);
   index.addRow({ ...call, priced: true });
   const updated = await poll(first.v);
+  assert.ok(updated.priceVersion);
+  assert.notEqual(updated.priceVersion, first.priceVersion);
   assert.equal(updated.card.costIncomplete, false);
   assert.equal(updated.card.costEst, 0);
   index.addRow({ ...call, id: 26, sub_usage: [], cost_usd: 0 });
@@ -268,6 +276,7 @@ test('session HTTP poll refreshes on quote-only and estimate-only changes', asyn
   index.ingest({ usage_stats: [{ gran: 'hour', model, tokens_in: 1e6, cost_usd: 3, priced: true }] });
   const estimated = await poll(unquoted.v);
   assert.equal(estimated.card?.costEst, 3);
+  assert.deepEqual((await requests()).map(r => [r.cost, r.costIncomplete]), [[3, true], [0, false]]);
   assert.equal((await poll(estimated.v)).same, true);
   index.addRow({ ...call, id: 26, sub_usage: [], cost_usd: 0, priced: true });
   index.addRow({ ...call, id: 27, sub_usage: [], cost_usd: null, priced: undefined, _hist: true });
@@ -280,6 +289,12 @@ test('session HTTP poll refreshes on quote-only and estimate-only changes', asyn
   assert.equal(free.card?.costEst, 0);
   assert.equal(free.card.costIncomplete, false);
   assert.equal((await poll(free.v)).same, true);
+  assert.deepEqual((await requests()).map(r => [r.id, r.cost, r.costIncomplete]), [[27, 0, false], [26, 0, false], [25, 0, false]]);
+  index.setModels([{ id: model, max_context: 2000000 }]);
+  const withContext = await poll(free.v);
+  assert.equal(withContext.priceVersion, free.priceVersion);
+  assert.equal(withContext.card.context.pct, 0.5);
+  assert.equal((await poll(withContext.v)).same, true);
 });
 
 test('a live subtotal replaces only its legacy estimate, leaving free and unquoted rows intact', () => {
@@ -294,11 +309,11 @@ test('a live subtotal replaces only its legacy estimate, leaving free and unquot
   ix.addRow(partial);
   ix.addRow(partial);
   close(ix.bucketCost(hour(ix)), 7);
-  close(ix.card(ix.get('session')).costEst, 7);
-  assert.equal(ix.card(ix.get('session')).costIncomplete, true);
+  close(ix.card(ix.get(sessionId)).costEst, 7);
+  assert.equal(ix.card(ix.get(sessionId)).costIncomplete, true);
   ix.addRow({ ...partial, priced: true, cost_usd: 0 });
   close(ix.bucketCost(hour(ix)), 4);
-  assert.equal(ix.card(ix.get('session')).costIncomplete, false);
+  assert.equal(ix.card(ix.get(sessionId)).costIncomplete, false);
 });
 
 test('missing daemon prices are estimated; explicit zeroes remain authoritative', () => {
@@ -311,10 +326,10 @@ test('missing daemon prices are estimated; explicit zeroes remain authoritative'
   close(priceRow(missing, ix.rates), 0.04);
   close(priceRow(free, ix.rates), 0);
   close(ix.bucketCost(hour(ix)), 0.04);
-  close(ix.card(ix.get('session')).costEst, 0.04);
+  close(ix.card(ix.get(sessionId)).costEst, 0.04);
   ix.addRow({ ...missing, priced: true });
   close(ix.bucketCost(hour(ix)), 0);
-  close(ix.card(ix.get('session')).costEst, 0);
+  close(ix.card(ix.get(sessionId)).costEst, 0);
 });
 
 test('a partial hour retains rate evidence for an unquoted request outside the live tail', async t => {
@@ -326,7 +341,7 @@ test('a partial hour retains rate evidence for an unquoted request outside the l
   await ix.loadHistory(file);
   const check = (sample, usd, incomplete) => {
     ix.ingest({ activity: { completed: [] }, usage_stats: [sample], model_usage: [sample] });
-    const card = ix.card(ix.get('session'), 2000);
+    const card = ix.card(ix.get(sessionId), 2000);
     const bucket = ix.usersView(null, [card], 2000)[0].hourly.at(-1);
     close(card.costEst, usd);
     close(bucket.cost, usd);
@@ -353,7 +368,7 @@ test('partial hours solve measured classes but cannot establish unseen output ra
     ] };
   ix.addRow({ ...row, id: 1, tokens: { input: 1e6 }, sub_usage: [{ price_class: { fast: true }, tokens: { input: 1e6 } }] });
   ix.ingest({ usage_stats: [sample] });
-  const card = () => ix.card(ix.get('session'), 2000);
+  const card = () => ix.card(ix.get(sessionId), 2000);
   close(card().costEst, 12);
   close(ix.bucketCost(hour(ix)), 12);
   assert.equal(card().costIncomplete, false);
@@ -373,7 +388,7 @@ test('new partial samples cannot erase an independently recoverable rate', () =>
     const ix = new SessionIndex();
     ix.ingest({ usage_stats: samples });
     ix.addRow({ ...row, id: 1, tokens: { input: 1e6 } });
-    const card = () => ix.card(ix.get('session'), 2000);
+    const card = () => ix.card(ix.get(sessionId), 2000);
     close(card().costEst, 4);
     assert.equal(card().costIncomplete, false);
     ix.addRow({ ...row, id: 2, tokens: { input: 1e6, output: 50000 } });
@@ -395,7 +410,7 @@ test('a free multi-counter override is evidence only for the measured columns', 
     priced: false, missing: { output: true }, rate_known: true, cost_usd: 0 };
   ix.ingest({ usage_stats: [sample] });
   ix.addRow({ ...row, id: 1, tokens: { input: 112, cache_read: 87 } });
-  const card = () => ix.card(ix.get('session'), 2000);
+  const card = () => ix.card(ix.get(sessionId), 2000);
   assert.equal(card().costEst, 0);
   assert.equal(card().costIncomplete, false);
   ix.addRow({ ...row, id: 2, tokens: { output: 1 } });
@@ -414,7 +429,7 @@ test('local and native counts never supply or dilute an inference average, inclu
   const ix = new SessionIndex();
   ix.ingest({ model_usage: [sample] });
   ix.addRow({ ...row, id: 1, tokens: { input: 1 }, sub_usage: [{ tokens: { input: 1 } }] });
-  const card = ix.card(ix.get('session'), 2000);
+  const card = ix.card(ix.get(sessionId), 2000);
   close(card.costEst, 4);
   assert.equal(card.costIncomplete, true);
   const bucket = ix.usersView(null, [card], 2000)[0].hourly.at(-1);

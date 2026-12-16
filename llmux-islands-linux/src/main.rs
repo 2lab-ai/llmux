@@ -1,15 +1,11 @@
 #[cfg(feature = "gui")]
-mod controller;
-#[cfg(feature = "gui")]
-mod qt_runtime;
-
-#[cfg(feature = "gui")]
 fn main() {
     use cxx_qt::casting::Upcast;
     use cxx_qt_lib::{QQmlApplicationEngine, QQmlEngine};
     use llmux_islands_core::{DeriveOptions, Presentation};
     use llmux_islands_linux::{
         platform::{detect_surface_mode, SurfaceMode},
+        qt_runtime,
         snapshot::{self, SNAPSHOT_NOW_MS},
         ControllerModel,
     };

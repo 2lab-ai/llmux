@@ -1,32 +1,33 @@
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.Basic as Basic
 import org.kde.kirigami as Kirigami
 
-Control {
+Basic.Control {
     id: control
 
     property int type: Kirigami.MessageType.Information
     property string text: ""
-
     readonly property bool isError: type === Kirigami.MessageType.Error
     readonly property bool isWarning: type === Kirigami.MessageType.Warning
     readonly property color accentColor: isError ? IslandTheme.red
-        : isWarning ? IslandTheme.amber : IslandTheme.borderStrong
+        : isWarning ? IslandTheme.amber : IslandTheme.secondaryText
 
-    padding: 10
-
-    contentItem: Label {
+    padding: 9
+    contentItem: Text {
         text: control.text
-        color: IslandTheme.primaryText
+        textFormat: Text.PlainText
+        color: control.isError || control.isWarning ? control.accentColor : IslandTheme.secondaryText
         wrapMode: Text.Wrap
-        font.pixelSize: 12
+        font.family: IslandTheme.fontFamily
+        font.pixelSize: 11
+        font.weight: Font.Medium
     }
 
     background: Rectangle {
-        radius: 0
+        radius: 8
         color: control.isError ? IslandTheme.redTint
             : control.isWarning ? IslandTheme.amberTint : IslandTheme.surface
-        border.color: control.accentColor
-        border.width: 1
+        border.color: Qt.rgba(control.accentColor.r, control.accentColor.g, control.accentColor.b, 0.28)
+        border.width: control.isError || control.isWarning ? 1 : 0
     }
 }

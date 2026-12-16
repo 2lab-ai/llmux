@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { SessionIndex } from '../lib/sessions.mjs';
+import { SessionIndex, parseUid, rowSession } from '../lib/sessions.mjs';
 
 const catalog = [
   { id: 'grok-4.7', aliases: ['grok'], max_context: 500000 },
@@ -16,14 +16,15 @@ const catalog = [
   { id: 'claude-fable-5-2[1m]', aliases: ['fable'], max_context: 1000000 },
   { id: 'claude-opus-4-6[1m]', max_context: 1000000 },
 ];
-const user_id = JSON.stringify({ session_id: 'window' });
+const sessionId = 'a1234567-1234-4567-b890-123456789abc';
+const user_id = JSON.stringify({ session_id: sessionId });
 const row = (id, model, input, extra) => ({ id, user_id, kind: 'request', msg_kind: 'user',
   at_ms: 1000 + id, status: 200, model, tokens: { input }, ...extra });
 function card(...completed) {
   const ix = new SessionIndex();
   ix.setModels(catalog);
   ix.ingest({ activity: { completed } });
-  return ix.card(ix.get('window'));
+  return ix.card(ix.sessions.get(sessionId));
 }
 
 test('300k of 500k is 60%; neither sub-usages nor earlier turns are current context', () => {
@@ -109,7 +110,7 @@ test('a validated picker window survives replay before and after a catalog chang
   await replay(t, ix, row(1, 'gpt-6.3-astra', 300000, { endpoint: 'open_ai', codex_context_window: 600000 }));
   for (const models of [[], catalog, [{ id: 'gpt-6.3-astra', max_context: 272000, codex_context_window: 400000 }]]) {
     ix.setModels(models);
-    assert.equal(ix.card(ix.get('window')).context?.pct, 0.5);
+    assert.equal(ix.card(ix.sessions.get(sessionId)).context?.pct, 0.5);
   }
 });
 
@@ -119,7 +120,7 @@ test('only the measured picker turn carries its effective cached window, live an
   const picker = row(1, 'gpt-6.3-astra', 500000, { endpoint: 'open_ai', group: 'codex',
     context_model: 'gpt-6.3-astra[1m]', codex_context_window: 600000 });
   await replay(t, ix, picker);
-  for (const c of [card(picker), ix.card(ix.get('window'))]) {
+  for (const c of [card(picker), ix.card(ix.sessions.get(sessionId))]) {
     assert.equal(c.context.pct, 500000 / 600000);
     assert.ok(c.flags.some(f => f.id === 'context'));
   }
@@ -185,16 +186,57 @@ test('metadata and labels cannot join a managed thread, even when the IDs match'
   assert.equal(ix.hourly.get('two').get(0).n, 2);
 });
 
+test('only canonical metadata or a proxy-derived Responses key can index a session', () => {
+  const id = 'a1234567-1234-8678-9234-567812345678';
+  const managed = { endpoint: 'open_ai', codex_session_id: id };
+  assert.equal(parseUid(`user_device_session_${id}`).sid, id);
+  assert.equal(rowSession({ ...managed, user_id }).sid, sessionId);
+  assert.equal(rowSession({ ...managed, user_id: 'bad' }), null);
+  assert.equal(rowSession({ ...managed, endpoint: 'google' }), null);
+  assert.equal(rowSession({ endpoint: 'open_ai', sid: `c-${id}`, prompt_cache_key: id }), null);
+  for (const invalid of [`c-${id}`, id.toUpperCase(), 'a'.repeat(36), 'window', `${id}f`, [id]]) {
+    assert.equal(parseUid(JSON.stringify({ session_id: invalid })), null);
+    assert.equal(rowSession({ ...managed, codex_session_id: invalid }), null);
+    if (typeof invalid === 'string') assert.equal(parseUid(`session_${invalid}`), null);
+  }
+});
+
+test('no managed card, chat or subagent lookup ever consults a local transcript', async () => {
+  const ix = new SessionIndex();
+  const id = 'a1234567-1234-8678-9234-567812345678', sid = `c-${id}`;
+  ix.addRow(row(1, 'astra', 1, { user_id: null, endpoint: 'open_ai', codex_session_id: id }));
+  ix.refreshFiles = () => assert.fail('should not scan transcripts');
+  ix.files = { get: () => assert.fail('should not look up transcripts') };
+  assert.equal(ix.card(ix.sessions.get(sid)).transcript, null);
+  assert.equal((await ix.chat(sid, async () => null)).source, 'none');
+  const chat = await ix.chat(sid, async () => ({ request_body: JSON.stringify({ input: 'hi' }) }));
+  assert.equal(chat.source, 'raw-io');
+  assert.equal(chat.entries[0].text, 'hi');
+  assert.equal(ix.subagentChat(sid, 'agent'), null);
+});
+
+test('a refusal or malformed usage does not replace the last measured turn', () => {
+  const measured = row(1, 'grok', 300000, { endpoint: 'google' });
+  for (const extra of [{ price_class: { unbilled: true } }, { status: 302 }, { status: '200' }, { status: 200.5 },
+    { tokens: { input: 0, output: 1, missing: { input: true } } }, { tokens: { input: 1, output: 0, missing: { output: true } } },
+    { tokens: { input: 1, output: -1 } },
+    { tokens: { input: 1, cache_creation: '2' } }, { tokens: { input: 0, output: 0 } }]) {
+    const c = card(measured, row(2, 'astra', 500000, { endpoint: 'open_ai', ...extra }));
+    assert.equal(c.context.pct, 0.6);
+    assert.equal(c.kind, 'Antigravity');
+  }
+});
+
 test('in-flight labels apply before completion and never replace a measured main turn', () => {
   const ix = new SessionIndex();
   ix.setModels(catalog);
   const running = endpoint => ({ id: 2, user_id, endpoint, kind: 'user', started_at_ms: 2000 });
   for (const [endpoint, kind] of [['google', 'Antigravity'], ['anthropic', 'Claude Code'], ['open_ai', 'Codex']]) {
     ix.ingest({ activity: { in_flight: [running(endpoint)] } });
-    assert.equal(ix.card(ix.get('window')).kind, kind);
+    assert.equal(ix.card(ix.sessions.get(sessionId)).kind, kind);
   }
   ix.ingest({ activity: { in_flight: [running('open_ai')], completed: [row(1, 'grok', 300000, { endpoint: 'anthropic' })] } });
-  const c = ix.card(ix.get('window'));
+  const c = ix.card(ix.sessions.get(sessionId));
   assert.equal(c.kind, 'Claude Code');
   assert.equal(c.context.pct, 0.6);
 });
@@ -211,7 +253,7 @@ test('missing data never invents a window or borrows a prior model’s capacity'
   ix.setModels(catalog);
   for (const max_context of [null, 0, -1, '500000']) {
     ix.setModels([{ id: 'sol', max_context }]);
-    assert.equal(ix.card(ix.get('window')).context, null);
+    assert.equal(ix.card(ix.sessions.get(sessionId)).context, null);
   }
 });
 
@@ -219,5 +261,5 @@ test('history restores the selected variant independently of the canonical serve
   const ix = new SessionIndex();
   ix.setModels(catalog);
   await replay(t, ix, row(1, 'gpt-6.3-astra', 150000, { context_model: 'gpt-6.3-astra[1m]' }), 'sdk');
-  assert.equal(ix.card(ix.get('window')).context.pct, 0.15);
+  assert.equal(ix.card(ix.sessions.get(sessionId)).context.pct, 0.15);
 });

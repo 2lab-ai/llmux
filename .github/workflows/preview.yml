@@ -153,7 +153,7 @@ jobs:
           xcodegen generate
           xcodebuild -project LlmuxIslands.xcodeproj -scheme LlmuxIslands \
             -configuration Release -derivedDataPath build \
-            MARKETING_VERSION="$ISLANDS_VERSION" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO MARKETING_VERSION="$ISLANDS_VERSION" \
             CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES \
             build
 
@@ -162,6 +162,10 @@ jobs:
         run: |
           set -euo pipefail
           APP="build/Build/Products/Release/LlmuxIslands.app"
+          xcrun lipo -verify_arch arm64 "$APP/Contents/MacOS/LlmuxIslands"
+          if [[ -e "$APP/Contents/MacOS/LlmuxIslands.debug.dylib" ]]; then
+            xcrun lipo -verify_arch arm64 "$APP/Contents/MacOS/LlmuxIslands.debug.dylib"
+          fi
           ZIP="LlmuxIslands-${ISLANDS_VERSION}.zip"
           ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
           shasum -a 256 "$ZIP" > "$ZIP.sha256"

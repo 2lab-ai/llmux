@@ -387,7 +387,7 @@ fn format_cost(usd: f64) -> String {
     }
 }
 
-/// Cells of a ledger cost column (models strip and table, keys panel): the
+/// Cells of a ledger cost column (models strip and table): the
 /// `$`, a `999,999` integer part and a `.0000` fraction — twolab-tui's
 /// `Amount::width`, so no amount up to $999,999.99 loses a digit (the
 /// 9-cell column cut `$112293.04` to `$112293.0`).
@@ -2619,7 +2619,7 @@ pub(crate) struct KeysRow {
     pub cells: Vec<String>,
     /// The row's API-equivalent cost; `None` (a key with no usage in the
     /// window) reads `—`.
-    pub cost: Option<f64>,
+    pub cost: Option<crate::pricing::RequestPrice>,
     pub kind: KeysRowKind,
 }
 
@@ -2698,7 +2698,7 @@ pub(crate) const KEYS_COLUMNS: [KeysColumn; 10] = [
     },
     KeysColumn {
         header: "req",
-        width: 7,
+        width: 6, // human_count fits in six cells, even for u64::MAX.
         shed: 1,
     },
     KeysColumn {
@@ -2718,7 +2718,7 @@ pub(crate) const KEYS_COLUMNS: [KeysColumn; 10] = [
     },
     KeysColumn {
         header: "cost",
-        width: COST_COL_WIDTH,
+        width: USAGE_COST_COL_WIDTH,
         shed: 5,
     },
     KeysColumn {
@@ -2813,7 +2813,10 @@ pub(crate) fn keys_rows(view: &DashboardView, chrome: &Chrome) -> Vec<KeysRow> {
                     String::new(),
                     String::new(),
                 ],
-                cost: Some(m.cost_usd),
+                cost: Some(crate::pricing::RequestPrice {
+                    usd: m.cost_usd,
+                    priced: m.priced,
+                }),
                 kind: KeysRowKind::Model,
             });
         }
@@ -2851,7 +2854,10 @@ pub(crate) fn keys_rows(view: &DashboardView, chrome: &Chrome) -> Vec<KeysRow> {
                     None => "never".into(),
                 },
             ],
-            cost: usage.map(|t| t.cost_usd),
+            cost: usage.map(|t| crate::pricing::RequestPrice {
+                usd: t.cost_usd,
+                priced: t.priced,
+            }),
             kind: KeysRowKind::Key(state),
         });
         push_models(&mut rows, usage);
@@ -2875,7 +2881,10 @@ pub(crate) fn keys_rows(view: &DashboardView, chrome: &Chrome) -> Vec<KeysRow> {
                 String::new(),
                 span_label(t.first_ms, t.last_ms),
             ],
-            cost: Some(t.cost_usd),
+            cost: Some(crate::pricing::RequestPrice {
+                usd: t.cost_usd,
+                priced: t.priced,
+            }),
             kind: KeysRowKind::Builtin,
         });
         push_models(&mut rows, Some(t));
@@ -3002,17 +3011,18 @@ fn draw_keys_overlay(
                                 Span::styled(text, Style::new().fg(state.color())),
                             )),
                             // Cost on the ledger; a model row one tier dimmer.
-                            (kind, "cost") => Cell::from(
-                                cost_amount(
-                                    row.cost,
+                            (kind, "cost") => {
+                                let quote = row.cost.unwrap_or_default();
+                                usage_cost_cell(
+                                    (quote.priced || quote.usd > 0.0).then_some(quote.usd),
                                     if kind == KeysRowKind::Model {
-                                        twolab_tui::ledger::Tier::Detail
+                                        UsageCostTier::Detail
                                     } else {
-                                        twolab_tui::ledger::Tier::Total
+                                        UsageCostTier::Total
                                     },
+                                    if quote.priced { "" } else { "+?" },
                                 )
-                                .line(),
-                            ),
+                            }
                             _ => Cell::from(text),
                         }
                     })
@@ -13348,6 +13358,7 @@ mod tests {
                     errors: 1,
                     tokens_in: 3_400,
                     tokens_out: 900,
+                    priced: true,
                     cost_usd: 1.25,
                     first_ms: 1_700_000_000_000,
                     last_ms: 1_700_100_000_000,
@@ -13361,6 +13372,7 @@ mod tests {
                         cache_creation: 0,
                         cache_creation_extended: 0,
                         web_search_requests: 0,
+                        priced: true,
                         cost_usd: 1.25,
                         price_classes: Vec::new(),
                     }],
@@ -13374,6 +13386,7 @@ mod tests {
                     errors: 0,
                     tokens_in: 10,
                     tokens_out: 5,
+                    priced: true,
                     cost_usd: 0.0,
                     first_ms: 1_700_000_000_000,
                     last_ms: 1_700_000_000_000,
@@ -13435,6 +13448,25 @@ mod tests {
         );
         assert!(all.contains("local"), "builtin bucket with usage:\n{all}");
         assert!(all.contains("→"), "used-from → used-to span:\n{all}");
+    }
+
+    #[test]
+    fn keys_overlay_marks_partial_totals_and_does_not_render_unknown_as_free() {
+        let mut data = serde_json::to_value(keys_doc("all", Vec::new())).unwrap();
+        data["tenants"][0]["priced"] = false.into();
+        data["tenants"][0]["models"][0]["priced"] = false.into();
+        data["tenants"][1]["priced"] = false.into();
+        let panel = crate::tui::KeysPanel {
+            doc: Some(std::sync::Arc::new(serde_json::from_value(data).unwrap())),
+            ..Default::default()
+        };
+        let chrome = keys_chrome(panel);
+        for width in [80, 200] {
+            let rows = render_rows(&keys_view(), &chrome, width, 30);
+            assert_eq!(rows.iter().filter(|r| r.contains("$1.25+?")).count(), 2);
+            let unknown = rows.iter().find(|r| r.contains("local")).unwrap();
+            assert!(unknown.contains('—') && !unknown.contains('$'), "{unknown}");
+        }
     }
 
     /// The keys panel's cost column is on the ledger: decimal points in one
@@ -13533,6 +13565,7 @@ mod tests {
                 errors: 0,
                 tokens_in: 1,
                 tokens_out: 1,
+                priced: true,
                 cost_usd: 0.0,
                 first_ms: 1_700_000_000_000,
                 last_ms: 1_700_000_000_000,
@@ -13546,6 +13579,7 @@ mod tests {
                     cache_creation: 0,
                     cache_creation_extended: 0,
                     web_search_requests: 0,
+                    priced: true,
                     cost_usd: 0.0,
                     price_classes: Vec::new(),
                 }],
@@ -21004,6 +21038,7 @@ mod tests {
             kind: crate::config::ClientKeyKind::Default,
             key_prefix: "lmk-test".into(),
             key_digest: "sha256:00".into(),
+            account_manager_grant: None,
             retired_digests: vec![crate::config::RetiredDigest {
                 digest: "sha256:01".into(),
                 retired_at_ms: 1,

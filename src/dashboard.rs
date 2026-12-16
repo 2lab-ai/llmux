@@ -23,7 +23,7 @@ use crate::scheduler::select::{self, SelectParams};
 use crate::scheduler::{AccountSnapshot, CooldownSource, PoolSnapshot};
 use crate::tui::activity::{
     normalize_model, ActivityLog, ClientUsage, Completed, CompletedBody, InFlight, ModelUsage,
-    StatsWindow, Totals, WindowedRow,
+    StatsWindow, Totals, UsageCoverage, WindowedRow,
 };
 use crate::tui::logs::LogConsole;
 use crate::tui::{ActivityEvent, LastSwitch, PollHealth, TokenCounts};
@@ -344,9 +344,7 @@ impl DashboardHub {
                 store.record(row);
             }
         }
-        state
-            .log
-            .apply_with_price(event, now, Some(quote), quote.usd);
+        state.log.apply_with_price(event, now, Some(quote), quote);
     }
 
     /// Append a raw tracing line to the log console ring.
@@ -502,8 +500,6 @@ pub(crate) fn event_price(
 ) -> crate::pricing::RequestPrice {
     match event {
         ActivityEvent::RequestFinished {
-            status,
-            account,
             group,
             model,
             tokens,
@@ -511,7 +507,6 @@ pub(crate) fn event_price(
             sub_usage,
             ..
         } => activity_price(
-            (*status, account.as_deref()),
             group.as_deref(),
             model.as_deref(),
             tokens.as_ref(),
@@ -524,7 +519,6 @@ pub(crate) fn event_price(
 }
 
 fn activity_price(
-    outcome: (u16, Option<&str>),
     group: Option<&str>,
     model: Option<&str>,
     tokens: Option<&TokenCounts>,
@@ -532,22 +526,12 @@ fn activity_price(
     sub_usage: &[crate::tui::SubUsage],
     prices: &HashMap<String, crate::pricing::ModelPrice>,
 ) -> crate::pricing::RequestPrice {
-    match (group, model, tokens) {
-        // Keep the fallback for pre-routing rejections on older activity logs.
-        (g, _, None)
-            if sub_usage.is_empty()
-                && (class.non_inference
-                    || (g.is_none() && matches!(outcome, (400..=599, None)))) =>
-        {
-            crate::pricing::RequestPrice {
-                usd: 0.0,
-                priced: true,
-            }
-        }
-        (Some(g), model, tokens) => {
-            crate::pricing::request_price(g, model, class, tokens, sub_usage, prices)
-        }
-        _ => Default::default(),
+    match group {
+        Some(g) => crate::pricing::request_price(g, model, class, tokens, sub_usage, prices),
+        None => crate::pricing::RequestPrice {
+            usd: 0.0,
+            priced: class.non_inference && sub_usage.is_empty(),
+        },
     }
 }
 
@@ -686,6 +670,10 @@ fn trace_event(event: &ActivityEvent, quote: crate::pricing::RequestPrice) {
 /// contract, one renderer. Fields are additive only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardDoc {
+    /// Supports account revision checks, atomic create-only writes, and
+    /// browser login upstream validation on the active daemon.
+    #[serde(default)]
+    pub guarded_writes: bool,
     pub version: String,
     pub pid: u32,
     pub uptime_secs: u64,
@@ -1228,6 +1216,8 @@ impl From<&SelectParamsDoc> for SelectParams {
 /// `cooldown_source`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountDoc {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     pub name: String,
     #[serde(rename = "type")]
     pub kind: String,
@@ -1551,6 +1541,9 @@ pub struct ClientUsageDoc {
     /// API-equivalent USD cost attributed to this client (issue #62 S1).
     #[serde(default)]
     pub cost_usd: f64,
+    /// `false` means a known subtotal only. Older daemons omit coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priced: Option<bool>,
     /// Epoch ms of this client's most recent request (issue #62 S1).
     #[serde(default)]
     pub last_seen_ms: u64,
@@ -1575,6 +1568,9 @@ pub struct TenantUsageDoc {
     /// API-equivalent USD cost, summed over the priced per-model cells.
     #[serde(default)]
     pub cost_usd: f64,
+    /// False if any selected inference lacks measurements or a rate.
+    #[serde(default = "default_true")]
+    pub priced: bool,
     /// First/last finished-request stamps (epoch ms; 0 = no data) — the
     /// "used from … to …" span the keys panel renders.
     #[serde(default)]
@@ -1606,8 +1602,42 @@ pub struct TenantModelDoc {
     /// own cost (#278; see [`UsageStatDoc::price_classes`]). Additive.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub price_classes: Vec<crate::pricing::ClassShare>,
-    /// API-equivalent USD cost for this cell (0.0 when nothing prices it).
+    /// API-equivalent subtotal for the measured counters at known rates.
     pub cost_usd: f64,
+    #[serde(default = "default_true")]
+    pub priced: bool,
+}
+
+impl TenantModelDoc {
+    /// The same price and coverage rules apply to rolling SQLite queries
+    /// and the in-memory dashboard. A partial cell still contributes USD.
+    pub(crate) fn from_usage(
+        group: String,
+        model: String,
+        requests: u64,
+        tokens: TokenCounts,
+        coverage: UsageCoverage,
+        classes: &crate::pricing::ClassSplit,
+        overrides: &HashMap<String, crate::pricing::ModelPrice>,
+    ) -> Self {
+        let mut price_classes = classes.shares();
+        let cost =
+            crate::pricing::price_shares(&group, &model, &tokens, &mut price_classes, overrides);
+        Self {
+            group,
+            model,
+            requests,
+            tokens_in: tokens.input,
+            tokens_out: tokens.output,
+            cache_read: tokens.cache_read.unwrap_or_default(),
+            cache_creation: tokens.cache_creation.unwrap_or_default(),
+            cache_creation_extended: tokens.cache_creation_extended.unwrap_or_default(),
+            web_search_requests: tokens.web_search_requests.unwrap_or_default(),
+            price_classes,
+            cost_usd: cost.unwrap_or_default(),
+            priced: coverage.priced(cost),
+        }
+    }
 }
 
 /// One issued client key's metadata for the dashboard (multi-tenant #22).
@@ -1620,6 +1650,7 @@ pub struct KeyRowDoc {
     pub email: Option<String>,
     /// `"default"` or `"admin"`.
     pub kind: String,
+    #[serde(default)]
     pub key_prefix: String,
     pub suspended: bool,
     pub created_at_ms: u64,
@@ -2106,10 +2137,7 @@ fn model_usage_docs(
             in_flight: 0,
             missing: m.coverage.missing,
             non_inference_requests: m.coverage.non_inference_requests,
-            priced: Some(
-                m.coverage.non_inference_only()
-                    || (cost_usd.is_some() && m.coverage.missing.is_empty()),
-            ),
+            priced: Some(m.coverage.priced(cost_usd)),
             cost_usd: cost_usd.unwrap_or_default(),
             accounts: m
                 .accounts
@@ -2265,6 +2293,7 @@ pub(crate) fn dashboard_doc(
                 .copied()
                 .unwrap_or_default();
             AccountDoc {
+                revision: None,
                 name: account.id.0.clone(),
                 kind: account.credential_kind.to_string(),
                 status: status.to_string(),
@@ -2426,7 +2455,6 @@ pub(crate) fn dashboard_doc(
                     // without one still price from their recorded counters.
                     let quote = price.unwrap_or_else(|| {
                         activity_price(
-                            (*status, account.as_deref()),
                             group.as_deref(),
                             model.as_deref(),
                             tokens.as_ref(),
@@ -2521,6 +2549,7 @@ pub(crate) fn dashboard_doc(
                 tokens_in: totals.tokens_in,
                 tokens_out: totals.tokens_out,
                 cost_usd: c.stats.cost_usd,
+                priced: Some(!c.stats.incomplete),
                 last_seen_ms: c.stats.last_ms,
             }
         })
@@ -2539,28 +2568,15 @@ pub(crate) fn dashboard_doc(
                 .models
                 .iter()
                 .map(|((group, model), cell)| {
-                    let mut price_classes = cell.classes.shares();
-                    let cost_usd = crate::pricing::price_shares(
-                        group,
-                        model,
-                        &cell.token_counts(),
-                        &mut price_classes,
+                    TenantModelDoc::from_usage(
+                        group.clone(),
+                        model.clone(),
+                        cell.requests,
+                        cell.token_counts(),
+                        cell.coverage,
+                        &cell.classes,
                         &meta.pricing_overrides,
                     )
-                    .unwrap_or(0.0);
-                    TenantModelDoc {
-                        group: group.clone(),
-                        model: model.clone(),
-                        requests: cell.requests,
-                        tokens_in: cell.input,
-                        tokens_out: cell.output,
-                        cache_read: cell.cache_read,
-                        cache_creation: cell.cache_creation,
-                        cache_creation_extended: cell.cache_creation_extended,
-                        web_search_requests: cell.web_search_requests,
-                        price_classes,
-                        cost_usd,
-                    }
                 })
                 .collect();
             models.sort_by(|a, b| {
@@ -2577,6 +2593,7 @@ pub(crate) fn dashboard_doc(
                 tokens_in: t.totals.tokens_in,
                 tokens_out: t.totals.tokens_out,
                 cost_usd: models.iter().map(|m| m.cost_usd).sum(),
+                priced: !t.unattributed_inference && models.iter().all(|m| m.priced),
                 first_ms: t.first_ms,
                 last_ms: t.last_ms,
                 models,
@@ -2591,6 +2608,7 @@ pub(crate) fn dashboard_doc(
     });
 
     DashboardDoc {
+        guarded_writes: false,
         version: crate::build_info::version_string(),
         pid: meta.pid,
         uptime_secs: meta.uptime_secs,
@@ -2684,10 +2702,7 @@ pub fn key_row_docs(state: &AppState) -> Vec<KeyRowDoc> {
             id: k.id.clone(),
             name: k.name.clone(),
             email: k.email.clone(),
-            kind: match k.kind {
-                crate::config::ClientKeyKind::Admin => "admin".to_string(),
-                crate::config::ClientKeyKind::Default => "default".to_string(),
-            },
+            kind: k.role().to_owned(),
             key_prefix: k.key_prefix.clone(),
             suspended: k.suspended,
             created_at_ms: k.created_at_ms,
@@ -2698,7 +2713,7 @@ pub fn key_row_docs(state: &AppState) -> Vec<KeyRowDoc> {
 }
 
 pub(crate) fn build_doc(state: &AppState, now: SystemTime) -> DashboardDoc {
-    let snapshot = state.pool.snapshot();
+    let (snapshot, mut revisions) = state.pool.control_snapshot();
     let params = state.select_params();
     let hub = state.hub.view(now);
     let codex_shape = state.codex.shape();
@@ -2796,7 +2811,12 @@ pub(crate) fn build_doc(state: &AppState, now: SystemTime) -> DashboardDoc {
         usage_controls: state.usage_controls.all(),
         plans: state.plans.all(),
     };
-    dashboard_doc(&snapshot, &hub, &state.totals, &params, now, &meta)
+    let mut doc = dashboard_doc(&snapshot, &hub, &state.totals, &params, now, &meta);
+    doc.guarded_writes = true;
+    for row in &mut doc.accounts {
+        row.revision = revisions.remove(&row.name);
+    }
+    doc
 }
 
 #[cfg(test)]
@@ -5102,6 +5122,13 @@ mod tests {
         let doc = seeded_free_doc(&hub);
         assert_eq!(doc.client_usage[0].cost_usd, 4.0);
         assert_eq!(doc.tenant_usage[0].cost_usd, 4.0);
+        assert_eq!(
+            serde_json::to_value(&doc.client_usage[0]).unwrap()["priced"],
+            false
+        );
+        let tenant = serde_json::to_value(&doc.tenant_usage[0]).unwrap();
+        assert_eq!(tenant["priced"], false);
+        assert_eq!(tenant["models"][0]["priced"], true);
         assert!(matches!(
             doc.activity.completed[0],
             CompletedDoc::Request {
@@ -5140,6 +5167,11 @@ mod tests {
         assert_eq!(c.last_seen_ms, (NOW_SECS + ACTIVITY_TAIL as u64) * 1000);
         assert!((c.cost_usd - 0.00007).abs() < 1e-12);
         assert_eq!(doc.tenant_usage[0].models.len(), ACTIVITY_TAIL + 2);
+        assert_eq!(serde_json::to_value(c).unwrap()["priced"], false);
+        assert_eq!(
+            serde_json::to_value(&doc.tenant_usage[0]).unwrap()["priced"],
+            false
+        );
         // The client summary must not own a map of client × model cells.
         fn fixed_size<T: Copy>(_: T) {}
         fixed_size(hub.view(now()).client_usage[0].stats);
@@ -5625,6 +5657,14 @@ mod tests {
         let doc = seeded_free_doc(&reader);
         assert_eq!(doc.model_usage[0].priced, Some(true));
         assert_eq!(doc.model_usage[0].non_inference_requests, 2);
+        assert_eq!(
+            serde_json::to_value(&doc.client_usage[0]).unwrap()["priced"],
+            true
+        );
+        assert_eq!(
+            serde_json::to_value(&doc.tenant_usage[0]).unwrap()["priced"],
+            true
+        );
         assert!(doc
             .usage_stats
             .iter()
@@ -5676,6 +5716,14 @@ mod tests {
                 (requests, Some(priced), 0.0)
             );
             assert_eq!(row.non_inference_requests, local);
+            assert_eq!(
+                serde_json::to_value(&doc.client_usage[0]).unwrap()["priced"],
+                priced
+            );
+            assert_eq!(
+                serde_json::to_value(&doc.tenant_usage[0]).unwrap()["priced"],
+                priced
+            );
             assert_eq!(!row.missing.is_empty(), missing);
             assert_eq!(doc.usage_stats.len(), 3);
             for bucket in doc.usage_stats {
@@ -5762,6 +5810,14 @@ mod tests {
                 (3, Some(false), 5.0)
             );
             assert_eq!(doc.client_usage[0].cost_usd, 5.0);
+            for row in [
+                serde_json::to_value(&doc.client_usage[0]).unwrap(),
+                serde_json::to_value(&doc.tenant_usage[0]).unwrap(),
+                serde_json::to_value(&doc.tenant_usage[0].models[0]).unwrap(),
+            ] {
+                assert_eq!(row["cost_usd"], 5.0);
+                assert_eq!(row["priced"], false);
+            }
             assert!(model.missing.input && model.missing.output);
             assert_eq!(doc.usage_stats.len(), 3);
             for bucket in &doc.usage_stats {
@@ -5857,6 +5913,14 @@ mod tests {
             assert_eq!(doc.client_usage[0].cost_usd, 0.0);
             assert_eq!(doc.tenant_usage[0].cost_usd, 0.0);
             assert_eq!(doc.model_usage[0].priced, Some(free_override));
+            assert_eq!(
+                serde_json::to_value(&doc.client_usage[0]).unwrap()["priced"],
+                free_override
+            );
+            assert_eq!(
+                serde_json::to_value(&doc.tenant_usage[0]).unwrap()["priced"],
+                free_override
+            );
             assert_eq!(doc.model_usage[0].cost_usd, 0.0);
             assert_eq!(std::fs::read(&path).unwrap(), original);
         }

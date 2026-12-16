@@ -837,6 +837,7 @@ impl Proxy {
                 kind: ClientKeyKind::Default,
                 key_prefix: "lmk-aaaa".into(),
                 key_digest: format!("sha256:{}", "0".repeat(64)),
+                account_manager_grant: None,
                 retired_digests: Vec::new(),
                 suspended: false,
                 created_at_ms: 1,
@@ -990,6 +991,8 @@ async fn finished_requests_become_queryable_tenant_rows() {
     assert_eq!(tenant["ok"], 1);
     assert_eq!(tenant["errors"], 1);
     assert_eq!(tenant["tokens_in"], 200);
+    assert_eq!(tenant["priced"], true);
+    assert_eq!(tenant["models"][0]["priced"], true);
     assert_eq!(
         body["available_models"],
         serde_json::json!(["claude-sonnet-4-5"]),
@@ -1065,6 +1068,75 @@ async fn the_endpoint_filters_by_window_and_model() {
     assert_eq!(body["models"], serde_json::json!(["model-a"]));
     assert_eq!(body["tenants"][0]["requests"], 1, "{body}");
     assert_eq!(body["tenants"][0]["models"][0]["model"], "model-a");
+}
+
+/// Complementary partial measurements cannot fill each other's gaps. The
+/// model filter must re-evaluate coverage, not reuse the whole key's flag.
+#[tokio::test]
+async fn rolling_prices_survive_import_restart_and_model_filters() {
+    let tmp = TempDir::new();
+    let proxy = Proxy::spawn_in(tmp.path(), |dir| {
+        let jsonl = dir.join("activity.jsonl");
+        for (id, model, tokens) in [
+            (
+                1,
+                "claude-opus-5-5",
+                serde_json::json!({"input":1_000_000,"output":0,"missing":{"output":true}}),
+            ),
+            (
+                2,
+                "claude-opus-5-5",
+                serde_json::json!({"input":0,"output":50_000,"missing":{"input":true}}),
+            ),
+            (3, "vendor/counter", serde_json::Value::Null),
+            (
+                4,
+                "vendor/unknown",
+                serde_json::json!({"input":0,"output":0}),
+            ),
+        ] {
+            let mut line: serde_json::Value = serde_json::from_str(&jsonl_line(
+                1_700_000_000_000 + id,
+                id,
+                "k-alpha",
+                model,
+                200,
+            ))
+            .unwrap();
+            line["tokens"] = tokens;
+            if id >= 3 {
+                line["group"] = "openrouter".into();
+            }
+            if id == 3 {
+                line["path"] = "/v1/messages/count_tokens?beta=true".into();
+            }
+            append(&jsonl, &(line.to_string() + "\n"));
+        }
+    })
+    .await;
+    let before = wait_for_usage(&proxy, "", |b| b["rows"] == 4, "mixed activity imported").await;
+    let key = &before["tenants"][0];
+    assert_eq!(key["cost_usd"], 5.0);
+    assert_eq!(key["priced"], false);
+    drop(proxy);
+    let restarted = Proxy::spawn_in(tmp.path(), |_| {}).await;
+    let after = wait_for_usage(&restarted, "", |b| b["rows"] == 4, "mixed history restored").await;
+    assert_eq!(after["tenants"], before["tenants"]);
+    for (filter, rows, cost, priced) in [
+        ("claude-opus-5-5", 2, 5.0, false),
+        ("vendor%2Fcounter", 1, 0.0, true),
+        ("vendor%2Funknown", 1, 0.0, false),
+    ] {
+        let (status, data) =
+            get_usage(&restarted, &format!("?models={filter}"), Some(ADMIN_KEY)).await;
+        assert_eq!(status, 200);
+        assert_eq!(data["rows"], rows, "{data}");
+        let key = &data["tenants"][0];
+        for row in [key, &key["models"][0]] {
+            assert_eq!(row["cost_usd"], cost, "{row}");
+            assert_eq!(row["priced"], priced, "{row}");
+        }
+    }
 }
 
 /// K-4: a legacy `activity.jsonl` is imported into the durable store once, and

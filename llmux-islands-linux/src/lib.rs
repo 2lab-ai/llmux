@@ -9,10 +9,16 @@ use llmux_islands_core::{
 };
 use serde_json::{json, Value};
 
+// The native bridge is linked into this crate's integration tests as well as the app.
+#[cfg(feature = "gui")]
+mod controller;
 pub mod desktop;
+pub mod launcher;
 mod local_control;
 pub mod maintenance;
 pub mod platform;
+#[cfg(feature = "gui")]
+pub mod qt_runtime;
 pub mod settings;
 pub mod snapshot;
 

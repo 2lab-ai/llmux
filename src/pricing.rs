@@ -322,18 +322,26 @@ impl PriceClass {
         ..Self::STANDARD
     };
 
-    /// Token counting is free even on the native HTTP path. Older logs may
-    /// contain a default zero instead of no usage. Never discard real counters.
+    /// Recover pre-marker token counts and unrouted rejections consistently in
+    /// the live fold, activity replay and the SQLite importer. A provider error
+    /// or a missing usage block alone is not evidence of free work.
     pub(crate) fn for_operation(
         self,
         method: &str,
         path: &str,
         tokens: Option<&TokenCounts>,
+        outcome: (u16, Option<&str>),
+        group: Option<&str>,
+        sub_usage: &[crate::tui::SubUsage],
     ) -> Self {
-        if method == "POST"
+        let rejected = group.is_none()
+            && matches!(outcome, (400..=599, None))
+            && tokens.is_none()
+            && sub_usage.is_empty();
+        let count = method == "POST"
             && crate::proxy::classify::is_token_count(path)
-            && tokens.is_none_or(|t| t.total() == 0 && t.web_search_requests.unwrap_or(0) == 0)
-        {
+            && tokens.is_none_or(|t| t.total() == 0 && t.web_search_requests.unwrap_or(0) == 0);
+        if count || rejected {
             Self::NON_INFERENCE
         } else {
             self
@@ -429,6 +437,31 @@ impl PriceClass {
     }
 }
 
+/// Recover only the operation, leaving historical pricing facts intact.
+pub(crate) fn classify_operation(event: &mut crate::tui::ActivityEvent) {
+    if let crate::tui::ActivityEvent::RequestFinished {
+        method,
+        path,
+        status,
+        account,
+        tokens,
+        group,
+        sub_usage,
+        price_class,
+        ..
+    } = event
+    {
+        *price_class = price_class.for_operation(
+            method,
+            path,
+            tokens.as_ref(),
+            (*status, account.as_deref()),
+            group.as_deref(),
+            sub_usage,
+        );
+    }
+}
+
 /// Resolve the price class of a finished request and of each of its
 /// sub-usages, once, at the instant `at` the dashboard hub records it —
 /// before the request is persisted, metered and folded, so all three carry
@@ -438,9 +471,8 @@ impl PriceClass {
 /// mark on it) and the request's day and geography, never as an unbilled
 /// refusal. Every other event is left alone.
 pub fn classify_finished(event: &mut crate::tui::ActivityEvent, at: std::time::SystemTime) {
+    classify_operation(event);
     let crate::tui::ActivityEvent::RequestFinished {
-        method,
-        path,
         tokens,
         group,
         model,
@@ -464,9 +496,7 @@ pub fn classify_finished(event: &mut crate::tui::ActivityEvent, at: std::time::S
         us_inference: price_class.us_inference,
         ..PriceClass::STANDARD
     };
-    *price_class = price_class
-        .for_operation(method, path, tokens.as_ref())
-        .resolve(group, model, &tokens.unwrap_or_default(), fast, day);
+    *price_class = price_class.resolve(group, model, &tokens.unwrap_or_default(), fast, day);
     for sub in sub_usage.iter_mut() {
         // The proxy marked each sub-usage's own speed
         // (`crate::proxy::sse::StreamUsage::mark_sub_speeds`): a fallback
@@ -1443,15 +1473,19 @@ pub(crate) fn request_price(
     sub_usage: &[crate::tui::SubUsage],
     overrides: &HashMap<String, ModelPrice>,
 ) -> RequestPrice {
-    let base = model.and_then(|m| {
-        class_cost(
-            group,
-            m,
-            class,
-            tokens.unwrap_or(&TokenCounts::default()),
-            overrides,
-        )
-    });
+    let base = if class.non_inference {
+        Some(0.0)
+    } else {
+        model.and_then(|m| {
+            class_cost(
+                group,
+                m,
+                class,
+                tokens.unwrap_or(&TokenCounts::default()),
+                overrides,
+            )
+        })
+    };
     let mut quote = RequestPrice {
         usd: base.unwrap_or_default(),
         priced: base.is_some() && class.missing_counts(tokens).is_empty(),
@@ -1463,7 +1497,8 @@ pub(crate) fn request_price(
             .or(model)
             .and_then(|m| class_cost(group, m, sub.price_class, &sub.tokens, overrides));
         quote.usd += charge.unwrap_or_default();
-        quote.priced &= charge.is_some() && sub.tokens.missing.is_empty();
+        quote.priced &=
+            charge.is_some() && sub.price_class.missing_counts(Some(&sub.tokens)).is_empty();
     }
     quote
 }

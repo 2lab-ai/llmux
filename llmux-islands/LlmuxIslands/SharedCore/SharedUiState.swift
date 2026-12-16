@@ -170,6 +170,7 @@ struct SharedKeyOption: Decodable, Equatable, Identifiable {
 
 struct SharedAccountTile: Decodable, Equatable {
     let id: String
+    let revision: String?
     let displayName: String
     let provider: SharedProvider
     let current: Bool
@@ -190,7 +191,7 @@ struct SharedAccountTile: Decodable, Equatable {
     let poolUntilMs: UInt64?
 
     enum CodingKeys: String, CodingKey {
-        case id, provider, current, paused, healthy, status, gauges, pool
+        case id, revision, provider, current, paused, healthy, status, gauges, pool
         case displayName = "display_name"
         case blockedReason = "blocked_reason"
         case inFlight = "in_flight"
@@ -340,10 +341,11 @@ struct SharedClientStatistics: Decodable, Equatable {
     let client: String
     let requests, ok, errors, tokensIn, tokensOut: UInt64
     let costUsd: Double
+    let priced: Bool?
     let lastSeenMs: UInt64
 
     enum CodingKeys: String, CodingKey {
-        case client, requests, ok, errors
+        case client, requests, ok, errors, priced
         case tokensIn = "tokens_in"
         case tokensOut = "tokens_out"
         case costUsd = "cost_usd"

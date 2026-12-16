@@ -35,7 +35,7 @@ pub const CODEX_CALLBACK_PORTS: [u16; 2] = [1455, 1457];
 
 /// The browser lands on `http://localhost:{port}/auth/callback` after a
 /// successful ChatGPT authorization.
-const CODEX_CALLBACK_PATH: &str = "/auth/callback";
+pub const CODEX_CALLBACK_PATH: &str = "/auth/callback";
 
 /// Refresh retry policy, mirroring `oauth::refresh_at`: up to 2 retries on
 /// 5xx / network errors.
@@ -351,7 +351,18 @@ pub async fn login_codex_interactive(
     oauth::open_browser(&url);
 
     let code = oauth::run_callback_server(listener, CODEX_CALLBACK_PATH, Some(&state)).await?;
-    let exchange = exchange_codex_code(client, token_url, &code, &redirect_uri, &pkce).await?;
+    finish_codex_login(client, token_url, &code, &redirect_uri, &pkce).await
+}
+
+/// Exchange a verified callback without starting a browser or a listener.
+pub async fn finish_codex_login(
+    client: &reqwest::Client,
+    token_url: &str,
+    code: &str,
+    redirect_uri: &str,
+    pkce: &PkcePair,
+) -> Result<AccountConfig, AuthError> {
+    let exchange = exchange_codex_code(client, token_url, code, redirect_uri, pkce).await?;
 
     account_from_exchange(exchange)
 }

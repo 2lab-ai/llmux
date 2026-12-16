@@ -83,18 +83,19 @@ export function buildOverview(entries, rows, priceOf) {
     for (const m of String(g.text || '').match(LINK_RE) || []) links.add(m);
     // Requests that completed inside this instruction's span.
     const from = g.at || 0, to = (next && next.at) || Infinity;
-    let req = 0, cost = 0, tokIn = 0, tokOut = 0;
+    let req = 0, cost = 0, costIncomplete = false, tokIn = 0, tokOut = 0;
     for (const r of sorted) {
       if (r.at_ms < from || r.at_ms >= to) continue;
       // Totals count each request's sub-usages too (#278), as its cost does.
       const t = rowTokens(r);
       req++; cost += priceOf(r); tokOut += t.output;
+      costIncomplete ||= r.costIncomplete === true;
       tokIn += t.input + t.cache_read + t.cache_creation;
     }
     const toolCount = Object.values(tools).reduce((a, b) => a + b, 0);
     return {
       i: g.n, text: g.text, at: g.at, end, durationMs: g.at && end ? Math.max(0, end - g.at) : null,
-      tools, toolCount, edits, agents, errors, requests: req, cost, tokIn, tokOut,
+      tools, toolCount, edits, agents, errors, requests: req, cost, costIncomplete, tokIn, tokOut,
       final: final ? cleanPrompt(final).slice(0, 400) : null,
       open: !next,
     };

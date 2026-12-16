@@ -208,12 +208,14 @@ test('buildOverview numbers instructions and attributes requests, tools and file
     { role: 'assistant', content: [{ type: 'text', text: '고쳤습니다 https://github.com/o/r/pull/9' }], _meta: { ts: 1300 } },
     { role: 'user', content: '푸시해', _meta: { ts: 5000 } },
   ]);
-  const ov = buildOverview(entries, [{ at_ms: 1150, cost_usd: 0.5, tokens: { input: 1, output: 2 } }, { at_ms: 6000, cost_usd: 1 }], r => r.cost_usd);
+  const ov = buildOverview(entries, [{ at_ms: 1150, cost_usd: 0.5, costIncomplete: true, tokens: { input: 1, output: 2 } }, { at_ms: 6000, cost_usd: 1 }], r => r.cost_usd);
   assert.equal(ov.instructions.length, 2);
   assert.equal(ov.instructions[0].i, 1);
   assert.equal(ov.instructions[0].toolCount, 1);
   assert.equal(ov.instructions[0].cost, 0.5);
   assert.equal(ov.instructions[1].cost, 1);
+  assert.equal(ov.instructions[0].costIncomplete, true);
+  assert.equal(ov.instructions[1].costIncomplete, false);
   assert.equal(ov.files[0].path, '/r/x.ts');
   assert.deepEqual(ov.links, ['https://github.com/o/r/pull/9']);
   assert.deepEqual(entries.filter(e => e.kind !== 'meta').map(e => e.gi), [1, 1, 1, 2]);
