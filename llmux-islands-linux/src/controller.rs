@@ -1,12 +1,14 @@
 use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
-use cxx_qt_lib::QString;
+use cxx_qt_lib::{QString, QUrl};
 use llmux_islands_core::{
     Action, ClientErrorKind, DaemonClient, Effect, EffectExecution, LocalSettingsChange,
     LoginStatus, MaintenanceCommand, OperationOutcome, Presentation, RefreshSource, ReleaseChannel,
 };
-use llmux_islands_linux::{
+
+use crate::{
     desktop::{ensure_sibling_daemon, AutostartManager, AutostartState, Change},
+    launcher::{self, Prepared},
     maintenance::{
         execute_maintenance, inspect_install_owner, InstallOwner, MaintenanceDisposition,
         MaintenanceIntent,
@@ -33,6 +35,8 @@ pub mod qobject {
     unsafe extern "C++" {
         include!("cxx-qt-lib/qstring.h");
         type QString = cxx_qt_lib::QString;
+        include!("cxx-qt-lib/qurl.h");
+        type QUrl = cxx_qt_lib::QUrl;
     }
 
     #[auto_cxx_name]
@@ -45,6 +49,8 @@ pub mod qobject {
         #[qproperty(bool, snapshot_mode)]
         #[qproperty(QString, snapshot_dir)]
         #[qproperty(bool, autostart_enabled)]
+        #[qproperty(bool, show_token_expiry)]
+        #[qproperty(bool, coding_busy)]
         #[namespace = "llmux_islands"]
         type IslandsController = super::IslandsControllerRust;
 
@@ -52,10 +58,24 @@ pub mod qobject {
         fn dispatch(self: Pin<&mut Self>, action: &QString, payload_json: &QString);
 
         #[qinvokable]
+        fn coding_action(
+            self: Pin<&mut Self>,
+            action: &QString,
+            client: &QString,
+            folder: &QUrl,
+        ) -> QString;
+
+        #[qinvokable]
+        fn save_token_expiry(self: Pin<&mut Self>, enabled: bool);
+
+        #[qinvokable]
         fn exit_headless(self: Pin<&mut Self>, exit_code: i32);
 
         #[qinvokable]
         fn fail_headless(self: Pin<&mut Self>, message: &QString);
+
+        #[qsignal]
+        fn coding_finished(self: Pin<&mut Self>, message: &QString);
 
         #[qsignal]
         fn platform_command(self: Pin<&mut Self>, command: &QString, payload: &QString);
@@ -71,6 +91,8 @@ pub struct IslandsControllerRust {
     snapshot_mode: bool,
     snapshot_dir: QString,
     autostart_enabled: bool,
+    show_token_expiry: bool,
+    coding_busy: bool,
     model: ControllerModel,
     client: Option<Arc<DaemonClient>>,
     endpoint: String,
@@ -90,6 +112,7 @@ struct PreparedConnection {
 impl Default for IslandsControllerRust {
     fn default() -> Self {
         let snapshot_request = snapshot::active();
+        let smoke_mode = env::args_os().any(|arg| arg == "--smoke-test");
         let surface_mode = if snapshot_request.is_some() {
             SurfaceMode::RegularWindow
         } else {
@@ -97,14 +120,10 @@ impl Default for IslandsControllerRust {
         };
         let presentation = presentation(surface_mode.as_str());
         let config = if snapshot_request.is_some() {
-            ControllerConfig::from_values(llmux_islands_linux::DEFAULT_ENDPOINT, None, presentation)
+            ControllerConfig::from_values(crate::DEFAULT_ENDPOINT, None, presentation)
         } else {
             ControllerConfig::from_env(presentation).or_else(|_| {
-                ControllerConfig::from_values(
-                    llmux_islands_linux::DEFAULT_ENDPOINT,
-                    None,
-                    presentation,
-                )
+                ControllerConfig::from_values(crate::DEFAULT_ENDPOINT, None, presentation)
             })
         };
         let local_settings = if snapshot_request.is_some() {
@@ -156,11 +175,7 @@ impl Default for IslandsControllerRust {
                     presentation,
                     ..llmux_islands_core::DeriveOptions::default()
                 };
-                (
-                    options,
-                    llmux_islands_linux::DEFAULT_ENDPOINT.to_string(),
-                    None,
-                )
+                (options, crate::DEFAULT_ENDPOINT.to_string(), None)
             }
         };
         // Live shells start empty and are hydrated only by a real daemon receipt.
@@ -189,7 +204,11 @@ impl Default for IslandsControllerRust {
         Self {
             state_json: QString::from(state_json.as_str()),
             surface_mode: QString::from(surface_mode.as_str()),
-            smoke_mode: env::args().any(|argument| argument == "--smoke-test"),
+            smoke_mode,
+            coding_busy: false,
+            show_token_expiry: snapshot_request.is_none()
+                && !smoke_mode
+                && crate::qt_runtime::read_token_expiry_preference(),
             snapshot_mode: snapshot_request.is_some(),
             snapshot_dir: QString::from(
                 snapshot_request.map_or("", |request| request.qml_output_directory()),
@@ -208,6 +227,110 @@ impl Default for IslandsControllerRust {
 }
 
 impl qobject::IslandsController {
+    pub fn coding_action(
+        mut self: Pin<&mut Self>,
+        action: &QString,
+        client: &QString,
+        folder: &QUrl,
+    ) -> QString {
+        if *self.smoke_mode() || *self.snapshot_mode() {
+            return QString::default();
+        }
+        // QUrl considers file://host/path local. A project must be on this machine.
+        let directory = folder
+            .to_local_file()
+            .filter(|_| {
+                folder.is_valid()
+                    && folder.authority_or_default().is_empty()
+                    && !folder.has_query()
+                    && !folder.has_fragment()
+            })
+            .map(|path| PathBuf::from(path.to_string()));
+        let action = action.to_string();
+        let state = self.rust().model.ui_state();
+        let plan = match launcher::prepare(
+            &action,
+            &client.to_string(),
+            directory.as_deref(),
+            &self.rust().endpoint,
+            !state.connection.remote && state.lifecycle == llmux_islands_core::Lifecycle::Ready,
+        ) {
+            Ok(Prepared::Status(missing)) => return QString::from(missing),
+            Ok(request) => request,
+            Err(error) => return QString::from(error.to_string().as_str()),
+        };
+        if action == "install" {
+            return self.dispatch_coding_plan(plan);
+        }
+        if *self.coding_busy() {
+            return QString::from("Checking local connection…");
+        }
+        let Some(port) = crate::desktop::local_control_port(&self.rust().endpoint) else {
+            return QString::from("Connect to a local llmux daemon first.");
+        };
+        let Some(current) = self.rust().client.as_ref().map(Arc::downgrade) else {
+            return QString::from("Refresh the local connection and try again.");
+        };
+        // Validate the current port and local-only CLI configuration again
+        // after an explicit click. Discard the private handoff on this worker.
+        let qt_thread = self.qt_thread();
+        self.as_mut().set_coding_busy(true);
+        std::thread::spawn(move || {
+            let verified = crate::local_control::load(port).is_some();
+            let _ = qt_thread.queue(move |mut controller| {
+                let state = controller.rust().model.ui_state();
+                let unchanged = controller
+                    .rust()
+                    .client
+                    .as_ref()
+                    .is_some_and(|client| current.ptr_eq(&Arc::downgrade(client)));
+                let message = if verified
+                    && unchanged
+                    && state.window.open
+                    && state.navigation == llmux_islands_core::Navigation::Usage
+                    && state.lifecycle == llmux_islands_core::Lifecycle::Ready
+                {
+                    controller.as_mut().dispatch_coding_plan(plan)
+                } else {
+                    QString::from("Check the local CLI configuration and port, then refresh.")
+                };
+                controller.as_mut().set_coding_busy(false);
+                controller.coding_finished(&message);
+            });
+        });
+        QString::from("Checking local connection…")
+    }
+
+    fn dispatch_coding_plan(self: Pin<&mut Self>, plan: Prepared) -> QString {
+        match plan {
+            Prepared::Status(missing) => QString::from(missing),
+            Prepared::Copy { text, feedback } => {
+                self.emit_platform_command("copy_text", &text);
+                QString::from(feedback)
+            }
+            Prepared::Terminal(mut terminal) => match terminal.spawn() {
+                Ok(mut process) => {
+                    std::thread::spawn(move || {
+                        let _ = process.wait();
+                    });
+                    QString::from("Terminal launch requested. Continue there.")
+                }
+                Err(_) => QString::from("Could not open a terminal. Copy the command instead."),
+            },
+        }
+    }
+
+    pub fn save_token_expiry(mut self: Pin<&mut Self>, enabled: bool) {
+        if *self.smoke_mode() || *self.snapshot_mode() || *self.show_token_expiry() == enabled {
+            return;
+        }
+        if crate::qt_runtime::write_token_expiry_preference(enabled) {
+            self.as_mut().set_show_token_expiry(enabled);
+        } else {
+            self.emit_platform_command("dispatch_error", "Could not save the display preference");
+        }
+    }
+
     pub fn exit_headless(self: Pin<&mut Self>, exit_code: i32) {
         if *self.smoke_mode() || *self.snapshot_mode() {
             snapshot::exit_immediately(exit_code);
