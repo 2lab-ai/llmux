@@ -297,8 +297,11 @@ or JSON label. An unfamiliar label is not a pricing key (2026-12-16, local test
 For native Codex, the first terminal determines the JSON result and recorded stream outcome.
 A missing, non-object or empty success envelope, a nested failure or a non-null response
 error means HTTP 502 for JSON and a failed activity entry. A completion needs a nonempty
-response ID or, when the ID is absent, `status: completed` with an output array. An
-explicit status must agree with completion and `output`, if present, must be an array.
+response ID or, when the ID is absent, `status: completed` with an output array. With a
+valid ID, `response.completed` can also carry `status: incomplete`: JSON preserves the
+partial output, reason and usage, and activity treats the turn as incomplete just as for
+`response.incomplete` (`native_partial_output_survives_a_completion_envelope`). Other
+nonterminal statuses are invalid. When present, `output` must be an array.
 Reported usage is still priced, even if the envelope fails validation. No later terminal
 can supply missing usage or rewrite the result. Native streaming clients
 still receive the original bytes, including repeats
@@ -312,8 +315,12 @@ A missing or null Responses `input_tokens` leaves fresh input unknown. Native Co
 translated Codex/Grok still count numeric `cached_tokens` and `cache_write_tokens`, even
 if neither input nor output is reported. Only a numeric prompt total bounds the cache
 counts; 12-hour writes always require and cannot exceed the reported write count.
-Translated Messages JSON and the final stream delta omit unknown counters and keep
-explicit zeros. Activity marks each missing side under `tokens.missing` and keeps the
+On the public Messages API, translated starts use zero input and output until the final
+update. Aggregate JSON and the final stream delta supply zero for an unavailable input
+or output count so strict clients can decode them. A wire zero alone does not prove
+the request was free. Missing cache counters stay absent. Internal Messages frames for
+Responses or Gemini clients do not add these placeholders.
+Activity marks each missing side under `tokens.missing` and keeps the
 known subtotal with `priced: false`. Without any numeric input, output, read or write
 count, `tokens` stays absent or null. Explicit input and output zeros at known rates
 remain a complete zero (2026-12-16, local tests
@@ -326,9 +333,9 @@ zero even after account selection if no inference was attempted. Native Claude
 is free too: the returned input count is an estimate, not billed usage. An empty upstream
 error on a generation request is not proof of a free request. Saved quotes are not rewritten (`wire_accounting_*`).
 Gemini uses the last `usageMetadata` with numeric prompt, candidate or thought counts;
-an empty object does not erase an earlier measurement. Without any numeric
-snapshot, translated Messages replies carry an empty `usage` object rather
-than claiming zero input and output. A numeric all-zero snapshot stays zero.
+an empty object does not erase an earlier measurement. Without a numeric snapshot,
+public Messages placeholders do not create an activity measurement. A numeric all-zero
+snapshot stays a measured zero (`gemini_public_messages_usage_is_decodable_without_a_measurement`).
 
 ## Gemini: no cap sent, thought signatures replayed
 

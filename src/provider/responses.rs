@@ -428,6 +428,7 @@ pub struct ResponsesSseConverter {
     /// happens to be last.
     open_pos: Option<usize>,
     saw_tool_use: bool,
+    pub(crate) endpoint: crate::tui::Endpoint,
     usage: StreamUsage,
     blocks: Vec<AggBlock>,
     stop_reason: Option<String>,
@@ -477,6 +478,7 @@ impl ResponsesSseConverter {
             next_index: 0,
             open_pos: None,
             saw_tool_use: false,
+            endpoint: crate::tui::Endpoint::Anthropic,
             usage: StreamUsage::default(),
             blocks: Vec::new(),
             stop_reason: None,
@@ -604,9 +606,7 @@ impl ResponsesSseConverter {
                     "content": [],
                     "stop_reason": null,
                     "stop_sequence": null,
-                    // Clients merge this with the terminal delta. A placeholder
-                    // zero would survive if the upstream omits that counter.
-                    "usage": {},
+                    "usage": StreamUsage::default().message_usage(self.endpoint),
                 },
             }),
         );
@@ -960,7 +960,7 @@ impl ResponsesSseConverter {
             &json!({
                 "type": "message_delta",
                 "delta": delta,
-                "usage": self.usage.message_usage(),
+                "usage": self.usage.message_usage(self.endpoint),
             }),
         );
         Self::emit(out, "message_stop", &json!({"type": "message_stop"}));
@@ -1106,7 +1106,7 @@ impl ResponsesSseConverter {
             "content": content,
             "stop_reason": self.stop_reason.as_deref().unwrap_or("end_turn"),
             "stop_sequence": null,
-            "usage": self.usage.message_usage(),
+            "usage": self.usage.message_usage(self.endpoint),
         });
         if let Some(results) = safeguard_results {
             message["safeguard_results"] = results;
@@ -1797,17 +1797,14 @@ mod tests {
                 json!({"type":"response.completed","response":{"id":"r","status":"completed","output":[],"usage":raw}}),
             ]);
             assert_eq!(converter.raw_usage(), Some(&raw));
-            assert_eq!(find(&events, "message_delta")["usage"], expected);
-            assert_eq!(converter.into_message_json().unwrap()["usage"], expected);
-            // Messages clients merge the start with the cumulative delta. A
-            // placeholder at start would survive when the delta has no input.
-            let mut observer = crate::proxy::sse::UsageObserver::default();
-            for (_, frame) in events {
-                observer.observe(&event(&frame));
-            }
-            let observed = observer.finish();
+            let observed = converter.usage();
             assert_eq!(observed.input_tokens, None);
             assert_eq!(observed.output_tokens, raw["output_tokens"].as_u64());
+            let mut wire = expected;
+            wire["input_tokens"] = json!(0);
+            wire["output_tokens"] = json!(observed.output_tokens.unwrap_or(0));
+            assert_eq!(find(&events, "message_delta")["usage"], wire);
+            assert_eq!(converter.into_message_json().unwrap()["usage"], wire);
         }
     }
 

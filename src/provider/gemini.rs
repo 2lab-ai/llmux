@@ -1570,6 +1570,7 @@ pub struct GeminiSseConverter {
     finish_message: Option<String>,
     stop_reason: Option<String>,
     error: Option<String>,
+    pub(crate) endpoint: crate::tui::Endpoint,
     /// `input_tokens` is the FRESH prompt count (prompt − cached), matching
     /// Anthropic's convention.
     usage: StreamUsage,
@@ -1602,6 +1603,7 @@ impl GeminiSseConverter {
             finish_message: None,
             stop_reason: None,
             error: None,
+            endpoint: crate::tui::Endpoint::Anthropic,
             usage: StreamUsage::default(),
             raw_usage: None,
             events_seen: 0,
@@ -1671,7 +1673,7 @@ impl GeminiSseConverter {
                     "content": [],
                     "stop_reason": null,
                     "stop_sequence": null,
-                    "usage": {},
+                    "usage": StreamUsage::default().message_usage(self.endpoint),
                 },
             }),
         );
@@ -1823,7 +1825,7 @@ impl GeminiSseConverter {
     }
 
     fn usage_json(&self) -> Value {
-        let mut usage = self.usage.message_usage();
+        let mut usage = self.usage.message_usage(self.endpoint);
         // Cloud Code reports no cache-write field. Keep the existing wire
         // zero for a measured snapshot, not for an unmetered response.
         if self.usage.input_tokens.is_some() && self.usage.cache_creation_input_tokens.is_none() {
@@ -3203,14 +3205,18 @@ mod tests {
                 &mut converter,
                 &[chunk(json!([{"text":"a"}]), Some("STOP"), meta.clone())],
             );
+            let placeholder = json!({"input_tokens":0,"output_tokens":0});
             assert_eq!(
                 find(&events, "message_start")["message"]["usage"],
-                json!({})
+                placeholder
             );
-            let expected = if meta.is_some_and(|m| m["promptTokenCount"].is_number()) {
+            let measured = meta.is_some_and(|m| m["promptTokenCount"].is_number());
+            assert_eq!(converter.usage().input_tokens, measured.then_some(0));
+            assert_eq!(converter.usage().output_tokens, measured.then_some(0));
+            let expected = if measured {
                 json!({"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0})
             } else {
-                json!({})
+                placeholder
             };
             assert_eq!(find(&events, "message_delta")["usage"], expected);
             assert_eq!(converter.into_message_json().unwrap()["usage"], expected);

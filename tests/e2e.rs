@@ -1654,6 +1654,75 @@ async fn native_first_terminal_controls_json_stream_and_activity() {
 }
 
 #[tokio::test]
+async fn native_partial_output_survives_a_completion_envelope() {
+    use serde_json::json;
+    let partial = json!({
+        "id":"partial", "status":"incomplete", "incomplete_details":{"reason":"max_output_tokens"},
+        "output":[{"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"first half"}]}],
+        "usage":{"input_tokens":23, "output_tokens":7}
+    });
+    let late = json!({"type":"response.completed", "response":{"id":"late", "status":"completed",
+        "usage":{"input_tokens":99, "output_tokens":42}}});
+    for kind in ["response.incomplete", "response.completed"] {
+        for stream in [false, true] {
+            let first = json!({"type":kind, "response":partial});
+            let wire = format!("data: {first}\r\n\r\ndata: {late}\r\n\r\n");
+            let mock = MockUpstream::spawn().await;
+            mock.push(ScriptedResponse::sse_codex(&wire, 5, &[]));
+            let proxy =
+                Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")]))
+                    .await;
+            let response = reqwest::Client::new()
+                .post(proxy.url("/v1/responses"))
+                .bearer_auth(E2E_ADMIN_KEY)
+                .json(&json!({"model":"gpt-6.3-astra", "input":"hi", "stream":stream}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{kind} stream={stream}");
+            if stream {
+                assert_eq!(response.bytes().await.unwrap().as_ref(), wire.as_bytes());
+            } else {
+                assert_eq!(response.json::<serde_json::Value>().await.unwrap(), partial);
+            }
+            let row = accounting_row(&proxy).await;
+            assert_eq!(row["tokens"]["input"], 23);
+            assert_eq!(row["tokens"]["output"], 7);
+            assert_eq!(row["priced"], true);
+            assert_eq!(
+                row["aborted"], true,
+                "incomplete is not a complete main turn"
+            );
+        }
+    }
+}
+
+fn assert_messages_usage(body: &str, stream: bool, input: u64, output: u64) {
+    #[derive(serde::Deserialize)]
+    struct Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+    }
+    let check = |usage: &serde_json::Value, expected| {
+        let counts: Usage = serde_json::from_value(usage.clone()).unwrap();
+        assert_eq!((counts.input_tokens, counts.output_tokens), expected);
+    };
+    if stream {
+        let events = parse_anthropic_sse(body);
+        assert_eq!(events[0].0, "message_start");
+        check(&events[0].1["message"]["usage"], (0, 0));
+        let (_, delta) = events
+            .iter()
+            .find(|(kind, _)| kind == "message_delta")
+            .unwrap();
+        check(&delta["usage"], (input, output));
+    } else {
+        let message: serde_json::Value = serde_json::from_str(body).unwrap();
+        check(&message["usage"], (input, output));
+    }
+}
+
+#[tokio::test]
 async fn wire_accounting_absent_usage_is_not_an_explicit_zero() {
     use serde_json::json;
     for grok in [false, true] {
@@ -1685,7 +1754,7 @@ async fn wire_accounting_absent_usage_is_not_an_explicit_zero() {
                 let req = json!({"model":model,"stream":stream,"messages":[{"role":"user","content":"hi"}]});
                 let reply = post_messages(&reqwest::Client::new(), &proxy, &req.to_string()).await;
                 assert_eq!(reply.status(), 200);
-                let _ = reply.bytes().await.unwrap();
+                assert_messages_usage(&reply.text().await.unwrap(), stream, 0, 0);
                 let row = accounting_row(&proxy).await;
                 let measured = usage["input_tokens"] == 0;
                 assert_eq!(
@@ -1760,7 +1829,15 @@ async fn wire_accounting_one_sided_responses_preserve_only_the_known_charge() {
                     post_messages(&client, &proxy, &req.to_string()).await
                 };
                 assert_eq!(reply.status(), 200);
-                let _ = reply.bytes().await.unwrap();
+                let text = reply.text().await.unwrap();
+                if !native {
+                    assert_messages_usage(
+                        &text,
+                        stream,
+                        usage["input_tokens"].as_u64().unwrap_or(0),
+                        usage["output_tokens"].as_u64().unwrap_or(0),
+                    );
+                }
                 let row = accounting_row(&proxy).await;
                 assert_eq!(
                     row["priced"], false,
@@ -4781,6 +4858,26 @@ fn assert_gemini_stream_call(
     assert_eq!(body["model"], upstream_model);
     assert_eq!(body["project"], project);
     body
+}
+
+#[tokio::test]
+async fn gemini_public_messages_usage_is_decodable_without_a_measurement() {
+    for stream in [false, true] {
+        let mock = MockUpstream::spawn().await;
+        let proxy = Proxy::spawn_config(gemini_only_config(&mock)).await;
+        let wire = gemini_sse(&[serde_json::json!({
+            "candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}]
+        })]);
+        mock.push(ScriptedResponse::sse_plain(&wire, 11));
+        let body = serde_json::json!({"model":"argon","stream":stream,"max_tokens":64,
+            "messages":[{"role":"user","content":"hi"}]});
+        let reply = post_messages(&reqwest::Client::new(), &proxy, &body.to_string()).await;
+        assert_eq!(reply.status(), 200);
+        assert_messages_usage(&reply.text().await.unwrap(), stream, 0, 0);
+        let row = accounting_row(&proxy).await;
+        assert!(row["tokens"].is_null());
+        assert_eq!(row["priced"], false);
+    }
 }
 
 /// S1 (G1-G4 through the real HTTP boundary): an alias (`argon`, `neon`), a

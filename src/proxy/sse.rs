@@ -162,17 +162,19 @@ impl StreamUsage {
         }
     }
 
-    /// Messages never uses a missing Responses counter as a measured zero.
-    pub(crate) fn message_usage(&self) -> serde_json::Value {
+    /// Only a Messages client requires numeric totals. Intermediate Messages
+    /// frames feed another adapter, which would treat a placeholder as measured.
+    pub(crate) fn message_usage(&self, endpoint: crate::tui::Endpoint) -> serde_json::Value {
+        let placeholder = (endpoint == crate::tui::Endpoint::Anthropic).then_some(0);
         let mut usage = serde_json::json!({});
         for (field, count) in [
-            ("input_tokens", self.input_tokens),
+            ("input_tokens", self.input_tokens.or(placeholder)),
             ("cache_read_input_tokens", self.cache_read_input_tokens),
             (
                 "cache_creation_input_tokens",
                 self.cache_creation_input_tokens,
             ),
-            ("output_tokens", self.output_tokens),
+            ("output_tokens", self.output_tokens.or(placeholder)),
         ] {
             if let Some(count) = count {
                 usage[field] = count.into();
@@ -713,7 +715,9 @@ pub(super) fn native_terminal(
             None => response["status"] == "completed" && response["output"].is_array(),
         };
         identified
-            && response.get("status").is_none_or(|s| s == "completed")
+            && response
+                .get("status")
+                .is_none_or(|s| s == "completed" || s == "incomplete")
             && response.get("output").is_none_or(|v| v.is_array())
     } else {
         true
@@ -1028,8 +1032,11 @@ pub fn contains_error_event(payload: &[u8]) -> bool {
         if let Some(value) = event_json(chunk) {
             // Gemini API errors are {"error":{code,message,status}}, without a type.
             if value["type"].as_str().is_some_and(failed)
-                || native_terminal(&value)
-                    .is_some_and(|terminal| terminal.map_or(true, response_failed))
+                || native_terminal(&value).is_some_and(|terminal| {
+                    // A nested cap returns usable partial output but must not
+                    // replace a complete turn, just like response.incomplete.
+                    terminal.map_or(true, |r| response_failed(r) || r["status"] == "incomplete")
+                })
                 || (value.get("type").is_none() && value["error"].is_object())
             {
                 return true;
@@ -1724,6 +1731,21 @@ mod tests {
             assert_eq!(converter.raw_usage(), Some(&raw));
             assert_eq!(converter.usage(), expected, "translated: {raw}");
             assert_eq!(extract_usage(&event), Some(expected), "native: {raw}");
+        }
+    }
+
+    #[test]
+    fn native_partial_completions_still_validate_id_output_and_status() {
+        use serde_json::json;
+        for response in [
+            json!({"status":"incomplete", "output":[]}),
+            json!({"id":" ", "status":"incomplete", "output":[]}),
+            json!({"id":"partial", "status":"incomplete", "output":{}}),
+            json!({"id":"partial", "status":"in_progress", "output":[]}),
+            json!({"id":"partial", "status":null, "output":[]}),
+        ] {
+            let event = json!({"type":"response.completed", "response":response});
+            assert!(matches!(native_terminal(&event), Some(Err(_))), "{event}");
         }
     }
 

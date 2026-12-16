@@ -4844,11 +4844,16 @@ impl From<gemini::GeminiSseConverter> for TranslateConverter {
 }
 
 impl TranslateConverter {
-    /// See `ResponsesSseConverter::with_safeguards_requested`.
-    fn with_safeguards_requested(self, requested: bool) -> Self {
+    fn for_client(self, endpoint: crate::tui::Endpoint, safeguards: bool) -> Self {
         match self {
-            Self::Responses(c) => Self::Responses(c.with_safeguards_requested(requested)),
-            Self::Gemini(c) => Self::Gemini(c.with_safeguards_requested(requested)),
+            Self::Responses(mut c) => {
+                c.endpoint = endpoint;
+                Self::Responses(c.with_safeguards_requested(safeguards))
+            }
+            Self::Gemini(mut c) => {
+                c.endpoint = endpoint;
+                Self::Gemini(c.with_safeguards_requested(safeguards))
+            }
             Self::GenAi(c) => Self::GenAi(c),
         }
     }
@@ -4964,7 +4969,10 @@ fn translate_converter(
                 .with_reasoning_replay(replay(responses::ResponsesFlavor::Codex)),
         }),
     };
-    converter.with_safeguards_requested(responses::requests_tool_use_review_value(&body))
+    converter.for_client(
+        ctx.endpoint_origin,
+        responses::requests_tool_use_review_value(&body),
+    )
 }
 
 /// `(client model stamp, sessionId)` for the gemini converter answering a
@@ -5131,9 +5139,8 @@ async fn relay_translate(
     }
 
     if client_stream && ctx.auto_classifier.as_ref().is_none_or(|r| !r.is_monitor()) {
-        // Streaming transform relay: upstream Responses events in, Anthropic
-        // SSE out. Usage accounting runs on the EMITTED events (converter
-        // totals), so the dashboard keeps working.
+        // Account from the converter's measurements, never from the public
+        // Messages counters, which may include schema-required placeholders.
         let converter = translate_converter(state, ctx, served);
         let totals = state.totals.clone();
         let logger = state.logger.clone();
@@ -9077,11 +9084,52 @@ mod tests {
         out
     }
 
+    #[test]
+    fn intermediate_messages_never_seed_a_missing_usage_counter() {
+        use crate::tui::Endpoint;
+        use serde_json::json;
+        let state = test_state("http://127.0.0.1:9", vec![oauth_account("a", "at-a")]);
+        for (model, group, endpoint) in [
+            ("grok-4.7", BackendGroup::Grok, Endpoint::OpenAi),
+            ("gpt-6.3-astra", BackendGroup::Codex, Endpoint::Google),
+            ("argon", BackendGroup::Gemini, Endpoint::OpenAi),
+        ] {
+            let mut ctx = ctx_for_group(model, group);
+            ctx.endpoint_origin = endpoint;
+            let mut converter = translate_converter(&state, &ctx, group);
+            let (events, expected) = if group == BackendGroup::Gemini {
+                (
+                    vec![
+                        json!({"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}),
+                    ],
+                    json!({}),
+                )
+            } else {
+                (
+                    vec![
+                        json!({"type":"response.created","response":{"id":"r"}}),
+                        json!({"type":"response.completed","response":{"id":"r","status":"completed","output":[],"usage":{"output_tokens":3}}}),
+                    ],
+                    json!({"output_tokens":3}),
+                )
+            };
+            let wire = String::from_utf8(feed(&mut converter, &events)).unwrap();
+            let frames: Vec<_> = wire.split("\n\n").filter_map(sse::event_json).collect();
+            assert_eq!(frames[0]["message"]["usage"], json!({}), "{model}");
+            let delta = frames
+                .iter()
+                .find(|v| v["type"] == "message_delta")
+                .unwrap();
+            assert_eq!(delta["usage"], expected, "{model}");
+            assert_eq!(converter.into_message_json().unwrap()["usage"], expected);
+        }
+    }
+
     fn wrapped_readout(
         converter: TranslateConverter,
         events: &[serde_json::Value],
     ) -> ConverterReadout {
-        let mut converter = converter.with_safeguards_requested(true);
+        let mut converter = converter.for_client(crate::tui::Endpoint::Anthropic, true);
         let bytes = feed(&mut converter, events);
         let usage = sse::SseTransform::usage(&converter);
         let events_seen = converter.events_seen();
