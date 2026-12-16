@@ -1745,20 +1745,18 @@ impl SseTransform for ResponsesSseConverter {
             .get("type")
             .and_then(Value::as_str)
             .or_else(event_name)
-            .map(str::to_string)
-            .map(|kind| {
-                if matches!(kind.as_str(), "response.completed" | "response.incomplete")
-                    && crate::proxy::sse::response_failed(&value["response"])
-                {
-                    "response.failed".to_string()
-                } else {
-                    kind
-                }
-            })
             .unwrap_or_default();
+        let event_type = match event_type {
+            "response.completed" | "response.incomplete"
+                if crate::proxy::sse::response_failed(&value["response"]) =>
+            {
+                "response.failed"
+            }
+            kind => kind,
+        };
 
         let terminal = matches!(
-            event_type.as_str(),
+            event_type,
             "response.completed" | "response.incomplete" | "response.failed"
         );
         if terminal {
@@ -1768,7 +1766,7 @@ impl SseTransform for ResponsesSseConverter {
             self.finished = terminal;
             return out;
         }
-        match event_type.as_str() {
+        match event_type {
             "response.created" => {
                 if let Some(id) = value
                     .get("response")
@@ -1834,7 +1832,7 @@ impl SseTransform for ResponsesSseConverter {
             }
             _ => {
                 let had_pending = self.items.has_pending();
-                if let Err(message) = self.output_event(&mut out, &event_type, &value) {
+                if let Err(message) = self.output_event(&mut out, event_type, &value) {
                     self.fail(&mut out, message);
                 } else if had_pending && !self.items.has_pending() {
                     // Linking addresses can replay a queued item close. Release
@@ -3747,6 +3745,52 @@ mod tests {
             let other =
                 json!({"type":"response.output_text.delta","output_index":0,"delta":"other"});
             assert_rejected_before_delivery(&[other, delta.clone(), close.clone(), end]);
+        }
+    }
+
+    #[test]
+    fn sparse_text_keeps_a_separate_snapshot_after_the_only_candidate_gets_another_id() {
+        let x = json!({"type":"message","id":"x","phase":"commentary","content":[{"type":"output_text","text":"a"}]});
+        let close_x = json!({"type":"response.output_item.done","output_index":0,"item":x});
+        let close_y = json!({"type":"response.output_item.done","item":{"type":"message","id":"y","phase":"final_answer","content":[{"type":"output_text","text":"bb"}]}});
+        let a = json!({"type":"response.output_text.delta","output_index":0,"delta":"a"});
+        let b = json!({"type":"response.output_text.delta","item_id":"y","delta":"b"});
+        let mut bad = close_y.clone();
+        bad["item"]["content"][0]["text"] = json!("wrong");
+        for end in [
+            json!({"type":"response.completed"}),
+            incomplete_event(Some("max_output_tokens")),
+            json!({"type":"response.completed","response":{"output":[x]}}),
+        ] {
+            for (first, second) in [(&close_x, &close_y), (&close_y, &close_x)] {
+                let (c, events) = run_with(
+                    ResponsesSseConverter::new().with_phase_replay(Some(ResponsesFlavor::Grok)),
+                    &[
+                        a.clone(),
+                        b.clone(),
+                        first.clone(),
+                        second.clone(),
+                        end.clone(),
+                    ],
+                );
+                assert_eq!(c.error_message(), None);
+                assert_eq!(streamed_text(&events), "abb");
+                assert_closed_blocks(&events);
+                assert_eq!(
+                    c.into_message_json().unwrap()["content"],
+                    json!([
+                        {"type":"text","text":"a","llmux_phase":"grok:commentary"},
+                        {"type":"text","text":"bb","llmux_phase":"grok:final_answer"},
+                    ])
+                );
+            }
+            assert_rejected_before_delivery(&[
+                a.clone(),
+                b.clone(),
+                close_x.clone(),
+                bad.clone(),
+                end,
+            ]);
         }
     }
 

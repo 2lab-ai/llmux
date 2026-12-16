@@ -674,6 +674,17 @@ impl OutputItems {
             if self.lookup(&write.address)?.is_some() {
                 continue;
             }
+            // A late ID or index can rule out every earlier message. This is
+            // then a distinct item, not an alias. Replay still validates its
+            // deltas against its own snapshots, including on a compact cap.
+            if !self
+                .slots
+                .iter()
+                .any(|slot| write.address.check(slot).is_ok())
+            {
+                self.slots.push(write.address.clone());
+                continue;
+            }
             let part = write.part;
             let writes = || {
                 self.text
