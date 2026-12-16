@@ -236,3 +236,25 @@ test('blank or malformed store responses must not be reported as measured zero u
   assert.throws(() => keyOverview({ tenants: [{ tenant: 'k-a', requests: 2 }] }, []));
   assert.throws(() => keyOverview({ tenants: [], rows: 7 }, []));
 });
+
+test('the filtered key drawer and totals distinguish absent, partial and complete counters', async () => {
+  const { element, paintKeys, openUser } = renderers();
+  for (const [output, missing, label] of [[0, true, '—'], [10, true, '10+?'], [0, false, '0']]) {
+    const cell = { ...traffic, tokens_in: 1000, tokens_out: output, missing: missing ? { output: true } : undefined,
+      cost_usd: 0.004, priced: false, errors: 0, ok: 1 };
+    const keys = { window: '24h', models: [], tenants: [{ ...cell, tenant: 'a', models: [cell] }] };
+    const users = new SessionIndex().usersView(keys, []);
+    assert.deepEqual(users[0].usage.missing, cell.missing);
+    assert.deepEqual(users[0].usage.models[0].missing, cell.missing);
+    const table = element();
+    const [person] = paintKeys(table, keys, users);
+    const drawer = element();
+    await openUser(drawer, person, keys, { get: async () => ({ sessions: [], total: 0 }) });
+    assert.equal(drawer.innerHTML.split('출력 ' + label).length - 1, 2);
+    for (const view of [drawer, table]) {
+      const metric = view.querySelector('ui-stat-strip').data.metrics.find(m => m.key === 'tokens');
+      assert.equal(metric.value, 1000 + output);
+      assert.equal(metric.label.includes('일부'), missing);
+    }
+  }
+});

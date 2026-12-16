@@ -2786,6 +2786,11 @@ pub(crate) fn keys_rows(view: &DashboardView, chrome: &Chrome) -> Vec<KeysRow> {
         .map(|d| &d.tenants)
         .unwrap_or(&empty);
     let mut rows: Vec<KeysRow> = Vec::new();
+    let count = |n, missing| match (n, missing) {
+        (0, true) => "—".to_owned(),
+        (_, true) => format!("{}+?", format::human_count(n)),
+        _ => format::human_count(n),
+    };
     let span_label = |first_ms: u64, last_ms: u64| {
         if first_ms == 0 {
             "never".to_string()
@@ -2808,8 +2813,8 @@ pub(crate) fn keys_rows(view: &DashboardView, chrome: &Chrome) -> Vec<KeysRow> {
                     String::new(),
                     format::human_count(m.requests),
                     String::new(),
-                    format::human_count(m.tokens_in),
-                    format::human_count(m.tokens_out),
+                    count(m.tokens_in, m.missing.input),
+                    count(m.tokens_out, m.missing.output),
                     String::new(),
                     String::new(),
                 ],
@@ -2846,8 +2851,8 @@ pub(crate) fn keys_rows(view: &DashboardView, chrome: &Chrome) -> Vec<KeysRow> {
                     Some(t) => format!("{}/{}", t.ok, t.errors),
                     None => "—".into(),
                 },
-                format::human_count(usage.map(|t| t.tokens_in).unwrap_or(0)),
-                format::human_count(usage.map(|t| t.tokens_out).unwrap_or(0)),
+                usage.map_or_else(|| "0".into(), |t| count(t.tokens_in, t.missing.input)),
+                usage.map_or_else(|| "0".into(), |t| count(t.tokens_out, t.missing.output)),
                 String::new(),
                 match usage {
                     Some(t) => span_label(t.first_ms, t.last_ms),
@@ -2876,8 +2881,8 @@ pub(crate) fn keys_rows(view: &DashboardView, chrome: &Chrome) -> Vec<KeysRow> {
                 String::new(),
                 format::human_count(t.requests),
                 format!("{}/{}", t.ok, t.errors),
-                format::human_count(t.tokens_in),
-                format::human_count(t.tokens_out),
+                count(t.tokens_in, t.missing.input),
+                count(t.tokens_out, t.missing.output),
                 String::new(),
                 span_label(t.first_ms, t.last_ms),
             ],
@@ -13358,6 +13363,7 @@ mod tests {
                     errors: 1,
                     tokens_in: 3_400,
                     tokens_out: 900,
+                    missing: Default::default(),
                     priced: true,
                     cost_usd: 1.25,
                     first_ms: 1_700_000_000_000,
@@ -13372,6 +13378,7 @@ mod tests {
                         cache_creation: 0,
                         cache_creation_extended: 0,
                         web_search_requests: 0,
+                        missing: Default::default(),
                         priced: true,
                         cost_usd: 1.25,
                         price_classes: Vec::new(),
@@ -13386,6 +13393,7 @@ mod tests {
                     errors: 0,
                     tokens_in: 10,
                     tokens_out: 5,
+                    missing: Default::default(),
                     priced: true,
                     cost_usd: 0.0,
                     first_ms: 1_700_000_000_000,
@@ -13456,14 +13464,24 @@ mod tests {
         data["tenants"][0]["priced"] = false.into();
         data["tenants"][0]["models"][0]["priced"] = false.into();
         data["tenants"][1]["priced"] = false.into();
+        for path in ["/tenants/0", "/tenants/0/models/0", "/tenants/1"] {
+            let row = data.pointer_mut(path).unwrap();
+            row["missing"] = serde_json::json!({"output":true});
+        }
+        data["tenants"][1]["tokens_out"] = 0.into();
         let panel = crate::tui::KeysPanel {
             doc: Some(std::sync::Arc::new(serde_json::from_value(data).unwrap())),
             ..Default::default()
         };
         let chrome = keys_chrome(panel);
+        let table = keys_rows(&keys_view(), &chrome);
+        assert_eq!(table[0].cells[7], "900+?");
+        assert_eq!(table[1].cells[7], "900+?");
+        assert_eq!(table[2].cells[7], "—");
         for width in [80, 200] {
             let rows = render_rows(&keys_view(), &chrome, width, 30);
             assert_eq!(rows.iter().filter(|r| r.contains("$1.25+?")).count(), 2);
+            assert_eq!(rows.iter().filter(|r| r.contains("900+?")).count(), 2);
             let unknown = rows.iter().find(|r| r.contains("local")).unwrap();
             assert!(unknown.contains('—') && !unknown.contains('$'), "{unknown}");
         }
@@ -13565,6 +13583,7 @@ mod tests {
                 errors: 0,
                 tokens_in: 1,
                 tokens_out: 1,
+                missing: Default::default(),
                 priced: true,
                 cost_usd: 0.0,
                 first_ms: 1_700_000_000_000,
@@ -13579,6 +13598,7 @@ mod tests {
                     cache_creation: 0,
                     cache_creation_extended: 0,
                     web_search_requests: 0,
+                    missing: Default::default(),
                     priced: true,
                     cost_usd: 0.0,
                     price_classes: Vec::new(),

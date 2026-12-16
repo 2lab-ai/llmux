@@ -1565,6 +1565,9 @@ pub struct TenantUsageDoc {
     pub errors: u64,
     pub tokens_in: u64,
     pub tokens_out: u64,
+    /// Union over the selected rows. An unknown rate alone does not mark a count missing.
+    #[serde(default, skip_serializing_if = "crate::tui::MissingCounts::is_empty")]
+    pub missing: crate::tui::MissingCounts,
     /// API-equivalent USD cost, summed over the priced per-model cells.
     #[serde(default)]
     pub cost_usd: f64,
@@ -1602,6 +1605,9 @@ pub struct TenantModelDoc {
     /// own cost (#278; see [`UsageStatDoc::price_classes`]). Additive.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub price_classes: Vec<crate::pricing::ClassShare>,
+    /// Union over the selected rows. An unknown rate alone does not mark a count missing.
+    #[serde(default, skip_serializing_if = "crate::tui::MissingCounts::is_empty")]
+    pub missing: crate::tui::MissingCounts,
     /// API-equivalent subtotal for the measured counters at known rates.
     pub cost_usd: f64,
     #[serde(default = "default_true")]
@@ -1635,6 +1641,7 @@ impl TenantModelDoc {
             web_search_requests: tokens.web_search_requests.unwrap_or_default(),
             price_classes,
             cost_usd: cost.unwrap_or_default(),
+            missing: coverage.missing,
             priced: coverage.priced(cost),
         }
     }
@@ -2593,6 +2600,7 @@ pub(crate) fn dashboard_doc(
                 tokens_in: t.totals.tokens_in,
                 tokens_out: t.totals.tokens_out,
                 cost_usd: models.iter().map(|m| m.cost_usd).sum(),
+                missing: t.missing,
                 priced: !t.unattributed_inference && models.iter().all(|m| m.priced),
                 first_ms: t.first_ms,
                 last_ms: t.last_ms,
@@ -5817,6 +5825,15 @@ mod tests {
             ] {
                 assert_eq!(row["cost_usd"], 5.0);
                 assert_eq!(row["priced"], false);
+            }
+            for row in [
+                serde_json::to_value(&doc.tenant_usage[0]).unwrap(),
+                serde_json::to_value(&doc.tenant_usage[0].models[0]).unwrap(),
+            ] {
+                assert_eq!(
+                    row["missing"],
+                    serde_json::json!({"input":true,"output":true})
+                );
             }
             assert!(model.missing.input && model.missing.output);
             assert_eq!(doc.usage_stats.len(), 3);

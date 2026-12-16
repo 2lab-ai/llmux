@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { readTranscript, messagesToEntries, transcriptMeta, listSubagents, recoverMessages, parseResponse } from './transcript.mjs';
-import { solveRates, avgPerRequest, rowQuote, rowTokens, estimateTokens, classKey, hasUsage, reportedCost } from './pricing.mjs';
+import { solveRates, avgPerRequest, rowQuote, rowTokens, estimateTokens, classKey, hasUsage, reportedCost, incompleteMeasurement } from './pricing.mjs';
 import { parseRawMeta } from './rawmeta.mjs';
 import { cleanPrompt, promptOf } from './overview.mjs';
 export { promptOf };
@@ -64,8 +64,8 @@ const zeroCounts = () => Object.fromEntries(COUNTS.map(k => [k, 0]));
 // Keep the known dollars and the number of incomplete quotes independently.
 // Only rows without a usable quote contribute counters to the estimate.
 function addCost(bucket, row, sign) {
-  if (row.priced === false) bucket.incomplete += sign;
   const cost = reportedCost(row);
+  if (incompleteMeasurement(row, cost)) bucket.incomplete += sign;
   if (cost != null) { bucket.cost += sign * cost; return; }
   const add = (usage, request) => {
     const { tokens, price_class: cls } = usage;
@@ -558,8 +558,9 @@ export class SessionIndex {
         ...u, kind: full.kind || null, suspended: !!full.suspended, created_at_ms: full.created_at_ms || null, retired: full.retired || null,
         usage: usage ? {
           requests: usage.requests, ok: usage.ok, errors: usage.errors, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out,
-          cost_usd: usage.cost_usd, priced: usage.priced, first_ms: usage.first_ms, last_ms: usage.last_ms,
-          models: (usage.models || []).map(({ model, group, requests, cost_usd, priced }) => ({ model, group, requests, cost_usd, priced })),
+          cost_usd: usage.cost_usd, priced: usage.priced, missing: usage.missing, first_ms: usage.first_ms, last_ms: usage.last_ms,
+          models: (usage.models || []).map(({ model, group, requests, tokens_in, tokens_out, cache_read, cache_creation, missing, cost_usd, priced }) =>
+            ({ model, group, requests, tokens_in, tokens_out, cache_read, cache_creation, missing, cost_usd, priced })),
         } : null,
         live, origins, devices: devices.size,
         active: mine.filter(c => c.status === 'running' || c.status === 'waiting' || c.status === 'stalled').slice(0, 6).map(c => ({ sid: c.sid, title: c.title, status: c.status, client: c.client, project: c.project })),

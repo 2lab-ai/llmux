@@ -5,6 +5,8 @@ import { X, E, counts, tokenCount, money, stamp, modelLabel, empty } from './ana
 import { usagePaths, windows, keyOverview, hourlyBars, costOf } from './analytics-data.js';
 
 const partialTrend = u => u.hourly?.some(h => h.costIncomplete);
+const tokenMetric = (value, partial) => ({ key: 'tokens', format: 'tokens',
+  label: partial ? '입출력 토큰 (일부)' : '입출력 토큰', value: partial && !value ? null : value });
 const person = u => u.short || u.name || u.tenant;
 const retired = r => `데몬 시작 이후 이전 키로 요청 ${counts(r.requests)}건이 들어왔습니다. 마지막 요청은 ${stamp(r.last_ms)}입니다. 이 사용자의 집계에 포함됩니다. 해당 클라이언트의 키를 교체해 주세요.`;
 
@@ -51,7 +53,7 @@ export function paintKeys(root, keys, users) {
   root.querySelector('ui-stat-strip').data = { layout: 'cards', metrics: [
     X.costMetric(summary.cost, summary.costIncomplete),
     { key: 'requests', label: '요청', value: summary.requests },
-    { key: 'tokens', label: '입출력 토큰', value: summary.tokens, format: 'tokens' },
+    tokenMetric(summary.tokens, summary.tokensIncomplete),
     { key: 'errors', label: '오류', value: summary.errors },
     { key: 'keys', label: '사용한 키', value: summary.activeKeys },
     { key: 'run', label: '지금 실행 중', value: summary.running },
@@ -182,7 +184,7 @@ export async function openUser(drawer, u, keys, ctx) {
     X.costMetric(costOf(usage), usage?.priced === false),
     { key: 'requests', label: '요청', value: usage?.requests },
     { key: 'errors', label: '오류', value: usage?.errors },
-    { key: 'tokens', label: '입출력 토큰', value: usage ? usage.tokens_in + usage.tokens_out : null, format: 'tokens' },
+    tokenMetric(usage ? usage.tokens_in + usage.tokens_out : null, usage?.missing?.input || usage?.missing?.output),
   ] };
   drawer.querySelector('ui-bar-chart').data = { title: '시간대별 추정 비용' + (partialTrend(u) ? ` · ${X.incompleteCost}` : ''), format: 'usd', ...hourlyBars([u]), height: 128 };
   drawer.querySelector('#an-owner').onclick = () => { drawer.hide(); ctx.showOwner(u.tenant); };

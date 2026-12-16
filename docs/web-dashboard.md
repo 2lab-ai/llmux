@@ -244,7 +244,9 @@ charts use the daemon’s bucketed history, which may be incomplete.
 A dispatched inference without usage has an incomplete price. If only one
 side was reported, `tokens.missing.input` or `tokens.missing.output` marks
 the gap. Requests and copied rows keep the reported side. An aggregate token
-count with `+?` includes only the measured tokens.
+count with `+?` includes only the measured tokens. The key drawer and its
+model rows track input and output separately. A missing price alone never
+hides a measured zero.
 
 For requests, keys and models, `priced: false` marks an incomplete price.
 In **기간별**, only a row with `rate_known: true` can contribute a partial
@@ -266,6 +268,9 @@ In **기간별**, only a row with `rate_known: true` can contribute a partial
   its own counters, model and price class. An explicit missing rate on a fully
   measured request (`priced: false`, zero and no sub-inferences) also clears
   a stale quote and restores the estimate. It remains marked incomplete.
+  Without counters, an attempted inference adds no invented average and
+  stays incomplete, even when its old record has no `priced` or `cost_usd`.
+  A free count, a pre-routing rejection or a measured zero is different.
 - A partial hour or day with `rate_known: true` can establish the rate for
   measured counters. For example, $8 for two million known input tokens can
   price an older million-token input at $4. This says nothing about the

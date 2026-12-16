@@ -207,15 +207,33 @@ export function reportedCost(row) {
   return row.cost_usd ?? null;
 }
 
+// A quote supersedes the measurement fallback. Pre-quote history needs the
+// same exclusions as the daemon: a count or pre-routing rejection is free,
+// but a dispatched failure without counters supplies no basis for an average.
+export function incompleteMeasurement(row, cost) {
+  if (row.priced === false) return true;
+  if (cost != null) return false;
+  const missing = ({ tokens: t, price_class: cls }) => !cls?.non_inference && !cls?.unbilled &&
+    (t?.missing?.input || t?.missing?.output || (!hasUsage(t) && !(t?.input === 0 && t?.output === 0)));
+  if (row.sub_usage?.some(missing)) return true;
+  if (!missing(row)) return false;
+  const count = row.method === 'POST' && typeof row.path === 'string' &&
+    row.path.split('?', 1)[0] === '/v1/messages/count_tokens' && !hasUsage(row.tokens);
+  const rejected = row.group == null && row.account == null && row.tokens == null && !row.sub_usage?.length &&
+    row.status >= 400 && row.status < 600;
+  return !count && !rejected;
+}
+
 /** Cost of one activity row: the daemon's own number when it has one (it already includes the
  *  row's sub-usages), else priced from tokens — the request's own at its model's rates plus each
  *  sub-usage (#278: advisor / compaction / billed fallback attempt) at its own model's rates. A
  *  sub-usage on a model with no solved rate adds nothing (a per-request average would overcount). */
 export function rowQuote(row, rates, avg) {
   const cost = reportedCost(row);
-  if (cost != null) return { cost, costIncomplete: row.priced === false };
+  const costIncomplete = incompleteMeasurement(row, cost);
+  if (cost != null) return { cost, costIncomplete };
   const quote = estimateTokens(row.model, row.tokens, row.price_class, rates, avg, 1);
-  quote.costIncomplete ||= row.priced === false;
+  quote.costIncomplete ||= costIncomplete;
   for (const s of row.sub_usage || []) {
     const sub = estimateTokens(s.model || row.model, s.tokens, s.price_class, rates, avg, 0);
     quote.cost += sub.cost;

@@ -461,3 +461,52 @@ test('no session: charge averages only on unpriced requests with usage, never su
   assert.equal(hour(ix).err, 1);
   close(ix.bucketCost(hour(ix)), 2.25);
 });
+
+test('unquoted dispatched failures stay incomplete across replay until a matching live quote arrives', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'llmux-unmeasured-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'activity.jsonl');
+  const failed = { ...row, kind: 'user', id: 1, ts_ms: row.at_ms, account: 'fixture', group: 'claude',
+    tokens: null, method: 'POST', path: '/v1/messages', status: 502 };
+  await writeFile(file, JSON.stringify(failed));
+  const ix = new SessionIndex();
+  await ix.loadHistory(file);
+  ix.ingest({ activity: { completed: [] }, model_usage: [{ model, price_class: {}, requests: 1, cost_usd: 9, priced: true }] });
+  const check = incomplete => {
+    const card = ix.card(ix.get(sessionId), 2000);
+    const bucket = ix.usersView(null, [card], 2000)[0].hourly.at(-1);
+    assert.deepEqual([card.costEst, card.costIncomplete, card.requests], [0, incomplete, 1]);
+    assert.deepEqual([bucket.cost, bucket.costIncomplete, bucket.req], [0, incomplete, 1]);
+  };
+  check(true);
+  ix.addRow({ ...failed, priced: false, cost_usd: 0 });
+  check(true);
+  ix.addRow({ ...failed, priced: true, cost_usd: 0 });
+  check(false);
+});
+
+test('missing historical usage stays separate from a measured zero, a free count and a priced advisor', () => {
+  const dispatched = { ...row, id: 1, group: 'claude', account: 'fixture', method: 'POST', path: '/v1/messages', tokens: null };
+  for (const [extra, expected, gap] of [
+    [{}, 0, true], [{ tokens: {} }, 0, true], [{ tokens: { input: 0, output: 0 } }, 0, false],
+    [{ path: '/v1/messages/count_tokens?beta=1' }, 0, false],
+    [{ path: '/v1/messages?count_tokens' }, 0, true],
+    [{ method: 'GET', path: '/v1/messages/count_tokens' }, 0, true],
+    [{ price_class: { non_inference: true } }, 0, false],
+    [{ price_class: { unbilled: true } }, 0, false],
+    [{ account: null, group: null, status: 400 }, 0, false],
+    [{ account: null, group: 'claude', status: 502 }, 0, true],
+    [{ tokens: { input: 1000, output: 0, missing: { output: true } } }, 0.004, true],
+    [{ tokens: { input: 0, output: 0, missing: { input: true } } }, 0, true],
+    [{ sub_usage: [{ model, tokens: { input: 1e6, output: 0 } }] }, 4, true],
+    [{ tokens: { input: 1e6 }, sub_usage: [{ model, tokens: { input: 0, output: 0, missing: { output: true } } }] }, 4, true],
+  ]) {
+    const ix = new SessionIndex();
+    ix.rates.set(model, rates);
+    ix.avg.set(model, 13);
+    ix.addRow({ ...dispatched, ...extra, _hist: true });
+    const card = ix.card(ix.get(sessionId), 2000);
+    const bucket = ix.bucketQuote(hour(ix));
+    assert.deepEqual([card.costEst, card.costIncomplete, bucket.cost, bucket.costIncomplete], [expected, gap, expected, gap], JSON.stringify(extra));
+  }
+});

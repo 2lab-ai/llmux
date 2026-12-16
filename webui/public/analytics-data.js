@@ -68,6 +68,7 @@ export function keyOverview(keys, users) {
     requests: sum(keys.tenants, t => t.requests),
     errors: sum(keys.tenants, t => t.errors),
     tokens: sum(keys.tenants, t => t.tokens_in + t.tokens_out),
+    tokensIncomplete: keys.tenants.some(t => t.missing?.input || t.missing?.output),
     cost: keys.tenants.length ? cost : 0, costIncomplete: unpriced > 0,
   };
 }

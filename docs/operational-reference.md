@@ -843,6 +843,9 @@ accounts for every observed completion.
   input-only row and a $1 output-only row total `$5+?`, not a complete $5:
   each request still lacks a measurement. Selecting a model recomputes
   coverage over just its rows. Free token counting needs no inference rate.
+  `missing.input` and `missing.output` on each key and model identify gaps
+  independently of the dollar amount. In the `K` panel a missing output
+  reads `—`; if a second request contributes 10 output tokens it reads `10+?`.
   New rows can include `"missing":{"output":true}` in the existing v4
   `price_class` JSON. Older readers ignore it. Rows already stored without
   markers retain their numeric meaning; a zero cannot reveal whether a

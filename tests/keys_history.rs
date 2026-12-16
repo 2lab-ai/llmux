@@ -1118,6 +1118,8 @@ async fn rolling_prices_survive_import_restart_and_model_filters() {
     let key = &before["tenants"][0];
     assert_eq!(key["cost_usd"], 5.0);
     assert_eq!(key["priced"], false);
+    let gaps = serde_json::json!({"input":true, "output":true});
+    assert_eq!(key["missing"], gaps);
     drop(proxy);
     let restarted = Proxy::spawn_in(tmp.path(), |_| {}).await;
     let after = wait_for_usage(&restarted, "", |b| b["rows"] == 4, "mixed history restored").await;
@@ -1135,6 +1137,14 @@ async fn rolling_prices_survive_import_restart_and_model_filters() {
         for row in [key, &key["models"][0]] {
             assert_eq!(row["cost_usd"], cost, "{row}");
             assert_eq!(row["priced"], priced, "{row}");
+            if rows == 2 {
+                assert_eq!(row["missing"], gaps, "{row}");
+            } else {
+                assert!(
+                    row.get("missing").is_none(),
+                    "a missing rate is not a missing count: {row}"
+                );
+            }
         }
     }
 }

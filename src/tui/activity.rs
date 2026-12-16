@@ -1383,19 +1383,27 @@ pub(crate) struct TenantStats {
     pub models: BTreeMap<(String, String), UsageCell>,
     /// An unassigned inference cannot be priced from the named cells alone.
     pub unattributed_inference: bool,
+    pub missing: MissingCounts,
 }
 
 impl TenantStats {
     fn record_model(
         &mut self,
-        group: &str,
-        model: &str,
+        group: Option<&str>,
+        model: Option<&str>,
         request: bool,
         tokens: Option<TokenCounts>,
         class: crate::pricing::PriceClass,
     ) {
+        self.missing = self.missing.union(class.missing_counts(tokens.as_ref()));
+        let (Some(group), Some(model)) =
+            (group, model.map(normalize_model).filter(|m| !m.is_empty()))
+        else {
+            self.unattributed_inference |= !class.non_inference;
+            return;
+        };
         self.models
-            .entry((group.to_owned(), normalize_model(model)))
+            .entry((group.to_owned(), model))
             .or_default()
             .add(request, tokens, class);
     }
@@ -1411,6 +1419,7 @@ impl TenantStats {
     fn merge(&mut self, other: Self) {
         self.add_totals(&other.totals, other.first_ms, other.last_ms);
         self.unattributed_inference |= other.unattributed_inference;
+        self.missing = self.missing.union(other.missing);
         for (key, cell) in other.models {
             self.models.entry(key).or_default().merge(&cell);
         }
@@ -2378,21 +2387,21 @@ impl ActivityLog {
                     .unwrap_or(UNKNOWN_CLIENT);
                 let stats = self.tenants.entry(key.to_owned()).or_default();
                 stats.add_totals(&counts, at, at);
-                if group.is_none() || model.is_none() {
-                    stats.unattributed_inference |= !price_class.non_inference
-                        || sub_usage
-                            .iter()
-                            .any(|s| group.is_none() || s.model.is_none());
-                }
-                if let Some(g) = group.as_deref() {
-                    if let Some(m) = model.as_deref() {
-                        stats.record_model(g, m, true, tokens, price_class);
-                    }
-                    for sub in &sub_usage {
-                        if let Some(m) = sub.model.as_deref().or(model.as_deref()) {
-                            stats.record_model(g, m, false, Some(sub.tokens), sub.price_class);
-                        }
-                    }
+                stats.record_model(
+                    group.as_deref(),
+                    model.as_deref(),
+                    true,
+                    tokens,
+                    price_class,
+                );
+                for sub in &sub_usage {
+                    stats.record_model(
+                        group.as_deref(),
+                        sub.model.as_deref().or(model.as_deref()),
+                        false,
+                        Some(sub.tokens),
+                        sub.price_class,
+                    );
                 }
                 self.note_session_label(user_id.as_deref(), kind.as_deref(), excerpt.as_deref());
                 let bucket = match &account {

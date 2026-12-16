@@ -251,6 +251,7 @@ pub struct TenantUsage {
     pub models: Vec<ModelUsage>,
     /// A billable row without a model or provider has no breakdown cell.
     pub unattributed_inference: bool,
+    pub missing: MissingCounts,
 }
 
 /// One tenant's usage of one served model within the window.
@@ -746,6 +747,7 @@ impl UsageDb {
                     tenant: row.tenant.clone(),
                     ..Default::default()
                 });
+            entry.missing = entry.missing.union(facts.missing);
             entry.requests += row.requests;
             entry.ok += row.ok;
             entry.errors += row.errors;
@@ -1603,6 +1605,7 @@ pub fn usage_doc(
                 tokens_in: t.tokens_in,
                 tokens_out: t.tokens_out,
                 cost_usd: models.iter().map(|m| m.cost_usd).sum(),
+                missing: t.missing,
                 priced: !t.unattributed_inference && models.iter().all(|m| m.priced),
                 first_ms: t.first_ms,
                 last_ms: t.last_ms,
@@ -2363,6 +2366,14 @@ mod tests {
             for item in [&row, &row["models"][0]] {
                 assert_eq!(item["cost_usd"], usd, "{id}");
                 assert_eq!(item["priced"], priced, "{id} {item}");
+                match id {
+                    1 => assert_eq!(
+                        item["missing"],
+                        serde_json::json!({"input":true,"output":true})
+                    ),
+                    3 => assert_eq!(item["missing"], serde_json::json!({"output":true})),
+                    _ => assert!(item.get("missing").is_none()),
+                }
             }
         }
     }
@@ -2393,6 +2404,9 @@ mod tests {
         let doc = usage_doc(report, &[], &HashMap::new(), UsageHealth::default(), 2000);
         let tenant = serde_json::to_value(&doc.tenants[0]).unwrap();
         assert_eq!(tenant["cost_usd"], 4.4);
+        for row in [&tenant, &tenant["models"][0]] {
+            assert_eq!(row["missing"], serde_json::json!({"output": true}));
+        }
         assert_eq!(tenant["priced"], false);
         assert_eq!(tenant["models"][0]["priced"], false);
         assert_eq!(
