@@ -67,64 +67,7 @@ extension SharedUiState {
     }
 }
 
-extension SharedAccountTile {
-    var usageTile: UsageAccountTile {
-        let seven = gauge(.sevenDay)
-        let fable = gauge(.fableWeekly)
-        let email = displayName.contains("@") ? displayName : nil
-        return UsageAccountTile(
-            id: id,
-            provider: provider.usageProvider,
-            accountId: id,
-            label: displayName,
-            email: email,
-            tier: nil,
-            claudeIsTeam: nil,
-            tokenRefresh: tokenExpiry.map {
-                TokenRefreshInfo(
-                    expiresAt: Date(timeIntervalSince1970: Double($0.expiresAtMs) / 1_000),
-                    lifetimeSeconds: 8 * 3_600
-                )
-            },
-            info: CLIUsageInfo(
-                name: displayName,
-                available: healthy,
-                error: !healthy,
-                sevenDayPercent: seven.map { $0.usedFraction * 100 },
-                sevenDayReset: seven?.resetDate,
-                model: nil,
-                plan: nil,
-                buckets: nil,
-                fableWeeklyPercent: fable.map { $0.usedFraction * 100 },
-                fableWeeklyReset: fable?.resetDate,
-                fableWeeklySeverity: warningLevel,
-                fableWeeklyIsActive: fable != nil,
-                fableWeeklyConstraining: fable?.constraining
-            ),
-            errorMessage: healthy ? nil : (blockedReason ?? status),
-            issue: nil,
-            current: current,
-            paused: paused,
-            healthy: healthy,
-            status: status,
-            inFlight: Int(inFlight),
-            pool: pool,
-            poolLabel: poolLabel,
-            poolUntil: poolUntilMs.map { Date(timeIntervalSince1970: Double($0) / 1_000) }
-        )
-    }
-}
-
 extension SharedProvider {
-    var usageProvider: UsageProvider {
-        switch self {
-        case .codex: .codex
-        case .grok: .grok
-        case .gemini: .gemini
-        case .claude, .api, .unknown: .claude
-        }
-    }
-
     var daemonKind: String {
         switch self {
         case .claude: "oauth"
@@ -138,8 +81,6 @@ extension SharedProvider {
 }
 
 extension SharedGauge {
-    var resetDate: Date? { resetsAt.map { Date(timeIntervalSince1970: Double($0) / 1_000) } }
-
     func dashboardWindow(nowMs: UInt64) -> LlmuxDashboardWindow? {
         guard available else { return nil }
         return LlmuxDashboardWindow(

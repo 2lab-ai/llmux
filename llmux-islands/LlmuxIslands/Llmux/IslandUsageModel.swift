@@ -2,15 +2,12 @@ import Foundation
 import ServiceManagement
 import SwiftUI
 
-/// The accounts/usage model that feeds the island's `.usage` content. Polls
-/// `GET /llmux/dashboard` (issue #62) — the same `accounts[]` as
-/// `/llmux/status` plus analytics — and maps each llmux account onto the
-/// agent-island `UsageAccountTile` so the lifted tile grid renders unchanged.
+/// Polls `GET /llmux/dashboard` and projects the normalized shared-core state
+/// into account tiles, analytics and provider counts.
 /// A daemon that explicitly reports `/llmux/dashboard` as unsupported may use
 /// the legacy `/llmux/status` compatibility adapter; that response is still
 /// normalized and request-correlated through Rust before reaching SwiftUI.
-/// Also owns the add / remove / OAuth-login actions. Replaces agent-island's
-/// `UsageDashboardViewModel` + the whole cauth/credential pipeline.
+/// Also owns the add / remove / OAuth-login actions.
 @MainActor
 final class IslandUsageModel: ObservableObject {
     static let shared = IslandUsageModel()
@@ -232,11 +229,7 @@ final class IslandUsageModel: ObservableObject {
         current = state.usage.currentByGroup["claude"] ?? state.usage.currentByGroup.values.first
         poolKeys = state.usage.keys
         tiles = state.usage.accounts.enumerated().map { index, account in
-            var tile = account.usageTile
-            if DemoMode.isActive { tile = Self.demoMasked(tile, index: index, preservingActionID: true) }
-            tile.revision = account.revision
-            tile.connection = connectionGeneration
-            return tile
+            account.usageTile(connection: connectionGeneration, demoIndex: DemoMode.isActive ? index : nil)
         }
         claudeInFlight = DemoMode.forcedInFlight?.claude ?? Int(state.usage.providerInFlight["claude"] ?? 0)
         codexInFlight = DemoMode.forcedInFlight?.codex ?? Int(state.usage.providerInFlight["codex"] ?? 0)
@@ -648,37 +641,6 @@ final class IslandUsageModel: ObservableObject {
                 "email_anonymous": enabled,
                 "started_at_ms": Self.nowMs(),
             ]
-        )
-    }
-
-    /// Replace an account's real email/label with a stable fake so a public demo
-    /// recording never leaks account names. Usage numbers stay real (not PII).
-    static func demoMasked(
-        _ tile: UsageAccountTile,
-        index: Int,
-        preservingActionID: Bool = false
-    ) -> UsageAccountTile {
-        let fake = DemoMode.fakeEmail(index: index)
-        return UsageAccountTile(
-            id: preservingActionID ? tile.id : fake,
-            provider: tile.provider,
-            accountId: preservingActionID ? tile.accountId : fake,
-            label: fake,
-            email: fake,
-            tier: tile.tier,
-            claudeIsTeam: tile.claudeIsTeam,
-            tokenRefresh: tile.tokenRefresh,
-            info: tile.info,
-            errorMessage: tile.errorMessage,
-            issue: tile.issue,
-            current: tile.current,
-            paused: tile.paused,
-            healthy: tile.healthy,
-            status: tile.status,
-            inFlight: tile.inFlight,
-            pool: tile.pool,
-            poolLabel: tile.poolLabel,
-            poolUntil: tile.poolUntil
         )
     }
 
