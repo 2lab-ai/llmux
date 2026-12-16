@@ -137,15 +137,15 @@ enum Target {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ToolData {
+    Item { added: bool },
     Delta,
     Snapshot,
-    Completion,
 }
 
 impl ToolData {
     fn apply(self, block: &mut AggBlock, data: &Value) -> Result<(), &'static str> {
         match self {
-            Self::Completion => block.finish_tool(data),
+            Self::Item { added } => block.apply_tool_item(data, added),
             Self::Delta | Self::Snapshot => block.append(data, self == Self::Snapshot),
         }
     }
@@ -171,7 +171,7 @@ impl PendingArguments {
         action: ToolData,
         data: &Value,
     ) -> Result<(), &'static str> {
-        if action != ToolData::Completion && !data.is_string() {
+        if !matches!(action, ToolData::Item { .. }) && !data.is_string() {
             return Err("expected a string output payload");
         }
         if let Some((prev, kind, payload)) = self.writes.last_mut() {
@@ -252,18 +252,45 @@ impl PendingArguments {
     }
 }
 
+/// A delta or snapshot under the other half of an address can also be a
+/// separate message. Keep its position until a bridge identifies the writer.
+#[derive(Debug)]
+struct TextWrite {
+    address: OutputItem,
+    part: u64,
+    data: TextData,
+}
+
+#[derive(Debug)]
+pub(super) enum TextData {
+    Delta(String),
+    Snapshot(Value),
+    PartDone(Value),
+    ItemDone(Value),
+}
+
 #[derive(Debug, Default)]
 pub(super) struct OutputItems {
     slots: Vec<OutputItem>,
-    /// Legacy sequential content can omit every address. Never a tool owner.
-    active: Option<usize>,
+    /// Unaddressed message text and reasoning can interleave. Neither owns tools.
+    active_text: Option<usize>,
+    active_summary: Option<usize>,
+    last_anonymous_close: Option<[u8; 32]>,
     pending: PendingArguments,
+    text: Vec<TextWrite>,
 }
 
 impl OutputItems {
     /// An explicit address is authoritative. If several are supplied they
     /// must agree, both with each other and with every previously bound alias.
     fn lookup(&self, address: &OutputItem) -> Result<Option<usize>, &'static str> {
+        if address.kind() != Some(BlockKind::Text) {
+            for delta in &self.text {
+                if delta.address.overlaps(address) {
+                    delta.address.check(address)?;
+                }
+            }
+        }
         let mut matches = self
             .slots
             .iter()
@@ -300,6 +327,50 @@ impl OutputItems {
         } else {
             action.apply(block, data)
         }
+    }
+
+    /// Only the output cap may drop a queue that cannot affect a completed
+    /// call. A missing link must not hide a contradictory retry or claim a
+    /// later call. Do not replay any of these bytes into another item.
+    pub(super) fn discard_unfinished(&mut self, blocks: &[AggBlock]) -> bool {
+        for alias in &self.pending.aliases {
+            let Ok(bound) = self.lookup(&alias.address) else {
+                return false;
+            };
+            let mut candidate = false;
+            for b in blocks.iter().filter(|b| {
+                b.kind == BlockKind::ToolUse
+                    && b.item < alias.slots_at_receipt
+                    && bound.is_none_or(|id| b.item == id)
+                    && alias.address.check(&self.slots[b.item]).is_ok()
+                    && alias.name.as_ref().is_none_or(|n| n == &b.tool_name)
+            }) {
+                if b.state == BlockState::Done {
+                    return false;
+                }
+                candidate = true;
+            }
+            if !candidate {
+                return false;
+            }
+        }
+        for (target, action, data) in &self.pending.writes {
+            if let Target::Item(id) = target {
+                if blocks
+                    .iter()
+                    .any(|b| b.item == *id && b.state == BlockState::Done)
+                {
+                    return false;
+                }
+            }
+            if *action == (ToolData::Item { added: false })
+                && data.get("status").is_some_and(|s| s != "incomplete")
+            {
+                return false;
+            }
+        }
+        self.pending = PendingArguments::default();
+        true
     }
 
     pub(super) fn resolve_pending(&mut self, blocks: &mut [AggBlock]) -> Result<(), &'static str> {
@@ -447,7 +518,7 @@ impl OutputItems {
         }
         let needs_input = |b: &&AggBlock| {
             b.kind == BlockKind::ToolUse
-                && b.state == BlockState::Open
+                && matches!(b.state, BlockState::Open | BlockState::AwaitingInput)
                 && !b.snapshot
                 && b.tool_args.is_empty()
         };
@@ -467,6 +538,7 @@ impl OutputItems {
         &mut self,
         output: &[Value],
         blocks: &[AggBlock],
+        capped: bool,
     ) -> Result<Vec<usize>, &'static str> {
         let mut batch: Vec<_> = output
             .iter()
@@ -488,7 +560,11 @@ impl OutputItems {
                         return Err("unaddressed tool completion");
                     }
                 }
-                batch[i].index = Some(i as u64);
+                // A compact message batch does not prove that a deferred
+                // text index is the array offset. Preserve physical aliases.
+                if self.kind(pos) != Some(BlockKind::Text) || self.text.is_empty() {
+                    batch[i].index = Some(i as u64);
+                }
                 owners[i] = Some(pos);
             }
         } else {
@@ -498,7 +574,11 @@ impl OutputItems {
             }
             for ((item, owner), snapshot) in batch.iter().zip(&mut owners).zip(output) {
                 if let Some(pos) = *owner {
-                    if snapshot.get("arguments").is_some() {
+                    // Only new executable input needs corroboration. Still
+                    // validate every identity, including discarded cap entries.
+                    if snapshot.get("arguments").is_some()
+                        && (!capped || snapshot["status"] == "completed")
+                    {
                         self.check_partial_tool(item, pos, blocks, &reserved)?;
                     }
                 } else {
@@ -520,6 +600,7 @@ impl OutputItems {
             }
             result.push(self.bind(item, owner)?);
         }
+        self.finish_text(blocks, output, &result)?;
         Ok(result)
     }
 
@@ -542,6 +623,187 @@ impl OutputItems {
         Ok(block)
     }
 
+    fn defer_text(
+        &mut self,
+        address: OutputItem,
+        ty: &str,
+        value: &Value,
+    ) -> Result<(), &'static str> {
+        let part = super::ResponsesSseConverter::part_index(value);
+        let data = match ty {
+            "response.output_item.done" => TextData::ItemDone(value["item"].clone()),
+            "response.content_part.done" => TextData::PartDone(value["part"]["text"].clone()),
+            "response.output_text.done" => TextData::Snapshot(value["text"].clone()),
+            _ => {
+                let bytes = value["delta"]
+                    .as_str()
+                    .ok_or("expected a string output payload")?;
+                if let Some(last) = self.text.last_mut() {
+                    if last.part == part && last.address.overlaps(&address) {
+                        if let TextData::Delta(s) = &mut last.data {
+                            last.address.merge(address)?;
+                            s.push_str(bytes);
+                            return Ok(());
+                        }
+                    }
+                }
+                TextData::Delta(bytes.to_owned())
+            }
+        };
+        if self.text.len() >= 4096 {
+            return Err("too many unresolved message fragments");
+        }
+        self.text.push(TextWrite {
+            address,
+            part,
+            data,
+        });
+        Ok(())
+    }
+
+    /// Without an explicit bridge, the existing prefix plus the queued deltas
+    /// must agree with exactly one complete text part. Never use array offsets,
+    /// empty announcements or a partial address alone to infer ownership.
+    fn finish_text(
+        &mut self,
+        blocks: &[AggBlock],
+        output: &[Value],
+        keys: &[usize],
+    ) -> Result<(), &'static str> {
+        for write in &self.text {
+            if self.lookup(&write.address)?.is_some() {
+                continue;
+            }
+            let part = write.part;
+            let writes = || {
+                self.text
+                    .iter()
+                    .filter(|w| w.part == part && w.address.overlaps(&write.address))
+            };
+            let reported = writes().find_map(|w| match &w.data {
+                TextData::Delta(_) => None,
+                TextData::Snapshot(v) | TextData::PartDone(v) => v.as_str(),
+                TextData::ItemDone(v) => v["content"][part as usize]["text"].as_str(),
+            });
+            // A named item can close with only its own deltas and no final
+            // output array. Preserve its identity separately if no existing
+            // message has bytes that could belong to it. Never move its phase
+            // onto a preceding empty announcement.
+            if output.is_empty()
+                && reported.is_none()
+                && write.address.id.is_some()
+                && writes().any(
+                    |w| matches!(&w.data, TextData::ItemDone(item) if item.get("id").is_some()),
+                )
+                && !blocks.iter().any(|b| {
+                    b.kind == BlockKind::Text
+                        && !b.text.is_empty()
+                        && write.address.check(&self.slots[b.item]).is_ok()
+                })
+            {
+                self.slots.push(write.address.clone());
+                continue;
+            }
+            let mut owner = None;
+            for b in blocks.iter().filter(|b| {
+                b.kind == BlockKind::Text
+                    && b.part == Some(part)
+                    && !b.snapshot
+                    && write.address.check(&self.slots[b.item]).is_ok()
+            }) {
+                let final_text = keys
+                    .iter()
+                    .position(|&id| id == b.item)
+                    .and_then(|i| output[i]["content"][part as usize]["text"].as_str())
+                    .or(reported);
+                let Some(text) = final_text else {
+                    continue;
+                };
+                let Some(mut suffix) = text.strip_prefix(&b.text) else {
+                    continue;
+                };
+                let matches = self
+                    .text
+                    .iter()
+                    .filter(|w| {
+                        w.part == part
+                            && (w.address.overlaps(&write.address)
+                                || w.address.overlaps(&self.slots[b.item]))
+                    })
+                    .all(|w| {
+                        if let TextData::Delta(bytes) = &w.data {
+                            let Some(tail) = suffix.strip_prefix(bytes) else {
+                                return false;
+                            };
+                            suffix = tail;
+                        }
+                        true
+                    });
+                if matches && owner.replace(b.item).is_some() {
+                    return Err("ambiguous output item");
+                }
+            }
+            let Some(owner) = owner else {
+                return Err("unlinked text without a matching snapshot");
+            };
+            self.slots[owner].merge(write.address.clone())?;
+        }
+        Ok(())
+    }
+
+    /// A live link drains only that item's writes. The terminal verifies all
+    /// remaining aliases first, so replay never invents another output slot.
+    pub(super) fn take_text(
+        &mut self,
+        linked: Option<usize>,
+    ) -> Result<Vec<(usize, u64, TextData)>, &'static str> {
+        let mut ready = Vec::new();
+        for delta in std::mem::take(&mut self.text) {
+            let owner = self.lookup(&delta.address)?;
+            if linked.is_some() && owner != linked {
+                self.text.push(delta);
+                continue;
+            }
+            let id = owner.ok_or("unlinked text")?;
+            self.slots[id].merge(delta.address)?;
+            ready.push((id, delta.part, delta.data));
+        }
+        Ok(ready)
+    }
+
+    /// The first full snapshot can supply a legacy anonymous text item's
+    /// address. An existing index and a different stream's ID, however, must
+    /// wait for an explicit link, even if their content happens to be equal.
+    fn text_owner(
+        &self,
+        address: &OutputItem,
+        blocks: &[AggBlock],
+        value: &Value,
+    ) -> Result<Option<usize>, &'static str> {
+        let part = super::ResponsesSseConverter::part_index(value);
+        let Some(snapshot) = value["text"]
+            .as_str()
+            .or_else(|| value["part"]["text"].as_str())
+            .or_else(|| value["item"]["content"][0]["text"].as_str())
+        else {
+            return Ok(None);
+        };
+        let mut owners = blocks.iter().filter(|b| {
+            b.kind == BlockKind::Text
+                && b.part == Some(part)
+                && b.state == BlockState::Open
+                && self.slots[b.item].anonymous()
+                && address.check(&self.slots[b.item]).is_ok()
+                && !b.text.is_empty()
+                && snapshot.starts_with(&b.text)
+        });
+        let owner = owners.next().map(|b| b.item);
+        if owners.next().is_some() {
+            return Err("ambiguous output item");
+        }
+        Ok(owner)
+    }
+
     pub(super) fn event(
         &mut self,
         blocks: &[AggBlock],
@@ -555,6 +817,17 @@ impl OutputItems {
         let added = ty == "response.output_item.added";
         let done = ty == "response.output_item.done";
         let ignored = address.ty.is_some() && address.kind().is_none();
+        if done && address.anonymous() && address.kind() == Some(BlockKind::Text) {
+            // Only consecutive identical, unaddressed item closes are retries.
+            // An explicit new start can legitimately repeat the same message.
+            use sha2::{Digest as _, Sha256};
+            let digest = Sha256::digest(item.to_string()).into();
+            if self.last_anonymous_close.replace(digest) == Some(digest) {
+                return Ok(None);
+            }
+        } else {
+            self.last_anonymous_close = None;
+        }
         if address.anonymous() && !added && !ignored {
             owner = if address.kind() == Some(BlockKind::ToolUse) || item.get("arguments").is_some()
             {
@@ -576,11 +849,14 @@ impl OutputItems {
                 }
                 Some(Self::unaddressed_tool(blocks, delta, self.slots.len())?.item)
             } else {
-                self.active.filter(|&pos| {
-                    let active = self.kind(pos);
-                    active != Some(BlockKind::ToolUse)
-                        && (address.ty.is_none() || active == address.kind())
-                })
+                match address.kind() {
+                    Some(BlockKind::Text) => self.active_text,
+                    Some(BlockKind::Thinking) => self.active_summary,
+                    _ => match (self.active_text, self.active_summary) {
+                        (Some(_), Some(_)) => return Err("ambiguous output item"),
+                        (text, summary) => text.or(summary),
+                    },
+                }
             };
         } else if owner.is_none() && kind == Some(BlockKind::ToolUse) {
             let action = if ty.ends_with(".delta") {
@@ -592,13 +868,51 @@ impl OutputItems {
                 .defer(address, &self.slots, blocks, value, action)?;
             return Ok(None);
         }
-        let pos = self.bind(address, owner)?;
-        if done {
-            if self.active == Some(pos) {
-                self.active = None;
+        if !added && address.kind() == Some(BlockKind::Text) && address.call.is_none() {
+            if owner.is_none() && !address.anonymous() && !ty.ends_with(".delta") {
+                owner = self.text_owner(&address, blocks, value)?;
             }
-        } else if !ignored && self.kind(pos) != Some(BlockKind::ToolUse) {
-            self.active = Some(pos);
+            let target = owner.map_or(&address, |i| &self.slots[i]);
+            let missing_link = owner.is_none()
+                && !address.anonymous()
+                && blocks.iter().any(|b| {
+                    b.kind == BlockKind::Text
+                        && b.state == BlockState::Open
+                        && address.check(&self.slots[b.item]).is_ok()
+                });
+            // A later write to the known half may be for this very message.
+            // Deliver a real bridge immediately; never reorder unlinked writes.
+            let sparse = (address.id.is_none() || address.index.is_none())
+                && (target.id.is_none() || target.index.is_none());
+            let pending = self
+                .text
+                .iter()
+                .rev()
+                .find(|d| d.address.check(target).is_ok());
+            if missing_link
+                || (sparse && pending.is_some() && (address.anonymous() || !target.anonymous()))
+            {
+                // A legacy unaddressed write follows the last matching stream
+                // fragment, not the slot that was active before it arrived.
+                let target = if address.anonymous() {
+                    pending.map_or(target, |d| &d.address)
+                } else {
+                    target
+                };
+                self.defer_text(target.clone(), ty, value)?;
+                return Ok(None);
+            }
+        }
+        let pos = self.bind(address, owner)?;
+        let active = match self.kind(pos) {
+            Some(BlockKind::Text) => &mut self.active_text,
+            Some(BlockKind::Thinking) => &mut self.active_summary,
+            _ => return Ok(Some(pos)),
+        };
+        if !done {
+            *active = Some(pos);
+        } else if *active == Some(pos) {
+            *active = None;
         }
         Ok(Some(pos))
     }

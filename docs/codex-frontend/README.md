@@ -134,15 +134,22 @@ has not been measured; this guide makes no claim about it.
   counter keeps its previous value; an explicit zero resets it. `input_tokens`
   includes fresh, cache-read and cache-write tokens. `input_tokens_details`
   exposes `cached_tokens` and, when reported, `cache_write_tokens`.
-  `total_tokens` adds `output_tokens` once. Native Codex usage stays native.
-- On translated Messages streams, the adapter validates each call at block stop
-  before announcing it. Argument fragments arrive together after validation.
-  An unfinished or malformed call holds later items. A final `message_stop`
-  confirming a token cap drops the broken call and releases completed siblings
-  before `response.incomplete`. A normal stop, error or disconnect instead
-  discards held calls, including from the failed JSON result. Text and earlier
-  completed calls survive. Each streamed `output_index` points to the same item
-  in the final `response.output`, even if source blocks were skipped.
+  `total_tokens` adds `output_tokens` once. Until both fresh input and output
+  have been measured, translated Responses returns `usage: null` rather than
+  presenting a partial subtotal as the complete turn. Native Codex usage stays native.
+- On OpenRouter and Claude SDK streams, ordinary functions start as `in_progress`.
+  Argument fragments arrive as the provider sends them. Wait for the validated
+  `response.output_item.done` before executing a tool. Custom tools, tool search
+  and internal conversions hold the argument wrapper until the block stops.
+- An interrupted call cannot complete. If it already appeared in the stream, its
+  slot stays `incomplete` with no arguments in the terminal snapshot. It gets
+  neither an arguments-done event nor an item-done event. An unpublished call
+  is omitted, including from aggregate JSON. Each streamed `output_index` still
+  points to its original item. Later calls wait for validation. A `message_stop`
+  confirming a token cap releases completed siblings before `response.incomplete`;
+  an error, disconnect or ordinary stop with a broken call discards held calls.
+  Previously confirmed calls may already have run. See the paused-upstream tests
+  in `translated_controls` (2026-12-16).
 - Errors after streaming starts end in `response.failed`. Invalid requests return
   400; client authentication returns 401, and upstream request errors retain their
   status. Malformed/truncated terminal streams fail aggregate JSON with 502.

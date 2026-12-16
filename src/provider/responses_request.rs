@@ -2200,8 +2200,8 @@ mod tests {
 
     #[test]
     fn coding_controls_preserve_explicit_schemas_without_rewriting_optional_tools() {
-        let schema = json!({"type":"object","properties":{"value":{"type":"string"}},
-            "required":["value"],"additionalProperties":false});
+        let schema = json!({"type":"object","properties":{"value":{"type":"string"},
+            "note":{"type":"string"}}, "required":["value"]});
         let mut body = json!({"messages":[], "output_config":{"format":{"type":"json_schema","schema":schema}},
             "tools":[{"name":"lookup","input_schema":schema,"strict":true},
                      {"name":"optional","input_schema":{"type":"object","properties":{"q":{"type":"string"}}}}]});

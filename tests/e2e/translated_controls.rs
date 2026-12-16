@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 const OMIT: &str = "x-llmux-omitted-fields";
 const WARN: &str = "x-llmux-compatibility-warnings";
 
-async fn post(proxy: &Proxy, body: &Value, mode: &str) -> reqwest::Response {
+pub(super) async fn post(proxy: &Proxy, body: &Value, mode: &str) -> reqwest::Response {
     reqwest::Client::new()
         .post(proxy.url("/v1/responses"))
         .bearer_auth(E2E_ADMIN_KEY)
@@ -187,10 +187,7 @@ async fn grok_stream_preserves_a_terminal_only_phase_without_holding_the_first_d
         json!({"type":"response.output_item.done","item":{"id":"m","type":"message"}}),
         json!({"type":"response.completed","response":{"status":"completed","output":[item]}}),
     ];
-    let sse = frames
-        .iter()
-        .map(|f| format!("data: {f}\n\n"))
-        .collect::<String>();
+    let sse = sse_frames(&frames);
     mock.push(ScriptedResponse::sse_plain(&sse, 13));
     let res = post(&proxy, &body, "strict").await;
     assert_eq!(res.status(), 200);
@@ -213,57 +210,229 @@ async fn grok_stream_preserves_a_terminal_only_phase_without_holding_the_first_d
     assert_eq!(item, &events.last().unwrap().1["response"]["output"][0]);
 }
 
-#[tokio::test]
-async fn grok_streams_past_unphased_items_before_the_terminal_snapshot() {
-    // The client controls the upstream: no item close or terminal can rescue a stalled delta.
-    let mock = MockUpstream::spawn().await;
-    let mut config = CompatFlavor::Grok.config(&mock);
+fn sse_frames(events: &[Value]) -> String {
+    events.iter().map(|v| format!("data: {v}\n\n")).collect()
+}
+
+// Withhold the next upstream frame until the client sees each expected event.
+async fn paused_upstream(
+    mut config: Config,
+) -> (
+    Proxy,
+    tokio::sync::mpsc::Sender<Result<String, std::io::Error>>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    config.grok.upstream = format!("http://{}", listener.local_addr().unwrap());
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    config.grok.upstream = addr.clone();
+    config.openrouter.upstream = addr;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(4);
     let rx = std::sync::Arc::new(std::sync::Mutex::new(Some(rx)));
     let app = axum::Router::new().fallback(move || async move {
         let stream =
             tokio_stream::wrappers::ReceiverStream::new(rx.lock().unwrap().take().unwrap());
-        axum::body::Body::from_stream(stream)
+        (
+            [("content-type", "text/event-stream")],
+            axum::body::Body::from_stream(stream),
+        )
     });
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let proxy = Proxy::spawn_config(config).await;
+    (Proxy::spawn_config(config).await, tx)
+}
+
+async fn live_post(proxy: &Proxy, body: &Value) -> reqwest::Response {
+    tokio::time::timeout(Duration::from_secs(5), post(proxy, body, "strict"))
+        .await
+        .expect("stalled waiting for response headers")
+}
+
+async fn read_until(r: &mut reqwest::Response, data: &mut Vec<u8>, marker: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !data.ends_with(b"\n\n") || !String::from_utf8_lossy(data).contains(marker) {
+            data.extend_from_slice(&r.chunk().await.unwrap().expect("live stream"));
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "stalled waiting for {marker}: {}",
+            String::from_utf8_lossy(data)
+        )
+    });
+}
+
+#[tokio::test]
+async fn live_messages_streams_arguments_before_stop_but_never_completes_a_cut_call() {
+    let mock = MockUpstream::spawn().await;
+    for end in ["ok", "open", "malformed", "failure"] {
+        let (proxy, tx) = paused_upstream(openrouter_config(
+            &mock,
+            vec![openrouter_account("or", "or-test")],
+        ))
+        .await;
+        let body = json!({"model":"or-nemotron-3-ultra", "input":"read", "stream":true,
+            "tools":[{"type":"namespace","name":"files","tools":[{"type":"function","name":"read","parameters":{"type":"object"}}]}]});
+        let part = |bytes: &str| json!({"type":"content_block_delta","index":8,"delta":{"type":"input_json_delta","partial_json":bytes}});
+        tx.send(Ok(sse_frames(&[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":9}}}),
+            json!({"type":"content_block_start","index":8,"content_block":{"type":"tool_use","id":"a","name":"files__read","input":{}}}),
+            part(r#"{"path":"#),
+        ]))).await.unwrap();
+        let mut response = live_post(&proxy, &body).await;
+        assert_eq!(response.status(), 200);
+        let mut data = Vec::new();
+        read_until(
+            &mut response,
+            &mut data,
+            "response.function_call_arguments.delta",
+        )
+        .await;
+        let suffix = if matches!(end, "malformed" | "failure") {
+            r#""sample""#
+        } else {
+            r#""sample"}"#
+        };
+        tx.send(Ok(sse_frames(&[part(suffix)]))).await.unwrap();
+        read_until(&mut response, &mut data, "sample").await;
+        let events = parse_anthropic_sse(std::str::from_utf8(&data).unwrap());
+        let kinds: Vec<_> = events.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "response.created",
+                "response.output_item.added",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.delta"
+            ]
+        );
+        let added = &events[1].1["item"];
+        assert_eq!(added["status"], "in_progress");
+        assert_eq!(added["name"], "read");
+        assert_eq!(added["namespace"], "files");
+        assert_eq!(added["call_id"], "a");
+        assert_eq!(added["arguments"], "");
+        assert_eq!(events[2].1["delta"], r#"{"path":"#);
+        assert_eq!(events[3].1["delta"], suffix);
+        if end != "open" {
+            tx.send(Ok(sse_frames(&[
+                json!({"type":"content_block_stop","index":8}),
+            ])))
+            .await
+            .unwrap();
+        }
+        if end == "ok" {
+            read_until(&mut response, &mut data, "response.output_item.done").await;
+        }
+        tx.send(Ok(sse_frames(&[
+            json!({"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"b","name":"files__read"}}),
+            json!({"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+            json!({"type":"content_block_stop","index":3}),
+            json!({"type":"message_delta","delta":{"stop_reason":if end=="ok" {"tool_use"}else{"max_tokens"}},"usage":{"output_tokens":7}}),
+            if end=="failure" {json!({"type":"error","error":{"message":"closed"}})} else {json!({"type":"message_stop"})},
+        ]))).await.unwrap();
+        drop(tx);
+        data.extend_from_slice(&response.bytes().await.unwrap());
+        let events = parse_anthropic_sse(std::str::from_utf8(&data).unwrap());
+        let response = &events.last().unwrap().1["response"];
+        let items = response["output"].as_array().unwrap();
+        assert_eq!(response["usage"]["total_tokens"], 16);
+        assert_eq!(
+            response["status"],
+            match end {
+                "ok" => "completed",
+                "failure" => "failed",
+                _ => "incomplete",
+            }
+        );
+        assert_eq!(items[0]["id"], added["id"]);
+        let mut completed = Vec::new();
+        let mut args = Vec::new();
+        for (n, (ty, e)) in events.iter().enumerate() {
+            assert_eq!(e["sequence_number"], n);
+            if let Some(ix) = e["output_index"].as_u64() {
+                let item = &items[ix as usize];
+                assert_eq!(e.get("item_id").unwrap_or(&e["item"]["id"]), &item["id"]);
+                if ty == "response.output_item.done" {
+                    assert_eq!(&e["item"], item);
+                    completed.push(item["call_id"].as_str().unwrap());
+                }
+                if ty == "response.function_call_arguments.done" {
+                    assert_eq!(e["arguments"], item["arguments"]);
+                    args.push(item["call_id"].as_str().unwrap());
+                }
+            }
+        }
+        let expected: &[&str] = match end {
+            "ok" => &["a", "b"],
+            "failure" => &[],
+            _ => &["b"],
+        };
+        assert_eq!(completed, expected);
+        assert_eq!(args, expected);
+        assert_eq!(items.len(), if end == "failure" { 1 } else { 2 });
+        if end == "ok" {
+            assert_eq!(items[0]["arguments"], r#"{"path":"sample"}"#);
+        } else {
+            assert_eq!(items[0]["status"], "incomplete");
+            assert!(
+                serde_json::from_str::<Value>(items[0]["arguments"].as_str().unwrap()).is_err()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn grok_rejects_an_operator_only_transcript_before_refresh() {
+    let mock = MockUpstream::spawn().await;
+    let p = Proxy::spawn_config(CompatFlavor::Grok.config_expiring(&mock)).await;
+    for role in ["developer", "system"] {
+        let body = json!({"model":"grok-4.7","input":[{"role":role,"content":"rule"}]});
+        refused(
+            &p,
+            &body,
+            "compat",
+            "input must contain a user conversation",
+        )
+        .await;
+    }
+    assert!(mock.seen().is_empty());
+    assert_eq!(mock.token_hits(), 0);
+}
+
+#[tokio::test]
+async fn messages_none_is_not_a_parallel_tool_choice() {
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn_config(openrouter_config(
+        &mock,
+        vec![openrouter_account("or", "or-test")],
+    ))
+    .await;
+    let body = json!({"model":"or-nemotron-3-ultra","input":"hi","tool_choice":"none","parallel_tool_calls":false,"tools":request()["tools"]});
+    mock.push(ScriptedResponse::sse_plain(SSE_BODY, 13));
+    let response = post(&proxy, &body, "strict").await;
+    assert_eq!(response.status(), 200);
+    let wire: Value = serde_json::from_slice(&mock.seen()[0].body).unwrap();
+    assert_eq!(wire["tool_choice"], json!({"type":"none"}));
+}
+
+#[tokio::test]
+async fn grok_streams_past_unphased_items_before_the_terminal_snapshot() {
+    let mock = MockUpstream::spawn().await;
+    let (proxy, tx) = paused_upstream(CompatFlavor::Grok.config(&mock)).await;
     let mut body = request();
     body["stream"] = json!(true);
     let mut first = json!({"id":"a","type":"message","role":"assistant","content":[{"type":"output_text","text":"first"}]});
     let mut second = json!({"id":"b","type":"message","role":"assistant","content":[{"type":"output_text","text":"second"}]});
     let tool = json!({"id":"f","type":"function_call","call_id":"call","name":"lookup","arguments":"{}","status":"completed"});
-    let frames = |events: &[Value]| {
-        events
-            .iter()
-            .map(|v| format!("data: {v}\n\n"))
-            .collect::<String>()
-    };
-    tx.send(Ok(frames(&[
+    tx.send(Ok(sse_frames(&[
         json!({"type":"response.output_item.done","output_index":0,"item":first}),
         json!({"type":"response.output_item.added","output_index":1,"item":{"id":"b","type":"message"}}),
         json!({"type":"response.output_text.delta","item_id":"b","delta":"sec"}),
     ]))).await.unwrap();
-    let mut response = post(&proxy, &body, "strict").await;
+    let mut response = live_post(&proxy, &body).await;
     assert_eq!(response.status(), 200);
-    async fn read_until(r: &mut reqwest::Response, data: &mut Vec<u8>, marker: &str) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !String::from_utf8_lossy(data).contains(marker) {
-                data.extend_from_slice(&r.chunk().await.unwrap().expect("live stream"));
-            }
-        })
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "stalled waiting for {marker}: {}",
-                String::from_utf8_lossy(data)
-            )
-        });
-    }
     let mut data = Vec::new();
     read_until(&mut response, &mut data, r#""delta":"sec""#).await;
-    tx.send(Ok(frames(&[
+    tx.send(Ok(sse_frames(&[
         json!({"type":"response.output_item.done","output_index":1,"item":second}),
         json!({"type":"response.output_item.done","output_index":2,"item":tool}),
     ])))
@@ -278,7 +447,7 @@ async fn grok_streams_past_unphased_items_before_the_terminal_snapshot() {
     assert!(String::from_utf8_lossy(&data).contains(r#""delta":"ond""#));
     first["phase"] = json!("commentary");
     second["phase"] = json!("final_answer");
-    tx.send(Ok(frames(&[
+    tx.send(Ok(sse_frames(&[
         json!({"type":"response.completed","response":{"status":"completed",
         "output":[first,second,tool],"usage":{"input_tokens":19,"output_tokens":7}}}),
     ])))
@@ -352,6 +521,58 @@ async fn grok_checks_the_actual_effort_before_refresh() {
 }
 
 #[tokio::test]
+async fn grok_dispatch_uses_the_effort_checked_before_refresh() {
+    let mock = MockUpstream::spawn().await;
+    let mut config = CompatFlavor::Grok.config_expiring(&mock);
+    config.grok.reasoning_effort = Some("high".into());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let AccountCredential::Grok { token_endpoint, .. } = &mut config.accounts[0].credential else {
+        panic!("expected a Grok fixture");
+    };
+    *token_endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+    let paused = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let gates = (paused.clone(), release.clone());
+    let app = axum::Router::new().fallback(move || {
+        let (paused, release) = gates.clone();
+        async move {
+            paused.notify_one();
+            release.notified().await;
+            axum::Json(json!({"access_token":"fixture-refreshed","expires_in":3600}))
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let proxy = Proxy::spawn_config(config).await;
+    let body = json!({"model":"grok-4.7","input":"hi","reasoning":{"effort":"high"}});
+    mock.push(ScriptedResponse::sse_plain(COMPAT_RESPONSES_SSE, 17));
+    let change_pin = async {
+        paused.notified().await;
+        assert!(mock.seen().is_empty());
+        let r = reqwest::Client::new()
+            .post(proxy.url("/llmux/grok"))
+            .header("x-api-key", E2E_ADMIN_KEY)
+            .json(&json!({"reasoning_effort":"medium"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        release.notify_one();
+    };
+    let r = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(post(&proxy, &body, "strict"), change_pin).0
+    })
+    .await
+    .expect("refresh or dispatch stalled");
+    assert_eq!(r.status(), 200);
+    assert!(!r.headers().contains_key(WARN));
+    let wire: Value = serde_json::from_slice(&mock.seen()[0].body).unwrap();
+    assert_eq!(wire["reasoning"]["effort"], "high");
+    // The next request sees the changed pin, so a successful config POST alone isn't enough.
+    refused(&proxy, &body, "strict", "reasoning.effort").await;
+    assert_eq!(mock.seen().len(), 1);
+}
+
+#[tokio::test]
 async fn grok_confirmed_no_argument_call_survives_both_conversions() {
     let mock = MockUpstream::spawn().await;
     let proxy = Proxy::spawn_config(CompatFlavor::Grok.config(&mock)).await;
@@ -372,13 +593,13 @@ async fn grok_confirmed_no_argument_call_survives_both_conversions() {
 async fn grok_capped_tool_keeps_partial_text_and_usage_without_a_runnable_call() {
     let mock = MockUpstream::spawn().await;
     let proxy = Proxy::spawn_config(CompatFlavor::Grok.config(&mock)).await;
-    let sse = [
+    let sse = sse_frames(&[
         json!({"type":"response.created","response":{"id":"r"}}),
         json!({"type":"response.output_text.delta","item_id":"m","delta":"partial"}),
         json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"f","name":"lookup","call_id":"c","arguments":""}}),
         json!({"type":"response.function_call_arguments.delta","item_id":"f","delta":r#"{"x":1}"#}),
         json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":100,"output_tokens":20}}}),
-    ].iter().map(|e| format!("data: {e}\n\n")).collect::<String>();
+    ]);
     for stream in [false, true] {
         let mut body = request();
         body["stream"] = json!(stream);
@@ -420,6 +641,9 @@ async fn grok_reports_real_losses_and_rejects_before_refresh() {
     let omissions = "reasoning_history,service_tier,text.verbosity,tools.web_search";
     let warnings = format!("reasoning.effort,{omissions}");
     refused(&proxy, &body, "strict", &warnings).await;
+    let mut transcript_only = body.clone();
+    transcript_only["tools"].as_array_mut().unwrap().pop();
+    refused(&proxy, &transcript_only, "strict", &warnings).await;
     for (field, value) in [("strict", json!("true")), ("name", json!(""))] {
         let mut bad = request();
         bad["text"]["format"][field] = value;
@@ -506,6 +730,23 @@ async fn openrouter_to_grok_retry_rebuilds_body_and_report_for_the_lease() {
     let retried: Value = serde_json::from_slice(&mock.seen()[2].body).unwrap();
     assert_eq!(retried["text"], body["text"]);
     assert_eq!(retried["instructions"], "base");
+
+    // The first attempt still loses the schema and operator position. The retry loses nothing.
+    let mut cfg = CompatFlavor::Grok.config(&mock);
+    cfg.openrouter.upstream = mock.base_url();
+    cfg.accounts.push(openrouter_account("a", "or-test"));
+    let proxy = Proxy::spawn_config(cfg).await;
+    mock.push(ScriptedResponse::RateLimited {
+        retry_after: Some(180),
+    });
+    mock.push(ScriptedResponse::sse_plain(COMPAT_RESPONSES_SSE, 9));
+    let response = post(&proxy, &request(), "compat").await;
+    assert_eq!(response.status(), 200);
+    assert!(!response.headers().contains_key(OMIT));
+    assert!(!response.headers().contains_key(WARN));
+    assert_eq!(mock.seen()[3].path, "/v1/messages");
+    let retried: Value = serde_json::from_slice(&mock.seen()[4].body).unwrap();
+    assert_eq!(retried["text"], request()["text"]);
 }
 
 #[cfg(unix)]

@@ -48,13 +48,38 @@ use crate::tui::Endpoint;
 
 pub(crate) use super::responses::Capture;
 
-/// Messages counters are cumulative and sparse. A missing field is not a reset.
-pub(crate) fn update_message_usage(tokens: &mut crate::tui::TokenCounts, usage: &Value) {
-    let count = |field: &str| usage.get(field).and_then(Value::as_u64);
-    tokens.input = count("input_tokens").unwrap_or(tokens.input);
-    tokens.output = count("output_tokens").unwrap_or(tokens.output);
-    tokens.cache_read = count("cache_read_input_tokens").or(tokens.cache_read);
-    tokens.cache_creation = count("cache_creation_input_tokens").or(tokens.cache_creation);
+/// Cumulative Messages counters shared by both return adapters. A partial
+/// observation cannot establish a prompt total, even with measured cache use.
+#[derive(Default, Debug)]
+pub(crate) struct MessageUsage {
+    input: Option<u64>,
+    pub output: Option<u64>,
+    pub read: Option<u64>,
+    pub write: Option<u64>,
+}
+
+impl MessageUsage {
+    pub fn update(&mut self, usage: &Value) {
+        for (field, target) in [
+            ("input_tokens", &mut self.input),
+            ("output_tokens", &mut self.output),
+            ("cache_read_input_tokens", &mut self.read),
+            ("cache_creation_input_tokens", &mut self.write),
+        ] {
+            if let Some(count) = usage[field].as_u64() {
+                *target = Some(count);
+            }
+        }
+    }
+
+    pub fn prompt(&self) -> Option<u64> {
+        Some(crate::pricing::prompt_tokens(&crate::tui::TokenCounts {
+            input: self.input?,
+            cache_read: self.read,
+            cache_creation: self.write,
+            ..Default::default()
+        }))
+    }
 }
 
 /// The client protocol a request path speaks. Recorded on every activity row
@@ -302,8 +327,8 @@ mod sibling_calls {
     use serde_json::json;
     use tokio_stream::StreamExt;
 
-    // Each Messages event gets its own body chunk, so a premature release
-    // cannot hide behind a terminal event in the same read.
+    // Check the complete public wire here. Per-event release timing belongs
+    // to the two converter tests, independently of HTTP chunk boundaries.
     async fn turn(responses: bool, stream: bool, end: &str) -> (StatusCode, Vec<Vec<Value>>) {
         let mut events = vec![
             json!({"type":"message_start","message":{"id":"msg","usage":{"input_tokens":7}}}),
@@ -522,7 +547,6 @@ mod sibling_calls {
                         .unwrap();
                     assert_eq!(args["item_id"], items[1]["id"]);
                     assert_eq!(args["output_index"], 1);
-                    assert_eq!(last.contains(args), end != "clean");
                 }
             }
         }
@@ -554,12 +578,6 @@ mod sibling_calls {
                 assert_eq!(parts[2]["functionCall"]["id"], "c");
                 assert_eq!(parts[3]["functionCall"]["id"], "d");
                 assert_eq!(parts[4]["text"], "tail");
-                if stream {
-                    assert_eq!(
-                        json!(last).to_string().contains("functionCall"),
-                        end != "clean"
-                    );
-                }
             }
         }
     }

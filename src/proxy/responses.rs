@@ -380,7 +380,7 @@ pub(crate) fn translate(v: &Value, served: BackendGroup) -> Result<Translated, S
             _ => return Err("unsupported input item type for this model".into()),
         }
     }
-    if messages.is_empty() {
+    if messages.iter().all(|m| m["role"] == "developer") {
         return Err("input must contain a user conversation".into());
     }
     let mut tools = Vec::new();
@@ -490,7 +490,10 @@ pub(crate) fn translate(v: &Value, served: BackendGroup) -> Result<Translated, S
         if sdk {
             return Err("Claude Agent SDK cannot enforce parallel_tool_calls:false".into());
         }
-        if result["tools"].as_array().is_some_and(|t| !t.is_empty()) {
+        // OpenRouter sends this as Messages, whose `none` accepts no other fields.
+        let messages_none =
+            served == BackendGroup::OpenRouter && result["tool_choice"]["type"] == "none";
+        if !messages_none && result["tools"].as_array().is_some_and(|t| !t.is_empty()) {
             if result["tool_choice"].is_null() {
                 result["tool_choice"] = json!({"type":"auto"});
             }
@@ -541,6 +544,15 @@ pub fn metadata_request(v: &Value) -> Bytes {
     Bytes::from(json!({"model":v["model"],"stream":true,"_llmux_native_responses":true,"service_tier":v["service_tier"],"system":v["instructions"],"output_config":{"effort":v.pointer("/reasoning/effort")},"metadata":v["metadata"],"messages":[{"role":"user","content":text}]}).to_string())
 }
 
+// Only direct Messages streams carry real incremental arguments. A synthetic
+// Messages leg can contain a private truncation marker, never client progress.
+#[derive(PartialEq)]
+enum ArgumentDelivery {
+    Buffered,
+    Ready,
+    Streaming(usize),
+}
+
 struct Converter {
     id: String,
     model: Value,
@@ -548,6 +560,7 @@ struct Converter {
     blocks: BTreeMap<u64, usize>,
     output: Vec<Value>,
     published: usize,
+    arguments: ArgumentDelivery,
     /// A late Grok phase can delay an item snapshot, not subsequent deltas.
     closed: usize,
     custom: HashSet<String>,
@@ -555,12 +568,12 @@ struct Converter {
     terminal: Option<Value>,
     created_at: u64,
     tool_search: bool,
-    tokens: crate::tui::TokenCounts,
+    tokens: crate::proxy::ingress::MessageUsage,
     done: bool,
     incomplete: bool,
 }
 impl Converter {
-    fn new(request: &Value) -> Self {
+    fn new(request: &Value, served: Option<BackendGroup>) -> Self {
         let definitions = tool_definitions(request);
         Self {
             names: definitions
@@ -586,15 +599,22 @@ impl Converter {
             blocks: BTreeMap::new(),
             output: Vec::new(),
             published: 0,
+            arguments: if request["stream"] == true
+                && matches!(
+                    served,
+                    Some(BackendGroup::Claude | BackendGroup::OpenRouter)
+                ) {
+                ArgumentDelivery::Ready
+            } else {
+                ArgumentDelivery::Buffered
+            },
             closed: 0,
             custom: definitions
                 .iter()
                 .filter(|t| t["type"] == "custom")
                 .filter_map(|t| t["name"].as_str().map(str::to_string))
                 .collect(),
-            tool_search: request["tools"]
-                .as_array()
-                .is_some_and(|t| t.iter().any(|t| t["type"] == "tool_search")),
+            tool_search: definitions.iter().any(|t| t["type"] == "tool_search"),
             tokens: Default::default(),
             done: false,
             incomplete: false,
@@ -612,19 +632,26 @@ impl Converter {
         for item in &mut output {
             self.restore_name(item);
         }
-        let mut details = json!({"cached_tokens": self.tokens.cache_read.unwrap_or(0)});
-        if let Some(writes) = self.tokens.cache_creation {
-            details["cache_write_tokens"] = json!(writes);
-        }
+        // Responses clients require all three totals when usage is non-null.
+        // Keep partial charges in the accounting record, not a fabricated total.
+        let usage = self
+            .tokens
+            .prompt()
+            .zip(self.tokens.output)
+            .map(|(prompt, output)| {
+                let mut details = json!({"cached_tokens": self.tokens.read.unwrap_or(0)});
+                if let Some(writes) = self.tokens.write {
+                    details["cache_write_tokens"] = json!(writes);
+                }
+                json!({
+                    "input_tokens":prompt, "input_tokens_details":details,
+                    "output_tokens":output, "total_tokens":prompt.saturating_add(output),
+                })
+            });
         json!({
             "id": self.id, "object":"response", "created_at": self.created_at,
             "model": self.model, "status": status, "output": output,
-            "usage": {
-                "input_tokens": crate::pricing::prompt_tokens(&self.tokens),
-                "input_tokens_details": details,
-                "output_tokens": self.tokens.output,
-                "total_tokens": self.tokens.total(),
-            },
+            "usage": usage,
             "error": null,
             "incomplete_details": self.incomplete.then(|| json!({"reason":"max_output_tokens"})),
         })
@@ -638,14 +665,28 @@ impl Converter {
         self.sequence += 1;
         out.extend_from_slice(format!("event: {kind}\ndata: {data}\n\n").as_bytes());
     }
-    // Only the published prefix owns public indices. An open tool blocks later
-    // items until validated. Keep one snapshot per block, not a second event log.
+    // Only the published prefix owns public indices. An ordinary call can
+    // stream under its own index, but no sibling can pass an unvalidated call.
     fn publish_ready(&mut self, out: &mut Vec<u8>) {
-        while let Some(item) = self.output.get(self.published) {
+        while !matches!(self.arguments, ArgumentDelivery::Streaming(_)) {
+            let Some(item) = self.output.get(self.published) else {
+                break;
+            };
             let index = self.published;
             let completed = item["status"] == "completed";
             if item["type"] == "function_call" && !completed {
-                break;
+                // Search and custom tools change type at stop. Their JSON
+                // wrappers must never be advertised as ordinary functions.
+                if self.arguments != ArgumentDelivery::Ready
+                    || item["status"] != "in_progress"
+                    || (self.tool_search && item["name"] == "tool_search")
+                    || item["name"]
+                        .as_str()
+                        .is_none_or(|n| self.custom.contains(n))
+                {
+                    break;
+                }
+                self.arguments = ArgumentDelivery::Streaming(index);
             }
             let mut start = item.clone();
             // Items waiting behind a tool can already contain deltas. Replay
@@ -701,7 +742,16 @@ impl Converter {
         }
         // An indexed text block may still be waiting for its phase. Finish
         // payloads immediately but keep item snapshots in public output order.
-        while self.closed < self.published && self.output[self.closed]["status"] == "completed" {
+        while self.closed < self.published {
+            let status = &self.output[self.closed]["status"];
+            if status != "completed" {
+                if !self.done {
+                    break;
+                }
+                // A cap can release completed siblings past an interrupted slot.
+                self.closed += 1;
+                continue;
+            }
             self.emit(
                 out,
                 "response.output_item.done",
@@ -712,6 +762,14 @@ impl Converter {
     }
 
     fn finish_pending(&mut self, out: &mut Vec<u8>, capped: bool) {
+        self.done = true;
+        if let ArgumentDelivery::Streaming(index) = self.arguments {
+            // Never renumber an announced item or emit either done event for
+            // it. Even parseable bytes without a block stop aren't a call.
+            self.output[index]["status"] = json!("incomplete");
+            self.output[index]["arguments"] = json!("");
+            self.arguments = ArgumentDelivery::Buffered;
+        }
         // Only the unpublished suffix can be compacted. On a failure keep its
         // text but no calls. A confirmed cap can release closed siblings too.
         let pending = self.output.split_off(self.published);
@@ -725,7 +783,6 @@ impl Converter {
             return;
         }
         self.finish_pending(out, false);
-        self.done = true;
         let mut response = self.response("failed");
         response["error"] = json!({"code":"server_error","message":message});
         self.terminal = Some(response.clone());
@@ -738,7 +795,7 @@ impl Converter {
         let index = v["index"].as_u64().unwrap_or(0);
         match v["type"].as_str().unwrap_or("") {
             "message_start" => {
-                super::ingress::update_message_usage(&mut self.tokens, &v["message"]["usage"]);
+                self.tokens.update(&v["message"]["usage"]);
                 self.emit(
                     out,
                     "response.created",
@@ -857,21 +914,23 @@ impl Converter {
                     }
                 }
                 item["status"] = json!("completed");
+                if self.arguments == ArgumentDelivery::Streaming(index) {
+                    self.arguments = ArgumentDelivery::Ready;
+                }
                 if index < self.published {
                     self.close_item(out, index);
-                } else {
-                    self.publish_ready(out);
                 }
+                self.publish_ready(out);
             }
             "message_delta" => {
-                super::ingress::update_message_usage(&mut self.tokens, &v["usage"]);
+                self.tokens.update(&v["usage"]);
                 if let Some(reason) = v["delta"]["stop_reason"].as_str() {
                     self.incomplete = reason == "max_tokens";
                 }
             }
             "message_stop" => {
-                if self.published < self.output.len() && !self.incomplete {
-                    self.fail(out, "malformed tool arguments in completed response");
+                if self.closed < self.output.len() && !self.incomplete {
+                    self.fail(out, "unfinished content block in completed response");
                     return;
                 }
                 self.finish_pending(out, self.incomplete);
@@ -888,7 +947,6 @@ impl Converter {
                 let response = self.response(status);
                 self.terminal = Some(response.clone());
                 self.emit(out, kind, json!({"response":response}));
-                self.done = true;
             }
             "error" => self.fail(
                 out,
@@ -990,6 +1048,7 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
     headers.remove(header::CONTENT_LENGTH);
     headers.remove("x-llmux-native-responses");
     let streaming = request["stream"].as_bool().unwrap_or(false);
+    let served = response.extensions_mut().remove::<BackendGroup>();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let mut stream = response.into_body().into_data_stream();
     let mut capture_headers = headers.clone();
@@ -1006,7 +1065,7 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
         let mut upstream_capture = super::sse::RawCapture::new(capture_limit);
         let mut output_capture = super::sse::RawCapture::new(capture_limit);
         let mut buffer = EventBuffer::default();
-        let mut converter = Converter::new(&request);
+        let mut converter = Converter::new(&request, served);
         let mut terminal = None;
         let mut native_items = BTreeMap::<u64, Value>::new();
         loop {
@@ -1220,6 +1279,13 @@ mod tests {
         for events in [
             vec![json!({"type":"error","error":{"message":"failed"}})],
             vec![
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"open"}}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call","name":"read"}}),
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+                json!({"type":"content_block_stop","index":1}),
+                json!({"type":"message_stop"}),
+            ],
+            vec![
                 json!({"type":"message_start","message":{"usage":{"input_tokens":1}}}),
                 json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c1","name":"f"}}),
                 json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{"}}),
@@ -1244,8 +1310,81 @@ mod tests {
         }
     }
     #[test]
+    fn held_calls_wait_for_the_cap_stop_not_just_the_reason() {
+        for terminal in ["message_stop", "error"] {
+            let mut c = Converter::new(
+                &json!({"model":"m", "stream":true}),
+                Some(BackendGroup::OpenRouter),
+            );
+            let mut out = Vec::new();
+            for (index, id, args) in [(0, "cut", "{"), (1, "a", "{}"), (2, "b", "{}")] {
+                for frame in [
+                    json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","name":"f","id":id}}),
+                    json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":args}}),
+                    json!({"type":"content_block_stop","index":index}),
+                ] {
+                    c.event(&frame, &mut out);
+                    assert_eq!(c.published, 1);
+                    assert_eq!(c.closed, 0);
+                }
+            }
+            c.event(
+                &json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"}}),
+                &mut out,
+            );
+            let early = String::from_utf8(out).unwrap();
+            assert!(!early.contains("arguments.done") && !early.contains("output_item.done"));
+            assert_eq!(c.published, 1);
+            let mut last = Vec::new();
+            c.event(
+                &json!({"type":terminal,"error":{"message":"failure"}}),
+                &mut last,
+            );
+            let done: Vec<Value> = std::str::from_utf8(&last)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|e| e["type"] == "response.output_item.done")
+                .map(|e| e["item"]["call_id"].clone())
+                .collect();
+            if terminal == "message_stop" {
+                assert_eq!(done, ["a", "b"]);
+            } else {
+                assert!(done.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_messages_usage_is_not_a_complete_responses_quote() {
+        for usage in [
+            json!({}),
+            json!({"cache_read_input_tokens":5,"cache_creation_input_tokens":2}),
+            json!({"input_tokens":0}),
+            json!({"output_tokens":7}),
+        ] {
+            let mut c = Converter::new(&json!({"model":"m"}), None);
+            let mut out = Vec::new();
+            c.event(
+                &json!({"type":"message_start","message":{"usage":usage}}),
+                &mut out,
+            );
+            c.event(&json!({"type":"message_stop"}), &mut out);
+            assert!(c.terminal.unwrap()["usage"].is_null(), "{usage}");
+        }
+        let mut c = Converter::new(&json!({"model":"m"}), None);
+        let mut out = Vec::new();
+        for u in [json!({"input_tokens":0}), json!({"output_tokens":0})] {
+            c.event(&json!({"type":"message_delta","usage":u}), &mut out);
+        }
+        c.event(&json!({"type":"message_stop"}), &mut out);
+        assert_eq!(c.terminal.unwrap()["usage"]["total_tokens"], 0);
+    }
+
+    #[test]
     fn sparse_usage_updates_keep_cache_buckets_and_explicit_zeroes() {
-        let mut c = Converter::new(&json!({"model":"opus"}));
+        let mut c = Converter::new(&json!({"model":"opus"}), None);
         let mut out = Vec::new();
         c.event(
             &json!({"type":"message_start","message":{"usage":{
@@ -1280,7 +1419,7 @@ mod tests {
         let request = json!({"model":"opus","input":[{"type":"additional_tools","tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec"}]}]},{"role":"user","content":"hi"}]});
         let messages = messages_request(&request).unwrap();
         assert_eq!(messages["tools"][0]["name"], "functions__exec");
-        let mut c = Converter::new(&request);
+        let mut c = Converter::new(&request, None);
         let mut out = Vec::new();
         for e in [
             json!({"type":"message_start","message":{"usage":{"input_tokens":1}}}),

@@ -38,6 +38,13 @@ structured output, tool replay and refusal/omission rules. In particular, Claude
 SDK requests preserve `[1m]`, execute caller tools in the Codex client and reject
 unsupported sampling/forced-tool controls. Native Codex Responses retains reasoning
 continuity; the Messages translation losses below do not apply universally.
+On the Responses ingress, a translated request needs conversation content, not
+only operator instructions. For OpenRouter, `tool_choice: none` needs no parallel
+flag. Ordinary function arguments from OpenRouter and the Claude SDK stream before
+block stop. Only a validated stop can complete a tool. The interrupted slot of an
+already announced function stays incomplete, never done. The client tests use
+`translated_controls` with a paused upstream (2026-12-16).
+
 For Responses on Grok, operator items stay in place. A missing phase can delay
 ordered item completions, not later text deltas or validated tool arguments.
 A phase supplied later appears on its own completed item. Known assistant phases,
@@ -380,12 +387,18 @@ properties into required ones. A malformed control gets a local 400; each gatewa
 still decides which JSON Schema features it accepts. A client-side `StructuredOutput`
 tool stays a tool. It does not turn every response into a schema-constrained answer.
 
-The stream translator ignores empty heartbeat frames. It accepts arguments and
-text in deltas or final snapshots. A confirmed empty argument string becomes an
-explicit `{}` in Messages; an empty announcement alone is not confirmation.
-A matching snapshot contributes just the missing suffix. If a final message
-omits its ID, llmux looks for one compatible text item rather than repeating
-streamed text. Repeated tool announcements do not append arguments twice.
+The stream translator ignores empty frames and non-JSON heartbeats named
+`ping` or `heartbeat` in the SSE header. Malformed Responses data still fails
+an active turn. Arguments and text can arrive in deltas or final snapshots.
+A confirmed empty argument string becomes an explicit `{}` in Messages;
+an empty announcement alone is not confirmation.
+A matching snapshot contributes just the missing suffix. An item close without
+content stops deltas but can still receive its first complete snapshot. If the
+gateway supplies a message ID and index separately, llmux waits for a link or
+a single matching text snapshot. Two explicitly different IDs stay separate,
+even for identical text. Unresolved message fragments are limited to 4,096
+queued writes per turn. Reasoning events do not displace unaddressed text.
+Repeated tool announcements do not append arguments twice.
 
 **Which call owns the input?** Item IDs, explicit output indexes and `call_id`
 must agree. If argument deltas or a snapshot arrive under a missing ID or
@@ -402,15 +415,23 @@ A terminal-only call needs its own call ID and name.
 
 If a compact batch omits a same-name parallel call and both indexed calls
 still lack input, a call ID alone is not enough to introduce arguments: the
-snapshot needs an item ID or explicit index. Missing links, ambiguous matches
-and conflicting or duplicate IDs fail the turn (SSE `error` or HTTP 502)
-before any calls recovered from that batch are released. A later usage record
-still counts once. See the local `ownership_*` converter tests (2026-12-16).
+snapshot needs an item ID or explicit index. A call that closes before its
+input arrives no longer accepts deltas, but can still receive a final snapshot.
+On an output cap, llmux can discard unlinked fragments that could belong only
+to unfinished calls. They cannot confirm a call. Other missing links, ambiguous
+matches and conflicting or duplicate IDs fail the turn (SSE `error` or HTTP 502)
+before calls recovered from that batch are released. A later usage record
+still counts once. See the local `ownership_*`, `sparse_text_*` and `sparse_tool_*`
+converter tests (2026-12-16).
 
 **Claude Code runs its own tools.** For `claude-cli/` Messages requests,
 including routed coding helpers, llmux waits to announce a tool until the
 arguments are valid and the provider confirms the item or completes the turn.
 An explicit `status: completed` can release the call before the turn ends.
+If a later event links queued arguments to that call, llmux validates the
+linking event before releasing the call. A repeat can omit the status, but
+any explicit status other than `completed`, including `null`, fails the turn
+before buffered calls are released. This cannot retract an earlier delivery.
 A cap does not confirm a statusless call, even with complete JSON. Partial
 text, reported usage and confirmed sibling calls survive. A failed status or
 non-null error takes precedence over the cap reason: llmux retains usage but
@@ -434,7 +455,11 @@ failed turns, eviction and restarts leave the reference unresolved. Native
 Messages requests strip the extension. Repeated announcements of the same
 text prefix do not duplicate it; a changed prefix fails the turn.
 
-Local converter tests (2026-12-16): `segments_unscoped_client_streams_text_and_confirmed_tool_before_terminal`,
+Local converter tests (2026-12-16): `buffered_completed_call_*`,
+`confirmed_tool_closes_on_the_validated_argument_bridge_before_text`,
+`completion_named_heartbeats_keep_the_turn_open_for_tools`,
+`completion_malformed_data_is_not_a_named_heartbeat`,
+`segments_unscoped_client_streams_text_and_confirmed_tool_before_terminal`,
 `segments_split_text_replays_only_validated_wire_fragments_on_the_next_request`
 and `segments_repeated_text_announcement_validates_each_original_prefix`.
 

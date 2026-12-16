@@ -6629,7 +6629,6 @@ async fn responses_native_null_cap_is_unset_in_both_modes() {
     let mock = MockUpstream::spawn().await;
     let proxy =
         Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
-    let client = reqwest::Client::new();
     for (cap, status) in [
         (serde_json::json!(0), 400),
         (serde_json::json!("1"), 400),
@@ -6640,14 +6639,8 @@ async fn responses_native_null_cap_is_unset_in_both_modes() {
             if status == 200 {
                 mock.push(ScriptedResponse::sse_codex(CODEX_RESPONSES_SSE, 7, &[]));
             }
-            let response = client
-                .post(proxy.url("/v1/responses"))
-                .bearer_auth(E2E_ADMIN_KEY)
-                .header("x-llmux-compatibility", mode)
-                .json(&serde_json::json!({"model":"sol","input":"hi","max_output_tokens":cap}))
-                .send()
-                .await
-                .unwrap();
+            let body = serde_json::json!({"model":"sol","input":"hi","max_output_tokens":cap});
+            let response = translated_controls::post(&proxy, &body, mode).await;
             assert_eq!(response.status(), status, "{mode}, cap={cap}");
             assert!(!response.headers().contains_key("x-llmux-omitted-fields"));
             assert!(!response

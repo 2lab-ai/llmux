@@ -1823,6 +1823,11 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         } else {
             None
         };
+        // Carry the actual lease across the return boundary, never a header
+        // or a guess based on the requested model (which may have retried).
+        if let Some(served) = ctx.served_by {
+            response.extensions_mut().insert(served);
+        }
         ingress::adapt(response, native, capture).await
     } else {
         response
