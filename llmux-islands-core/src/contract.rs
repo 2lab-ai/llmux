@@ -203,6 +203,10 @@ pub struct KeyOption {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountTile {
     pub id: String,
+    /// Opaque edit version from the same row as this tile. The shell keeps
+    /// the value it displayed through confirmation, even across a refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     pub display_name: String,
     pub provider: Provider,
     /// Only the public plan label and seat classification reach the UI.

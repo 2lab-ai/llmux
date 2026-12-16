@@ -33,7 +33,7 @@ async function fakeHelper() {
   if (mode === 'leak') url.searchParams.set('code_verifier','PRIVATE');
   if (mode === 'echo') url.searchParams.set('client_id','PRIVATE-admin');
   if (mode === 'early') return send({account:'unexpected'});
-  let ready = false;
+  let ready = false, exchanging = false;
   if (provider === 'grok') {
     send({verification_uri:'https://accounts.x.ai/device',user_code:'ABCD-1234'});
     if (mode === 'denied') return send({error:'PRIVATE upstream body'});
@@ -42,7 +42,15 @@ async function fakeHelper() {
   } else send({authorize_url:url.href});
   for await (const line of createInterface({input:process.stdin})) {
     if (!ready) {
-      if (!line.startsWith('http://localhost:')) return send({error:'bad_callback'});
+      if (provider === 'openrouter' && !exchanging) {
+        exchanging = true;
+        send({authorize_exchange:true});
+        continue;
+      }
+      if (exchanging) {
+        if (line !== 'exchange') process.exit(1);
+        writeFileSync(path + '.exchanged',provider);
+      } else if (!line.startsWith('http://localhost:')) return send({error:'bad_callback'});
       ready = true;
       send({ready:true});
       continue;

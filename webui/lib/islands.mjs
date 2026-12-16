@@ -13,9 +13,11 @@ export async function islands(req, url, {origin, daemon, readBody}, send) {
   const name = url.pathname.slice('/llmux/'.length);
   if (!(req.method === 'GET' ? reads : req.method === 'POST' ? writes : new Set()).has(name)) return error(403);
   const headers = req.headers;
+  const authority = headers['x-forwarded-host'] || headers.host;
+  const forwarded = 'https://' + authority;
   if (!origin?.startsWith('https://') || !loopback.has(req.socket.remoteAddress) ||
       headers['x-forwarded-proto'] !== 'https' ||
-      'https://' + (headers['x-forwarded-host'] || headers.host) !== origin ||
+      (forwarded !== origin && !(authority?.endsWith(':443') && forwarded.slice(0,-4) === origin && !/:\d+$/.test(origin))) ||
       !/^http:\/\/(?:127\.0\.0\.1|\[::1\]):\d{1,5}\/?$/.test(daemon) ||
       headers.origin || headers.authorization || headers.cookie || headers['sec-fetch-site']) return error(403);
   const key = headers['x-api-key'];
@@ -35,7 +37,7 @@ export async function islands(req, url, {origin, daemon, readBody}, send) {
     });
     if (!response.ok) {
       await response.body?.cancel();
-      return error([400,401,403,404,409,410,422,426,429,503].includes(response.status) ? response.status : 502);
+      return error([400,401,403,404,409,410,412,422,426,429,503].includes(response.status) ? response.status : 502);
     }
     if (response.headers.get('x-llmux-islands') !== 'subscriptions-v1') {
       await response.body?.cancel();

@@ -38,8 +38,16 @@ pub fn trusted(provider: Provider, cfg: &Config) -> bool {
     }
 }
 
-pub fn trusted_type(kind: &str, cfg: &Config) -> bool {
-    Provider::parse(kind).is_some_and(|p| trusted(p, cfg))
+/// Verify the active daemon and saved settings independently. A Gemini
+/// refresh token is bound to the OAuth client used at authorization.
+pub fn compatible(provider: Provider, active: &Config, saved: &Config) -> bool {
+    if !trusted(provider, active) || !trusted(provider, saved) {
+        return false;
+    }
+    if provider != Provider::Gemini {
+        return true;
+    }
+    matches!((active.gemini.oauth_client(),saved.gemini.oauth_client()),(Ok(a),Ok(b)) if a.id==b.id)
 }
 
 /// Challenge material stays with the issuer. Only the public URL leaves it.
@@ -52,14 +60,7 @@ pub struct Challenge {
 }
 
 impl Challenge {
-    pub fn start(provider: Provider, cfg: &Config) -> Result<Self, RemoteError> {
-        Self::start_at(provider, cfg, None)
-    }
-    pub fn start_at(
-        provider: Provider,
-        cfg: &Config,
-        port: Option<u16>,
-    ) -> Result<Self, RemoteError> {
+    pub fn start(provider: Provider, cfg: &Config, port: Option<u16>) -> Result<Self, RemoteError> {
         match (provider, port) {
             (_, None) | (Provider::Claude, Some(49152..=65535)) => {}
             (Provider::Codex, Some(n)) if codex::CODEX_CALLBACK_PORTS.contains(&n) => {}
@@ -206,7 +207,7 @@ mod tests {
         cfg.gemini.client_id = Some("test-client-id".into());
         cfg.gemini.client_secret = Some("private-test-client-secret".into());
         for provider in [Provider::Claude, Provider::Codex, Provider::Gemini] {
-            let c = Challenge::start(provider, &cfg).unwrap();
+            let c = Challenge::start(provider, &cfg, None).unwrap();
             let url = reqwest::Url::parse(&c.url).unwrap();
             let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
             assert_eq!(params["code_challenge"], c.pkce.challenge);
@@ -221,5 +222,63 @@ mod tests {
                 RemoteError::BadCallback
             );
         }
+    }
+
+    #[test]
+    fn gemini_client_must_be_the_same_at_commit() {
+        let mut prior = Config::default();
+        prior.gemini.client_id = Some("client-a".into());
+        prior.gemini.client_secret = Some("secret-a".into());
+        let mut next = prior.clone();
+        assert!(compatible(Provider::Gemini, &prior, &next));
+        next.gemini.client_id = Some("client-b".into());
+        // An environment override applies to both configurations.
+        let overridden =
+            std::env::var("LLMUX_GEMINI_CLIENT_ID").is_ok_and(|s| !s.trim().is_empty());
+        assert_eq!(compatible(Provider::Gemini, &prior, &next), overridden);
+        assert!(compatible(Provider::Claude, &prior, &next));
+    }
+
+    #[tokio::test]
+    async fn remote_gemini_exchange_posts_the_original_redirect_and_pkce_verifier() {
+        use axum::{routing::post, Router};
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        use sha2::{Digest, Sha256};
+        use std::collections::HashMap;
+        let (send, mut received) = tokio::sync::mpsc::channel(1);
+        let app = Router::new().route(
+            "/token",
+            post(move |body: String| async move {
+                send.send(body).await.unwrap();
+                http::StatusCode::BAD_REQUEST
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = Config::default();
+        cfg.gemini.client_id = Some("test-client-id".into());
+        cfg.gemini.client_secret = Some("test-secret".into());
+        cfg.gemini.token_url = format!("http://{}/token", listener.local_addr().unwrap());
+        let worker = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let challenge = Challenge::start(Provider::Gemini, &cfg, None).unwrap();
+        let authorization = reqwest::Url::parse(&challenge.url).unwrap();
+        let params: HashMap<_, _> = authorization.query_pairs().collect();
+        let callback = format!(
+            "{}?code=synthetic&state={}",
+            params["redirect_uri"], params["state"]
+        );
+        let client = Client::builder().no_proxy().build().unwrap();
+        assert!(matches!(
+            challenge.finish(&client, &cfg, &callback).await,
+            Err(RemoteError::Provider)
+        ));
+        let mut form = reqwest::Url::parse("http://localhost").unwrap();
+        form.set_query(Some(&received.try_recv().unwrap()));
+        let sent: HashMap<_, _> = form.query_pairs().collect();
+        assert_eq!(sent["redirect_uri"], params["redirect_uri"]);
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(Sha256::digest(sent["code_verifier"].as_bytes())),
+            params["code_challenge"]
+        );
+        worker.abort();
     }
 }

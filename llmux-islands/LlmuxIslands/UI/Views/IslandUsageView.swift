@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 /// The `.usage` content of the floating island: the lifted agent-island tile
 /// grid fed from llmux, plus add (Claude / Codex subscription, API key) and
@@ -154,11 +155,11 @@ struct IslandUsageView: View {
                     tiles: model.tiles,
                     columns: columns,
                     now: now,
-                    onRemove: { name in Task { await model.remove(name) } },
-                    onSetPaused: { name, paused in Task { await model.setPaused(name, paused: paused) } },
+                    onRemove: { selected in Task { await model.remove(selected) } },
+                    onSetPaused: { selected, paused in Task { await model.setPaused(selected, paused: paused) } },
                     poolKeys: model.poolKeys,
-                    onAssignPool: { name, pool, untilReset in
-                        Task { await model.assignPool(name, pool: pool, untilReset: untilReset) }
+                    onAssignPool: { selected, pool, untilReset in
+                        Task { await model.assignPool(selected, pool: pool, untilReset: untilReset) }
                     }
                 )
                 .padding(.bottom, 4)

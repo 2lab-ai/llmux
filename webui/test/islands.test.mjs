@@ -49,6 +49,8 @@ test('Islands presents its own key only, with a fixed namespace and no browser c
     assert.ok([403,404,405].includes((await request(action,{},{})).status));
   }
   assert.equal(seen.length,1);
+  assert.equal((await request('dashboard',{'x-forwarded-host':'dashboard.example.test:443'})).status,200);
+  assert.equal((await request('dashboard',{'x-forwarded-host':'dashboard.example.test:444'})).status,403);
   typed=false;
   const miss=await request('dashboard');
   assert.equal(miss.status,502);

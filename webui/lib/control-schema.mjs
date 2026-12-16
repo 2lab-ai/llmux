@@ -17,6 +17,7 @@ const messages = {
   login_expired: '로그인 요청이 만료되었습니다. 다시 시작하세요.',
   refused: '데몬이 요청을 거부했습니다.',
   unknown_account: '계정을 찾을 수 없습니다.',
+  provider_changed: '인증 중 공급자 설정이 변경되었습니다. 서버에 설정을 적용한 후 다시 로그인하세요.',
   upgrade_required: '데몬을 업데이트한 뒤 구독과 풀을 변경할 수 있습니다.',
   unsupported: '이 구독에서 지원하지 않는 작업입니다.',
   busy: '진행 중인 작업이 있습니다.',

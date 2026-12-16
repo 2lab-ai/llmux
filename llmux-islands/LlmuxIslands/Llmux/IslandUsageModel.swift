@@ -117,7 +117,7 @@ final class IslandUsageModel: ObservableObject {
     /// accepted their request id. The old-status adapter uses this as a base so
     /// analytics absent from `/status` remain last-good rather than vanishing.
     private var lastAcceptedDashboardJSON: Data?
-    private var accountRevisions: [String: String] = [:]
+    private var connectionGeneration = UUID()
     private var lastDashboardReceivedAtMs: UInt64 = 0
     /// `false` means a status-only daemon omitted `email_anonymous`; its
     /// canonical Rust state carries the injected local preference, but no
@@ -228,8 +228,11 @@ final class IslandUsageModel: ObservableObject {
         current = state.usage.currentByGroup["claude"] ?? state.usage.currentByGroup.values.first
         poolKeys = state.usage.keys
         tiles = state.usage.accounts.enumerated().map { index, account in
-            let tile = account.usageTile
-            return DemoMode.isActive ? Self.demoMasked(tile, index: index, preservingActionID: true) : tile
+            var tile = account.usageTile
+            if DemoMode.isActive { tile = Self.demoMasked(tile, index: index, preservingActionID: true) }
+            tile.revision = account.revision
+            tile.connection = connectionGeneration
+            return tile
         }
         claudeInFlight = DemoMode.forcedInFlight?.claude ?? Int(state.usage.providerInFlight["claude"] ?? 0)
         codexInFlight = DemoMode.forcedInFlight?.codex ?? Int(state.usage.providerInFlight["codex"] ?? 0)
@@ -275,7 +278,7 @@ final class IslandUsageModel: ObservableObject {
         sharedCore = nil
         sharedCoreConfigurationKey = nil
         lastAcceptedDashboardJSON = nil
-        accountRevisions = [:]
+        connectionGeneration = UUID()
         lastDashboardReceivedAtMs = 0
         serverOwnsEmailSetting = nil
         serverEmailAnonymous = nil
@@ -434,7 +437,6 @@ final class IslandUsageModel: ObservableObject {
             }
             subscriptionsOnly = normalized.subscriptionsOnly
             lastAcceptedDashboardJSON = normalized.dashboardJSON
-            accountRevisions = normalized.revisions
             serverOwnsEmailSetting = normalized.serverOwnsEmailSetting
             apply(completed.state)
             updateGlance(from: completed.state)
@@ -476,7 +478,6 @@ final class IslandUsageModel: ObservableObject {
                   completed.state.connection.lastSuccessMs == receivedAtMs
             else { return }
             lastAcceptedDashboardJSON = normalized
-            accountRevisions = [:]
             serverOwnsEmailSetting = legacyServerOwnsEmail
             apply(completed.state)
             updateGlance(from: completed.state)
@@ -688,6 +689,7 @@ final class IslandUsageModel: ObservableObject {
     private enum ExecutorContext {
         case none
         case addAPIKey(String)
+        case account(AccountSelection)
         case connection(
             host: String,
             port: Int,
@@ -720,32 +722,32 @@ final class IslandUsageModel: ObservableObject {
         return result.outcome == "succeeded" || result.outcome == "no_change"
     }
 
-    func remove(_ accountHandle: String) async {
-        let display = tiles.first { $0.accountId == accountHandle }?.label
+    func remove(_ selected: AccountSelection) async {
+        let display = selected.label
         _ = await performOperation(
             prefix: "remove",
             request: [
                 "kind": "remove_account",
-                "account_id": accountHandle,
+                "account_id": selected.handle,
                 "confirmed": true,
             ],
-            targetDisplay: display
+            targetDisplay: display, context: .account(selected)
         )
     }
 
     /// Pause/resume one account (context menu). The daemon persists the flag
     /// (`paused_accounts`) and the scheduler skips the account until resumed;
     /// the sepia tile state follows on the next refresh.
-    func setPaused(_ accountHandle: String, paused: Bool) async {
-        let display = tiles.first { $0.accountId == accountHandle }?.label
+    func setPaused(_ selected: AccountSelection, paused: Bool) async {
+        let display = selected.label
         _ = await performOperation(
             prefix: paused ? "pause" : "resume",
             request: [
                 "kind": "pause_account",
-                "account_id": accountHandle,
+                "account_id": selected.handle,
                 "paused": paused,
             ],
-            targetDisplay: display
+            targetDisplay: display, context: .account(selected)
         )
     }
 
@@ -753,15 +755,15 @@ final class IslandUsageModel: ObservableObject {
     /// menu, `.prd/28`): `POST /llmux/pools/assign` through the shared core.
     /// `pool` is posted verbatim; `untilReset` ends the loan before the next
     /// weekly reset. A refusal's reason is kept in `poolNotice`.
-    func assignPool(_ accountHandle: String, pool: String, untilReset: Bool) async {
-        let display = tiles.first { $0.accountId == accountHandle }?.label
+    func assignPool(_ selected: AccountSelection, pool: String, untilReset: Bool) async {
+        let display = selected.label
         var request: [String: Any] = [
             "kind": "assign_pool",
-            "account_id": accountHandle,
+            "account_id": selected.handle,
             "pool": pool,
         ]
         if untilReset { request["until"] = "reset" }
-        let result = await performOperation(prefix: "pool", request: request, targetDisplay: display)
+        let result = await performOperation(prefix: "pool", request: request, targetDisplay: display, context: .account(selected))
         poolNotice = result.outcome == "failed" ? result.message : nil
     }
 
@@ -1012,10 +1014,10 @@ final class IslandUsageModel: ObservableObject {
         return result
     }
 
-    private func revision(for name: String) throws -> String? {
-        let value = accountRevisions[name]
-        if subscriptionsOnly && value == nil { throw LlmuxError.invalidResponse }
-        return value
+    private func revision(_ context: ExecutorContext) throws -> String? {
+        guard case let .account(selected) = context else { throw LlmuxError.invalidResponse }
+        let current = tiles.first { $0.accountId == selected.handle }?.selection
+        return try selected.checkedRevision(current: current, delegated: subscriptionsOnly)
     }
 
     private func executeOperationEffect(
@@ -1038,13 +1040,13 @@ final class IslandUsageModel: ObservableObject {
                 guard let rawAccountID = request.accountID, let paused = request.paused else {
                     throw LlmuxError.invalidResponse
                 }
-                try await client.setPaused(name: rawAccountID, paused: paused, revision: revision(for: rawAccountID))
+                try await client.setPaused(name: rawAccountID, paused: paused, revision: revision(context))
                 return .succeeded(paused ? "account paused" : "account resumed")
             case "assign_pool":
                 guard let rawAccountID = request.accountID, let pool = request.pool else {
                     throw LlmuxError.invalidResponse
                 }
-                try await client.assignPool(name: rawAccountID, pool: pool, until: request.until, revision: revision(for: rawAccountID))
+                try await client.assignPool(name: rawAccountID, pool: pool, until: request.until, revision: revision(context))
                 // Same sentences as the Rust executor (client.rs).
                 if pool == PoolMenu.global { return .succeeded("subscription returned to global") }
                 return .succeeded(request.until == nil
@@ -1054,7 +1056,7 @@ final class IslandUsageModel: ObservableObject {
                 guard let rawAccountID = request.accountID, request.confirmed == true else {
                     throw LlmuxError.invalidResponse
                 }
-                try await client.remove(name: rawAccountID, revision: revision(for: rawAccountID))
+                try await client.remove(name: rawAccountID, revision: revision(context))
                 return .succeeded("account removed")
             default:
                 throw LlmuxError.invalidResponse
@@ -1361,6 +1363,8 @@ final class IslandUsageModel: ObservableObject {
                 do {
                     _ = try await client.completeLogin(state: started.state, callback: callback)
                 } catch is URLError {
+                    return
+                } catch let error as LlmuxError where error.ambiguousLoginResult {
                     return
                 }
             } catch {

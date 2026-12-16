@@ -1,5 +1,5 @@
 import Foundation
-import Network
+import Darwin
 
 /// Only the public, per-attempt challenge reaches this Mac. The verifier
 /// and the token exchange live on the daemon. Never persist either URL.
@@ -80,7 +80,9 @@ struct RemoteAuthorization: Sendable {
 
     /// Check the exact enrolled route and the Host sent by the browser.
     /// Do not forward ancillary provider query fields (e.g. account hints).
-    func callback(_ header: String) -> String? {
+    enum BrowserReturn: Equatable { case authorized(String), declined }
+
+    func callback(_ header: String) -> BrowserReturn? {
         guard header.utf8.count <= 16384, header.hasSuffix("\r\n\r\n") else { return nil }
         let rows = header.components(separatedBy: "\r\n")
         let request = rows[0].components(separatedBy: " ")
@@ -93,6 +95,7 @@ struct RemoteAuthorization: Sendable {
         else { return nil }
         var code: String?
         var state: String?
+        var denied = false
         for part in query.components(separatedBy: "&") {
             let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard pair.count == 2, let key = pair[0].removingPercentEncoding,
@@ -106,12 +109,17 @@ struct RemoteAuthorization: Sendable {
             case "state":
                 guard state == nil, value == nonce else { return nil }
                 state = nonce
-            case "error", "access_token", "id_token", "refresh_token", "code_verifier": return nil
+            case "error":
+                guard !denied, value == "access_denied" else { return nil }
+                denied = true
+            case "access_token", "id_token", "refresh_token", "code_verifier": return nil
             default: continue
             }
         }
-        guard let code, let state else { return nil }
-        return redirect + "?code=" + code + "&state=" + state
+        guard let state else { return nil }
+        if denied { return code == nil ? .declined : nil }
+        guard let code else { return nil }
+        return .authorized(redirect + "?code=" + code + "&state=" + state)
     }
 }
 
@@ -120,90 +128,114 @@ struct RemoteAuthorization: Sendable {
 @MainActor
 final class RemoteCallbackReceiver {
     private var flow: RemoteAuthorization?
-    private let listener: NWListener
-    private var clients: [ObjectIdentifier: NWConnection] = [:]
-    private var ready: CheckedContinuation<UInt16, Error>?
+    private var listeners: [DispatchSourceRead] = []
+    private var clients: [Int32: (source: DispatchSourceRead, bytes: Data)] = [:]
     private var result: CheckedContinuation<String, Error>?
-    private(set) var port: UInt16 = 0
+    let port: UInt16
     private var closed = false
 
-    /// Reserve an available port on the viewing Mac before the daemon
-    /// constructs its PKCE challenge. Never scan a network interface.
+    /// Both localhost addresses must be exclusively reserved before the
+    /// daemon constructs its challenge. A different listener on either
+    /// address disqualifies the port, even if that listener allows sharing.
     static func reserve(provider: String) async throws -> RemoteCallbackReceiver {
         let ports: [UInt16]
         switch provider {
-        case "claude": ports = [0]
+        case "claude": ports = [0, 0, 0]
         case "codex": ports = [1455, 1457]
         case "gemini": ports = [51121]
         default: throw LlmuxError.invalidResponse
         }
         for candidate in ports {
             try Task.checkCancellation()
-            do {
-                let receiver = try RemoteCallbackReceiver(port: candidate)
-                let assigned = try await receiver.bind()
-                guard candidate == 0 ? assigned >= 49152 : assigned == candidate else {
-                    receiver.close()
-                    continue
-                }
-                receiver.port = assigned
-                return receiver
-            } catch is CancellationError { throw CancellationError() }
-            catch { continue }
+            if let receiver = try? RemoteCallbackReceiver(candidate) { return receiver }
         }
         throw LlmuxError.callbackUnavailable
     }
 
-    private init(port: UInt16) throws {
-        guard let requested = NWEndpoint.Port(rawValue: port) else { throw LlmuxError.invalidResponse }
-        let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: requested)
-        listener = try NWListener(using: parameters)
+    private init(_ candidate: UInt16) throws {
+        let (v4, assigned) = try Self.listen(on: candidate, family: AF_INET)
+        let v6: Int32
+        do {
+            guard candidate != 0 || assigned >= 49152 else { throw LlmuxError.callbackUnavailable }
+            (v6, _) = try Self.listen(on: assigned, family: AF_INET6)
+        } catch {
+            Darwin.close(v4)
+            throw error
+        }
+        port = assigned
+        for fd in [v4, v6] {
+            let source = Self.watch(fd) { [weak self] in self?.accept(fd) }
+            listeners.append(source)
+            source.resume()
+        }
     }
 
-    private func bind() async throws -> UInt16 {
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                ready = continuation
-                listener.stateUpdateHandler = { [weak self] state in
-                    DispatchQueue.main.async {
-                        guard let self, !self.closed else { return }
-                        switch state {
-                        case .ready:
-                            guard let port = self.listener.port else {
-                                self.finish(.failure(LlmuxError.callbackUnavailable))
-                                return
-                            }
-                            let pending = self.ready
-                            self.ready = nil
-                            pending?.resume(returning: port.rawValue)
-                        case .failed, .cancelled:
-                            self.finish(.failure(LlmuxError.callbackUnavailable))
-                        default: break
-                        }
-                    }
-                }
-                listener.newConnectionHandler = { [weak self] connection in
-                    DispatchQueue.main.async {
-                        guard let self, self.result != nil, self.clients.count < 8 else {
-                            connection.cancel()
-                            return
-                        }
-                        self.clients[ObjectIdentifier(connection)] = connection
-                        connection.start(queue: .main)
-                        self.read(connection, Data())
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-                            self?.close(connection)
-                        }
-                    }
-                }
-                listener.start(queue: .main)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                    if self?.ready != nil { self?.finish(.failure(LlmuxError.callbackUnavailable)) }
+    private static func listen(on port: UInt16, family: Int32) throws -> (Int32, UInt16) {
+        let fd = socket(family, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw LlmuxError.callbackUnavailable }
+        var acquired = false
+        defer { if !acquired { Darwin.close(fd) } }
+        var yes: Int32 = 1
+        let size = socklen_t(MemoryLayout<Int32>.size)
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1, fcntl(fd, F_SETFD, FD_CLOEXEC) != -1,
+              setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, size) == 0
+        else { throw LlmuxError.callbackUnavailable }
+        func bindAddress<T>(_ address: inout T) -> Bool {
+            var n = socklen_t(MemoryLayout<T>.size)
+            return withUnsafeMutablePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, n) == 0 && Darwin.listen(fd, 8) == 0 && getsockname(fd, $0, &n) == 0
                 }
             }
-        } onCancel: {
-            Task { @MainActor in self.close() }
+        }
+        if family == AF_INET {
+            var a = sockaddr_in()
+            a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            a.sin_family = sa_family_t(AF_INET)
+            a.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
+            a.sin_port = port.bigEndian
+            guard bindAddress(&a) else { throw LlmuxError.callbackUnavailable }
+            acquired = true
+            return (fd, UInt16(bigEndian: a.sin_port))
+        }
+        var a = sockaddr_in6()
+        a.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        a.sin6_family = sa_family_t(AF_INET6)
+        a.sin6_addr = in6addr_loopback
+        a.sin6_port = port.bigEndian
+        guard setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, size) == 0,
+              bindAddress(&a) else { throw LlmuxError.callbackUnavailable }
+        acquired = true
+        return (fd, UInt16(bigEndian: a.sin6_port))
+    }
+
+    private static func watch(_ fd: Int32, handler: @escaping @MainActor () -> Void) -> DispatchSourceRead {
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
+        source.setEventHandler { MainActor.assumeIsolated { handler() } }
+        source.setCancelHandler { Darwin.close(fd) }
+        return source
+    }
+
+    private func accept(_ listener: Int32) {
+        guard !closed else { return }
+        let fd = Darwin.accept(listener, nil, nil)
+        guard fd >= 0 else { return }
+        var yes: Int32 = 1
+        guard result != nil, clients.count < 8,
+              fcntl(fd, F_SETFL, O_NONBLOCK) != -1, fcntl(fd, F_SETFD, FD_CLOEXEC) != -1,
+              setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size)) == 0
+        else { Darwin.close(fd); return }
+        let source = Self.watch(fd) { [weak self] in self?.read(fd) }
+        clients[fd] = (source, Data())
+        source.setCancelHandler { [weak self] in
+            MainActor.assumeIsolated { _ = self?.clients.removeValue(forKey: fd) }
+            Darwin.close(fd)
+        }
+        source.resume()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            // Cancelling this exact source cannot close a subsequent
+            // connection that happens to reuse the socket descriptor.
+            source.cancel()
         }
     }
 
@@ -226,45 +258,44 @@ final class RemoteCallbackReceiver {
 
     func close() { finish(.failure(CancellationError())) }
 
-    private func read(_ connection: NWConnection, _ prefix: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16384 - prefix.count) {
-            [weak self] bytes, _, completed, error in
-            DispatchQueue.main.async {
-                guard let self, let flow = self.flow, self.result != nil, self.clients[ObjectIdentifier(connection)] != nil
-                else { connection.cancel(); return }
-                let buffer = prefix + (bytes ?? Data())
-                guard let end = buffer.range(of: Data("\r\n\r\n".utf8)) else {
-                    if completed || error != nil || buffer.count >= 16384 { self.close(connection) }
-                    else { self.read(connection, buffer) }
-                    return
-                }
-                let callback = String(data: buffer[..<end.upperBound], encoding: .utf8).flatMap(flow.callback)
-                let status = callback == nil ? "400 Bad Request" : "200 OK"
-                let message = callback == nil ? "Invalid sign-in return." : "Return to llmux Islands to check your sign-in."
-                let response = "HTTP/1.1 \(status)\r\nContent-Type: text/plain; charset=utf-8\r\n"
-                    + "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n"
-                    + "Content-Length: \(message.utf8.count)\r\n\r\n" + message
-                self.clients.removeValue(forKey: ObjectIdentifier(connection))
-                connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
-                if let callback { self.finish(.success(callback)) }
-            }
+    private func read(_ fd: Int32) {
+        guard let flow, result != nil, var client = clients[fd] else { return }
+        var bytes = [UInt8](repeating: 0, count: 16384 - client.bytes.count)
+        let n = Darwin.recv(fd, &bytes, bytes.count, 0)
+        if n < 0 && (errno == EAGAIN || errno == EINTR) { return }
+        guard n > 0 else { client.source.cancel(); return }
+        client.bytes.append(contentsOf: bytes.prefix(n))
+        guard let end = client.bytes.range(of: Data("\r\n\r\n".utf8)) else {
+            if client.bytes.count >= 16384 { client.source.cancel() }
+            else { clients[fd] = client }
+            return
         }
-    }
-
-    private func close(_ client: NWConnection) {
-        clients.removeValue(forKey: ObjectIdentifier(client))?.cancel()
+        let callback = String(data: client.bytes[..<end.upperBound], encoding: .utf8).flatMap(flow.callback)
+        let status = callback == nil ? "400 Bad Request" : "200 OK"
+        let message = callback == nil ? "Invalid sign-in return." : "Return to llmux Islands to check your sign-in."
+        let response = "HTTP/1.1 \(status)\r\nContent-Type: text/plain; charset=utf-8\r\n"
+            + "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n"
+            + "Content-Length: \(message.utf8.count)\r\n\r\n" + message
+        // The small static browser acknowledgment is best effort. Never
+        // block the main actor on a client that stops reading.
+        _ = response.withCString { Darwin.send(fd, $0, response.utf8.count, 0) }
+        client.source.cancel()
+        switch callback {
+        case .authorized(let url): finish(.success(url))
+        case .declined: finish(.failure(LlmuxError.signInDeclined))
+        case nil: break
+        }
     }
 
     private func finish(_ outcome: Result<String, Error>) {
         guard !closed else { return }
         closed = true
         flow = nil
-        listener.cancel()
-        if case .failure(let error) = outcome { ready?.resume(throwing: error) }
-        ready = nil
+        listeners.forEach { $0.cancel() }
+        listeners.removeAll()
         let pending = result
         result = nil
-        clients.values.forEach { $0.cancel() }
+        clients.values.forEach { $0.source.cancel() }
         clients.removeAll()
         pending?.resume(with: outcome)
     }

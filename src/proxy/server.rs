@@ -1688,15 +1688,16 @@ impl AppState {
         let mut name = account.name.clone();
         let _config_write = crate::config::write_lock();
         let merged = crate::config::try_update_path(path, |c| {
-            if web_login_name.is_some()
-                && (!crate::auth::remote::trusted_type(kind, &self.config)
-                    || !crate::auth::remote::trusted_type(kind, c))
-            {
-                return Err(crate::config::ConfigError::AccountConflict);
+            if web_login_name.is_some() || permit.is_some() {
+                let provider = crate::proxy::login::LoginProvider::parse(kind)
+                    .ok_or(crate::config::ConfigError::ProviderChanged)?;
+                if !crate::auth::remote::compatible(provider, &self.config, c) {
+                    return Err(crate::config::ConfigError::ProviderChanged);
+                }
             }
             if let Some(permit) = permit {
                 permit.authorize(c, None)?;
-                if !managed::subscription(kind) || !crate::auth::remote::trusted_type(kind, c) {
+                if !managed::subscription(kind) {
                     return Err(crate::config::ConfigError::AccountConflict);
                 }
             }
@@ -2698,12 +2699,9 @@ pub fn router(state: AppState) -> Router {
         // The middleware handles this namespace. Never forward a miss to a provider.
         .route(
             "/llmux/islands/{*rest}",
-            axum::routing::any(|| async { StatusCode::NOT_FOUND }),
+            axum::routing::any(StatusCode::NOT_FOUND),
         )
-        .route(
-            "/llmux/login/complete",
-            post(|| async { StatusCode::NOT_FOUND }),
-        )
+        .route("/llmux/login/complete", post(StatusCode::NOT_FOUND))
         .route("/llmux/keys/suspend", post(keys_suspend_endpoint))
         .route("/llmux/keys/remove", post(keys_remove_endpoint))
         .route("/llmux/keys/rotate", post(keys_rotate_endpoint))
@@ -3179,7 +3177,7 @@ struct KeyNewRequest {
     name: String,
     #[serde(default)]
     email: Option<String>,
-    /// `"default"` (the default) or `"admin"`.
+    /// "default", "account_manager" or "admin".
     #[serde(default)]
     kind: Option<String>,
 }
@@ -4703,6 +4701,10 @@ async fn inject_account_endpoint(
         )
             .into_response(),
         Err(crate::config::ConfigError::Invalid(msg)) => relay_error(StatusCode::BAD_REQUEST, &msg),
+        Err(crate::config::ConfigError::ProviderChanged) => relay_error(
+            StatusCode::PRECONDITION_FAILED,
+            "provider configuration changed; apply pending settings and restart sign-in",
+        ),
         Err(crate::config::ConfigError::AccountConflict) => relay_error(
             StatusCode::CONFLICT,
             "account name or identity already exists",
@@ -7845,7 +7847,7 @@ mod tests {
             let before = std::fs::read(&path).unwrap();
             let injection = web_injection(codex_account("codex:sample", "new"), "codex:sample");
             let result = inject_account_endpoint(State(state), injection).await;
-            assert_eq!(result.status(), StatusCode::CONFLICT);
+            assert_eq!(result.status(), StatusCode::PRECONDITION_FAILED);
             assert_eq!(before, std::fs::read(&path).unwrap());
         }
     }

@@ -464,3 +464,32 @@ async fn stale_subscription_replacement_of_the_same_type_is_rejected_on_both_rou
         );
     }
 }
+
+#[tokio::test]
+async fn a_disk_only_token_replacement_does_not_inherit_an_old_confirmation() {
+    let f = Fixture::new().await;
+    let (_, doc) = f.call(ROOT_KEY, "dashboard", None).await;
+    let revision = doc["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "codex:two")
+        .unwrap()["revision"]
+        .clone();
+    let path = f.root.join("llmux.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["accounts"][1]["access_token"] = json!("rotated-access");
+    config["accounts"][1]["refresh_token"] = json!("rotated-refresh");
+    let bytes = serde_json::to_vec(&config).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let (status, result) = f
+        .call(
+            ROOT_KEY,
+            "remove-account",
+            Some(json!({"name":"codex:two","expected_revision":revision,"confirm":true})),
+        )
+        .await;
+    assert_eq!(status, 409);
+    assert_eq!(result["error"]["type"], "stale");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}

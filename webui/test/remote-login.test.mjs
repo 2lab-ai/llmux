@@ -50,7 +50,7 @@ async function setup(t, options = {}) {
   const post = (action,body,options = {}) => control({action:'login/' + action, method:'POST', role:'account_manager',
     sessionId:'one', revision:1, authorizeLogin:async () => true, body,...options});
   const start = (provider = 'codex',options) => post('start',{provider},options);
-  return {start,post,mode,control,calls,keyRequest:()=>keyRequest,committed:()=>readFile(configPath + '.committed','utf8')};
+  return {start,post,mode,control,calls,exchanged:()=>readFile(configPath + '.exchanged','utf8'),keyRequest:()=>keyRequest,committed:()=>readFile(configPath + '.committed','utf8')};
 }
 
 const callback = 'http://localhost:1455/auth/callback?code=PRIVATE&state=' + 'S'.repeat(43);
@@ -232,4 +232,19 @@ test('the helper receives no commit permission on an unguarded daemon',async t=>
   const {state}=await f.start();
   await denied(f.post('complete',{state,callback}),503);
   await assert.rejects(f.committed(),{code:'ENOENT'});
+});
+
+test('OpenRouter must be authorized before minting and again before registration',async t=>{
+  const f=await setup(t);
+  const admin={role:'admin'};
+  const deniedJob=await f.start('openrouter',admin);
+  await denied(f.post('complete',{state:deniedJob.state,callback},{...admin,authorizeLogin:async()=>false}),403);
+  await assert.rejects(f.exchanged(),{code:'ENOENT'});
+  const allowed=await f.start('openrouter',admin);
+  let checks=0;
+  const done=await f.post('complete',{state:allowed.state,callback},{...admin,authorizeLogin:async()=>{checks++;return true;}});
+  assert.equal(checks,2);
+  assert.equal(done.phase,'done');
+  assert.equal(await f.exchanged(),'openrouter');
+  assert.equal(await f.committed(),'openrouter');
 });

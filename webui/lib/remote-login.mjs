@@ -78,6 +78,8 @@ function startProcess({loginHelper,daemon,configPath},provider,key) {
     if (!value) fail(503,'login_unavailable');
     verify(!containsKey(JSON.stringify(value),key));
     if (value.error) {
+      if (value.error === 'provider_changed') fail(412,'provider_changed');
+      if (value.error === 'upgrade_required') fail(503,'upgrade_required');
       if (value.error === 'unconfigured') fail(503,'login_unavailable');
       if (value.error === 'gemini_missing') fail(422,'gemini_missing');
       if (value.error === 'duplicate') fail(409,'duplicate');
@@ -138,7 +140,7 @@ export function createRemoteLogin(options,deviceCode) {
     if (jobs.size >= 8) fail(409,'busy');
     const state = randomBytes(32).toString('base64url');
     const proc = startProcess(options,provider,key);
-    const job = {state,sessionId,role,revision,proc,deadline:Date.now()+ttl};
+    const job = {state,sessionId,role,revision,provider,proc,deadline:Date.now()+ttl};
     jobs.set(state,job);
     job.timer = setTimeout(()=>stop(job),Math.min(ttl,30000));
     try {
@@ -209,7 +211,14 @@ export function createRemoteLogin(options,deviceCode) {
       try {
         if (!job.device) {
           job.proc.write(body.callback);
-          const frame = await job.proc.read();
+          let frame = await job.proc.read();
+          if (job.provider === 'openrouter') {
+            verify(Object.keys(frame).length === 1 && frame.authorize_exchange === true);
+            if (!await input.authorizeLogin()) fail(403,'forbidden');
+            active(job);
+            job.proc.write('exchange');
+            frame = await job.proc.read();
+          }
           verify(Object.keys(frame).length === 1 && frame.ready === true);
         }
         if (!await input.authorizeLogin()) fail(403,'forbidden');

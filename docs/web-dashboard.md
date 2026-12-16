@@ -103,7 +103,10 @@ An updated daemon rejects a conflicting name for a different identity
 SSO account managers need the helper to start sign-in. Without it, an
 administrator can use the daemon's login flow, which may require access to
 its desktop. Administrators can also add an Anthropic API key under a
-distinct name or authorize OpenRouter, which issues an API key.
+distinct name or authorize OpenRouter, which issues an API key. The console
+checks access immediately before the exchange and again before registration.
+If disconnected during that exchange, check OpenRouter for a newly issued,
+unused key before retrying. Revoke that unused key at the provider.
 
 For an Anthropic API key, choose an unused name up to 489 characters.
 The console reserves a trailing `~` and 22 letters, digits, underscores or

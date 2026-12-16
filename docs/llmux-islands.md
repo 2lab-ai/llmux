@@ -217,11 +217,12 @@ The local control handoff requires a local CLI configuration. It shipped on macO
 3. The **Subscriptions** panel lists the connected server's subscriptions.
    Use **Connect account** for Claude, ChatGPT, Gemini or Grok. Complete
    sign-in in the browser on this Mac. Islands reserves the loopback return
-   before opening the provider page. Grok uses a device approval link and code.
+   on both IPv4 and IPv6 before opening the provider page. Grok uses a device approval link and code.
    The remote server stores the subscription. Only connect accounts you
    are authorized to place on that server.
 4. Use the existing tile menu to pause, resume, remove or assign a subscription
-   to a user's pool. Refresh after a conflict. Administrators can adjust a
+   to a user's pool. Removal requires confirmation. An account replaced
+   during confirmation is left intact. Refresh after a conflict. Administrators can adjust a
    user's complete pool order in WebUI.
 
 An ordinary inference key cannot open the panel. A delegated key cannot

@@ -154,7 +154,10 @@ when the helper is not installed.
 
 Use a matching daemon for browser registration, pause/resume, removal,
 pool creation and subscription assignments. A compatible server advertises
-`guarded_writes`. Each edited row has an opaque version, checked with the
+`guarded_writes`. Both the WebUI and helper require this signal before
+registering a browser credential. HTTP 412 means the provider configuration
+changed, including a change of Gemini OAuth client. Apply pending changes
+and start a new login. Each edited row has an opaque version, checked with the
 live roster and the merged configuration while holding the write lock.
 An account replaced under the same label requires a refresh. Browser login
 checks the running and saved provider endpoints and the upstream account

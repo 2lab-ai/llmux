@@ -87,7 +87,7 @@ struct StatsSectionContent: View {
     let now: Date
     var activityReceipts: [SharedActivityReceipt] = []
     var verificationReceipts: [SharedVerificationReceipt] = []
-    var onRemoveAccount: ((String) -> Void)? = nil
+    var onRemoveAccount: ((AccountSelection) -> Void)? = nil
 
     @State private var expandedModelID: String?
     @State private var expandedAccount: String?

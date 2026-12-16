@@ -180,7 +180,7 @@ pub(super) async fn start(app: &AppState, permit: &Permit, body: Start) -> Reply
         (Step::Device { url, code, poll }, None)
     } else {
         let challenge =
-            Challenge::start_at(provider, &app.config, body.callback_port).map_err(failure)?;
+            Challenge::start(provider, &app.config, body.callback_port).map_err(failure)?;
         let url = challenge.url.clone();
         (Step::Browser(Box::new(challenge)), Some(url))
     };
@@ -278,10 +278,10 @@ fn finish(
         }
         Err(err) => {
             item.step = Step::Failed;
-            Err(if matches!(err, ConfigError::AccountConflict) {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::SERVICE_UNAVAILABLE
+            Err(match err {
+                ConfigError::AccountConflict => StatusCode::CONFLICT,
+                ConfigError::ProviderChanged => StatusCode::PRECONDITION_FAILED,
+                _ => StatusCode::SERVICE_UNAVAILABLE,
             })
         }
     }

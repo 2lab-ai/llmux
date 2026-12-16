@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 /// The `.stats` content of the floating island (issue #68 v2): the #62
 /// analytics — overview totals, models, clients, health — reached through the
@@ -79,7 +80,7 @@ struct IslandStatsView: View {
                     now: now,
                     activityReceipts: model.activityReceipts,
                     verificationReceipts: model.verificationReceipts,
-                    onRemoveAccount: { name in Task { await model.remove(name) } }
+                    onRemoveAccount: { selected in Task { await model.remove(selected) } }
                 )
                 .padding(.bottom, 4)
             }

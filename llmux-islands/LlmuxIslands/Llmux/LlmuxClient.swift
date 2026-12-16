@@ -108,14 +108,15 @@ struct LlmuxClient: Sendable {
     /// daemon's reason, which the operator needs (see `refusalReason(from:)`).
     private func send(_ req: URLRequest, refusalReason: Bool = false) async throws -> Data {
         let request: URLRequest
-        if try isRemoteEndpoint() {
+        let remote = try isRemoteEndpoint()
+        if remote {
             request = req
         } else {
             request = try await LocalControlAuth.shared.authorize(req, endpoint: baseURL)
         }
         let (data, resp) = try await Self.session.data(for: request)
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            if http.statusCode == 401 || http.statusCode == 403 {
+            if !remote && (http.statusCode == 401 || http.statusCode == 403) {
                 await LocalControlAuth.shared.invalidate()
             }
             if refusalReason, http.statusCode == 400, let reason = Self.refusalReason(from: data) {
@@ -389,14 +390,17 @@ enum LlmuxError: LocalizedError {
     case invalidResponse
     case callbackUnavailable
     case browserUnavailable
+    case signInDeclined
 
     var errorDescription: String? {
         switch self {
+        case .http(412, _): return "Provider settings changed. Apply the pending configuration and restart sign-in."
         case .http(409, _):
             return "The account changed. Refresh the list and try again."
         case .http(403, _):
             return "This key cannot manage subscriptions. Ask an admin to grant Account Manager in WebUI, or use another key."
         case .callbackUnavailable: return "The sign-in port on this Mac is busy. Close the other sign-in and retry."
+        case .signInDeclined: return "Sign-in was declined in the browser."
         case .browserUnavailable: return "Could not open the browser on this Mac."
         case let .http(code, _): return "HTTP \(code): request failed"
         case let .refused(reason): return reason
@@ -414,6 +418,11 @@ enum LlmuxError: LocalizedError {
         case .http(401, _), .http(403, _), .missingRemoteApiKey: true
         default: false
         }
+    }
+
+    var ambiguousLoginResult: Bool {
+        guard case let .http(status, _) = self else { return false }
+        return status == 408 || (500...599).contains(status)
     }
 
     var stopsLogin: Bool {

@@ -43,6 +43,8 @@ pub enum ConfigError {
     Invalid(String),
     #[error("account name or identity already exists")]
     AccountConflict,
+    #[error("provider settings changed during sign-in")]
+    ProviderChanged,
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> ConfigError {

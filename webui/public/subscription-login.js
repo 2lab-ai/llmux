@@ -94,6 +94,7 @@ export function createLogin(page) {
       open(title,`<div>${authorize}</div>
         ${hint('새 탭에서 인증한 뒤 주소창의 http://localhost: 로 시작하는 주소 전체를 복사하세요. 연결 오류가 표시되어도 주소를 사용할 수 있습니다.')}
         ${field('인증 후 이동한 주소','<input type="password" class="ui-input" name="callback" autocomplete="off" spellcheck="false" placeholder="http://localhost:…">')}
+        ${provider === 'openrouter' ? hint('인증을 완료하면 OpenRouter에 키가 생성됩니다. 연결이 중단되면 다시 시도하기 전에 OpenRouter에서 미사용 키를 확인해 폐기하세요.') : ''}
         ${hint('인증 주소는 한 번만 사용할 수 있습니다. 다른 사람에게 공유하지 마세요.')}`,
         cancelButton+button('complete','연결 완료','is-primary'),{
           cancel:close,complete:async () => {
