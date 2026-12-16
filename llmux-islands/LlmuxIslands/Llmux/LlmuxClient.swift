@@ -243,9 +243,12 @@ struct LlmuxClient: Sendable {
     }
 
     /// `POST /llmux/login/start` — begin a daemon-run OAuth login (FR4).
-    func startLogin(provider: String, clientCallback: Bool = false, callbackPort: UInt16? = nil) async throws -> LoginStartResponse {
+    func startLogin(provider: String, clientCallback: Bool = false, callbackPort: UInt16? = nil, attemptID: UUID? = nil) async throws -> LoginStartResponse {
         var body: [String: Any] = ["provider": provider]
-        if clientCallback { body["client_callback"] = true }
+        if clientCallback {
+            body["client_callback"] = true
+            if let attemptID { body["attempt_id"] = attemptID.uuidString }
+        }
         if let callbackPort { body["callback_port"] = callbackPort }
         let data = try await send(makeRequest("/llmux/login/start", method: "POST", json: body))
         let response = try JSONDecoder().decode(LoginStartResponse.self, from: data)
@@ -264,8 +267,14 @@ struct LlmuxClient: Sendable {
         do {
             _ = try await send(makeRequest("/llmux/login/complete", method: "POST",
                                            json: ["state": state, "callback": callback]))
-        } catch is URLError {
-            return
+        } catch let error as URLError {
+            switch error.code {
+            case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .notConnectedToInternet,
+                 .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid:
+                throw LlmuxError.callbackNotDelivered
+            default: return
+            }
         } catch let error as LlmuxError where error.ambiguousLoginResult {
             return
         }
@@ -277,7 +286,8 @@ struct LlmuxClient: Sendable {
             throw LlmuxError.invalidResponse
         }
         let data = try await send(makeRequest("/llmux/login/status?state=\(encoded)"))
-        let response = try JSONDecoder().decode(LoginStatusResponse.self, from: data)
+        guard let response = try? JSONDecoder().decode(LoginStatusResponse.self, from: data)
+        else { throw LlmuxError.invalidResponse }
         if let verificationURI = response.verificationUri {
             if try isRemoteEndpoint(), !RemoteAuthorization.validDeviceLink(verificationURI) {
                 throw LlmuxError.invalidResponse
@@ -291,6 +301,14 @@ struct LlmuxClient: Sendable {
             else { throw LlmuxError.invalidResponse }
         }
         return response
+    }
+
+    /// Best-effort cleanup if the caller never got a start receipt. This
+    /// uses the original key and never aborts a callback in the exchange step.
+    func abandonLogin(attemptID: UUID) async {
+        guard (try? isRemoteEndpoint()) == true else { return }
+        _ = try? await send(makeRequest("/llmux/login/cancel", method: "POST",
+                                        json: ["attempt_id": attemptID.uuidString]))
     }
 
     /// `POST /llmux/login/cancel` — abandon an in-progress login (FR4).
@@ -397,6 +415,7 @@ enum LlmuxError: LocalizedError {
     case missingRemoteApiKey
     case invalidResponse
     case callbackUnavailable
+    case callbackNotDelivered
     case browserUnavailable
     case signInDeclined
     case providerUnavailable
@@ -408,6 +427,7 @@ enum LlmuxError: LocalizedError {
             return "The account changed. Refresh the list and try again."
         case .http(403, _):
             return "This key cannot manage subscriptions. Ask an admin to grant Account Manager in WebUI, or use another key."
+        case .callbackNotDelivered: return "Could not send sign-in to the server. Check the connection and try again."
         case .callbackUnavailable: return "The sign-in port on this Mac is busy. Close the other sign-in and retry."
         case .providerUnavailable: return "The provider could not complete sign-in. Retry in a moment."
         case .signInDeclined: return "Sign-in was declined in the browser."

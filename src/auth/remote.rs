@@ -47,7 +47,7 @@ pub fn compatible(provider: Provider, active: &Config, saved: &Config) -> bool {
     if provider != Provider::Gemini {
         return true;
     }
-    matches!((active.gemini.oauth_client(),saved.gemini.oauth_client()),(Ok(a),Ok(b)) if a.id==b.id)
+    matches!((active.gemini.oauth_client(),saved.gemini.oauth_client()),(Ok(a),Ok(b)) if a.id==b.id && a.secret==b.secret)
 }
 
 /// Challenge material stays with the issuer. Only the public URL leaves it.
@@ -236,6 +236,11 @@ mod tests {
         prior.gemini.client_secret = Some("secret-a".into());
         let mut next = prior.clone();
         assert!(compatible(Provider::Gemini, &prior, &next));
+        next.gemini.client_secret = Some("secret-b".into());
+        let secret_override =
+            std::env::var("LLMUX_GEMINI_CLIENT_SECRET").is_ok_and(|s| !s.trim().is_empty());
+        assert_eq!(compatible(Provider::Gemini, &prior, &next), secret_override);
+        next.gemini.client_secret = prior.gemini.client_secret.clone();
         next.gemini.client_id = Some("client-b".into());
         // An environment override applies to both configurations.
         let overridden =

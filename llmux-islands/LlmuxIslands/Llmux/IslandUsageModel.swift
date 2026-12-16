@@ -112,6 +112,9 @@ final class IslandUsageModel: ObservableObject {
     private var loginPollTask: Task<Void, Never>?
     private var browserTask: Task<Void, Never>?
     private var pendingListener: RemoteCallbackReceiver?
+    // Transient only. Bind cleanup to the old client after a connection
+    // change without ever storing the provider URL or the daemon handle.
+    private var activeAttempt: (id: UUID, client: LlmuxClient)?
     private var applyingConnection = false
     private var sharedCore: SharedUiCoreRuntime?
     private var sharedCoreConfigurationKey: String?
@@ -271,6 +274,10 @@ final class IslandUsageModel: ObservableObject {
     /// Never keep an old endpoint's account rows, private receipts or active
     /// browser return across an identity change, even at the same host.
     private func clearConnectionState() {
+        if let pending = activeAttempt {
+            activeAttempt = nil
+            Task { await pending.client.abandonLogin(attemptID: pending.id) }
+        }
         loginPollTask?.cancel()
         browserTask?.cancel()
         pendingListener?.close()
@@ -505,7 +512,7 @@ final class IslandUsageModel: ObservableObject {
                 "error": Self.safeErrorMessage(error),
                 "failed_at_ms": Self.nowMs(),
             ])
-            guard sharedCore === runtime else { return }
+            guard sharedCore === runtime, failed.state.revision != canonicalState?.revision else { return }
             if let http = error as? LlmuxError, http.deniesAccess, (try? client.isRemoteEndpoint()) == true {
                 clearConnectionState()
                 connection = .offline(http.localizedDescription)
@@ -1260,6 +1267,7 @@ final class IslandUsageModel: ObservableObject {
                 loginPollTask?.cancel()
                 browserTask?.cancel()
                 let delegated = subscriptionsOnly
+                let attemptID = delegated ? UUID() : nil
                 var listener: RemoteCallbackReceiver?
                 do {
                     if delegated && provider != "grok" {
@@ -1271,8 +1279,9 @@ final class IslandUsageModel: ObservableObject {
                     }
                     pendingListener = listener
                     defer { if pendingListener === listener { pendingListener = nil } }
+                    if let attemptID { activeAttempt = (attemptID, client) }
                     let started = try await client.startLogin(provider: provider, clientCallback: delegated,
-                                                              callbackPort: listener?.port)
+                                                              callbackPort: listener?.port, attemptID: attemptID)
                     guard sharedCore === runtime, canonicalState?.operation?.id == operationID else {
                         listener?.close()
                         _ = try? await client.cancelLogin(state: started.state)
@@ -1294,6 +1303,10 @@ final class IslandUsageModel: ObservableObject {
                     )
                 } catch {
                     listener?.close()
+                    if let attemptID, activeAttempt?.id == attemptID {
+                        activeAttempt = nil
+                        await client.abandonLogin(attemptID: attemptID)
+                    }
                     await reduceLoginStatus(
                         operationID: operationID,
                         status: ["phase": "failed", "message": Self.friendlyError(error)],
@@ -1317,6 +1330,7 @@ final class IslandUsageModel: ObservableObject {
                 }
 
             case "stop_login_poll":
+                activeAttempt = nil
                 browserTask?.cancel()
                 browserTask = nil
                 loginPollTask?.cancel()
@@ -1368,6 +1382,7 @@ final class IslandUsageModel: ObservableObject {
                 let callback = try await listener.receive(flow) { NSWorkspace.shared.open($0) }
                 guard self.sharedCore === runtime, self.canonicalState?.operation?.id == operationID,
                       !Task.isCancelled else { return }
+                self.activeAttempt = nil
                 try await client.completeLogin(state: started.state, callback: callback)
             } catch {
                 guard !Task.isCancelled, self.sharedCore === runtime,
@@ -1411,6 +1426,11 @@ final class IslandUsageModel: ObservableObject {
                 status = ["phase": "failed", "message": "login status was invalid"]
             }
         } catch let error as LlmuxError where subscriptionsOnly && error.stopsLogin {
+            if case .invalidResponse = error, let attempt = activeAttempt, sharedCore === runtime,
+               canonicalState?.operation?.id == operationID {
+                activeAttempt = nil
+                await attempt.client.abandonLogin(attemptID: attempt.id)
+            }
             status = ["phase": "failed", "message": error.localizedDescription]
         } catch {
             // Keep the raw correlation state only in the next semantic action;

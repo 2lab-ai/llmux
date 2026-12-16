@@ -395,7 +395,7 @@ async fn dispatch(app: &AppState, permit: &Permit, req: Request) -> Result<Value
         }
         "login/start" => login::start(app, permit, parse!(login::Start)).await,
         "login/complete" => login::complete(app, permit, parse!(login::Complete)).await,
-        "login/cancel" => login::cancel(app, permit, parse!(login::Handle)),
+        "login/cancel" => login::cancel(app, permit, parse!(login::Cancel)),
         _ => Err(StatusCode::FORBIDDEN),
     }
 }

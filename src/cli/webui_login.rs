@@ -259,22 +259,7 @@ impl Login {
             .iter()
             .find(|row| row.name == resolved)
             .ok_or(Failure::Uncertain)?;
-        let same = match (&account.credential, &saved.credential) {
-            (
-                AccountCredential::OpenRouter { api_key, .. },
-                AccountCredential::OpenRouter {
-                    api_key: actual, ..
-                },
-            ) => api_key == actual,
-            (issued, stored) => {
-                issued.kind() == stored.kind()
-                    && match issued.account_uuid() {
-                        Some(id) => Some(id) == stored.account_uuid(),
-                        None => issued == stored,
-                    }
-            }
-        };
-        if !same {
+        if saved.credential != account.credential {
             return Err(Failure::Uncertain);
         }
         receipt(&data, account.credential.kind(), &resolved)?;
@@ -508,6 +493,9 @@ mod tests {
     // binary has no alternate issuer, test flag or arbitrary-token input.
     #[tokio::test]
     async fn codex_exchange_checks_pkce_and_commits_once_under_the_established_name() {
+        let config_path =
+            std::env::temp_dir().join(format!("llmux-login-{}.json", oauth::random_b64url_32()));
+        let target = config_path.clone();
         let (forms, mut received) = tokio::sync::mpsc::channel(2);
         let (writes, mut writes_rx) = tokio::sync::mpsc::channel(2);
         let app = Router::new()
@@ -519,14 +507,14 @@ mod tests {
             .route("/guard",get(|| async { Json(json!({"guarded_writes":true})) }))
             .route("/register",post(move |headers:HeaderMap,Json(body):Json<Value>| async move {
                 assert_eq!(headers["x-api-key"],"PRIVATE-rotated");
+                let row:AccountConfig=serde_json::from_value(body["account"].clone()).unwrap();
+                config::update_path(&target,|cfg|{ cfg.upsert_account(row.clone()); }).unwrap();
                 writes.send((headers,body["account"].clone())).await.unwrap();
                 Json(json!({"ok":true,"name":"old-label","added":false,"type":"codex","access_token_masked":"PRIVATE"}))
             }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let config_path =
-            std::env::temp_dir().join(format!("llmux-login-{}.json", oauth::random_b64url_32()));
         let fixture = json!({"proxy":{"api_key":"PRIVATE-admin"},"accounts":[{"name":"old-label","type":"codex",
             "account_id":"stable-id","access_token":"old","refresh_token":"old","expires_at_ms":0}]});
         std::fs::write(&config_path, fixture.to_string()).unwrap();
@@ -600,6 +588,54 @@ mod tests {
         assert!(writes_rx.try_recv().is_err());
         assert!(received.try_recv().is_err());
         server.abort();
+        std::fs::remove_file(config_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ack_for_a_stale_same_identity_credential_is_not_success() {
+        let app = Router::new()
+            .route(
+                "/guard",
+                get(|| async { Json(json!({"guarded_writes":true})) }),
+            )
+            .route(
+                "/register",
+                post(|| async {
+                    Json(json!({"ok":true,"type":"codex","name":"seat","added":false}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config_path =
+            std::env::temp_dir().join(format!("test-{}.json", oauth::random_b64url_32()));
+        let mut row = json!({"name":"seat","type":"codex","account_id":"one","access_token":"old-access","refresh_token":"old-refresh","expires_at_ms":0});
+        std::fs::write(
+            &config_path,
+            json!({"proxy":{"api_key":"test-admin"},"accounts":[row.clone()]}).to_string(),
+        )
+        .unwrap();
+        row["access_token"] = json!("reissued-access");
+        let login = Login {
+            provider: Provider::Codex,
+            endpoint,
+            config_path: config_path.clone(),
+            registration: http_client().unwrap(),
+        };
+        let mut pipe = Pipe {
+            input: &b"commit\n"[..],
+            output: Vec::new(),
+            registering: false,
+        };
+        let outcome = login
+            .commit(
+                &Config::default(),
+                serde_json::from_value(row).unwrap(),
+                &mut pipe,
+            )
+            .await;
+        assert!(matches!(outcome, Err(Failure::Uncertain)));
+        task.abort();
         std::fs::remove_file(config_path).unwrap();
     }
 

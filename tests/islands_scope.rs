@@ -493,3 +493,40 @@ async fn a_disk_only_token_replacement_does_not_inherit_an_old_confirmation() {
     assert_eq!(result["error"]["type"], "stale");
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
+
+#[tokio::test]
+async fn a_lost_start_can_be_cancelled_without_the_reply_and_only_by_the_same_key() {
+    let f = Fixture::new().await;
+    let (id, key) = f.key("laptop");
+    let (id2, other) = f.key("second");
+    assert_eq!(f.role(&id, "account_manager").await, 200);
+    assert_eq!(f.role(&id2, "account_manager").await, 200);
+    let attempt = "00000000-aaaa-4bbb-8444-eeeeeeeeeeee";
+    let body = json!({"provider":"claude","client_callback":true,"attempt_id":attempt});
+    let cancel = json!({"attempt_id":attempt});
+    assert_eq!(f.call(&key, "login/start", Some(body.clone())).await.0, 200);
+    assert_eq!(
+        f.call(&other, "login/cancel", Some(cancel.clone())).await.0,
+        404
+    );
+    assert_eq!(f.call(&key, "login/start", Some(body.clone())).await.0, 409);
+    assert_eq!(
+        f.call(&key, "login/cancel", Some(cancel.clone())).await.1["cancelled"],
+        true
+    );
+    let (_, next) = f
+        .call(
+            &key,
+            "login/start",
+            Some(json!({"provider":"claude","client_callback":true,
+        "attempt_id":"ffff0000-aaaa-4bbb-8444-eeeeeeeeeeee"})),
+        )
+        .await;
+    assert_eq!(f.call(&key, "login/cancel", Some(cancel)).await.0, 404);
+    assert_eq!(
+        f.call(&key, "login/cancel", Some(json!({"state":next["state"]})))
+            .await
+            .1["cancelled"],
+        true
+    );
+}

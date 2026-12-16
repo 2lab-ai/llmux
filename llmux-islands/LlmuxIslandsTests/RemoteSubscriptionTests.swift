@@ -73,10 +73,18 @@ final class RemoteSubscriptionTests: XCTestCase {
         var client: Task<Void, Error>?
         let result = try await receiver.receive(flow, timeout: 5) { url in
             XCTAssertEqual(url, flow.url)
+            for family in [AF_INET, AF_INET6] {
+                if let (fd, _) = try? RemoteCallbackReceiver.listen(on: port, family: family) {
+                    Darwin.close(fd)
+                    XCTFail("The browser opened before both loopback addresses were reserved")
+                }
+            }
             client = Task {
                 let session = URLSession(configuration: .ephemeral)
                 defer { session.invalidateAndCancel() }
-                for (link, expected) in [(base + "?code=ignored&state=wrong", 400),
+                let other = String(repeating: "c", count: 43)
+                for (link, expected) in [(base + "?code=ignored&state=" + other, 400),
+                                         (base + "?error=access_denied&state=" + other, 400),
                                          (accepted + "&scope=public", 200)] {
                     var request = URLRequest(url: try XCTUnwrap(URL(string: link)))
                     request.timeoutInterval = 3

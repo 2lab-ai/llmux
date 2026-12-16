@@ -32,6 +32,7 @@ pub(super) struct Start {
     #[serde(default)]
     client_callback: bool,
     callback_port: Option<u16>,
+    attempt_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,7 +46,15 @@ pub(super) struct Handle {
     state: String,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum Cancel {
+    State { state: String },
+    Attempt { attempt_id: String },
+}
+
 enum Step {
+    Preparing,
     Browser(Box<Challenge>),
     Device {
         url: String,
@@ -64,6 +73,7 @@ impl Drop for DevicePoll {
 }
 struct Job {
     owner: Permit,
+    attempt_id: Option<String>,
     deadline: Instant,
     step: Step,
 }
@@ -80,7 +90,11 @@ impl Logins {
         jobs.retain(|_, job| job.deadline > now);
         jobs
     }
-    fn insert(self: &Arc<Self>, owner: Permit, step: Step) -> Result<String, StatusCode> {
+    fn reserve(
+        self: &Arc<Self>,
+        owner: Permit,
+        attempt_id: Option<String>,
+    ) -> Result<String, StatusCode> {
         let mut jobs = self.jobs();
         if jobs
             .values()
@@ -98,7 +112,8 @@ impl Logins {
             Job {
                 owner,
                 deadline: Instant::now() + LIFE,
-                step,
+                step: Step::Preparing,
+                attempt_id,
             },
         );
         let weak = Arc::downgrade(self);
@@ -109,6 +124,21 @@ impl Logins {
             }
         });
         Ok(handle)
+    }
+}
+
+// Hold a cancellable reservation even while obtaining a device code.
+// On a network error, task abort or failed grant recheck, release it.
+struct Preparing<'a>(&'a Logins, &'a str);
+impl Drop for Preparing<'_> {
+    fn drop(&mut self) {
+        let mut jobs = self.0.jobs();
+        if jobs
+            .get(self.1)
+            .is_some_and(|j| matches!(j.step, Step::Preparing))
+        {
+            jobs.remove(self.1);
+        }
     }
 }
 
@@ -143,6 +173,17 @@ pub(super) async fn start(app: &AppState, permit: &Permit, body: Start) -> Reply
     if !remote::trusted(provider, &app.config) || app.config_path.is_none() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
+    if body
+        .attempt_id
+        .as_deref()
+        .is_some_and(|s| s.len() != 36 || !s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let handle = app
+        .managed_logins
+        .reserve(permit.clone(), body.attempt_id)?;
+    let _preparing = Preparing(&app.managed_logins, &handle);
     let (step, url) = if provider == Provider::Grok {
         let client = client()?;
         let discovery = grok::discover(&client)
@@ -187,7 +228,7 @@ pub(super) async fn start(app: &AppState, permit: &Permit, body: Start) -> Reply
     if !permit.active(app) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let handle = app.managed_logins.insert(permit.clone(), step)?;
+    job(&mut app.managed_logins.jobs(), permit, &handle)?.step = step;
     Ok(json!({"ok":true,"provider":provider.as_str(),"state":handle,"authorize_url":url}))
 }
 
@@ -208,7 +249,9 @@ pub(super) async fn status(app: &AppState, permit: &Permit, uri: &Uri) -> Reply 
         let mut jobs = app.managed_logins.jobs();
         let item = job(&mut jobs, permit, &state)?;
         match &item.step {
-            Step::Browser(_) | Step::Exchanging => return Ok(json!({"phase":"pending"})),
+            Step::Preparing | Step::Browser(_) | Step::Exchanging => {
+                return Ok(json!({"phase":"pending"}))
+            }
             Step::Failed => return Ok(json!({"phase":"error","error":"sign-in failed"})),
             Step::Done(name) => return Ok(json!({"phase":"done","account":name})),
             Step::Device { url, code, poll } if !poll.0.is_finished() => {
@@ -287,12 +330,27 @@ fn finish(
     }
 }
 
-pub(super) fn cancel(app: &AppState, permit: &Permit, body: Handle) -> Reply {
+pub(super) fn cancel(app: &AppState, permit: &Permit, body: Cancel) -> Reply {
     let mut jobs = app.managed_logins.jobs();
-    let item = job(&mut jobs, permit, &body.state)?;
-    let cancelled = !matches!(item.step, Step::Done(_) | Step::Failed);
+    let by_attempt = matches!(body, Cancel::Attempt { .. });
+    let state = match body {
+        Cancel::State { state } => state,
+        Cancel::Attempt { attempt_id } => jobs
+            .iter()
+            .find(|(_, j)| j.owner == *permit && j.attempt_id.as_ref() == Some(&attempt_id))
+            .map(|(state, _)| state.clone())
+            .ok_or(StatusCode::NOT_FOUND)?,
+    };
+    let item = job(&mut jobs, permit, &state)?;
+    // Background cleanup acts only on a pending challenge. It must never
+    // erase a receipt or cancel a callback already being exchanged.
+    let cancelled = match item.step {
+        Step::Done(_) | Step::Failed => false,
+        Step::Exchanging => !by_attempt,
+        _ => true,
+    };
     if cancelled {
-        jobs.remove(&body.state);
+        jobs.remove(&state);
     }
     Ok(json!({"ok":true,"cancelled":cancelled}))
 }
