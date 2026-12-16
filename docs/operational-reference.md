@@ -776,9 +776,10 @@ accounts for every observed completion.
   `0700`. It holds request METADATA only — when, tenant, group, model,
   status, token counts — never prompts, responses, or credentials.
 - **Legacy history.** On startup the daemon imports the existing
-  `activity.jsonl` prefix once (transactional byte offset + per-request
-  identity), so a restart neither re-imports nor double-counts, and requests
-  that land while the import runs are recorded exactly once. The JSONL log is
+  `activity.jsonl` prefix in chunks. The first upgrade to coverage tracking
+  checks that prefix again, even if an older daemon reached the end. It saves
+  a separate offset and source identity with each chunk. Restarts resume the
+  check without duplicating requests. The JSONL log is
   NOT deleted or replaced — the activity feed, sessions, perf, and stats
   surfaces keep using it. Rotation is detected by the source's file id AND its
   head bytes, so a replaced or truncated-and-refilled log is re-read instead of
@@ -846,11 +847,19 @@ accounts for every observed completion.
   `missing.input` and `missing.output` on each key and model identify gaps
   independently of the dollar amount. In the `K` panel a missing output
   reads `—`; if a second request contributes 10 output tokens it reads `10+?`.
-  New rows can include `"missing":{"output":true}` in the existing v4
-  `price_class` JSON. Older readers ignore it. Rows already stored without
-  markers retain their numeric meaning; a zero cannot reveal whether a
-  previous daemon received the counter. Invalid price metadata fails the
-  query rather than silently substituting standard rates.
+  New v4 rows record gaps such as `"missing":{"output":true}` and mark a
+  measured all-zero inference with `"explicit_zeros":true` in `price_class`.
+  Older readers ignore these fields. Invalid price metadata fails the query
+  rather than silently substituting standard rates.
+- **Older zeros.** Earlier daemons also wrote zeros when no usage arrived.
+  An unmarked inference with zero input, output, cache use and searches
+  therefore has two unconfirmed counters. It makes the selected subtotal
+  incomplete even alongside paid requests. Positive rows retain their
+  recorded counts. The importer can recover a free count, a rejection before
+  routing or missing usage from matching activity. It checks the event key,
+  timestamp, tenant, provider, model, status, counters, request count and
+  original class. It changes only the metadata on matching legacy zero rows.
+  Without that evidence, the report cannot establish a free request.
 - **Coverage caveat.** Rows come from the same best-effort activity-event
   stream the dashboard folds (`try_send`, dropped on a full channel). This is
   faithful metering of observed completions, not an independent billing

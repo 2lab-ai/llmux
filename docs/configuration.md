@@ -373,11 +373,12 @@ same contract: SQLite stays the live store, and once a day every finished
 local day is exported to `usage-archive/usage-YYYY-MM-DD[.N].jsonl.zst` with a
 `.manifest.json` beside it (verified before it is published; a day that
 changes later gets the next generation; nothing is deleted). The database runs
-in WAL mode so the export (one short indexed read per day, skipped when the
-day's fingerprint — export format version plus `count:sum:max` — is
-unchanged; a day an older binary exported in its own line format is exported
-again) never blocks metering writes;
-an export only runs once the file is in WAL mode, and one exporter at a time
+in WAL mode, so an export reads a short snapshot per day without blocking
+metering writes. The exporter skips a day when its format, row count,
+timestamp sum and maximum, and coverage revision all match. Correcting old
+usage metadata advances that day's revision even if no requests were added.
+The next export keeps the original archive and writes a new generation.
+Only one exporter at a time
 holds `usage-archive/.lock`. It runs in its own loop (first run a minute after
 startup, then every 10 minutes, once per local day), so a long raw-io seal
 backlog never delays it and it runs even with raw-io capture off. Decode with

@@ -207,6 +207,21 @@ export function reportedCost(row) {
   return row.cost_usd ?? null;
 }
 
+const freeCount = row => row.method === 'POST' && typeof row.path === 'string' &&
+  row.path.split('?', 1)[0] === '/v1/messages/count_tokens' && !hasUsage(row.tokens);
+
+// Called only on the freshly parsed JSONL object. Old writers could serialize
+// a wholly absent measurement as zeros. A saved quote still owns its price.
+export function restoreLegacyZeros(row) {
+  if (row.explicit_zeros === true) return;
+  const restore = ({ tokens: t, price_class: cls }) => {
+    if (t?.input === 0 && t.output === 0 && !hasUsage(t) && !cls?.unbilled && !cls?.non_inference &&
+        !t.missing?.input && !t.missing?.output) t.missing = { input: true, output: true };
+  };
+  if (!freeCount(row)) restore(row);
+  for (const sub of row.sub_usage || []) restore(sub);
+}
+
 // A quote supersedes the measurement fallback. Pre-quote history needs the
 // same exclusions as the daemon: a count or pre-routing rejection is free,
 // but a dispatched failure without counters supplies no basis for an average.
@@ -217,11 +232,9 @@ export function incompleteMeasurement(row, cost) {
     (t?.missing?.input || t?.missing?.output || (!hasUsage(t) && !(t?.input === 0 && t?.output === 0)));
   if (row.sub_usage?.some(missing)) return true;
   if (!missing(row)) return false;
-  const count = row.method === 'POST' && typeof row.path === 'string' &&
-    row.path.split('?', 1)[0] === '/v1/messages/count_tokens' && !hasUsage(row.tokens);
   const rejected = row.group == null && row.account == null && row.tokens == null && !row.sub_usage?.length &&
     row.status >= 400 && row.status < 600;
-  return !count && !rejected;
+  return !freeCount(row) && !rejected;
 }
 
 /** Cost of one activity row: the daemon's own number when it has one (it already includes the

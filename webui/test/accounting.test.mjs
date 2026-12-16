@@ -485,6 +485,27 @@ test('unquoted dispatched failures stay incomplete across replay until a matchin
   check(false);
 });
 
+test('legacy zero defaults stay uncertain after history load unless the writer recorded coverage', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'llmux-zero-defaults-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'activity.jsonl');
+  const tokens = { input: 0, output: 0 };
+  const old = { ...row, kind: 'user', id: 1, ts_ms: row.at_ms, account: 'fixture', group: 'claude',
+    tokens, method: 'POST', path: '/v1/messages', status: 502 };
+  for (const [extra, gap] of [[{}, true], [{ explicit_zeros: true }, false],
+    [{ tokens: { input: 5, output: 1 }, sub_usage: [{ tokens }] }, true],
+    [{ path: '/v1/messages/count_tokens' }, false], [{ price_class: { unbilled: true } }, false]]) {
+    await writeFile(file, JSON.stringify({ ...old, ...extra }));
+    const ix = new SessionIndex();
+    ix.rates.set(model, rates);
+    await ix.loadHistory(file);
+    const card = ix.card(ix.get(sessionId), 2000);
+    assert.deepEqual([card.costIncomplete, ix.bucketQuote(hour(ix)).costIncomplete], [gap, gap]);
+    const saved = [...ix.get(sessionId).rows.values()][0];
+    assert.deepEqual((saved.sub_usage?.[0] ?? saved).tokens.missing, gap ? { input: true, output: true } : undefined);
+  }
+});
+
 test('missing historical usage stays separate from a measured zero, a free count and a priced advisor', () => {
   const dispatched = { ...row, id: 1, group: 'claude', account: 'fixture', method: 'POST', path: '/v1/messages', tokens: null };
   for (const [extra, expected, gap] of [

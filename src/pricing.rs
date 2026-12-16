@@ -340,11 +340,34 @@ impl PriceClass {
             && sub_usage.is_empty();
         let count = method == "POST"
             && crate::proxy::classify::is_token_count(path)
-            && tokens.is_none_or(|t| t.total() == 0 && t.web_search_requests.unwrap_or(0) == 0);
+            && tokens.is_none_or(TokenCounts::is_zero);
         if count || rejected {
-            Self::NON_INFERENCE
+            Self {
+                non_inference: true,
+                ..self
+            }
         } else {
             self
+        }
+    }
+
+    /// Older writers used numeric defaults even for wholly absent usage.
+    /// Do not turn those defaults into evidence, or erase a one-sided marker.
+    pub(crate) fn restore_legacy_zeros(
+        self,
+        tokens: &mut Option<TokenCounts>,
+        sub_usage: &mut [crate::tui::SubUsage],
+    ) {
+        let restore = |class: Self, t: &mut TokenCounts| {
+            if t.is_zero() && t.missing.is_empty() {
+                t.missing = class.missing_counts(None);
+            }
+        };
+        if let Some(t) = tokens {
+            restore(self, t);
+        }
+        for sub in sub_usage {
+            restore(sub.price_class, &mut sub.tokens);
         }
     }
 
@@ -353,13 +376,7 @@ impl PriceClass {
         if self.non_inference || self.unbilled {
             return Default::default();
         }
-        tokens.map_or(
-            crate::tui::MissingCounts {
-                input: true,
-                output: true,
-            },
-            |t| t.missing,
-        )
+        tokens.map_or(crate::tui::MissingCounts::BOTH, |t| t.missing)
     }
 
     /// Whether this is the standard class.
@@ -437,8 +454,8 @@ impl PriceClass {
     }
 }
 
-/// Recover only the operation, leaving historical pricing facts intact.
-pub(crate) fn classify_operation(event: &mut crate::tui::ActivityEvent) {
+/// Recover the operation and any legacy measurement gaps, never the rate tier.
+pub(crate) fn classify_operation(event: &mut crate::tui::ActivityEvent, explicit_zeros: bool) {
     if let crate::tui::ActivityEvent::RequestFinished {
         method,
         path,
@@ -459,6 +476,9 @@ pub(crate) fn classify_operation(event: &mut crate::tui::ActivityEvent) {
             group.as_deref(),
             sub_usage,
         );
+        if !explicit_zeros {
+            price_class.restore_legacy_zeros(tokens, sub_usage);
+        }
     }
 }
 
@@ -471,7 +491,7 @@ pub(crate) fn classify_operation(event: &mut crate::tui::ActivityEvent) {
 /// mark on it) and the request's day and geography, never as an unbilled
 /// refusal. Every other event is left alone.
 pub fn classify_finished(event: &mut crate::tui::ActivityEvent, at: std::time::SystemTime) {
-    classify_operation(event);
+    classify_operation(event, true);
     let crate::tui::ActivityEvent::RequestFinished {
         tokens,
         group,

@@ -34,6 +34,11 @@ pub struct MissingCounts {
 }
 
 impl MissingCounts {
+    pub(crate) const BOTH: Self = Self {
+        input: true,
+        output: true,
+    };
+
     pub fn is_empty(&self) -> bool {
         !self.input && !self.output
     }
@@ -104,6 +109,10 @@ impl TokenCounts {
             .saturating_add(self.output)
             .saturating_add(self.cache_read.unwrap_or(0))
             .saturating_add(self.cache_creation.unwrap_or(0))
+    }
+
+    pub(crate) fn is_zero(&self) -> bool {
+        self.total() == 0 && self.web_search_requests.unwrap_or(0) == 0
     }
 
     /// Counter-wise saturating sum; an optional counter is present iff

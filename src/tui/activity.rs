@@ -1048,6 +1048,10 @@ pub(crate) struct PersistedRequest {
     pub status: u16,
     pub duration_ms: u64,
     pub tokens: Option<TokenCounts>,
+    /// Applies to the whole record, including sub-usage. Only needed when a
+    /// measured all-zero counter set could be mistaken for legacy defaults.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    explicit_zeros: bool,
     pub group: Option<String>,
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1172,6 +1176,10 @@ impl PersistedRequest {
             status: *status,
             duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
             tokens: *tokens,
+            explicit_zeros: tokens
+                .iter()
+                .chain(sub_usage.iter().map(|s| &s.tokens))
+                .any(|t| t.is_zero() && t.missing.is_empty()),
             group: group.clone(),
             model: model.clone(),
             context_model: context_model.clone(),
@@ -1540,8 +1548,9 @@ impl ActivityLog {
                 .cost_usd
                 .zip(record.priced)
                 .map(|(usd, priced)| crate::pricing::RequestPrice { usd, priced });
+            let explicit_zeros = record.explicit_zeros;
             let (event, ts) = record.into_event();
-            self.apply_recorded(event, ts, price, prices);
+            self.apply_recorded(event, ts, price, prices, explicit_zeros);
         }
         Ok(())
     }
@@ -2237,7 +2246,7 @@ impl ActivityLog {
 
     #[cfg(test)]
     fn apply(&mut self, event: ActivityEvent, now: SystemTime) {
-        self.apply_recorded(event, now, None, &HashMap::new());
+        self.apply_recorded(event, now, None, &HashMap::new(), true);
     }
 
     /// Recover pre-marker operations before pricing the client aggregate.
@@ -2248,8 +2257,9 @@ impl ActivityLog {
         now: SystemTime,
         price: Option<crate::pricing::RequestPrice>,
         prices: &HashMap<String, crate::pricing::ModelPrice>,
+        explicit_zeros: bool,
     ) {
-        crate::pricing::classify_operation(&mut event);
+        crate::pricing::classify_operation(&mut event, explicit_zeros);
         let current = crate::dashboard::event_price(&event, prices);
         self.apply_with_price(event, now, price, current);
     }

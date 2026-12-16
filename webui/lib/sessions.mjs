@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { readTranscript, messagesToEntries, transcriptMeta, listSubagents, recoverMessages, parseResponse } from './transcript.mjs';
-import { solveRates, avgPerRequest, rowQuote, rowTokens, estimateTokens, classKey, hasUsage, reportedCost, incompleteMeasurement } from './pricing.mjs';
+import { solveRates, avgPerRequest, rowQuote, rowTokens, estimateTokens, classKey, hasUsage, reportedCost, incompleteMeasurement, restoreLegacyZeros } from './pricing.mjs';
 import { parseRawMeta } from './rawmeta.mjs';
 import { cleanPrompt, promptOf } from './overview.mjs';
 export { promptOf };
@@ -322,6 +322,7 @@ export class SessionIndex {
       if (!line.startsWith('{')) continue;
       let o; try { o = JSON.parse(line); } catch { continue; }
       if (!o.ts_ms) continue;
+      restoreLegacyZeros(o);
       this.addRow({ kind: 'request', id: o.id, at_ms: o.ts_ms, method: o.method, path: o.path, endpoint: o.endpoint, account: o.account, status: o.status, duration_ms: o.duration_ms, tokens: o.tokens, group: o.group, model: o.model, context_model: o.context_model, codex_context_window: o.codex_context_window, codex_session_id: o.codex_session_id, effort: o.effort, fast: o.fast, ttfb_ms: o.ttfb_ms, ttft_ms: o.ttft_ms, gen_ms: o.gen_ms, aborted: o.aborted, msg_kind: o.kind, tenant: o.tenant, user_id: o.user_id, excerpt: o.excerpt, sub_usage: o.sub_usage, price_class: o.price_class, priced: o.priced, cost_usd: o.cost_usd ?? null, _hist: true });
       this.backfill.rows++;
     }

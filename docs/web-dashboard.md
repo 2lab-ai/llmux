@@ -270,7 +270,11 @@ In **기간별**, only a row with `rate_known: true` can contribute a partial
   a stale quote and restores the estimate. It remains marked incomplete.
   Without counters, an attempted inference adds no invented average and
   stays incomplete, even when its old record has no `priced` or `cost_usd`.
-  A free count, a pre-routing rejection or a measured zero is different.
+  Old activity can contain zero defaults even when the upstream sent no usage.
+  Unless `explicit_zeros` confirms the measurement, the console treats an
+  all-zero inference as unconfirmed. This also applies to sub-inferences.
+  It never replaces a saved quote. Free counts, rejections before routing
+  and unbilled refusals remain separate.
 - A partial hour or day with `rate_known: true` can establish the rate for
   measured counters. For example, $8 for two million known input tokens can
   price an older million-token input at $4. This says nothing about the

@@ -39,7 +39,11 @@ PostgreSQL schema adds it as `text NOT NULL DEFAULT ''` and the loader copies
 it verbatim. Preserve optional facts such as `non_inference` and
 `"missing":{"output":true}` in this JSON. The latter marks an unreported
 counter stored numerically as zero; it does not select a different rate.
-Rows written before the marker cannot distinguish a missing count from zero.
+Keep `"explicit_zeros":true` too. It distinguishes a measured zero from
+older all-zero inferences whose input and output are unconfirmed. Check for
+those rows before summing a group: a positive charge must not hide a gap.
+Allow the history check (`health.importing: false` with no import errors) to finish
+before taking a snapshot.
 
 Bookkeeping tables (`meta`, `metrics_jsonl_imports`, `metrics_exports`,
 `metrics_day_rev`) describe the SQLite files and their archives. They are not
