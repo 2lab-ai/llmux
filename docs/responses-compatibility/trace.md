@@ -424,10 +424,12 @@ Text and reasoning use separate legacy cursors. For a message addressed first
 by index and later by ID, retain the unresolved writes in receipt order. A
 linking event can release them immediately. At terminal, accept a missing
 alias only if exactly one candidate's accumulated prefix and deltas fit the
-full text. With no output array, an explicitly named and closed message can
-stand alone beside an empty announcement without borrowing its phase. Never
-use this fallback for arguments. Consecutive identical anonymous closes are
-retries; a new announcement starts another message.
+full text. If later IDs or indexes rule out every earlier message, keep the
+distinct message and check its snapshots against its own bytes, even when the
+final array omits it. With no output array, an explicitly named and closed
+message can stand alone beside an empty announcement without borrowing its
+phase. Never use these text rules for arguments. Consecutive identical
+anonymous closes are retries; a new announcement starts another message.
 
 **Upstream text is relayed verbatim.** Deltas are appended byte-for-byte; there is no
 regex, no scrub, no filter. Literal XML, `<…>`-looking text, or anything else
@@ -549,6 +551,9 @@ full formatting, lint and regression gate with `just check`.
 
 ## Trace deviations
 
+- **MODIFIED (2026-12-16)** If a delayed ID rules out the only possible
+  earlier owner, replay the independent text under its own address. See
+  `sparse_text_keeps_a_separate_snapshot_after_the_only_candidate_gets_another_id`.
 - **MODIFIED (2026-12-16)** A failed status or non-null provider error wins
   over the outer event name and cap reason. Test:
   `failed_terminal_cannot_release_a_tool_even_with_a_cap_reason`.
