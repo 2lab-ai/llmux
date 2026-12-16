@@ -4514,6 +4514,138 @@ mod tests {
     }
 
     #[test]
+    fn compact_output_matches_queued_text_prefixes_not_array_offsets() {
+        let message =
+            |s: &str| json!({"type":"message","content":[{"type":"output_text","text":s}]});
+        let mut first = message("ab");
+        first["id"] = json!("x");
+        first["output_index"] = json!(0);
+        let mut y = message("c");
+        y["id"] = json!("y");
+        let mut z = message("d");
+        z["id"] = json!("z");
+        let start =
+            |i, s| json!({"type":"response.output_item.added","output_index":i,"item":message(s)});
+        let mut prefix = vec![
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"a"}),
+            json!({"type":"response.output_text.delta","item_id":"x","delta":"b"}),
+            start(1, "c"),
+            start(2, "d"),
+        ];
+        for in_batch in [false, true] {
+            let mut frames = prefix.clone();
+            if !in_batch {
+                frames.push(json!({"type":"response.output_item.done","item":first}));
+            }
+            for mut batch in [
+                vec![y.clone(), z.clone()],
+                vec![z.clone(), y.clone()],
+                vec![y.clone()],
+            ] {
+                if in_batch {
+                    batch.insert(0, first.clone());
+                }
+                for end in terminal_batches(json!(batch)) {
+                    let mut turn = frames.clone();
+                    turn.push(end);
+                    let (c, wire) = run_with(
+                        ResponsesSseConverter::new().with_client_delivery(true, None),
+                        &turn,
+                    );
+                    assert_eq!(c.error_message(), None, "{turn:?}");
+                    assert_closed_blocks(&wire);
+                    assert_eq!(streamed_text(&wire), "abcd");
+                    assert_eq!(
+                        c.into_message_json().unwrap()["content"],
+                        json!([
+                            {"type":"text","text":"ab"},{"type":"text","text":"c"},{"type":"text","text":"d"}
+                        ])
+                    );
+                }
+            }
+        }
+        prefix[3] = start(2, "c");
+        prefix.push(json!({"type":"response.output_item.done","item":first}));
+        let tool = json!({"type":"function_call","call_id":"bad","name":"Read","status":"completed","arguments":"{}"});
+        for end in terminal_batches(json!([tool, y])) {
+            let mut invalid = prefix.clone();
+            invalid.push(end);
+            assert_rejected_before_delivery(&invalid);
+        }
+    }
+
+    #[test]
+    fn compact_output_uses_queued_suffixes_to_distinguish_shared_prefixes() {
+        let mut frames = vec![
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"a"}),
+            json!({"type":"response.output_text.delta","item_id":"x","delta":"b"}),
+        ];
+        let mut output = Vec::new();
+        for (index, id, suffix) in [(1, "y", "c"), (2, "z", "d")] {
+            frames.push(json!({"type":"response.output_item.added","output_index":index,"item":{"type":"message","content":[{"type":"output_text","text":"same-"}]}}));
+            frames.push(
+                json!({"type":"response.output_text.delta","output_index":index,"delta":suffix}),
+            );
+            output.push(json!({"type":"message","id":id,"content":[{"type":"output_text","text":format!("same-{suffix}")}]}));
+        }
+        frames.push(json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"x","content":[{"type":"output_text","text":"ab"}]}}));
+        output.reverse();
+        for end in terminal_batches(json!(output)) {
+            let mut turn = frames.clone();
+            turn.push(end);
+            let (c, wire) = run(&turn);
+            assert_eq!(c.error_message(), None);
+            assert_closed_blocks(&wire);
+            assert_eq!(streamed_text(&wire), "absame-csame-d");
+            let m = c.into_message_json().unwrap();
+            assert_eq!(m["content"][1]["text"], "same-c");
+            assert_eq!(m["content"][2]["text"], "same-d");
+        }
+    }
+
+    #[test]
+    fn compact_output_checks_each_part_of_deferred_closes() {
+        let mut frames = vec![
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"a"}),
+            json!({"type":"response.output_text.delta","item_id":"x","delta":"b"}),
+        ];
+        let mut output = Vec::new();
+        for (index, id, text) in [(1, "y", "c"), (2, "z", "d")] {
+            frames.push(json!({"type":"response.output_item.added","output_index":index,"item":{"type":"message","content":[]}}));
+            let mut item = json!({"type":"message","content":[{"type":"output_text","text":"="},{"type":"output_text","text":text}]});
+            frames
+                .push(json!({"type":"response.output_item.done","output_index":index,"item":item}));
+            item["id"] = json!(id);
+            output.push(item);
+        }
+        frames.push(json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"x","content":[{"type":"output_text","text":"ab"}]}}));
+        output.reverse();
+        for end in terminal_batches(json!(output)) {
+            let mut turn = frames.clone();
+            turn.push(end);
+            let (c, wire) = run(&turn);
+            assert_eq!(c.error_message(), None);
+            assert_eq!(streamed_text(&wire), "ab=c=d");
+            let m = c.into_message_json().unwrap();
+            assert_eq!(m["content"][2]["text"], "c");
+            assert_eq!(m["content"][4]["text"], "d");
+        }
+    }
+
+    #[test]
+    fn empty_terminal_content_does_not_contradict_an_indexed_message() {
+        for end in terminal_batches(json!([{"id":"x","type":"message","content":[]}])) {
+            let (c, wire) = run(&[
+                json!({"type":"response.output_text.delta","output_index":0,"delta":"abc"}),
+                end,
+            ]);
+            assert_eq!(c.error_message(), None);
+            assert_eq!(streamed_text(&wire), "abc");
+            assert_eq!(c.into_message_json().unwrap()["content"][0]["text"], "abc");
+        }
+    }
+
+    #[test]
     fn ownership_compact_text_can_match_a_unique_content_prefix() {
         let (c, events) = run(&[
             json!({"type":"response.output_text.delta","item_id":"a","delta":"one"}),

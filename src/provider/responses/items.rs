@@ -265,10 +265,14 @@ pub(super) struct TextWrite {
 
 impl TextWrite {
     fn snapshot(&self) -> Option<&str> {
+        self.snapshot_at(self.part)
+    }
+
+    fn snapshot_at(&self, part: u64) -> Option<&str> {
         match &self.data {
-            TextData::Delta(_) | TextData::Announcement(_) => None,
-            TextData::Snapshot(v) | TextData::PartDone(v) => v.as_str(),
-            TextData::ItemDone(v) => v["content"][self.part as usize]["text"].as_str(),
+            TextData::ItemDone(v) => v["content"][part as usize]["text"].as_str(),
+            TextData::Snapshot(v) | TextData::PartDone(v) if self.part == part => v.as_str(),
+            _ => None,
         }
     }
 
@@ -343,6 +347,64 @@ pub(super) enum TextData {
     Snapshot(Value),
     PartDone(Value),
     ItemDone(Value),
+}
+
+/// Before the last address is bound, the other alias may still supply bytes
+/// between known deltas. Rule out impossible matches now; replay validates
+/// the exact concatenation after binding. Never use text to match calls.
+#[derive(Default)]
+struct TextEvidence<'a> {
+    prefix: &'a str,
+    writes: Vec<&'a TextWrite>,
+}
+
+impl TextEvidence<'_> {
+    fn matches(&self, part: u64, text: &str) -> bool {
+        let Some(mut rest) = text.strip_prefix(self.prefix) else {
+            return false;
+        };
+        for write in &self.writes {
+            match &write.data {
+                TextData::Announcement(value) => {
+                    let Some(tail) = value.as_str().and_then(|p| text.strip_prefix(p)) else {
+                        return false;
+                    };
+                    if tail.len() < rest.len() {
+                        rest = tail;
+                    }
+                }
+                TextData::Delta(bytes) => {
+                    let Some((_, tail)) = rest.split_once(bytes.as_str()) else {
+                        return false;
+                    };
+                    rest = tail;
+                }
+                _ if write.snapshot_at(part).is_some_and(|s| s != text) => return false,
+                _ => {}
+            }
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct TextParts<'a>(HashMap<u64, TextEvidence<'a>>);
+
+impl TextParts<'_> {
+    fn matches(&self, snapshot: &Value) -> bool {
+        let Some(parts) = snapshot["content"].as_array() else {
+            return true;
+        };
+        // An empty close supplies no new bytes. An explicit empty text
+        // snapshot, on the other hand, still has to agree with the prefix.
+        parts.is_empty()
+            || self.0.iter().all(|(&index, evidence)| {
+                parts
+                    .get(index as usize)
+                    .and_then(|p| p["text"].as_str())
+                    .is_some_and(|text| evidence.matches(index, text))
+            })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -495,10 +557,46 @@ impl OutputItems {
         Ok(())
     }
 
+    /// Build the same prefix evidence for both layout checks. An announcement
+    /// reserves a slot immediately, even when its bytes must wait for a link.
+    fn prefixes<'a>(&'a self, blocks: &'a [AggBlock]) -> Result<Vec<TextParts<'a>>, &'static str> {
+        let mut prefixes: Vec<_> = self.slots.iter().map(|_| TextParts::default()).collect();
+        for block in blocks {
+            if let Some(part) = block.part.filter(|_| !block.text.is_empty()) {
+                prefixes[block.item].0.entry(part).or_default().prefix = &block.text;
+            }
+        }
+        for write in &self.text {
+            let Some(id) = self.lookup(&write.address)? else {
+                continue;
+            };
+            let parts = &mut prefixes[id].0;
+            if let TextData::ItemDone(item) = &write.data {
+                // An item close covers the entire message, not just part zero.
+                if let Some(content) = item["content"].as_array() {
+                    for (i, part) in content.iter().enumerate() {
+                        if part["type"] == "output_text" {
+                            parts.entry(i as u64).or_default().writes.push(write);
+                        }
+                    }
+                }
+            } else {
+                parts.entry(write.part).or_default().writes.push(write);
+            }
+        }
+        Ok(prefixes)
+    }
+
     /// A full legacy array may bridge a missing index, but only after verifying
     /// a one-to-one layout against *all* streamed items (including hidden ones).
     /// A new tool identity is never evidence that this layout is full.
-    fn full_layout(&self, batch: &[OutputItem], owners: &[Option<usize>]) -> Option<Vec<usize>> {
+    fn full_layout(
+        &self,
+        batch: &[OutputItem],
+        owners: &[Option<usize>],
+        output: &[Value],
+        prefixes: &[TextParts<'_>],
+    ) -> Option<Vec<usize>> {
         if batch.len() != self.slots.len() {
             return None;
         }
@@ -515,7 +613,9 @@ impl OutputItems {
                 return None;
             }
             if owners[i].is_none() {
-                if item.ty != slot.ty {
+                if item.ty != slot.ty
+                    || (slot.kind() == Some(BlockKind::Text) && !prefixes[pos].matches(&output[i]))
+                {
                     return None;
                 }
                 // An indexed, typed legacy entry can fill one remaining hole.
@@ -540,7 +640,7 @@ impl OutputItems {
         &self,
         item: &OutputItem,
         snapshot: &Value,
-        blocks: &[AggBlock],
+        prefixes: &[TextParts<'_>],
         reserved: &[bool],
     ) -> Result<Option<usize>, &'static str> {
         if !matches!(item.kind(), Some(BlockKind::Text | BlockKind::Thinking)) {
@@ -553,21 +653,8 @@ impl OutputItems {
                 continue;
             }
             compatible = true;
-            // A terminal message must extend every previously emitted part.
-            // Text can disambiguate content, never a tool's arguments.
-            if let Some(parts) = snapshot["content"].as_array() {
-                if blocks
-                    .iter()
-                    .filter(|b| b.item == pos && !b.text.is_empty())
-                    .any(|b| {
-                        b.part
-                            .and_then(|i| parts.get(i as usize))
-                            .and_then(|p| p["text"].as_str())
-                            .is_none_or(|text| !text.starts_with(&b.text))
-                    })
-                {
-                    continue;
-                }
+            if !prefixes[pos].matches(snapshot) {
+                continue;
             }
             if owner.replace(pos).is_some() {
                 return Err("ambiguous output item");
@@ -624,7 +711,8 @@ impl OutputItems {
             .iter()
             .map(|a| self.lookup(a))
             .collect::<Result<_, _>>()?;
-        if let Some(layout) = self.full_layout(&batch, &owners) {
+        let prefixes = self.prefixes(blocks)?;
+        if let Some(layout) = self.full_layout(&batch, &owners, output, &prefixes) {
             for (i, pos) in layout.into_iter().enumerate() {
                 // A verified offset can locate a legacy repeat, but cannot
                 // authorize new input or finish a prefix without an address.
@@ -658,7 +746,7 @@ impl OutputItems {
                         self.check_partial_tool(item, pos, blocks, &reserved)?;
                     }
                 } else {
-                    *owner = self.legacy_content(item, snapshot, blocks, &reserved)?;
+                    *owner = self.legacy_content(item, snapshot, &prefixes, &reserved)?;
                     if let Some(pos) = *owner {
                         reserved[pos] = true;
                     }

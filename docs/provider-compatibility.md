@@ -377,6 +377,9 @@ even for identical text. An unresolved message keeps its place from the first
 fragment: later messages and tools wait rather than taking its position.
 Once linked, both the ID and the index belong to the message. A tool cannot
 reuse either. The queue holds at most 4,096 unresolved writes per turn.
+If the final list omits messages, llmux checks each text part against both
+queued and delivered text. A repeated opening is not another delta. An empty
+content list contributes no text. An ambiguous match fails the turn.
 Reasoning events do not displace unaddressed text. Repeated tool announcements
 do not append arguments twice.
 

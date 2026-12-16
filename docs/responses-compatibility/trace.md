@@ -430,7 +430,11 @@ Reorder only the suffix that has never reached the wire. Published indexes
 and the current open block stay fixed.
 
 At terminal, consider the queued and delivered bytes on both sides of a
-possible link. Exactly one candidate must fit the full text. Incompatible IDs,
+possible link. Before using a full layout or matching a shorter array, check
+all announced prefixes, ordered deltas and complete text parts. An empty
+content array supplies no bytes. A surviving match still has to pass exact
+replay; seeing a delta somewhere in a snapshot does not authorize a gap.
+Exactly one candidate must fit the full text. Incompatible IDs,
 indexes or distinct full snapshots can rule out all prior owners. Then replay
 the independent message against its own snapshots, even if the final array
 omits it. With no output array, a named and closed message can stand beside an
@@ -535,6 +539,8 @@ All in `src/provider/responses.rs::tests`; gate
 | 45 | `sparse_text_keeps_its_place_before_later_messages_and_tools`, `announced_text_cannot_overtake_a_linked_sibling_waiting_for_the_wire` | T3 §3 | a later message or tool starting before a delayed message |
 | 46 | `late_start_keeps_the_position_of_the_first_deferred_byte`, `sparse_text_validates_a_late_announcement_in_receipt_order` | T3 §3 | reordering an earlier fragment or counting an announced prefix twice |
 | 47 | `sparse_text_checks_both_queued_snapshots_before_joining_late_aliases`, `replayed_text_keeps_both_addresses_when_a_late_start_names_only_one` | T3 §3, §5 | confusing a continuation with a separate message or letting a tool reuse its address |
+| 48 | `compact_output_matches_queued_text_prefixes_not_array_offsets`, `compact_output_uses_queued_suffixes_to_distinguish_shared_prefixes` | T3 §3 | confusing two queued starts when a final list omits or reorders messages |
+| 49 | `compact_output_checks_each_part_of_deferred_closes`, `empty_terminal_content_does_not_contradict_an_indexed_message` | T3 §3 | overlooking later parts or treating absent text as an explicit empty string |
 
 ## File map
 
@@ -561,6 +567,10 @@ full formatting, lint and regression gate with `just check`.
 
 ## Trace deviations
 
+- **MODIFIED (2026-12-16)** Match terminal text using the same per-part
+  evidence for full and compact lists. Previously, two queued announcements
+  could look like empty blocks and make an otherwise unique match ambiguous.
+  Keep the exact replay and tool validation separate. See groups 48–49.
 - **MODIFIED (2026-12-16)** A deferred message keeps its first event’s
   position. A later announcement reserves its slot and phase immediately but
   checks its prefix in receipt order, after the earlier bytes. This prevents
