@@ -1,100 +1,70 @@
 # llmux Islands presentation contract
 
-Status: implementation contract for the macOS preservation boundary and the
-Linux/KDE alignment pass.
+The Linux preview follows the shipped macOS workspace, Statistics and menu
+hierarchy. Stable Linux v0.2.28 retains the earlier presentation. The SwiftUI
+and Qt shells share Rust state, actions and privacy rules. Each renders its
+own native controls.
 
-## Platform boundary
+## Linux geometry and motion
 
-The two native shells share semantic state, actions, privacy rules, and
-receipts. They do not share a widget tree or a visual redesign.
+Dimensions are device-independent pixels. [Main.qml](../../../llmux-islands-linux/qml/Main.qml)
+owns the window and [IslandMotion.qml](../../../llmux-islands-linux/qml/IslandMotion.qml)
+owns the transition.
 
-- macOS preserves the native SwiftUI/AppKit presentation from commit
-  `57df760cb57ba811d2a29bcddeb149eb7c4a04ad`, the parent of
-  `5a82089 refactor(islands): renew native surfaces with advanced disclosure`.
-  The visible restoration is judged against that tree, not against a newly
-  interpreted approximation. Non-visual canonical account fields, privacy-safe
-  accessibility labels, compile guards, shared-core behavior, and existing
-  receipt content remain.
-- Linux/KDE keeps the current monochrome, minimal presentation and its
-  contextual `Advanced` disclosure. This document only normalizes geometry,
-  alignment, and rhythm; it does not introduce another visual direction.
-- The named `openai` UI/UX reference applies only to the Linux/KDE shell in
-  this pass: black canvas, white ink, opacity tiers, square internal controls,
-  flat surfaces, and no decorative color, shadow, gradient, or blur.
+| Surface | Geometry |
+| --- | --- |
+| Closed | 38 high, at least 232 wide without a camera gap, top and bottom radii 6 and 14 |
+| Usage and Statistics | 600 content width plus 31 on each side |
+| Menu | 480 content width plus 31 on each side |
+| Open panel | Header 38, bottom inset 14, shadow allowance 6, top and bottom radii 19 and 24 |
+| Account tiles | Two equal columns with a 10 gap, one column below 470 content width |
+| Controls | Default height 26, horizontal padding 10, radius 6, menu row height 36 |
 
-## Linux alignment tokens
+Live pages narrow to fit the active screen and scroll when their content
+exceeds the available height. Usage follows content height. Statistics
+holds at 640 across tabs. The menu grows from 520 to 700 for connection,
+events or diagnostics. Cap these last two surfaces at screen height minus
+72 before the shadow. Fixture captures use the target widths and
+page-specific heights. The toolbar and body share the same side insets.
 
-All dimensions are device-independent QML pixels. The scale is based on 4px
-increments, with two documented optical exceptions for segmented-control
-insets and icon-to-label spacing.
+- Keep the top center fixed. Grow the shoulders first on reveal and tuck
+  the content upward on close. Reverse from the current shape.
+- A full reveal targets 225 ms, a full close 175 ms and a page change 130 ms.
+  Shorten interrupted transitions. Move the grid over 135 ms after attention
+  triage. Routine dashboard polls leave the grid in place.
+- Render intermediate shapes in Qt Quick. Publish final window metrics to
+  Rust and keep the native input mask aligned with the visible panel.
+- Use immediate transitions for fixture snapshots, a zero KDE animation
+  duration or `LLMUX_ISLANDS_REDUCE_MOTION=1`.
 
-| Token | Value | Use |
-|---|---:|---|
-| `spaceXs` | 4 | compact metadata separation |
-| `spaceSm` | 8 | adjacent actions, peer cards, ordinary rows |
-| `spaceMd` | 12 | header item rhythm and medium separation |
-| `spaceLg` | 16 | form columns and strong internal separation |
-| `pagePadding` | 24 | left and right page/header gutter |
-| `sectionSpacing` | 24 | separation between top-level sections |
-| `cardPadding` | 16 | content inset inside bordered cards |
-| `peerGap` | 8 | gap between equal-rank cards and metric tiles |
-| `formColumnGap` | 16 | gap from a field label to its control |
-| `fieldLabelWidth` | 104 | right-aligned form-label column |
-| `controlHeight` | 32 | button, field, combo, switch, checkbox, delegate |
-| `controlPaddingX` | 12 | horizontal button/field content inset |
-| `iconTextGap` | 6 | optical exception between icon and label |
-| `segmentInset` | 2 | optical exception inside segmented control |
-| `segmentItemHeight` | 28 | selected/unselected segment target |
-| `chipPaddingX` | 8 | compact status-chip horizontal inset |
-| `chipPaddingY` | 4 | compact status-chip vertical inset |
-| `headerHeight` | 56 | expanded shell toolbar height |
-| `navigationWidth` | 300 | three-route segmented navigation width |
+## Interaction
 
-## Linux geometry rules
+Hover for 300 ms to open. Leaving starts a 500 ms timer only for hover-opened
+panels. Reentry cancels it. Clicking inside pins the panel. Protect active
+editors, menus and the folder picker. The header center or Esc closes the
+panel. A completed close resets the next page to Usage.
 
-1. At the 960px receipt width, every page spans `x=24...936`. The header brand
-   begins at `x=24`, and the connection status ends at `x=936`; native toolbar
-   padding must not add another inset.
-2. Card content spans `x=40...920` when the card itself spans the page. Forms
-   use a 104px right-aligned label column and a 16px column gap, so controls in
-   a full-width card begin at `x=160`.
-3. Buttons, text fields, combo boxes, switches, checkboxes, item delegates,
-   segmented navigation, and status controls use a 32px row height. Labels and
-   icons are vertically centered inside that invariant box.
-4. Adjacent actions are content-width, share 12px horizontal padding, and are
-   separated by exactly 8px. Primary emphasis may invert fill/ink but must not
-   change bounds.
-5. Two-column account cards, summary metrics, heatmap cards, and platform
-   diagnostic peers use equal-width cells with an 8px gutter. Content length
-   must not resize one peer relative to another.
-6. Form rows use an 8px vertical gap and a 16px label/control gap. No page may
-   inherit platform-style layout spacing for these relationships.
-7. Body and control labels remain system sans at 12px. Form/metadata labels
-   remain 11px; identifiers, timestamps, endpoints, and tabular telemetry may
-   use the existing monospace family. Text alignment uses actual center/right
-   properties rather than padding guesses.
-8. Keyboard focus, disabled-state legibility, semantic warning/error/success
-   color, and the default-versus-Advanced information hierarchy remain intact.
+The menu button and `Ctrl+,` toggle the menu and prior page. Usage and
+Statistics are menu rows with `Ctrl+1` and `Ctrl+2` shortcuts.
+
+- [Usage](../../../llmux-islands-linux/qml/Usage.qml) shows connection state,
+  setup, local project controls, attention rows and account tiles. Retain
+  minimized or dismissed issues by account and condition. A new issue stays
+  above the grid. Keep the selected client and folder in memory only.
+- [Gauges](../../../llmux-islands-linux/qml/UsageGauge.qml) show quota and
+  time remaining as two ten-segment tracks. Offset Fable by three pixels
+  and turn it red only when the daemon marks it constraining. Preserve
+  unavailable readings. Display only projected names and safe plan labels.
+- [Statistics](../../../llmux-islands-linux/qml/Statistics.qml) has Overview,
+  Models, Clients and Health. Activity and operation details open in Overview.
+- [Menu](../../../llmux-islands-linux/qml/Menu.qml) provides display controls,
+  connection settings, updates, events, autostart and diagnostics.
 
 ## Verification
 
-The implementation is accepted only when all of the following are true:
-
-- the macOS presentation matches the `57df760` pre-renewal tree at the defined
-  visual boundary; its Usage, Statistics, and Menu full-surface captures plus
-  the readable receipt-detail crop retain the original visual language;
-- Linux component-contract tests assert both token values and their component
-  bindings;
-- the Linux test suite passes with local parallelism capped at `-j 2`;
-- all seven Linux production-renderer receipts show complete shell chrome,
-  equal peer widths, 24px outer gutters, 8px action/card gaps, and vertically
-  centered 32px controls;
-- no local Docker build is used; authoritative Arch/KDE rendering remains in
-  the existing GitHub Actions job.
-
-## Later macOS get-started amendment (2026-10-08)
-
-The earlier preserve-layout constraint remains the baseline for quota tiles,
-Statistics and the menu. The explicitly requested [get-started change](../../22-islands-get-started.md)
-adds a native setup state and project launcher above existing usage tiles. It does
-not adopt the KDE presentation or change shared reducer/ABI semantics.
+Run [the Linux gates](../../../llmux-islands-linux/README.md#verification)
+and compare the seven open-panel views and four closed labels. Check focus,
+pointer interaction, rapid reversals, reduced motion, long and masked names,
+missing readings, connection failures and narrow screens. Verify terminal
+requests with synthetic paths and a stand-in executable. Preserve the
+[historical captures](visual-receipts/) with their original geometry.

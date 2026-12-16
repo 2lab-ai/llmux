@@ -493,7 +493,11 @@ the upgrade is **unknown**; existing logs are not silently imported.
 
 ### Release availability
 
-See the [latest stable release](https://github.com/2lab-ai/llmux/releases/latest) for the current version. Preview tracks `main`. The table below compares earlier stable releases through v0.2.27 with preview.
+See the [latest stable release](https://github.com/2lab-ai/llmux/releases/latest) for the current version. Preview tracks `main`.
+
+**Linux Islands** first shipped on Homebrew with v0.2.28. That stable build retains the earlier layout. The [compact workspace](llmux-islands.md#native-presentation-boundaries), local **Start coding** launcher, attention controls and four Statistics tabs are in preview. Install the preview cask with its CLI or [switch channels](llmux-islands.md#install).
+
+The table below compares earlier stable releases through v0.2.27 with preview.
 
 | Feature | Stable 0.2.25 (2026-10-08) | Stable 0.2.26 (2026-10-26) | Stable 0.2.27 (2026-11-21) | Preview |
 |---|---|---|---|---|
@@ -502,8 +506,8 @@ See the [latest stable release](https://github.com/2lab-ai/llmux/releases/latest
 | Login expiry forecast (`login_expires_at_ms`, `· login 12d` in `status`, `LOGIN EXPIRING` dashboard warning 5 days ahead) | no | no | yes | yes |
 | Day-partitioned raw-io store (`store/raw-io/`, verified day archives, no retention deletion, `llmux raw-io`, `GET /llmux/raw-io/status`) | no | no | yes | yes |
 | `llmux run` / `llmux run --codex`, the four backend groups, schedulers, raw request viewer, remote mode, issued client keys, `/model` picker lineup | yes | yes | yes | yes |
-| Islands first-run setup screens (connecting / needs attention / no accounts / ready) and the Start coding launcher (Claude Code or Codex, project folder, Open in Terminal) | yes (source `7fe64d1`) | yes | yes | yes |
-| Authenticated local control between the Islands app and the daemon (`llmux islands-connection --port N` handoff; `LocalControlAuth`) | yes | yes | yes | yes |
+| macOS Islands first-run setup screens (connecting / needs attention / no accounts / ready) and the Start coding launcher (Claude Code or Codex, project folder, Open in Terminal) | yes (source `7fe64d1`) | yes | yes | yes |
+| Authenticated local control between macOS Islands and the daemon (`llmux islands-connection --port N` handoff; `LocalControlAuth`) | yes | yes | yes | yes |
 | `llmux env --codex` | yes | yes | yes | yes |
 | Haiku 5.5 catalog row (`haiku` → `claude-haiku-5-5[1m]`) | yes | yes | yes | yes |
 | Numeric combined auth states in `status` / Islands | yes | yes | yes | yes |
@@ -523,7 +527,7 @@ See the [latest stable release](https://github.com/2lab-ai/llmux/releases/latest
 | Subscription pools: a subscription lent to one key or a named pool, each key's pool order, `llmux pool …` / `llmux key pools`, `/llmux/pools*`, `pool` / `pool_label` / `pool_until` / `current_by_lane` in `/llmux/status` and `/llmux/dashboard`, the TUI `pool` column and the switcher's `d` pool picker, `GET /llmux/keys`, `activity.jsonl` and raw-io ([Subscription pools](#subscription-pools)) | no | no | no | yes |
 | A key holder's own view: `GET /llmux/me` for any live client key, `llmux me` ([Your own pools](#your-own-pools-llmux-me)) | no | no | no | yes |
 
-Note on 0.2.24 local control (an older stable, before the columns above): the 0.2.24 Islands app sends loopback requests without a key, while the daemon requires an admin credential on `/llmux/*`, so that app cannot read a daemon locally. This is confirmed from source (`LlmuxClient.swift`, `server.rs`), not reproduced in a running GUI. `llmux update` moves a 0.2.24 install to 0.2.25.
+macOS Islands v0.2.24 predates authenticated loopback control. Upgrade the app and CLI together with `llmux update`.
 
 Use the [Homebrew channel commands](#homebrew-channels) to install the matching cask and formula. `llmux channel preview` and `llmux channel stable` switch both when the cask is installed.
 

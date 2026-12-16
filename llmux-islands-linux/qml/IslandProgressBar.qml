@@ -1,28 +1,24 @@
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.Basic as Basic
 
-ProgressBar {
+Basic.ProgressBar {
     id: control
+    property color accentColor: IslandTheme.green
 
-    property color accentColor: IslandTheme.primaryText
-
-    implicitHeight: 9
-
+    padding: 0
+    implicitHeight: 5
     background: Rectangle {
-        implicitHeight: 9
-        radius: 0
+        implicitHeight: 5
+        radius: height / 2
         color: IslandTheme.surfaceRaised
-        border.color: IslandTheme.border
-        border.width: 1
     }
 
     contentItem: Item {
         clip: true
-
         Rectangle {
             width: control.indeterminate ? 0 : control.visualPosition * parent.width
             height: parent.height
-            radius: 0
+            radius: height / 2
             color: control.accentColor
         }
     }

@@ -10,9 +10,11 @@ fn main() {
     let builder = CxxQtBuilder::new_qml_module(
         QmlModule::new("io.twolab.LlmuxIslands")
             .qml_file("qml/Main.qml")
+            .qml_file("qml/IslandMotion.qml")
             .qml_file(QmlFile::from("qml/IslandTheme.qml").singleton(true))
             .qml_file("qml/IslandCard.qml")
             .qml_file("qml/IslandButton.qml")
+            .qml_file("qml/IslandIcon.qml")
             .qml_file("qml/IslandCheckBox.qml")
             .qml_file("qml/IslandComboBox.qml")
             .qml_file("qml/IslandDialog.qml")
@@ -27,6 +29,8 @@ fn main() {
             .qml_file("qml/IslandTextArea.qml")
             .qml_file("qml/IslandTextField.qml")
             .qml_file("qml/Usage.qml")
+            .qml_file("qml/StartCoding.qml")
+            .qml_file("qml/UsageGauge.qml")
             .qml_file("qml/Statistics.qml")
             .qml_file("qml/Menu.qml")
             .qml_file("qml/NotchShape.qml")
@@ -34,6 +38,7 @@ fn main() {
             .qml_file("qml/ClosedIsland.qml"),
     )
     .qt_module("Network")
+    .qt_module("Quick")
     .qt_module("Widgets")
     .files(["src/controller.rs", "src/qt_runtime.rs"])
     .cpp_file("src/qt_runtime.cpp")

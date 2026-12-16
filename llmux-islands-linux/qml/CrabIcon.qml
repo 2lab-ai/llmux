@@ -25,7 +25,7 @@ Item {
     Timer {
         interval: 150
         repeat: true
-        running: crab.animateLegs && !crab.frozen
+        running: crab.visible && crab.animateLegs && !crab.frozen
         onTriggered: crab.legPhase = (crab.legPhase + 1) % 4
     }
 

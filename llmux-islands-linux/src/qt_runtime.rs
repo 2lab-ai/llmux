@@ -21,6 +21,8 @@ mod ffi {
         fn prepare_surface(mode: &QString);
         fn load_application(engine: Pin<&mut QQmlApplicationEngine>);
         fn configure_surface(engine: Pin<&mut QQmlApplicationEngine>, mode: &QString) -> bool;
+        fn read_token_expiry_preference() -> bool;
+        fn write_token_expiry_preference(enabled: bool) -> bool;
         fn exec_application() -> i32;
     }
 }
@@ -40,6 +42,8 @@ pub fn load_application(engine: Pin<&mut QQmlApplicationEngine>) {
 pub fn configure_surface(engine: Pin<&mut QQmlApplicationEngine>, mode: &str) -> bool {
     ffi::configure_surface(engine, &QString::from(mode))
 }
+
+pub use ffi::{read_token_expiry_preference, write_token_expiry_preference};
 
 pub fn exec_application() -> i32 {
     ffi::exec_application()
