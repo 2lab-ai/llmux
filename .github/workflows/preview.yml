@@ -162,9 +162,10 @@ jobs:
         run: |
           set -euo pipefail
           APP="build/Build/Products/Release/LlmuxIslands.app"
-          xcrun lipo -verify_arch arm64 "$APP/Contents/MacOS/LlmuxIslands"
+          # Xcode 26 treats every argument following -verify_arch as an architecture.
+          xcrun lipo "$APP/Contents/MacOS/LlmuxIslands" -verify_arch arm64
           if [[ -e "$APP/Contents/MacOS/LlmuxIslands.debug.dylib" ]]; then
-            xcrun lipo -verify_arch arm64 "$APP/Contents/MacOS/LlmuxIslands.debug.dylib"
+            xcrun lipo "$APP/Contents/MacOS/LlmuxIslands.debug.dylib" -verify_arch arm64
           fi
           ZIP="LlmuxIslands-${ISLANDS_VERSION}.zip"
           ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
