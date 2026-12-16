@@ -1,17 +1,14 @@
-/* Shared styles for subagent chat, activity and accounts. */
-:root{
-  --x-bg:#fff;--x-panel:#f7f7f8;--x-line:#e6e6ea;--x-ink:#17171c;--x-ink2:#55555f;--x-ink3:#8d8d98;
-  --x-accent:#d97757;--x-good:#1f9d55;--x-warn:#c27c0e;--x-bad:#e5484d;--x-run:#2563eb;
-  --x-mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;
-  --x-sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter",system-ui,sans-serif;
-  --x-term-bg:#0f1115;--x-term-ink:#d7dae0;--x-term-dim:#7d8590;--x-term-dot:#e8e8e8;--x-term-tool:#5fb3f9;--x-term-user:#b4bcc7;--x-term-line:#20242c;
+:root {
+  --x-mono: var(--ui-mono);
+  --x-sans: var(--ui-font);
+  --x-good: #7ee787;
+  --x-bad: #ff8383;
+  --x-ink3: #a8b1bd;
+  --x-term-bg:#0f1115; --x-term-ink:#d7dae0; --x-term-dim:#9aa4b2; --x-term-dot:#e8e8e8;
+  --x-term-tool:#5fb3f9; --x-term-user:#b4bcc7; --x-term-line:#20242c;
 }
-.x-dim{color:var(--x-ink3)}
-.x-empty{color:var(--x-ink3);padding:24px;text-align:center}
-.x-spin{display:inline-block;width:9px;height:9px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:xspin .8s linear infinite;vertical-align:-1px}
-@keyframes xspin{to{transform:rotate(360deg)}}
-@media (prefers-reduced-motion:reduce){.x-spin{animation:none}}
-
+.x-dim, .x-empty { color: var(--x-ink3) }
+.x-empty { padding: 24px; text-align: center }
 /* ---- chat: Claude Code terminal look ---- */
 .x-chat{background:var(--x-term-bg);color:var(--x-term-ink);font:12.5px/1.55 var(--x-mono);padding:14px 16px 40px}
 .x-msg{display:grid;grid-template-columns:18px minmax(0,1fr) auto;gap:0 8px;padding:5px 0;align-items:start}
@@ -44,45 +41,15 @@
 .x-agent{color:var(--x-term-tool);cursor:pointer;text-decoration:underline;text-underline-offset:2px}
 .x-metric{display:inline-block;margin-top:2px;color:#8b949e;background:#161b22;border:1px solid var(--x-term-line);border-radius:4px;padding:0 5px;font-size:10px}
 
-/* ---- activity rows ---- */
-.x-wl{display:grid;grid-template-columns:62px 86px minmax(110px,1.4fr) minmax(90px,1fr) 34px 52px 48px 46px 54px;gap:8px;padding:5px 12px;font:12px/1.4 var(--x-mono);border-bottom:1px solid var(--x-line);cursor:pointer;white-space:nowrap}
-.x-wl>span{overflow:hidden;text-overflow:ellipsis}
-.x-wl:hover{background:var(--x-panel)}
-.x-wl-h{cursor:default;color:var(--x-ink3);font-size:11px;position:sticky;top:0;background:var(--x-bg);z-index:1}
-.x-wl-h:hover{background:var(--x-bg)}
-.x-wl-t{color:var(--x-ink3)} .x-wl-n{text-align:right;font-variant-numeric:tabular-nums}
-.x-wl.x-err .x-wl-s{color:var(--x-bad);font-weight:700}
-.x-wl.x-run{color:var(--x-run)}
-
-/* ---- tables / toolbar (accounts, activity) ---- */
-.x-toolbar{display:flex;gap:10px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--x-line);flex-wrap:wrap}
-.x-toolbar .x-sp{flex:1}
-.x-toolbar button,.x-acts button{font:500 12px var(--x-sans);border:1px solid var(--x-line);background:var(--x-bg);color:var(--x-ink);border-radius:7px;padding:5px 10px;cursor:pointer;min-height:28px}
-.x-toolbar .x-primary{background:var(--x-accent);border-color:var(--x-accent);color:var(--x-bg);font-weight:600}
-.x-acts{white-space:nowrap;text-align:right}
-.x-acts button{padding:3px 8px;font-size:11.5px;margin-left:3px;min-height:24px}
-.x-acts button.danger{color:var(--x-bad)}
-.x-filter{font:12px var(--x-mono);border:1px solid var(--x-line);background:var(--x-bg);color:var(--x-ink);border-radius:7px;padding:5px 9px;min-width:260px;min-height:28px;box-sizing:border-box}
-.x-table{border-collapse:collapse;width:100%;font-size:13px}
-.x-table th{text-align:left;font-weight:500;font-size:11.5px;color:var(--x-ink3);padding:8px 10px;border-bottom:1px solid var(--x-line);position:sticky;top:0;background:var(--x-bg)}
-.x-table td{padding:7px 10px;border-bottom:1px solid var(--x-line);white-space:nowrap}
-.x-num{text-align:right;font-variant-numeric:tabular-nums}
-.x-grp td{font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--x-ink3);background:var(--x-panel);font-weight:600}
-.x-cur{color:var(--x-good)}
-.x-bar{display:inline-block;width:70px;height:6px;border-radius:99px;background:var(--x-line);overflow:hidden;vertical-align:middle}
-.x-bar i{display:block;height:100%;background:var(--x-good);border-radius:99px}
-.x-bar i.mid{background:var(--x-warn)} .x-bar i.lo{background:var(--x-bad)}
-.x-pill{font-size:11px;font-weight:600;padding:2px 8px;border-radius:99px;background:var(--x-panel);color:var(--x-ink2)}
-.x-pill.good{background:color-mix(in srgb,var(--x-good) 14%,transparent);color:var(--x-good)}
-.x-pill.warn{background:color-mix(in srgb,var(--x-warn) 15%,transparent);color:var(--x-warn)}
-.x-pill.bad{background:color-mix(in srgb,var(--x-bad) 13%,transparent);color:var(--x-bad)}
-.x-pill.mute{color:var(--x-ink3)}
-.x-pill.team{background:color-mix(in srgb,var(--x-accent) 15%,transparent);color:var(--x-accent)}
-.x-plan{font-family:var(--x-mono);font-size:12px}
-
-#x-toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,12px);opacity:0;z-index:999;background:#111;color:#fff;padding:10px 16px;border-radius:10px;font:500 13px/1.4 var(--x-sans);box-shadow:0 12px 30px rgba(0,0,0,.25);transition:opacity .18s ease-out,transform .18s cubic-bezier(.2,.8,.2,1);pointer-events:none}
+#x-toast{position:fixed;inset:auto auto 26px 50%;margin:0;border:0;transform:translate(-50%,12px);opacity:0;z-index:999;background:#111;color:#fff;padding:10px 16px;border-radius:10px;font:500 13px/1.4 var(--x-sans);box-shadow:0 12px 30px rgba(0,0,0,.25);transition:opacity .18s ease-out,transform .18s cubic-bezier(.2,.8,.2,1);pointer-events:none}
 #x-toast.on{opacity:1;transform:translate(-50%,0)}
 
 /* provider mark left of a model name (X.mark) */
 .mm{display:inline-block;width:1.05em;height:1.05em;vertical-align:-.17em;margin-right:.3em;flex:none;color:var(--mm-hue,currentColor)}
 .mm svg{display:block}
+
+#x-toast { box-sizing: border-box; width: max-content; max-width: calc(100% - 32px); overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) {
+  .x-tool.x-pending .x-dot { animation: none; }
+  #x-toast { transition: none; }
+}

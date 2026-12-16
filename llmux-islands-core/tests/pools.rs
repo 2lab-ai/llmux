@@ -376,3 +376,14 @@ fn assign_pool_rejects_unknown_handles_and_invalid_requests_before_http() {
         assert!(core.state().operation.is_none());
     }
 }
+
+#[test]
+fn account_edit_version_tracks_the_displayed_row_without_storing_raw_identity() {
+    let mut value = pooled_value();
+    value["accounts"][0]["revision"] = json!("x".repeat(43));
+    value["accounts"][1]["revision"] = json!("invalid@example.test");
+    let state = derive_ui_state(&doc(value), &DeriveOptions::default(), 1);
+    assert_eq!(state.usage.accounts[0].revision, Some("x".repeat(43)));
+    assert_eq!(state.usage.accounts[1].revision, None);
+    assert_ne!(state.usage.accounts[0].id, "alice@example.com");
+}

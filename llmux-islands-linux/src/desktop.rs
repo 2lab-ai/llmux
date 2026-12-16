@@ -209,7 +209,10 @@ impl Drop for AutostartTempCleanup {
 }
 
 fn autostart_entry(executable: &Path) -> String {
-    let executable = executable
+    let link = crate::maintenance::cask_autostart_link(executable);
+    let executable = link
+        .as_deref()
+        .unwrap_or(executable)
         .display()
         .to_string()
         .replace('\\', "\\\\")
@@ -229,6 +232,19 @@ struct LoopbackEndpoint {
 #[must_use]
 pub fn is_loopback_endpoint(endpoint: &str) -> bool {
     parse_loopback_endpoint(endpoint).is_some()
+}
+
+// Only the three hosts named by the native CLI handoff may use a local key.
+pub(crate) fn local_control_port(endpoint: &str) -> Option<u16> {
+    let authority = endpoint.strip_prefix("http://")?;
+    let (host, port) = authority
+        .strip_suffix('/')
+        .unwrap_or(authority)
+        .rsplit_once(':')?;
+    if !matches!(host, "127.0.0.1" | "[::1]") && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    port.parse().ok().filter(|port| *port != 0)
 }
 
 fn parse_loopback_endpoint(endpoint: &str) -> Option<LoopbackEndpoint> {
@@ -266,6 +282,10 @@ pub enum DaemonStartReceipt {
     SpawnedButUnreachable,
 }
 
+pub(crate) fn sibling_cli() -> io::Result<PathBuf> {
+    Ok(env::current_exe()?.with_file_name("llmux"))
+}
+
 /// Probe a local daemon and start the sibling `llmux` binary only for loopback endpoints.
 pub fn ensure_sibling_daemon(endpoint: &str) -> io::Result<DaemonStartReceipt> {
     let Some(endpoint) = parse_loopback_endpoint(endpoint) else {
@@ -275,10 +295,7 @@ pub fn ensure_sibling_daemon(endpoint: &str) -> io::Result<DaemonStartReceipt> {
         return Ok(DaemonStartReceipt::AlreadyRunning);
     }
 
-    let sibling = env::current_exe()?
-        .parent()
-        .map(|parent| parent.join("llmux"))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "executable has no parent"))?;
+    let sibling = sibling_cli()?;
     if !sibling.is_file() {
         return Ok(DaemonStartReceipt::MissingSibling);
     }
@@ -331,9 +348,13 @@ fn probe_loopback(endpoint: &LoopbackEndpoint, timeout: Duration) -> bool {
             return false;
         }
         let mut status = String::new();
-        BufReader::new(stream)
-            .read_line(&mut status)
-            .is_ok_and(|count| count > 0 && status.contains(" 200 "))
+        // The readiness probe has no credential. A protected daemon is
+        // already running, so never try to spawn over its 401/403 response.
+        BufReader::new(stream).read_line(&mut status).is_ok()
+            && matches!(
+                status.split_whitespace().nth(1),
+                Some("200" | "401" | "403")
+            )
     })
 }
 
@@ -496,6 +517,46 @@ mod tests {
         assert!(!is_loopback_endpoint("https://127.0.0.1:3456"));
         assert!(!is_loopback_endpoint("http://192.0.2.4:3456"));
         assert!(!is_loopback_endpoint("http://user@127.0.0.1:3456"));
+    }
+
+    #[test]
+    fn local_control_requires_an_explicit_port_on_a_known_http_loopback() {
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            assert_eq!(
+                super::local_control_port(&format!("http://{host}:3456/")),
+                Some(3456)
+            );
+        }
+        for endpoint in [
+            "https://127.0.0.1:3456",
+            "http://localhost",
+            "http://127.0.0.1:0",
+            "http://127.0.0.2:3456",
+            "http://localhost@remote.example:3456",
+            "http://localhost.evil:3456",
+            "http://127.0.0.1:3456/path",
+        ] {
+            assert_eq!(super::local_control_port(endpoint), None);
+        }
+    }
+
+    #[test]
+    fn auth_required_means_the_daemon_is_already_running() {
+        for status in ["401 Unauthorized", "403 Forbidden"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 512];
+                let _ = stream.read(&mut request).unwrap();
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").unwrap();
+            });
+            assert_eq!(
+                super::ensure_sibling_daemon(&format!("http://{address}")).unwrap(),
+                super::DaemonStartReceipt::AlreadyRunning
+            );
+            server.join().unwrap();
+        }
     }
 
     #[test]

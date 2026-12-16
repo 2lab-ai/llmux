@@ -10,6 +10,110 @@ fn read(relative: &str) -> String {
 }
 
 #[test]
+fn workspace_pairs_the_local_launcher_with_native_card_metrics_and_triage() {
+    let usage = read("qml/Usage.qml");
+    for marker in [
+        "Your AI workspace",
+        "Connect account",
+        "Connect your first account",
+        "StartCoding {",
+        "UsageGauge {",
+        "NEEDS ATTENTION",
+        "account.plan_label",
+        "account.account_type",
+        "Qt.RightButton",
+        "qrc:/providers/claude.svg",
+        "qrc:/providers/codex.svg",
+        "qrc:/providers/gemini.png",
+        "Move to the bottom",
+        "Dismiss",
+        "reset unknown",
+        "blocksIslandClose",
+    ] {
+        assert!(
+            usage.contains(marker),
+            "missing workspace behavior: {marker}"
+        );
+    }
+    let gauge = read("qml/UsageGauge.qml");
+    for marker in [
+        "segmentCount: 10",
+        "segmentSpacing: 1",
+        "fable.constraining",
+        "remaining_fraction",
+        "resets_at",
+        "lifetime_ms",
+        "showTokenExpiry",
+        "clockMs",
+    ] {
+        assert!(gauge.contains(marker), "missing gauge behavior: {marker}");
+    }
+    let launcher = read("qml/StartCoding.qml");
+    for marker in [
+        "Choose project folder",
+        "Open in Terminal",
+        "Copy command",
+        "Claude Code",
+        "Codex",
+        "FolderDialog",
+        "snapshotMode",
+        "remote",
+    ] {
+        assert!(
+            launcher.contains(marker),
+            "missing launcher control: {marker}"
+        );
+    }
+    for forbidden in [
+        "Qt.openUrlExternally",
+        "console.",
+        "Settings {",
+        "api_key",
+        "access_token",
+    ] {
+        assert!(
+            !launcher.contains(forbidden),
+            "launcher leaked a side effect: {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn notices_and_project_controls_remain_legible_at_narrow_widths() {
+    let usage = read("qml/Usage.qml");
+    let coding = read("qml/StartCoding.qml");
+    // The text depends on the width of the grid. Asking it for a height
+    // during grid negotiation causes a binding loop for expired accounts.
+    assert!(!usage.contains("accountWarning.implicitHeight"));
+    assert!(!usage.contains("height: accountWarning.visible"));
+    assert!(usage.contains("accountWarning.truncated"));
+    assert!(usage.contains("!nameLabel.masked && nameText.truncated"));
+    assert!(usage.contains("Math.max(128, implicitWidth)"));
+    assert!(coding.contains("Math.max(126, implicitWidth)"));
+    assert!(coding.contains("minimumPixelSize: 11"));
+    assert!(coding.contains("columns: launcher.stacked ? 1 : 2"));
+}
+
+#[test]
+fn changing_account_privacy_invalidates_open_menus_and_pending_removals() {
+    let qml = read("qml/Usage.qml");
+    assert!(qml.contains("actionAccountId && anonymous === actionAnonymous"));
+    let (_, changed) = qml.split_once("onAnonymousChanged:").unwrap();
+    let (reset, _) = changed.split_once("signal dispatchRequested").unwrap();
+    assert!(reset.contains("actionAccountId = \"\""));
+    assert!(reset.contains("accountMenu.dismiss()"));
+    assert!(reset.contains("removeDialog.reject()"));
+    let (before, _) = qml.split_once("accountMenu.popup(").unwrap();
+    assert!(before.contains("actionAnonymous = anonymous"));
+    let (_, confirm) = qml
+        .split_once("objectName: \"remove-account-confirmation\"")
+        .unwrap();
+    let (_, accept) = confirm.split_once("onAccepted:").unwrap();
+    let (guard, _) = accept.split_once("\"remove_account_confirmed\"").unwrap();
+    assert!(guard.contains("if (usagePage.actionEnabled)"));
+}
+
+#[test]
 fn renderer_consumes_the_canonical_usage_settings_and_receipt_contract() {
     let qml = read("qml/Usage.qml");
 
@@ -27,6 +131,7 @@ fn renderer_consumes_the_canonical_usage_settings_and_receipt_contract() {
         assert!(qml.contains(field), "renderer must consume {field}");
     }
 
+    let legacy = qml.replace("account.account_type", "");
     for legacy_field in [
         "account.account",
         "account.tier",
@@ -35,7 +140,7 @@ fn renderer_consumes_the_canonical_usage_settings_and_receipt_contract() {
         "usageState",
     ] {
         assert!(
-            !qml.contains(legacy_field),
+            !legacy.contains(legacy_field),
             "renderer must not depend on POC field {legacy_field}"
         );
     }
@@ -56,9 +161,13 @@ fn offline_empty_and_additive_contract_values_are_tolerated() {
         assert!(qml.contains(helper), "missing tolerant helper {helper}");
     }
 
-    for surface in ["usage-offline-state", "usage-empty-state"] {
+    for surface in [
+        "usage-offline-state",
+        "usage-empty-state",
+        "usage-connecting-state",
+    ] {
         assert!(
-            qml.contains(&format!("objectName: \"{surface}\"")),
+            qml.contains(&format!("\"{surface}\"")),
             "missing state surface {surface}"
         );
     }
@@ -116,21 +225,34 @@ fn account_tiles_render_only_the_semantic_privacy_safe_inventory() {
 #[test]
 fn gauges_are_dynamic_and_cover_seven_day_and_fable() {
     let qml = read("qml/Usage.qml");
+    let reading = read("qml/UsageGauge.qml");
 
     for marker in [
         "account.gauges",
         "gauge.kind",
         "gauge.available",
         "gauge.used_fraction",
-        "gauge.remaining_fraction",
         "gauge.resets_at",
         "gauge.reset_text",
-        "gauge.constraining",
         "seven_day",
         "fable_weekly",
         "settings.show_fable_weekly",
     ] {
         assert!(qml.contains(marker), "missing gauge marker {marker}");
+    }
+    for marker in [
+        "reading.remaining_fraction",
+        "fable.constraining",
+        "weekly.resets_at",
+        "secondsLeft(fable.resets_at)",
+        "Qt.hsva",
+        "ColorAnimation",
+        "ctx.setLineDash",
+    ] {
+        assert!(
+            reading.contains(marker),
+            "missing gauge projection {marker}"
+        );
     }
     assert!(
         !qml.contains("five_hour"),
@@ -288,7 +410,7 @@ fn terminal_usage_operations_have_a_verification_receipt_region() {
         "receipt.started_at_ms",
         "receipt.finished_at_ms",
         "receipt.outcome",
-        "receipt.message",
+        "receiptRow.modelData.message",
     ] {
         assert!(
             qml.contains(field),
@@ -306,8 +428,9 @@ fn common_usage_path_keeps_primary_state_while_advanced_is_local_detail_only() {
         "objectName: \"usage-advanced-disclosure\"",
         "text: qsTr(\"Advanced\")",
         "onClicked: usagePage.advancedVisible = checked",
-        "function primaryGauges(account)",
-        "gauge.constraining === true",
+        "function namedGauge(account, kind)",
+        "usagePage.namedGauge(account, \"seven_day\")",
+        "usagePage.namedGauge(account, \"fable_weekly\")",
         "visible: !usagePage.advancedVisible",
         "Number(accountCard.account.in_flight) > 0",
         "text: qsTr(\"Active\")",
@@ -320,7 +443,7 @@ fn common_usage_path_keeps_primary_state_while_advanced_is_local_detail_only() {
     }
 
     for critical_marker in [
-        "objectName: \"usage-offline-state\"",
+        "objectName: usagePage.isOffline ? \"usage-offline-state\"",
         "accountCard.account.warning_level === \"critical\"",
         "accountCard.account.healthy === false",
         "accountCard.tokenExpiry.state === \"expired\"",
@@ -367,7 +490,7 @@ fn test_contract_tracks_the_checked_in_schema_names() {
 fn gemini_provider_has_its_own_label_icon_and_browser_login_entry() {
     let usage = read("qml/Usage.qml");
     assert!(usage.contains("case \"gemini\": return qsTr(\"Gemini\")"));
-    assert!(usage.contains("case \"gemini\": return \"internet-services\""));
+    assert!(usage.contains("case \"gemini\": return \"qrc:/providers/gemini.png\""));
     assert!(
         !usage.contains("case \"gemini\": return \"network-connect\""),
         "gemini must not reuse the grok icon"

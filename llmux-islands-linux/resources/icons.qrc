@@ -8,4 +8,9 @@
     <file alias="codex.svg">providers/codex.svg</file>
     <file alias="gemini.png">providers/gemini.png</file>
   </qresource>
+  <!-- Inter 4.001 from google/fonts ofl/inter, Git blob 047c92f6e2212473dc436020afed689527076d44 (SIL OFL 1.1). -->
+  <qresource prefix="/fonts">
+    <file alias="Inter.ttf">fonts/Inter.ttf</file>
+    <file alias="OFL.txt">fonts/OFL.txt</file>
+  </qresource>
 </RCC>

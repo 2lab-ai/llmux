@@ -10,6 +10,11 @@ repository = "https://github.com/2lab-ai/llmux"
 name = "llmux"
 path = "src/main.rs"
 
+[[example]]
+name = "webui-login"
+path = "src/cli/webui_login.rs"
+test = true
+
 [dependencies]
 axum = "0.8.9"
 base64 = "0.22.1"

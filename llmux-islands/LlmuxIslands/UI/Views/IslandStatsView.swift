@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 /// The `.stats` content of the floating island (issue #68 v2): the #62
 /// analytics — overview totals, models, clients, health — reached through the
@@ -28,8 +29,13 @@ struct IslandStatsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
-            StatsSegmentedControl(selection: $section)
-            content
+            AccountEditNotice(model: model)
+            if model.canAdministerServer {
+                StatsSegmentedControl(selection: $section)
+                content
+            } else {
+                Button("Back to subscriptions") { viewModel.showUsage() }
+            }
         }
         .onReceive(clock) {
             if snapshotNow == nil { now = $0 }
@@ -75,7 +81,7 @@ struct IslandStatsView: View {
                     now: now,
                     activityReceipts: model.activityReceipts,
                     verificationReceipts: model.verificationReceipts,
-                    onRemoveAccount: { name in Task { await model.remove(name) } }
+                    onRemoveAccount: { selected in Task { await model.remove(selected) } }
                 )
                 .padding(.bottom, 4)
             }

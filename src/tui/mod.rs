@@ -13349,6 +13349,7 @@ mod tests {
             kind: crate::config::ClientKeyKind::Default,
             key_prefix: "lmk-test".into(),
             key_digest: format!("sha256:{id}"),
+            account_manager_grant: None,
             retired_digests: Vec::new(),
             suspended: false,
             created_at_ms: 1,

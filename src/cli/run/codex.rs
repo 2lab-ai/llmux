@@ -44,6 +44,10 @@ fn codex_catalog(models: &[CatalogRow], cached: Option<&serde_json::Value>) -> s
         entry["supported_in_api"] = json!(true);
         entry["context_window"] = json!(row.max_context);
         entry["max_context_window"] = json!(row.max_context);
+        // The template may be an audio model's (the codex pin): every row
+        // states its own modalities, so Codex offers audio only where llmux
+        // delivers it (`.prd/29-audio-input.md`).
+        entry["input_modalities"] = json!(row.input_modalities);
         entry["supported_reasoning_levels"] = json!(row
             .efforts
             .iter()
@@ -186,6 +190,26 @@ mod tests {
     /// #309: rows Codex has no entry for take a CURRENT codex model's
     /// template (the default pin's), not the retired `gpt-5.5`'s, and fall back
     /// to the first entry when the pin is missing too.
+    /// `.prd/29`: each row states its own modalities, so a claude row built
+    /// on an audio model's template does not inherit `audio`.
+    #[test]
+    fn codex_catalog_rows_state_their_own_input_modalities() {
+        let mut astra = row("gpt-6.3-astra", "Astra", &[], None, "codex");
+        astra.input_modalities = vec!["text".into(), "image".into(), "audio".into()];
+        let rows = vec![astra, row("claude-opus-5-5", "Opus", &[], None, "claude")];
+        let cached = serde_json::json!({"models": [{"slug": crate::provider::codex::CODEX_MODEL,
+            "input_modalities": ["text", "image", "audio"]}]});
+        let catalog = codex_catalog(&rows, Some(&cached));
+        assert_eq!(
+            catalog["models"][0]["input_modalities"],
+            serde_json::json!(["text", "image", "audio"])
+        );
+        assert_eq!(
+            catalog["models"][1]["input_modalities"],
+            serde_json::json!(["text", "image"])
+        );
+    }
+
     #[test]
     fn codex_catalog_template_follows_a_live_codex_model() {
         let rows = vec![row(

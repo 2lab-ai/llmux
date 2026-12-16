@@ -248,6 +248,14 @@ pub fn build_responses_body(
 ) -> Result<(Value, bool), ProviderError> {
     let client_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let converted = convert(body, flavor, false)?;
+    // Backstop to the entry gate: audio reaches only a model that takes it,
+    // judged on the model actually sent upstream.
+    if has_input_audio(&converted.input) && !crate::catalog::takes_audio(plan.upstream_model) {
+        return Err(invalid(
+            "messages",
+            &crate::audio::refusal(plan.upstream_model),
+        ));
+    }
 
     let mut upstream = json!({
         "model": plan.upstream_model,
@@ -603,6 +611,15 @@ fn convert_message(
                         flush_text(&mut parts, &mut text, text_type);
                         parts.push(json!({"type": "input_image", "image_url": url}));
                     }
+                    // `.prd/29-audio-input.md`: the entry gate already kept
+                    // audio away from a model without it; this checks the
+                    // clip itself and `build_responses_body` re-checks the
+                    // upstream model.
+                    "audio" => {
+                        let url = audio_data_url(&bpath, block, role, flavor, count_tokens)?;
+                        flush_text(&mut parts, &mut text, text_type);
+                        parts.push(json!({"type": "input_audio", "audio_url": url}));
+                    }
                     "tool_use" => {
                         let call_id = nonempty_str(&bpath, block, "id")?;
                         let name = nonempty_str(&bpath, block, "name")?;
@@ -815,6 +832,63 @@ fn build_instructions(system: Option<&Value>) -> Result<String, ProviderError> {
 /// The bytes are forwarded verbatim for every media type the flavor's gateway
 /// accepts ([`passthrough_media_types`]) and re-encoded as PNG only where it
 /// does not ([`converted_media_types`]).
+/// The `audio_url` data URL for a Messages `audio` block: user messages only,
+/// base64 only, Codex's formats and 50 MiB limit ([`crate::audio`]). Grok
+/// takes no audio; `count_tokens` has no estimate for it.
+fn audio_data_url(
+    path: &str,
+    block: &Value,
+    role: &str,
+    flavor: ResponsesFlavor,
+    count_tokens: bool,
+) -> Result<String, ProviderError> {
+    if flavor == ResponsesFlavor::Grok {
+        return Err(invalid(path, "grok does not take audio input"));
+    }
+    if count_tokens {
+        return Err(invalid(
+            path,
+            "audio input has no reliable token estimate; count_tokens does not support it",
+        ));
+    }
+    if role != "user" {
+        return Err(invalid(
+            path,
+            &format!("audio blocks are only supported on `user` messages (got role `{role}`)"),
+        ));
+    }
+    let source = block
+        .get("source")
+        .filter(|source| source.is_object())
+        .ok_or_else(|| invalid(&format!("{path}.source"), "expected an object"))?;
+    if source.get("type").and_then(Value::as_str) != Some("base64") {
+        return Err(invalid(
+            &format!("{path}.source.type"),
+            "audio must be a `base64` source",
+        ));
+    }
+    let media_type = source
+        .get("media_type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid(&format!("{path}.source.media_type"), "expected a string"))?;
+    let data = source
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid(&format!("{path}.source.data"), "expected a string"))?;
+    let canonical =
+        crate::audio::check_clip(media_type, data).map_err(|detail| invalid(path, &detail))?;
+    Ok(crate::audio::data_url(canonical, data))
+}
+
+/// Whether a converted `input` carries an `input_audio` part.
+fn has_input_audio(input: &[Value]) -> bool {
+    input.iter().any(|item| {
+        item.get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| parts.iter().any(|p| p["type"] == "input_audio"))
+    })
+}
+
 fn image_data_url(
     path: &str,
     block: &Value,
@@ -1508,11 +1582,7 @@ mod tests {
 
     /// The `InvalidRequest` message for a body that must be refused.
     fn reject(body: &Value, flavor: ResponsesFlavor) -> String {
-        match build_responses_body(body, &plan("sess"), flavor) {
-            Err(ProviderError::InvalidRequest(message)) => message,
-            Err(other) => panic!("expected InvalidRequest, got {other:?}"),
-            Ok((upstream, _)) => panic!("expected InvalidRequest, got body {upstream}"),
-        }
+        reject_with(body, &plan("sess"), flavor)
     }
 
     fn image_block(media_type: &str, data: &str) -> Value {
@@ -2013,7 +2083,7 @@ mod tests {
 
     #[test]
     fn unknown_content_blocks_are_refused_not_dropped() {
-        for block_type in ["document", "audio", "video", "server_tool_use"] {
+        for block_type in ["document", "video", "server_tool_use"] {
             let body = json!({"messages": [{"role": "user", "content": [
                 {"type": block_type, "source": {"type": "base64", "data": "x"}},
             ]}]});
@@ -2023,6 +2093,96 @@ mod tests {
                 "{block_type} must be a typed error: {message:?}"
             );
         }
+    }
+
+    fn audio_block(media_type: &str, data: &str) -> Value {
+        json!({"type": "audio", "source": {
+            "type": "base64", "media_type": media_type, "data": data}})
+    }
+
+    fn astra_plan() -> RequestPlan<'static> {
+        RequestPlan {
+            upstream_model: "gpt-6.3-astra",
+            effort: None,
+            priority_tier: false,
+            include_encrypted_reasoning: false,
+            session_id: "sess",
+        }
+    }
+
+    fn reject_with(body: &Value, plan: &RequestPlan<'_>, flavor: ResponsesFlavor) -> String {
+        match build_responses_body(body, plan, flavor) {
+            Err(ProviderError::InvalidRequest(message)) => message,
+            Err(other) => panic!("expected InvalidRequest, got {other:?}"),
+            Ok((upstream, _)) => panic!("expected InvalidRequest, got body {upstream}"),
+        }
+    }
+
+    /// `.prd/29` G2: an audio block becomes `input_audio` with a data URL in
+    /// Codex's canonical MIME type, in place among the text parts.
+    #[test]
+    fn audio_block_becomes_input_audio_for_an_audio_model() {
+        let body = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "What is the secret word?"},
+            audio_block("audio/x-wav", "UklGRg=="),
+        ]}]});
+        let upstream = build_responses_body(&body, &astra_plan(), Codex)
+            .expect("build")
+            .0;
+        assert_eq!(
+            upstream["input"][0]["content"],
+            json!([
+                {"type": "input_text", "text": "What is the secret word?"},
+                {"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="},
+            ])
+        );
+    }
+
+    /// G3 backstop: the model sent upstream decides, whatever the entry let in.
+    #[test]
+    fn audio_to_a_codex_model_without_audio_is_refused() {
+        let body = json!({"messages": [{"role": "user", "content": [
+            audio_block("audio/wav", "UklGRg=="),
+        ]}]});
+        let message = reject(&body, Codex);
+        assert!(
+            message.contains("`test-model` does not take audio input"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn audio_is_refused_on_grok_on_count_tokens_and_off_user_messages() {
+        let body = json!({"messages": [{"role": "user", "content": [
+            audio_block("audio/wav", "UklGRg=="),
+        ]}]});
+        assert!(reject_with(&body, &astra_plan(), Grok).contains("grok does not take audio input"));
+        let counted = match validate_request(&body, Codex, true) {
+            Err(ProviderError::InvalidRequest(message)) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert!(counted.contains("count_tokens"), "{counted}");
+        let assistant = json!({"messages": [{"role": "assistant", "content": [
+            audio_block("audio/wav", "UklGRg=="),
+        ]}]});
+        assert!(reject_with(&assistant, &astra_plan(), Codex).contains("only supported on `user`"));
+    }
+
+    #[test]
+    fn audio_format_size_and_source_are_checked() {
+        let flac = json!({"messages": [{"role": "user", "content": [
+            audio_block("audio/flac", "ZkxhQw=="),
+        ]}]});
+        let message = reject_with(&flac, &astra_plan(), Codex);
+        assert!(
+            message.contains("audio/flac") && message.contains("wav, mp3, m4a, webm, or ogg"),
+            "{message}"
+        );
+
+        let url = json!({"messages": [{"role": "user", "content": [
+            {"type": "audio", "source": {"type": "url", "url": "https://example.com/a.wav"}},
+        ]}]});
+        assert!(reject_with(&url, &astra_plan(), Codex).contains("`base64` source"));
     }
 
     #[test]

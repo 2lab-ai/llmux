@@ -19,18 +19,63 @@ Kirigami.ApplicationWindow {
     readonly property bool trayAvailable: trayLoader.item !== null
         && trayLoader.item.available === true
     readonly property bool semanticOpen: windowState.open === true
-    readonly property int preferredWindowWidth: semanticOpen
-        ? (controller.snapshotMode ? 960 : expandedPreferredWidth())
-        : Math.ceil(compactIsland.implicitWidth)
-    readonly property int preferredWindowContentHeight: semanticOpen
-        ? (controller.snapshotMode ? snapshotPreferredContentHeight()
-                                   : expandedPreferredContentHeight())
-        : Math.ceil(compactIsland.implicitHeight)
+    // A Wayland layer surface stacks above ordinary file dialogs. Keep the
+    // Usage page and semantic pin alive, but tuck the overlay out of the way.
+    readonly property bool yieldingToPicker: controller.surfaceMode === "wayland-layer-shell"
+        && usageLoader.item?.choosingFolder === true
+    readonly property bool panelPresented: semanticOpen && !yieldingToPicker
+    // Keep window metrics in the reducer. Only this scene graph changes on
+    // animation frames. The backing window grows once before a reveal and
+    // shrinks once after a collapse, including an interrupted one.
+    readonly property int hoverOpenDelay: 300
+    readonly property int leaveCloseDelay: 500
+    readonly property bool hoverOpened: semanticOpen && windowState.open_reason === "hover"
+    readonly property bool editing: activeFocusItem instanceof TextInput || activeFocusItem instanceof TextEdit
+    // Passive notifications and hover tooltips also live in Kirigami's
+    // overlay. Only a focused popup should suspend shell input.
+    readonly property bool blockingPopup: Overlay.overlay !== null && Overlay.overlay.activeFocus
+    readonly property bool blocked: blockingPopup
+        || (surfaceLoader.item !== null && surfaceLoader.item.blocksIslandClose === true)
+    readonly property bool blocksAutoClose: blocked || editing || insidePress.pressed
+    property bool nativeReducedMotion: false
+    readonly property bool reducedMotion: nativeReducedMotion || controller.snapshotMode
+        || controller.smokeMode || Kirigami.Units.longDuration === 0
+    property string previousPage: "usage"
+    // Session only. Switching pages recreates their editors but retains the
+    // chosen local project and dismissed notices until the app exits.
+    property var usageTriage: ({})
+    property url codingProject
+    property string codingClient: "claude"
+    property bool openConnectionSettings: false
+    readonly property Loader surfaceLoader: selectedSurface === "menu" ? menuLoader
+        : selectedSurface === "statistics" ? statsLoader : usageLoader
+    readonly property int sideInset: 31
+    readonly property int bottomInset: 14
+    readonly property int shadowDepth: 6
+    readonly property int preferredWindowWidth: panelPresented
+        ? pageWidth(selectedSurface) + 2 * sideInset
+        : Math.max(240, Math.ceil(compactIsland.implicitWidth))
+    readonly property int preferredWindowContentHeight: panelPresented
+        ? expandedPreferredContentHeight() + shadowDepth
+        : Math.max(44, Math.ceil(compactIsland.implicitHeight) + shadowDepth)
+    readonly property rect islandFrame: Qt.rect(silhouette.x, 0, silhouette.width, silhouette.height)
+    readonly property real topCurve: silhouette.topRadius
+    readonly property real bottomCurve: silhouette.bottomRadius
+    property int reservedWidth: 0
+    property int reservedHeight: 0
+    property bool shrinkAfterFrame: false
+    // X11 displays the old pixmap at the new left edge until the next
+    // repaint. Keep the horizontal centre fixed there and let the mask
+    // pass the transparent wings through. Wayland commits atomically.
+    readonly property int backingWidth: controller.surfaceMode === "x11-positioned"
+        ? pageWidth("usage") + 2 * sideInset : 0
+    property bool waitForExit: false
+
     readonly property var snapshotSurfaces: ["usage", "usage-advanced", "statistics", "statistics-advanced", "receipts", "menu", "menu-advanced"]
     property bool surfaceConfigured: false
     property bool noTrayFallback: false
     property bool bootPresentationStarted: false
-    property bool openHadActiveFocus: false
+    property bool focusedEditor: false
     property bool quitRequested: false
     property bool snapshotCaptureBusy: false
     property int snapshotCaptureAttempts: 0
@@ -106,15 +151,45 @@ Kirigami.ApplicationWindow {
     }
 
     function selectSurface(surface) {
+        if (!controller.snapshotMode)
+            pinIsland()
         routeDispatch("navigation_selected", { "navigation": surface })
     }
 
+    function toggleMenu() {
+        if (blocked)
+            return
+        selectSurface(selectedSurface === "menu" ? root.previousPage : "menu")
+    }
+
     function requestOpen(reason) {
+        leaveCloseTimer.stop()
         routeDispatch("open_requested", { "reason": reason })
     }
 
+    function pinIsland() {
+        if (semanticOpen && (hoverOpened || windowState.open_reason === "boot"))
+            requestOpen("click")
+    }
+
     function requestClose() {
-        routeDispatch("close_requested", {})
+        if (!blocked) {
+            waitForExit = islandPointer.hovered
+            routeDispatch("close_requested", {})
+        }
+    }
+
+    function hoverChanged() {
+        compactHoverOpenTimer.stop()
+        leaveCloseTimer.stop()
+        if (!islandPointer.hovered)
+            waitForExit = false
+        if (blocked || waitForExit)
+            return
+        if (islandPointer.hovered && !semanticOpen)
+            compactHoverOpenTimer.restart()
+        else if (!islandPointer.hovered && hoverOpened)
+            leaveCloseTimer.restart()
     }
 
     function finiteMetric(value, fallback) {
@@ -128,32 +203,32 @@ Kirigami.ApplicationWindow {
         return finiteMetric(root.screen[name], fallback)
     }
 
-    function expandedPreferredWidth() {
-        var available = selectedScreenDimension("width", 960) - 32
-        return Math.max(420, Math.min(960, available))
+    function pageWidth(surface) {
+        var desired = surface === "menu" ? 480 : 600
+        var available = selectedScreenDimension("width", 800) - 2 * sideInset
+        return controller.snapshotMode ? desired : Math.max(178, Math.min(desired, available))
     }
 
     function expandedPreferredContentHeight() {
-        var pageHeight = surfaceLoader.item === null
-            || surfaceLoader.item === undefined ? 0
-            : Number(surfaceLoader.item.preferredContentHeight)
-        if (!isFinite(pageHeight) || pageHeight <= 0) {
-            pageHeight = selectedSurface === "menu" ? 680
-                : selectedSurface === "statistics" ? 620 : 560
+        var item = surfaceLoader.item
+        var screenHeight = selectedScreenDimension("height", 720)
+        if (!controller.snapshotMode) {
+            // Keep the Statistics tabs at one height, even for an empty tab.
+            // Long lists scroll inside the panel, as on macOS.
+            if (selectedSurface === "statistics")
+                return Math.max(152, Math.min(640, screenHeight - 72))
+            if (selectedSurface === "menu") {
+                var details = item && (item.connectionExpanded || item.eventsExpanded || item.advancedVisible)
+                return Math.max(152, Math.min(details ? 700 : 520, screenHeight - 72))
+            }
         }
-        var headerHeight = finiteMetric(expandedHeader.implicitHeight, 52)
-        var available = selectedScreenDimension("height", 720) - 32
-        return Math.max(360, Math.min(available, pageHeight + headerHeight + 32))
-    }
-
-    function snapshotPreferredContentHeight() {
-        var pageHeight = surfaceLoader.item === null
-            || surfaceLoader.item === undefined ? 0
-            : Number(surfaceLoader.item.preferredContentHeight)
+        var pageHeight = item ? Number(item.preferredContentHeight) : 0
         if (!isFinite(pageHeight) || pageHeight <= 0)
-            return 760
-        var headerHeight = finiteMetric(expandedHeader.implicitHeight, 52)
-        return Math.max(760, Math.min(2160, Math.ceil(pageHeight) + headerHeight + 32))
+            pageHeight = 260
+        var full = Math.ceil(pageHeight) + expandedHeader.height + bottomInset
+        var available = controller.snapshotMode ? 2160 - shadowDepth
+            : screenHeight - 48 - shadowDepth
+        return Math.max(152, Math.min(full, available, 2160 - shadowDepth))
     }
 
     function dispatchPreferredWindowMetrics() {
@@ -161,13 +236,28 @@ Kirigami.ApplicationWindow {
             return
         var width = preferredWindowWidth
         var contentHeight = preferredWindowContentHeight
-        if (finiteMetric(windowState.width, 0) === width
-                && finiteMetric(windowState.content_height, 0) === contentHeight)
+        var shapeWidth = panelPresented ? width : compactIsland.implicitWidth
+        var shapeHeight = panelPresented ? contentHeight - shadowDepth : compactIsland.implicitHeight
+        if (motion.matches(shapeWidth, shapeHeight, panelPresented))
             return
-        routeDispatch("window_metrics_changed", {
-            "width": width,
-            "content_height": contentHeight
-        })
+        reservedWidth = Math.max(root.width, width)
+        reservedHeight = Math.max(root.height, contentHeight)
+        if (finiteMetric(windowState.width, 0) !== width
+                || finiteMetric(windowState.content_height, 0) !== contentHeight) {
+            routeDispatch("window_metrics_changed", {
+                "width": width,
+                "content_height": contentHeight
+            })
+        }
+        motion.moveTo(shapeWidth, shapeHeight, panelPresented)
+    }
+
+    function settlePanel() {
+        shrinkAfterFrame = false
+        reservedWidth = 0
+        reservedHeight = 0
+        if (!semanticOpen && selectedSurface !== "usage")
+            selectSurface("usage")
     }
 
     function screenId(screen, index) {
@@ -222,10 +312,16 @@ Kirigami.ApplicationWindow {
                 }
             }
         }
-        root.screen = target
+        if (!root.screen || root.screen.name !== target.name
+                || root.screen.virtualX !== target.virtualX || root.screen.virtualY !== target.virtualY) {
+            // Native screen changes can briefly take focus from this window.
+            // Don't interpret that as a click outside the island.
+            focusLossCloseTimer.stop()
+            root.screen = target
+        }
         if (controller.surfaceMode === "x11-positioned") {
             root.x = Number(target.virtualX) + (Number(target.width) - root.width) / 2
-            root.y = Number(target.virtualY) + 8
+            root.y = Number(target.virtualY)
         }
     }
 
@@ -396,7 +492,8 @@ Kirigami.ApplicationWindow {
         if (!controller.snapshotMode || snapshotCaptureBusy || snapshotIndex < 0)
             return
         if (!semanticOpen || surfaceLoader.status !== Loader.Ready
-                || width !== 960 || height !== preferredWindowContentHeight) {
+                || width !== preferredWindowWidth || height !== preferredWindowContentHeight
+                || motion.moving || motion.reveal !== 1) {
             retrySnapshot(qsTr("Snapshot surface did not become ready"))
             return
         }
@@ -447,7 +544,8 @@ Kirigami.ApplicationWindow {
             selectSnapshotSurface(snapshotSurfaces[snapshotIndex])
             snapshotCaptureTimer.restart()
         }
-        snapshotTarget.grabToImage(saveResult, Qt.size(960, height))
+        if (!snapshotTarget.grabToImage(saveResult, Qt.size(width, height)))
+            failSnapshot(qsTr("Could not capture the Islands window"))
     }
 
     // Closed-island captures named like the macOS label snapshots
@@ -506,14 +604,16 @@ Kirigami.ApplicationWindow {
         }
     }
 
-    width: finiteMetric(windowState.width, 260)
-    height: finiteMetric(windowState.content_height, 44)
+    // X11 positions the closed window before the native surface is ready.
+    width: 260
+    height: 44
     minimumWidth: 1
     minimumHeight: 1
-    visible: surfaceConfigured && (semanticOpen
+    visible: surfaceConfigured && (semanticOpen || motion.reveal > 0
         || controller.surfaceMode === "wayland-layer-shell" || noTrayFallback)
     title: qsTr("llmux Islands")
-    color: semanticOpen ? IslandTheme.panel : "transparent"
+    color: "transparent"
+    background: Item {}
     palette.window: IslandTheme.panel
     palette.windowText: IslandTheme.primaryText
     palette.base: IslandTheme.field
@@ -580,9 +680,9 @@ Kirigami.ApplicationWindow {
                 ? "" : "qrc:/icons/io.twolab.LlmuxIslands.svg"
 
             onActivated: function(reason) {
-                if (reason === Platform.SystemTrayIcon.Trigger
+                if (!root.blocked && (reason === Platform.SystemTrayIcon.Trigger
                         || reason === Platform.SystemTrayIcon.DoubleClick
-                        || reason === Platform.SystemTrayIcon.MiddleClick) {
+                        || reason === Platform.SystemTrayIcon.MiddleClick)) {
                     root.routeDispatch("tray_activated", {})
                 }
             }
@@ -603,6 +703,7 @@ Kirigami.ApplicationWindow {
                 Platform.MenuSeparator {}
                 Platform.MenuItem {
                     text: root.semanticOpen ? qsTr("Close") : qsTr("Open")
+                    enabled: !root.blocked
                     onTriggered: root.routeDispatch("tray_activated", {})
                 }
                 Platform.MenuItem {
@@ -618,10 +719,10 @@ Kirigami.ApplicationWindow {
         }
     }
 
-    // Snapshot-only closed islands (never visible in a live session).
+    // Keep the label fixtures outside the transparent production window.
     Column {
         visible: controller.snapshotMode
-        x: 0
+        x: -1000
         y: 0
         z: -1
         spacing: 4
@@ -640,142 +741,242 @@ Kirigami.ApplicationWindow {
         Backdrop { id: snapshotClosedNotchActive; ClosedIsland { active: false; notchGap: 185; claudeCount: 3; codexCount: 2 } }
     }
 
+    IslandMotion {
+        id: motion
+        reduced: root.reducedMotion
+        onSettled: {
+            // On X11 an immediate resize and mask change can leave the old
+            // pixmap on the desktop. Submit the compact frame first. The
+            // artwork and its input region still change without animation.
+            if (root.reducedMotion && controller.surfaceMode === "x11-positioned"
+                    && root.visible && !root.panelPresented && root.noTrayFallback
+                    && root.reservedHeight > root.preferredWindowContentHeight)
+                root.shrinkAfterFrame = true
+            else
+                root.settlePanel()
+        }
+    }
+
+    onFrameSwapped: {
+        if (shrinkAfterFrame)
+            settlePanel()
+    }
+
+    // Prepare the likely next destination off the click path. Discard the
+    // outgoing page after the crossfade so its editor contents never become
+    // a cache. Any preloaded page is a fresh, disabled instance.
+    component PageLoader: Loader {
+        id: page
+        required property string route
+        readonly property bool current: route === root.selectedSurface
+        readonly property bool upcoming: root.selectedSurface === "menu"
+            ? route === root.previousPage : route === "menu"
+        property bool prepared: false
+        visible: current || opacity > 0
+        active: current || opacity > 0 || (prepared && upcoming && root.panelPresented)
+        asynchronous: !current
+        onCurrentChanged: prepared = false
+        Timer {
+            interval: 150
+            running: !page.active && page.upcoming && !motion.moving && root.panelPresented
+                && !controller.snapshotMode && !controller.smokeMode
+            onTriggered: page.prepared = true
+        }
+        enabled: current && root.semanticOpen
+        focus: enabled
+        width: root.pageWidth(route)
+        height: Math.max(1, root.expandedPreferredContentHeight() - expandedHeader.height - root.bottomInset)
+        x: (parent.width - width) / 2
+        opacity: current ? 1 : 0
+        transformOrigin: Item.Top
+        scale: Math.min(1, parent.width / width, motion.reveal < 1 ? parent.height / height : 1)
+        transform: Translate {
+            x: (page.route === "menu" ? 9 : -9) * (1 - page.opacity)
+        }
+        Behavior on opacity {
+            enabled: !root.reducedMotion && root.semanticOpen
+            NumberAnimation { duration: 130; easing.type: Easing.InOutCubic }
+        }
+        Connections {
+            target: page.item
+            ignoreUnknownSignals: true
+            function onDispatchRequested(action, payloadJson) {
+                if (page.current)
+                    root.routeDispatch(action, payloadJson)
+            }
+        }
+    }
+
     Item {
         id: snapshotTarget
         anchors.fill: parent
 
-        ToolBar {
-            id: expandedHeader
-            anchors.top: parent.top
-            anchors.left: parent.left
-            anchors.right: parent.right
-            visible: root.semanticOpen
-            height: visible ? implicitHeight : 0
-            implicitHeight: IslandTheme.headerHeight
-            padding: 0
-
-            background: Rectangle {
-                color: IslandTheme.panel
-                border.color: IslandTheme.border
-                border.width: 0
-
-                Rectangle {
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.bottom: parent.bottom
-                    height: 1
-                    color: IslandTheme.border
-                }
-            }
-
-            contentItem: RowLayout {
-                spacing: IslandTheme.spaceMd
-
-                Label {
-                    text: qsTr("llmux Islands")
-                    color: IslandTheme.primaryText
-                    font.pixelSize: 15
-                    font.weight: Font.DemiBold
-                    Layout.leftMargin: IslandTheme.pagePadding
-                }
-
-                Item {
-                    Layout.fillWidth: true
-                }
-
-                IslandSegmentedControl {
-                    Layout.preferredWidth: IslandTheme.navigationWidth
-                    Layout.preferredHeight: IslandTheme.controlHeight
-                    model: [qsTr("Usage"), qsTr("Statistics"), qsTr("Settings")]
-                    currentIndex: root.selectedSurface === "statistics" ? 1
-                        : root.selectedSurface === "menu" ? 2 : 0
-                    onActivated: function(index) {
-                        root.selectSurface(index === 1 ? "statistics" : index === 2 ? "menu" : "usage")
-                    }
-                }
-
-                Rectangle {
-                    radius: 0
-                    implicitWidth: connectionStatus.implicitWidth
-                        + IslandTheme.controlPaddingX * 2
-                    implicitHeight: IslandTheme.controlHeight
-                    color: root.uiState.lifecycle === "ready"
-                        ? IslandTheme.surface
-                        : root.uiState.lifecycle === "starting"
-                            ? IslandTheme.amberTint
-                            : IslandTheme.redTint
-                    border.color: root.uiState.lifecycle === "ready"
-                        ? IslandTheme.borderStrong : root.uiState.lifecycle === "starting"
-                            ? IslandTheme.amber : IslandTheme.red
-                    border.width: 1
-                    Layout.rightMargin: IslandTheme.pagePadding
-
-                    Label {
-                        id: connectionStatus
-                        anchors.centerIn: parent
-                        text: root.connectionLabel()
-                        color: IslandTheme.primaryText
-                        font.pixelSize: 11
-                        font.weight: Font.Medium
-                        elide: Text.ElideMiddle
-                    }
-                }
-            }
-        }
+        // The neutral backdrop makes the notch outline visible in exported
+        // images. The live desktop stays transparent.
+        Rectangle { anchors.fill: parent; visible: controller.snapshotMode; color: "#3a3a3a" }
 
         Item {
-            id: productionBody
-            anchors.top: expandedHeader.bottom
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.bottom: parent.bottom
+            id: silhouette
+            objectName: "island-silhouette"
+            width: motion.panelWidth
+            height: motion.panelHeight
+            x: (parent.width - width) / 2
+            readonly property real topRadius: 6 + 13 * motion.reveal
+            readonly property real bottomRadius: 14 + 10 * motion.reveal
 
-            Loader {
-                id: surfaceLoader
+            // Concentric falloff works on the Qt software renderer, too.
+            Repeater {
+                model: root.shadowDepth
+                NotchShape {
+                    required property int index
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: parent.width
+                    height: parent.height + index + 1
+                    topRadius: silhouette.topRadius - index - 1
+                    bottomRadius: silhouette.bottomRadius + index + 1
+                    opacity: (0.23 - index * 0.039) * motion.reveal
+                }
+            }
+            NotchShape {
                 anchors.fill: parent
-                visible: root.semanticOpen
-                sourceComponent: root.selectedSurface === "statistics"
-                    ? statisticsComponent
-                    : root.selectedSurface === "menu" ? menuComponent : usageComponent
+                topRadius: silhouette.topRadius
+                bottomRadius: silhouette.bottomRadius
             }
 
-            // The closed island: the macOS closed label (ClosedIsland.qml),
-            // flush with the top edge (layer-shell anchors it there).
+            HoverHandler {
+                id: islandPointer
+                blocking: false
+                onHoveredChanged: root.hoverChanged()
+            }
+            // A passive grab observes a press without swallowing it from a
+            // TextField, menu, flickable or button that actually handles it.
+            TapHandler {
+                id: insidePress
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                onPressedChanged: {
+                    if (pressed)
+                        root.pinIsland()
+                }
+            }
+
             ClosedIsland {
                 id: compactIsland
                 objectName: "compact-closed-island"
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.top: parent.top
-                visible: !root.semanticOpen
-                active: visible
+                opacity: Math.max(0, 1 - 4 * motion.reveal)
+                visible: opacity > 0
+                active: visible && !root.reducedMotion
+                framed: false
                 claudeCount: root.providerCount("claude")
                 codexCount: root.providerCount("codex")
                 grokCount: root.providerCount("grok")
                 geminiCount: root.providerCount("gemini")
                 offline: root.uiState.lifecycle === "offline" || root.uiState.lifecycle === "fatal"
+            }
 
+            Item {
+                id: expandedHeader
+                anchors.top: parent.top
+                width: parent.width
+                height: IslandTheme.headerHeight
+
+                CrabIcon {
+                    id: headerCrab
+                    size: 14
+                    anchors.verticalCenter: parent.verticalCenter
+                    x: root.sideInset + 8
+                    opacity: Math.min(1, 4 * motion.reveal)
+                    frozen: true
+                }
+                // The notch is a separate target from the menu glyph. A
+                // second click can immediately reverse a closing animation.
                 MouseArea {
-                    id: compactMouseArea
-                    anchors.fill: parent
-                    hoverEnabled: true
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: root.semanticOpen ? Math.min(204, parent.width - 88) : parent.width
+                    height: parent.height
                     cursorShape: Qt.PointingHandCursor
-                    onEntered: compactHoverOpenTimer.restart()
-                    onExited: compactHoverOpenTimer.stop()
                     onClicked: {
-                        compactHoverOpenTimer.stop()
-                        root.requestOpen("click")
+                        if (root.semanticOpen)
+                            root.requestClose()
+                        else
+                            root.requestOpen("click")
                     }
                 }
+                AbstractButton {
+                    id: menuButton
+                    objectName: "island-menu-button"
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.right: parent.right
+                    anchors.rightMargin: root.sideInset - 4
+                    width: 30
+                    height: 28
+                    enabled: root.semanticOpen
+                    opacity: Math.min(1, Math.max(0, (motion.reveal - 0.45) * 2.5))
+                    hoverEnabled: true
+                    focusPolicy: Qt.StrongFocus
+                    Accessible.name: root.selectedSurface === "menu" ? qsTr("Back") : qsTr("Menu")
+                    Accessible.description: root.connectionLabel()
+                    onClicked: root.toggleMenu()
+                    background: Rectangle {
+                        radius: 8
+                        color: menuButton.down ? "#2effffff" : menuButton.hovered ? "#19ffffff" : "transparent"
+                        border.width: menuButton.visualFocus ? 1 : 0
+                        border.color: IslandTheme.focus
+                    }
+                    contentItem: Item {
+                        id: menuGlyph
+                        property real cross: root.selectedSurface === "menu" ? 1 : 0
+                        Behavior on cross {
+                            enabled: !root.reducedMotion
+                            NumberAnimation { duration: 130; easing.type: Easing.InOutCubic }
+                        }
+                        scale: menuButton.down ? 0.88 : 1
+                        Behavior on scale {
+                            enabled: !root.reducedMotion
+                            NumberAnimation { duration: 75; easing.type: Easing.OutCubic }
+                        }
+                        Repeater {
+                            model: 3
+                            Rectangle {
+                                required property int index
+                                width: 12
+                                height: 1.4
+                                radius: 0.7
+                                color: menuButton.hovered || menuButton.visualFocus ? "#f2ffffff" : "#80ffffff"
+                                anchors.centerIn: parent
+                                anchors.verticalCenterOffset: (index - 1) * 3.8 * (1 - menuGlyph.cross)
+                                rotation: (index - 1) * 45 * menuGlyph.cross
+                                opacity: index === 1 ? 1 - menuGlyph.cross : 1
+                                antialiasing: true
+                            }
+                        }
+                    }
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                }
             }
-        }
-    }
 
-    Connections {
-        target: surfaceLoader.item
-        ignoreUnknownSignals: true
-
-        function onDispatchRequested(action, payloadJson) {
-            root.routeDispatch(action, payloadJson)
+            Item {
+                id: productionBody
+                anchors.top: expandedHeader.bottom
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: Math.max(0, parent.width - 2 * root.sideInset)
+                height: Math.max(0, parent.height - expandedHeader.height - root.bottomInset)
+                clip: true
+                // Keep layout measurable at zero opacity. Hiding the parent
+                // changes child visible bindings and causes a second resize
+                // partway through the next reveal.
+                enabled: root.semanticOpen
+                opacity: Math.min(1, Math.max(0, (motion.reveal - 0.45) / 0.49))
+                // Scale the contents, never the notch outline or the window.
+                // A small settle echoes the macOS spring without overshoot
+                // beyond the shell, including when an intent reverses.
+                transformOrigin: Item.Top
+                scale: 1 - 0.058 * (1 - motion.reveal) * Math.cos(Math.PI * motion.reveal)
+                PageLoader { id: usageLoader; route: "usage"; sourceComponent: usageComponent }
+                PageLoader { id: statsLoader; route: "statistics"; sourceComponent: statisticsComponent }
+                PageLoader { id: menuLoader; route: "menu"; sourceComponent: menuComponent }
+            }
         }
     }
 
@@ -783,6 +984,10 @@ Kirigami.ApplicationWindow {
         id: usageComponent
         Usage {
             uiState: root.uiState
+            triageHost: root
+            snapshotMode: controller.snapshotMode
+            codingController: controller
+            showTokenExpiry: controller.showTokenExpiry
             advancedVisible: controller.snapshotMode
                 && root.snapshotIndex >= 0
                 && root.snapshotSurfaces[root.snapshotIndex] === "usage-advanced"
@@ -793,6 +998,7 @@ Kirigami.ApplicationWindow {
         id: statisticsComponent
         Statistics {
             uiState: root.uiState
+            snapshotMode: controller.snapshotMode
             advancedVisible: controller.snapshotMode
                 && root.snapshotIndex >= 0
                 && root.snapshotSurfaces[root.snapshotIndex] === "statistics-advanced"
@@ -806,6 +1012,8 @@ Kirigami.ApplicationWindow {
         id: menuComponent
         Menu {
             uiState: root.uiState
+            showTokenExpiry: controller.showTokenExpiry
+            onTokenExpiryRequested: function(enabled) { controller.saveTokenExpiry(enabled) }
             surfaceMode: controller.surfaceMode
             autostartEnabled: controller.autostartEnabled
             advancedVisible: controller.snapshotMode
@@ -837,9 +1045,12 @@ Kirigami.ApplicationWindow {
         id: startupBootCloseTimer
         interval: 1000
         repeat: false
-        onTriggered: root.routeDispatch("boot_close_elapsed", {
-            "tray_available": root.trayAvailable && !root.noTrayFallback
-        })
+        onTriggered: {
+            if (!root.blocksAutoClose)
+                root.routeDispatch("boot_close_elapsed", {
+                    "tray_available": root.trayAvailable && !root.noTrayFallback
+                })
+        }
     }
 
     Timer {
@@ -858,27 +1069,34 @@ Kirigami.ApplicationWindow {
 
     Timer {
         id: compactHoverOpenTimer
-        interval: 350
-        repeat: false
+        interval: root.hoverOpenDelay
         onTriggered: {
-            if (!root.semanticOpen && compactMouseArea.containsMouse)
+            if (!root.semanticOpen && islandPointer.hovered && !root.blocked && !root.waitForExit)
                 root.requestOpen("hover")
         }
     }
 
     Timer {
+        id: leaveCloseTimer
+        interval: root.leaveCloseDelay
+        onTriggered: {
+            if (root.hoverOpened && !islandPointer.hovered && !root.blocksAutoClose)
+                root.requestClose()
+        }
+    }
+
+    Timer {
         id: metricsTimer
-        interval: 1
-        repeat: false
+        interval: 0
         onTriggered: root.dispatchPreferredWindowMetrics()
     }
 
     Timer {
         id: focusLossCloseTimer
         interval: 100
-        repeat: false
         onTriggered: {
-            if (root.semanticOpen && root.openHadActiveFocus && !root.active)
+            if (root.semanticOpen && !root.active && !root.focusedEditor
+                    && !root.blocksAutoClose)
                 root.requestClose()
         }
     }
@@ -886,8 +1104,31 @@ Kirigami.ApplicationWindow {
     Shortcut {
         sequence: "Escape"
         context: Qt.ApplicationShortcut
-        enabled: root.semanticOpen
-        onActivated: root.requestClose()
+        enabled: root.semanticOpen && !root.blocked
+        onActivated: {
+            if (root.editing)
+                expandedHeader.forceActiveFocus()
+            else
+                root.requestClose()
+        }
+    }
+
+    Shortcut {
+        sequence: "Ctrl+,"
+        enabled: root.semanticOpen && !root.blocked
+        onActivated: root.toggleMenu()
+    }
+
+    Shortcut {
+        sequence: "Ctrl+1"
+        enabled: root.semanticOpen && !root.blocked
+        onActivated: root.selectSurface("usage")
+    }
+
+    Shortcut {
+        sequence: "Ctrl+2"
+        enabled: root.semanticOpen && !root.blocked
+        onActivated: root.selectSurface("statistics")
     }
 
     Timer {
@@ -916,12 +1157,39 @@ Kirigami.ApplicationWindow {
         metricsTimer.restart()
     }
 
-    onSelectedSurfaceChanged: metricsTimer.restart()
+    onSelectedSurfaceChanged: {
+        if (selectedSurface !== "menu")
+            previousPage = selectedSurface
+        metricsTimer.restart()
+    }
+    onBlockedChanged: {
+        if (blocked)
+            pinIsland()
+    }
+    onYieldingToPickerChanged: {
+        focusLossCloseTimer.stop()
+        if (yieldingToPicker) {
+            pinIsland()
+        } else if (semanticOpen) {
+            Qt.callLater(function() {
+                if (root.semanticOpen && !root.yieldingToPicker)
+                    root.requestActivate()
+            })
+        }
+    }
+    onWidthChanged: {
+        if (surfaceConfigured && controller.surfaceMode === "x11-positioned")
+            applySelectedScreen()
+    }
     onPreferredWindowWidthChanged: metricsTimer.restart()
     onPreferredWindowContentHeightChanged: metricsTimer.restart()
 
     onSurfaceConfiguredChanged: {
         if (surfaceConfigured) {
+            // Kirigami 6.13 clears size bindings on completion. The native
+            // shell sets surfaceConfigured after that, before opening the island.
+            root.width = Qt.binding(() => Math.max(root.backingWidth, root.reservedWidth, root.finiteMetric(root.windowState.width, 260)))
+            root.height = Qt.binding(() => Math.max(root.reservedHeight, root.finiteMetric(root.windowState.content_height, 44)))
             applySelectedScreen()
             metricsTimer.restart()
             if (controller.snapshotMode)
@@ -934,13 +1202,14 @@ Kirigami.ApplicationWindow {
     onSemanticOpenChanged: {
         metricsTimer.restart()
         focusLossCloseTimer.stop()
+        leaveCloseTimer.stop()
         compactHoverOpenTimer.stop()
-        openHadActiveFocus = semanticOpen && active
+        focusedEditor = false
         if (semanticOpen) {
             publishScreenInventory()
             applySelectedScreen()
             Qt.callLater(function() {
-                if (root.semanticOpen) {
+                if (root.semanticOpen && !root.hoverOpened && !controller.snapshotMode) {
                     root.raise()
                     root.requestActivate()
                 }
@@ -948,11 +1217,20 @@ Kirigami.ApplicationWindow {
         }
     }
 
+    onEditingChanged: {
+        // A blur clears activeFocusItem before activeChanged on some Qt
+        // platforms. Remember the last active editor across that event.
+        Qt.callLater(function() {
+            if (root.active)
+                root.focusedEditor = root.editing
+        })
+    }
+
     onActiveChanged: {
         if (active) {
-            openHadActiveFocus = semanticOpen
+            focusedEditor = editing
             focusLossCloseTimer.stop()
-        } else if (semanticOpen && openHadActiveFocus) {
+        } else if (semanticOpen && !blocked && !focusedEditor) {
             focusLossCloseTimer.restart()
         }
     }

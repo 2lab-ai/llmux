@@ -1,54 +1,61 @@
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.Basic as Basic
 
-Switch {
+Basic.Switch {
     id: control
 
     implicitHeight: IslandTheme.controlHeight
+    implicitWidth: indicator.width + (text ? spacing + implicitContentWidth : 0)
     leftPadding: 0
     rightPadding: 0
     topPadding: 0
     bottomPadding: 0
     spacing: IslandTheme.spaceSm
-    palette.windowText: IslandTheme.primaryText
+    hoverEnabled: true
+    focusPolicy: Qt.StrongFocus
+    opacity: enabled ? 1 : 0.5
 
     indicator: Rectangle {
-        implicitWidth: 34
-        implicitHeight: 18
-        x: 0
-        y: parent.height / 2 - height / 2
+        implicitWidth: 32
+        implicitHeight: 19
+        y: (control.height - height) / 2
         radius: height / 2
-        color: control.checked ? IslandTheme.primaryText : IslandTheme.field
-        border.color: control.activeFocus
-            ? (control.checked ? IslandTheme.panel : IslandTheme.focus)
-            : IslandTheme.borderStrong
-        border.width: control.activeFocus ? 2 : 1
-
-        Rectangle {
-            width: 12
-            height: 12
-            radius: 6
-            y: 3
-            x: control.checked ? parent.width - width - 3 : 3
-            color: control.checked ? IslandTheme.panel : IslandTheme.secondaryText
+        color: control.checked ? IslandTheme.green
+            : control.hovered ? "#525255" : "#434345"
+        border.color: IslandTheme.focus
+        border.width: control.visualFocus ? 2 : 0
+        Behavior on color {
+            ColorAnimation { duration: IslandTheme.motion(control, IslandTheme.hoverDuration) }
         }
 
         Rectangle {
-            anchors.fill: parent
-            anchors.margins: -3
-            visible: control.activeFocus
-            color: "transparent"
-            border.color: IslandTheme.focus
-            border.width: 2
+            width: control.down ? 17 : 15
+            height: 15
             radius: height / 2
+            y: 2
+            x: 2 + control.visualPosition * (parent.width - width - 4)
+            color: "#ffffff"
+            Behavior on width {
+                NumberAnimation { duration: IslandTheme.motion(control, IslandTheme.pressDuration) }
+            }
+            Behavior on x {
+                enabled: !control.down
+                NumberAnimation {
+                    duration: IslandTheme.motion(control, IslandTheme.slideDuration)
+                    easing.type: Easing.OutCubic
+                }
+            }
         }
     }
 
-    contentItem: Label {
+    contentItem: Text {
         text: control.text
-        color: control.enabled ? IslandTheme.primaryText : IslandTheme.disabledText
+        textFormat: Text.PlainText
+        color: IslandTheme.primaryText
+        font.family: IslandTheme.fontFamily
         font.pixelSize: 12
         verticalAlignment: Text.AlignVCenter
         leftPadding: control.indicator.width + control.spacing
+        elide: Text.ElideRight
     }
 }

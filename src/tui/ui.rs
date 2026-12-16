@@ -20933,6 +20933,7 @@ mod tests {
             kind: crate::config::ClientKeyKind::Default,
             key_prefix: "lmk-test".into(),
             key_digest: "sha256:00".into(),
+            account_manager_grant: None,
             retired_digests: vec![crate::config::RetiredDigest {
                 digest: "sha256:01".into(),
                 retired_at_ms: 1,
