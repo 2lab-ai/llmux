@@ -420,16 +420,23 @@ an ID-only close, keep the text block available for its first snapshot unless
 another item needs the wire. An interleaved message can still span several wire
 blocks. The aggregate joins them by item and part, in original item order.
 
-Text and reasoning use separate legacy cursors. For a message addressed first
-by index and later by ID, retain the unresolved writes in receipt order. A
-linking event can release them immediately. At terminal, accept a missing
-alias only if exactly one candidate's accumulated prefix and deltas fit the
-full text. If later IDs or indexes rule out every earlier message, keep the
-distinct message and check its snapshots against its own bytes, even when the
-final array omits it. With no output array, an explicitly named and closed
-message can stand alone beside an empty announcement without borrowing its
-phase. Never use these text rules for arguments. Consecutive identical
-anonymous closes are retries; a new announcement starts another message.
+Text and reasoning use separate legacy cursors. A fragment addressed by just
+an index or an ID can be part of an existing message or a new one. Keep its
+receipt sequence while the identity is unresolved. Do not start a later block
+(including a confirmed tool) ahead of it. When a link arrives, bind **both**
+addresses and replay the writes in order. The oldest event for each part sets
+its position, even if a later announcement already allocated a block for it.
+Reorder only the suffix that has never reached the wire. Published indexes
+and the current open block stay fixed.
+
+At terminal, consider the queued and delivered bytes on both sides of a
+possible link. Exactly one candidate must fit the full text. Incompatible IDs,
+indexes or distinct full snapshots can rule out all prior owners. Then replay
+the independent message against its own snapshots, even if the final array
+omits it. With no output array, a named and closed message can stand beside an
+empty announcement without borrowing its phase. Never use these text rules
+for arguments. Consecutive identical anonymous closes are retries; a new
+announcement starts another message.
 
 **Upstream text is relayed verbatim.** Deltas are appended byte-for-byte; there is no
 regex, no scrub, no filter. Literal XML, `<…>`-looking text, or anything else
@@ -525,6 +532,9 @@ All in `src/provider/responses.rs::tests`; gate
 | 42 | `ownership_ignored_item_cannot_become_a_tool`, `ownership_untyped_terminal_requires_a_real_owner` | T3 §5 | type changes or unknown item completions |
 | 43 | `ownership_compact_*`, `ownership_full_layout_*`, `ownership_two_unidentified_*`, `ownership_terminal_explicit_index_*` | T3 §3 | confusing compact offsets with explicit indexes, or losing signed reasoning |
 | 44 | `ownership_anonymous_snapshot_finishes_addressed_text_once`, `ownership_ambiguous_text_is_not_replayed_as_a_third_message` | T3 §3 | replaying streamed text on an anonymous snapshot |
+| 45 | `sparse_text_keeps_its_place_before_later_messages_and_tools`, `announced_text_cannot_overtake_a_linked_sibling_waiting_for_the_wire` | T3 §3 | a later message or tool starting before a delayed message |
+| 46 | `late_start_keeps_the_position_of_the_first_deferred_byte`, `sparse_text_validates_a_late_announcement_in_receipt_order` | T3 §3 | reordering an earlier fragment or counting an announced prefix twice |
+| 47 | `sparse_text_checks_both_queued_snapshots_before_joining_late_aliases`, `replayed_text_keeps_both_addresses_when_a_late_start_names_only_one` | T3 §3, §5 | confusing a continuation with a separate message or letting a tool reuse its address |
 
 ## File map
 
@@ -551,6 +561,13 @@ full formatting, lint and regression gate with `just check`.
 
 ## Trace deviations
 
+- **MODIFIED (2026-12-16)** A deferred message keeps its first event’s
+  position. A later announcement reserves its slot and phase immediately but
+  checks its prefix in receipt order, after the earlier bytes. This prevents
+  both `abc` becoming `acb` and `b` becoming `bb`. See groups 45–46.
+- **ADDED (2026-12-16)** A partial start cannot discard the other address
+  from a queued write. Reject a later tool that reuses either one, including
+  in a capped terminal batch. See group 47.
 - **MODIFIED (2026-12-16)** If a delayed ID rules out the only possible
   earlier owner, replay the independent text under its own address. See
   `sparse_text_keeps_a_separate_snapshot_after_the_only_candidate_gets_another_id`.

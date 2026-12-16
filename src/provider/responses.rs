@@ -253,6 +253,8 @@ struct PhaseSegment {
 /// `output_item.done` closes the item, not just its first part.
 #[derive(Debug)]
 struct AggBlock {
+    /// First upstream event for this part; resolving an alias is not a new arrival.
+    received: u64,
     kind: BlockKind,
     item: usize,
     /// `None` identifies the signed reasoning block, separate from summaries.
@@ -316,19 +318,25 @@ impl AggBlock {
     /// growing payload. An announcement can also arrive after the first delta.
     fn announce(&mut self, data: &Value) -> Result<(), &'static str> {
         let prefix = data.as_str().ok_or("expected a string output payload")?;
-        if let Some(len) = self.announced_bytes {
-            if self.payload().get(..len) != Some(prefix) {
-                return Err("conflicting output announcement");
-            }
-        } else {
-            if self.payload().is_empty() {
-                self.append(data, false)?;
-            } else if !self.payload().starts_with(prefix) {
-                return Err("conflicting output announcement");
-            }
-            self.announced_bytes = Some(prefix.len());
+        if Self::seeds_prefix(self.payload(), self.announced_bytes, prefix)? {
+            self.append(data, false)?;
         }
+        self.announced_bytes = Some(prefix.len());
         Ok(())
+    }
+
+    fn seeds_prefix(
+        current: &str,
+        announced: Option<usize>,
+        prefix: &str,
+    ) -> Result<bool, &'static str> {
+        if current.is_empty() && announced.is_none() {
+            return Ok(true);
+        }
+        if !current.starts_with(prefix) || announced.is_some_and(|len| prefix.len() != len) {
+            return Err("conflicting output announcement");
+        }
+        Ok(false)
     }
 
     /// Deltas append; a snapshot includes the bytes already delivered. Never
@@ -783,6 +791,7 @@ impl ResponsesSseConverter {
             .find(|b| b.item == item)
             .and_then(|b| b.phase.clone());
         self.blocks.push(AggBlock {
+            received: self.events_seen,
             kind,
             part,
             item,
@@ -804,9 +813,12 @@ impl ResponsesSseConverter {
         self.blocks.len() - 1
     }
 
-    fn route(&mut self, item: usize, part: u64, kind: BlockKind) -> usize {
-        self.position_of(item, Some(part))
-            .unwrap_or_else(|| self.push_block(item, Some(part), kind))
+    fn route(&mut self, item: usize, part: u64, kind: BlockKind, received: u64) -> usize {
+        let pos = self
+            .position_of(item, Some(part))
+            .unwrap_or_else(|| self.push_block(item, Some(part), kind));
+        self.blocks[pos].received = self.blocks[pos].received.min(received);
+        pos
     }
 
     fn tool_item(&mut self, pos: usize, item: &Value, added: bool) -> Result<(), &'static str> {
@@ -862,7 +874,7 @@ impl ResponsesSseConverter {
             if kind == BlockKind::ToolUse {
                 self.tool_item(pos, item, added)?;
             } else {
-                self.message_item(item, id, added)?;
+                self.message_item(item, id, added, self.events_seen)?;
             }
             if added && existing.is_none() {
                 self.claim_wire(out, pos);
@@ -880,7 +892,13 @@ impl ResponsesSseConverter {
         Ok(())
     }
 
-    fn message_item(&mut self, item: &Value, id: usize, added: bool) -> Result<(), &'static str> {
+    fn message_item(
+        &mut self,
+        item: &Value,
+        id: usize,
+        added: bool,
+        received: u64,
+    ) -> Result<(), &'static str> {
         if let (Some(flavor), Some(phase)) = (self.phase_flavor, item["phase"].as_str()) {
             if super::responses_request::known_phase(phase) {
                 let phase = format!("{}:{phase}", flavor.label());
@@ -902,9 +920,14 @@ impl ResponsesSseConverter {
         let parts = content.as_array().ok_or("invalid message content")?;
         for (i, part) in parts.iter().enumerate() {
             if part["type"] == "output_text" {
-                let pos = self.route(id, i as u64, BlockKind::Text);
+                let pos = self.route(id, i as u64, BlockKind::Text, received);
                 if added {
-                    self.blocks[pos].announce(&part["text"])?;
+                    self.items.announce_text(
+                        &mut self.blocks[pos],
+                        received,
+                        i as u64,
+                        &part["text"],
+                    )?;
                 } else {
                     self.blocks[pos].append(&part["text"], true)?;
                 }
@@ -981,9 +1004,14 @@ impl ResponsesSseConverter {
     }
 
     fn replay_text(&mut self, linked: Option<usize>) -> Result<(), &'static str> {
-        for (id, part, data) in self.items.take_text(linked)? {
-            let pos = self.route(id, part, BlockKind::Text);
-            match data {
+        let writes = self.items.take_text(linked)?;
+        if writes.is_empty() {
+            return Ok(());
+        }
+        for (id, write) in writes {
+            let pos = self.route(id, write.part, BlockKind::Text, write.received);
+            match write.data {
+                TextData::Announcement(prefix) => self.blocks[pos].announce(&prefix)?,
                 TextData::Delta(bytes) => self.blocks[pos].append(&Value::String(bytes), false)?,
                 TextData::Snapshot(data) => self.blocks[pos].append(&data, true)?,
                 TextData::PartDone(data) => {
@@ -991,13 +1019,18 @@ impl ResponsesSseConverter {
                     self.blocks[pos].state = BlockState::Done;
                 }
                 TextData::ItemDone(item) => {
-                    self.message_item(&item, id, false)?;
+                    self.message_item(&item, id, false, write.received)?;
                     for block in self.blocks.iter_mut().filter(|b| b.item == id) {
                         block.state = BlockState::Done;
                     }
                 }
             }
         }
+        // A late announcement can have an existing block, but the first
+        // deferred byte determines its position. Starts form a fixed prefix:
+        // only reorder the unpublished suffix, once per batch, before flush.
+        let first = self.blocks.partition_point(|b| b.wired);
+        self.blocks[first..].sort_by_key(|b| b.received);
         Ok(())
     }
 
@@ -1025,7 +1058,10 @@ impl ResponsesSseConverter {
         if kind == Some(BlockKind::ToolUse) && part != 0 {
             return Err("invalid tool argument part");
         }
-        let Some(id) = self.items.event(&self.blocks, ty, value, kind)? else {
+        let Some(id) = self
+            .items
+            .event(&self.blocks, self.events_seen, ty, value, kind)?
+        else {
             return Ok(()); // Deferred arguments or a repeated anonymous close.
         };
         self.items.resolve_pending(&mut self.blocks)?;
@@ -1043,7 +1079,7 @@ impl ResponsesSseConverter {
             pos
         } else {
             self.ensure_started(out);
-            self.route(id, part, kind)
+            self.route(id, part, kind, self.events_seen)
         };
         let full = ty.ends_with(".done");
         let payload = if !full {
@@ -1203,6 +1239,13 @@ impl ResponsesSseConverter {
     // A block start cannot be retracted or amended. Keep later blocks behind
     // an unresolved start so parallel calls and assistant text stay in order.
     fn awaiting_confirmation(&self, pos: usize) -> bool {
+        // Starts form a prefix. Even after the alias is linked, a later
+        // announcement cannot preempt the wire ahead of its queued sibling.
+        if (pos > 0 && !self.blocks[pos - 1].wired)
+            || self.items.text_before(self.blocks[pos].received)
+        {
+            return true;
+        }
         let hold_text =
             self.phase_flavor.is_some() && matches!(self.phase_delivery, PhaseDelivery::Buffered);
         let unlinked = self.items.has_pending();
@@ -3791,6 +3834,183 @@ mod tests {
                 bad.clone(),
                 end,
             ]);
+        }
+    }
+
+    #[test]
+    fn sparse_text_keeps_its_place_before_later_messages_and_tools() {
+        let a = json!({"type":"response.output_text.delta","output_index":0,"delta":"a"});
+        let b = json!({"type":"response.output_text.delta","item_id":"y","delta":"b"});
+        let close = |id: &str, text: &str| json!({"type":"response.output_item.done","item":{"type":"message","id":id,"content":[{"type":"output_text","text":text}]}});
+        let mut x = close("x", "a");
+        x["output_index"] = json!(0);
+        let y = close("y", "b");
+        let mut z = close("z", "c");
+        z["output_index"] = json!(2);
+        let tool = json!({"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","id":"f","call_id":"c","name":"Read","arguments":"{}","status":"completed"}});
+        for last in [&z, &tool] {
+            for order in [[&x, &y, last], [last, &y, &x], [&y, last, &x]] {
+                for end in [
+                    json!({"type":"response.completed"}),
+                    incomplete_event(Some("max_output_tokens")),
+                ] {
+                    let frames = [
+                        a.clone(),
+                        b.clone(),
+                        order[0].clone(),
+                        order[1].clone(),
+                        order[2].clone(),
+                        end,
+                    ];
+                    let (c, events) = run_with(
+                        ResponsesSseConverter::new().with_client_delivery(true, None),
+                        &frames,
+                    );
+                    assert_eq!(c.error_message(), None);
+                    assert_closed_blocks(&events);
+                    let m = c.into_message_json().unwrap();
+                    assert_eq!(m["content"][0]["text"], "a");
+                    assert_eq!(m["content"][1]["text"], "b", "{frames:?}");
+                    if last == &tool {
+                        assert_eq!(m["content"][2]["id"], "c");
+                        let start = events
+                            .iter()
+                            .find(|(_, v)| v["content_block"]["type"] == "tool_use")
+                            .unwrap();
+                        assert_eq!(start.1["index"], 2);
+                        assert_eq!(streamed_text(&events), "ab");
+                    } else {
+                        assert_eq!(m["content"][2]["text"], "c");
+                        assert_eq!(streamed_text(&events), "abc");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn announced_text_cannot_overtake_a_linked_sibling_waiting_for_the_wire() {
+        let (c, events) = run(&[
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"a"}),
+            json!({"type":"response.output_text.delta","item_id":"y","delta":"b"}),
+            json!({"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"y","content":[{"type":"output_text","text":"b"}]}}),
+            json!({"type":"response.output_item.added","output_index":2,"item":{"type":"message","id":"z"}}),
+            json!({"type":"response.output_item.done","output_index":2,"item":{"type":"message","id":"z","content":[{"type":"output_text","text":"c"}]}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"x","content":[{"type":"output_text","text":"a"}]}}),
+            json!({"type":"response.completed"}),
+        ]);
+        assert_eq!(c.error_message(), None);
+        assert_closed_blocks(&events);
+        assert_eq!(streamed_text(&events), "abc");
+        assert_eq!(c.into_message_json().unwrap()["content"][1]["text"], "b");
+    }
+
+    #[test]
+    fn late_start_keeps_the_position_of_the_first_deferred_byte() {
+        let (c, events) = run(&[
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"a"}),
+            json!({"type":"response.output_text.delta","item_id":"y","delta":"b"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"x","content":[{"type":"output_text","text":"a"}]}}),
+            json!({"type":"response.output_item.done","output_index":2,"item":{"type":"message","id":"z","content":[{"type":"output_text","text":"c"}]}}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"message"}}),
+            json!({"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"y","content":[{"type":"output_text","text":"b"}]}}),
+            json!({"type":"response.completed"}),
+        ]);
+        assert_eq!(c.error_message(), None);
+        assert_closed_blocks(&events);
+        assert_eq!(streamed_text(&events), "abc");
+        assert_eq!(c.into_message_json().unwrap()["content"][1]["text"], "b");
+    }
+
+    #[test]
+    fn sparse_text_validates_a_late_announcement_in_receipt_order() {
+        let prefix = [
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"a"}),
+            json!({"type":"response.output_text.delta","item_id":"y","delta":"b"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"x","content":[{"type":"output_text","text":"a"}]}}),
+            json!({"type":"response.output_item.done","output_index":2,"item":{"type":"message","id":"z","content":[{"type":"output_text","text":"c"}]}}),
+        ];
+        let announcement = |s: &str| json!({"type":"response.output_item.added","output_index":1,"item":{"type":"message","content":[{"type":"output_text","text":s}]}});
+        let close = json!({"type":"response.output_item.done","output_index":1,"item":{"type":"message","content":[{"type":"output_text","text":"bc"}]}});
+        for linked in [true, false] {
+            let mut finish = close.clone();
+            if linked {
+                finish["item"]["id"] = json!("y");
+            }
+            let mut frames = prefix.to_vec();
+            frames.extend([
+                announcement("b"),
+                announcement("b"),
+                finish,
+                json!({"type":"response.completed"}),
+            ]);
+            let (c, events) = run(&frames);
+            assert_eq!(c.error_message(), None, "{frames:?}");
+            assert_closed_blocks(&events);
+            assert_eq!(streamed_text(&events), "abcc");
+            assert_eq!(c.into_message_json().unwrap()["content"][1]["text"], "bc");
+            frames[5] = announcement("bad");
+            assert_rejected_before_delivery(&frames);
+        }
+    }
+
+    #[test]
+    fn replayed_text_keeps_both_addresses_when_a_late_start_names_only_one() {
+        let first = json!({"type":"response.output_text.delta","delta":"a"});
+        let both =
+            json!({"type":"response.output_text.delta","item_id":"y","output_index":1,"delta":"b"});
+        for (start, other) in [
+            (json!({"id":"y"}), json!({"id":"f","output_index":1})),
+            (
+                json!({"output_index":1}),
+                json!({"id":"y","output_index":2}),
+            ),
+        ] {
+            let mut message = start;
+            message["type"] = json!("message");
+            let added = json!({"type":"response.output_item.added","item":message});
+            let mut call = json!({"type":"function_call","call_id":"bad","name":"Read","arguments":"{}","status":"completed"});
+            call["id"] = other["id"].clone();
+            call["output_index"] = other["output_index"].clone();
+            for end in terminal_batches(json!([call])) {
+                assert_rejected_before_delivery(&[first.clone(), both.clone(), added.clone(), end]);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_text_checks_both_queued_snapshots_before_joining_late_aliases() {
+        let a = json!({"type":"response.output_text.delta","output_index":0,"delta":"a"});
+        let b = json!({"type":"response.output_text.delta","item_id":"y","delta":"b"});
+        let x = json!({"type":"response.output_item.done","output_index":0,"item":{"id":"x","type":"message","content":[{"type":"output_text","text":"a"}]}});
+        let c = json!({"type":"response.output_text.delta","output_index":2,"delta":"c"});
+        let y = json!({"type":"response.output_text.done","item_id":"y","text":"b"});
+        let z = json!({"type":"response.output_text.done","output_index":2,"text":"c"});
+        let joined = json!({"type":"response.output_text.done","output_index":2,"text":"bc"});
+        for announced in [true, false] {
+            let mut prefix = vec![a.clone(), b.clone(), x.clone()];
+            if announced {
+                prefix.push(json!({"type":"response.output_item.added","output_index":2,"item":{"type":"message"}}));
+            }
+            for (frames, expected) in [
+                (vec![y.clone(), z.clone()], vec!["a", "b", "c"]),
+                (vec![c.clone(), joined.clone()], vec!["a", "bc"]),
+            ] {
+                let mut turn = prefix.clone();
+                turn.extend(frames);
+                turn.push(json!({"type":"response.completed"}));
+                let (converter, wire) = run(&turn);
+                assert_eq!(converter.error_message(), None, "{turn:?}");
+                assert_eq!(streamed_text(&wire), "abc");
+                let message = converter.into_message_json().unwrap();
+                let texts: Vec<_> = message["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|part| part["text"].as_str().unwrap())
+                    .collect();
+                assert_eq!(texts, expected);
+            }
         }
     }
 

@@ -2,6 +2,7 @@
 
 use super::{AggBlock, BlockKind, BlockState};
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// Keep the wire type even for ignored items: they occupy addresses but cannot
 /// become a different type of output (in particular, an executable call).
@@ -255,14 +256,89 @@ impl PendingArguments {
 /// A delta or snapshot under the other half of an address can also be a
 /// separate message. Keep its position until a bridge identifies the writer.
 #[derive(Debug)]
-struct TextWrite {
+pub(super) struct TextWrite {
+    pub received: u64,
     address: OutputItem,
-    part: u64,
-    data: TextData,
+    pub part: u64,
+    pub data: TextData,
+}
+
+impl TextWrite {
+    fn snapshot(&self) -> Option<&str> {
+        match &self.data {
+            TextData::Delta(_) | TextData::Announcement(_) => None,
+            TextData::Snapshot(v) | TextData::PartDone(v) => v.as_str(),
+            TextData::ItemDone(v) => v["content"][self.part as usize]["text"].as_str(),
+        }
+    }
+
+    /// Check one possible link without changing the slot or copying its body.
+    /// Both groups are in receipt order. A late announcement verifies a
+    /// prefix, not a second copy of bytes that arrived under the other alias.
+    fn fits(
+        text: &str,
+        block: Option<&AggBlock>,
+        part: u64,
+        mut left: &[&Self],
+        mut right: &[&Self],
+    ) -> bool {
+        let mut announced = block.and_then(|b| b.announced_bytes);
+        let Some(mut suffix) = text.strip_prefix(block.map_or("", |b| b.text.as_str())) else {
+            return false;
+        };
+        loop {
+            let write = match (left.split_first(), right.split_first()) {
+                (Some((a, tail)), b) if b.is_none_or(|(b, _)| a.received < b.received) => {
+                    left = tail;
+                    *a
+                }
+                (_, Some((b, tail))) => {
+                    right = tail;
+                    *b
+                }
+                _ => break,
+            };
+            if write.part != part {
+                continue;
+            }
+            let bytes = match &write.data {
+                TextData::Delta(bytes) => bytes.as_str(),
+                TextData::Announcement(value) => {
+                    let Some(prefix) = value.as_str() else {
+                        return false;
+                    };
+                    let current = &text[..text.len() - suffix.len()];
+                    let Ok(seed) = AggBlock::seeds_prefix(current, announced, prefix) else {
+                        return false;
+                    };
+                    announced = Some(prefix.len());
+                    if !seed {
+                        continue;
+                    }
+                    prefix
+                }
+                _ => {
+                    if let Some(snapshot) = write.snapshot() {
+                        if text != snapshot {
+                            return false;
+                        }
+                        suffix = "";
+                    }
+                    continue;
+                }
+            };
+            let Some(tail) = suffix.strip_prefix(bytes) else {
+                return false;
+            };
+            suffix = tail;
+        }
+        true
+    }
 }
 
 #[derive(Debug)]
 pub(super) enum TextData {
+    Announcement(Value),
     Delta(String),
     Snapshot(Value),
     PartDone(Value),
@@ -623,8 +699,13 @@ impl OutputItems {
         Ok(block)
     }
 
+    pub(super) fn text_before(&self, received: u64) -> bool {
+        self.text.first().is_some_and(|w| w.received < received)
+    }
+
     fn defer_text(
         &mut self,
+        received: u64,
         address: OutputItem,
         ty: &str,
         value: &Value,
@@ -650,15 +731,49 @@ impl OutputItems {
                 TextData::Delta(bytes.to_owned())
             }
         };
-        if self.text.len() >= 4096 {
-            return Err("too many unresolved message fragments");
-        }
-        self.text.push(TextWrite {
+        self.queue_text(TextWrite {
+            received,
             address,
             part,
             data,
-        });
+        })
+    }
+
+    fn queue_text(&mut self, write: TextWrite) -> Result<(), &'static str> {
+        if self.text.len() >= 4096 {
+            return Err("too many unresolved message fragments");
+        }
+        self.text.push(write);
         Ok(())
+    }
+
+    /// The slot exists, but a write under the complementary address may
+    /// precede it. Never seed its prefix or drain its queue ahead of that write.
+    fn awaiting_link(&self, id: usize) -> bool {
+        let slot = &self.slots[id];
+        !slot.anonymous()
+            && self
+                .text
+                .iter()
+                .any(|w| !slot.overlaps(&w.address) && slot.check(&w.address).is_ok())
+    }
+
+    pub(super) fn announce_text(
+        &mut self,
+        block: &mut AggBlock,
+        received: u64,
+        part: u64,
+        prefix: &Value,
+    ) -> Result<(), &'static str> {
+        if !self.awaiting_link(block.item) {
+            return block.announce(prefix);
+        }
+        self.queue_text(TextWrite {
+            received,
+            address: self.slots[block.item].clone(),
+            part,
+            data: TextData::Announcement(prefix.clone()),
+        })
     }
 
     /// Without an explicit bridge, the existing prefix plus the queued deltas
@@ -670,94 +785,93 @@ impl OutputItems {
         output: &[Value],
         keys: &[usize],
     ) -> Result<(), &'static str> {
+        if self.text.is_empty() {
+            return Ok(());
+        }
+        let parts: HashMap<_, _> = blocks.iter().map(|b| ((b.item, b.part), b)).collect();
+        let finals: HashMap<_, _> = keys.iter().copied().zip(output).collect();
+        // Index queued evidence once. A slot can be known even though its
+        // block has not been rendered. Never rescan the queue per slot pair.
+        let mut queued = vec![Vec::new(); self.slots.len()];
+        for w in &self.text {
+            if let Some(id) = self.lookup(&w.address)? {
+                self.slots[id].merge(w.address.clone())?;
+                queued[id].push(w);
+            }
+        }
         for write in &self.text {
             if self.lookup(&write.address)?.is_some() {
                 continue;
             }
-            // A late ID or index can rule out every earlier message. This is
-            // then a distinct item, not an alias. Replay still validates its
-            // deltas against its own snapshots, including on a compact cap.
-            if !self
-                .slots
-                .iter()
-                .any(|slot| write.address.check(slot).is_ok())
-            {
-                self.slots.push(write.address.clone());
-                continue;
-            }
             let part = write.part;
-            let writes = || {
-                self.text
-                    .iter()
-                    .filter(|w| w.part == part && w.address.overlaps(&write.address))
-            };
-            let reported = writes().find_map(|w| match &w.data {
-                TextData::Delta(_) => None,
-                TextData::Snapshot(v) | TextData::PartDone(v) => v.as_str(),
-                TextData::ItemDone(v) => v["content"][part as usize]["text"].as_str(),
-            });
-            // A named item can close with only its own deltas and no final
-            // output array. Preserve its identity separately if no existing
-            // message has bytes that could belong to it. Never move its phase
-            // onto a preceding empty announcement.
-            if output.is_empty()
-                && reported.is_none()
-                && write.address.id.is_some()
-                && writes().any(
-                    |w| matches!(&w.data, TextData::ItemDone(item) if item.get("id").is_some()),
-                )
-                && !blocks.iter().any(|b| {
-                    b.kind == BlockKind::Text
-                        && !b.text.is_empty()
-                        && write.address.check(&self.slots[b.item]).is_ok()
-                })
-            {
-                self.slots.push(write.address.clone());
-                continue;
-            }
+            let address = &write.address;
+            let writes: Vec<_> = self
+                .text
+                .iter()
+                .filter(|w| w.address.overlaps(address))
+                .collect();
+            let reported = writes
+                .iter()
+                .filter(|w| w.part == part)
+                .find_map(|w| w.snapshot());
             let mut owner = None;
-            for b in blocks.iter().filter(|b| {
-                b.kind == BlockKind::Text
-                    && b.part == Some(part)
-                    && !b.snapshot
-                    && write.address.check(&self.slots[b.item]).is_ok()
-            }) {
-                let final_text = keys
-                    .iter()
-                    .position(|&id| id == b.item)
-                    .and_then(|i| output[i]["content"][part as usize]["text"].as_str())
-                    .or(reported);
-                let Some(text) = final_text else {
+            let mut possible = false;
+            for (id, slot) in self.slots.iter().enumerate() {
+                if address.check(slot).is_err() || slot.kind() != Some(BlockKind::Text) {
                     continue;
-                };
-                let Some(mut suffix) = text.strip_prefix(&b.text) else {
-                    continue;
-                };
-                let matches = self
-                    .text
-                    .iter()
-                    .filter(|w| {
-                        w.part == part
-                            && (w.address.overlaps(&write.address)
-                                || w.address.overlaps(&self.slots[b.item]))
+                }
+                let block = parts.get(&(id, Some(part))).copied();
+                let snapshot = finals
+                    .get(&id)
+                    .and_then(|v| v["content"][part as usize]["text"].as_str())
+                    .or_else(|| {
+                        queued[id]
+                            .iter()
+                            .filter(|w| w.part == part)
+                            .find_map(|w| w.snapshot())
                     })
-                    .all(|w| {
-                        if let TextData::Delta(bytes) = &w.data {
-                            let Some(tail) = suffix.strip_prefix(bytes) else {
-                                return false;
-                            };
-                            suffix = tail;
-                        }
-                        true
-                    });
-                if matches && owner.replace(b.item).is_some() {
+                    .or_else(|| block.filter(|b| b.snapshot).map(|b| b.text.as_str()));
+                // Two different full snapshots cannot describe the same part.
+                if reported.zip(snapshot).is_some_and(|(a, b)| a != b) {
+                    continue;
+                }
+                possible = true;
+                let Some(text) = snapshot.or(reported) else {
+                    continue;
+                };
+                if TextWrite::fits(text, block, part, &writes, &queued[id])
+                    && owner.replace(id).is_some()
+                {
                     return Err("ambiguous output item");
                 }
             }
-            let Some(owner) = owner else {
+            if let Some(owner) = owner {
+                self.slots[owner].merge(address.clone())?;
+                continue;
+            }
+            // A named close can stand beside an empty announcement, but
+            // cannot borrow its phase or an unrelated nonempty prefix.
+            let standalone = output.is_empty()
+                && reported.is_none()
+                && address.id.is_some()
+                && writes.iter().any(|w| {
+                    w.part == part
+                        && matches!(&w.data, TextData::ItemDone(item) if item.get("id").is_some())
+                })
+                && !self.text.iter().any(|w| {
+                    matches!(&w.data, TextData::Announcement(v) if v != "")
+                        && address.check(&w.address).is_ok()
+                })
+                && !blocks.iter().any(|b| {
+                    b.kind == BlockKind::Text
+                        && !b.text.is_empty()
+                        && address.check(&self.slots[b.item]).is_ok()
+                });
+            if possible && !standalone {
                 return Err("unlinked text without a matching snapshot");
-            };
-            self.slots[owner].merge(write.address.clone())?;
+            }
+            self.slots.push(address.clone());
+            queued.push(writes);
         }
         Ok(())
     }
@@ -767,8 +881,11 @@ impl OutputItems {
     pub(super) fn take_text(
         &mut self,
         linked: Option<usize>,
-    ) -> Result<Vec<(usize, u64, TextData)>, &'static str> {
+    ) -> Result<Vec<(usize, TextWrite)>, &'static str> {
         let mut ready = Vec::new();
+        if linked.is_some_and(|id| self.awaiting_link(id)) {
+            return Ok(ready);
+        }
         for delta in std::mem::take(&mut self.text) {
             let owner = self.lookup(&delta.address)?;
             if linked.is_some() && owner != linked {
@@ -776,8 +893,10 @@ impl OutputItems {
                 continue;
             }
             let id = owner.ok_or("unlinked text")?;
-            self.slots[id].merge(delta.address)?;
-            ready.push((id, delta.part, delta.data));
+            // A late start may name just one half of a fully addressed delta.
+            // Reserve the other half before a sibling can claim it.
+            self.slots[id].merge(delta.address.clone())?;
+            ready.push((id, delta));
         }
         Ok(ready)
     }
@@ -818,6 +937,7 @@ impl OutputItems {
     pub(super) fn event(
         &mut self,
         blocks: &[AggBlock],
+        received: u64,
         ty: &str,
         value: &Value,
         kind: Option<BlockKind>,
@@ -910,7 +1030,7 @@ impl OutputItems {
                 } else {
                     target
                 };
-                self.defer_text(target.clone(), ty, value)?;
+                self.defer_text(received, target.clone(), ty, value)?;
                 return Ok(None);
             }
         }
