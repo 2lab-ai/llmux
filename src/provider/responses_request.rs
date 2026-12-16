@@ -100,7 +100,7 @@ pub(crate) fn known_phase(phase: &str) -> bool {
     matches!(phase, "commentary" | "partial_answer" | "final_answer")
 }
 
-fn replay_phase(block: &Value, flavor: ResponsesFlavor) -> Option<&str> {
+pub(crate) fn replay_phase(block: &Value, flavor: ResponsesFlavor) -> Option<&str> {
     let (source, phase) = block.get(PHASE_FIELD)?.as_str()?.split_once(':')?;
     (source == flavor.label() && known_phase(phase)).then_some(phase)
 }

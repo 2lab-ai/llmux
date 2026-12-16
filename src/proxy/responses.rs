@@ -8,10 +8,47 @@ use http::{header, StatusCode};
 use serde_json::{json, Value};
 use tokio_stream::StreamExt;
 
+use super::ingress::Translated;
 use super::sse::EventBuffer;
+use crate::provider::responses::CompatibilityReport;
+use crate::provider::responses_request::{known_phase, replay_phase, ResponsesFlavor, PHASE_FIELD};
+use crate::routing::BackendGroup;
 
 pub fn is_responses_path(path: &str) -> bool {
     matches!(path.split('?').next(), Some("/v1/responses" | "/responses"))
+}
+
+fn output_cap(v: &Value) -> Result<Option<u64>, String> {
+    match &v["max_output_tokens"] {
+        Value::Null => Ok(None),
+        cap => cap
+            .as_u64()
+            .filter(|&n| n > 0)
+            .map(Some)
+            .ok_or_else(|| "max_output_tokens must be a positive integer".into()),
+    }
+}
+
+/// Plain text needs no control. JSON-object mode is a constraint, but
+/// doesn't supply a schema for the SDK or the Messages adapters.
+fn text_format(v: &Value) -> Result<Option<&Value>, String> {
+    let Some(text) = v.get("text").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    if !text.is_object() {
+        return Err("text must be an object".into());
+    }
+    let Some(format) = text.get("format") else {
+        return Ok(None);
+    };
+    match format["type"].as_str() {
+        Some("text") => Ok(None),
+        Some("json_object") => Ok(Some(format)),
+        Some("json_schema") if format["schema"].is_object() => Ok(Some(format)),
+        _ => {
+            Err("text.format must be text, json_object or json_schema with an object schema".into())
+        }
+    }
 }
 
 pub fn validate(body: &[u8]) -> Result<Value, String> {
@@ -54,11 +91,7 @@ pub fn validate(body: &[u8]) -> Result<Value, String> {
     if v.get("tools").is_some_and(|x| !x.is_array()) {
         return Err("tools must be an array".into());
     }
-    if let Some(cap) = v.get("max_output_tokens") {
-        if !cap.as_u64().is_some_and(|n| n > 0) {
-            return Err("max_output_tokens must be a positive integer".into());
-        }
-    }
+    output_cap(&v)?;
     if let Some(instructions) = v.get("instructions") {
         if !instructions.is_null() && !instructions.is_string() {
             return Err("instructions must be a string".into());
@@ -90,22 +123,7 @@ pub fn validate(body: &[u8]) -> Result<Value, String> {
             }
         }
     }
-    if let Some(text) = v.get("text").filter(|v| !v.is_null()) {
-        if !text.is_object() {
-            return Err("text must be an object".into());
-        }
-        if let Some(format) = text.get("format") {
-            match format["type"].as_str() {
-                Some("text") => {}
-                Some("json_schema") if format["schema"].is_object() => {}
-                _ => {
-                    return Err(
-                        "text.format must be text or json_schema with an object schema".into(),
-                    )
-                }
-            }
-        }
-    }
+    text_format(&v)?;
     fn validate_tools(tools: &Value) -> Result<(), String> {
         let tools = tools.as_array().ok_or("tools must be an array")?;
         for tool in tools {
@@ -250,9 +268,16 @@ fn push_message(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
     }
 }
 
-/// Role-preserving full conversation. Custom tools use an explicit string
-/// input schema; the return adapter restores native custom_tool_call items.
+/// The public Messages helper retains the Claude SDK mapping.
 pub fn messages_request(v: &Value) -> Result<Value, String> {
+    translate(v, BackendGroup::Claude).map(|t| t.body)
+}
+
+/// Only translated attempts come here. Record omissions where the corresponding
+/// items are dropped, including tools declared inside the transcript.
+pub(crate) fn translate(v: &Value, served: BackendGroup) -> Result<Translated, String> {
+    let mut report = CompatibilityReport::default();
+    let sdk = served == BackendGroup::Claude;
     let definitions = tool_definitions(v);
     let mut messages = Vec::new();
     let mut system = Vec::new();
@@ -264,22 +289,46 @@ pub fn messages_request(v: &Value) -> Result<Value, String> {
             system.push(json!({"type":"text","text":s}));
         }
     }
-    let items = if let Some(s) = v["input"].as_str() {
-        vec![json!({"role":"user","content":s})]
-    } else {
-        v["input"]
-            .as_array()
-            .cloned()
-            .ok_or("input must be array or string")?
-    };
-    for item in items {
+    if let Some(text) = v["input"].as_str() {
+        push_message(
+            &mut messages,
+            "user",
+            vec![json!({"type":"text","text":text})],
+        );
+    }
+    for item in v["input"].as_array().into_iter().flatten() {
         match item["type"].as_str().unwrap_or("message") {
             "additional_tools" => {}
             "message" => {
-                let role = string(&item, "role")?;
-                let blocks = content(&item["content"])?;
+                let role = string(item, "role")?;
+                let mut blocks = content(&item["content"])?;
+                if let Some(phase) = item.get("phase").filter(|v| !v.is_null()) {
+                    if role != "assistant" {
+                        return Err("input.phase is only valid on assistant messages".into());
+                    }
+                    if let Some(phase) = phase
+                        .as_str()
+                        .filter(|p| known_phase(p) && served == BackendGroup::Grok)
+                    {
+                        for block in &mut blocks {
+                            block[PHASE_FIELD] = json!(format!("grok:{phase}"));
+                        }
+                    } else {
+                        report.omit("input.phase");
+                    }
+                }
                 match role {
-                    "system" | "developer" => system.extend(blocks),
+                    // Don't merge adjacent operator messages or promote a later
+                    // instruction into the cached prefix. Grok accepts developer.
+                    "system" | "developer" if served == BackendGroup::Grok => {
+                        messages.push(json!({"role":"developer","content":blocks}));
+                    }
+                    "system" | "developer" => {
+                        if !messages.is_empty() {
+                            report.warn("operator_position");
+                        }
+                        system.extend(blocks);
+                    }
                     "user" | "assistant" => push_message(&mut messages, role, blocks),
                     _ => return Err("unsupported input.role".into()),
                 }
@@ -287,21 +336,21 @@ pub fn messages_request(v: &Value) -> Result<Value, String> {
             "function_call" | "custom_tool_call" | "tool_search_call" => {
                 let kind = item["type"].as_str().unwrap_or_default();
                 let (name, args) = if kind == "custom_tool_call" {
-                    (call_name(&item)?, json!({"input":string(&item,"input")?}))
+                    (call_name(item)?, json!({"input":string(item,"input")?}))
                 } else if kind == "tool_search_call" {
                     (
                         "tool_search".to_string(),
                         if item["arguments"].is_object() {
                             item["arguments"].clone()
                         } else {
-                            serde_json::from_str(string(&item, "arguments")?)
+                            serde_json::from_str(string(item, "arguments")?)
                                 .map_err(|_| "input.arguments must be valid JSON")?
                         },
                     )
                 } else {
                     (
-                        call_name(&item)?,
-                        serde_json::from_str::<Value>(string(&item, "arguments")?)
+                        call_name(item)?,
+                        serde_json::from_str::<Value>(string(item, "arguments")?)
                             .map_err(|_| "input.arguments must be valid JSON")?,
                     )
                 };
@@ -312,7 +361,7 @@ pub fn messages_request(v: &Value) -> Result<Value, String> {
                     &mut messages,
                     "assistant",
                     vec![
-                        json!({"type":"tool_use","id":string(&item,"call_id")?,"name":name,"input":args}),
+                        json!({"type":"tool_use","id":string(item,"call_id")?,"name":name,"input":args}),
                     ],
                 );
             }
@@ -328,19 +377,20 @@ pub fn messages_request(v: &Value) -> Result<Value, String> {
                     &mut messages,
                     "user",
                     vec![
-                        json!({"type":"tool_result","tool_use_id":string(&item,"call_id")?,"content":out}),
+                        json!({"type":"tool_result","tool_use_id":string(item,"call_id")?,"content":out}),
                     ],
                 );
             }
-            "reasoning" => { /* foreign encrypted reasoning cannot enter Claude */ }
+            "reasoning" => report.omit("reasoning_history"),
             "web_search_call" => { /* the accompanying assistant text carries citations */ }
             _ => return Err("unsupported input item type for this model".into()),
         }
     }
-    if messages.is_empty() {
+    if messages.iter().all(|m| m["role"] == "developer") {
         return Err("input must contain a user conversation".into());
     }
     let mut tools = Vec::new();
+    let mut web_search = false;
     for tool in &definitions {
         let kind = tool["type"].as_str().ok_or("tools.type must be a string")?;
         let (name, schema) = match kind {
@@ -356,56 +406,118 @@ pub fn messages_request(v: &Value) -> Result<Value, String> {
             ),
             "tool_search" => ("tool_search", tool["parameters"].clone()),
             "web_search" | "web_search_preview" => {
+                web_search = true;
                 continue;
             }
             _ => return Err("unsupported tools.type for this model".into()),
         };
-        tools.push(json!({"name":name,"description":tool["description"].as_str().unwrap_or(""),"input_schema":schema}));
+        let mut declaration = json!({"name":name,"description":tool["description"].as_str().unwrap_or(""),"input_schema":schema});
+        if kind == "function" && !tool["strict"].is_null() {
+            let strict = tool["strict"]
+                .as_bool()
+                .ok_or("tools.strict must be boolean")?;
+            if sdk || served == BackendGroup::Gemini {
+                if strict {
+                    report.omit("tools.strict");
+                }
+            } else {
+                declaration["strict"] = json!(strict);
+            }
+        }
+        tools.push(declaration);
     }
     let mut result =
         json!({"model":v["model"],"messages":messages,"system":system,"tools":tools,"stream":true});
-    if let Some(cap) = v.get("max_output_tokens") {
-        if !cap.as_u64().is_some_and(|n| n > 0) {
-            return Err("max_output_tokens must be a positive integer".into());
-        }
-        result["max_tokens"] = cap.clone();
+    let cap = output_cap(v)?;
+    if let Some(cap) = cap {
+        result["max_tokens"] = json!(cap);
     }
-    if let Some(format) = v.pointer("/text/format").filter(|v| v["type"] != "text") {
-        result["_llmux_output_format"] = format.clone();
-    }
-    if let Some(effort) = v.pointer("/reasoning/effort") {
-        // Codex's persistent mode (`persistent`, wire `disabled`) exists only
-        // on the codex backend, whose native leg never takes this path; every
-        // backend that does runs its strongest level instead (#349).
-        let effort = match effort.as_str() {
-            Some("persistent" | "disabled") => json!("max"),
-            _ => effort.clone(),
+    if let Some(effort) = v.pointer("/reasoning/effort").and_then(Value::as_str) {
+        let effort = match effort {
+            "persistent" | "disabled" => {
+                report.warn("reasoning.effort");
+                "max"
+            }
+            "minimal" | "ultra" if sdk => {
+                report.warn("reasoning.effort");
+                effort // the SDK dispatch maps these to low/max
+            }
+            _ => effort,
         };
         result["output_config"] = json!({"effort":effort});
     }
-    if definitions.iter().any(|t| {
-        matches!(
-            t["type"].as_str(),
-            Some("web_search" | "web_search_preview")
-        )
-    }) {
-        result["_llmux_web_search"] = json!(true);
+    if v.pointer("/text/verbosity").is_some_and(|v| !v.is_null()) {
+        report.omit("text.verbosity");
+    }
+    if !v["service_tier"].is_null() && v["service_tier"] != "auto" && v["service_tier"] != "default"
+    {
+        if sdk {
+            return Err("Claude Agent SDK does not expose service_tier".into());
+        }
+        report.omit("service_tier");
+    }
+    if let Some(format) = text_format(v)? {
+        match (format["type"].as_str(), served) {
+            (Some("json_schema"), BackendGroup::Claude) => {
+                result["_llmux_output_format"] = format.clone();
+            }
+            (Some("json_schema"), BackendGroup::Grok) => {
+                if format.get("name").is_none() {
+                    return Err("text.format.name is required for json_schema".into());
+                }
+                result["output_config"]["format"] = format.clone();
+            }
+            _ => report.omit("text.format"),
+        }
+    }
+    if web_search {
+        if sdk {
+            result["_llmux_web_search"] = json!(true);
+        } else {
+            report.omit("tools.web_search");
+        }
+    }
+    if sdk && cap.is_some() && (result.get("_llmux_output_format").is_some() || web_search) {
+        report.warn("max_output_tokens_semantics");
     }
     if let Some(choice) = v.get("tool_choice") {
+        if sdk && !matches!(choice.as_str(), Some("auto" | "none")) {
+            return Err("Claude Agent SDK supports tool_choice auto or none".into());
+        }
         result["tool_choice"] = match choice.as_str() {
             Some("auto") => json!({"type":"auto"}),
             Some("required") => json!({"type":"any"}),
             Some("none") => json!({"type":"none"}),
-            _ if choice["type"] == "function" => json!({"type":"tool","name":choice["name"]}),
+            _ if choice["type"] == "function" => json!({"type":"tool","name":call_name(choice)?}),
             _ => return Err("unsupported tool_choice".into()),
         };
     }
+    if v["parallel_tool_calls"] == false {
+        if sdk {
+            return Err("Claude Agent SDK cannot enforce parallel_tool_calls:false".into());
+        }
+        // OpenRouter sends this as Messages, whose `none` accepts no other fields.
+        let messages_none =
+            served == BackendGroup::OpenRouter && result["tool_choice"]["type"] == "none";
+        if !messages_none && result["tools"].as_array().is_some_and(|t| !t.is_empty()) {
+            if result["tool_choice"].is_null() {
+                result["tool_choice"] = json!({"type":"auto"});
+            }
+            result["tool_choice"]["disable_parallel_tool_use"] = json!(true);
+        }
+    }
     for key in ["temperature", "top_p"] {
-        if let Some(value) = v.get(key) {
+        if let Some(value) = v.get(key).filter(|v| !v.is_null()) {
+            if sdk {
+                return Err(format!("Claude Agent SDK does not expose {key}"));
+            }
             result[key] = value.clone();
         }
     }
-    Ok(result)
+    Ok(Translated {
+        body: result,
+        report,
+    })
 }
 
 /// Keep only metadata used by the shared scheduler/activity, without touching
@@ -438,22 +550,36 @@ pub fn metadata_request(v: &Value) -> Bytes {
     Bytes::from(json!({"model":v["model"],"stream":true,"_llmux_native_responses":true,"service_tier":v["service_tier"],"system":v["instructions"],"output_config":{"effort":v.pointer("/reasoning/effort")},"metadata":v["metadata"],"messages":[{"role":"user","content":text}]}).to_string())
 }
 
+// Only direct Messages streams carry real incremental arguments. A synthetic
+// Messages leg can contain a private truncation marker, never client progress.
+#[derive(PartialEq)]
+enum ArgumentDelivery {
+    Buffered,
+    Ready,
+    Streaming(usize),
+}
+
 struct Converter {
     id: String,
     model: Value,
     sequence: u64,
-    output: BTreeMap<u64, Value>,
+    blocks: BTreeMap<u64, usize>,
+    output: Vec<Value>,
+    published: usize,
+    arguments: ArgumentDelivery,
+    /// A late Grok phase can delay an item snapshot, not subsequent deltas.
+    closed: usize,
     custom: HashSet<String>,
     names: BTreeMap<String, (String, String)>,
     terminal: Option<Value>,
     created_at: u64,
     tool_search: bool,
-    usage: Value,
+    tokens: crate::proxy::ingress::MessageUsage,
     done: bool,
     incomplete: bool,
 }
 impl Converter {
-    fn new(request: &Value) -> Self {
+    fn new(request: &Value, served: Option<BackendGroup>) -> Self {
         let definitions = tool_definitions(request);
         Self {
             names: definitions
@@ -476,40 +602,193 @@ impl Converter {
             id: format!("resp_{}", ulid::Ulid::new()),
             model: request["model"].clone(),
             sequence: 0,
-            output: BTreeMap::new(),
+            blocks: BTreeMap::new(),
+            output: Vec::new(),
+            published: 0,
+            arguments: if request["stream"] == true
+                && matches!(
+                    served,
+                    Some(BackendGroup::Claude | BackendGroup::OpenRouter)
+                ) {
+                ArgumentDelivery::Ready
+            } else {
+                ArgumentDelivery::Buffered
+            },
+            closed: 0,
             custom: definitions
                 .iter()
                 .filter(|t| t["type"] == "custom")
                 .filter_map(|t| t["name"].as_str().map(str::to_string))
                 .collect(),
-            tool_search: request["tools"]
-                .as_array()
-                .is_some_and(|t| t.iter().any(|t| t["type"] == "tool_search")),
-            usage: json!({"input_tokens":0,"output_tokens":0,"total_tokens":0}),
+            tool_search: definitions.iter().any(|t| t["type"] == "tool_search"),
+            tokens: Default::default(),
             done: false,
             incomplete: false,
         }
     }
-    fn response(&self, status: &str) -> Value {
-        json!({"id":self.id,"object":"response","created_at":self.created_at,"model":self.model,"status":status,"output":self.output.values().map(|item|{let mut item=item.clone();if let Some((namespace,name))=item["name"].as_str().and_then(|n|self.names.get(n)){item["name"]=json!(name);item["namespace"]=json!(namespace);}item}).collect::<Vec<_>>(),"usage":self.usage,"error":null,"incomplete_details":if self.incomplete {json!({"reason":"max_output_tokens"})} else {Value::Null}})
+    fn restore_name(&self, item: &mut Value) {
+        if let Some((namespace, name)) = item["name"].as_str().and_then(|n| self.names.get(n)) {
+            item["name"] = json!(name);
+            item["namespace"] = json!(namespace);
+        }
     }
-    fn emit(&mut self, out: &mut Vec<u8>, kind: &str, mut data: Value) {
+
+    fn response(&self, status: &str) -> Value {
+        let mut output = self.output[..self.published].to_vec();
+        for item in &mut output {
+            self.restore_name(item);
+        }
+        // Responses clients require all three totals when usage is non-null.
+        // Keep partial charges in the accounting record, not a fabricated total.
+        let usage = self
+            .tokens
+            .prompt()
+            .zip(self.tokens.output)
+            .map(|(prompt, output)| {
+                let mut details = json!({"cached_tokens": self.tokens.read.unwrap_or(0)});
+                if let Some(writes) = self.tokens.write {
+                    details["cache_write_tokens"] = json!(writes);
+                }
+                json!({
+                    "input_tokens":prompt, "input_tokens_details":details,
+                    "output_tokens":output, "total_tokens":prompt.saturating_add(output),
+                })
+            });
+        json!({
+            "id": self.id, "object":"response", "created_at": self.created_at,
+            "model": self.model, "status": status, "output": output,
+            "usage": usage,
+            "error": null,
+            "incomplete_details": self.incomplete.then(|| json!({"reason":"max_output_tokens"})),
+        })
+    }
+    fn emit(&mut self, out: &mut Vec<u8>, kind: &'static str, mut data: Value) {
         if let Some(item) = data.get_mut("item") {
-            if let Some((namespace, name)) = item["name"].as_str().and_then(|n| self.names.get(n)) {
-                item["name"] = json!(name);
-                item["namespace"] = json!(namespace);
-            }
+            self.restore_name(item);
         }
         data["type"] = json!(kind);
         data["sequence_number"] = json!(self.sequence);
         self.sequence += 1;
         out.extend_from_slice(format!("event: {kind}\ndata: {data}\n\n").as_bytes());
     }
+    // Only the published prefix owns public indices. An ordinary call can
+    // stream under its own index, but no sibling can pass an unvalidated call.
+    fn publish_ready(&mut self, out: &mut Vec<u8>) {
+        while !matches!(self.arguments, ArgumentDelivery::Streaming(_)) {
+            let Some(item) = self.output.get(self.published) else {
+                break;
+            };
+            let index = self.published;
+            let completed = item["status"] == "completed";
+            if item["type"] == "function_call" && !completed {
+                // Search and custom tools change type at stop. Their JSON
+                // wrappers must never be advertised as ordinary functions.
+                if self.arguments != ArgumentDelivery::Ready
+                    || item["status"] != "in_progress"
+                    || (self.tool_search && item["name"] == "tool_search")
+                    || item["name"]
+                        .as_str()
+                        .is_none_or(|n| self.custom.contains(n))
+                {
+                    break;
+                }
+                self.arguments = ArgumentDelivery::Streaming(index);
+            }
+            let mut start = item.clone();
+            // Items waiting behind a tool can already contain deltas. Replay
+            // the accumulated data once, after their own start, at release.
+            let delta = match item["type"].as_str() {
+                Some("function_call") => Some((
+                    "response.function_call_arguments.delta",
+                    std::mem::replace(&mut start["arguments"], json!("")),
+                )),
+                Some("message") => Some((
+                    "response.output_text.delta",
+                    std::mem::replace(&mut start["content"][0]["text"], json!("")),
+                )),
+                Some("reasoning") => {
+                    start["summary"] = json!([]);
+                    Some((
+                        "response.reasoning_summary_text.delta",
+                        item["summary"][0]["text"].clone(),
+                    ))
+                }
+                _ => None,
+            };
+            if delta.is_some() {
+                start["status"] = json!("in_progress");
+            }
+            self.published += 1;
+            self.emit(
+                out,
+                "response.output_item.added",
+                json!({"output_index":index,"item":start}),
+            );
+            if let Some((kind, Value::String(text))) = delta {
+                if !text.is_empty() {
+                    self.delta(out, index, kind, &text);
+                }
+            }
+            if completed {
+                self.close_item(out, index);
+            }
+        }
+    }
+
+    fn delta(&mut self, out: &mut Vec<u8>, index: usize, kind: &'static str, text: &str) {
+        self.emit(out, kind, json!({"item_id":self.output[index]["id"],"output_index":index,"content_index":0,"summary_index":0,"delta":text}));
+    }
+
+    fn close_item(&mut self, out: &mut Vec<u8>, index: usize) {
+        let item = &self.output[index];
+        match item["type"].as_str() {
+            Some("function_call") => self.emit(out,"response.function_call_arguments.done",json!({"item_id":item["id"],"output_index":index,"arguments":item["arguments"]})),
+            Some("message") => self.emit(out,"response.output_text.done",json!({"item_id":item["id"],"output_index":index,"content_index":0,"text":item["content"][0]["text"]})),
+            _ => {}
+        }
+        // An indexed text block may still be waiting for its phase. Finish
+        // payloads immediately but keep item snapshots in public output order.
+        while self.closed < self.published {
+            let status = &self.output[self.closed]["status"];
+            if status != "completed" {
+                if !self.done {
+                    break;
+                }
+                // A cap can release completed siblings past an interrupted slot.
+                self.closed += 1;
+                continue;
+            }
+            self.emit(
+                out,
+                "response.output_item.done",
+                json!({"output_index":self.closed,"item":self.output[self.closed]}),
+            );
+            self.closed += 1;
+        }
+    }
+
+    fn finish_pending(&mut self, out: &mut Vec<u8>, capped: bool) {
+        self.done = true;
+        if let ArgumentDelivery::Streaming(index) = self.arguments {
+            // Never renumber an announced item or emit either done event for
+            // it. Even parseable bytes without a block stop aren't a call.
+            self.output[index]["status"] = json!("incomplete");
+            self.output[index]["arguments"] = json!("");
+            self.arguments = ArgumentDelivery::Buffered;
+        }
+        // Only the unpublished suffix can be compacted. On a failure keep its
+        // text but no calls. A confirmed cap can release closed siblings too.
+        let pending = self.output.split_off(self.published);
+        self.output.extend(pending.into_iter().filter(|item| {
+            item.get("call_id").is_none() || (capped && item["status"] == "completed")
+        }));
+        self.publish_ready(out);
+    }
     fn fail(&mut self, out: &mut Vec<u8>, message: &str) {
         if self.done {
             return;
         }
-        self.done = true;
+        self.finish_pending(out, false);
         let mut response = self.response("failed");
         response["error"] = json!({"code":"server_error","message":message});
         self.terminal = Some(response.clone());
@@ -522,12 +801,7 @@ impl Converter {
         let index = v["index"].as_u64().unwrap_or(0);
         match v["type"].as_str().unwrap_or("") {
             "message_start" => {
-                let u = &v["message"]["usage"];
-                let fresh = u["input_tokens"].as_u64().unwrap_or(0);
-                let cache = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
-                let creation = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-                self.usage["input_tokens"] = json!(fresh + cache + creation);
-                self.usage["input_tokens_details"] = json!({"cached_tokens":cache});
+                self.tokens.update(&v["message"]["usage"]);
                 self.emit(
                     out,
                     "response.created",
@@ -545,127 +819,127 @@ impl Converter {
                         json!({"id":id,"type":"reasoning","summary":[],"status":"in_progress"})
                     }
                     Some("text") => {
-                        json!({"id":id,"type":"message","role":"assistant","content":[{"type":"output_text","text":b["text"].as_str().unwrap_or(""),"annotations":[]}],"status":"in_progress"})
+                        let mut item = json!({"id":id,"type":"message","role":"assistant","content":[{"type":"output_text","text":b["text"].as_str().unwrap_or(""),"annotations":[]}],"status":"in_progress"});
+                        if let Some(phase) = replay_phase(b, ResponsesFlavor::Grok) {
+                            item["phase"] = json!(phase);
+                        }
+                        item
                     }
                     _ => return,
                 };
-                self.output.insert(index, item.clone());
-                // Custom/search inputs are JSON-wrapped internally. Defer the
-                // item until done so no executable partial wrapper escapes.
-                if !self.special(&item) {
-                    self.emit(
-                        out,
-                        "response.output_item.added",
-                        json!({"output_index":index,"item":item}),
-                    );
+                if self.blocks.insert(index, self.output.len()).is_some() {
+                    self.fail(out, "repeated Messages block index");
+                    return;
                 }
+                self.output.push(item);
+                self.publish_ready(out);
             }
             "content_block_delta" => {
-                let Some(item) = self.output.get_mut(&index) else {
+                let Some(&index) = self.blocks.get(&index) else {
                     return;
                 };
-                let id = item["id"].clone();
+                let item = &mut self.output[index];
+                if item["status"] != "in_progress" {
+                    return;
+                }
                 let (kind, field, delta) = match v["delta"]["type"].as_str() {
-                    Some("text_delta") => (
+                    Some("text_delta") if item["type"] == "message" => (
                         "response.output_text.delta",
                         "text",
                         v["delta"]["text"].as_str().unwrap_or(""),
                     ),
-                    Some("input_json_delta") => (
+                    Some("input_json_delta") if item["type"] == "function_call" => (
                         "response.function_call_arguments.delta",
                         "arguments",
                         v["delta"]["partial_json"].as_str().unwrap_or(""),
                     ),
-                    Some("thinking_delta") => (
+                    Some("thinking_delta") if item["type"] == "reasoning" => (
                         "response.reasoning_summary_text.delta",
                         "summary",
                         v["delta"]["thinking"].as_str().unwrap_or(""),
                     ),
                     _ => return,
                 };
-                if field == "text" {
-                    let old = item["content"][0]["text"].as_str().unwrap_or("");
-                    item["content"][0]["text"] = json!(format!("{old}{delta}"));
-                } else if field == "summary" {
-                    let old = item["summary"][0]["text"].as_str().unwrap_or("");
-                    item["summary"] =
-                        json!([{"type":"summary_text","text":format!("{old}{delta}")}]);
-                } else {
-                    let old = item[field].as_str().unwrap_or("");
-                    item[field] = json!(format!("{old}{delta}"));
+                let target = match field {
+                    "text" => &mut item["content"][0]["text"],
+                    "summary" => {
+                        if item["summary"][0].is_null() {
+                            item["summary"] = json!([{"type":"summary_text","text":""}]);
+                        }
+                        &mut item["summary"][0]["text"]
+                    }
+                    _ => &mut item["arguments"],
+                };
+                if let Value::String(text) = target {
+                    text.push_str(delta);
                 }
-                let special = self.special(&self.output[&index]);
-                if !special {
-                    self.emit(out,kind,json!({"item_id":id,"output_index":index,"content_index":0,"summary_index":0,"delta":delta}));
+                if index < self.published {
+                    self.delta(out, index, kind, delta);
                 }
             }
             "content_block_stop" => {
-                let Some(mut item) = self.output.remove(&index) else {
+                let Some(&index) = self.blocks.get(&index) else {
                     return;
                 };
-                item["status"] = json!("completed");
-                if self.special(&item) {
+                let item = &mut self.output[index];
+                if item["status"] != "in_progress" {
+                    return;
+                }
+                if item["type"] == "function_call" {
                     let args = match serde_json::from_str::<Value>(
                         item["arguments"].as_str().unwrap_or(""),
                     ) {
-                        Ok(a) => a,
-                        Err(_) => {
-                            self.fail(out, "malformed tool arguments from Claude SDK");
+                        Ok(args) if args.is_object() => args,
+                        _ => {
+                            // Wait for message_stop: a confirmed cap can still release later calls.
+                            item["status"] = json!("incomplete");
                             return;
                         }
                     };
-                    if item["name"] == "tool_search" && self.tool_search {
+                    if self.tool_search && item["name"] == "tool_search" {
                         item["type"] = json!("tool_search_call");
                         item["arguments"] = args;
                         item["execution"] = json!("client");
-                    } else {
+                    } else if item["name"]
+                        .as_str()
+                        .is_some_and(|n| self.custom.contains(n))
+                    {
                         let Some(input) = args["input"].as_str() else {
                             self.fail(out, "malformed custom tool input from Claude SDK");
                             return;
                         };
                         item["type"] = json!("custom_tool_call");
                         item["input"] = json!(input);
-                        item.as_object_mut().map(|o| o.remove("arguments"));
+                        if let Some(fields) = item.as_object_mut() {
+                            fields.remove("arguments");
+                        }
                     }
-                    self.emit(
-                        out,
-                        "response.output_item.added",
-                        json!({"output_index":index,"item":item}),
-                    );
-                } else if item["type"] == "function_call" {
-                    if !serde_json::from_str::<Value>(item["arguments"].as_str().unwrap_or(""))
-                        .is_ok_and(|x| x.is_object())
-                    {
-                        self.fail(out, "malformed function arguments from Claude SDK");
-                        return;
-                    }
-                    self.emit(out,"response.function_call_arguments.done",json!({"item_id":item["id"],"output_index":index,"arguments":item["arguments"]}));
                 } else if item["type"] == "message" {
-                    self.emit(out,"response.output_text.done",json!({"item_id":item["id"],"output_index":index,"content_index":0,"text":item["content"][0]["text"]}));
+                    if let Some(phase) = replay_phase(v, ResponsesFlavor::Grok) {
+                        item["phase"] = json!(phase);
+                    }
                 }
-                self.emit(
-                    out,
-                    "response.output_item.done",
-                    json!({"output_index":index,"item":item}),
-                );
-                self.output.insert(index, item);
+                item["status"] = json!("completed");
+                if self.arguments == ArgumentDelivery::Streaming(index) {
+                    self.arguments = ArgumentDelivery::Ready;
+                }
+                if index < self.published {
+                    self.close_item(out, index);
+                }
+                self.publish_ready(out);
             }
             "message_delta" => {
-                if let Some(input) = v["usage"]["input_tokens"].as_u64() {
-                    let cache = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-                    let creation = v["usage"]["cache_creation_input_tokens"]
-                        .as_u64()
-                        .unwrap_or(0);
-                    self.usage["input_tokens"] = json!(input + cache + creation);
-                    self.usage["input_tokens_details"] = json!({"cached_tokens":cache});
+                self.tokens.update(&v["usage"]);
+                if let Some(reason) = v["delta"]["stop_reason"].as_str() {
+                    self.incomplete = reason == "max_tokens";
                 }
-                let output = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
-                self.usage["output_tokens"] = json!(output);
-                self.usage["total_tokens"] =
-                    json!(self.usage["input_tokens"].as_u64().unwrap_or(0) + output);
-                self.incomplete = v["delta"]["stop_reason"] == "max_tokens";
             }
             "message_stop" => {
+                if self.closed < self.output.len() && !self.incomplete {
+                    self.fail(out, "unfinished content block in completed response");
+                    return;
+                }
+                self.finish_pending(out, self.incomplete);
                 let status = if self.incomplete {
                     "incomplete"
                 } else {
@@ -679,7 +953,6 @@ impl Converter {
                 let response = self.response(status);
                 self.terminal = Some(response.clone());
                 self.emit(out, kind, json!({"response":response}));
-                self.done = true;
             }
             "error" => self.fail(
                 out,
@@ -687,11 +960,6 @@ impl Converter {
             ),
             _ => {}
         }
-    }
-    fn special(&self, item: &Value) -> bool {
-        item["name"]
-            .as_str()
-            .is_some_and(|n| self.custom.contains(n) || (n == "tool_search" && self.tool_search))
     }
 }
 
@@ -786,6 +1054,7 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
     headers.remove(header::CONTENT_LENGTH);
     headers.remove("x-llmux-native-responses");
     let streaming = request["stream"].as_bool().unwrap_or(false);
+    let served = response.extensions_mut().remove::<BackendGroup>();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let mut stream = response.into_body().into_data_stream();
     let mut capture_headers = headers.clone();
@@ -802,7 +1071,7 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
         let mut upstream_capture = super::sse::RawCapture::new(capture_limit);
         let mut output_capture = super::sse::RawCapture::new(capture_limit);
         let mut buffer = EventBuffer::default();
-        let mut converter = Converter::new(&request);
+        let mut converter = Converter::new(&request, served);
         let mut terminal = None;
         let mut native_items = BTreeMap::<u64, Value>::new();
         loop {
@@ -961,6 +1230,41 @@ mod tests {
         );
     }
     #[test]
+    fn translated_json_object_is_not_plain_text_or_an_sdk_schema() {
+        for served in [
+            BackendGroup::Claude,
+            BackendGroup::Grok,
+            BackendGroup::Gemini,
+            BackendGroup::OpenRouter,
+        ] {
+            let mut v = json!({"model":"opus","input":"JSON","max_output_tokens":32,
+                "text":{"format":{"type":"json_object"}}});
+            let translated = translate(&v, served).unwrap();
+            assert_eq!(
+                translated.report.omitted_fields,
+                ["text.format"],
+                "{served}"
+            );
+            assert_eq!(translated.report.warnings, ["text.format"], "{served}");
+            assert!(translated.body.get("_llmux_output_format").is_none());
+            assert!(translated.body.pointer("/output_config/format").is_none());
+            assert_eq!(translated.body["max_tokens"], 32);
+            v["text"]["format"]["type"] = json!("text");
+            assert!(translate(&v, served).unwrap().report.is_empty());
+            for bad in [
+                json!({}),
+                json!(null),
+                json!({"type":"yaml"}),
+                json!({"type":"json_schema"}),
+            ] {
+                v["text"]["format"] = bad;
+                assert!(validate(v.to_string().as_bytes()).is_err());
+                assert!(translate(&v, served).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn stored_history_is_never_silently_lost() {
         assert!(validate(br#"{"model":"sol","input":"hi","previous_response_id":"r1"}"#).is_err());
     }
@@ -980,6 +1284,13 @@ mod tests {
     async fn failures_never_aggregate_to_completed() {
         for events in [
             vec![json!({"type":"error","error":{"message":"failed"}})],
+            vec![
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"open"}}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call","name":"read"}}),
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+                json!({"type":"content_block_stop","index":1}),
+                json!({"type":"message_stop"}),
+            ],
             vec![
                 json!({"type":"message_start","message":{"usage":{"input_tokens":1}}}),
                 json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c1","name":"f"}}),
@@ -1005,11 +1316,116 @@ mod tests {
         }
     }
     #[test]
+    fn held_calls_wait_for_the_cap_stop_not_just_the_reason() {
+        for terminal in ["message_stop", "error"] {
+            let mut c = Converter::new(
+                &json!({"model":"m", "stream":true}),
+                Some(BackendGroup::OpenRouter),
+            );
+            let mut out = Vec::new();
+            for (index, id, args) in [(0, "cut", "{"), (1, "a", "{}"), (2, "b", "{}")] {
+                for frame in [
+                    json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","name":"f","id":id}}),
+                    json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":args}}),
+                    json!({"type":"content_block_stop","index":index}),
+                ] {
+                    c.event(&frame, &mut out);
+                    assert_eq!(c.published, 1);
+                    assert_eq!(c.closed, 0);
+                }
+            }
+            c.event(
+                &json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"}}),
+                &mut out,
+            );
+            let early = String::from_utf8(out).unwrap();
+            assert!(!early.contains("arguments.done") && !early.contains("output_item.done"));
+            assert_eq!(c.published, 1);
+            let mut last = Vec::new();
+            c.event(
+                &json!({"type":terminal,"error":{"message":"failure"}}),
+                &mut last,
+            );
+            let done: Vec<Value> = std::str::from_utf8(&last)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|e| e["type"] == "response.output_item.done")
+                .map(|e| e["item"]["call_id"].clone())
+                .collect();
+            if terminal == "message_stop" {
+                assert_eq!(done, ["a", "b"]);
+            } else {
+                assert!(done.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_messages_usage_is_not_a_complete_responses_quote() {
+        for usage in [
+            json!({}),
+            json!({"cache_read_input_tokens":5,"cache_creation_input_tokens":2}),
+            json!({"input_tokens":0}),
+            json!({"output_tokens":7}),
+        ] {
+            let mut c = Converter::new(&json!({"model":"m"}), None);
+            let mut out = Vec::new();
+            c.event(
+                &json!({"type":"message_start","message":{"usage":usage}}),
+                &mut out,
+            );
+            c.event(&json!({"type":"message_stop"}), &mut out);
+            assert!(c.terminal.unwrap()["usage"].is_null(), "{usage}");
+        }
+        let mut c = Converter::new(&json!({"model":"m"}), None);
+        let mut out = Vec::new();
+        for u in [json!({"input_tokens":0}), json!({"output_tokens":0})] {
+            c.event(&json!({"type":"message_delta","usage":u}), &mut out);
+        }
+        c.event(&json!({"type":"message_stop"}), &mut out);
+        assert_eq!(c.terminal.unwrap()["usage"]["total_tokens"], 0);
+    }
+
+    #[test]
+    fn sparse_usage_updates_keep_cache_buckets_and_explicit_zeroes() {
+        let mut c = Converter::new(&json!({"model":"opus"}), None);
+        let mut out = Vec::new();
+        c.event(
+            &json!({"type":"message_start","message":{"usage":{
+            "input_tokens":3,"cache_read_input_tokens":40,"cache_creation_input_tokens":7,
+            "output_tokens":1}}}),
+            &mut out,
+        );
+        c.event(
+            &json!({"type":"message_delta","usage":{"input_tokens":5,"output_tokens":8}}),
+            &mut out,
+        );
+        let u = &c.response("in_progress")["usage"];
+        assert_eq!(u["input_tokens"], 52);
+        assert_eq!(u["total_tokens"], 60);
+        assert_eq!(u["input_tokens_details"]["cached_tokens"], 40);
+        assert_eq!(u["input_tokens_details"]["cache_write_tokens"], 7);
+        c.event(
+            &json!({"type":"message_delta","usage":{"cache_read_input_tokens":0},
+            "delta":{"stop_reason":"end_turn"}}),
+            &mut out,
+        );
+        c.event(&json!({"type":"message_stop"}), &mut out);
+        let u = &c.terminal.unwrap()["usage"];
+        assert_eq!(u["input_tokens"], 12);
+        assert_eq!(u["input_tokens_details"]["cached_tokens"], 0);
+        assert_eq!(u["output_tokens"], 8);
+        assert_eq!(u["total_tokens"], 20);
+    }
+
+    #[test]
     fn namespace_custom_roundtrip_and_usage_are_preserved() {
         let request = json!({"model":"opus","input":[{"type":"additional_tools","tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec"}]}]},{"role":"user","content":"hi"}]});
         let messages = messages_request(&request).unwrap();
         assert_eq!(messages["tools"][0]["name"], "functions__exec");
-        let mut c = Converter::new(&request);
+        let mut c = Converter::new(&request, None);
         let mut out = Vec::new();
         for e in [
             json!({"type":"message_start","message":{"usage":{"input_tokens":1}}}),

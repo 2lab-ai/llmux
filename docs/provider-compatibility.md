@@ -21,9 +21,10 @@ user-facing contract) and the [responses compatibility spec](responses-compatibi
 | OpenRouter | Native Messages with model/thinking normalization | Responses → Messages → OpenRouter Messages → Responses | genai → Messages at `/v1/messages` → genai frames; sampling knobs carried |
 | Gemini | Messages → Cloud Code `streamGenerateContent` → Messages; Claude Code requests get a local 400 ([below](#gemini-no-cap-sent-thought-signatures-replayed)) | Responses → Messages → existing Gemini adapter → Responses; a Claude Code client gets the same local 400 in the OpenAI error shape | **Native**: the body in the Cloud Code envelope (signatures, call ids, schemas untouched; declarations merged into one `tools` entry; level from `thinkingLevel` into the model id via the family table; labels dropped; `maxOutputTokens` forwarded), frames unwrapped |
 
-Transport source checked 2026-10-07: [`src/proxy/forward.rs`](../src/proxy/forward.rs)
-(`run_taxonomy_loop`) and [`src/proxy/responses.rs`](../src/proxy/responses.rs)
-(`messages_request`); the Gemini row (2026-10-15) is [`gemini/spec.md`](gemini/spec.md)
+Transport source checked 2026-12-15: [`run_taxonomy_loop`](../src/proxy/forward.rs)
+chooses the serving backend. [`messages_request`](../src/proxy/ingress.rs) prepares
+translated requests using [`translate`](../src/proxy/responses.rs) for Responses.
+The Gemini row (2026-10-15) is [`gemini/spec.md`](gemini/spec.md)
 §R5 and `src/provider/gemini.rs`. This table describes implementation paths, not live parity
 proof for every backend; installed release smokes cover native Codex and Claude SDK.
 
@@ -37,6 +38,27 @@ structured output, tool replay and refusal/omission rules. In particular, Claude
 SDK requests preserve `[1m]`, execute caller tools in the Codex client and reject
 unsupported sampling/forced-tool controls. Native Codex Responses retains reasoning
 continuity; the Messages translation losses below do not apply universally.
+On the Responses ingress, a translated request needs conversation content, not
+only operator instructions. For OpenRouter, `tool_choice: none` needs no parallel
+flag. Ordinary function arguments from OpenRouter and the Claude SDK stream before
+block stop. Only a validated stop can complete a tool. The interrupted slot of an
+already announced function stays incomplete, never done. The client tests use
+`translated_controls` with a paused upstream (2026-12-16).
+
+For Responses on Grok, operator items stay in place. A missing phase can delay
+ordered item completions, not later text deltas or validated tool arguments.
+A phase supplied later appears on its own completed item. Known assistant phases,
+named JSON schemas and function strictness survive, and disabling parallel calls
+works without naming a tool choice. Other translated routes report a lost
+`input.phase` or a moved instruction (`operator_position`). The Claude SDK and
+Gemini also report an unenforceable `tools.strict:true`. Strict compatibility
+mode rejects reported losses before refresh. Native Codex passes `json_object`
+through; all four translated routes report it as omitted (`text.format`). Plain
+`text` needs no warning. Evidence: the mock HTTP tests
+[`translated_controls`](../tests/e2e/translated_controls.rs), including the
+pre-terminal Grok stream and JSON-object checks (2026-12-16), and the cumulative
+usage test `sparse_usage_updates_keep_cache_buckets_and_explicit_zeroes`
+(2026-12-15). These are local fixtures, not live gateway probes.
 
 ## Collaboration is not wire parity
 
@@ -304,9 +326,10 @@ Gemini is the Antigravity subscription backend, translated Messages ↔ Cloud Co
   `X-Llmux-Compatibility: strict`, any omission is a local 400 `invalid_request_error`
   (`gemini cannot serve this request without loss: …`) before any credential refresh,
   project lookup or upstream call.
-- **Incoming Responses is not covered yet.** A Codex CLI request (`/v1/responses`) served by
-  Gemini carries no compatibility headers, and strict mode does not refuse it. On that path
-  `max_output_tokens`, a structured `text.format` and web_search tools are left out silently.
+- **Incoming Responses uses the same gate.** On Gemini, a Codex CLI request reports
+  `max_output_tokens`, structured `text.format`, `tools.web_search` and, with functions,
+  `parallel_tool_calls:false` as omissions. Strict mode refuses these before refresh or
+  project lookup (`gemini_merges_adapter_losses_before_refresh_and_project_lookup`, 2026-12-15).
 - **Thought signatures are the only reasoning carried across turns.** Tool calls Gemini emits
   carry a thought signature. llmux gives every call its own tool id (`toolu_gemini_…`, never
   Google's call id, which repeats across conversations) and caches the signature and
@@ -537,8 +560,8 @@ Two ways to act on them:
   HTTP 400 *before* upstream traffic. Since normal clients always send `max_tokens`, strict
   mode rejects Codex and Gemini requests rather than pretending to enforce a budget.
 
-Not covered: Gemini requests that arrive as OpenAI Responses (Codex CLI) carry none of these
-headers, and strict mode does not refuse them
+For incoming OpenAI Responses the headers name the client's fields, for example
+`max_output_tokens` rather than the intermediate Messages field `max_tokens`
 ([Gemini](#gemini-no-cap-sent-thought-signatures-replayed)).
 
 The headers are stamped on both terminal legs of a served request — streamed SSE and
@@ -583,7 +606,7 @@ Codex sends Responses and the following additional contracts apply:
 | Axis | Codex subscription backend | Claude Agent SDK backend |
 |---|---|---|
 | Endpoint/auth | Native gateway Responses, leased Codex token; ingress Bearer is a llmux key | Official SDK 0.3.321 (Claude Code 2.1.321, pinned 2026-11-21), isolated leased Claude OAuth/API key; no direct HTTP fallback |
-| Output cap | `max_output_tokens` omitted + headers; strict policy rejects | Mapped to SDK `CLAUDE_CODE_MAX_OUTPUT_TOKENS` |
+| Output cap | A positive `max_output_tokens` is omitted with headers; strict mode rejects it. `null` means no cap in either mode (`responses_native_null_cap_is_unset_in_both_modes`, 2026-12-15). | A positive cap maps to SDK `CLAUDE_CODE_MAX_OUTPUT_TOKENS`; `null` is unset. |
 | Reasoning | Native items/encrypted content preserved; existing model effort policy applies | SDK effort mapped; foreign reasoning history omitted + headers; private signatures are not fabricated |
 | Structured output | Native `text.format` reaches the gateway | SDK outputFormat validates the supplied JSON Schema; object and scalar/array/null results return as JSON text |
 | Tools/images | Native function/custom/namespace/additional-tools payloads preserved | Structured transcript and MCP definitions; caller executes tools in Codex; string custom inputs and namespaces restored; user/tool-result images retained |

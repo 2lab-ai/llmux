@@ -1874,6 +1874,11 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         } else {
             None
         };
+        // Carry the actual lease across the return boundary, never a header
+        // or a guess based on the requested model (which may have retried).
+        if let Some(served) = ctx.served_by {
+            response.extensions_mut().insert(served);
+        }
         ingress::adapt(response, native, capture).await
     } else {
         response
@@ -2236,133 +2241,70 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             }
         }
 
-        if let Some(input) = ctx.responses_input() {
-            let mode = match compatibility_mode(&ctx.headers) {
-                Ok(mode) => mode,
-                Err(detail) => return invalid_request_response(state, ctx, &account, &detail),
-            };
-            let mut report = responses_request::CompatibilityReport::default();
-            if served == BackendGroup::Codex {
-                if input.get("max_output_tokens").is_some_and(|v| !v.is_null()) {
-                    if !input["max_output_tokens"].as_u64().is_some_and(|n| n > 0) {
-                        return invalid_request_response(
-                            state,
-                            ctx,
-                            &account,
-                            "max_output_tokens must be a positive integer",
-                        );
-                    }
-                    report.omitted_fields.push("max_output_tokens");
-                    report.warnings.push("max_output_tokens");
+        // A legacy retry can switch providers. Only this lease's translation,
+        // report and capture hints belong to the attempt we are about to send.
+        let mut translated = None;
+        // Validate and send against the same model and effort, even if the
+        // operator changes the pin while this lease refreshes its token.
+        let grok_shape =
+            (ctx.native.is_some() && served == BackendGroup::Grok).then(|| state.grok.shape());
+        if let Some(native) = &ctx.native {
+            ctx.served_by = Some(served);
+            ctx.native_account = None;
+            ctx.native_upstream = None;
+            ctx.gemini_converter = None;
+            ctx.compatibility = None;
+            let mode = if ctx.responses_input().is_some() {
+                match compatibility_mode(&ctx.headers) {
+                    Ok(mode) => mode,
+                    Err(detail) => return invalid_request_response(state, ctx, &account, &detail),
                 }
             } else {
-                if let Err(detail) = super::responses::messages_request(input) {
-                    return invalid_request_response(state, ctx, &account, &detail);
-                }
-                if served == BackendGroup::Grok {
-                    let normalized = match super::responses::messages_request(input) {
-                        Ok(body) => body,
-                        Err(detail) => {
-                            return invalid_request_response(state, ctx, &account, &detail)
-                        }
-                    };
-                    report = match responses_request::validate_request(
-                        &normalized,
-                        responses_request::ResponsesFlavor::Grok,
-                        false,
-                    ) {
-                        Ok(report) => report,
-                        Err(err) => {
-                            return invalid_request_response(state, ctx, &account, &err.to_string())
-                        }
-                    };
-                }
-                if served == BackendGroup::Claude {
-                    if matches!(
-                        input
-                            .pointer("/reasoning/effort")
-                            .and_then(serde_json::Value::as_str),
-                        Some("minimal" | "ultra" | "persistent" | "disabled")
-                    ) {
-                        report.warnings.push("reasoning.effort");
-                    }
-                    if input.get("max_output_tokens").is_some()
-                        && (input
-                            .pointer("/text/format")
-                            .is_some_and(|f| f["type"] != "text")
-                            || input["tools"].as_array().is_some_and(|tools| {
-                                tools.iter().any(|t| {
-                                    matches!(
-                                        t["type"].as_str(),
-                                        Some("web_search" | "web_search_preview")
-                                    )
-                                })
-                            }))
-                    {
-                        report.warnings.push("max_output_tokens_semantics");
-                    }
-                    if input
-                        .get("service_tier")
-                        .is_some_and(|v| !v.is_null() && v != "auto" && v != "default")
-                    {
-                        return invalid_request_response(
-                            state,
-                            ctx,
-                            &account,
-                            "Claude Agent SDK does not expose service_tier",
-                        );
-                    }
-                    if input.pointer("/text/verbosity").is_some() {
-                        report.omitted_fields.push("text.verbosity");
-                        report.warnings.push("text.verbosity");
-                    }
-                    if input["parallel_tool_calls"] == false {
-                        return invalid_request_response(
-                            state,
-                            ctx,
-                            &account,
-                            "Claude Agent SDK cannot enforce parallel_tool_calls:false",
-                        );
-                    }
-                    for field in ["temperature", "top_p"] {
-                        if input.get(field).is_some_and(|v| !v.is_null()) {
-                            return invalid_request_response(
-                                state,
-                                ctx,
-                                &account,
-                                &format!("Claude Agent SDK does not expose {field}"),
-                            );
-                        }
-                    }
-                    if input
-                        .get("tool_choice")
-                        .is_some_and(|v| !matches!(v.as_str(), Some("auto" | "none")))
-                    {
-                        return invalid_request_response(
-                            state,
-                            ctx,
-                            &account,
-                            "Claude Agent SDK supports tool_choice auto or none",
-                        );
-                    }
-                    if input["input"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|i| i["type"] == "reasoning"))
-                    {
-                        report.omitted_fields.push("reasoning_history");
-                        report.warnings.push("reasoning_history");
+                CompatibilityMode::Compat
+            };
+            let mut report = responses_request::CompatibilityReport::default();
+            if ingress::native_group(native) != Some(served) {
+                let prepared = match ingress::messages_request(native, served, &state.gemini) {
+                    Ok(prepared) => prepared,
+                    Err(detail) => return invalid_request_response(state, ctx, &account, &detail),
+                };
+                report = prepared.report;
+                if let (Some(shape), Some(requested)) = (
+                    grok_shape.as_ref(),
+                    native
+                        .responses()
+                        .and_then(|input| input.pointer("/reasoning/effort"))
+                        .and_then(serde_json::Value::as_str),
+                ) {
+                    let (_, effective) =
+                        crate::provider::grok::effective_request_meta(&prepared.body, shape);
+                    if effective.as_deref().unwrap_or("none") != requested {
+                        report.warn("reasoning.effort");
                     }
                 }
+                translated = Some(prepared.body);
+            } else if ctx
+                .responses_input()
+                .is_some_and(|v| !v["max_output_tokens"].is_null())
+            {
+                // Already validated by Responses decode; native Codex omits it.
+                report.omit("max_output_tokens");
             }
-            if mode == CompatibilityMode::Strict && !report.is_empty() {
-                return invalid_request_response(
-                    state,
-                    ctx,
-                    &account,
-                    &format!("backend cannot preserve: {}", report.warnings.join(",")),
-                );
+            if !report.is_empty() {
+                let report = report.finish();
+                if mode == CompatibilityMode::Strict {
+                    return invalid_request_response(
+                        state,
+                        ctx,
+                        &account,
+                        &format!("backend cannot preserve: {}", report.warnings.join(",")),
+                    );
+                }
+                tracing::warn!(provider = %served, request_id = ctx.request_id,
+                    omitted = %report.omitted_fields.join(","), warnings = %report.warnings.join(","),
+                    "compatibility: serving a lossy request");
+                ctx.compatibility = Some(report);
             }
-            ctx.compatibility = Some(report);
         }
 
         // 3. Proactive refresh: oauth-style tokens (anthropic oauth AND
@@ -2580,35 +2522,9 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // A native-ingress body goes to its native backend as it is
         // ([`ingress::native_group`]); every other backend is handed its
         // Messages translation and takes the same arm a Messages client would.
-        let serves_native = ctx.native.as_ref().and_then(ingress::native_group) == Some(served);
+        let serves_native = ctx.native.is_some() && translated.is_none();
         let (upstream_req, endpoint) = if let Some(native) = &ctx.native {
-            if serves_native {
-                match native_request(state, native, &credential) {
-                    Ok((req, endpoint, relay)) => {
-                        translate_stream = relay;
-                        (req, endpoint)
-                    }
-                    Err(err) => {
-                        ctx.emit_finished(state, Some(&account), StatusCode::BAD_REQUEST, None);
-                        return error_response(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request_error",
-                            &err.to_string(),
-                        );
-                    }
-                }
-            } else {
-                let body = match ingress::messages_request(native, served) {
-                    Ok(body) => body,
-                    Err(err) => {
-                        ctx.emit_finished(state, Some(&account), StatusCode::BAD_REQUEST, None);
-                        return error_response(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request_error",
-                            &err,
-                        );
-                    }
-                };
+            if let Some(body) = translated {
                 if served == BackendGroup::Claude {
                     let mut body = body;
                     match body
@@ -2662,11 +2578,12 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                             );
                         }
                     }
-                } else if served == BackendGroup::Grok {
-                    match state
-                        .grok
-                        .build_request(body.to_string().as_bytes(), &credential)
-                    {
+                } else if let Some(shape) = &grok_shape {
+                    match state.grok.build_request_with_shape(
+                        body.to_string().as_bytes(),
+                        &credential,
+                        shape,
+                    ) {
                         Ok((req, _)) => {
                             translate_stream = Some(true);
                             (req, state.grok.endpoint().to_string())
@@ -2709,6 +2626,21 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     match build_openrouter_messages_request(state, &body, &credential).await {
                         Ok(req) => (req, state.openrouter.endpoint().to_string()),
                         Err(err) => return rewrite_error(state, ctx, err.to_string()),
+                    }
+                }
+            } else {
+                match native_request(state, native, &credential) {
+                    Ok((req, endpoint, relay)) => {
+                        translate_stream = relay;
+                        (req, endpoint)
+                    }
+                    Err(err) => {
+                        ctx.emit_finished(state, Some(&account), StatusCode::BAD_REQUEST, None);
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            &err.to_string(),
+                        );
                     }
                 }
             }
@@ -4799,15 +4731,19 @@ fn translate_converter(
         let claude_code = ctx.native.is_none() && claude_cli(&ctx.headers);
         let replay = ctx.auto_classifier.is_none()
             || body["tools"].as_array().is_some_and(|t| !t.is_empty());
-        let phase = replay && claude_code;
-        let session = if phase && body["stream"] == true {
+        let phase = replay && (claude_code || ctx.responses_input().is_some());
+        let session = if claude_code && phase && body["stream"] == true {
             phase_session(state, ctx.tenant.as_deref(), &body)
         } else {
             None
         };
+        let converter = if ctx.responses_input().is_some() {
+            converter.with_indexed_return()
+        } else {
+            converter.with_client_delivery(claude_code, session)
+        };
         TranslateConverter::from(
             converter
-                .with_client_delivery(claude_code, session)
                 .with_reasoning_replay(
                     (replay && responses::requests_thinking(&body)).then_some(flavor),
                 )
