@@ -1416,7 +1416,15 @@ pub fn request_cost_usd(
     sub_usage: &[crate::tui::SubUsage],
     overrides: &HashMap<String, ModelPrice>,
 ) -> f64 {
-    request_price(group, model, class, Some(tokens), sub_usage, overrides).usd
+    request_price(
+        group,
+        Some(model),
+        class,
+        Some(tokens),
+        sub_usage,
+        overrides,
+    )
+    .usd
 }
 
 /// Preserve a known subtotal for aggregation, but do not present that subtotal
@@ -1429,31 +1437,31 @@ pub(crate) struct RequestPrice {
 
 pub(crate) fn request_price(
     group: &str,
-    model: &str,
+    model: Option<&str>,
     class: PriceClass,
     tokens: Option<&TokenCounts>,
     sub_usage: &[crate::tui::SubUsage],
     overrides: &HashMap<String, ModelPrice>,
 ) -> RequestPrice {
-    let base = class_cost(
-        group,
-        model,
-        class,
-        tokens.unwrap_or(&TokenCounts::default()),
-        overrides,
-    );
+    let base = model.and_then(|m| {
+        class_cost(
+            group,
+            m,
+            class,
+            tokens.unwrap_or(&TokenCounts::default()),
+            overrides,
+        )
+    });
     let mut quote = RequestPrice {
         usd: base.unwrap_or_default(),
         priced: base.is_some() && class.missing_counts(tokens).is_empty(),
     };
     for sub in sub_usage {
-        let charge = class_cost(
-            group,
-            sub.model.as_deref().unwrap_or(model),
-            sub.price_class,
-            &sub.tokens,
-            overrides,
-        );
+        let charge = sub
+            .model
+            .as_deref()
+            .or(model)
+            .and_then(|m| class_cost(group, m, sub.price_class, &sub.tokens, overrides));
         quote.usd += charge.unwrap_or_default();
         quote.priced &= charge.is_some() && sub.tokens.missing.is_empty();
     }
@@ -1530,11 +1538,35 @@ pub fn aggregate_cost(
     overrides: &HashMap<String, ModelPrice>,
 ) -> Option<f64> {
     let price = price_for(group, model, overrides)?;
-    let standard = split.standard_part(total);
-    Some(split.0.iter().fold(
-        price_tokens(&price, group, PriceClass::STANDARD, &standard),
-        |sum, (class, tokens)| sum + price_tokens(&price, group, *class, tokens),
+    Some(price_components(
+        &price,
+        group,
+        total,
+        split.iter().map(|(c, t)| (*c, t, None)),
     ))
+}
+
+/// Price each class once. Document rows also need each individual charge;
+/// the compact aggregate needs only their sum. Neither path rebuilds a map.
+fn price_components<'a>(
+    price: &ModelPrice,
+    group: &str,
+    total: &TokenCounts,
+    parts: impl Iterator<Item = (PriceClass, &'a TokenCounts, Option<&'a mut f64>)>,
+) -> f64 {
+    let mut standard = *total;
+    let mut extra = 0.0;
+    for (class, tokens, cell) in parts {
+        let cost = price_tokens(price, group, class, tokens);
+        if let Some(cell) = cell {
+            *cell = cost;
+        }
+        if !class.is_standard() {
+            standard = standard.saturating_sub(*tokens);
+            extra += cost;
+        }
+    }
+    price_tokens(price, group, PriceClass::STANDARD, &standard) + extra
 }
 
 /// [`aggregate_cost`] with the `0.0` sentinel for an unknown rate.
@@ -1636,21 +1668,20 @@ pub fn price_shares(
     shares: &mut [ClassShare],
     overrides: &HashMap<String, ModelPrice>,
 ) -> Option<f64> {
-    let price = price_for(group, model, overrides)?;
-    let mut standard = *total;
-    for share in shares.iter_mut() {
-        share.cost_usd = price_tokens(&price, group, share.class, &share.tokens);
-        if !share.class.is_standard() {
-            standard = standard.saturating_sub(share.tokens);
+    let Some(price) = price_for(group, model, overrides) else {
+        for share in shares {
+            share.cost_usd = 0.0;
         }
-    }
-    let base = price_tokens(&price, group, PriceClass::STANDARD, &standard);
-    Some(
+        return None;
+    };
+    Some(price_components(
+        &price,
+        group,
+        total,
         shares
-            .iter()
-            .filter(|s| !s.class.is_standard())
-            .fold(base, |usd, s| usd + s.cost_usd),
-    )
+            .iter_mut()
+            .map(|s| (s.class, &s.tokens, Some(&mut s.cost_usd))),
+    ))
 }
 
 /// Anthropic's server web-search fee: "$10 USD per 1,000 searches, plus
@@ -3959,6 +3990,27 @@ mod tests {
     }
 
     #[test]
+    fn unpriced_model_does_not_keep_a_previous_document_share_price() {
+        let total = prompt(10, 0, 0);
+        let mut shares = [ClassShare {
+            class: fast(),
+            tokens: total,
+            cost_usd: 19.0,
+        }];
+        assert_eq!(
+            price_shares(
+                "openrouter",
+                "vendor/unlisted",
+                &total,
+                &mut shares,
+                &empty()
+            ),
+            None
+        );
+        assert_eq!(shares[0].cost_usd, 0.0);
+    }
+
+    #[test]
     fn an_aggregate_prices_as_the_sum_of_its_requests_per_class() {
         // Requests of one model in five classes; the aggregate keeps the
         // total plus the non-standard split.
@@ -4003,6 +4055,15 @@ mod tests {
                 (aggregate - sum).abs() < 1e-12,
                 "{model}: {aggregate} != {sum}"
             );
+            let mut shares = split.shares();
+            let quoted = price_shares(group, model, &total, &mut shares, &empty()).unwrap();
+            assert_eq!(quoted.to_bits(), aggregate.to_bits());
+            for share in shares {
+                assert_eq!(
+                    share.cost_usd,
+                    class_cost(group, model, share.class, &share.tokens, &empty()).unwrap()
+                );
+            }
             // Pricing the mixed total flat would understate it.
             assert!(priced_cost(group, model, &total, &empty()).expect("priced") < sum);
         }

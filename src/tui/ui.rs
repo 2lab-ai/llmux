@@ -9745,15 +9745,8 @@ fn request_totals(
             .saturating_add(crate::tui::SubUsage::total(sub_usage))
     });
     let quote = price.or_else(|| {
-        group.zip(model).map(|(group, model)| {
-            crate::pricing::request_price(
-                group,
-                model,
-                class,
-                tokens,
-                sub_usage,
-                &Default::default(),
-            )
+        group.map(|g| {
+            crate::pricing::request_price(g, model, class, tokens, sub_usage, &Default::default())
         })
     });
     (total, quote.unwrap_or_default())

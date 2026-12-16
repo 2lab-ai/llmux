@@ -1671,7 +1671,7 @@ impl GeminiSseConverter {
                     "content": [],
                     "stop_reason": null,
                     "stop_sequence": null,
-                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                    "usage": {},
                 },
             }),
         );
@@ -1823,12 +1823,13 @@ impl GeminiSseConverter {
     }
 
     fn usage_json(&self) -> Value {
-        json!({
-            "input_tokens": self.usage.input_tokens.unwrap_or(0),
-            "cache_read_input_tokens": self.usage.cache_read_input_tokens.unwrap_or(0),
-            "cache_creation_input_tokens": self.usage.cache_creation_input_tokens.unwrap_or(0),
-            "output_tokens": self.usage.output_tokens.unwrap_or(0),
-        })
+        let mut usage = self.usage.message_usage();
+        // Cloud Code reports no cache-write field. Keep the existing wire
+        // zero for a measured snapshot, not for an unmetered response.
+        if self.usage.input_tokens.is_some() && self.usage.cache_creation_input_tokens.is_none() {
+            usage["cache_creation_input_tokens"] = 0.into();
+        }
+        usage
     }
 
     fn fail(&mut self, out: &mut Vec<u8>, message: &str) {
@@ -3192,6 +3193,28 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn absent_gemini_usage_does_not_become_a_measured_zero_in_messages() {
+        for meta in [None, Some(json!({})), Some(usage_meta(0, None, 0, 0))] {
+            let mut converter = GeminiSseConverter::with_model("m".into());
+            let events = run(
+                &mut converter,
+                &[chunk(json!([{"text":"a"}]), Some("STOP"), meta.clone())],
+            );
+            assert_eq!(
+                find(&events, "message_start")["message"]["usage"],
+                json!({})
+            );
+            let expected = if meta.is_some_and(|m| m["promptTokenCount"].is_number()) {
+                json!({"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0})
+            } else {
+                json!({})
+            };
+            assert_eq!(find(&events, "message_delta")["usage"], expected);
+            assert_eq!(converter.into_message_json().unwrap()["usage"], expected);
+        }
     }
 
     #[test]

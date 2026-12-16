@@ -161,9 +161,26 @@ impl StreamUsage {
             };
         }
     }
-}
 
-impl StreamUsage {
+    /// Messages never uses a missing Responses counter as a measured zero.
+    pub(crate) fn message_usage(&self) -> serde_json::Value {
+        let mut usage = serde_json::json!({});
+        for (field, count) in [
+            ("input_tokens", self.input_tokens),
+            ("cache_read_input_tokens", self.cache_read_input_tokens),
+            (
+                "cache_creation_input_tokens",
+                self.cache_creation_input_tokens,
+            ),
+            ("output_tokens", self.output_tokens),
+        ] {
+            if let Some(count) = count {
+                usage[field] = count.into();
+            }
+        }
+        usage
+    }
+
     /// Cloud Code sends cumulative snapshots. Keep the last measured one;
     /// proto3 can omit a zero cache counter, but an empty frame is not a quote.
     pub(crate) fn update_gemini(&mut self, usage: &serde_json::Value) -> bool {

@@ -7223,7 +7223,7 @@ fn load_history() -> Vec<activity::Completed> {
     // there is no concurrent-append double-count here — the ring is a
     // point-in-time snapshot and the strictly-older merge cut dedupes any
     // overlap with live rows.
-    let _ = log.load_persisted_prefix(&path, u64::MAX);
+    let _ = log.load_persisted_prefix(&path, u64::MAX, &Default::default());
     log.completed().cloned().collect()
 }
 

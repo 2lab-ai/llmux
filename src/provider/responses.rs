@@ -865,10 +865,10 @@ impl ResponsesSseConverter {
     }
 
     fn fail(&mut self, out: &mut Vec<u8>, message: &str) {
-        if self.finished {
+        if self.finished || self.error.is_some() {
             return;
         }
-        self.finished = true;
+        // Stop delivery now, but the upstream may still report billable usage.
         self.error = Some(message.to_string());
         Self::emit(
             out,
@@ -901,24 +901,6 @@ impl ResponsesSseConverter {
                 ..responses_usage(usage, self.tag)
             };
         }
-    }
-
-    /// The terminal Messages delta and JSON reply carry the same sparse
-    /// counters. In particular, a cache report does not imply zero fresh input.
-    fn message_usage(&self) -> Value {
-        let u = &self.usage;
-        let mut usage = json!({});
-        for (field, count) in [
-            ("input_tokens", u.input_tokens),
-            ("cache_read_input_tokens", u.cache_read_input_tokens),
-            ("cache_creation_input_tokens", u.cache_creation_input_tokens),
-            ("output_tokens", u.output_tokens),
-        ] {
-            if let Some(count) = count {
-                usage[field] = count.into();
-            }
-        }
-        usage
     }
 
     /// Terminal Anthropic tail (`message_delta` + `message_stop`) for one
@@ -978,7 +960,7 @@ impl ResponsesSseConverter {
             &json!({
                 "type": "message_delta",
                 "delta": delta,
-                "usage": self.message_usage(),
+                "usage": self.usage.message_usage(),
             }),
         );
         Self::emit(out, "message_stop", &json!({"type": "message_stop"}));
@@ -1124,7 +1106,7 @@ impl ResponsesSseConverter {
             "content": content,
             "stop_reason": self.stop_reason.as_deref().unwrap_or("end_turn"),
             "stop_sequence": null,
-            "usage": self.message_usage(),
+            "usage": self.usage.message_usage(),
         });
         if let Some(results) = safeguard_results {
             message["safeguard_results"] = results;
@@ -1161,9 +1143,15 @@ impl SseTransform for ResponsesSseConverter {
         let Some(data) = event_data(event) else {
             return out; // comment/keepalive lines
         };
-        if data.trim() == "[DONE]" {
+        if matches!(data.trim(), "" | "[DONE]") {
             return out;
         }
+        let event_name = || {
+            event
+                .lines()
+                .rev()
+                .find_map(|line| line.strip_prefix("event:").map(str::trim))
+        };
         let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
             tracing::debug!(provider = self.tag, "unparseable upstream SSE data dropped");
             return out;
@@ -1174,28 +1162,29 @@ impl SseTransform for ResponsesSseConverter {
         let event_type = value
             .get("type")
             .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| {
-                event
-                    .lines()
-                    .find_map(|l| {
-                        l.strip_prefix("event: ")
-                            .or_else(|| l.strip_prefix("event:"))
-                    })
-                    .map(|s| s.trim().to_string())
-            })
-            .map(|kind| {
-                if matches!(kind.as_str(), "response.completed" | "response.incomplete")
-                    && crate::proxy::sse::response_failed(&value["response"])
-                {
-                    "response.failed".to_string()
-                } else {
-                    kind
-                }
-            })
+            .or_else(event_name)
             .unwrap_or_default();
+        let event_type = match event_type {
+            "response.completed" | "response.incomplete"
+                if crate::proxy::sse::response_failed(&value["response"]) =>
+            {
+                "response.failed"
+            }
+            kind => kind,
+        };
 
-        match event_type.as_str() {
+        let terminal = matches!(
+            event_type,
+            "response.completed" | "response.incomplete" | "response.failed"
+        );
+        if terminal {
+            self.record_usage(value.get("response"));
+        }
+        if self.error.is_some() {
+            self.finished = terminal;
+            return out;
+        }
+        match event_type {
             "response.created" => {
                 if let Some(id) = value
                     .get("response")
@@ -1380,7 +1369,6 @@ impl SseTransform for ResponsesSseConverter {
             }
             "response.completed" => {
                 let response = value.get("response");
-                self.record_usage(response);
                 // A `response.completed` envelope carrying `status:
                 // "incomplete"` contradicts itself; the status is the truth
                 // about what happened to the turn, so it wins.
@@ -1394,12 +1382,8 @@ impl SseTransform for ResponsesSseConverter {
                     self.complete(&mut out, None);
                 }
             }
-            "response.incomplete" => {
-                self.record_usage(value.get("response"));
-                self.incomplete(&mut out, value.get("response"));
-            }
+            "response.incomplete" => self.incomplete(&mut out, value.get("response")),
             "response.failed" => {
-                self.record_usage(value.get("response"));
                 // `error` may be the OpenAI object shape ({message}) or the
                 // xAI string shape (external review N4; same class as the
                 // HTTP-error condense fix — never flatten a string error to
@@ -1424,6 +1408,7 @@ impl SseTransform for ResponsesSseConverter {
             // bookkeeping events carry nothing the Anthropic stream needs.
             _ => {}
         }
+        self.finished = terminal;
         out
     }
 
@@ -1773,6 +1758,23 @@ mod tests {
             ]);
             assert_eq!(converter.usage().served_fast, None, "{tier}");
         }
+    }
+
+    #[test]
+    fn translated_failure_keeps_only_the_first_terminal_measurement() {
+        let mut c = ResponsesSseConverter::new();
+        let failed = c.on_event(&event(&json!({"type":"error","message":"failed"})));
+        assert_eq!(c.error_message(), Some("failed"));
+        assert!(!failed.is_empty());
+        // SSE uses the last event field when the JSON has no type.
+        let terminal = "event: ping\nevent:response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":23}}}";
+        assert!(c.on_event(terminal).is_empty());
+        assert!(c
+            .on_event(&event(&incomplete_event(Some("max_output_tokens"))))
+            .is_empty());
+        assert_eq!(c.usage().input_tokens, Some(23));
+        assert_eq!(c.usage().output_tokens, None);
+        assert!(c.into_message_json().is_none());
     }
 
     #[test]

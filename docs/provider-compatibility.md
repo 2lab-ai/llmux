@@ -326,7 +326,9 @@ zero even after account selection if no inference was attempted. Native Claude
 is free too: the returned input count is an estimate, not billed usage. An empty upstream
 error on a generation request is not proof of a free request. Saved quotes are not rewritten (`wire_accounting_*`).
 Gemini uses the last `usageMetadata` with numeric prompt, candidate or thought counts;
-an empty object does not erase an earlier measurement.
+an empty object does not erase an earlier measurement. Without any numeric
+snapshot, translated Messages replies carry an empty `usage` object rather
+than claiming zero input and output. A numeric all-zero snapshot stays zero.
 
 ## Gemini: no cap sent, thought signatures replayed
 
