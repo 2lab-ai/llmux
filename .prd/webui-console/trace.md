@@ -58,3 +58,15 @@ Baseline b9515e8, 2026-12-16. Each test starts with the old behavior. These are 
 4. The client clears callback fields. Cancel and expiry terminate pending work and invalidate its handle. No unattended retries.
 5. Reject a different principal, session or provider, a reused handle and an unexpected redirect. Error messages never include response bodies, temporary codes, verifier, tokens or cookies.
 6. A successful status reports the actual account. Refetch the roster. Connecting an existing identity can refresh its credential. A newly connected subscription starts in shared.
+
+
+## Credential registration
+
+After authenticating an operator, the console binds each attempt to its
+session and grant revision. It rechecks both before committing. The helper
+uses the selected port to find a same-owner Unix socket beside the config.
+Only that socket serves the guard and registration operations. A TCP
+listener replacing a stopped daemon cannot receive a provider credential.
+The daemon checks the active and pending provider settings, including the
+OAuth client used for Gemini, before merging the credential. The helper
+verifies the saved identity after the acknowledged write.

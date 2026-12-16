@@ -80,7 +80,7 @@ struct RemoteAuthorization: Sendable {
 
     /// Check the exact enrolled route and the Host sent by the browser.
     /// Do not forward ancillary provider query fields (e.g. account hints).
-    enum BrowserReturn: Equatable { case authorized(String), declined }
+    enum BrowserReturn: Equatable { case authorized(String), declined, failed }
 
     func callback(_ header: String) -> BrowserReturn? {
         guard header.utf8.count <= 16384, header.hasSuffix("\r\n\r\n") else { return nil }
@@ -95,7 +95,7 @@ struct RemoteAuthorization: Sendable {
         else { return nil }
         var code: String?
         var state: String?
-        var denied = false
+        var failure: BrowserReturn?
         for part in query.components(separatedBy: "&") {
             let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard pair.count == 2, let key = pair[0].removingPercentEncoding,
@@ -110,14 +110,14 @@ struct RemoteAuthorization: Sendable {
                 guard state == nil, value == nonce else { return nil }
                 state = nonce
             case "error":
-                guard !denied, value == "access_denied" else { return nil }
-                denied = true
+                guard failure == nil, !value.isEmpty else { return nil }
+                failure = value == "access_denied" ? .declined : .failed
             case "access_token", "id_token", "refresh_token", "code_verifier": return nil
             default: continue
             }
         }
         guard let state else { return nil }
-        if denied { return code == nil ? .declined : nil }
+        if let failure { return code == nil ? failure : nil }
         guard let code else { return nil }
         return .authorized(redirect + "?code=" + code + "&state=" + state)
     }
@@ -170,7 +170,7 @@ final class RemoteCallbackReceiver {
         }
     }
 
-    private static func listen(on port: UInt16, family: Int32) throws -> (Int32, UInt16) {
+    nonisolated static func listen(on port: UInt16, family: Int32) throws -> (Int32, UInt16) {
         let fd = socket(family, SOCK_STREAM, 0)
         guard fd >= 0 else { throw LlmuxError.callbackUnavailable }
         var acquired = false
@@ -239,7 +239,7 @@ final class RemoteCallbackReceiver {
         }
     }
 
-    func receive(_ flow: RemoteAuthorization, open: @MainActor (URL) -> Bool) async throws -> String {
+    func receive(_ flow: RemoteAuthorization, timeout: TimeInterval = 300, open: @MainActor (URL) -> Bool) async throws -> String {
         try Task.checkCancellation()
         guard !closed, self.flow == nil, flow.port == port else { throw LlmuxError.invalidResponse }
         self.flow = flow
@@ -247,7 +247,7 @@ final class RemoteCallbackReceiver {
             try await withCheckedThrowingContinuation { continuation in
                 result = continuation
                 if !open(flow.url) { finish(.failure(LlmuxError.browserUnavailable)); return }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 300) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
                     self?.finish(.failure(URLError(.timedOut)))
                 }
             }
@@ -283,6 +283,7 @@ final class RemoteCallbackReceiver {
         switch callback {
         case .authorized(let url): finish(.success(url))
         case .declined: finish(.failure(LlmuxError.signInDeclined))
+        case .failed: finish(.failure(LlmuxError.providerUnavailable))
         case nil: break
         }
     }

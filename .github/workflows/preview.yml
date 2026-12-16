@@ -67,7 +67,9 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             name: llmux-linux-aarch64
-    runs-on: ${{ matrix.os }}
+    # Keep the native ARM first run. Hosted ARM capacity can expire before
+    # a job starts, so a rerun can use the standard Intel macOS image.
+    runs-on: ${{ github.run_attempt > 1 && matrix.os == 'macos-latest' && 'macos-26-intel' || matrix.os }}
     timeout-minutes: 30
     env:
       LLMUX_BUILD_CHANNEL: preview
@@ -86,7 +88,7 @@ jobs:
       - name: Restore cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: preview-${{ matrix.target }}
+          key: preview-${{ matrix.target }}-${{ runner.arch }}
 
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -118,7 +120,8 @@ jobs:
     needs: preflight
     permissions:
       contents: read
-    runs-on: macos-latest
+    # Rerun on a second standard macOS pool if ARM capacity is exhausted.
+    runs-on: ${{ github.run_attempt > 1 && 'macos-26-intel' || 'macos-latest' }}
     timeout-minutes: 30
     env:
       LLMUX_BUILD_ID: ${{ needs.preflight.outputs.build_id }}
@@ -153,7 +156,7 @@ jobs:
           xcodegen generate
           xcodebuild -project LlmuxIslands.xcodeproj -scheme LlmuxIslands \
             -configuration Release -derivedDataPath build \
-            MARKETING_VERSION="$ISLANDS_VERSION" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO MARKETING_VERSION="$ISLANDS_VERSION" \
             CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES \
             build
 
@@ -162,6 +165,10 @@ jobs:
         run: |
           set -euo pipefail
           APP="build/Build/Products/Release/LlmuxIslands.app"
+          xcrun lipo -verify_arch arm64 "$APP/Contents/MacOS/LlmuxIslands"
+          if [[ -e "$APP/Contents/MacOS/LlmuxIslands.debug.dylib" ]]; then
+            xcrun lipo -verify_arch arm64 "$APP/Contents/MacOS/LlmuxIslands.debug.dylib"
+          fi
           ZIP="LlmuxIslands-${ISLANDS_VERSION}.zip"
           ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
           shasum -a 256 "$ZIP" > "$ZIP.sha256"

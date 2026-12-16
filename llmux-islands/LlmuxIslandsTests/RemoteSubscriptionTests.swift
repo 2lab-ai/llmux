@@ -39,6 +39,9 @@ final class RemoteSubscriptionTests: XCTestCase {
             let denial = header.replacingOccurrences(of: "code=a%2Fb", with: "error=access_denied&error_description=PRIVATE")
             XCTAssertEqual(flow.callback(denial), .declined)
             XCTAssertNil(flow.callback(denial.replacingOccurrences(of: nonce, with: "old")))
+            let failed = denial.replacingOccurrences(of: "access_denied", with: "temporarily_unavailable")
+            XCTAssertEqual(flow.callback(failed), .failed)
+            XCTAssertNil(flow.callback(failed.replacingOccurrences(of: nonce, with: "old")))
             for part in [header.replacingOccurrences(of: nonce, with: "other"),
                          header.replacingOccurrences(of: "Host: localhost", with: "Host: unrelated"),
                          header.replacingOccurrences(of: query, with: query + "&state=second"),
@@ -68,7 +71,7 @@ final class RemoteSubscriptionTests: XCTestCase {
         let flow = try RemoteAuthorization(provider: "claude", raw: link("claude", base))
         let accepted = base + "?code=synthetic&state=" + nonce
         var client: Task<Void, Error>?
-        let result = try await receiver.receive(flow) { url in
+        let result = try await receiver.receive(flow, timeout: 5) { url in
             XCTAssertEqual(url, flow.url)
             client = Task {
                 let session = URLSession(configuration: .ephemeral)
@@ -98,7 +101,7 @@ final class RemoteSubscriptionTests: XCTestCase {
         let flow = try RemoteAuthorization(provider: "claude", raw: link("claude", base))
         let opened = expectation(description: "listening before the browser opens")
         let task = Task {
-            try await receiver.receive(flow) { _ in opened.fulfill(); return true }
+            try await receiver.receive(flow, timeout: 5) { _ in opened.fulfill(); return true }
         }
         await fulfillment(of: [opened], timeout: 5)
         task.cancel()
@@ -110,36 +113,10 @@ final class RemoteSubscriptionTests: XCTestCase {
     }
 
     private func assertReleased(_ port: UInt16) async throws {
-        // A socket can still be in TIME_WAIT, so allow address reuse but
-        // never SO_REUSEPORT. A listening owner will prevent a new listener.
         func canBind(_ family: Int32) -> Bool {
-            let fd = socket(family, SOCK_STREAM, 0)
-            guard fd >= 0 else { return false }
-            defer { Darwin.close(fd) }
-            var yes: Int32 = 1
-            guard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size)) == 0 else { return false }
-            func bindAddress<T>(_ address: inout T) -> Bool {
-                let n = socklen_t(MemoryLayout<T>.size)
-                return withUnsafePointer(to: &address) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        Darwin.bind(fd, $0, n) == 0 && Darwin.listen(fd, 1) == 0
-                    }
-                }
-            }
-            if family == AF_INET {
-                var a = sockaddr_in()
-                a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-                a.sin_family = sa_family_t(AF_INET)
-                a.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
-                a.sin_port = port.bigEndian
-                return bindAddress(&a)
-            }
-            var a = sockaddr_in6()
-            a.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
-            a.sin6_family = sa_family_t(AF_INET6)
-            a.sin6_addr = in6addr_loopback
-            a.sin6_port = port.bigEndian
-            return bindAddress(&a)
+            guard let (fd, bound) = try? RemoteCallbackReceiver.listen(on: port, family: family) else { return false }
+            Darwin.close(fd)
+            return bound == port
         }
         for _ in 0..<80 {
             if canBind(AF_INET) && canBind(AF_INET6) { return }
@@ -154,13 +131,20 @@ final class RemoteSubscriptionTests: XCTestCase {
         let base = "http://localhost:\(receiver.port)/callback"
         let flow = try RemoteAuthorization(provider:"claude",raw:link("claude",base))
         let denied = try XCTUnwrap(URL(string:base+"?error=access_denied&state="+nonce))
+        var client: Task<Void, Error>?
         do {
-            _ = try await receiver.receive(flow) { _ in
-                Task { _ = try? await URLSession.shared.data(from: denied) }
+            _ = try await receiver.receive(flow, timeout: 5) { _ in
+                client = Task {
+                    var request = URLRequest(url: denied)
+                    request.timeoutInterval = 3
+                    let (_, response) = try await URLSession.shared.data(for: request)
+                    XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+                }
                 return true
             }
             XCTFail("denial unexpectedly forwarded")
         } catch LlmuxError.signInDeclined {}
+        try await client?.value
         try await assertReleased(receiver.port)
     }
 

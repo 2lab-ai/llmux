@@ -2,6 +2,8 @@
 //! relay, and a catch-all that forwards everything else upstream (FR1).
 
 mod managed;
+#[cfg(unix)]
+pub mod registration;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -2124,6 +2126,24 @@ pub async fn serve(
         .map_err(|source| ProxyError::Bind { port, source })?;
     let local_addr = listener.local_addr().map_err(ProxyError::Io)?;
     state.bound_port.store(local_addr.port(), Ordering::Relaxed);
+    #[cfg(unix)]
+    let registration = if state
+        .config
+        .proxy
+        .api_key
+        .as_deref()
+        .is_some_and(|k| !k.is_empty())
+    {
+        match registration::start(&state, local_addr.port()) {
+            Ok(service) => Some(service),
+            Err(err) => {
+                tracing::debug!(kind=?err.kind(),"WebUI registration socket unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
     if let Some(ready) = ready {
         let _ = ready.send(local_addr);
     }
@@ -2333,6 +2353,8 @@ pub async fn serve(
     )
     .with_graceful_shutdown(async move {
         shutdown.notified().await;
+        #[cfg(unix)]
+        drop(registration);
         on_shutdown.stop_all();
         // A long legacy import/archive runs on the blocking pool, which the
         // runtime waits for at exit: ask it to stop at its next committed

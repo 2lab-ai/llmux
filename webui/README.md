@@ -136,7 +136,14 @@ export LLMUX_WEBUI_LOGIN_HELPER="$PWD/target/release/examples/webui-login"
 Pass the absolute executable path to the service. Protect the executable from
 modification by other users. The helper accepts only a literal loopback daemon
 URL (`http://127.0.0.1:3456` or `http://[::1]:3456` with the actual port),
-an absolute config path and the provider's default endpoints. For Gemini
+an absolute config path and the provider's default endpoints. On macOS
+and Linux the daemon owns a mode-0600 Unix socket named
+`.llmux-login-<port>.sock` beside its config. The helper uses that socket
+for capability verification and credential registration. There is no TCP
+fallback. Run both as the owner of the config file (mode 0600) and parent
+directory (mode 0700 or 0755). If the socket is missing or permissions
+are unsafe the helper cannot register a credential. Check your configuration
+path length against the platform Unix socket limit. For Gemini
 configure the [OAuth client](../docs/configuration.md) on the server. If using
 environment credentials, supply `LLMUX_GEMINI_CLIENT_ID` and
 `LLMUX_GEMINI_CLIENT_SECRET` privately to the web process as well.

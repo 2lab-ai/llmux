@@ -257,10 +257,18 @@ struct LlmuxClient: Sendable {
     }
 
     /// Only the one-time callback goes to the server with the original key.
-    func completeLogin(state: String, callback: String) async throws -> LoginStatusResponse {
-        let data = try await send(makeRequest("/llmux/login/complete", method: "POST",
-                                              json: ["state": state, "callback": callback]))
-        return try JSONDecoder().decode(LoginStatusResponse.self, from: data)
+    func completeLogin(state: String, callback: String) async throws {
+        // Status is authoritative. An empty acknowledgment, a timeout or a
+        // gateway error can arrive after the daemon has stored the account.
+        // Never replay the one-time code or cancel a possibly successful job.
+        do {
+            _ = try await send(makeRequest("/llmux/login/complete", method: "POST",
+                                           json: ["state": state, "callback": callback]))
+        } catch is URLError {
+            return
+        } catch let error as LlmuxError where error.ambiguousLoginResult {
+            return
+        }
     }
 
     /// `GET /llmux/login/status?state=…` — poll an in-progress login (FR4).
@@ -391,6 +399,7 @@ enum LlmuxError: LocalizedError {
     case callbackUnavailable
     case browserUnavailable
     case signInDeclined
+    case providerUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -400,6 +409,7 @@ enum LlmuxError: LocalizedError {
         case .http(403, _):
             return "This key cannot manage subscriptions. Ask an admin to grant Account Manager in WebUI, or use another key."
         case .callbackUnavailable: return "The sign-in port on this Mac is busy. Close the other sign-in and retry."
+        case .providerUnavailable: return "The provider could not complete sign-in. Retry in a moment."
         case .signInDeclined: return "Sign-in was declined in the browser."
         case .browserUnavailable: return "Could not open the browser on this Mac."
         case let .http(code, _): return "HTTP \(code): request failed"

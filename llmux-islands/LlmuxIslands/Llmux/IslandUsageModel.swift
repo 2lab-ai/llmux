@@ -111,6 +111,8 @@ final class IslandUsageModel: ObservableObject {
     private var retryTask: Task<Void, Never>?
     private var loginPollTask: Task<Void, Never>?
     private var browserTask: Task<Void, Never>?
+    private var pendingListener: RemoteCallbackReceiver?
+    private var applyingConnection = false
     private var sharedCore: SharedUiCoreRuntime?
     private var sharedCoreConfigurationKey: String?
     /// Raw daemon documents are retained only in memory and only after Rust
@@ -271,6 +273,8 @@ final class IslandUsageModel: ObservableObject {
     private func clearConnectionState() {
         loginPollTask?.cancel()
         browserTask?.cancel()
+        pendingListener?.close()
+        pendingListener = nil
         retryTask?.cancel()
         loginPollTask = nil
         browserTask = nil
@@ -723,7 +727,6 @@ final class IslandUsageModel: ObservableObject {
     }
 
     func remove(_ selected: AccountSelection) async {
-        let display = selected.label
         _ = await performOperation(
             prefix: "remove",
             request: [
@@ -731,7 +734,7 @@ final class IslandUsageModel: ObservableObject {
                 "account_id": selected.handle,
                 "confirmed": true,
             ],
-            targetDisplay: display, context: .account(selected)
+            targetDisplay: selected.label, context: .account(selected)
         )
     }
 
@@ -739,7 +742,6 @@ final class IslandUsageModel: ObservableObject {
     /// (`paused_accounts`) and the scheduler skips the account until resumed;
     /// the sepia tile state follows on the next refresh.
     func setPaused(_ selected: AccountSelection, paused: Bool) async {
-        let display = selected.label
         _ = await performOperation(
             prefix: paused ? "pause" : "resume",
             request: [
@@ -747,7 +749,7 @@ final class IslandUsageModel: ObservableObject {
                 "account_id": selected.handle,
                 "paused": paused,
             ],
-            targetDisplay: display, context: .account(selected)
+            targetDisplay: selected.label, context: .account(selected)
         )
     }
 
@@ -756,14 +758,13 @@ final class IslandUsageModel: ObservableObject {
     /// `pool` is posted verbatim; `untilReset` ends the loan before the next
     /// weekly reset. A refusal's reason is kept in `poolNotice`.
     func assignPool(_ selected: AccountSelection, pool: String, untilReset: Bool) async {
-        let display = selected.label
         var request: [String: Any] = [
             "kind": "assign_pool",
             "account_id": selected.handle,
             "pool": pool,
         ]
         if untilReset { request["until"] = "reset" }
-        let result = await performOperation(prefix: "pool", request: request, targetDisplay: display, context: .account(selected))
+        let result = await performOperation(prefix: "pool", request: request, targetDisplay: selected.label, context: .account(selected))
         poolNotice = result.outcome == "failed" ? result.message : nil
     }
 
@@ -829,6 +830,9 @@ final class IslandUsageModel: ObservableObject {
         port: Int,
         apiKeyIntent: ConnectionApiKeyIntent
     ) async -> Bool {
+        guard !applyingConnection else { return false }
+        applyingConnection = true
+        defer { applyingConnection = false }
         do {
             let plan = try ConnectionPersistencePlan.build(
                 host: rawHost,
@@ -948,7 +952,11 @@ final class IslandUsageModel: ObservableObject {
             } catch {
                 executed = .failed(Self.safeErrorMessage(error))
             }
-            guard sharedCore === runtime else { return .failed("connection changed") }
+            // An old endpoint's 403 may have discarded its runtime while
+            // the local handoff was being invalidated. Only one settings
+            // attempt may persist and rebind; never republish the old state.
+            guard sharedCore === runtime || (context.switchesConnection && applyingConnection)
+            else { return .failed("connection changed") }
             let finishAction: [String: Any] = [
                 "type": "operation_finished",
                 "id": id,
@@ -957,7 +965,7 @@ final class IslandUsageModel: ObservableObject {
                 "finished_at_ms": Self.nowMs(),
             ]
             let finished = try runtime.dispatch(finishAction)
-            apply(finished.state)
+            if !context.switchesConnection { apply(finished.state) }
 
             if context.switchesConnection {
                 // The executor has atomically installed the new endpoint. The
@@ -1261,6 +1269,8 @@ final class IslandUsageModel: ObservableObject {
                         listener?.close()
                         return
                     }
+                    pendingListener = listener
+                    defer { if pendingListener === listener { pendingListener = nil } }
                     let started = try await client.startLogin(provider: provider, clientCallback: delegated,
                                                               callbackPort: listener?.port)
                     guard sharedCore === runtime, canonicalState?.operation?.id == operationID else {
@@ -1358,15 +1368,7 @@ final class IslandUsageModel: ObservableObject {
                 let callback = try await listener.receive(flow) { NSWorkspace.shared.open($0) }
                 guard self.sharedCore === runtime, self.canonicalState?.operation?.id == operationID,
                       !Task.isCancelled else { return }
-                // Do not repeat a one-time code on an ambiguous timeout.
-                // The existing status poll owns the final receipt.
-                do {
-                    _ = try await client.completeLogin(state: started.state, callback: callback)
-                } catch is URLError {
-                    return
-                } catch let error as LlmuxError where error.ambiguousLoginResult {
-                    return
-                }
+                try await client.completeLogin(state: started.state, callback: callback)
             } catch {
                 guard !Task.isCancelled, self.sharedCore === runtime,
                       self.canonicalState?.operation?.id == operationID else { return }
@@ -1420,6 +1422,12 @@ final class IslandUsageModel: ObservableObject {
                 "message": "login status unavailable; retrying",
             ]
         }
+        // The terminal transition stops polling and refreshes the dashboard
+        // on this same task. Drop our handle before consuming its effects so
+        // stop_login_poll cannot cancel the successful readback.
+        guard !Task.isCancelled, sharedCore === runtime,
+              canonicalState?.operation?.id == operationID else { return }
+        loginPollTask = nil
         await reduceLoginStatus(
             operationID: operationID,
             status: status,

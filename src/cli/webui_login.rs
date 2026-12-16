@@ -5,7 +5,7 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use llmux::{
     auth::{
-        grok, oauth,
+        grok,
         remote::{compatible, trusted, Challenge, RemoteError},
         AuthError,
     },
@@ -80,7 +80,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Pipe<R, W> {
     }
 }
 
-fn injection_url(raw: &str) -> Result<String> {
+fn daemon_address(raw: &str) -> Result<SocketAddr> {
     let addr: SocketAddr = raw
         .strip_prefix("http://")
         .ok_or(Failure::Unconfigured)?
@@ -90,7 +90,7 @@ fn injection_url(raw: &str) -> Result<String> {
     if !addr.ip().is_loopback() || addr.port() == 0 {
         return Err(Failure::Unconfigured);
     }
-    Ok(format!("http://{addr}/llmux/inject-account"))
+    Ok(addr)
 }
 
 fn http_client() -> Result<Client> {
@@ -106,7 +106,10 @@ fn http_client() -> Result<Client> {
 struct Login {
     provider: Provider,
     config_path: PathBuf,
-    endpoint: String,
+    endpoint: SocketAddr,
+    // Separate from the provider client. Only a same-user Unix socket
+    // receives the admin key or a newly-issued subscription.
+    registration: Client,
 }
 
 async fn grok_login<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
@@ -164,7 +167,7 @@ impl Login {
             self.browser(client, cfg, pipe).await?
         };
         let warn = matches!(&account.credential, AccountCredential::Gemini{project_id,..} if project_id.is_empty());
-        let account = self.commit(client, cfg, account, pipe).await?;
+        let account = self.commit(cfg, account, pipe).await?;
         Ok(if warn {
             json!({"account":account,"warning":"project_unresolved"})
         } else {
@@ -174,13 +177,10 @@ impl Login {
 
     // Check the running service independently of the console. An old
     // daemon ignores unknown JSON fields and cannot safely register a key.
-    async fn require_guards(&self, client: &Client, key: &str) -> Result<()> {
-        let endpoint = self
-            .endpoint
-            .strip_suffix("/inject-account")
-            .ok_or(Failure::Unconfigured)?;
-        let response = client
-            .get(format!("{endpoint}/keys"))
+    async fn require_guards(&self, key: &str) -> Result<()> {
+        let response = self
+            .registration
+            .get(format!("http://{}/guard", self.endpoint))
             .timeout(Duration::from_secs(3))
             .header("x-api-key", key)
             .send()
@@ -198,7 +198,6 @@ impl Login {
 
     async fn commit<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         &self,
-        client: &Client,
         original: &Config,
         account: AccountConfig,
         pipe: &mut Pipe<R, W>,
@@ -217,24 +216,24 @@ impl Login {
             .api_key
             .as_deref()
             .ok_or(Failure::Unconfigured)?;
-        let name = expected_name(&fresh, &account)?;
-        let mut payload = serde_json::to_value(&account).map_err(|_| Failure::Provider)?;
-        if !matches!(account.credential, AccountCredential::OpenRouter { .. }) {
-            // Older daemons ignore web_login_name and upsert by name when
-            // the ID is new. A second operator can claim the human label
-            // after this read. Give that fallback 132 independent random bits,
-            // even for re-login (the old row could also be removed meanwhile).
-            let random = oauth::random_b64url_32();
-            let prefix = &account.name[..account.name.floor_char_boundary(489)];
-            payload["name"] = format!("{prefix}~{}", &random[..22]).into();
-        }
-        // OpenRouter also needs the daemon's active-backend guard, even
-        // though the daemon derives its name.
-        payload["web_login_name"] = account.name.clone().into();
-        self.require_guards(client, key).await?;
+        expected_name(&fresh, &account)?;
+        let gemini_client_id = if self.provider == Provider::Gemini {
+            Some(
+                original
+                    .gemini
+                    .oauth_client()
+                    .map_err(|_| Failure::ProviderChanged)?
+                    .id,
+            )
+        } else {
+            None
+        };
+        let payload = json!({"account":&account,"gemini_client_id":gemini_client_id});
+        self.require_guards(key).await?;
         pipe.registering = true;
-        let response = client
-            .post(&self.endpoint)
+        let response = self
+            .registration
+            .post(format!("http://{}/register", self.endpoint))
             .timeout(Duration::from_secs(10))
             .header("x-api-key", key)
             .json(&payload)
@@ -251,27 +250,33 @@ impl Login {
             return Err(Failure::Uncertain);
         }
         let data: Value = response.json().await.map_err(|_| Failure::Uncertain)?;
-        let resolved = if data["added"] == false {
-            // Another login of this very identity may have won the race.
-            // Both versions retain its established name (including any old
-            // suffix). Never accept an arbitrary label from an acknowledgment.
-            let latest = self.load().map_err(|_| Failure::Uncertain)?;
-            let stored = expected_name(&latest, &account).map_err(|_| Failure::Uncertain)?;
-            if !latest.accounts.iter().any(|row| row.name == stored) {
-                return Err(Failure::Uncertain);
+        // A concurrent writer can remove or add this identity after the
+        // initial read. Resolve the receipt from the post-commit roster.
+        let latest = self.load().map_err(|_| Failure::Uncertain)?;
+        let resolved = expected_name(&latest, &account).map_err(|_| Failure::Uncertain)?;
+        let saved = latest
+            .accounts
+            .iter()
+            .find(|row| row.name == resolved)
+            .ok_or(Failure::Uncertain)?;
+        let same = match (&account.credential, &saved.credential) {
+            (
+                AccountCredential::OpenRouter { api_key, .. },
+                AccountCredential::OpenRouter {
+                    api_key: actual, ..
+                },
+            ) => api_key == actual,
+            (issued, stored) => {
+                issued.kind() == stored.kind()
+                    && match issued.account_uuid() {
+                        Some(id) => Some(id) == stored.account_uuid(),
+                        None => issued == stored,
+                    }
             }
-            stored
-        } else if data["added"] == true && data["name"] == payload["name"] {
-            payload["name"]
-                .as_str()
-                .ok_or(Failure::Uncertain)?
-                .to_owned()
-        } else {
-            if fresh.accounts.iter().any(|row| row.name == name) {
-                return Err(Failure::Uncertain);
-            }
-            name
         };
+        if !same {
+            return Err(Failure::Uncertain);
+        }
         receipt(&data, account.credential.kind(), &resolved)?;
         Ok(resolved)
     }
@@ -292,6 +297,15 @@ impl Login {
             if pipe.receive().await? != "exchange" {
                 return Err(Failure::Aborted);
             }
+            let fresh = self.load()?;
+            self.require_guards(
+                fresh
+                    .proxy
+                    .api_key
+                    .as_deref()
+                    .ok_or(Failure::Unconfigured)?,
+            )
+            .await?;
         }
         Ok(challenge.finish(client, cfg, &callback).await?)
     }
@@ -330,8 +344,8 @@ fn expected_name(cfg: &Config, account: &AccountConfig) -> Result<String> {
     } else if let Some(idx) = cfg.find_account(account) {
         let prior = &cfg.accounts[idx];
         if prior.credential.kind() != account.credential.kind()
-            || prior.credential.account_uuid().is_none()
             || prior.credential.account_uuid() != account.credential.account_uuid()
+            || (prior.credential.account_uuid().is_none() && prior.credential != account.credential)
         {
             return Err(Failure::Duplicate);
         }
@@ -381,14 +395,21 @@ async fn execute<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     let [name, daemon] = args.as_slice() else {
         return Err(Failure::Unconfigured);
     };
+    let config_path =
+        PathBuf::from(std::env::var_os(config::CONFIG_ENV).ok_or(Failure::Unconfigured)?);
+    let endpoint = daemon_address(daemon)?;
+    #[cfg(unix)]
+    let registration = llmux::proxy::server::registration::client(&config_path, endpoint.port())
+        .map_err(|_| Failure::UpgradeRequired)?;
+    #[cfg(not(unix))]
+    let registration: Client = Err(Failure::Unconfigured)?;
     let login = Login {
         provider: Provider::parse(name)
             .filter(|p| p.as_str() == name)
             .ok_or(Failure::Unconfigured)?,
-        config_path: std::env::var_os(config::CONFIG_ENV)
-            .ok_or(Failure::Unconfigured)?
-            .into(),
-        endpoint: injection_url(daemon)?,
+        config_path,
+        endpoint,
+        registration,
     };
     login.run(&http_client()?, &login.load()?, pipe).await
 }
@@ -423,6 +444,7 @@ mod tests {
         Json, Router,
     };
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use llmux::auth::oauth;
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
     use tokio::io::duplex;
@@ -438,13 +460,13 @@ mod tests {
             "http://127.0.0.1:3456#inject",
             "http://0.0.0.0:3456",
         ] {
-            assert!(injection_url(bad).is_err());
+            assert!(daemon_address(bad).is_err());
         }
         assert_eq!(
-            injection_url("http://127.0.0.1:3456/").unwrap(),
-            "http://127.0.0.1:3456/llmux/inject-account"
+            daemon_address("http://127.0.0.1:3456/").unwrap(),
+            "127.0.0.1:3456".parse::<SocketAddr>().unwrap()
         );
-        assert!(injection_url("http://[::1]:3456").is_ok());
+        assert!(daemon_address("http://[::1]:3456").is_ok());
         let mut cfg = Config::default();
         assert!(trusted(Provider::Codex, &cfg));
         cfg.codex.token_url = "http://elsewhere.test/token".into();
@@ -494,10 +516,10 @@ mod tests {
                 let jwt = URL_SAFE_NO_PAD.encode(json!({"email":"name@example.test","https://api.openai.com/auth":{"chatgpt_account_id":"stable-id"}}).to_string());
                 Json(json!({"id_token":format!("header.{jwt}.signature"),"access_token":"PRIVATE-access","refresh_token":"PRIVATE-refresh","expires_in":3600}))
             }))
-            .route("/llmux/keys",get(|| async { Json(json!({"guarded_writes":true})) }))
-            .route("/llmux/inject-account",post(move |headers:HeaderMap,Json(body):Json<Value>| async move {
+            .route("/guard",get(|| async { Json(json!({"guarded_writes":true})) }))
+            .route("/register",post(move |headers:HeaderMap,Json(body):Json<Value>| async move {
                 assert_eq!(headers["x-api-key"],"PRIVATE-rotated");
-                writes.send((headers,body)).await.unwrap();
+                writes.send((headers,body["account"].clone())).await.unwrap();
                 Json(json!({"ok":true,"name":"old-label","added":false,"type":"codex","access_token_masked":"PRIVATE"}))
             }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -511,7 +533,8 @@ mod tests {
         let login = Login {
             provider: Provider::Codex,
             config_path: config_path.clone(),
-            endpoint: injection_url(&base).unwrap(),
+            registration: http_client().unwrap(),
+            endpoint: daemon_address(&base).unwrap(),
         };
         let mut cfg = login.load().unwrap();
         cfg.codex.token_url = format!("{base}/token");
@@ -570,14 +593,7 @@ mod tests {
         let (headers, account) = writes_rx.recv().await.unwrap();
         assert_eq!(headers["x-api-key"], "PRIVATE-rotated");
         assert_eq!(account["account_id"], "stable-id");
-        assert_eq!(account["web_login_name"], "codex:name@example.test");
-        let wire = account["name"].as_str().unwrap();
-        let suffix = wire.strip_prefix("codex:name@example.test~").unwrap();
-        assert_eq!(suffix.len(), 22);
-        assert!(suffix
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'));
-        assert!(!wire.contains("PRIVATE"));
+        assert_eq!(account["name"], "codex:name@example.test");
         assert_eq!(account["type"], "codex");
         assert_eq!(account["access_token"], "PRIVATE-access");
         assert_eq!(account["refresh_token"], "PRIVATE-refresh");
@@ -591,9 +607,9 @@ mod tests {
     async fn legacy_daemon_never_receives_the_credential_even_after_parent_commit() {
         let (tx, mut received) = tokio::sync::mpsc::channel(1);
         let app = Router::new()
-            .route("/llmux/keys", get(|| async { Json(json!({"keys":[]})) }))
+            .route("/guard", get(|| async { Json(json!({"keys":[]})) }))
             .route(
-                "/llmux/inject-account",
+                "/register",
                 post(move || async move {
                     tx.send(()).await.unwrap();
                     StatusCode::BAD_REQUEST
@@ -601,7 +617,7 @@ mod tests {
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint =
-            injection_url(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            daemon_address(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let worker = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let config_path =
             std::env::temp_dir().join(format!("llmux-old-{}.json", oauth::random_b64url_32()));
@@ -613,6 +629,7 @@ mod tests {
         let login = Login {
             provider: Provider::Codex,
             config_path: config_path.clone(),
+            registration: http_client().unwrap(),
             endpoint,
         };
         let mut pipe = Pipe {
@@ -624,14 +641,7 @@ mod tests {
             serde_json::from_value(json!({"name":"sample","type":"codex","account_id":"one",
             "access_token":"dummy-access","refresh_token":"dummy-refresh","expires_at_ms":600}))
             .unwrap();
-        let result = login
-            .commit(
-                &http_client().unwrap(),
-                &Config::default(),
-                account,
-                &mut pipe,
-            )
-            .await;
+        let result = login.commit(&Config::default(), account, &mut pipe).await;
         assert!(matches!(result, Err(Failure::UpgradeRequired)));
         assert!(!pipe.registering);
         assert!(received.try_recv().is_err());
@@ -643,7 +653,7 @@ mod tests {
     async fn closing_the_handoff_after_ready_cannot_register_an_account() {
         let (writes, mut received) = tokio::sync::mpsc::channel(1);
         let app = Router::new().route(
-            "/llmux/inject-account",
+            "/register",
             post(move || async move {
                 writes.send(()).await.unwrap();
                 Json(json!({"ok":true,"name":"sample","added":true,"type":"codex"}))
@@ -651,7 +661,7 @@ mod tests {
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint =
-            injection_url(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            daemon_address(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let config_path =
             std::env::temp_dir().join(format!("llmux-abort-{}.json", oauth::random_b64url_32()));
@@ -663,6 +673,7 @@ mod tests {
         let login = Login {
             provider: Provider::Codex,
             config_path: config_path.clone(),
+            registration: http_client().unwrap(),
             endpoint,
         };
         let account =
@@ -677,14 +688,7 @@ mod tests {
                 input: BufReader::new(input),
                 output,
             };
-            login
-                .commit(
-                    &http_client().unwrap(),
-                    &Config::default(),
-                    account,
-                    &mut pipe,
-                )
-                .await
+            login.commit(&Config::default(), account, &mut pipe).await
         });
         let mut browser = BufReader::new(peer);
         let mut line = String::new();
@@ -707,6 +711,9 @@ mod tests {
     #[tokio::test]
     async fn grok_device_poll_stays_private_and_waits_for_commit() {
         let (writes, mut received) = tokio::sync::mpsc::channel(2);
+        let config_path =
+            std::env::temp_dir().join(format!("llmux-device-{}.json", oauth::random_b64url_32()));
+        let target = config_path.clone();
         let app = Router::new()
             .route("/device",post(|| async {
                 Json(json!({"device_code":"PRIVATE-device","user_code":"OK-12",
@@ -717,10 +724,10 @@ mod tests {
                 let claims = URL_SAFE_NO_PAD.encode(json!({"email":"device@example.test","sub":"stable-device"}).to_string());
                 Json(json!({"id_token":format!("header.{claims}.signature"),"access_token":"PRIVATE-access","refresh_token":"PRIVATE-refresh","expires_in":3600}))
             }))
-            .route("/llmux/keys",get(|| async { Json(json!({"guarded_writes":true})) }))
-            .route("/llmux/inject-account",post(move |Json(body):Json<Value>| async move {
-                let mut stored:AccountConfig = serde_json::from_value(body.clone()).unwrap();
-                stored.name=body["web_login_name"].as_str().unwrap().to_owned();
+            .route("/guard",get(|| async { Json(json!({"guarded_writes":true})) }))
+            .route("/register",post(move |Json(body):Json<Value>| async move {
+                let stored:AccountConfig = serde_json::from_value(body["account"].clone()).unwrap();
+                config::update_path(&target,|cfg|cfg.accounts.push(stored.clone())).unwrap();
                 let response = json!({"ok":true,"name":stored.name,"added":true,"type":"grok"});
                 writes.send(stored).await.unwrap();
                 Json(response)
@@ -728,8 +735,6 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let config_path =
-            std::env::temp_dir().join(format!("llmux-device-{}.json", oauth::random_b64url_32()));
         std::fs::write(
             &config_path,
             json!({"proxy":{"api_key":"PRIVATE-admin"}}).to_string(),
@@ -738,7 +743,8 @@ mod tests {
         let login = Login {
             provider: Provider::Grok,
             config_path: config_path.clone(),
-            endpoint: injection_url(&base).unwrap(),
+            registration: http_client().unwrap(),
+            endpoint: daemon_address(&base).unwrap(),
         };
         let discovery = grok::GrokDiscovery {
             device_authorization_endpoint: format!("{base}/device"),
@@ -754,9 +760,7 @@ mod tests {
         let task = tokio::spawn(async move {
             let client = http_client().unwrap();
             let account = grok_login(&client, &discovery, &mut pipe).await?;
-            login
-                .commit(&client, &Config::default(), account, &mut pipe)
-                .await
+            login.commit(&Config::default(), account, &mut pipe).await
         });
         let mut browser = BufReader::new(peer);
         let mut line = String::new();

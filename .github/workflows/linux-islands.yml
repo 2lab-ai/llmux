@@ -94,7 +94,8 @@ jobs:
 
   macos-shell:
     name: macOS shared-core shell
-    runs-on: macos-latest
+    # Rerun on a second standard macOS pool if ARM capacity is exhausted.
+    runs-on: ${{ github.run_attempt > 1 && 'macos-26-intel' || 'macos-latest' }}
     timeout-minutes: 40
     steps:
       - name: Checkout
@@ -113,7 +114,7 @@ jobs:
           workspaces: |
             llmux-islands-core
             llmux-islands-macos-bridge
-          key: macos-islands-bridge
+          key: macos-islands-bridge-${{ runner.arch }}
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -162,7 +163,7 @@ jobs:
             test "$(od -An -tx1 -N8 "$file" | tr -d ' \n')" = "89504e470d0a1a0a"
           done
           cd "$LLMUX_ISLANDS_SNAPSHOT_DIR"
-          shasum -a 256 *.png > SHA256SUMS
+          shasum -a 256 -- *.png > SHA256SUMS
           test "$(shasum -a 256 menu.png usage-anon-on.png stats.png receipts-detail.png | cut -d ' ' -f 1 | sort -u | wc -l | tr -d ' ')" -eq 4
 
       - name: Upload deterministic macOS surface evidence

@@ -214,7 +214,12 @@ mod tests {
             assert_eq!(params["code_challenge_method"], "S256");
             assert!(!c.url.contains(&c.pkce.verifier));
             assert!(!c.url.contains("private-test-client-secret"));
-            let bad = format!("{}?state=wrong&code=ignored", c.redirect);
+            let port = reqwest::Url::parse(&c.redirect).unwrap().port().unwrap();
+            let other = Challenge::start(provider, &cfg, Some(port)).unwrap();
+            assert_eq!(c.redirect, other.redirect);
+            assert_ne!(c.state, other.state);
+            assert_ne!(c.pkce.challenge, other.pkce.challenge);
+            let bad = format!("{}?state={}&code=ignored", c.redirect, other.state);
             assert_eq!(
                 c.finish(&reqwest::Client::new(), &cfg, &bad)
                     .await
