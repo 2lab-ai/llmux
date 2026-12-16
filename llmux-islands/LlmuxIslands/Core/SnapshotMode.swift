@@ -264,11 +264,11 @@ enum SnapshotMode {
         // Pools (`.prd/28`): lent fixture tiles name their key or pool, and a
         // refused assignment's daemon reason sits under the tiles — as Rust
         // returns it with anonymity on (the account id replaced by its handle).
-        model.poolNotice = "the weekly reset of \"account-1\" is less than an hour away, "
+        model.editNotice = "Pool change not confirmed · The weekly reset of \"account-1\" is less than an hour away, "
             + "so a loan until reset would end at once"
         let poolURL = dir.appendingPathComponent("usage-pool.png")
         try writeHosted(view: IslandUsageView(model: model, viewModel: viewModel), size: tall, to: poolURL)
-        model.poolNotice = nil
+        model.editNotice = nil
         return [url.path, minimizedURL.path, poolURL.path]
     }
 

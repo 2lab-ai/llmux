@@ -29,6 +29,7 @@ struct IslandStatsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
+            AccountEditNotice(model: model)
             if model.canAdministerServer {
                 StatsSegmentedControl(selection: $section)
                 content

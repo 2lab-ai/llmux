@@ -34,10 +34,9 @@ final class IslandUsageModel: ObservableObject {
     @Published private(set) var verificationReceipts: [SharedVerificationReceipt] = []
     /// Live client keys the tile Pool menus offer (`.prd/28`), from Rust.
     @Published var poolKeys: [SharedKeyOption] = []
-    /// The last failed pool assignment's reason (e.g. the daemon's "less
-    /// than an hour" refusal), shown under the tiles until dismissed or the
-    /// next assignment succeeds. Verification receipts keep the history.
-    @Published var poolNotice: String?
+    /// Managers have no Statistics panel. Keep the most recent failure on
+    /// the account surface until it is dismissed or an edit is confirmed.
+    @Published var editNotice: String?
 
     /// Per-provider Σ of `in_flight` over the daemon's accounts, feeding the
     /// closed-island label (`[claude]{n} [codex]{m}`) and the mascot jump speed.
@@ -301,7 +300,7 @@ final class IslandUsageModel: ObservableObject {
         current = nil
         tiles = []
         poolKeys = []
-        poolNotice = nil
+        editNotice = nil
         verificationReceipts = []
         activityReceipts = []
         dashboard = nil
@@ -733,8 +732,13 @@ final class IslandUsageModel: ObservableObject {
         return result.outcome == "succeeded" || result.outcome == "no_change"
     }
 
+    private func showEditResult(_ result: ExecutorAck, title: String, selection: AccountSelection) {
+        guard selection.connection == connectionGeneration else { return }
+        editNotice = result.outcome == "failed" ? title + " · " + result.message : nil
+    }
+
     func remove(_ selected: AccountSelection) async {
-        _ = await performOperation(
+        let result = await performOperation(
             prefix: "remove",
             request: [
                 "kind": "remove_account",
@@ -743,13 +747,14 @@ final class IslandUsageModel: ObservableObject {
             ],
             targetDisplay: selected.label, context: .account(selected)
         )
+        showEditResult(result, title: "Removal not confirmed", selection: selected)
     }
 
     /// Pause/resume one account (context menu). The daemon persists the flag
     /// (`paused_accounts`) and the scheduler skips the account until resumed;
     /// the sepia tile state follows on the next refresh.
     func setPaused(_ selected: AccountSelection, paused: Bool) async {
-        _ = await performOperation(
+        let result = await performOperation(
             prefix: paused ? "pause" : "resume",
             request: [
                 "kind": "pause_account",
@@ -758,12 +763,13 @@ final class IslandUsageModel: ObservableObject {
             ],
             targetDisplay: selected.label, context: .account(selected)
         )
+        showEditResult(result, title: paused ? "Pause not confirmed" : "Resume not confirmed", selection: selected)
     }
 
     /// Lend a subscription to a key, or return it to Global (tile context
     /// menu, `.prd/28`): `POST /llmux/pools/assign` through the shared core.
     /// `pool` is posted verbatim; `untilReset` ends the loan before the next
-    /// weekly reset. A refusal's reason is kept in `poolNotice`.
+    /// weekly reset. Failures are shown above the account list.
     func assignPool(_ selected: AccountSelection, pool: String, untilReset: Bool) async {
         var request: [String: Any] = [
             "kind": "assign_pool",
@@ -772,7 +778,7 @@ final class IslandUsageModel: ObservableObject {
         ]
         if untilReset { request["until"] = "reset" }
         let result = await performOperation(prefix: "pool", request: request, targetDisplay: selected.label, context: .account(selected))
-        poolNotice = result.outcome == "failed" ? result.message : nil
+        showEditResult(result, title: "Pool change not confirmed", selection: selected)
     }
 
     @discardableResult

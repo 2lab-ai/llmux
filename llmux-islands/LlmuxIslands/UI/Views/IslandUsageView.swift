@@ -31,6 +31,7 @@ struct IslandUsageView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
+            AccountEditNotice(model: model)
             content
         }
         .onReceive(clock) { now = $0 }
@@ -163,28 +164,6 @@ struct IslandUsageView: View {
                     }
                 )
                 .padding(.bottom, 4)
-                if let notice = model.poolNotice {
-                    // A refused pool assignment (e.g. "Until next reset" less
-                    // than an hour before the reset): the daemon's reason.
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 10))
-                        Text("Pool not changed: \(notice)")
-                            .font(.system(size: 11))
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
-                        Button {
-                            model.poolNotice = nil
-                        } label: {
-                            Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
-                        }
-                        .buttonStyle(.plain)
-                        .help("Dismiss")
-                    }
-                    .foregroundColor(TerminalColors.amber.opacity(0.9))
-                    .padding(.horizontal, 4)
-                    .padding(.bottom, 4)
-                }
                 if !attention.bottom.isEmpty {
                     NeedsAttentionSection(
                         items: attention.bottom,
@@ -489,6 +468,47 @@ private struct LoginProgressView: View {
         case "grok": "Grok"
         case "gemini": "Gemini"
         default: "Claude"
+        }
+    }
+}
+
+/// The same receipt feedback is visible from both tile entry points. A
+/// refresh only reads the current state; it never replays a rejected edit.
+struct AccountEditNotice: View {
+    @ObservedObject var model: IslandUsageModel
+    @State private var refreshing = false
+
+    var body: some View {
+        if let notice = model.editNotice {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(TerminalColors.amber)
+                    .accessibilityHidden(true)
+                Text(notice)
+                    .foregroundStyle(.white.opacity(0.9))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button(refreshing ? "Refreshing…" : "Refresh") {
+                    refreshing = true
+                    Task {
+                        defer { refreshing = false }
+                        let before = model.canonicalState?.connection.lastSuccessMs
+                        await model.refresh()
+                        if model.connection == .online, model.editNotice == notice,
+                           model.canonicalState?.connection.lastSuccessMs != before {
+                            model.editNotice = nil
+                        }
+                    }
+                }
+                .disabled(refreshing)
+                Button { model.editNotice = nil } label: { Image(systemName: "xmark") }
+                    .accessibilityLabel("Dismiss change notice")
+            }
+            .font(.system(size: 11, weight: .medium))
+            .buttonStyle(.borderless)
+            .tint(TerminalColors.amber)
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 10).fill(TerminalColors.amber.opacity(0.12)))
         }
     }
 }

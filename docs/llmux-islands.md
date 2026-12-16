@@ -222,7 +222,8 @@ The local control handoff requires a local CLI configuration. It shipped on macO
    are authorized to place on that server.
 4. Use the existing tile menu to pause, resume, remove or assign a subscription
    to a user's pool. Removal requires confirmation. An account replaced
-   during confirmation is left intact. Refresh after a conflict. Administrators can adjust a
+   during confirmation is left intact. If a change fails, read the notice above
+   the accounts. Choose **Refresh** to check the latest state without resubmitting. Administrators can adjust a
    user's complete pool order in WebUI.
 
 An ordinary inference key cannot open the panel. A delegated key cannot
