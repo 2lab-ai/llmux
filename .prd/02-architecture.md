@@ -303,6 +303,14 @@ A single accepted fixture proves neither all-model support nor reasoning-budget 
 
 ## Control-plane auth
 
+**Web console amendment, 2026-12-16.** [The console](30-web-console.md) terminates
+the web session and checks each operation before using the server-held control
+credential. Its role file does not affect the data plane. The optional
+`webui-login` helper returns provider authorization links and safe outcomes
+over a private pipe. It posts the credential to the loopback daemon only
+after a fresh authorization check. See [operator setup](../webui/README.md).
+
+
 Control routes (`/llmux/*`, except `/llmux/models`) require the proxy admin key or
 an admin-kind client key even on loopback. Data-plane routes retain keyless local
 access. OpenAI Responses and `/v1/models` accept Bearer or `x-api-key` through the

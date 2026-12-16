@@ -19,3 +19,7 @@ __pycache__/
 
 # Written by the cxx-qt build for the QML language server; machine-specific.
 llmux-islands-linux/.qmlls.ini
+
+# Generated web console assets and isolated build staging
+/webui/ui-dist/
+/webui/.llmux-ui-build-*/

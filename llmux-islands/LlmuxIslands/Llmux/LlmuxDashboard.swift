@@ -85,13 +85,21 @@ struct LlmuxDashboard: Decodable {
 struct LlmuxDashboardWireDocument: Decodable {
     let dashboard: LlmuxDashboard
     let hasEmailAnonymousField: Bool
+    let subscriptionsOnly: Bool
 
     private enum CodingKeys: String, CodingKey {
         case emailAnonymous = "email_anonymous"
+        case accessRole = "access_role"
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        subscriptionsOnly = container.contains(.accessRole)
+        if subscriptionsOnly {
+            guard try container.decode(String.self, forKey: .accessRole) == "account_manager" else {
+                throw LlmuxError.invalidResponse
+            }
+        }
         hasEmailAnonymousField = container.contains(.emailAnonymous)
         dashboard = try LlmuxDashboard(from: decoder)
     }
@@ -103,6 +111,7 @@ struct LlmuxDashboardWireDocument: Decodable {
 struct LlmuxDashboardWireNormalization {
     let dashboardJSON: Data
     let serverOwnsEmailSetting: Bool
+    let subscriptionsOnly: Bool
 }
 
 enum LlmuxDashboardWireNormalizer {
@@ -114,26 +123,36 @@ enum LlmuxDashboardWireNormalizer {
             LlmuxDashboardWireDocument.self,
             from: dashboardJSON
         )
-        guard !wire.hasEmailAnonymousField else {
-            return LlmuxDashboardWireNormalization(
-                dashboardJSON: dashboardJSON,
-                serverOwnsEmailSetting: true
-            )
+        var normalizedJSON = dashboardJSON
+        if !wire.hasEmailAnonymousField {
+            guard var object = try JSONSerialization.jsonObject(with: dashboardJSON) as? [String: Any] else {
+                throw LlmuxError.invalidResponse
+            }
+            object["email_anonymous"] = localEmailAnonymous
+            normalizedJSON = try JSONSerialization.data(withJSONObject: object)
         }
-
-        guard var object = try JSONSerialization.jsonObject(with: dashboardJSON)
-            as? [String: Any]
-        else {
-            throw DecodingError.dataCorrupted(.init(
-                codingPath: [],
-                debugDescription: "dashboard JSON must be a top-level object"
-            ))
-        }
-        object["email_anonymous"] = localEmailAnonymous
         return LlmuxDashboardWireNormalization(
-            dashboardJSON: try JSONSerialization.data(withJSONObject: object),
-            serverOwnsEmailSetting: false
+            dashboardJSON: normalizedJSON,
+            serverOwnsEmailSetting: wire.hasEmailAnonymousField,
+            subscriptionsOnly: wire.subscriptionsOnly
         )
+    }
+}
+
+/// Captured by the context menu before it opens a removal alert. The
+/// handle is the core's display-safe id. The revision is never refreshed
+/// in place, and the connection generation prevents reuse on another host.
+struct AccountSelection: Equatable {
+    let handle: String
+    let label: String
+    let revision: String?
+    let connection: UUID
+
+    func checkedRevision(current: AccountSelection?, delegated: Bool) throws -> String? {
+        guard let current, current.connection == connection,
+              current.handle == handle, current.revision == revision,
+              !delegated || revision != nil else { throw LlmuxError.http(409, "") }
+        return revision
     }
 }
 

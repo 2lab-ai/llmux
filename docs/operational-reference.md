@@ -21,7 +21,8 @@ This is the detailed, operational half of the docs: every command, the daemon/da
 | `accounts resets ACCOUNT` | List the account's upstream rate-limit reset entitlements. Read-only — it can never redeem. |
 | `accounts reset ACCOUNT [--credit-id ID] [--request-id ID] [--yes]` | Redeem exactly ONE rate-limit reset. A TTY confirmation names the account and the reset; a non-TTY requires `--yes`. The request id is minted by the client, printed before the send, and must be REUSED (`--request-id`) to retry an uncertain attempt. |
 | `remove <name> [--yes]` | Remove an account by name. |
-| `key new --name L [--email E] [--admin]` | Issue a downstream client key (multi-tenant). The secret is printed once and never stored. |
+| `key new --name L [--email E] [--account-manager\|--admin]` | Issue a downstream client key (multi-tenant). The secret is printed once and never stored. |
+| `key role <id-or-name> account-manager\|default` | Grant or remove subscription management on a single ordinary key. An administrator can also use **설정 → API 키 권한** in WebUI. |
 | `key list` | List issued client keys (id, name, email, kind, state, prefix). A key whose pre-rotation secret was sent since the daemon started gets a second line with the count and how long ago the last one came. |
 | `key suspend\|resume\|remove\|rotate <id\|name>` | Suspend/resume/revoke/rotate a key. Takes effect on the very next request — no restart. `remove` is a soft-revoke: usage history keeps its name/email. `rotate` issues a new secret under the same attribution id; for 7 days the old secret is still metered to the key when a client on the daemon's own machine sends it to `/v1/messages`, and refused everywhere else (see [Multi-tenant client keys](#multi-tenant-client-keys)). |
 | `key pools <id\|name> [POOL…]` | Set the key's extra pools, walked after its own pool and before `shared`; no pools clears the key's order so it follows the default order (see [Subscription pools](#subscription-pools)). |
@@ -309,8 +310,8 @@ Claude grants are gated upstream on the client **surface and version**: the endp
 - **Personal or team.** Each plan also says whether the account is a personal subscription or a seat in a team. A Claude account's answer comes from `organization.organization_type` of the same profile read — `claude_max` / `claude_pro` are personal, `claude_team` / `claude_enterprise` are team (the mapping Claude Code itself uses); a Codex account's from its plan word — `team`, `business`, `enterprise`, `edu` are team, `free`, `go`, `plus`, `pro`, `promax` personal. This matters because the label alone cannot tell them apart: a Claude Team seat can carry the `default_claude_max_5x` tier and so reads `max5`, like a personal Max x5. The label keeps that capacity meaning (consumers weigh it); a Claude tier that names no plan now falls back to the organization's plan word (`team`, `enterprise`, `pro`, `max`) instead of no label. `GET /llmux/status` adds `account_type` (`personal` / `team`, null when not known) and the Claude values behind it — `organization_type`, `plan_name` (Anthropic's own name for the plan, e.g. `Ultra` for Max x20) and `seat_tier`. Where it shows:
   - `llmux status`: `max5 team · 7d 66% left`, `max20 personal · 7d 66% left`; a plan word that already says team is not repeated (`team`).
   - TUI accounts table (dashboard and accounts tab): a `plan` column (`max20`, `max5`, `pro`, `team`, `promax`, …; `?` = not read yet, `-` = a provider without plans — Grok, Gemini, OpenRouter, API keys) and a `type` column right after `account`. `type` names team seats only — `team` in the accent color — and stays blank for a personal subscription, the default; with no team seat in the pool there is no `type` column at all. `plan` appears only when the daemon reports a plan for some account. When the row does not fit, `status` shrinks first (20 → 8), then `type` drops, then `plan`, then the [`pool`](#subscription-pools) column, and only then does the `account` column clip; the `z` fold block leaves `plan` and `type` out and keeps `pool`.
-  - TUI detail pane first line: ` <name> · <kind> · max5 team` for a team seat, ` <name> · <kind> · max20` for a personal one; the account modal's `plan` row adds the upstream values (`max5 team · org claude_team · tier default_claude_max_5x · seat … · named "…"`). `llmux status` and the web page still say `personal` explicitly.
-  - Web dashboard 계정 page: `plan` and `type` columns (`Team` / `Personal` badges; hover the plan for the upstream values) — see [web dashboard](web-dashboard.md).
+  - TUI detail pane first line: ` <name> · <kind> · max5 team` for a team seat, ` <name> · <kind> · max20` for a personal one; the account modal's `plan` row adds the upstream values (`max5 team · org claude_team · tier default_claude_max_5x · seat … · named "…"`). `llmux status` and the web console both identify personal seats explicitly.
+  - [Web console](web-dashboard.md) administrators see the plan and type (팀 or 개인) below the account name in 구독 when known. Hover that line for upstream values.
   - The same email address cannot yet hold a personal login and a team login side by side: Claude accounts dedupe by `account_uuid`, which the two logins share, so the second login replaces the first (the row then shows the new plan and type).
 - **Reset inventory.** The accounts table gains an `rst` column and the detail pane a `reset` line: `3` resets owned, `3*` owned but upstream currently reports none applicable, `?` not observed yet, `n/e` a Claude account the server declared ineligible on this surface (the detail pane names the reason), `—` a provider with no resets at all. Unknown is never rendered as `0`. The detail line also carries the **expiry** of the soonest live credit/grant — absolute local time plus countdown — and, for Claude, when the weekly window resets. `llmux accounts resets ACCOUNT` prints the same inventory with per-credit detail: every credit's `expires` line shows the local time, the countdown and the raw upstream timestamp (Codex credits and Claude grants alike; a Claude grant also says which windows it clears and how many uses remain).
 - **Redeem one reset.** `R` in the accounts overlay opens a confirmation on the first row whose provider has resets — in a roster that lists Claude accounts before Codex that is a Claude row, so read the account name in the prompt and move with `↑↓`/`j k` before pressing `1` or `y`; a held (unresolved) redemption pins the gate to its own account. The confirmation is a card above the footer that names the account, its reset inventory and the single reset it spends for as long as it is open (the status line repeats it for five seconds), followed by two numbered choices: `1) Redeem one reset` and `2) Cancel`, with the keys each takes (`r` still removes an account — the redemption is deliberately the shifted key). `1` or `y` redeems; any other key — `2`, `n`, `Esc`, and `Enter`, because the mark rests on Cancel — closes the dialog. A held redemption is named on the card with its request id, and `1`/`y` retries that id. `llmux accounts reset ACCOUNT` is the shell equivalent and refuses on a non-TTY without `--yes`. A new redemption requires a fresh entitlement read showing a redeemable credit; unknown or zero inventory refuses before any redemption is attempted. Codex redeems through WHAM's `consume`; Claude posts `{program, grant_id, request_id}` to the account organization's `reset_rate_limits` route (the organization id is read from the profile endpoint first — a failure there spends nothing). A Claude grant is redeemable only while the server reports it `usable_now` (the projected credit status `available`); `blocked` means a grant that only applies once a limit is hit.
@@ -519,11 +520,11 @@ The table below compares earlier stable releases through v0.2.27 with preview.
 | Compact account list (`V` on the accounts tab; automatic on a dashboard whose table would show fewer than 5 rows) ([Dashboard layout](#dashboard-layout-main)) | no | no | yes | yes |
 | Explicit Haiku 4.5 ids served by Haiku 5.5 on Claude Code / Agent SDK–shaped requests with default sampling and the bare `quota` probe (bare, custom-system or non-default-sampling requests still reach Haiku 4.5; row retired), Claude Code system block on the bare `quota` probe ([models](models.md#alias-semantics)) | no | yes | yes | yes |
 | Subscription plan per account: `plan` / `rate_limit_tier` / `plan_type` in `/llmux/status`, `llmux status` lines (`max20 · 7d 66% left`), TUI detail pane ([Usage controls](#usage-controls-refresh--resets)) | no | yes | yes | yes |
-| Personal vs team per account: `account_type` / `organization_type` / `plan_name` / `seat_tier` in `/llmux/status`, `max5 team` in `llmux status`, TUI `plan` + `type` columns, detail line and modal row, web 계정 `plan` + `type` columns ([Usage controls](#usage-controls-refresh--resets)) | no | no | yes | yes |
+| Personal vs team per account: `account_type` / `organization_type` / `plan_name` / `seat_tier` in `/llmux/status`, `max5 team` in `llmux status`, TUI `plan` + `type` columns, detail line and modal row, web plan and seat labels ([Usage controls](#usage-controls-refresh--resets)) | no | no | yes | yes |
 | `llmux run --agy` / `llmux env --agy` and the Gemini API ingress (`/v1beta/models/…`), `agy.default_model`, Google-origin activity tint ([Running the Antigravity CLI](#running-the-antigravity-cli-through-llmux)) | no | no | yes | yes |
 | Save mode: hold accounts whose weekly reset is after a cutoff (`POST /llmux/save-mode`, `scheduler.save_until`, `save_mode` in `/llmux/status`) ([schedulers](schedulers.md#save-mode)) | no | no | yes | yes |
 | A `retry-after` 429 park lifts when the quota comes back (weekly reading falls 10+ points, or a reset is redeemed through llmux) ([Scheduling model](#scheduling-model)) | no | no | no | yes |
-| A rotated key's old secret stays metered to the key for 7 days when a client on the daemon's machine sends it to `/v1/messages`, and gets a "rotated" 401 everywhere else; `retired_secret` on key rows, `이전 키 사용 중` on the web 사용자 tab ([Multi-tenant client keys](#multi-tenant-client-keys)) | no | no | no | yes |
+| A rotated key's old secret stays metered to the key for 7 days when a client on the daemon's machine sends it to `/v1/messages`, and gets a "rotated" 401 everywhere else; `retired_secret` on key rows, `이전 키 사용 중` on the web 사용자별 tab ([Multi-tenant client keys](#multi-tenant-client-keys)) | no | no | no | yes |
 | Subscription pools: a subscription lent to one key or a named pool, each key's pool order, `llmux pool …` / `llmux key pools`, `/llmux/pools*`, `pool` / `pool_label` / `pool_until` / `current_by_lane` in `/llmux/status` and `/llmux/dashboard`, the TUI `pool` column and the switcher's `d` pool picker, `GET /llmux/keys`, `activity.jsonl` and raw-io ([Subscription pools](#subscription-pools)) | no | no | no | yes |
 | A key holder's own view: `GET /llmux/me` for any live client key, `llmux me` ([Your own pools](#your-own-pools-llmux-me)) | no | no | no | yes |
 
@@ -648,18 +649,25 @@ usage is recorded per tenant (name + email) instead of one anonymous pool.
   `{ "remote": { "host": "<server>", "api_key": "lmk-…" } }` — `llmux run`
   then works unchanged and every request is attributed to that key.
 - Authorization is two-axis: the key decides the *tenant* (attribution), its
-  kind decides the *scope*. `default` keys reach the data plane
+  role decides the *scope*. Plain `default` keys reach the data plane
   (`/v1/*`, `/models`) and one read of their own, `GET /llmux/me` — the pools
   the key walks ([Your own pools](#your-own-pools-llmux-me)); `admin` keys (and
   the config's own `proxy.api_key`) also unlock the rest of the `/llmux/*`
   control plane — key management, account mutation, dashboard/status
   reads. Loopback is NOT a privilege: control
-  calls need an admin credential even from localhost (the local CLI presents
+  calls need an appropriate credential even from localhost (the local CLI presents
   `proxy.api_key` automatically). Keyless requests are loopback-only and are
   metered as the `local` tenant; keyless remote is refused. Every `/llmux/*`
   answer except `/llmux/models` — refusals included — carries
   `Cache-Control: no-store` and `Vary: x-api-key, authorization`, so a cache
   in front of the daemon never replays one credential's answer to another.
+- With `llmux key new --name laptop --account-manager` or
+  `llmux key role laptop account-manager`, the key also gets a scoped
+  dashboard, provider sign-in, pause/resume, removal, subscription assignment
+  and key pool order. `llmux key role laptop default` removes this grant. The
+  secret, attribution and model routing stay intact. Full administrator
+  credentials cannot be granted or edited through this role selector.
+  See [remote subscriptions](llmux-islands.md#remote-daemon).
 - `suspend`/`remove`/`rotate` bite on the next request without a restart
   (the daemon keeps a live key registry; disk and memory update together).
 - After `rotate`, a client on the daemon's own machine that still sends the
@@ -894,9 +902,17 @@ What each credential sees:
 - **Names the key holder does see:** its own key name and the names of the pools in its order, both chosen by the operator — name pools with that in mind.
 - **An admin key or `proxy.api_key`:** the same view with account names as labels. `proxy.api_key` walks the default order, then `shared`.
 - **No key, or a key the daemon does not know, from the daemon's own machine:** `403` — there is no key to describe. A revoked, suspended or rotated-out key gets `401`.
-- Everything else under `/llmux/` still needs an admin credential. A default key gets `403` on `/llmux/status`, `/llmux/keys`, `POST /llmux/me` and any `/llmux/me/…` path; an admin gets `405` for that `POST` and `404` under `/llmux/me/`.
+- Beyond the self view, model catalog and explicitly delegated subscription operations, `/llmux/` requires an administrator. A default key gets `403` on `/llmux/status`, `/llmux/keys`, `POST /llmux/me` and any `/llmux/me/…` path; an admin gets `405` for that `POST` and `404` under `/llmux/me/`.
 
 ## Daemon and dashboard
+
+The [web console](web-dashboard.md) is a separate Node service installed
+[from source](../webui/README.md) alongside the daemon. It is not started by
+`llmux dashboard`. Members see the team task list. Account managers can also
+connect and assign subscriptions. Administrators can inspect requests, usage
+and logs, change the [Config settings](#config-tab-the-config-editor) and
+manage web grants. A web role never issues a client key. After a proxy port
+change, restart the daemon separately and update the service's `LLMUX_URL`.
 
 Only one process can own port 3456 — normally the background daemon created by `llmux run`. To inspect it:
 
@@ -904,7 +920,7 @@ Only one process can own port 3456 — normally the background daemon created by
 - `llmux server`, when a llmux daemon already owns the port, prints `daemon already running (pid N) — attaching…` and enters attach mode instead of failing with `Address already in use`.
 - A foreign process on the port remains a clean error and is never overwritten.
 
-Both attach paths read `GET /llmux/dashboard`, a control-plane route that needs an admin credential: the local CLI presents `proxy.api_key` automatically, and a remote client needs an admin-scope issued key or the daemon's `proxy.api_key`. Attach mode's mutations (manual account switch, usage refresh, scheduler mode, config-tab edits) go through the same `/llmux/*` control plane with that credential; attach mode never binds the port or starts a daemon.
+Both full attach paths read `GET /llmux/dashboard`. Full dashboard data needs an admin credential. The account manager projection has only subscriptions and pool targets. For full access, the local CLI presents `proxy.api_key` automatically, and a remote client needs an admin-scope issued key or the daemon's `proxy.api_key`. Attach mode's mutations (manual account switch, usage refresh, scheduler mode, config-tab edits) go through the same `/llmux/*` control plane with that credential; attach mode never binds the port or starts a daemon.
 
 ## Demo, recording, and privacy modes
 
@@ -1429,7 +1445,7 @@ Where it shows:
 - **Dashboard header**: `[WARN] LOGIN EXPIRING ×N in 1d12h <soonest account>` (below any failure condition).
 - **Accounts table**: a ready account inside the window reads `ready · login 2d` in yellow; the active one `active · login 2d`. The row shows one unit, rounded down (`4d`, `7h`, `12m`, then `now`), so it fits the status column; the modal and `llmux status` give the exact time.
 - **Account modal**: a `login` row in the token section, `ends 2d4h (11-18 14:50)`, or `end unknown until the next token refresh`.
-- **Web dashboard (계정)**: the state pill of an account inside the window reads `Ready · login ends in 2d 4h · sign in again` (or `Serving · …`, `login ended`) in yellow; a benched account keeps its cause label.
+- **Web console (구독)** — administrators can open the account details to check login expiry and authentication history. Use 다시 로그인 to renew access.
 - **Documents**: `/llmux/status` and `/llmux/dashboard` add a nullable `login_expires_at_ms` per account.
 
 The end is unknown for an account until its first refresh on this version (refreshes run every few hours). Like Claude Code, llmux keeps the earliest end it has been told for a login (a slow response computes a slightly later one); a new login replaces it. A benched account shows its auth failure instead (see below).

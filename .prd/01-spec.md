@@ -45,6 +45,13 @@ only a foreground process.
 
 ## Non-goals (v0.1)
 
+**Browser amendment, 2026-12-16.** The browser exclusion below describes v0.1.
+The separate [session viewer](26-web-session-dashboard.md) and
+[role-based console](30-web-console.md) run from source beside the daemon.
+They use a web-only roster for access and the existing client keys for routing.
+The daemon remains the authority for subscription and scheduler writes.
+
+
 - No hosted subscription brokerage. One human’s own accounts, with local or remote clients
   and issued client keys; see [remote CLI](13-remote-cli.md).
 - No analytics database or browser dashboard. The dashboard is terminal-native ratatui.

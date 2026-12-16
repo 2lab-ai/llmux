@@ -208,6 +208,11 @@ fn account_tile(
     };
     AccountTile {
         id: exposed_id,
+        revision: account.revision.clone().filter(|s| {
+            s.len() == 43
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        }),
         display_name: display_account(&account.name, document.email_anonymous),
         provider,
         plan_label: account

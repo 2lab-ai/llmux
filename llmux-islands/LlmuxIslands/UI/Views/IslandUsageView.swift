@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 /// The `.usage` content of the floating island: the lifted agent-island tile
 /// grid fed from llmux, plus add (Claude / Codex subscription, API key) and
@@ -20,7 +21,7 @@ struct IslandUsageView: View {
         ]
     }
 
-    private var effectiveAdding: Bool { adding || snapshotAdding }
+    private var effectiveAdding: Bool { (adding || snapshotAdding) && model.canManageSubscriptions }
 
     private var loginInProgress: Bool {
         guard let phase = model.login?.phase else { return false }
@@ -30,22 +31,28 @@ struct IslandUsageView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
+            AccountEditNotice(model: model)
             content
         }
         .onReceive(clock) { now = $0 }
+        .onChange(of: model.canManageSubscriptions) { _, allowed in
+            if !allowed { adding = false }
+        }
     }
 
     private var header: some View {
         HStack(spacing: 8) {
-            Text(model.tiles.isEmpty ? "Get started" : "Your AI workspace")
+            Text(model.subscriptionsOnly ? "Subscriptions" : model.tiles.isEmpty ? "Get started" : "Your AI workspace")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(.white)
             connectionBadge
             Spacer()
-            Button(effectiveAdding ? "Done" : "Connect account") { adding.toggle() }
-                .font(.system(size: 11, weight: .medium))
-                .disabled(loginInProgress)
-                .help("Connect an existing Claude, ChatGPT, Grok, Gemini or API account")
+            if model.canManageSubscriptions {
+                Button(effectiveAdding ? "Done" : "Connect account") { adding.toggle() }
+                    .font(.system(size: 11, weight: .medium))
+                    .disabled(loginInProgress)
+                    .help("Connect an existing subscription")
+            }
             iconButton("arrow.clockwise") { Task { await model.refresh() } }
                 .accessibilityLabel("Refresh accounts")
         }
@@ -78,7 +85,7 @@ struct IslandUsageView: View {
             VStack(spacing: 14) {
                 ProgressView().controlSize(.small)
                 Text("Getting your workspace ready").font(.system(size: 17, weight: .semibold))
-                Text("Connecting to llmux. A local daemon starts automatically.")
+                Text(model.remoteConnection ? "Checking access with your API key…" : "Connecting to llmux. A local daemon starts automatically.")
                     .font(.system(size: 12)).foregroundStyle(.white.opacity(0.6))
             }.frame(maxWidth: .infinity).padding(.vertical, 38)
         } else if case .offline(let reason) = model.connection {
@@ -88,15 +95,25 @@ struct IslandUsageView: View {
                 HStack {
                     Button("Retry") { Task { await model.retryConnection() } }.buttonStyle(.borderedProminent)
                     Button("Connection settings") { viewModel.showConnectionSettings() }
-                    Button("Copy update command") {
-                        guard !SnapshotMode.isActive else { return }
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(IslandsRecovery.command(
-                            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
-                            llmuxInstalled: InstalledTools.find("llmux") != nil), forType: .string)
+                    if !model.remoteConnection {
+                        Button("Copy update command") {
+                            guard !SnapshotMode.isActive else { return }
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(IslandsRecovery.command(
+                                appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
+                                llmuxInstalled: InstalledTools.find("llmux") != nil), forType: .string)
+                        }
                     }
                 }.font(.system(size: 11))
             }.padding(.bottom, 20)
+        } else if model.tiles.isEmpty && model.subscriptionsOnly {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("No subscriptions yet").font(.system(size: 18, weight: .semibold))
+                Text("Sign in on this Mac to add a subscription to the connected server. Choose a pool from its account menu.")
+                    .font(.system(size: 12)).foregroundStyle(.white.opacity(0.7))
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Connect a subscription") { adding = true }.buttonStyle(.borderedProminent)
+            }.padding(14)
         } else if model.tiles.isEmpty {
             VStack(alignment: .leading, spacing: 18) {
                 Text("One place for your AI accounts.").font(.system(size: 22, weight: .semibold))
@@ -118,9 +135,15 @@ struct IslandUsageView: View {
             // `_` stay under the tiles; dismissed rows are gone (AttentionTriage).
             let attention = model.attentionTriage.split(model.attention)
             ScrollView(.vertical, showsIndicators: false) {
-                StartCodingView(isOnline: model.connection == .online, fixtureProject: snapshotProject,
-                                onChooseProject: viewModel.pin)
-                    .padding(.bottom, 12)
+                if !model.subscriptionsOnly {
+                    StartCodingView(isOnline: model.connection == .online, fixtureProject: snapshotProject,
+                                    onChooseProject: viewModel.pin)
+                        .padding(.bottom, 12)
+                } else {
+                    Label("Account Manager · Changes apply to the connected server", systemImage: "person.badge.key")
+                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.65))
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 8)
+                }
                 if !attention.top.isEmpty {
                     NeedsAttentionSection(
                         items: attention.top,
@@ -133,36 +156,14 @@ struct IslandUsageView: View {
                     tiles: model.tiles,
                     columns: columns,
                     now: now,
-                    onRemove: { name in Task { await model.remove(name) } },
-                    onSetPaused: { name, paused in Task { await model.setPaused(name, paused: paused) } },
+                    onRemove: { selected in Task { await model.remove(selected) } },
+                    onSetPaused: { selected, paused in Task { await model.setPaused(selected, paused: paused) } },
                     poolKeys: model.poolKeys,
-                    onAssignPool: { name, pool, untilReset in
-                        Task { await model.assignPool(name, pool: pool, untilReset: untilReset) }
+                    onAssignPool: { selected, pool, untilReset in
+                        Task { await model.assignPool(selected, pool: pool, untilReset: untilReset) }
                     }
                 )
                 .padding(.bottom, 4)
-                if let notice = model.poolNotice {
-                    // A refused pool assignment (e.g. "Until next reset" less
-                    // than an hour before the reset): the daemon's reason.
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 10))
-                        Text("Pool not changed: \(notice)")
-                            .font(.system(size: 11))
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
-                        Button {
-                            model.poolNotice = nil
-                        } label: {
-                            Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
-                        }
-                        .buttonStyle(.plain)
-                        .help("Dismiss")
-                    }
-                    .foregroundColor(TerminalColors.amber.opacity(0.9))
-                    .padding(.horizontal, 4)
-                    .padding(.bottom, 4)
-                }
                 if !attention.bottom.isEmpty {
                     NeedsAttentionSection(
                         items: attention.bottom,
@@ -302,11 +303,17 @@ private struct AddAccountInline: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Picker("", selection: $kind) {
-                ForEach(Kind.allCases) { Text($0.rawValue).tag($0) }
+                ForEach(Kind.allCases.filter { $0 != .apiKey || model.canAdministerServer }) {
+                    Text($0.rawValue).tag($0)
+                }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
 
+            if model.subscriptionsOnly {
+                Text("The subscription will be stored on the connected llmux server.")
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.7))
+            }
             switch kind {
             case .claude, .codex, .grok, .gemini:
                 Text(loginBlurb)
@@ -318,6 +325,8 @@ private struct AddAccountInline: View {
                     onDone()
                     await model.startLogin(provider: provider)
                 }
+            case .apiKey where !model.canAdministerServer:
+                EmptyView()
             case .apiKey:
                 field("Name (optional)", text: $name, secure: false)
                 field("Anthropic API key", text: $apiKey, secure: true)
@@ -459,6 +468,47 @@ private struct LoginProgressView: View {
         case "grok": "Grok"
         case "gemini": "Gemini"
         default: "Claude"
+        }
+    }
+}
+
+/// The same receipt feedback is visible from both tile entry points. A
+/// refresh only reads the current state; it never replays a rejected edit.
+struct AccountEditNotice: View {
+    @ObservedObject var model: IslandUsageModel
+    @State private var refreshing = false
+
+    var body: some View {
+        if let notice = model.editNotice {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(TerminalColors.amber)
+                    .accessibilityHidden(true)
+                Text(notice)
+                    .foregroundStyle(.white.opacity(0.9))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button(refreshing ? "Refreshing…" : "Refresh") {
+                    refreshing = true
+                    Task {
+                        defer { refreshing = false }
+                        let before = model.canonicalState?.connection.lastSuccessMs
+                        await model.refresh()
+                        if model.connection == .online, model.editNotice == notice,
+                           model.canonicalState?.connection.lastSuccessMs != before {
+                            model.editNotice = nil
+                        }
+                    }
+                }
+                .disabled(refreshing)
+                Button { model.editNotice = nil } label: { Image(systemName: "xmark") }
+                    .accessibilityLabel("Dismiss change notice")
+            }
+            .font(.system(size: 11, weight: .medium))
+            .buttonStyle(.borderless)
+            .tint(TerminalColors.amber)
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 10).fill(TerminalColors.amber.opacity(0.12)))
         }
     }
 }

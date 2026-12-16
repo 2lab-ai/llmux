@@ -20,6 +20,12 @@ final class IslandUsageModel: ObservableObject {
     @Published var connection: Connection = .connecting
     @Published var lastError: String?
     @Published var login: LoginFlow?
+    @Published private(set) var subscriptionsOnly = false
+    var remoteConnection: Bool {
+        canonicalState?.connection.remote ?? ((try? client.isRemoteConnectionEndpoint()) == true)
+    }
+    var canManageSubscriptions: Bool { !remoteConnection || (connection == .online && lastAcceptedDashboardJSON != nil) }
+    var canAdministerServer: Bool { canManageSubscriptions && !subscriptionsOnly }
     /// Exact versioned state emitted by the Rust semantic core. SwiftUI reads
     /// projections of this value; it is retained for receipt rendering and
     /// contract diagnostics, never persisted.
@@ -28,10 +34,9 @@ final class IslandUsageModel: ObservableObject {
     @Published private(set) var verificationReceipts: [SharedVerificationReceipt] = []
     /// Live client keys the tile Pool menus offer (`.prd/28`), from Rust.
     @Published var poolKeys: [SharedKeyOption] = []
-    /// The last failed pool assignment's reason (e.g. the daemon's "less
-    /// than an hour" refusal), shown under the tiles until dismissed or the
-    /// next assignment succeeds. Verification receipts keep the history.
-    @Published var poolNotice: String?
+    /// Managers have no Statistics panel. Keep the most recent failure on
+    /// the account surface until it is dismissed or an edit is confirmed.
+    @Published var editNotice: String?
 
     /// Per-provider Σ of `in_flight` over the daemon's accounts, feeding the
     /// closed-island label (`[claude]{n} [codex]{m}`) and the mascot jump speed.
@@ -104,12 +109,19 @@ final class IslandUsageModel: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
     private var loginPollTask: Task<Void, Never>?
+    private var browserTask: Task<Void, Never>?
+    private var pendingListener: RemoteCallbackReceiver?
+    // Transient only. Bind cleanup to the old client after a connection
+    // change without ever storing the provider URL or the daemon handle.
+    private var activeAttempt: (id: UUID, client: LlmuxClient)?
+    private var applyingConnection = false
     private var sharedCore: SharedUiCoreRuntime?
     private var sharedCoreConfigurationKey: String?
     /// Raw daemon documents are retained only in memory and only after Rust
     /// accepted their request id. The old-status adapter uses this as a base so
     /// analytics absent from `/status` remain last-good rather than vanishing.
     private var lastAcceptedDashboardJSON: Data?
+    private var connectionGeneration = UUID()
     private var lastDashboardReceivedAtMs: UInt64 = 0
     /// `false` means a status-only daemon omitted `email_anonymous`; its
     /// canonical Rust state carries the injected local preference, but no
@@ -220,8 +232,11 @@ final class IslandUsageModel: ObservableObject {
         current = state.usage.currentByGroup["claude"] ?? state.usage.currentByGroup.values.first
         poolKeys = state.usage.keys
         tiles = state.usage.accounts.enumerated().map { index, account in
-            let tile = account.usageTile
-            return DemoMode.isActive ? Self.demoMasked(tile, index: index, preservingActionID: true) : tile
+            var tile = account.usageTile
+            if DemoMode.isActive { tile = Self.demoMasked(tile, index: index, preservingActionID: true) }
+            tile.revision = account.revision
+            tile.connection = connectionGeneration
+            return tile
         }
         claudeInFlight = DemoMode.forcedInFlight?.claude ?? Int(state.usage.providerInFlight["claude"] ?? 0)
         codexInFlight = DemoMode.forcedInFlight?.codex ?? Int(state.usage.providerInFlight["codex"] ?? 0)
@@ -255,6 +270,55 @@ final class IslandUsageModel: ObservableObject {
         apply(state)
     }
 
+    /// Never keep an old endpoint's account rows, private receipts or active
+    /// browser return across an identity change, even at the same host.
+    private func clearConnectionState() {
+        if let pending = activeAttempt {
+            activeAttempt = nil
+            Task { await pending.client.abandonLogin(attemptID: pending.id) }
+        }
+        loginPollTask?.cancel()
+        browserTask?.cancel()
+        pendingListener?.close()
+        pendingListener = nil
+        retryTask?.cancel()
+        loginPollTask = nil
+        browserTask = nil
+        retryTask = nil
+        sharedCore = nil
+        sharedCoreConfigurationKey = nil
+        lastAcceptedDashboardJSON = nil
+        connectionGeneration = UUID()
+        lastDashboardReceivedAtMs = 0
+        serverOwnsEmailSetting = nil
+        serverEmailAnonymous = nil
+        canonicalState = nil
+        connection = .connecting
+        subscriptionsOnly = false
+        lastError = nil
+        login = nil
+        current = nil
+        tiles = []
+        poolKeys = []
+        editNotice = nil
+        verificationReceipts = []
+        activityReceipts = []
+        dashboard = nil
+        totals = nil
+        modelUsage = []
+        clientUsage = []
+        windowed = []
+        activity = nil
+        attention = []
+        glance = .none
+        healthWarningCount = 0
+        degradedStreak = 0
+        claudeInFlight = 0
+        codexInFlight = 0
+        grokInFlight = 0
+        geminiInFlight = 0
+    }
+
     private func semanticRuntime(for client: LlmuxClient) throws -> SharedUiCoreRuntime {
         // A cleared remote credential is still a valid saved configuration.
         // The semantic state must exist so it can report unauthenticated; the
@@ -267,6 +331,7 @@ final class IslandUsageModel: ObservableObject {
             .map(String.init) ?? "auto"
         let key = "\(endpoint)|\(remote)|\(apiKeyConfigured)"
         if sharedCoreConfigurationKey != key || sharedCore == nil {
+            if sharedCore != nil { clearConnectionState() }
             sharedCore = try SharedUiCoreRuntime(configuration: .init(
                 endpointDisplay: endpoint,
                 remote: remote,
@@ -278,10 +343,6 @@ final class IslandUsageModel: ObservableObject {
                 presentation: "regular"
             ))
             sharedCoreConfigurationKey = key
-            lastAcceptedDashboardJSON = nil
-            lastDashboardReceivedAtMs = 0
-            serverOwnsEmailSetting = nil
-            serverEmailAnonymous = nil
         }
         guard let sharedCore else { throw SharedUiCoreError.creationFailed }
         return sharedCore
@@ -353,7 +414,7 @@ final class IslandUsageModel: ObservableObject {
             bytes = try await client.dashboardData()
         } catch {
             if let llmuxError = error as? LlmuxError,
-               llmuxError.isUnsupportedDashboardEndpoint {
+               llmuxError.isUnsupportedDashboardEndpoint, !subscriptionsOnly {
                 await executeLegacyStatusRequest(requestID, runtime: runtime, client: client)
             } else {
                 await failDashboardRequest(requestID, error: error, runtime: runtime, client: client)
@@ -379,6 +440,12 @@ final class IslandUsageModel: ObservableObject {
             guard sharedCore === runtime,
                   completed.state.connection.lastSuccessMs == receivedAtMs
             else { return }
+            if lastAcceptedDashboardJSON != nil && subscriptionsOnly != normalized.subscriptionsOnly {
+                clearConnectionState()
+                Task { await self.startSemanticSession() }
+                return
+            }
+            subscriptionsOnly = normalized.subscriptionsOnly
             lastAcceptedDashboardJSON = normalized.dashboardJSON
             serverOwnsEmailSetting = normalized.serverOwnsEmailSetting
             apply(completed.state)
@@ -444,7 +511,13 @@ final class IslandUsageModel: ObservableObject {
                 "error": Self.safeErrorMessage(error),
                 "failed_at_ms": Self.nowMs(),
             ])
-            guard sharedCore === runtime else { return }
+            guard sharedCore === runtime, failed.state.revision != canonicalState?.revision else { return }
+            if let http = error as? LlmuxError, http.deniesAccess, (try? client.isRemoteEndpoint()) == true {
+                clearConnectionState()
+                connection = .offline(http.localizedDescription)
+                updateGlance(records: [], offline: true)
+                return
+            }
             apply(failed.state)
             updateGlance(records: [], offline: true)
             await executeCoreEffects(failed.effects, runtime: runtime, client: client)
@@ -563,6 +636,7 @@ final class IslandUsageModel: ObservableObject {
     /// every other client/TUI follows). Old daemon or never connected: flip
     /// the local key only, exactly as before the setting became server-owned.
     func toggleEmailAnonymous() async {
+        guard canAdministerServer else { return }
         let current = serverEmailAnonymous ?? AppSettings.emailAnonymousEnabled
         let enabled = !current
         let id = Self.operationID(prefix: "settings")
@@ -625,6 +699,7 @@ final class IslandUsageModel: ObservableObject {
     private enum ExecutorContext {
         case none
         case addAPIKey(String)
+        case account(AccountSelection)
         case connection(
             host: String,
             port: Int,
@@ -642,6 +717,7 @@ final class IslandUsageModel: ObservableObject {
 
     @discardableResult
     func addApiKey(name: String, key: String) async -> Bool {
+        guard canAdministerServer else { return false }
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let result = await performOperation(
             prefix: "add",
@@ -656,49 +732,53 @@ final class IslandUsageModel: ObservableObject {
         return result.outcome == "succeeded" || result.outcome == "no_change"
     }
 
-    func remove(_ accountHandle: String) async {
-        let display = tiles.first { $0.accountId == accountHandle }?.label
-        _ = await performOperation(
+    private func showEditResult(_ result: ExecutorAck, title: String, selection: AccountSelection) {
+        guard selection.connection == connectionGeneration else { return }
+        editNotice = result.outcome == "failed" ? title + " · " + result.message : nil
+    }
+
+    func remove(_ selected: AccountSelection) async {
+        let result = await performOperation(
             prefix: "remove",
             request: [
                 "kind": "remove_account",
-                "account_id": accountHandle,
+                "account_id": selected.handle,
                 "confirmed": true,
             ],
-            targetDisplay: display
+            targetDisplay: selected.label, context: .account(selected)
         )
+        showEditResult(result, title: "Removal not confirmed", selection: selected)
     }
 
     /// Pause/resume one account (context menu). The daemon persists the flag
     /// (`paused_accounts`) and the scheduler skips the account until resumed;
     /// the sepia tile state follows on the next refresh.
-    func setPaused(_ accountHandle: String, paused: Bool) async {
-        let display = tiles.first { $0.accountId == accountHandle }?.label
-        _ = await performOperation(
+    func setPaused(_ selected: AccountSelection, paused: Bool) async {
+        let result = await performOperation(
             prefix: paused ? "pause" : "resume",
             request: [
                 "kind": "pause_account",
-                "account_id": accountHandle,
+                "account_id": selected.handle,
                 "paused": paused,
             ],
-            targetDisplay: display
+            targetDisplay: selected.label, context: .account(selected)
         )
+        showEditResult(result, title: paused ? "Pause not confirmed" : "Resume not confirmed", selection: selected)
     }
 
     /// Lend a subscription to a key, or return it to Global (tile context
     /// menu, `.prd/28`): `POST /llmux/pools/assign` through the shared core.
     /// `pool` is posted verbatim; `untilReset` ends the loan before the next
-    /// weekly reset. A refusal's reason is kept in `poolNotice`.
-    func assignPool(_ accountHandle: String, pool: String, untilReset: Bool) async {
-        let display = tiles.first { $0.accountId == accountHandle }?.label
+    /// weekly reset. Failures are shown above the account list.
+    func assignPool(_ selected: AccountSelection, pool: String, untilReset: Bool) async {
         var request: [String: Any] = [
             "kind": "assign_pool",
-            "account_id": accountHandle,
+            "account_id": selected.handle,
             "pool": pool,
         ]
         if untilReset { request["until"] = "reset" }
-        let result = await performOperation(prefix: "pool", request: request, targetDisplay: display)
-        poolNotice = result.outcome == "failed" ? result.message : nil
+        let result = await performOperation(prefix: "pool", request: request, targetDisplay: selected.label, context: .account(selected))
+        showEditResult(result, title: "Pool change not confirmed", selection: selected)
     }
 
     @discardableResult
@@ -763,6 +843,9 @@ final class IslandUsageModel: ObservableObject {
         port: Int,
         apiKeyIntent: ConnectionApiKeyIntent
     ) async -> Bool {
+        guard !applyingConnection else { return false }
+        applyingConnection = true
+        defer { applyingConnection = false }
         do {
             let plan = try ConnectionPersistencePlan.build(
                 host: rawHost,
@@ -882,6 +965,11 @@ final class IslandUsageModel: ObservableObject {
             } catch {
                 executed = .failed(Self.safeErrorMessage(error))
             }
+            // An old endpoint's 403 may have discarded its runtime while
+            // the local handoff was being invalidated. Only one settings
+            // attempt may persist and rebind; never republish the old state.
+            guard sharedCore === runtime || (context.switchesConnection && applyingConnection)
+            else { return .failed("connection changed") }
             let finishAction: [String: Any] = [
                 "type": "operation_finished",
                 "id": id,
@@ -890,7 +978,7 @@ final class IslandUsageModel: ObservableObject {
                 "finished_at_ms": Self.nowMs(),
             ]
             let finished = try runtime.dispatch(finishAction)
-            apply(finished.state)
+            if !context.switchesConnection { apply(finished.state) }
 
             if context.switchesConnection {
                 // The executor has atomically installed the new endpoint. The
@@ -900,8 +988,7 @@ final class IslandUsageModel: ObservableObject {
                 // configured for the new connection, then refresh there. This
                 // keeps the verification receipt while making the new endpoint
                 // metadata authoritative immediately.
-                sharedCore = nil
-                sharedCoreConfigurationKey = nil
+                clearConnectionState()
                 let updatedClient = client
                 let updatedRuntime = try semanticRuntime(for: updatedClient)
                 let rebound = try updatedRuntime.dispatch(startAction)
@@ -948,6 +1035,12 @@ final class IslandUsageModel: ObservableObject {
         return result
     }
 
+    private func revision(_ context: ExecutorContext) throws -> String? {
+        guard case let .account(selected) = context else { throw LlmuxError.invalidResponse }
+        let current = tiles.first { $0.accountId == selected.handle }?.selection
+        return try selected.checkedRevision(current: current, delegated: subscriptionsOnly)
+    }
+
     private func executeOperationEffect(
         _ effect: SharedCoreEffect,
         context: ExecutorContext,
@@ -968,13 +1061,13 @@ final class IslandUsageModel: ObservableObject {
                 guard let rawAccountID = request.accountID, let paused = request.paused else {
                     throw LlmuxError.invalidResponse
                 }
-                try await client.setPaused(name: rawAccountID, paused: paused)
+                try await client.setPaused(name: rawAccountID, paused: paused, revision: revision(context))
                 return .succeeded(paused ? "account paused" : "account resumed")
             case "assign_pool":
                 guard let rawAccountID = request.accountID, let pool = request.pool else {
                     throw LlmuxError.invalidResponse
                 }
-                try await client.assignPool(name: rawAccountID, pool: pool, until: request.until)
+                try await client.assignPool(name: rawAccountID, pool: pool, until: request.until, revision: revision(context))
                 // Same sentences as the Rust executor (client.rs).
                 if pool == PoolMenu.global { return .succeeded("subscription returned to global") }
                 return .succeeded(request.until == nil
@@ -984,7 +1077,7 @@ final class IslandUsageModel: ObservableObject {
                 guard let rawAccountID = request.accountID, request.confirmed == true else {
                     throw LlmuxError.invalidResponse
                 }
-                try await client.remove(name: rawAccountID)
+                try await client.remove(name: rawAccountID, revision: revision(context))
                 return .succeeded("account removed")
             default:
                 throw LlmuxError.invalidResponse
@@ -1143,6 +1236,7 @@ final class IslandUsageModel: ObservableObject {
     /// transient effects; the published login state contains Rust's safe
     /// `"active"` marker instead.
     func startLogin(provider: String) async {
+        guard canManageSubscriptions else { return }
         let activeClient = client
         do {
             let runtime = try semanticRuntime(for: activeClient)
@@ -1165,8 +1259,10 @@ final class IslandUsageModel: ObservableObject {
         runtime: SharedUiCoreRuntime,
         client: LlmuxClient
     ) async {
+        guard sharedCore === runtime else { return }
         handleSchedulingEffects(effects)
         for effect in effects {
+            guard sharedCore === runtime else { return }
             switch effect.type {
             case "start_login":
                 guard let operationID = effect.operationID, let provider = effect.provider else { continue }
@@ -1175,8 +1271,32 @@ final class IslandUsageModel: ObservableObject {
                 // task untouched so it can still terminate or time out.
                 suppressCompletedLogin = false
                 loginPollTask?.cancel()
+                browserTask?.cancel()
+                let delegated = subscriptionsOnly
+                let attemptID = delegated ? UUID() : nil
+                var listener: RemoteCallbackReceiver?
                 do {
-                    let started = try await client.startLogin(provider: provider)
+                    if delegated && provider != "grok" {
+                        listener = try await RemoteCallbackReceiver.reserve(provider: provider)
+                    }
+                    guard sharedCore === runtime, canonicalState?.operation?.id == operationID else {
+                        listener?.close()
+                        return
+                    }
+                    pendingListener = listener
+                    defer { if pendingListener === listener { pendingListener = nil } }
+                    if let attemptID { activeAttempt = (attemptID, client) }
+                    let started = try await client.startLogin(provider: provider, clientCallback: delegated,
+                                                              callbackPort: listener?.port, attemptID: attemptID)
+                    guard sharedCore === runtime, canonicalState?.operation?.id == operationID else {
+                        listener?.close()
+                        _ = try? await client.cancelLogin(state: started.state)
+                        return
+                    }
+                    if let listener {
+                        receiveBrowserLogin(listener, started, provider: provider, operationID: operationID,
+                                            runtime: runtime, client: client)
+                    }
                     await reduceLoginStatus(
                         operationID: operationID,
                         status: [
@@ -1188,6 +1308,11 @@ final class IslandUsageModel: ObservableObject {
                         client: client
                     )
                 } catch {
+                    listener?.close()
+                    if let attemptID, activeAttempt?.id == attemptID {
+                        activeAttempt = nil
+                        await client.abandonLogin(attemptID: attemptID)
+                    }
                     await reduceLoginStatus(
                         operationID: operationID,
                         status: ["phase": "failed", "message": Self.friendlyError(error)],
@@ -1211,6 +1336,9 @@ final class IslandUsageModel: ObservableObject {
                 }
 
             case "stop_login_poll":
+                activeAttempt = nil
+                browserTask?.cancel()
+                browserTask = nil
                 loginPollTask?.cancel()
                 loginPollTask = nil
 
@@ -1244,6 +1372,40 @@ final class IslandUsageModel: ObservableObject {
         await executeCoreEffects(effects, runtime: runtime, client: client)
     }
 
+    private func receiveBrowserLogin(
+        _ listener: RemoteCallbackReceiver,
+        _ started: LoginStartResponse,
+        provider: String,
+        operationID: String,
+        runtime: SharedUiCoreRuntime,
+        client: LlmuxClient
+    ) {
+        browserTask = Task { [weak self] in
+            defer { listener.close() }
+            guard let self, self.sharedCore === runtime, !Task.isCancelled else { return }
+            do {
+                let flow = try RemoteAuthorization(provider: provider, raw: started.authorizeURL ?? "")
+                let callback = try await listener.receive(flow) { NSWorkspace.shared.open($0) }
+                guard self.sharedCore === runtime, self.canonicalState?.operation?.id == operationID,
+                      !Task.isCancelled else { return }
+                // Keep the correlation through the terminal poll. Cleanup by
+                // attempt only removes an unconsumed challenge.
+                try await client.completeLogin(state: started.state, callback: callback)
+            } catch {
+                guard !Task.isCancelled, self.sharedCore === runtime,
+                      self.canonicalState?.operation?.id == operationID else { return }
+                self.loginPollTask?.cancel()
+                self.loginPollTask = nil
+                // The browser failure is authoritative. Record it before
+                // best-effort cleanup so a late 404 cannot overwrite it.
+                await self.reduceLoginStatus(operationID: operationID,
+                    status: ["phase": "failed", "message": Self.friendlyError(error)],
+                    runtime: runtime, client: client)
+                Task { _ = try? await client.cancelLogin(state: started.state) }
+            }
+        }
+    }
+
     private func pollLogin(
         operationID: String,
         rawState: String,
@@ -1273,6 +1435,13 @@ final class IslandUsageModel: ObservableObject {
             default:
                 status = ["phase": "failed", "message": "login status was invalid"]
             }
+        } catch let error as LlmuxError where subscriptionsOnly && error.stopsLogin {
+            if case .invalidResponse = error, let attempt = activeAttempt, sharedCore === runtime,
+               canonicalState?.operation?.id == operationID {
+                activeAttempt = nil
+                await attempt.client.abandonLogin(attemptID: attempt.id)
+            }
+            status = ["phase": "failed", "message": error.localizedDescription]
         } catch {
             // Keep the raw correlation state only in the next semantic action;
             // Rust enforces the five-minute deadline and retains safe device
@@ -1283,6 +1452,12 @@ final class IslandUsageModel: ObservableObject {
                 "message": "login status unavailable; retrying",
             ]
         }
+        // The terminal transition stops polling and refreshes the dashboard
+        // on this same task. Drop our handle before consuming its effects so
+        // stop_login_poll cannot cancel the successful readback.
+        guard !Task.isCancelled, sharedCore === runtime,
+              canonicalState?.operation?.id == operationID else { return }
+        loginPollTask = nil
         await reduceLoginStatus(
             operationID: operationID,
             status: status,
@@ -1297,6 +1472,7 @@ final class IslandUsageModel: ObservableObject {
         runtime: SharedUiCoreRuntime,
         client: LlmuxClient
     ) async {
+        guard sharedCore === runtime, canonicalState?.operation?.id == operationID else { return }
         do {
             let transition = try runtime.dispatch([
                 "type": "login_status_received",
@@ -1325,6 +1501,12 @@ final class IslandUsageModel: ObservableObject {
     /// Turn a raw HTTP error into an actionable message. A 404 on the login
     /// endpoints means the daemon predates them (added in llmux 0.2.4).
     static func friendlyError(_ error: Error) -> String {
+        if case LlmuxError.http(422, _) = error {
+            return LoginFailureMessage.from(daemonError: "oauth client not configured")
+        }
+        if case LlmuxError.http(409, _) = error {
+            return "Another sign-in is pending or the account changed. Refresh and try again."
+        }
         if case let LlmuxError.http(code, _) = error, code == 404 {
             return "This llmux daemon doesn't support adding accounts over OAuth. Update it (brew upgrade llmux) and restart (llmux restart) — needs 0.2.4+."
         }

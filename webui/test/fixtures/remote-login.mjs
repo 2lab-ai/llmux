@@ -1,0 +1,68 @@
+import { writeFile } from 'node:fs/promises';
+
+// A separate process exercises the real argv/env/stdin/stdout boundary.
+// Provider network activity is never needed in this suite.
+async function fakeHelper() {
+  const { readFileSync, writeFileSync } = await import('node:fs');
+  const { createInterface } = await import('node:readline');
+  const [provider,daemon] = process.argv.slice(2);
+  const path = process.env.LLMUX_CONFIG;
+  const { mode } = JSON.parse(readFileSync(path,'utf8'));
+  const send = data => console.log(JSON.stringify(data));
+  if (process.argv.length !== 4 || process.env.LLMUX_TEST_SENTINEL || !/^http:\/\/127\.0\.0\.1:\d+$/.test(daemon)) process.exit(1);
+  if (mode === 'bad') return console.log('PRIVATE bad reply');
+  if (mode === 'flood') return console.log('PRIVATE'.repeat(10000));
+  if (mode === 'error') return send({error:'PRIVATE'});
+  if (mode === 'hang') return setInterval(() => {},1000);
+  console.error('PRIVATE diagnostic');
+  const url = new URL(provider === 'openrouter' ? 'https://openrouter.ai/auth' : 'https://auth.openai.com/oauth/authorize');
+  const redirect = 'http://localhost:1455/auth/callback';
+  url.searchParams.set(provider === 'openrouter' ? 'callback_url' : 'redirect_uri',
+    provider === 'openrouter' ? 'http://localhost:50111/callback' : redirect);
+  url.searchParams.set('code_challenge','C'.repeat(43));
+  url.searchParams.set('code_challenge_method','S256');
+  if (provider !== 'openrouter') {
+    url.searchParams.set('state','S'.repeat(43));
+    url.searchParams.set('client_id','public');
+    url.searchParams.set('response_type','code');
+    url.searchParams.set('scope','openid');
+  }
+  if (mode === 'code') url.searchParams.set('code','PRIVATE');
+  if (mode === 'missing') url.searchParams.delete('client_id');
+  if (mode === 'evil') url.hostname = 'auth.openai.com.example.test';
+  if (mode === 'leak') url.searchParams.set('code_verifier','PRIVATE');
+  if (mode === 'echo') url.searchParams.set('client_id','PRIVATE-admin');
+  if (mode === 'early') return send({account:'unexpected'});
+  let ready = false, exchanging = false;
+  if (provider === 'grok') {
+    send({verification_uri:'https://accounts.x.ai/device',user_code:'ABCD-1234'});
+    if (mode === 'denied') return send({error:'PRIVATE upstream body'});
+    if (mode === 'disconnect') process.exit(1);
+    setTimeout(() => {ready = true; send({ready:true});},100);
+  } else send({authorize_url:url.href});
+  for await (const line of createInterface({input:process.stdin})) {
+    if (!ready) {
+      if (provider === 'openrouter' && !exchanging) {
+        exchanging = true;
+        send({authorize_exchange:true});
+        continue;
+      }
+      if (exchanging) {
+        if (line !== 'exchange') process.exit(1);
+        writeFileSync(path + '.exchanged',provider);
+      } else if (!line.startsWith('http://localhost:')) return send({error:'bad_callback'});
+      ready = true;
+      send({ready:true});
+      continue;
+    }
+    if (line !== 'commit') process.exit(1);
+    writeFileSync(path + '.committed',provider);
+    if (mode === 'slow') await new Promise(resolve=>setTimeout(resolve,300));
+    send({account:mode === 'token' ? 'sk-ant-PRIVATE' : 'kept-label'});
+    return;
+  }
+}
+
+export async function installHelper(path) {
+  await writeFile(path, '#!' + process.execPath + '\n(' + fakeHelper.toString() + ')();\n', {mode:0o700});
+}
