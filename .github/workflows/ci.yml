@@ -46,7 +46,7 @@ jobs:
       - name: cargo test
         run: cargo test --locked
 
-      - name: Install Node for Claude Agent SDK integration tests
+      - name: Install Node for the WebUI and Claude Agent SDK tests
         uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -58,3 +58,12 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm test
+
+      - name: Build the pinned WebUI kit
+        if: runner.os == 'Linux'
+        run: node webui/prepare-ui.mjs
+
+      - name: WebUI browser syntax and server tests
+        run: |
+          for file in webui/public/*.js; do node --check "$file"; done
+          node --test webui/test/*.test.mjs

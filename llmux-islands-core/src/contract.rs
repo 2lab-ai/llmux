@@ -203,8 +203,17 @@ pub struct KeyOption {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountTile {
     pub id: String,
+    /// Opaque edit version from the same row as this tile. The shell keeps
+    /// the value it displayed through confirmation, even across a refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     pub display_name: String,
     pub provider: Provider,
+    /// Only the public plan label and seat classification reach the UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_type: Option<llmux::auth::plan::AccountType>,
     pub current: bool,
     pub paused: bool,
     pub healthy: bool,
@@ -233,6 +242,8 @@ pub struct AccountTile {
 pub struct TokenExpiry {
     pub state: String,
     pub expires_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime_ms: Option<u64>,
     pub countdown_text: String,
 }
 

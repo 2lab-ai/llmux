@@ -2,6 +2,15 @@
 Status: in-progress
 Date: 2026-11-09
 
+**Superseded in part on 2026-12-16 by [30 · Web console](30-web-console.md).**
+The original admin-only audience, read-only account actions, board-first
+layout, shared install and CDN fallback below describe the original release.
+The current console admits explicit members and account managers to a
+separate content-free task summary. Instructions, conversation titles,
+user breakdowns and raw exchanges remain administrator-only. It serves
+its own pinned UI build and maps permitted changes to the control API.
+
+
 Original request and frozen scope: [web-session-dashboard/ssot.md](web-session-dashboard/ssot.md).
 Round plan and open gaps: [web-session-dashboard/loop.md](web-session-dashboard/loop.md).
 

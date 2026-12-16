@@ -16,16 +16,19 @@ export const SOMA_ROOT = process.env.SOMA_CLAUDE_ROOT || '/opt/soma-work/dev/.cl
 export const ROOTS = (process.env.TRANSCRIPT_ROOTS || [path.join(HOME, '.claude/projects'), SOMA_ROOT].join(','))
   .split(',').map(s => s.trim()).filter(Boolean);
 
+// Only display keys may include c-. Metadata, labels and local transcripts use bare UUIDs.
+export const validUuid = s => typeof s === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(s);
+export const validSid = s => typeof s === 'string' && validUuid(s.replace(/^c-/, ''));
+
 export function parseUid(uid) {
-  if (!uid) return null;
+  if (typeof uid !== 'string' || !uid) return null;
   try {
-    const j = JSON.parse(uid), sid = j?.session_id;
-    // The c-<uuid> namespace is reserved for proxy-derived threads, including labels.
-    if (typeof sid !== 'string' || !sid || /^c-[0-9a-f-]{36}$/.test(sid)) return null;
-    return { sid, device: j.device_id || '', accountUuid: j.account_uuid || '' };
-  } catch {}
-  const m = /session_([0-9a-f-]{36})/.exec(uid);
-  return m ? { sid: m[1], device: '', accountUuid: '' } : null;
+    const j = JSON.parse(uid);
+    return validUuid(j?.session_id) ? { sid: j.session_id, device: j.device_id || '', accountUuid: j.account_uuid || '' } : null;
+  } catch {
+    const sid = /(?:^|_)session_([0-9a-f-]{36})$/.exec(uid)?.[1];
+    return validUuid(sid) ? { sid, device: '', accountUuid: '' } : null;
+  }
 }
 
 // Managed Codex lacks metadata.user_id. The proxy supplies a tenant-scoped,
@@ -33,7 +36,7 @@ export function parseUid(uid) {
 export function rowSession(row) {
   if (row.user_id != null) return parseUid(row.user_id);
   const sid = row.codex_session_id;
-  return row.endpoint === 'open_ai' && typeof sid === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(sid)
+  return row.endpoint === 'open_ai' && validUuid(sid)
     ? { sid: `c-${sid}`, device: '', accountUuid: '' } : null;
 }
 
@@ -42,8 +45,9 @@ export function rowSession(row) {
 export const AUX_RE = /SAFETY REVIEWER|Summarize this AI assistant response|<session-title-pending>|Output ONLY a JSON object|Recap in under \d+ words|\[SUGGESTION MODE|Generate a concise[^.\n]{0,40}title|Write a 5-10 word title|Use the Bash tool exactly once to run this exact command/i;
 const MAIN_KINDS = new Set(['user', 'sdk', 'other']); // includes tool-result continuations
 const modelKey = id => typeof id === 'string' ? id.trim().toLowerCase() : '';
-const measuredMain = r => {
-  if (!MAIN_KINDS.has(r.msg_kind) || !(r.status >= 200 && r.status < 300) || r.aborted || r.price_class?.unbilled || !r.tokens) return false;
+const successful = r => Number.isInteger(r.status) && r.status >= 200 && r.status < 300 && !r.aborted && !r.price_class?.unbilled;
+const measured = r => {
+  if (!successful(r) || !r.tokens) return false;
   const t = r.tokens;
   const counts = [t.input, t.cache_read, t.cache_creation, t.output];
   return counts.every(n => n == null || (Number.isSafeInteger(n) && n >= 0)) && counts.some(n => n > 0);
@@ -102,6 +106,7 @@ export class SessionIndex {
     this.metaBusy = false;
     this.rates = new Map(); this.avg = new Map();
     this.models = new Map();     // exact catalog id or alias -> catalog row
+    this.modelRevision = 0;
     this.fetchRaw = fetchRaw;
     this.host = host;
     this.somaDevices = new Set();
@@ -162,6 +167,7 @@ export class SessionIndex {
       for (const alias of aliases) models.set(modelKey(alias), m);
     }
     this.models = models;
+    this.modelRevision++; // An already-open detail can gain a window without another request.
   }
 
   contextWindow(model, endpoint, pickerWindow) {
@@ -221,7 +227,7 @@ export class SessionIndex {
     const s = this.get(p.sid);
     if (p.device && !s.device) s.device = p.device;
     const key = r.id + ':' + r.at_ms;
-    const { user_id, excerpt, client_name, ...row } = r;
+    const { user_id, codex_session_id, sid, excerpt, client_name, ...row } = r;
     s.rows.set(key, row);
     if (client_name) s.clients.add(client_name);
     if (r.tenant) s.tenants.set(r.tenant, (s.tenants.get(r.tenant) || 0) + 1);
@@ -319,7 +325,7 @@ export class SessionIndex {
       let dirs = []; try { dirs = fs.readdirSync(root); } catch { continue; }
       for (const d of dirs) {
         let names = []; try { names = fs.readdirSync(path.join(root, d)); } catch { continue; }
-        for (const n of names) if (n.endsWith('.jsonl') && n.length === 42) this.files.set(n.slice(0, 36), path.join(root, d, n));
+        for (const n of names) if (n.endsWith('.jsonl') && validUuid(n.slice(0, -6))) this.files.set(n.slice(0, -6), path.join(root, d, n));
       }
     }
     this.somaDevices = new Set();
@@ -344,14 +350,14 @@ export class SessionIndex {
   }
 
   card(s, now = Date.now()) {
-    let file = this.files.get(s.sid);
+    let file = validUuid(s.sid) && this.files.get(s.sid);
     const t = file ? transcriptMeta(file) : null;
     if (file && !t) { this.files.delete(s.sid); file = null; } // transcript deleted since the last scan
     const rm = this.meta.get(s.sid) || null;
     const rows = [...s.rows.values()].sort(byTime);
     const main = rows.filter(r => MAIN_KINDS.has(r.msg_kind));
     const subagentRequests = rows.filter(r => r.msg_kind === 'subagent').length;
-    const active = main.findLast(measuredMain);
+    const active = main.findLast(measured);
     const sum = (f) => rows.reduce((a, r) => a + (f(r) || 0), 0);
     const last = Math.max(s.last_ms || 0, (t && t.last_ts) || 0) || null;
     const running = s.inflight.length > 0 || (t && now - t.last_ts < 15000);
@@ -373,7 +379,7 @@ export class SessionIndex {
     const aux = rows.length <= 3 && AUX_RE.test(probe) && s.prompts.every(p => AUX_RE.test(p.text));
     const place = (file && file.startsWith(SOMA_ROOT)) || SOMA_CWD.test(cwd || '') || (!file && s.device && this.somaDevices.has(s.device)) ? 'soma-work'
       : file ? 'host' : 'remote';
-    const endpoint = (active || main.at(-1) || s.inflight.findLast(r => MAIN_KINDS.has(r.kind)) || s.inflight.at(-1))?.endpoint;
+    const endpoint = (active || s.inflight.findLast(r => MAIN_KINDS.has(r.kind)) || main.at(-1) || s.inflight.at(-1))?.endpoint;
     const entry = (t && t.entrypoint) || (rm && rm.entrypoint) || null;
     const kind = endpoint === 'open_ai' ? 'Codex' : endpoint === 'google' ? 'Antigravity'
       : /sdk/.test(entry || '') ? 'SDK' : 'Claude Code';
@@ -438,20 +444,20 @@ export class SessionIndex {
     };
   }
 
-  list({ limit = 400, aux = false } = {}) {
+  list({ limit = 400, aux = false, queueMeta = true } = {}) {
     this.refreshFiles();
     const now = Date.now();
     const cards = [];
     const auxBy = {};
     for (const s of this.sessions.values()) {
-      if (!s.rows.size && !s.inflight.length && !this.files.has(s.sid)) continue; // label-only, nothing to show
-      let c; try { c = this.card(s, now); } catch (e) { console.error('[sessions] card', s.sid, e.message); continue; }
+      if (!s.rows.size && !s.inflight.length && !(validUuid(s.sid) && this.files.has(s.sid))) continue; // label-only, nothing to show
+      let c; try { c = this.card(s, now); } catch { console.error('[sessions] card unavailable'); continue; }
       if (c.aux) { const k = (c.owner && c.owner.tenant) || 'local'; auxBy[k] = (auxBy[k] || 0) + 1; if (!aux) continue; }
       cards.push(c);
     }
     cards.sort((a, b) => (b.last_ms || 0) - (a.last_ms || 0));
     const out = cards.slice(0, limit);
-    this.queueMeta(out, now);
+    if (queueMeta) this.queueMeta(out, now);
     return { cards: out, auxBy, total: cards.length };
   }
 
@@ -468,8 +474,9 @@ export class SessionIndex {
 
   newestMainRow(sid) {
     const rows = this.rowsFor(sid);
-    for (let i = rows.length - 1; i >= 0; i--) if (MAIN_KINDS.has(rows[i].msg_kind) && rows[i].status < 400) return rows[i];
-    return rows.filter(r => r.status < 400).pop() || null;
+    // Chat can still recover an unmetered response. Never select a failed
+    // stream just because its initial HTTP status was successful.
+    return rows.findLast(r => MAIN_KINDS.has(r.msg_kind) && successful(r)) || rows.findLast(successful) || null;
   }
 
   async loadMeta(sid) {
@@ -488,7 +495,7 @@ export class SessionIndex {
   async drainMeta() {
     if (this.metaBusy || !this.metaQueue.length) return;
     this.metaBusy = true;
-    try { await this.loadMeta(this.metaQueue.shift()); } catch (e) { console.error('[sessions] meta', e.message); } finally { this.metaBusy = false; }
+    try { await this.loadMeta(this.metaQueue.shift()); } catch { console.error('[sessions] metadata unavailable'); } finally { this.metaBusy = false; }
   }
 
   droppedFor(sid) { const s = this.sessions.get(sid); return (s && s.dropped) || 0; }
@@ -547,8 +554,11 @@ export class SessionIndex {
 
   // Chat entries. Prefer the local transcript; fall back to the newest main-thread raw-io record.
   async chat(sid, fetchRaw) {
-    this.refreshFiles();
-    const file = this.files.get(sid);
+    let file;
+    if (validUuid(sid)) {
+      this.refreshFiles();
+      file = this.files.get(sid);
+    }
     const rows = this.rowsFor(sid);
     if (file) {
       const tr = readTranscript(file);
@@ -578,6 +588,7 @@ export class SessionIndex {
   }
 
   subagentChat(sid, aid) {
+    if (!validUuid(sid)) return null;
     const file = this.files.get(sid); if (!file) return null;
     const a = listSubagents(file).find(x => x.id === aid); if (!a) return null;
     const tr = readTranscript(a.file);
@@ -598,6 +609,7 @@ function sidechainMsgs(file) {
 // OpenAI Responses `input` items -> Anthropic-shaped messages (Codex sessions).
 function responsesInputToMessages(body) {
   let j; try { j = JSON.parse(body); } catch { return []; }
+  if (typeof j.input === 'string') return [{ role: 'user', content: j.input }];
   const out = [];
   for (const it of j.input || []) {
     if (it.type === 'message' || (!it.type && it.role)) {

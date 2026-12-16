@@ -13,7 +13,13 @@ pub async fn run(args: KeyArgs, remote: Option<String>) -> Result<(), CliError> 
     let endpoint = resolve_endpoint(remote.as_deref(), &config)?;
     match args.command {
         KeyCommand::New(new) => {
-            let kind = if new.admin { "admin" } else { "default" };
+            let kind = if new.admin {
+                "admin"
+            } else if new.account_manager {
+                "account_manager"
+            } else {
+                "default"
+            };
             let body = serde_json::json!({
                 "name": new.name,
                 "email": new.email,
@@ -36,6 +42,21 @@ pub async fn run(args: KeyArgs, remote: Option<String>) -> Result<(), CliError> 
             println!("  llmux.json: {{ \"remote\": {{ \"host\": \"<this-host>\", \"api_key\": \"{key}\" }} }}");
             Ok(())
         }
+        KeyCommand::Role { key, role } => {
+            let id = resolve_id(&endpoint, &key).await?;
+            let role = role.replace('-', "_");
+            let ack = post(
+                &endpoint,
+                "/llmux/keys/role",
+                &serde_json::json!({"id": id, "role":role}),
+            )
+            .await?;
+            if ack["ok"] != true || ack["id"] != id || ack["role"] != role {
+                return Err(CliError::Message("could not verify the key role".into()));
+            }
+            println!("{id}: {role}");
+            Ok(())
+        }
         KeyCommand::List => {
             let doc = get(&endpoint, "/llmux/keys").await?;
             let empty = Vec::new();
@@ -45,7 +66,7 @@ pub async fn run(args: KeyArgs, remote: Option<String>) -> Result<(), CliError> 
                 .unwrap_or(&empty);
             if keys.is_empty() {
                 println!("No client keys issued.");
-                println!("Issue one with: llmux key new --name <label> [--email addr] [--admin]");
+                println!("Issue one with: llmux key new --name <label> [--email addr] [--account-manager | --admin]");
                 return Ok(());
             }
             for key in keys {

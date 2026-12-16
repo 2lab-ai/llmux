@@ -125,6 +125,15 @@ pub async fn oauth_login_to_account(
     if let Some(tier) = &profile.tier {
         println!("Detected Claude {tier} account: {}", profile.email);
     }
+    claude_account(tokens, profile)
+}
+
+/// Turn verified Claude tokens and their profile into a credential without
+/// printing the interactive login's tier announcement.
+pub fn claude_account(
+    tokens: oauth::OAuthTokens,
+    profile: profile::Profile,
+) -> Result<AccountConfig, CliError> {
     let name = claude_account_name(&profile.account_uuid, &profile.email)?;
 
     Ok(AccountConfig {
@@ -321,12 +330,12 @@ async fn login_grok() -> Result<(), CliError> {
 /// Whether an OpenRouter key label is really just the key (masked or not).
 /// Their `/api/v1/key` returns the key itself as the "label" for a
 /// PKCE-minted key, so this is the common case, not an edge case.
-pub(crate) fn label_is_key_shaped(label: &str) -> bool {
+pub fn label_is_key_shaped(label: &str) -> bool {
     let lower = label.trim().to_ascii_lowercase();
     lower.starts_with("sk-or-") || lower.starts_with("sk-")
 }
 
-pub(crate) fn openrouter_account_name(config: &Config, label: &str, api_key: &str) -> String {
+pub fn openrouter_account_name(config: &Config, label: &str, api_key: &str) -> String {
     // The KEY is the durable identity; the label is cosmetic and can change
     // between logins (introspection is best-effort and degrades to empty). So
     // look for this key FIRST, under whatever name it already has: without

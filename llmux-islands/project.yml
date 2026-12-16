@@ -76,6 +76,7 @@ targets:
       # Security policy for daemon connections (HTTPS remote, strict loopback,
       # redirect denial) plus its UserDefaults-backed configuration.
       - path: LlmuxIslands/Llmux/LlmuxClient.swift
+      - path: LlmuxIslands/Llmux/RemoteAuthorization.swift
       - path: LlmuxIslands/Llmux/DaemonLauncher.swift
       - path: LlmuxIslands/Llmux/LocalControlAuth.swift
       - path: LlmuxIslands/Llmux/CodingLaunchPlan.swift

@@ -1,103 +1,236 @@
-# Web dashboard
+# Web console
 
-An admin-only web page for one llmux daemon, at `https://llmux.<your domain>/`. It answers four questions
-about the people who share the daemon: who is doing what right now, who uses how much, what happened in
-one session, and what exactly went over the wire.
+Follow your team's tasks, lend a subscription and check whether a setting
+took effect. The console runs from source beside the shared daemon.
+See [installation and SSO](../webui/README.md).
 
-It runs from `webui/` beside the daemon and signs in through the host's soma-work dashboard: one login
-opens both. Only soma-work admins (`ADMIN_USERS`) get in.
+## Roles
 
-## What you see
+Sign in through the configured dashboard. The account menu shows your current
+web role. An unlisted identity cannot enter a pinned installation.
 
-**세션 (sessions).** One card per Claude Code, Codex or soma-work conversation that went through llmux.
+| Web role | What you can do |
+|---|---|
+| 일반 멤버 · Member | See the whole team's task list with public task numbers, owner aliases, status, source, times and counts. |
+| 계정 관리자 · Account manager | Also connect, pause, resume, remove and assign subscriptions, and edit a user's ordered pools. See subscription names, quotas and the client key IDs, names and email addresses needed for assignment. |
+| 관리자 · Administrator | Also read task contents, requests, usage, logs and account diagnostics. Manage provider API keys, limits, manual selection, reset credits, pool definitions, global settings and web grants. |
 
-Every model name on the page has its provider's mark on the left: Anthropic (Claude models), OpenAI (gpt, codex and
-the `sol` / `terra` / `luna` / `astra` aliases), xAI (grok) and Google (gemini, `argon`, `neon`, `carbon`, `hydrogen`). An OpenRouter model shows its
-maker's mark, and a model of an unknown maker shows a plain chip. The marks appear on session cards, the session
-detail (model, context window, conversation answers, requests), the raw viewer, the users view and the activity
-table.
+Only administrators receive conversation titles, instructions, device details,
+paths, tool results and request bodies. A member or account manager cannot
+open a private task URL, even for their own work. A verified Google viewer
+may see **나** next to an owner alias when the address matches an unrevoked
+client key. This hint grants no additional access.
 
-- Columns: 응답 필요 (waiting for a person), 실행 중 (running), 완료 (done, by day).
-- The name pill on each card is the person whose issued key sent its requests. The chips above the board
-  filter by person. The number on a chip is how many of their sessions are running.
-- 출처 (origin): `soma-work` (a soma-work task on this host), `개인 PC` (Claude Code on someone's own
-  computer with their key) or `이 머신` (a console on this host).
-- 주의 (attention) lists live sessions that cross a threshold:
-  - more than $25 in the last hour;
-  - more than 150 requests in 10 minutes;
-  - 3 or more errors or aborts in 30 minutes;
-  - a tool call waiting more than 10 minutes;
-  - more than 3 hours since the last instruction;
-  - context window 80% or more full.
-- Side calls are hidden by default and counted on the line under the chips ("부속 호출 N건 숨김"). These are
-  safety reviews, card titles, summaries and next-prompt suggestions: automatic calls of 1–3 requests that
-  are not work a person did.
+To delegate, open **설정 → 웹 접근 권한** (`/access`), select **권한 추가**, enter
+the sign-in email, choose a role and review its scope before confirming.
+Email-only grants require verified Google sign-in. No invitation is sent.
+For Slack or Microsoft, have the operator bind the verified issuer subject
+in the [private access file](../webui/README.md#access-file). Only the operator
+can configure administrators. Change a role or select **회수** to revoke it.
+Current grants are checked again on requests, including existing sessions.
 
-**세션 상세 (session detail).** Open a card to see its detail.
+Web roles, [client keys](operational-reference.md#multi-tenant-client-keys)
+and subscription assignment are independent. A web grant issues no key.
+Removing a grant leaves CLI access and pool routing unchanged. Review them
+separately when a user leaves.
 
-- 개요 (overview): cost, requests, tokens, instructions, tool calls, duration and errors.
-  - Each instruction the person gave, with the tools it used, the files it changed, the number of
-    requests, its cost and how it ended.
-  - The files changed, PR and issue links, and how full the context window is.
-  - Where it ran: folder, branch, Claude Code version, OS, MCP servers and the subscription accounts used.
-- 작업 로그 (work log): one group per instruction, each with its tool calls (arguments and results).
-- 대화 (conversation): the chat.
-- Claude Code 화면 (Claude Code screen): the session drawn the way the Claude Code terminal draws it:
-  - the welcome box, `>` prompts, `⏺` text and tool lines (green when the tool succeeded, red on error);
-  - `⎿` results with `… +N lines`, `Update(file)` with its diff, `Update Todos`, `✻ Thinking…`;
-  - the input box and status line at the bottom.
-  Click a tool line to expand its full result; times are in the hover title.
-- 요청 (requests): the session's llmux requests, newest first. The next older page loads by itself as you
-  scroll to the end of the list (25 to 200 at a time; filter by kind). A running session's new requests are
-  added on top without moving what you are reading. A session keeps its newest 4,000 requests; the end of
-  the list says so when older ones were let go. Open one to see the raw record.
-- Raw viewer: the web twin of the TUI raw viewer.
-  - Legs: `Request`, `Upstream Req`, `Upstream Resp` and `Response`. The upstream pair appears only on translated
-    exchanges.
-  - Each leg shows the general block, headers and body.
-  - The body opens as a JSON tree with only the last message expanded. An SSE response is shown as the assembled
-    message plus its events. Expand any node; long strings open in full.
-  - 원문 shows the bytes as captured, and 원문(정렬) shows them pretty-printed.
-  - 복사 copies the body, curl 복사 copies a replayable command, 전체 복사 copies all legs, and 기록 저장
-    downloads the record JSON. Credential header values stay `•••redacted`.
-- 에이전트 (agents): subagents, when the transcript is on this host.
+## Delegate one API key
 
-For a session run on someone else's computer there is no transcript on the host. The detail is rebuilt
-from the newest raw-io request of that session, so raw-io capture must be on (`raw_io.enabled`) for these
-sessions.
+1. Open **설정 → API 키 권한** (`/keys`) as an administrator. Search for
+   the name, email or key ID. Verify the ID when a user has several devices.
+2. Choose **권한 변경 → 계정 관리자** and confirm. Only that key gets
+   subscription management. Every device using that key gets the same scope.
+   The console shows the saved role after checking it with the daemon.
+3. Open **다른 Mac에서 연결** for the host and port to use in
+   [Islands](llmux-islands.md#remote-daemon). Use the secret saved at issue
+   time. The key editor never shows or resets it.
+4. Select **모델 호출** to withdraw management and retain inference.
+   Suspend or revoke the key separately to stop new requests altogether.
 
-**사용자 (users).** One row per issued key.
+A web invitation, the API key grant, and a subscription assignment are
+independent. A delegated key can manage the server's subscriptions and
+user pool assignments. It cannot grant access or read individual requests.
+The administrator key type is managed separately by the CLI.
 
-- Each row shows cost, requests and errors for the chosen window (1h, 24h, 7d or 30d). These are the
-  daemon's exact numbers (`/llmux/keys/usage`).
-- It also shows what the person has running or waiting now, where today's sessions ran, and an estimated
-  24-hour spend curve.
-- Open a row to see that person's live and recent sessions, models and the accounts they used.
-- `이전 키 사용 중` on a row means a client on the daemon's machine sent the secret the key had before a rotation in the
-  last 24 hours. For 7 days after the rotation those requests are counted in this row; hover (or open the row) for how
-  many (since the daemon started) and when the last one came, then give that client the new key. The flag goes away
-  24 hours after the last such request.
-- `키 없음 · 이 머신` is traffic sent from the daemon's own machine without a key: local consoles and soma-work's own
-  automation.
+## Follow team tasks
 
-**활동 (activity)** and **계정 (accounts)** show the same data as the TUI. Account and key changes are made
-in the TUI or with `llmux keys`; the web page is read-only.
-On 계정 a benched account names its cause and fix (`Login expired 400 · sign in again`), and an account whose
-Claude login ends within 5 days says so (`Ready · login ends in 7h 59m · sign in again`) — the same verdicts as
-`llmux status` ([operational reference](operational-reference.md#login-expiry)).
-Its `plan` and `type` columns name each account's plan (`max20`, `max5`, `pro`, `team`, `promax`, …) and whether it is a
-personal subscription (`Personal`) or a seat in a team (`Team`, in the accent color); hovering the plan shows the
-upstream values it was read from (`org claude_team · tier default_claude_max_5x · …`). `?` means the daemon has not
-read the plan yet, `-` a provider without plans. The data is the daemon's own (`plan` on `/llmux/dashboard`), so an
-older daemon shows `?` under `type` ([operational reference](operational-reference.md#usage-controls-refresh--resets)).
+**작업** opens a list grouped by 실행 중, 대기 중 and 지난 작업. Switch to 보드
+for columns. Filter by status, owner or source and sort by recency or request
+count. The 30-minute summary groups tasks by their last activity. Search terms
+stay in the tab. Back returns to your filters after inspecting a task.
 
-**On a phone.** Every control is a 44px target and every field is 16px text, so iOS does not zoom in when you
-type. The search takes its own line. The 계정 table and the 활동 log scroll sideways inside their panel; the page
-itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) meet 4.5:1 contrast in both themes.
+Administrators can search titles, folders and instructions, sort by tokens,
+and distinguish a personal computer from the daemon host. Model marks identify
+Anthropic, OpenAI, xAI and Google models, including aliases. OpenRouter models
+use their maker's mark when known. The owner comes from the client key that
+sent the request. Automatic side calls such as safety checks, titles,
+summaries and suggestions are folded by default. Use the checkbox under the
+list to include them.
+
+Administrator attention flags include at least $25 in an hour, 150 requests
+in ten minutes, three errors or aborts in 30 minutes, a tool waiting ten
+minutes, more than three hours since the last instruction on a running task,
+or a context window at least 80% full.
+
+## Connect a subscription
+
+1. In **구독 → 구독 추가**, choose Claude, Codex, Grok or Gemini. Check which
+   browser will open. For Gemini, review the provider terms and account
+   suspension risk before continuing. The server needs an OAuth client.
+2. With the [login helper](../webui/README.md#provider-sign-in-without-a-host-desktop),
+   open the provider link in your browser, verify the provider and account,
+   and authorize. Copy the **complete redirected localhost URL**, including
+   the query string, into the original console tab and select **연결 완료**.
+   The local page may show a connection error because no listener is needed.
+   The helper validates the redirect as input and never fetches that address.
+   Keep the URL private. Never enter a password, token or API key in this field.
+3. **Grok** uses a device code instead. Enter the displayed code at the
+   provider's verification page and keep the console open while it polls.
+   Only approve a request you just started.
+4. The helper's handoff expires after five minutes. Use the original sign-in
+   session throughout. Cancel an abandoned login. If completion is uncertain,
+   reload the roster before trying again.
+5. Check the connected account and its current pool. Reconnecting an existing
+   identity may refresh its credential. **New subscriptions begin in shared**
+   and may be selected immediately. Review the assignment separately.
+
+In the shared browser flow, signing in again with the same provider and
+account ID keeps the existing name. An older daemon may display a new
+subscription with a random suffix after `~` to avoid a name collision.
+An updated daemon rejects a conflicting name for a different identity
+(HTTP 409). Check the roster before trying again.
+
+SSO account managers need the helper to start sign-in. Without it, an
+administrator can use the daemon's login flow, which may require access to
+its desktop. Administrators can also add an Anthropic API key under a
+distinct name or authorize OpenRouter, which issues an API key. The console
+checks access immediately before the exchange and again before registration.
+If disconnected during that exchange, check OpenRouter for a newly issued,
+unused key before retrying. Revoke that unused key at the provider.
+
+For an Anthropic API key, choose an unused name up to 489 characters.
+The console reserves a trailing `~` and 22 letters, digits, underscores or
+hyphens. Older daemons append this random suffix to the saved name. The
+roster shortens it for display. Open the account to check its full name
+before changing its settings or removing it.
+
+## Assign capacity
+
+In **구독**, check the provider, state, weekly quota, reset and current pool.
+The display menu sets remaining or used quota, reset countdown or UTC time,
+sort order, compact rows and whether to hide exhausted accounts in this tab.
+
+- Open a subscription and select **풀 배정**. Search by user, key ID or pool.
+  Choose shared, a dedicated client key or a named pool. Check the target
+  and end time before applying, then verify the refreshed row.
+- For a temporary loan, choose a local end time or one hour before the weekly
+  reset. The latter may await the first usage reading. On expiry the account
+  returns to shared **paused**. Resume it explicitly when ready.
+- **사용자별 풀** controls the order for one key. Its dedicated subscriptions
+  come first, then ordered named pools, then shared. Inherit the common order,
+  supply a custom order, or select no extra pools to skip named pools.
+  Administrators manage the common order, named pools and scheduler overrides.
+  Updated daemons reject concurrent creation of the same pool with HTTP 409.
+  On earlier daemons, avoid creating the same pool simultaneously in another
+  console or the CLI. The last request can replace its scheduling mode.
+  A change to the account type during pause, removal or assignment requires
+  a fresh selection. Only updated daemons can check the type at save time.
+  See [subscription pools](operational-reference.md#subscription-pools).
+- Pause to stop new selections. Removing a connection also removes its pool
+  assignment and account limits. Provider billing continues.
+
+Administrators see plan and seat labels (팀 or 개인) when known. Account
+details show login expiry and authentication history. Select **다시 로그인**
+to renew an expired login. Use **지금 사용** to prefer an eligible account in
+its provider and pool for up to five minutes. An account's weekly and Fable
+limits are saved together. Blank inherits the default and zero sets a zero
+ceiling. **사용량 갱신** reads upstream quota and reports partial failures.
+**리셋 크레딧** spends a real entitlement after confirmation. If the result
+is uncertain, use the pending retry with the same request ID. Starting a
+fresh redemption could spend another credit. See [usage controls](operational-reference.md#usage-controls-refresh--resets).
+
+## Administrator settings
+
+Open **설정** (`/settings`), search for an option and review changes before
+saving. The groups cover the [TUI Config actions](operational-reference.md#config-tab-the-config-editor).
+
+| Applies | Controls |
+|---|---|
+| 즉시 적용 · live | Scheduler mode, weekly and Fable ceilings, usage freshness, Codex model, effort and Fast, Grok effort, model routing toggle, default quota display, email masking, terminal effects, Fable bar and raw capture toggle. |
+| 재시작 후 · next daemon start | Anthropic and Codex upstream addresses, default routing group and empty-group behavior, gradient speed, capture body limit, proxy port and request size limit. |
+| 이 탭만 · this tab | Reset time format. The subscription list can also override display preferences locally. |
+
+Compare the saved and running values. The console does not restart the daemon.
+After a port change, coordinate the daemon restart with a change to
+`LLMUX_URL` and restart the web service. Only send requests and provider
+credentials to trusted upstreams. Review capture settings before enabling
+storage of sensitive bodies. Email masking is a display preference. It
+does not change web access. The deprecated raw retention field is ignored.
+See [configuration](configuration.md) for file-only options.
+
+## Inspect work as an administrator
+
+**요청** shows live and completed requests. Expand a row for its origin,
+account, timing, token counts, cost and input preview. Follow **작업 보기**
+when available or open a completed request's captured record.
+
+**작업 상세** opens from a task title.
+
+- **개요** breaks down instructions, tools, files, requests, cost, tokens,
+  duration and errors. Inspect individual outcomes, PR and issue links,
+  context fill, working folder, branch, client version, OS, MCP servers
+  and the subscription accounts used when available.
+- **작업 로그** groups tool calls, arguments and results by instruction.
+  **대화** shows the conversation. **에이전트** shows subagents when their
+  transcripts are available on the daemon host.
+- **Claude Code 화면** reconstructs the terminal with its welcome box,
+  prompts, tool results, diffs, todos, thinking indicators and status line.
+  Expand a tool line to see its full result. Hover for timestamps.
+- **요청** shows the newest requests first. Filter by kind and load older
+  entries by scrolling, in pages of 25, 50, 100 or 200. New requests appear
+  above your current position. The session index keeps the newest 4,000
+  requests per session and indicates when older entries were dropped.
+- **원문** opens a captured record in the [raw viewer](ai-debugger.md).
+  Inspect headers and bodies for Request and Response, plus Upstream Req
+  and Upstream Resp when recorded. The JSON tree expands the last message.
+  For a streaming response you can inspect both the assembled message and
+  the individual SSE events. Expand nodes and long strings or switch to
+  captured text (원문) or formatted text (원문(정렬)).
+- **복사** copies the body, **curl 복사** copies a command and **전체 복사**
+  copies all legs. **구간 저장** and **전체 저장** download one part or the
+  entire record. Known credential headers are redacted. **Bodies can still
+  contain secrets.** Review before copying, downloading or sharing.
+  Replaying a request can consume quota.
+
+For sessions on another computer the host usually has no transcript.
+The console reconstructs details from the newest captured main request.
+Without raw capture (`raw_io.enabled`), or if that record is unavailable,
+some details cannot be recovered.
+
+## Administrator usage and logs
+
+**사용량 → 사용자별** shows usage by issued client key. Choose 1 hour, 24 hours,
+7, 14, 30 or 90 days, or all available history. Filter by model. The
+request, error, token and cost totals come from `/llmux/keys/usage`. Open
+a row for active and recent work, models and accounts used. Current work
+and the estimated 24-hour trend cover all models independently of the filter.
+
+- **이전 키 사용 중** means a client on the daemon host used the previous key
+  secret within 24 hours. Those requests count against the same key during
+  the seven-day rotation grace period. Check the last use and update the client.
+- **키 없음 · 이 머신** covers traffic from the host without a client key,
+  including local consoles and automation.
+- **통계** shows the 24 or 72 hour heatmap and 7, 14, 30 or 90 days of daily
+  history. **기간별** groups usage by hour, day or month. **성능** lets you
+  inspect daily samples in UTC. A missing sample is a gap. **로그** shows
+  recent filtered diagnostics and supports pausing the view.
 
 ## Numbers
 
-- Window usage on 사용자 comes from the daemon and is exact.
+- Key usage counters come directly from the daemon's rolling-window store.
+  Dollar values use API pricing to estimate equivalent usage. They do not
+  represent a subscription invoice. Calendar and performance charts use the
+  daemon dashboard's bucketed history, which may be incomplete.
 - Session cost uses the daemon's own number for recent requests. Older history rows carry no cost, so
   they are priced from their tokens with per-token rates solved from the daemon's priced hourly
   aggregates. That makes the session cost an estimate (`≈`). Both include a request's
@@ -106,53 +239,49 @@ itself does not. Status words (`Serving`, `Ready · login ends in …`, errors) 
   extended-TTL cache-write rate (Claude 1h, OpenAI 12h) next to the short-TTL one, and the per-search
   web-search fee, so history rows that report them price like the daemon's (2026-11-11, #278). A model
   whose recent writes were all one TTL takes that TTL's rate for the other.
-  A history row is priced in its own price class (long context, Fast, dated rates): the solver fits
+  The solver prices history by class (long context, Fast or dated rates). It fits
   each class on the `price_classes` parts the daemon prices separately, and the standard rates on the
   rest of each row. A class with no solved rate falls back to the model's standard rates, which
-  understates it; an unbilled refusal costs nothing (2026-11-12, #278, #283).
-- Context fill uses the latest successful main response with nonzero usage (`user`, `sdk` or
-  `other`, including tool continuations). Failed or aborted calls, subagents, recaps and compactions
-  do not replace it. Fresh input + cache reads + cache writes + output count once; extended writes
-  are a subset. Unlike session totals, this excludes earlier turns and sub-inferences.
-  The denominator is the selected `/llmux/models` row, not an auto-compaction threshold.
-  While the first main request is running, its protocol supplies the client label and icon,
-  not a context measurement. Completed main turns take precedence over in-flight requests.
-  `/v1/responses` alone does not identify a Codex picker session. When present, the validated
-  `codex_context_window` on the activity row takes precedence over the catalog, including on
-  replay after the catalog changes. It reflects local cache limits and supported
-  [launcher overrides](models.md#codex-model-picker). A zero hint means the override could not
-  be resolved and the meter is hidden. For example,
-  500k of a 600k extended Astra picker row is 83% and triggers the warning. A raw SDK call
-  to the same endpoint uses public `max_context`: 750k of the 1M row is 75%. Older history,
-  custom catalogs and launches without the picker also use the public row when no hint is present.
-  Managed Codex 0.177.4 sends `thread-id` without `metadata.user_id`. For these turns, llmux
-  derives a tenant-scoped `codex_session_id` from the thread UUID. Dashboard cards and detail
-  links use `c-<uuid>` for these threads so a client-supplied session ID or label cannot join
-  them. In-flight rows, completed requests and history use the same display key. It is never
-  billed or sent upstream. Cache keys never identify a conversation. Without
-  either session signal the request counts toward usage but has no conversation card.
-  For example, 300k on Grok 4.7 is 60%, including its `-build` and `-build-fast` names.
-  Unknown capacity or no measurement hides the percentage. Usage above the catalog window can
-  exceed 100%. Activity and history may carry `context_model` for lookup only; `model` still
-  groups usage. Without that hint (older logs or a client that stripped `[1m]`), only the
-  recorded id or alias is available. See [FAQ](faq.md#why-does-the-dashboard-show-60-when-claude-code-shows-more-room).
+  understates the estimate. An unbilled refusal costs nothing (2026-11-12, #278, #283).
 
-## Run it
+### Context fill
 
-See [`webui/README.md`](../webui/README.md) for settings. A host that already serves soma-work at
-`agents.<domain>` needs three things:
+Administrators see the estimated percentage on the task list and board. Open
+**작업 상세 → 개요** for the token breakdown. At 80% the console flags the
+session. The percentage can exceed 100%. It does not predict when the client
+will compact the conversation.
 
-1. The LaunchAgent from `webui/deploy/ai.2lab.llmux-webui.plist.example`. It binds `127.0.0.1:4780` and sets
-   `AUTH=soma`, `SSO_ORIGIN`, `PUBLIC_ORIGIN` and `COOKIE_DOMAIN`.
-2. The two Caddy sites from `webui/deploy/Caddyfile.example`. They add the `/__llmux/*` bridge, the return
-   after login and the shared logout on `agents.<domain>`, and add `llmux.<domain>` itself.
-3. A certificate and DNS record for `llmux.<domain>`.
+- **Usage** comes from the latest successful main response with nonzero usage
+  (`user`, `sdk` or `other`, including tool continuations). Failed or aborted
+  calls, subagents, recaps and compactions do not replace it. Fresh input,
+  cache reads, cache writes and output count once. Extended writes are a subset.
+  Unlike session totals, this excludes earlier turns and sub-inferences.
+- **Window** comes from the selected `/llmux/models` row. Activity and history
+  can record `context_model` for lookup without changing the served `model`
+  used for totals. Without that hint, only the recorded ID or alias is available.
+  For example, 300k on Grok 4.7 is 60%, including its `-build` and `-build-fast`
+  names. [Why this may differ from Claude Code](faq.md#why-does-the-dashboard-show-60-when-claude-code-shows-more-room).
+- **Codex picker**: a validated `codex_context_window` on a Responses activity
+  row takes precedence even after a catalog change. It reflects local cache limits
+  and supported [launcher overrides](models.md#codex-model-picker). For example,
+  500k of a 600k extended Astra picker window is 83%. A raw SDK call to the same
+  endpoint without a picker hint uses public `max_context`: 750k of the 1M row
+  is 75%. Older history and custom catalogs without a hint also use the public
+  row. A zero hint means an unresolved override. Unknown capacity or no
+  measurement hides the percentage.
 
-How the login works:
+### Session identity
 
-1. The bridge reads the soma-work session cookie.
-2. It checks `/auth/me` for `isAdmin`.
-3. It copies the same token into `llmux_sso`, scoped to the parent domain.
+The client label and icon follow the main turn's protocol, independently of
+which provider served the model. An in-flight request can supply the client
+before the first measurement but cannot replace a measured main turn.
 
-Logging out of soma-work clears `llmux_sso` too. Because the cookie is scoped to the parent domain, every
-`*.<domain>` site on that host receives it. It is `HttpOnly` and `Secure`.
+Managed Codex 0.177.4 sends `thread-id` without `metadata.user_id`. For these
+requests, llmux derives a tenant-scoped `codex_session_id` from the thread UUID.
+The administrator's task, activity link, detail and request pages use the same
+`c-<uuid>` display key, live and on replay. It is not a billing or upstream ID.
+Client metadata and labels can name only bare UUIDs. Managed threads use
+captured requests, never local Claude Code transcripts or subagents. Cache keys
+never identify conversations. Without either session signal a request counts
+toward usage but has no card. Members and account managers see only the public
+task summary, not the session ID, model, context or links.

@@ -31,6 +31,7 @@ COPY src ./src
 COPY bridge/claude-agent.mjs bridge/package.json bridge/package-lock.json ./bridge/
 COPY llmux-islands-core ./llmux-islands-core
 COPY llmux-islands/LlmuxIslands/Resources/snapshot-dashboard.json ./llmux-islands/LlmuxIslands/Resources/snapshot-dashboard.json
+COPY llmux-islands/LlmuxIslands/Core/IslandHoverMachine.swift ./llmux-islands/LlmuxIslands/Core/IslandHoverMachine.swift
 COPY llmux-islands-linux ./llmux-islands-linux
 
 WORKDIR /src/llmux-islands-linux
@@ -52,7 +53,9 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/src/llmux-islands-linux/target \
     cargo build --locked
 RUN /usr/lib/qt6/bin/qmllint \
-    qml/Main.qml qml/Usage.qml qml/Statistics.qml qml/Menu.qml
+    qml/Main.qml qml/IslandMotion.qml qml/Usage.qml qml/Statistics.qml qml/Menu.qml
+RUN /usr/lib/qt6/bin/qmltestrunner -input tests/qml
+RUN QT_SCALE_FACTOR=2 /usr/lib/qt6/bin/qmltestrunner -input tests/qml/tst_island_icon.qml
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/src/llmux-islands-linux/target \
     timeout 20s ./target/debug/llmux-islands-linux --smoke-test
@@ -73,7 +76,10 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
          signature="$(od -An -tx1 -N8 "$file" | tr -d ' \n')"; \
          test "$signature" = "89504e470d0a1a0a"; \
          dimensions="$(od -An -tx1 -j16 -N8 "$file" | tr -d ' \n')"; \
-         case "$dimensions" in 000003c0*) ;; *) exit 1;; esac; \
+         case "$surface:$dimensions" in \
+           usage*:00000296*|statistics*:00000296*|menu*:0000021e*) ;; \
+           *) echo "unexpected island geometry $surface $dimensions"; exit 1;; \
+         esac; \
          hash="$(sha256sum "$file" | cut -d ' ' -f 1)"; \
          case " $hashes " in *" $hash "*) exit 1;; esac; \
          hashes="$hashes $hash"; \
@@ -82,6 +88,7 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     && test -s "$receipt" \
     && test "$(wc -c < "$receipt")" -gt 8000 \
     && test "$(od -An -tx1 -N8 "$receipt" | tr -d ' \n')" = "89504e470d0a1a0a" \
+    && test "$(od -An -tx1 -j16 -N4 "$receipt" | tr -d ' \n')" = "00000296" \
     && receipt_hash="$(sha256sum "$receipt" | cut -d ' ' -f 1)" \
     && case " $hashes " in *" $receipt_hash "*) exit 1;; esac \
     && for label in label-c0x0-p0 label-c3x2-p0 label-notch-c0x0-p0 label-notch-c3x2-p0; do \
@@ -109,6 +116,7 @@ WORKDIR /src
 RUN git init \
     && git add Cargo.toml Cargo.lock LICENSE src bridge llmux-islands-core llmux-islands-linux \
        llmux-islands/LlmuxIslands/Resources/snapshot-dashboard.json \
+       llmux-islands/LlmuxIslands/Core/IslandHoverMachine.swift \
     && git -c user.name='llmux CI' -c user.email='ci@invalid.example' \
        commit -m 'package fixture'
 RUN useradd --uid 1000 --user-group --create-home builder \

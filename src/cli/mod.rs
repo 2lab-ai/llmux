@@ -357,6 +357,13 @@ pub struct KeyArgs {
 pub enum KeyCommand {
     /// Issue a new client key (the secret is shown once, never stored).
     New(KeyNewArgs),
+    /// Delegate or withdraw subscription management without rotating a key.
+    Role {
+        /// Key ID or unique key name.
+        key: String,
+        #[arg(value_parser = ["account-manager", "default"])]
+        role: String,
+    },
     /// List issued keys (metadata only).
     List,
     /// Suspend a key: it 401s from the very next request (no restart).
@@ -477,6 +484,9 @@ pub struct KeyNewArgs {
     /// Issue an ADMIN key (unlocks key management + dashboard remotely).
     #[arg(long)]
     pub admin: bool,
+    /// Manage subscriptions in remote Islands without access to requests or admin settings.
+    #[arg(long, conflicts_with = "admin")]
+    pub account_manager: bool,
 }
 
 #[derive(Debug, Args)]
