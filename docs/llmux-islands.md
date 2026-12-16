@@ -31,6 +31,8 @@ Recent-activity rows use a dark gray background for requests received through th
 
 With a [pool-aware daemon](operational-reference.md#subscription-pools), right-click a tile or use **⋯** on Linux. On Linux v0.2.28, first select **Advanced**.
 
+In Linux preview, pointing at an action or moving to it with the arrow keys highlights it in blue. **Remove…** uses red and asks for confirmation.
+
 - **Pool → Global** makes the subscription available to every key.
 - **Pool → a key** gives that key exclusive access before it uses global subscriptions.
 - **Until next reset → a key** ends the loan one hour before reset. With less time left, the daemon refuses the loan and the app shows the reason.
