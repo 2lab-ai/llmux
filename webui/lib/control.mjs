@@ -305,7 +305,10 @@ export function createControl(options) {
     switch (action) {
       case '': {
         const view = await readControl(request,admin,configPath,key);
-        if (remote) view.remote_login = true;
+        if (remote) {
+          view.remote_login = true;
+          view.browser_login = remote.browserAvailable();
+        }
         return view;
       }
       case 'keys/role': {

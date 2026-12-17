@@ -207,6 +207,7 @@
 .su-login-state .mm { width: 32px; height: 32px; }
 .su-login-state strong { font-size: 19px; letter-spacing: -.025em; }
 .su-auto-message { color: var(--ui-text-secondary); line-height: 1.6; max-width: 35ch; text-wrap: balance; }
+.su-editor input[name="paste-code"] { min-height: 44px; width: 100%; font-size: 16px; }
 .su-login-actions { display: grid; gap: 8px; }
 .su-login-actions:has(> [hidden]:only-child) { display: none; }
 .su-login-actions .ui-btn { justify-content: center; min-height: 44px; text-decoration: none; }

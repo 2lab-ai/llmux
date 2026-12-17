@@ -144,7 +144,6 @@ struct DeviceChallenge {
     device_auth_id: String,
     #[serde(alias = "usercode")]
     user_code: String,
-    #[serde(default)]
     interval: Option<Value>,
 }
 
@@ -153,6 +152,21 @@ struct DeviceGrant {
     authorization_code: String,
     code_challenge: String,
     code_verifier: String,
+}
+
+fn device_backoff(headers: &http::HeaderMap, interval: Duration) -> Duration {
+    let retry = llmux::proxy::forward::parse_retry_after(headers).or_else(|| {
+        let raw = headers.get(http::header::RETRY_AFTER)?.to_str().ok()?;
+        httpdate::parse_http_date(raw)
+            .ok()?
+            .duration_since(std::time::SystemTime::now())
+            .ok()
+    });
+    // Remain cancellable. A longer delay simply reaches the overall limit.
+    retry
+        .unwrap_or(interval + Duration::from_secs(5))
+        .max(interval)
+        .min(Duration::from_secs(320))
 }
 
 async fn codex_device<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
@@ -205,13 +219,16 @@ async fn codex_device<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
             reply = poll.send() => reply.map_err(|_| Failure::Provider)?,
             _ = pipe.receive() => return Err(Failure::Aborted),
         };
-        match response.status() {
-            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(seconds)) => {},
-                _ = pipe.receive() => return Err(Failure::Aborted),
-            },
+        let interval = Duration::from_secs(seconds);
+        let wait = match response.status() {
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => interval,
+            StatusCode::TOO_MANY_REQUESTS => device_backoff(response.headers(), interval),
             StatusCode::OK => break response.json().await.map_err(|_| Failure::Provider)?,
             _ => return Err(Failure::Provider),
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {},
+            _ = pipe.receive() => return Err(Failure::Aborted),
         }
     };
     if grant.authorization_code.is_empty()
@@ -946,8 +963,30 @@ mod tests {
         std::fs::remove_file(config_path).unwrap();
     }
 
+    #[test]
+    fn rate_limits_preserve_the_device_interval_and_accept_http_dates() {
+        let mut headers = HeaderMap::new();
+        let interval = Duration::from_secs(5);
+        assert_eq!(device_backoff(&headers, interval), Duration::from_secs(10));
+        headers.insert(http::header::RETRY_AFTER, "1".parse().unwrap());
+        assert_eq!(device_backoff(&headers, interval), interval);
+        let date = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(180));
+        headers.insert(http::header::RETRY_AFTER, date.parse().unwrap());
+        assert!((170..=180).contains(&device_backoff(&headers, interval).as_secs()));
+    }
+
     #[tokio::test]
     async fn codex_approval_is_polled_and_tokens_never_reach_the_handoff() {
+        codex_approval_fixture(false).await;
+    }
+
+    #[tokio::test]
+    async fn mismatched_pkce_device_grant_never_reaches_the_token_endpoint() {
+        codex_approval_fixture(true).await;
+    }
+
+    async fn codex_approval_fixture(mismatch: bool) {
+        use axum::response::IntoResponse;
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -965,10 +1004,19 @@ mod tests {
             async move {
                 assert_eq!(body["device_auth_id"],"private-device-id");
                 assert_eq!(body["user_code"],"ABCD-1234");
-                if count.fetch_add(1,Ordering::Relaxed)==0 {return (StatusCode::FORBIDDEN,Json(json!({})));}
-                let verifier="v".repeat(43);
-                (StatusCode::OK,Json(json!({"authorization_code":"private-auth-code","code_verifier":verifier,
-                    "code_challenge":URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))})))
+                let n = count.fetch_add(1, Ordering::Relaxed);
+                if !mismatch {
+                    if n == 0 {
+                        return (StatusCode::TOO_MANY_REQUESTS, [("retry-after","2")]).into_response();
+                    }
+                    if n == 1 { return StatusCode::FORBIDDEN.into_response(); }
+                }
+                let verifier = "v".repeat(43);
+                let challenge = if mismatch { "z".repeat(43) } else {
+                    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+                };
+                Json(json!({"authorization_code":"private-auth-code","code_verifier":verifier,
+                    "code_challenge":challenge})).into_response()
             }
         }))
         .route("/oauth/token",post(move|body:String| async move{
@@ -985,8 +1033,9 @@ mod tests {
             input: BufReader::new(rx),
             output: Vec::new(),
         };
-        let account = tokio::time::timeout(
-            Duration::from_secs(8),
+        let began = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
             codex_device(
                 &http_client().unwrap(),
                 &issuer,
@@ -995,10 +1044,17 @@ mod tests {
             ),
         )
         .await
-        .unwrap()
         .unwrap();
+        if mismatch {
+            assert!(matches!(outcome, Err(Failure::BadCallback)));
+            assert!(receiver.try_recv().is_err());
+            worker.abort();
+            return;
+        }
+        let account = outcome.unwrap();
+        assert!(began.elapsed() >= Duration::from_secs(3));
         assert_eq!(account.credential.account_uuid(), Some("test-id"));
-        assert_eq!(observed.load(Ordering::Relaxed), 2);
+        assert_eq!(observed.load(Ordering::Relaxed), 3);
         assert_eq!(
             serde_json::from_slice::<Value>(&pipe.output).unwrap(),
             json!({"verification_uri":format!("{issuer}/codex/device"),"user_code":"ABCD-1234"})

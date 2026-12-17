@@ -69,7 +69,7 @@ export function createLogin(page) {
           const restart = await edit.review('진행 중인 로그인을 취소할까요?',
             '이 브라우저에서 시작한 이전 인증이 남아 있습니다. 해당 인증을 취소한 뒤 '+providers[type]+' 로그인을 시작합니다.',
             '취소하고 다시 시작');
-          if (restart && choosing()) popup = popupWindow();
+          if (restart && choosing() && method !== 'desktop') popup = popupWindow();
           return restart;
         });
     } catch (error) {
@@ -93,6 +93,9 @@ export function createLogin(page) {
     }
     let pending = true, timer, owns, busy = false, shown = false, failures = 0;
     const deadline = Date.now()+300000;
+    let lostReply = false;
+    const checkKey = 'OpenRouter에서 발급된 키를 확인하고 사용하지 않는 키만 폐기하세요.';
+    const unknown = '등록 결과가 불확실합니다. 다시 로그인하기 전에 구독 목록을 확인하세요.';
     function finish() {
       pending = false;
       clearTimeout(timer);
@@ -110,11 +113,12 @@ export function createLogin(page) {
         if (!closed() || !await page.reload(closed) || !closed()) return;
         if (response.cancelled !== true) page.notice('이미 종료된 인증입니다. 구독 목록을 확인하세요.');
       } catch {
-        if (closed()) page.notice('인증 상태를 확인하지 못했습니다. 구독 목록을 새로고침하세요.');
+        if (closed()) page.notice(provider === 'openrouter' ? checkKey : '인증 상태를 확인하지 못했습니다. 구독 목록을 새로고침하세요.');
       }
     }
     function expired(message) {
       if (!owns() || !pending) return;
+      if (lostReply || provider === 'openrouter') return uncertain(lostReply ? unknown : message);
       finish();
       open(title,hint(message || '인증 요청이 만료되었습니다.'),button('done','닫기')+button('new','다시 시작','is-primary'),
         {done:close,new:() => choose(type)});
@@ -126,10 +130,13 @@ export function createLogin(page) {
       open(title,hint('연결된 계정을 확인하고 있습니다.'),button('cancel','닫기'),{cancel:close});
       await connected(result.account,edit.owner(),result.warning);
     }
-    async function uncertain(error) {
+    async function uncertain(reason) {
       finish();
-      await page.reload(owns).catch(() => {});
-      if (owns()) open(title,hint(error.message),button('done','목록 확인','is-primary'),{done:close});
+      const warning = provider === 'openrouter' && !reason?.includes('OpenRouter') ? hint(checkKey) : '';
+      const refreshed = await page.reload(owns).catch(() => false);
+      if (owns()) open(title,hint(reason || unknown)+warning+
+        (refreshed ? '' : hint('구독 목록을 새로고침한 뒤 연결 여부를 확인하세요.')),
+        button('done','목록 확인','is-primary'),{done:close});
     }
     const message = text => { drawer.querySelector('.su-auto-message').textContent = text; };
     const live = text => {
@@ -195,7 +202,8 @@ export function createLogin(page) {
       '<div class="su-login-actions">'+
       (isClaude ? button('read-code','복사한 코드로 연결','is-primary','copy') : '')+
       '<a class="ui-btn su-open-login" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" data-login-link hidden>로그인 창 열기</a></div>'+
-      (provider === 'openrouter' ? hint('OpenRouter에서 새 키가 발급됩니다. 연결이 중단되면 다시 시도하기 전에 발급 내역을 확인하세요.') : '')+
+      (isClaude ? '<input hidden type="text" inputmode="text" class="ui-input" name="paste-code" aria-label="Claude 일회용 인증 코드 붙여넣기" placeholder="길게 눌러 인증 코드 붙여넣기" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="4201">' : '')+
+      (provider === 'openrouter' ? '<p class="su-note" data-openrouter-warning>OpenRouter에서 새 키가 발급됩니다. 연결이 중단되면 다시 시도하기 전에 발급 내역을 확인하세요.</p>' : '')+
       '<div class="su-login-live" role="status" hidden><span class="ui-spinner is-sm" aria-hidden="true"></span><span></span></div>',
       button('cancel','로그인 취소')+'<button type="button" class="ui-btn" data-su="poll" hidden>상태 다시 확인</button>',
       {cancel:close, poll:el => {el.hidden = true; return poll();}, 'read-code':() => readCode(false)},cancel);
@@ -205,6 +213,16 @@ export function createLogin(page) {
       if (isClaude) {
         if (automatic && !returned && shown && document.hasFocus()) void readCode(true);
       } else { clearTimeout(timer); void poll(); }
+    }
+    function pasteTarget() {
+      const input = fieldOf('paste-code');
+      input.hidden = false;
+      input.oninput = () => {
+        const code = claudeCode(input.value,expected);
+        input.value = '';
+        void submitCode(code);
+      };
+      input.focus();
     }
     // No clipboard watcher. Reading is limited to an explicit button or one
     // return to a still-owned, opted-in challenge. Ordinary paste needs neither.
@@ -217,7 +235,10 @@ export function createLogin(page) {
         if (code || !once) return submitCode(code);
         if (owns() && pending) message('Claude에서 Copy code를 누르고 이 창에 붙여넣으세요.');
       } catch {
-        if (owns() && pending) message('클립보드를 읽을 수 없습니다. 이 창에 인증 코드를 붙여넣으면 연결됩니다.');
+        if (owns() && pending && !busy) {
+          message('클립보드를 읽을 수 없습니다. 아래에 인증 코드를 붙여넣으면 연결됩니다.');
+          pasteTarget();
+        }
       } finally { reading = false; }
     }
     function paste(event) {
@@ -237,9 +258,10 @@ export function createLogin(page) {
         await done(await page.post('login/code',{state,code}));
       } catch (err) {
         if (!owns() || !pending) return;
-        if (err.body?.code === 'registration_uncertain') return await uncertain(err);
+        if (err.body?.code === 'registration_uncertain') return await uncertain(err.message);
         if (err.status >= 400 && err.status < 500) return expired(err.message);
         // If the response was lost, query the receipt before trying again.
+        lostReply = true;
         timer = setTimeout(poll,1000);
       } finally { busy = false; }
     }
@@ -252,6 +274,7 @@ export function createLogin(page) {
         if (result.phase !== 'pending') return await done(result);
         if (result.verification_uri && result.user_code) openAuth(result.verification_uri,result.user_code);
         failures = 0;
+        lostReply = false;
         drawer.querySelector('[role="alert"]').hidden = true;
         if (isClaude) {
           live('');
@@ -261,10 +284,11 @@ export function createLogin(page) {
         timer = setTimeout(poll,1800);
       } catch (err) {
         if (!owns() || !pending) return;
-        if (err.body?.code === 'registration_uncertain') return await uncertain(err);
+        if (err.body?.code === 'registration_uncertain') return await uncertain(err.message);
         if ([400,401,403,404,410,412,422].includes(err.status) || err.body?.code === 'provider_key_unconfirmed') {
           return expired(err.message);
         }
+        if (!err.status || err.status >= 500) lostReply = true;
         if (++failures < 4 || err.body?.code === 'busy') timer = setTimeout(poll,2000);
         else {
           live('');
@@ -276,7 +300,7 @@ export function createLogin(page) {
     const timeout = () => expired('로그인 시간이 지났습니다. 구독 목록을 확인한 후 다시 시도하세요.');
     let expiry = setTimeout(() => {
       // A timely approval may still be committing at the five-minute mark.
-      if (busy) expiry = setTimeout(timeout,20000);
+      if (busy || flow === 'browser') expiry = setTimeout(timeout,20000);
       else timeout();
     },300000);
     try {
@@ -287,8 +311,13 @@ export function createLogin(page) {
       return expired('로그인 화면을 열 수 없습니다. 다시 시도하세요.');
     }
     window.addEventListener('focus',wake);
-    if (isClaude) window.addEventListener('paste',paste);
-    else {
+    if (isClaude) {
+      window.addEventListener('paste',paste);
+      if (!navigator.clipboard?.readText) {
+        drawer.querySelector('[data-su="read-code"]').hidden = true;
+        pasteTarget();
+      }
+    } else {
       live('승인 결과를 확인하고 있습니다');
       timer = setTimeout(poll,shown ? 1200 : 0);
     }
@@ -326,7 +355,8 @@ export function createLogin(page) {
       const key = type === 'apikey';
       const method = loginMethod(page.doc,admin,type);
       const label = captions[type]+(key ? ' 추가' : ' 로그인');
-      const detail = key ? '직접 입력' : method === 'code' ? '승인 후 Copy code'
+      const detail = method === 'blocked' ? (page.doc.desktop_login_blocked ? '서버 설정 필요' : 'HTTPS 로그인 설정 필요')
+        : key ? '직접 입력' : method === 'code' ? '승인 후 Copy code'
         : method === 'device' ? '기기 코드로 승인'
         : type === 'openrouter' ? '새 키 발급' : '브라우저에서 승인';
       const action = 'login-'+type;

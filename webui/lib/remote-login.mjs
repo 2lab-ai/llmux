@@ -89,7 +89,7 @@ function startProcess({loginHelper,daemon,configPath},provider,key,flow,webRetur
       if (value.error === 'unconfigured') fail(503,'login_unavailable');
       if (value.error === 'gemini_missing') fail(422,'gemini_missing');
       if (value.error === 'duplicate') fail(409,'duplicate');
-      if (value.error === 'uncertain') fail(502,'registration_uncertain');
+      if (value.error === 'uncertain') fail(502,flow ? 'registration_uncertain' : 'invalid_response');
       if (value.error === 'bad_callback') fail(410,'bad_callback');
       fail(410,'login_failed');
     }
@@ -113,12 +113,15 @@ function startProcess({loginHelper,daemon,configPath},provider,key,flow,webRetur
 export function createRemoteLogin(options,deviceCode) {
   const jobs = new Map();
   const origin = options.publicOrigin;
-  function secureOrigin() {
+  function browserAvailable() {
     try {
       const parsed = new URL(origin);
-      if (parsed.protocol === 'https:' && parsed.origin === origin) return origin;
-    } catch {}
-    fail(503,'login_unavailable');
+      return parsed.protocol === 'https:' && parsed.origin === origin;
+    } catch { return false; }
+  }
+  function secureOrigin() {
+    if (!browserAvailable()) fail(503,'login_unavailable');
+    return origin;
   }
   const nonce = () => randomBytes(32).toString('base64url');
   function clearReturn(job) {
@@ -138,7 +141,7 @@ export function createRemoteLogin(options,deviceCode) {
     jobs.delete(job.state);
     dispose(job);
   }
-  function deviceFailed(job) {
+  function failedAttempt(job) {
     if (job.busy || !jobs.has(job.state)) return;
     // Retain only the scoped failure flag until the original browser polls.
     job.failed = true;
@@ -184,7 +187,7 @@ export function createRemoteLogin(options,deviceCode) {
         proc.read().then(frame => {
           verify(Object.keys(frame).length === 1 && frame.ready === true);
           job.ready = true;
-        }).catch(() => deviceFailed(job));
+        }).catch(() => failedAttempt(job));
       } else {
         verify(Object.keys(initial).length === 1);
         const url = authorizeURL(provider,initial.authorize_url,key,webReturn);
@@ -197,7 +200,7 @@ export function createRemoteLogin(options,deviceCode) {
       proc.closed.then(() => {
         if (job.busy || job.failed) return;
         if (provider !== 'grok' && flow !== 'device') stop(job);
-        else deviceFailed(job);
+        else failedAttempt(job);
       });
       return reply;
     } catch (err) {
@@ -220,20 +223,30 @@ export function createRemoteLogin(options,deviceCode) {
     active(job);
     if (job.sessionId !== actor.sessionId || job.role !== actor.role || job.revision !== actor.revision) fail(403,'forbidden');
     if (params.has('error')) {
-      job.failed = true;
-      dispose(job);
-      return {ok:false};
+      failedAttempt(job);
+      return false;
     }
+    // Once the return matches an authenticated challenge, a malformed
+    // grant is terminal in both the popup and the original accounts tab.
     const code = params.get('code');
-    check(params.getAll('code').length === 1 && !!code && code.length <= 4096 && !/[\s\u0000-\u001f\u007f\ufffd]/.test(code));
-    check(!['access_token','id_token','refresh_token','code_verifier'].some(field=>params.has(field)));
     const clean = new URLSearchParams({code});
     if (google) clean.set('state',job.expectedState);
     const callback = job.webReturn + '?' + clean;
-    check(callback.length <= 8192);
+    if (params.getAll('code').length !== 1 || !code || code.length > 4096 || /[\s\u0000-\u001f\u007f\ufffd]/.test(code) ||
+        ['access_token','id_token','refresh_token','code_verifier'].some(field=>params.has(field)) || callback.length > 8192) {
+      failedAttempt(job);
+      fail(400,'invalid_request');
+    }
     clearReturn(job);
     job.callback = callback;
-    return {ok:true};
+    // A valid return in the final second still needs a separate authorized
+    // POST. Only a matched return can get this grace period, and only once.
+    if (job.deadline - Date.now() < 15000) {
+      clearTimeout(job.timer);
+      job.deadline = Date.now()+15000;
+      job.timer = setTimeout(()=>stop(job),15000);
+    }
+    return true;
   }
 
   async function login(input,key) {
@@ -261,6 +274,10 @@ export function createRemoteLogin(options,deviceCode) {
         return {phase:'error',error:'로그인에 실패했습니다.'};
       }
       if (action === 'login/cancel') {
+        if (job.exchanging) {
+          if (!job.committing) stop(job);
+          fail(409,'provider_key_unconfirmed');
+        }
         if (job.committing) return {ok:true,cancelled:false};
         stop(job);
         return {ok:true,cancelled:true};
@@ -288,6 +305,7 @@ export function createRemoteLogin(options,deviceCode) {
             verify(Object.keys(frame).length === 1 && frame.authorize_exchange === true);
             if (!await input.authorizeLogin()) fail(403,'forbidden');
             active(job);
+            job.exchanging = true;
             job.proc.write('exchange');
             frame = await job.proc.read();
           }
@@ -313,7 +331,10 @@ export function createRemoteLogin(options,deviceCode) {
         job.timer.unref();
         return receipt;
       } catch (err) {
-        if (job.committing && (!err.publicBody || ['login_unavailable','invalid_response','login_expired'].includes(err.publicBody.code))) {
+        if (job.exchanging) {
+          fail([401,403].includes(err.status) ? err.status : 409,'provider_key_unconfirmed');
+        }
+        if (job.flow && job.committing && (!err.publicBody || ['login_unavailable','invalid_response','login_expired'].includes(err.publicBody.code))) {
           fail(502,'registration_uncertain');
         }
         throw err;
@@ -324,5 +345,5 @@ export function createRemoteLogin(options,deviceCode) {
       fail(503,'login_unavailable');
     }
   }
-  return Object.assign(login,{returnBrowser});
+  return Object.assign(login,{returnBrowser,browserAvailable});
 }

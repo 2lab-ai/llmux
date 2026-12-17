@@ -426,7 +426,7 @@ async function handler(req, res) {
       const actor = await identify(req,res,false,false);
       const incoming = new URL(p + url.search, PUBLIC_ORIGIN);
       const result = await control.returnBrowser(incoming,{role:actor.role,sessionId:actor.sessionId,revision:actor.doc.revision});
-      return returnPage(res,result.ok === true);
+      return returnPage(res,result);
     } catch { return returnPage(res,false); }
   }
   if (p.startsWith('/llmux/')) {

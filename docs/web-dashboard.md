@@ -89,8 +89,9 @@ requires no desktop software on the device used to sign in.
 - **Claude** shows **Copy code** after approval. Select it and return to
   the dashboard. If you opted in before opening Claude, the dashboard
   attempts one clipboard read on return. Otherwise choose **복사한 코드로 연결**
-  or paste in the open drawer. This also works if the browser denied
-  automatic access. Only a code bound to the current login is submitted.
+  or paste in the open drawer. If clipboard access is unavailable or
+  denied, press and hold the paste field on a touch screen. The field
+  clears immediately. Only a code bound to the current login is submitted.
   There is no URL field or separate save step.
 - **ChatGPT · Codex** and **Grok** use device approval. Enter the displayed
   code on the provider's page if prompted. ChatGPT may require enabling

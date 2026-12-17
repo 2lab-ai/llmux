@@ -70,3 +70,5 @@ zstd = "0.13"
 libc = "0.2"
 
 [dev-dependencies]
+# HTTP-date Retry-After values in the WebUI login example (already used by hyper).
+httpdate = "1.0.3"
