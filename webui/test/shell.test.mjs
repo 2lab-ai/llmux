@@ -22,7 +22,7 @@ test('route + detail permissions agree when restoring history or opening a deep 
     assert.deepEqual(destination(who, new URL('/?session=' + sid, url)), { view: 'sessions', session: null });
     assert.equal(viewsFor(who).includes('users'), false);
   }
-  assert.deepEqual(viewsFor(manager), ['sessions', 'accounts', 'pools']);
+  assert.deepEqual(viewsFor(manager), ['accounts', 'pools', 'sessions']);
   assert.deepEqual(viewsFor(member), ['sessions']);
   assert.deepEqual(viewsFor({ role: 'anonymous' }), []);
   assert.equal(destination(admin, new URL('/?session=../dashboard', url)).session, null);
@@ -30,6 +30,33 @@ test('route + detail permissions agree when restoring history or opening a deep 
   assert.equal(sessionChanged(admin, { ...admin, role: 'member' }), true);
   assert.equal(sessionChanged(admin, { ...admin, csrf: 'two' }), true);
   assert.equal(sessionChanged(admin, structuredClone(admin)), false);
+});
+
+test('home is accounts for authorized operators and tasks for everyone else', () => {
+  const visit = (who, path) => destination(who, new URL(path, 'https://example.org'));
+  for (const who of [admin,manager]) {
+    assert.equal(visit(who, '/').view, 'accounts');
+    assert.equal(visit(who, '/?utm_source=test').view, 'accounts');
+    assert.equal(viewsFor(who)[0], 'accounts');
+    assert.equal(visit(who, '/accounts').view, 'accounts');
+    for (const path of ['/tasks','/?layout=board','/?layout=list','/?aux=1','/?user=somebody','/?session='+sid]) {
+      assert.equal(visit(who,path).view,'sessions',path);
+    }
+  }
+  assert.equal(visit(member,'/').view,'sessions');
+  assert.equal(visit(admin,'/?anon=1').view,'sessions');
+  assert.equal(visit(admin,'/?shot').view,'sessions');
+  assert.deepEqual(visit(admin,'/tasks?session='+sid), {view:'sessions',session:sid});
+  for (const who of [manager, member]) assert.equal(visit(who,'/tasks?session='+sid).session,null);
+});
+
+test('tasks starts in kanban, and list is a stable explicit preference in the URL', () => {
+  for (const admin of [true,false]) {
+    assert.equal(readFilters(new URLSearchParams(),admin).layout,'board');
+    const list=readFilters(new URLSearchParams('layout=list'),admin);
+    assert.equal(list.layout,'list');
+    assert.equal(readFilters(taskQuery(list),admin).layout,'list');
+  }
 });
 
 test('filter URLs round-trip public selections and never serialize prompt search or private parameters', () => {

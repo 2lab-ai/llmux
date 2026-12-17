@@ -233,6 +233,7 @@ test('every private API and page denies unauthorized roles before reading the da
     assert.equal((await f.get(name, '/')).status, 200);
   }
   assert.ok(!f.calls.some(p => /raw-io|keys|status/.test(p)));
+  for (const role of ['owner','manager','member']) assert.equal((await f.get(role, '/tasks')).status,200);
   for (const p of ['/accounts', '/pools']) assert.equal((await f.get('manager', p)).status, 200);
   for (const p of ['/settings', '/access', '/activity', '/users']) assert.equal((await f.get('owner', p)).status, 200);
 });

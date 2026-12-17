@@ -4,6 +4,11 @@ Follow your team's tasks, lend a subscription and check whether a setting
 took effect. The console runs from source beside the shared daemon.
 See [installation and SSO](../webui/README.md).
 
+Administrators and account managers open the account dashboard at `/`
+or `/accounts`. Use **계정 → 구독 계정** to manage a subscription. The logo
+returns to the first page allowed for your role. Members start on the team
+board and receive no subscription data.
+
 ## Roles
 
 Sign in through the configured dashboard. The account menu shows your current
@@ -54,8 +59,9 @@ The administrator key type is managed separately by the CLI.
 
 ## Follow team tasks
 
-**작업** opens a list grouped by 실행 중, 대기 중 and 지난 작업. Switch to 보드
-for columns. Filter by status, owner or source and sort by recency or request
+**작업** (`/tasks`) opens the kanban board grouped by 실행 중, 대기 중 and 지난 작업.
+Choose **목록** for the compact list (`/tasks?layout=list`). Existing task links
+at the root still open the board or the requested session. Filter by status, owner or source and sort by recency or request
 count. The 30-minute summary groups tasks by their last activity. Search terms
 stay in the tab. Back returns to your filters after inspecting a task.
 
@@ -74,7 +80,7 @@ or a context window at least 80% full.
 
 ## Connect a subscription
 
-1. In **구독 → 구독 추가**, choose Claude, Codex, Grok or Gemini. Check which
+1. In **계정 → 구독 추가**, choose Claude, Codex, Grok or Gemini. Check which
    browser will open. For Gemini, review the provider terms and account
    suspension risk before continuing. The server needs an OAuth client.
 2. With the [login helper](../webui/README.md#provider-sign-in-without-a-host-desktop),
@@ -116,7 +122,7 @@ before changing its settings or removing it.
 
 ## Assign capacity
 
-In **구독**, check the provider, state, weekly quota, reset and current pool.
+In **계정**, check the provider, state, weekly quota, reset and current pool.
 The display menu sets remaining or used quota, reset countdown or UTC time,
 sort order, compact rows and whether to hide exhausted accounts in this tab.
 

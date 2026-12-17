@@ -1,6 +1,6 @@
 // Pure view rules shared by the shell, the task list and the request inspector.
 export const pages = {
-  sessions: '작업', users: '사용량', activity: '요청', accounts: '구독', pools: '사용자별 풀',
+  accounts: '계정', pools: '사용자별 풀', sessions: '작업', users: '사용량', activity: '요청',
   settings: '설정', access: '웹 접근 권한', keys: 'API 키 권한',
 };
 export const roles = { admin: '관리자', account_manager: '계정 관리자', member: '일반 멤버' };
@@ -9,13 +9,20 @@ export const validSid = s => typeof s === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{
 
 export function viewsFor(who) {
   if (isAdmin(who)) return Object.keys(pages);
-  if (who?.role === 'account_manager') return ['sessions', 'accounts', 'pools'];
+  if (who?.role === 'account_manager') return ['accounts', 'pools', 'sessions'];
   return who?.role === 'member' ? ['sessions'] : [];
 }
 
 export function destination(who, url) {
-  const path = url.pathname.replace(/^\/|\/$/g, '');
-  const view = viewsFor(who).includes(path) ? path : 'sessions';
+  const paths = viewsFor(who);
+  let path = url.pathname.replace(/^\/|\/$/g, '');
+  if (!path) {
+    const taskLink = ['session','layout','user','source','status','sort','aux','anon','shot']
+      .some(key => url.searchParams.has(key));
+    path = taskLink ? 'sessions' : paths[0];
+  }
+  if (path === 'tasks') path = 'sessions';
+  const view = paths.includes(path) ? path : 'sessions';
   const sid = url.searchParams.get('session');
   return { view, session: isAdmin(who) && validSid(sid) ? sid : null };
 }
@@ -83,7 +90,7 @@ export function readFilters(params, admin) {
     source: pick(params.get('source'), admin ? [...sources, 'remote', 'host'] : sources),
     status: pick(params.get('status'), ['running', 'waiting', 'done']),
     sort: pick(params.get('sort'), admin ? ['tokens', 'requests'] : ['requests'], 'recent'),
-    layout: pick(params.get('layout'), ['board'], 'list'),
+    layout: pick(params.get('layout'), ['list'], 'board'),
     aux: admin && params.get('aux') === '1',
     q: '',
   };
@@ -94,7 +101,7 @@ export function taskQuery(f) {
   const params = new URLSearchParams();
   for (const key of ['user', 'source', 'status']) if (f[key]) params.set(key, f[key]);
   if (f.sort !== 'recent') params.set('sort', f.sort);
-  if (f.layout === 'board') params.set('layout', f.layout);
+  if (f.layout === 'list') params.set('layout', 'list');
   if (f.aux) params.set('aux', '1');
   return params;
 }

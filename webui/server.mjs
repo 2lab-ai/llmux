@@ -399,7 +399,7 @@ async function handler(req, res) {
   const isApi = p.startsWith('/api/');
   const method = req.method;
   const read = method === 'GET' || method === 'HEAD';
-  const pageRoute = p === '/' || ADMIN_PAGES.has(p) || MANAGEMENT_PAGES.has(p);
+  const pageRoute = p === '/' || p === '/tasks' || ADMIN_PAGES.has(p) || MANAGEMENT_PAGES.has(p);
   const bridge = AUTH && p === '/__llmux/bridge';
   const json = (obj, status = 200) => {
     res.writeHead(status, { ...sec, 'content-type': 'application/json' });
