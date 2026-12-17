@@ -131,7 +131,7 @@ const operations = {
     /^(?!sk-|eyJ)[a-zA-Z0-9._~-]{8,4096}#[a-zA-Z0-9_-]{43}$/.test(v)}],
   'login/complete': [null, { state:identifier, callback:v => typeof v === 'string' && v.length <= 8192 &&
     /^http:\/\/localhost:\d+\/[^\s\\#\x00-\x1f\x7f]+$/.test(v) }],
-  'login/status': ['/llmux/login/status', { state:identifier }],
+  'login/status': ['/llmux/login/status', { state:identifier, wait:confirmed }, ['state']],
   'login/cancel': ['/llmux/login/cancel', { state:identifier }]
 };
 const managerActions = new Set(['pause-account', 'remove-account', 'pools/assign', 'keys/pools',

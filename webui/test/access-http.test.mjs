@@ -1,5 +1,6 @@
 // Real WebUI HTTP requests against a private issuer, daemon and temporary config.
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { installHelper } from './fixtures/remote-login.mjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -730,6 +731,18 @@ test('automatic web returns never carry through SSO and require the original ses
   assert.ok(success.headers.get('content-security-policy').includes("default-src 'none'"));
   const html=await success.text();
   assert.match(html,/history.replaceState/);
+  // An ordinary manually opened browser tab may refuse window.close().
+  // Do not race the registering status POST with a stale Accounts reload.
+  const code=html.match(/<script nonce="[^"]+">([\s\S]+?)<\/script>/)[1];
+  for (const throws of [false,true]) {
+    const events=[];
+    const window={close(){events.push('close');if(throws)throw new Error('unavailable');}};
+    const history={replaceState(_s,_t,path){events.push(path);}};
+    const location={replace(){events.push('navigation');}};
+    runInNewContext(code,{window,history,location,setTimeout:fn=>fn()});
+    assert.deepEqual(events,['/accounts','close']);
+    assert.match(html,/원래 계정/);
+  }
   assert.doesNotMatch(html,/PRIVATE_MARKER|<script src=/);
   assert.equal((await f.get('manager',path)).status,400);
   assert.equal(fs.existsSync(f.config+'.committed'),false);
@@ -758,4 +771,81 @@ test('only a transient identity outage is retried on a browser return', async t=
   assert.equal(count,3);
   assert.equal(fs.existsSync(f.config+'.exchanged'),false);
   assert.equal((await (await send('status',{state:a.state})).json()).phase,'done');
+});
+
+test('the subscription menu sees Google readiness without client settings or a path', async t=>{
+  const f=await fixture(t,{remoteLogin:true,publicOrigin:'https://dash.example.test'});
+  const view=async()=> (await f.get('manager','/api/control')).json();
+  assert.equal((await view()).gemini_login,false);
+  const config=JSON.parse(fs.readFileSync(f.config,'utf8'));
+  config.gemini={client_id:'PRIVATE-client',client_secret:' '};
+  fs.writeFileSync(f.config,JSON.stringify(config));
+  assert.equal((await view()).gemini_login,false);
+  config.gemini.client_secret='PRIVATE-client-secret';
+  fs.writeFileSync(f.config,JSON.stringify(config));
+  const current=await view();
+  assert.equal(current.gemini_login,true);
+  assert.doesNotMatch(JSON.stringify(current),/PRIVATE|client_id|client_secret|config\.json/);
+});
+
+test('a long-lived approval request rechecks permission on wake and never registers after revocation',async t=>{
+  const f=await fixture(t,{remoteLogin:true,publicOrigin:'https://dash.example.test'});
+  const save=JSON.parse(fs.readFileSync(f.config,'utf8'));
+  fs.writeFileSync(f.config,JSON.stringify({...save,mode:'approval'}));
+  const {csrf}=await f.who('manager');
+  const post=(action,body)=>f.post('manager',csrf,body,{},'/api/control/login/'+action);
+  const {state}=await (await post('start',{provider:'codex',flow:'device'})).json();
+  let seen=0;
+  const entered=new Promise(resolve=>{f.onAuth=()=>{if(++seen===2)resolve();};});
+  const attempt=post('status',{state,wait:true});
+  await entered;
+  // Wait for the first POST to take ownership, without changing its authority.
+  let busy=false;
+  for (let n=0;n<20;n++) {
+    const other=await post('status',{state,wait:true});
+    if(other.status===409){busy=true;break;}
+  }
+  assert.ok(busy);
+  f.write({...initial,revision:1,grants:[member]});
+  fs.writeFileSync(f.config+'.approved','codex');
+  assert.equal((await attempt).status,403);
+  assert.equal(fs.existsSync(f.config+'.committed'),false);
+});
+
+test('disconnect releases a pending wait so the original session can recover immediately',{timeout:8500},async t=>{
+  const f=await fixture(t,{remoteLogin:true,publicOrigin:'https://dash.example.test'});
+  const save=JSON.parse(fs.readFileSync(f.config,'utf8'));
+  fs.writeFileSync(f.config,JSON.stringify({...save,mode:'approval'}));
+  const {csrf}=await f.who('manager');
+  const post=(action,body)=>f.post('manager',csrf,body,{},'/api/control/login/'+action);
+  const {state}=await (await post('start',{provider:'codex',flow:'device'})).json();
+  let entered;
+  const started=new Promise(resolve=>{entered=resolve;});
+  let count=0;
+  f.onAuth=()=>{if(++count===2)entered();};
+  const abort=new AbortController();
+  const body={state,wait:true};
+  const request=f.get('manager','/api/control/login/status',{
+    method:'POST',body:JSON.stringify(body),signal:abort.signal,
+    headers:{'content-type':'application/json','x-llmux-csrf':csrf,origin:'https://dash.example.test'}
+  });
+  const dropped=assert.rejects(request,err=>err.name==='AbortError');
+  await started;
+  assert.equal((await post('status',body)).status,409);
+  abort.abort();
+  await dropped;
+  await new Promise(resolve=>setTimeout(resolve,100));
+  let signal;
+  const auth=new Promise(resolve=>{signal=resolve;});
+  count=0;
+  f.onAuth=()=>{if(++count===2)signal();};
+  const next=post('status',body);
+  await auth;
+  await new Promise(resolve=>setTimeout(resolve,100));
+  assert.equal(fs.existsSync(f.config+'.committed'),false);
+  fs.writeFileSync(f.config+'.approved','codex');
+  const result=await next;
+  assert.equal(result.status,200);
+  assert.equal((await result.json()).phase,'done');
+  assert.equal(fs.readFileSync(f.config+'.committed','utf8'),'codex');
 });

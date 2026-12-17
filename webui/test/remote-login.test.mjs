@@ -50,7 +50,7 @@ async function setup(t, options = {}) {
   const post = (action,body,options = {}) => control({action:'login/' + action, method:'POST', role:'account_manager',
     sessionId:'one', revision:1, authorizeLogin:async () => true, body,...options});
   const start = (provider = 'codex',options) => post('start',{provider},options);
-  return {start,post,mode,control,calls,exchanged:()=>readFile(configPath + '.exchanged','utf8'),keyRequest:()=>keyRequest,committed:()=>readFile(configPath + '.committed','utf8')};
+  return {start,post,mode,approve:provider=>writeFile(configPath+'.approved',provider),control,calls,exchanged:()=>readFile(configPath + '.exchanged','utf8'),keyRequest:()=>keyRequest,committed:()=>readFile(configPath + '.committed','utf8')};
 }
 
 const callback = 'http://localhost:1455/auth/callback?code=PRIVATE&state=' + 'S'.repeat(43);
@@ -502,4 +502,139 @@ test('Claude code validation depends on the login state, independently of the da
   const a=await f.post('start',{provider:'claude',flow:'code'});
   assert.equal((await f.post('code',claudeReply(a))).phase,'done');
   assert.equal(await f.committed(),'claude');
+});
+
+test('one waiting device request completes after provider approval without another browser action',{timeout:6000},async t=>{
+  const f=await setup(t);
+  await f.mode('approval');
+  const {state}=await f.post('start',{provider:'codex',flow:'device'});
+  const pending=f.post('status',{state,wait:true});
+  const second=f.post('status',{state,wait:true});
+  await denied(second,409);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+  await f.approve('codex');
+  const receipt=await pending;
+  assert.equal(receipt.phase,'done');
+  assert.deepEqual(await f.post('status',{state}),receipt);
+  assert.equal(await f.committed(),'codex');
+  assert.deepEqual(f.calls,['/llmux/keys']);
+});
+
+test('cancelling an outstanding wait wakes it without writing or waiting for the provider',{timeout:6000},async t=>{
+  const f=await setup(t);
+  await f.mode('approval');
+  const {state}=await f.post('start',{provider:'grok',flow:'device'});
+  const stopped=denied(f.post('status',{state,wait:true}),410);
+  assert.equal((await f.post('cancel',{state})).cancelled,true);
+  await stopped;
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+});
+
+test('one status wait still checks the active grant before a device write',async t=>{
+  const f=await setup(t);
+  await f.mode('approval');
+  const {state}=await f.post('start',{provider:'grok',flow:'device'});
+  let checks=0;
+  const blocked=denied(f.post('status',{state,wait:true},{authorizeLogin:async()=>{checks++;return false;}}),403);
+  await f.approve('grok');
+  await blocked;
+  assert.equal(checks,1);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+});
+
+test('an HTTPS approval only wakes its own waiting status request and is not reusable',{timeout:6000},async t=>{
+  const f=await setup(t,{publicOrigin:'https://dash.example.test'});
+  const actor={role:'account_manager',sessionId:'one',revision:1};
+  const a=await f.post('start',{provider:'gemini',flow:'browser'});
+  const pending=f.post('status',{state:a.state,wait:true});
+  const url=googleReturn(a);
+  await denied(f.control.returnBrowser(url,{...actor,revision:2}),403);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+  await f.control.returnBrowser(url,actor);
+  assert.equal((await pending).phase,'done');
+  await denied(f.control.returnBrowser(url,actor),410);
+  assert.equal(await f.committed(),'gemini');
+});
+
+test('a bounded wait returns pending and releases its slot, and cannot extend or authorize a job',async t=>{
+  const f=await setup(t,{loginWaitMs:70});
+  await f.mode('approval');
+  const {state}=await f.post('start',{provider:'grok',flow:'device'});
+  await denied(f.post('status',{state,wait:false}),400);
+  await denied(f.post('status',{state,wait:600000}),400);
+  await denied(f.post('status',{state,wait:true},{sessionId:'different'}),403);
+  for(let n=0;n<2;n++) assert.equal((await f.post('status',{state,wait:true})).phase,'pending');
+  await f.post('cancel',{state});
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+});
+
+test('a pending wait can never renew an unapproved challenge',async t=>{
+  const f=await setup(t,{loginTimeoutMs:10000,loginWaitMs:3500});
+  await f.mode('approval');
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});
+  const {state}=await f.post('start',{provider:'codex',flow:'device'});
+  for(let n=0;n<2;n++){
+    const p=f.post('status',{state,wait:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    t.mock.timers.tick(3500);
+    assert.equal((await p).phase,'pending');
+  }
+  const last=denied(f.post('status',{state,wait:true}),410);
+  await new Promise(resolve=>setImmediate(resolve));
+  t.mock.timers.tick(3001);
+  await last;
+  await denied(f.post('status',{state}),410);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+});
+
+test('cancellation during OpenRouter registration warns until a saved receipt is available',async t=>{
+  const f=await setup(t,{publicOrigin:'https://dash.example.test'});
+  const actor={role:'admin',sessionId:'one',revision:1};
+  await f.mode('slow');
+  const a=await f.post('start',{provider:'openrouter',flow:'browser'},actor);
+  const url=new URL(new URL(a.authorize_url).searchParams.get('callback_url')+'?code=PRIVATE_MARKER');
+  await f.control.returnBrowser(url,actor);
+  const body={state:a.state};
+  const finish=f.post('status',body,actor);
+  for(let n=0;n<100&&!await f.committed().catch(()=>false);n++) await delay(10);
+  assert.equal(await f.committed(),'openrouter');
+  const cancellation=f.post('cancel',body,actor);
+  await assert.rejects(cancellation,err=>err.status===409 && err.publicBody?.code==='provider_key_unconfirmed' && err.publicBody.saving===true);
+  const result=await finish;
+  assert.equal(result.phase,'done');
+  assert.deepEqual(await f.post('status',body,actor),result);
+  assert.equal((await f.post('cancel',body,actor)).cancelled,false);
+});
+
+test('a disconnect during the final identity lookup leaves the approval for a live request',{timeout:6000},async t=>{
+  const f=await setup(t);
+  await f.mode('approval');
+  const {state}=await f.post('start',{provider:'codex',flow:'device'});
+  const abort=new AbortController();
+  const blocked=denied(f.post('status',{state,wait:true},{
+    signal:abort.signal,authorizeWrite:async()=>{abort.abort();return true;}
+  }),410);
+  await f.approve('codex');
+  await blocked;
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+  assert.equal((await f.post('status',{state})).phase,'done');
+  assert.equal(await f.committed(),'codex');
+});
+
+test('a timely device grant outlives its original timeout during identity lookup',{timeout:6000},async t=>{
+  const f=await setup(t,{loginTimeoutMs:10000});
+  await f.mode('approval');
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});
+  const {state}=await f.post('start',{provider:'codex',flow:'device'});
+  t.mock.timers.tick(9500);
+  let calls=0;
+  const pending=f.post('status',{state,wait:true},{authorizeWrite:async()=>{
+    calls++;
+    t.mock.timers.tick(1500);
+    return true;
+  }});
+  await f.approve('codex');
+  assert.equal((await pending).phase,'done');
+  assert.equal(calls,1);
+  assert.equal(await f.committed(),'codex');
 });

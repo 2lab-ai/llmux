@@ -327,7 +327,7 @@ export function createControl(options) {
       case 'login/status':
       case 'login/cancel': {
         if (!remote) {
-          if (body.flow) fail(503, 'login_unavailable');
+          if (body.flow || body.wait) fail(503, 'login_unavailable');
           return loginAction(request,input,path);
         }
         // Check daemon capability before the last SSO grant check. A

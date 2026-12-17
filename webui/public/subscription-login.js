@@ -1,7 +1,56 @@
 import { icon } from '/ui/icons.js';
 import { back,button,esc,field,hint } from './subscription-editor.js';
 import '/ui/copy-field.js';
-import { claudeCode,loginLink,loginMethod,poolName,providerID,providers,rosterName,startLogin,subscription } from './subscription-model.js';
+import { claudeCode,loginLink,loginMethod,providerID,providers,rosterName,startLogin,subscription } from './subscription-model.js';
+
+// A device approval ends on the provider's origin. Give the popup a blank
+// opener with no UI, scripts or data of its own. Its sandbox is inherited by
+// the new top-level window. In particular, never allow navigation of the
+// Accounts tab or escape from the sandbox. No provider is loaded in a frame.
+// Detaching its opener entirely would also prevent close() in WebKit/Blink.
+function deviceController() {
+  const frame = document.createElement('iframe');
+  frame.hidden = true;
+  frame.title = '구독 로그인 창 제어';
+  frame.referrerPolicy = 'no-referrer';
+  frame.sandbox = 'allow-popups allow-same-origin allow-forms allow-scripts';
+  document.body.append(frame);
+  return frame;
+}
+
+function approvalWindow(device,frame) {
+  let win, launched = false;
+  function dispose() {
+    try {
+      // HTTPS providers have a self-closing callback. Never try to navigate
+      // their detached window or read a cross-origin page after launch.
+      if (win && (!launched || device) && !win.closed) win.close();
+    } catch { /* The provider may have isolated the browsing context. */ }
+    win = undefined;
+  }
+  try {
+    const owner = device ? frame?.contentWindow : window;
+    if (device && owner?.location.href !== 'about:blank') return null;
+    win = owner?.open('about:blank','_blank','popup,width=560,height=760');
+    if (!win) { dispose(); return null; }
+    if (!device) win.opener = null;
+    win.document.title = 'llmux · 로그인';
+    win.document.documentElement.lang = 'ko';
+    win.document.body.textContent = '로그인 페이지를 열고 있습니다…';
+    win.document.body.style.cssText = 'font:15px system-ui;text-align:center;padding-top:25vh;color-scheme:light dark';
+  } catch { dispose(); return null; }
+  return {
+    dispose,
+    navigate(link) {
+      if (launched || !win || win.closed) return false;
+      try {
+        win.location.replace(link);
+        launched = true;
+        return true;
+      } catch { dispose(); return false; }
+    }
+  };
+}
 
 // OAuth state stays in this editor closure. The provider
 // returns the result. Only this signed-in session can finish registration.
@@ -23,41 +72,30 @@ export function createLogin(page) {
       page.notice('인증한 계정을 현재 목록에서 찾지 못했습니다. 새로고침하세요.');
       return;
     }
-    open('구독 연결 완료',`<strong class="su-name">${esc(a.name)}</strong>
-      ${warning === 'project_unresolved' ? hint('Gemini 프로젝트를 아직 확인하지 못했습니다. 첫 요청에서 자동으로 다시 확인합니다.') : ''}
-      ${hint('현재 배정 · '+poolName(page.doc,a.pool))}${hint('공용 풀의 구독은 모든 사용자가 쓸 수 있습니다. 특정 사용자에게만 배정하려면 풀을 변경하세요.')}`,
-      button('done','닫기')+button('assign','풀 배정','is-primary'),{
-        done:close, assign:() => page.pools.assign(a,() => page.account(a.name))
-      });
+    close();
+    page.revealAccount(a,warning);
   };
 
-  // Reserve the popup within the click gesture. Detach the opener before
-  // crossing origins. Device responses are polled; never inspect its DOM.
-  function popupWindow() {
-    const win = window.open('about:blank','_blank','popup,width=560,height=760');
-    if (win) {
-      win.opener = null;
-      win.document.title = 'llmux · 로그인';
-      win.document.documentElement.lang = 'ko';
-      win.document.body.textContent = '로그인 페이지를 열고 있습니다…';
-      win.document.body.style.cssText = 'font:15px system-ui;text-align:center;padding-top:25vh;color-scheme:light dark';
-    }
-    return win;
+  let waitingPopup, controller;
+  function releaseController() {
+    controller?.remove();
+    controller = undefined;
   }
-
-  let waitingPopup;
+  function dismissPicker() {
+    waitingPopup?.();
+    releaseController();
+  }
   async function begin(type) {
     const provider = providerID(type);
     const title = providers[type]+' 로그인';
     const method = loginMethod(page.doc,admin,type);
     if (method === 'blocked') return;
     const flow = page.doc.remote_login ? method : null;
-    let automatic = flow === 'code' && fieldOf('auto-code')?.checked;
-    let popup = method === 'desktop' ? null : popupWindow();
+    let popup = method === 'desktop' ? null : approvalWindow(method === 'device',controller);
     const choosing = edit.owner();
     const controls = drawer.querySelector('.su-providers');
     controls.disabled = true;
-    const closePopup = () => { try { if (popup && !popup.closed) popup.close(); } catch {} };
+    const closePopup = () => { popup?.dispose(); popup = null; };
     waitingPopup = closePopup;
     let started;
     try {
@@ -69,7 +107,7 @@ export function createLogin(page) {
           const restart = await edit.review('진행 중인 로그인을 취소할까요?',
             '이 브라우저에서 시작한 이전 인증이 남아 있습니다. 해당 인증을 취소한 뒤 '+providers[type]+' 로그인을 시작합니다.',
             '취소하고 다시 시작');
-          if (restart && choosing() && method !== 'desktop') popup = popupWindow();
+          if (restart && choosing() && method !== 'desktop') popup = approvalWindow(method === 'device',controller);
           return restart;
         });
     } catch (error) {
@@ -100,9 +138,9 @@ export function createLogin(page) {
       pending = false;
       clearTimeout(timer);
       clearTimeout(expiry);
-      window.removeEventListener('paste',paste);
       window.removeEventListener('focus',wake);
       closePopup();
+      releaseController();
     }
     async function cancel() {
       if (!pending) return;
@@ -110,9 +148,28 @@ export function createLogin(page) {
       const closed = edit.owner();
       try {
         const response = await page.post('login/cancel',{state});
-        if (!closed() || !await page.reload(closed) || !closed()) return;
+        if (!await page.reload(closed) || !closed()) return;
         if (response.cancelled !== true) page.notice('이미 종료된 인증입니다. 구독 목록을 확인하세요.');
-      } catch {
+      } catch (error) {
+        if (!closed()) return;
+        if (provider === 'openrouter' && error.body?.code === 'provider_key_unconfirmed' && error.body.saving === true) {
+          // Cancellation lost the race with registration. Do not submit
+          // another grant. Recover the receipt or keep the key warning.
+          for (let n=0;n<12 && closed();n++) {
+            try {
+              const result = await page.post('login/status',{state});
+              if (!closed()) return;
+              if (result.phase === 'done' && result.account) {
+                await connected(result.account,closed,result.warning);
+                return;
+              }
+              break;
+            } catch (err) {
+              if (err.body?.code !== 'busy') break;
+              await new Promise(resolve=>setTimeout(resolve,1400));
+            }
+          }
+        }
         if (closed()) page.notice(provider === 'openrouter' ? checkKey : '인증 상태를 확인하지 못했습니다. 구독 목록을 새로고침하세요.');
       }
     }
@@ -144,12 +201,14 @@ export function createLogin(page) {
       box.hidden = !text;
       if (text) box.lastElementChild.textContent = text;
     };
-    const isClaude = flow === 'code';
-    let expected, reading = false, returned = false;
+    const manual = flow === 'code';
+    const waiting = flow === 'browser' || flow === 'device';
+    let longPoll = waiting;
+    let expected;
     const openAuth = (raw,code) => {
       if (shown) return;
       const link = loginLink(provider,raw);
-      if (isClaude) {
+      if (manual) {
         expected = new URL(link).searchParams.get('state');
         if (!/^[\w-]{43}$/.test(expected || '')) throw new Error('인증 요청을 확인할 수 없습니다.');
       }
@@ -162,97 +221,63 @@ export function createLogin(page) {
         region.hidden = false;
       }
       shown = true;
-      let launched = false;
-      try {
-        if (popup && !popup.closed) {
-          popup.location.replace(link);
-          // The provider now owns this window. Safari refuses even a close
-          // after the opener is detached. Our own HTTPS returns self-close.
-          popup = null;
-          launched = true;
-        }
-      } catch {}
-      if (isClaude) {
-        message(automatic
-          ? 'Claude에서 승인한 뒤 Copy code를 누르고 돌아오세요. 클립보드에서 이번 인증 코드만 한 번 확인합니다.'
-          : 'Claude에서 승인한 뒤 Copy code를 누르세요. 이 창에 붙여넣으면 바로 연결됩니다.');
-      } else if (code) {
-        message('로그인 창에서 요청하면 아래 코드를 입력하세요. 승인하면 계정이 자동으로 추가됩니다.');
-      } else message('로그인 창에서 승인을 마치면 계정이 자동으로 추가됩니다.');
-      anchor.textContent = launched ? '로그인 창 다시 열기' : '로그인 창 열기';
-      if (!launched) {
-        automatic = false;
-        anchor.classList.add('is-primary');
-        if (isClaude) {
-          anchor.parentElement.prepend(anchor);
-          drawer.querySelector('[data-su="read-code"]').classList.remove('is-primary');
-          message('로그인 창을 열고 승인한 뒤 Copy code를 누르세요. 이 창에 붙여넣으면 바로 연결됩니다.');
-        }
-        drawer.querySelector('.su-popup-blocked').hidden = false;
+      function launch() {
+        const opened = popup?.navigate(link) === true;
+        if (!opened) closePopup();
+        anchor.textContent = opened ? '로그인 창 다시 열기' : '로그인 창 열기';
+        anchor.classList.toggle('is-primary',!opened);
+        drawer.querySelector('.su-popup-blocked').hidden = opened;
+        if (manual) message('Claude는 승인 결과를 이 화면에 직접 보내지 않습니다. 완료 화면의 일회용 코드를 아래에 붙여넣으세요.');
+        else if (code) message('서비스에서 요청하면 아래 기기 코드를 입력하세요. 승인하면 구독이 추가됩니다.');
+        else message('서비스에서 승인하면 계정 목록으로 돌아옵니다.');
+        return opened;
       }
+      anchor.onclick = event => {
+        if (!pending || !owns()) { event.preventDefault(); return; }
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        closePopup();
+        popup = approvalWindow(method === 'device',controller);
+        // A native link may work even when script-created windows are blocked.
+        if (launch()) event.preventDefault();
+      };
+      launch();
     };
     const label = method === 'desktop' ? '이 컴퓨터에서 열린 로그인 창에서 승인하면 계정이 자동으로 추가됩니다.'
       : '로그인 창을 준비하고 있습니다.';
     const providerName = provider === 'codex' ? 'ChatGPT' : providers[type];
     open(title,
       '<div class="su-login-state"><span class="su-login-logo">'+window.X.mark(provider)+'</span>'+
-      '<strong>'+esc(providerName)+' 승인 대기</strong><div role="status" class="su-auto-message">'+esc(label)+'</div></div>'+
+      '<strong>'+esc(providerName)+(manual ? ' 코드 연결' : ' 승인 대기')+'</strong><div role="status" class="su-auto-message">'+esc(label)+'</div></div>'+
       '<ui-copy-field hidden view="block" label="일회용 기기 코드" lang="ko"></ui-copy-field>'+
-      '<p class="su-popup-blocked su-note" hidden>브라우저가 새 창을 차단했습니다. 아래에서 직접 열 수 있습니다.</p>'+
-      '<div class="su-login-actions">'+
-      (isClaude ? button('read-code','복사한 코드로 연결','is-primary','copy') : '')+
-      '<a class="ui-btn su-open-login" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" data-login-link hidden>로그인 창 열기</a></div>'+
-      (isClaude ? '<input hidden type="text" inputmode="text" class="ui-input" name="paste-code" aria-label="Claude 일회용 인증 코드 붙여넣기" placeholder="길게 눌러 인증 코드 붙여넣기" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="4201">' : '')+
+      '<p class="su-popup-blocked su-note" hidden>새 창이 열리지 않았습니다. 아래 링크로 로그인하세요.</p>'+
+      (manual ? field('Claude 일회용 코드','<input class="ui-input" name="paste-code" type="text" placeholder="인증 코드 붙여넣기" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="4201">') : '')+
+      '<div class="su-login-actions"><a class="ui-btn su-open-login" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" data-login-link hidden>로그인 창 열기</a></div>'+
       (provider === 'openrouter' ? '<p class="su-note" data-openrouter-warning>OpenRouter에서 새 키가 발급됩니다. 연결이 중단되면 다시 시도하기 전에 발급 내역을 확인하세요.</p>' : '')+
       '<div class="su-login-live" role="status" hidden><span class="ui-spinner is-sm" aria-hidden="true"></span><span></span></div>',
       button('cancel','로그인 취소')+'<button type="button" class="ui-btn" data-su="poll" hidden>상태 다시 확인</button>',
-      {cancel:close, poll:el => {el.hidden = true; return poll();}, 'read-code':() => readCode(false)},cancel);
+      {cancel:close, poll:el => {el.hidden = true; return poll();}},cancel);
     owns = edit.owner();
     function wake() {
-      if (!owns() || !pending || busy) return;
-      if (isClaude) {
-        if (automatic && !returned && shown && document.hasFocus()) void readCode(true);
-      } else { clearTimeout(timer); void poll(); }
+      if (manual || !owns() || !pending || busy) return;
+      clearTimeout(timer);
+      void poll();
     }
-    function pasteTarget() {
+    // Isolated legacy code entry. Never read the system clipboard or handle
+    // paste events belonging to any other control in the dashboard.
+    if (manual) {
       const input = fieldOf('paste-code');
-      input.hidden = false;
       input.oninput = () => {
         const code = claudeCode(input.value,expected);
         input.value = '';
         void submitCode(code);
       };
-      input.focus();
-    }
-    // No clipboard watcher. Reading is limited to an explicit button or one
-    // return to a still-owned, opted-in challenge. Ordinary paste needs neither.
-    async function readCode(once) {
-      if (!isClaude || reading || busy || !owns() || !pending || Date.now() >= deadline) return;
-      reading = true;
-      returned = true;
-      try {
-        const code = claudeCode(await navigator.clipboard.readText(),expected);
-        if (code || !once) return submitCode(code);
-        if (owns() && pending) message('Claude에서 Copy code를 누르고 이 창에 붙여넣으세요.');
-      } catch {
-        if (owns() && pending && !busy) {
-          message('클립보드를 읽을 수 없습니다. 아래에 인증 코드를 붙여넣으면 연결됩니다.');
-          pasteTarget();
-        }
-      } finally { reading = false; }
-    }
-    function paste(event) {
-      if (!owns() || !pending || !isClaude || busy || !drawer.open) return;
-      event.preventDefault();
-      returned = true;
-      void submitCode(claudeCode(event.clipboardData?.getData('text/plain'),expected));
     }
     async function submitCode(code) {
       if (!owns() || !pending || busy || Date.now() >= deadline) return;
-      if (!code) return showError('이번 로그인에서 받은 코드가 아닙니다. Claude 창에서 Copy code를 눌러 주세요.');
+      if (!code) return showError('이번 로그인에서 받은 일회용 코드를 확인하세요.');
       busy = true;
       drawer.querySelector('[role="alert"]').hidden = true;
-      drawer.querySelector('[data-su="read-code"]').disabled = true;
+      fieldOf('paste-code').disabled = true;
       live('계정을 연결하고 있습니다');
       try {
         await done(await page.post('login/code',{state,code}));
@@ -269,29 +294,34 @@ export function createLogin(page) {
       if (busy || !owns() || !pending) return;
       busy = true;
       try {
-        const result = await page.post('login/status',{state});
+        const result = await page.post('login/status',longPoll ? {state,wait:true} : {state});
         if (!owns() || !pending) return;
         if (result.phase !== 'pending') return await done(result);
         if (result.verification_uri && result.user_code) openAuth(result.verification_uri,result.user_code);
         failures = 0;
         lostReply = false;
         drawer.querySelector('[role="alert"]').hidden = true;
-        if (isClaude) {
+        if (manual) {
           live('');
-          drawer.querySelector('[data-su="read-code"]').disabled = false;
+          fieldOf('paste-code').disabled = false;
           return showError('인증 코드가 전달되지 않았습니다. 다시 연결해 주세요.');
         }
-        timer = setTimeout(poll,1800);
+        timer = setTimeout(poll,longPoll ? 200 : 1800);
       } catch (err) {
         if (!owns() || !pending) return;
         if (err.body?.code === 'registration_uncertain') return await uncertain(err.message);
         if (err.body?.check_provider_key || err.body?.code === 'provider_key_unconfirmed') return await uncertain(err.message);
-        if (err.body?.code === 'duplicate') {
+        if (['duplicate','upgrade_required'].includes(err.body?.code)) {
           lostReply = false;
           return expired(err.message);
         }
         if ([400,401,403,404,410,412,422].includes(err.status)) return expired(err.message);
-        if (!err.status || err.status >= 500) lostReply = true;
+        if (!err.status || err.status >= 500 || err.status === 408) {
+          lostReply = true;
+          // A proxy can time out a held request. Keep the original attempt,
+          // retry only its status, and stop asking the server to hold it.
+          longPoll = false;
+        }
         if (++failures < 4 || err.body?.code === 'busy') timer = setTimeout(poll,2000);
         else {
           live('');
@@ -308,7 +338,7 @@ export function createLogin(page) {
     let expiry = setTimeout(() => {
       // A last-second return has 15s to reach a poll, a 15s write
       // window, and a 30s receipt. Do not race those with a restart.
-      if (busy || lostReply || flow === 'browser') expiry = setTimeout(timeout,60000);
+      if (busy || lostReply || waiting) expiry = setTimeout(timeout,75000);
       else timeout();
     },300000);
     try {
@@ -318,21 +348,17 @@ export function createLogin(page) {
       void page.post('login/cancel',{state}).catch(() => {});
       return expired('로그인 화면을 열 수 없습니다. 다시 시도하세요.');
     }
-    window.addEventListener('focus',wake);
-    if (isClaude) {
-      window.addEventListener('paste',paste);
-      if (!navigator.clipboard?.readText) {
-        drawer.querySelector('[data-su="read-code"]').hidden = true;
-        pasteTarget();
-      }
-    } else {
-      live('승인 결과를 확인하고 있습니다');
-      timer = setTimeout(poll,shown ? 1200 : 0);
+    if (!manual) {
+      window.addEventListener('focus',wake);
+      live('승인 결과를 기다리고 있습니다');
+      // Start before browser throttling can delay a background timer.
+      void poll();
     }
   }
 
   function apiKey() {
     if (!admin) return;
+    releaseController();
     open('Anthropic API 키 추가',`
       ${field('계정 이름','<input name="name" class="ui-input" maxlength="489" autocomplete="off" autofocus>')}
       ${field('API 키','<input name="secret" type="password" class="ui-input" maxlength="512" autocomplete="new-password" spellcheck="false">')}
@@ -353,19 +379,20 @@ export function createLogin(page) {
   }
 
   function choose(previous,goBack) {
-    const available = ['oauth','codex','grok','gemini','openrouter','apikey'].filter(type => admin || subscription(type));
+    const available = ['codex','grok','gemini','oauth','openrouter','apikey'].filter(type => admin || subscription(type));
     const captions = {
       oauth:'Claude', codex:'ChatGPT · Codex', grok:'Grok', gemini:'Google · Gemini',
       openrouter:'OpenRouter', apikey:'Anthropic API 키'
     };
-    const events = {cancel:close,back:goBack};
+    const events = {cancel:close,back:() => { dismissPicker(); goBack?.(); }};
     const row = type => {
       const key = type === 'apikey';
       const method = loginMethod(page.doc,admin,type);
       const label = captions[type]+(key ? ' 추가' : ' 로그인');
-      const detail = method === 'blocked' ? (page.doc.desktop_login_blocked ? '서버 설정 필요' : 'HTTPS 로그인 설정 필요')
-        : key ? '직접 입력' : method === 'code' ? '승인 후 Copy code'
-        : method === 'device' ? '기기 코드로 승인'
+      const detail = method === 'blocked' && type === 'gemini' && page.doc.gemini_login === false ? 'Google OAuth 설정 필요'
+        : method === 'blocked' ? (page.doc.desktop_login_blocked ? '서버 설정 필요' : 'HTTPS 로그인 설정 필요')
+        : key ? '직접 입력' : method === 'code' ? '수동 코드 입력 · 자동 복귀 미지원'
+        : method === 'device' ? '기기 승인 후 자동 등록'
         : type === 'openrouter' ? '새 키 발급' : '브라우저에서 승인';
       const action = 'login-'+type;
       events[action] = () => key ? apiKey() : begin(type);
@@ -375,18 +402,23 @@ export function createLogin(page) {
         '<span class="su-copy"><strong>'+esc(label)+'</strong><span>'+esc(detail)+'</span></span>'+icon('chevron-right')+'</button>';
     };
     const choices = previous && available.includes(previous) ? [previous] : available;
+    // Chrome propagates a real click to frames already in the document.
+    // Keep this empty frame through retries, then discard it with the editor.
+    releaseController();
+    if (choices.some(t=>loginMethod(page.doc,admin,t)==='device')) {
+      try { controller = deviceController(); } catch { /* Native links still work. */ }
+    }
     const group = (list,label) => list.length ? '<div class="su-login-section"><h3>'+label+'</h3><div class="su-login-list">'+list.map(row).join('')+'</div></div>' : '';
-    const consent = choices.includes('oauth') && loginMethod(page.doc,admin,'oauth') === 'code' && navigator.clipboard?.readText;
     open(previous ? '다시 로그인' : '구독 추가',
       '<p class="su-login-intro">서비스를 선택하면 로그인 창이 열립니다.</p>'+
       '<fieldset class="su-providers"><legend class="su-sr-only">로그인할 서비스</legend>'+
-      group(choices.filter(subscription),'구독 로그인')+
-      (consent ? '<label class="su-check su-read-once"><input type="checkbox" name="auto-code">Claude에서 돌아올 때 클립보드에서 인증 코드 한 번 읽기</label>' : '')+
+      group(choices.filter(t=>subscription(t) && loginMethod(page.doc,admin,t)!=='code'),'구독 로그인')+
+      group(choices.filter(t=>loginMethod(page.doc,admin,t)==='code'),'수동 연결')+
       group(choices.filter(t=>!subscription(t)),'API 키')+'</fieldset>'+
       (page.doc.desktop_login_blocked ? hint('이 서버에 로그인 도우미가 설정되지 않았습니다. 관리자에게 문의하세요.') : '')+
       '<div class="su-login-notes">'+hint('새 구독은 공용 풀에 추가됩니다. 다시 로그인하면 기존 배정을 유지합니다.')+
       (choices.includes('gemini') ? hint('Google은 제3자 도구의 Antigravity 사용을 제한할 수 있습니다.') : '')+'</div>',
-      goBack ? back() : button('cancel','닫기'),events,() => waitingPopup?.());
+      goBack ? back() : button('cancel','닫기'),events,dismissPicker);
   }
   return choose;
 }

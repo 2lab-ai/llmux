@@ -32,8 +32,20 @@ if ((process.env.AUTH && !AUTH) || (!AUTH && BIND.some(h => !LOOPBACK.has(h)))) 
 
 if (BIND.some(h => h === '0.0.0.0' || h === '::')) { console.error('refusing to bind a wildcard address'); process.exit(2); }
 
+function serverConfig() {
+  try { return JSON.parse(fs.readFileSync(CFG, 'utf8')); } catch { return null; }
+}
+
 function adminKey() {
-  try { return JSON.parse(fs.readFileSync(CFG, 'utf8'))?.proxy?.api_key || null; } catch { return null; }
+  return serverConfig()?.proxy?.api_key || null;
+}
+
+// Match the helper's client lookup without returning credentials or a path.
+function hasGoogleClient() {
+  const saved = serverConfig()?.gemini;
+  return ['client_id','client_secret'].every(field =>
+    [process.env['LLMUX_GEMINI_'+field.toUpperCase()],saved?.[field]].some(value =>
+      typeof value === 'string' && value.trim().length > 0));
 }
 
 function stripReq({ user_id, sid: ignored, ...r }) {
@@ -401,9 +413,9 @@ function returnPage(res, success) {
     'content-security-policy':"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'nonce-"+nonce+"'; style-src 'nonce-"+nonce+"'" });
   res.end(`<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
     <title>llmux · 구독 로그인</title><style nonce="${nonce}">body{font:16px/1.6 system-ui;max-width:32em;margin:16vh auto;padding:1em;color-scheme:light dark}h1{font-size:22px}</style>
-    <script nonce="${nonce}">history.replaceState(null,"","/accounts");if(window.opener)window.opener=null;${success ? 'setTimeout(()=>window.close(),850);' : ''}</script>
-    <h1>${success ? '로그인 응답을 받았습니다' : '로그인을 완료하지 못했습니다'}</h1>
-    <p>${success ? '원래 계정 화면에서 연결을 확인하세요. 이 창은 닫아도 됩니다.' : '원래 계정 화면으로 돌아가 다시 시도하세요.'}</p></html>`);
+    <script nonce="${nonce}">history.replaceState(null,"","/accounts");if(window.opener)window.opener=null;${success ? 'try{window.close()}catch{}' : ''}</script>
+    <h1>${success ? '승인을 확인하고 있습니다' : '로그인을 완료하지 못했습니다'}</h1>
+    <p>${success ? '이 창이 닫히지 않으면 원래 계정 화면에서 연결 결과를 확인하세요.' : '원래 계정 화면으로 돌아가 다시 시도하세요.'}</p></html>`);
 }
 
 async function handler(req, res) {
@@ -535,10 +547,16 @@ async function handler(req, res) {
         beforePost();
         return true;
       };
+      const waiter = action === 'login/status' && body?.wait === true ? new AbortController() : null;
+      if (waiter) {
+        if (res.destroyed) return;
+        res.once('close',()=>waiter.abort());
+      }
       const result = await control({ action, method, body, role, sessionId, revision,
-        authorizeWrite, beforePost, authorizeLogin });
+        authorizeWrite, beforePost, authorizeLogin, signal:waiter?.signal });
       if (action === 'login/status' && result.phase === 'done') mayHaveChanged = true;
       if (!action && desktopBlocked) result.desktop_login_blocked = true;
+      if (!action && result.remote_login) result.gemini_login = hasGoogleClient();
       return sendProtected(result);
     } catch (err) {
       const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 502;
