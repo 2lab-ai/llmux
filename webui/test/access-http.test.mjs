@@ -49,7 +49,7 @@ function dashboard() {
   };
 }
 
-async function fixture(t, { local = false, explicit = true, remoteLogin = false } = {}) {
+async function fixture(t, { local = false, explicit = true, remoteLogin = false, publicOrigin } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'llmux-access-'));
   const config = path.join(home, 'config.json'), file = config + '.web-access.json';
   const write = doc => fs.writeFileSync(file, JSON.stringify(doc), { mode: 0o600 });
@@ -129,7 +129,7 @@ async function fixture(t, { local = false, explicit = true, remoteLogin = false 
         ...(explicit && { LLMUX_WEBUI_ACCESS_FILE: file }),
         ...(remoteLogin && { LLMUX_WEBUI_LOGIN_HELPER: helper }),
         ...(!local && { AUTH: 'soma', SOMA_AUTH_ME: daemon + '/auth/me', SSO_ORIGIN: daemon,
-          PUBLIC_ORIGIN: state.root, COOKIE_DOMAIN: 'example.test' }) },
+          PUBLIC_ORIGIN: publicOrigin || state.root, COOKIE_DOMAIN: 'example.test' }) },
     });
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('WebUI startup timeout')), 5000);
@@ -142,7 +142,7 @@ async function fixture(t, { local = false, explicit = true, remoteLogin = false 
     headers: { ...(who && { cookie: (route.startsWith('/__llmux/bridge') ? 'soma_dash_token=' : 'llmux_sso=') + tokenOf(who) }), ...opts.headers } });
   state.post = (who, csrf, body, headers, route = '/api/access') => state.get(who, route, {
     method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body),
-    headers: { origin: state.root, 'content-type': 'application/json', 'x-llmux-csrf': csrf, ...headers },
+    headers: { origin: publicOrigin || state.root, 'content-type': 'application/json', 'x-llmux-csrf': csrf, ...headers },
   });
   state.who = async name => (await state.get(name, '/api/whoami')).json();
   await state.start();
@@ -705,4 +705,36 @@ test('pending sensitive reads recheck local access without a second issuer reque
     assert.doesNotMatch(await response.text(), /PRIVATE_MARKER|seat/);
     assert.equal(checks, 1, path);
   }
+});
+
+test('automatic web returns never carry through SSO and require the original session to register', async t => {
+  const f=await fixture(t,{remoteLogin:true,publicOrigin:'https://dash.example.test'});
+  const {csrf}=await f.who('manager');
+  const post=(action,body,h={})=>f.post('manager',csrf,body,h,'/api/control/login/'+action);
+  const {state,authorize_url}=await (await post('start',{provider:'gemini',flow:'browser'})).json();
+  const path='/oauth/gemini?code=PRIVATE_MARKER&state='+new URL(authorize_url).searchParams.get('state');
+  for(const who of [null,'member','owner']) {
+    const r=await f.get(who,path);
+    assert.equal(r.status,400);
+    assert.equal(r.headers.get('location'),null);
+    assert.equal(r.headers.get('cache-control'),'no-store');
+    assert.doesNotMatch(await r.text(),/PRIVATE_MARKER|callback=/);
+  }
+  assert.equal((await f.get('manager',path,{method:'HEAD'})).status,400);
+  const success=await f.get('manager',path);
+  assert.equal(success.status,200);
+  assert.ok(success.headers.get('content-security-policy').includes("default-src 'none'"));
+  const html=await success.text();
+  assert.match(html,/history.replaceState/);
+  assert.doesNotMatch(html,/PRIVATE_MARKER|<script src=/);
+  assert.equal((await f.get('manager',path)).status,400);
+  assert.equal(fs.existsSync(f.config+'.committed'),false);
+  assert.equal((await post('status',{state},{origin:'https://foreign.test'})).status,403);
+  assert.equal((await (await post('status',{state})).json()).phase,'done');
+  assert.equal(fs.readFileSync(f.config+'.committed','utf8'),'gemini');
+  const claude=await (await post('start',{provider:'claude',flow:'code'})).json();
+  const body={state:claude.state,code:'PRIVATE_MARKER#'+new URL(claude.authorize_url).searchParams.get('state')};
+  assert.equal((await post('code',body,{'x-llmux-csrf':'wrong'})).status,403);
+  assert.equal((await (await post('code',body)).json()).phase,'done');
+  assert.equal(fs.readFileSync(f.config+'.committed','utf8'),'claude');
 });

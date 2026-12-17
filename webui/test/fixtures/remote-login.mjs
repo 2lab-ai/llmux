@@ -15,10 +15,10 @@ async function fakeHelper() {
   if (mode === 'error') return send({error:'PRIVATE'});
   if (mode === 'hang') return setInterval(() => {},1000);
   console.error('PRIVATE diagnostic');
-  const url = new URL(provider === 'openrouter' ? 'https://openrouter.ai/auth' : 'https://auth.openai.com/oauth/authorize');
+  const url = new URL(({claude:'https://claude.ai/oauth/authorize',gemini:'https://accounts.google.com/o/oauth2/v2/auth',openrouter:'https://openrouter.ai/auth'})[provider] || 'https://auth.openai.com/oauth/authorize');
   const redirect = 'http://localhost:1455/auth/callback';
   url.searchParams.set(provider === 'openrouter' ? 'callback_url' : 'redirect_uri',
-    provider === 'openrouter' ? 'http://localhost:50111/callback' : redirect);
+    process.env.LLMUX_WEBUI_RETURN || (provider === 'openrouter' ? 'http://localhost:50111/callback' : redirect));
   url.searchParams.set('code_challenge','C'.repeat(43));
   url.searchParams.set('code_challenge_method','S256');
   if (provider !== 'openrouter') {
@@ -27,6 +27,8 @@ async function fakeHelper() {
     url.searchParams.set('response_type','code');
     url.searchParams.set('scope','openid');
   }
+  if (provider === 'claude') url.searchParams.set('code','true');
+  if (mode === 'forged') url.searchParams.set('redirect_uri','https://invalid.example/return');
   if (mode === 'code') url.searchParams.set('code','PRIVATE');
   if (mode === 'missing') url.searchParams.delete('client_id');
   if (mode === 'evil') url.hostname = 'auth.openai.com.example.test';
@@ -34,7 +36,10 @@ async function fakeHelper() {
   if (mode === 'echo') url.searchParams.set('client_id','PRIVATE-admin');
   if (mode === 'early') return send({account:'unexpected'});
   let ready = false, exchanging = false;
-  if (provider === 'grok') {
+  if (process.env.LLMUX_WEBUI_CODEX_DEVICE === '1') {
+    send({verification_uri:'https://auth.openai.com/codex/device',user_code:'ABCD-1234'});
+    setTimeout(()=>{ready=true;send({ready:true});},90);
+  } else if (provider === 'grok') {
     send({verification_uri:'https://accounts.x.ai/device',user_code:'ABCD-1234'});
     if (mode === 'denied') return send({error:'PRIVATE upstream body'});
     if (mode === 'disconnect') process.exit(1);
@@ -50,6 +55,8 @@ async function fakeHelper() {
       if (exchanging) {
         if (line !== 'exchange') process.exit(1);
         writeFileSync(path + '.exchanged',provider);
+      } else if (process.env.LLMUX_WEBUI_RETURN) {
+        if (line !== process.env.LLMUX_WEBUI_RETURN+'?code=PRIVATE_MARKER&state='+'S'.repeat(43)) return send({error:'bad_callback'});
       } else if (!line.startsWith('http://localhost:')) return send({error:'bad_callback'});
       ready = true;
       send({ready:true});
@@ -57,6 +64,7 @@ async function fakeHelper() {
     }
     if (line !== 'commit') process.exit(1);
     writeFileSync(path + '.committed',provider);
+    if (mode === 'uncertain') return send({error:'uncertain'});
     if (mode === 'slow') await new Promise(resolve=>setTimeout(resolve,300));
     send({account:mode === 'token' ? 'sk-ant-PRIVATE' : 'kept-label'});
     return;

@@ -253,7 +253,10 @@ test('a blocked shared desktop never starts a provider job, including Grok', asy
     assert.equal(await model.startLogin(doc,false,type,() => true,() => assert.fail('blocked job')),null);
   }
   assert.equal(model.loginMethod({},true,'codex'),'desktop');
-  assert.equal(model.loginMethod({remote_login:true},false,'oauth'),'remote');
+  assert.equal(model.loginMethod({remote_login:true},false,'oauth'),'code');
+  assert.equal(model.loginMethod({remote_login:true},false,'codex'),'device');
+  assert.equal(model.loginMethod({remote_login:true},false,'gemini'),'browser');
+  assert.equal(model.loginMethod({remote_login:true},true,'openrouter'),'browser');
   assert.equal(model.loginMethod({remote_login:true},false,'grok'),'device');
 });
 
@@ -281,13 +284,16 @@ test('only an owned pending login can be explicitly replaced, never automaticall
   }
 });
 
-test('only a complete localhost callback is handed to the server, unmodified', () => {
-  const valid = 'http://localhost:1455/auth/callback?state=a%2Fb&code=x+y';
-  assert.equal(model.loginCallback(valid),valid);
-  for (const invalid of ['','abc','http://127.0.0.1:4000/callback?code=x','http://localhost.example.test/callback?code=x',
-    'http://localhost:41234/callback','http://localhost:41234/callback?code=x\ncommit','http://localhost:4000@evil.test/callback?code=x']) {
-    assert.throws(()=>model.loginCallback(invalid));
+test('only the current hosted code can leave the browser, never other clipboard contents', () => {
+  const expected='S'.repeat(43);
+  const ok='ONE_TIME-CODE#'+expected;
+  assert.equal(model.claudeCode(' '+ok+'\n',expected),ok);
+  for (const other of ['private note','https://localhost/callback?code=abc#'+expected,'X#'+expected,
+      'code#state',ok+'#extra','ONE_TIME-CODE#'+'Q'.repeat(43), 'a'.repeat(4097)+'#'+expected,
+      'sk-ant-PRIVATE#'+expected,'ONE_TIME-CODE#undefined']) {
+    assert.equal(model.claudeCode(other,expected),null);
   }
+  assert.equal(model.claudeCode(ok,undefined),null);
 });
 
 test('only a strict legacy random suffix is abbreviated in the roster, never in actions', () => {

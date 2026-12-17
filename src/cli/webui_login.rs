@@ -5,7 +5,8 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use llmux::{
     auth::{
-        grok,
+        codex, grok,
+        oauth::PkcePair,
         remote::{compatible, trusted, Challenge, RemoteError},
         AuthError,
     },
@@ -24,6 +25,8 @@ use tokio::io::{
 enum Failure {
     Unconfigured,
     GeminiMissing,
+    DeviceUnavailable,
+    ProviderKeyUnconfirmed,
     ProviderChanged,
     UpgradeRequired,
     BadCallback,
@@ -134,6 +137,105 @@ async fn grok_login<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     )?)
 }
 
+// OpenAI Codex device authorization. Only the public user code is shown
+// to the initiating browser. The device id and PKCE material stay here.
+#[derive(serde::Deserialize)]
+struct DeviceChallenge {
+    device_auth_id: String,
+    #[serde(alias = "usercode")]
+    user_code: String,
+    #[serde(default)]
+    interval: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct DeviceGrant {
+    authorization_code: String,
+    code_challenge: String,
+    code_verifier: String,
+}
+
+async fn codex_device<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+    client: &Client,
+    issuer: &str,
+    token_url: &str,
+    pipe: &mut Pipe<R, W>,
+) -> Result<AccountConfig> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use sha2::{Digest, Sha256};
+    let base = format!("{issuer}/api/accounts/deviceauth");
+    let challenge: DeviceChallenge = client
+        .post(format!("{base}/usercode"))
+        .json(&json!({"client_id":codex::OPENAI_CLIENT_ID}))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| Failure::DeviceUnavailable)?
+        .json()
+        .await
+        .map_err(|_| Failure::DeviceUnavailable)?;
+    if challenge.device_auth_id.is_empty()
+        || challenge.user_code == challenge.device_auth_id
+        || !(4..=32).contains(&challenge.user_code.len())
+        || !challenge
+            .user_code
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        return Err(Failure::DeviceUnavailable);
+    }
+    let seconds = challenge
+        .interval
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
+        .unwrap_or(5)
+        // The helper exits after 320 seconds. Never shorten a provider
+        // interval to poll again during the remaining lifetime.
+        .clamp(1, 320);
+    pipe.send(json!({
+        "verification_uri": format!("{issuer}/codex/device"),
+        "user_code": challenge.user_code,
+    }))
+    .await?;
+    let grant: DeviceGrant = loop {
+        let poll = client.post(format!("{base}/token")).json(&json!({
+            "device_auth_id": challenge.device_auth_id,
+            "user_code": challenge.user_code,
+        }));
+        let response = tokio::select! {
+            reply = poll.send() => reply.map_err(|_| Failure::Provider)?,
+            _ = pipe.receive() => return Err(Failure::Aborted),
+        };
+        match response.status() {
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(seconds)) => {},
+                _ = pipe.receive() => return Err(Failure::Aborted),
+            },
+            StatusCode::OK => break response.json().await.map_err(|_| Failure::Provider)?,
+            _ => return Err(Failure::Provider),
+        }
+    };
+    if grant.authorization_code.is_empty()
+        || !(43..=128).contains(&grant.code_verifier.len())
+        || URL_SAFE_NO_PAD.encode(Sha256::digest(grant.code_verifier.as_bytes()))
+            != grant.code_challenge
+    {
+        return Err(Failure::BadCallback);
+    }
+    let pair = PkcePair {
+        verifier: grant.code_verifier,
+        challenge: grant.code_challenge,
+    };
+    codex::finish_codex_login(
+        client,
+        token_url,
+        &grant.authorization_code,
+        &format!("{issuer}/deviceauth/callback"),
+        &pair,
+    )
+    .await
+    .map_err(Into::into)
+}
+
 impl Login {
     fn load(&self) -> Result<Config> {
         if !self.config_path.is_absolute() {
@@ -158,7 +260,17 @@ impl Login {
         cfg: &Config,
         pipe: &mut Pipe<R, W>,
     ) -> Result<Value> {
-        let account = if self.provider == Provider::Grok {
+        let account = if self.provider == Provider::Codex
+            && std::env::var("LLMUX_WEBUI_CODEX_DEVICE").as_deref() == Ok("1")
+        {
+            codex_device(
+                client,
+                "https://auth.openai.com",
+                &cfg.codex.token_url,
+                pipe,
+            )
+            .await?
+        } else if self.provider == Provider::Grok {
             // The daemon's built-in device flow also opens its local browser.
             // Request and poll here so no host desktop is involved.
             let discovery = grok::discover(client).await?;
@@ -167,7 +279,13 @@ impl Login {
             self.browser(client, cfg, pipe).await?
         };
         let warn = matches!(&account.credential, AccountCredential::Gemini{project_id,..} if project_id.is_empty());
-        let account = self.commit(cfg, account, pipe).await?;
+        let account = self.commit(cfg, account, pipe).await.map_err(|failure| {
+            if self.provider == Provider::OpenRouter {
+                Failure::ProviderKeyUnconfirmed
+            } else {
+                failure
+            }
+        })?;
         Ok(if warn {
             json!({"account":account,"warning":"project_unresolved"})
         } else {
@@ -272,7 +390,11 @@ impl Login {
         cfg: &Config,
         pipe: &mut Pipe<R, W>,
     ) -> Result<AccountConfig> {
-        let challenge = Challenge::start(self.provider, cfg, None)?;
+        let challenge = match std::env::var("LLMUX_WEBUI_RETURN") {
+            Ok(path) => Challenge::web(self.provider, cfg, &path)?,
+            Err(std::env::VarError::NotPresent) => Challenge::start(self.provider, cfg, None)?,
+            Err(_) => return Err(Failure::Unconfigured),
+        };
         pipe.send(json!({"authorize_url":challenge.url})).await?;
         let callback = pipe.receive().await?;
         if self.provider == Provider::OpenRouter {
@@ -416,7 +538,7 @@ async fn main() {
         Err(_) if pipe.registering => json!({"error":Failure::Uncertain}),
         Err(_) => json!({"error":Failure::Aborted}),
     };
-    let _ = pipe.send(frame).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), pipe.send(frame)).await;
     // Tokio's blocking stdin reader can otherwise delay runtime shutdown.
     std::process::exit(0);
 }
@@ -822,5 +944,74 @@ mod tests {
         assert!(!label.contains("PRIVATE"));
         server.abort();
         std::fs::remove_file(config_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_approval_is_polled_and_tokens_never_reach_the_handoff() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let service=Router::new()
+        .route("/api/accounts/deviceauth/usercode",post(|Json(body):Json<Value>|async move {
+            assert_eq!(body["client_id"],codex::OPENAI_CLIENT_ID);
+            Json(json!({"device_auth_id":"private-device-id","usercode":"ABCD-1234","interval":"1"}))
+        }))
+        .route("/api/accounts/deviceauth/token",post(move|Json(body):Json<Value>|{
+            let count=count.clone();
+            async move {
+                assert_eq!(body["device_auth_id"],"private-device-id");
+                assert_eq!(body["user_code"],"ABCD-1234");
+                if count.fetch_add(1,Ordering::Relaxed)==0 {return (StatusCode::FORBIDDEN,Json(json!({})));}
+                let verifier="v".repeat(43);
+                (StatusCode::OK,Json(json!({"authorization_code":"private-auth-code","code_verifier":verifier,
+                    "code_challenge":URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))})))
+            }
+        }))
+        .route("/oauth/token",post(move|body:String| async move{
+            sender.send(body).await.unwrap();
+            let jwt = URL_SAFE_NO_PAD.encode(json!({"email":"fixture@example.test","https://api.openai.com/auth":{"chatgpt_account_id":"test-id"}}).to_string());
+            Json(json!({"id_token":format!("header.{jwt}.signature"),"access_token":"private-access","refresh_token":"private-refresh","expires_in":3600}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let worker = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+        let (_peer, rx) = duplex(2048);
+        let mut pipe = Pipe {
+            registering: false,
+            input: BufReader::new(rx),
+            output: Vec::new(),
+        };
+        let account = tokio::time::timeout(
+            Duration::from_secs(8),
+            codex_device(
+                &http_client().unwrap(),
+                &issuer,
+                &format!("{issuer}/oauth/token"),
+                &mut pipe,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(account.credential.account_uuid(), Some("test-id"));
+        assert_eq!(observed.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&pipe.output).unwrap(),
+            json!({"verification_uri":format!("{issuer}/codex/device"),"user_code":"ABCD-1234"})
+        );
+        let mut url = reqwest::Url::parse("http://localhost/").unwrap();
+        url.set_query(Some(&receiver.try_recv().unwrap()));
+        let form: HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(
+            form["redirect_uri"],
+            format!("{issuer}/deviceauth/callback")
+        );
+        assert_eq!(form["code_verifier"], "v".repeat(43));
+        assert_eq!(form["code"], "private-auth-code");
+        worker.abort();
     }
 }

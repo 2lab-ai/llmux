@@ -63,8 +63,9 @@ export function limits(account, week, fable) {
 export function loginMethod(doc,admin,type) {
   if (!admin && (doc.desktop_login_blocked || !subscription(type))) return 'blocked';
   if (type === 'apikey') return 'key';
-  if (type === 'grok') return 'device';
-  return doc.remote_login ? 'remote' : 'desktop';
+  if (!doc.remote_login) return type === 'grok' ? 'device' : 'desktop';
+  if (type === 'codex' || type === 'grok') return 'device';
+  return type === 'oauth' ? 'code' : 'browser';
 }
 
 export async function startLogin(doc,admin,type,owns,post,confirm) {
@@ -80,13 +81,12 @@ export async function startLogin(doc,admin,type,owns,post,confirm) {
   }
 }
 
-// Never navigate to or fetch a callback. The helper checks its exact registered
-// address, state and one-time code. Reject obvious copy errors before sending.
-export function loginCallback(value) {
-  if (!/^http:\/\/localhost:\d{1,5}\/[^?#\s\\]+\?[^#\s\\]+$/.test(value)) {
-    throw new Error('인증 후 주소창의 http://localhost: 로 시작하는 주소 전체를 붙여 넣으세요.');
-  }
-  return value;
+// The provider exposes code#state. Never send a clipboard value, link,
+// access token or code belonging to any other login attempt to the server.
+export function claudeCode(value, expected) {
+  if (typeof value !== 'string' || value.length > 4200 || !/^[a-zA-Z0-9_-]{43}$/.test(expected || '')) return null;
+  const match = /^(?!sk-|eyJ)[a-zA-Z0-9._~-]{8,4096}#([a-zA-Z0-9_-]{43})$/.exec(value.trim());
+  return match && match[1] === expected ? match[0] : null;
 }
 
 export function loginLink(provider, raw) {

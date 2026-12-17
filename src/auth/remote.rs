@@ -93,6 +93,48 @@ impl Challenge {
             }
             Provider::Grok => return Err(RemoteError::Unconfigured),
         };
+        Self::with_redirect(provider, cfg, redirect)
+    }
+
+    /// The WebUI owns the return for Google and OpenRouter. The Claude
+    /// client uses its provider-hosted completion screen. Never let a
+    /// browser supply an arbitrary return address.
+    pub fn web(provider: Provider, cfg: &Config, redirect: &str) -> Result<Self, RemoteError> {
+        let uri = reqwest::Url::parse(redirect).map_err(|_| RemoteError::Unconfigured)?;
+        let allowed = match provider {
+            Provider::Claude => redirect == "https://platform.claude.com/oauth/code/callback",
+            Provider::Gemini => uri.path() == "/oauth/gemini",
+            Provider::OpenRouter => {
+                uri.path()
+                    .strip_prefix("/oauth/openrouter/")
+                    .is_some_and(|nonce| {
+                        nonce.len() == 43
+                            && nonce
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    })
+            }
+            _ => false,
+        };
+        if !allowed
+            || uri.scheme() != "https"
+            || uri.host_str().is_none()
+            || !uri.username().is_empty()
+            || uri.password().is_some()
+            || uri.query().is_some()
+            || uri.fragment().is_some()
+            || uri.as_str() != redirect
+        {
+            return Err(RemoteError::Unconfigured);
+        }
+        Self::with_redirect(provider, cfg, redirect.to_owned())
+    }
+
+    fn with_redirect(
+        provider: Provider,
+        cfg: &Config,
+        redirect: String,
+    ) -> Result<Self, RemoteError> {
         let pkce = oauth::PkcePair::generate();
         let state = oauth::random_b64url_32();
         let google = || {
@@ -120,6 +162,7 @@ impl Challenge {
             url,
         })
     }
+
     pub async fn finish(
         self,
         client: &Client,
@@ -290,5 +333,80 @@ mod tests {
             params["code_challenge"]
         );
         worker.abort();
+    }
+
+    #[test]
+    fn hosted_openrouter_return_is_confined_to_one_https_path() {
+        let token = "q".repeat(43);
+        let path = format!("https://web.example.test/oauth/openrouter/{token}");
+        let c = Challenge::web(Provider::OpenRouter, &Config::default(), &path).unwrap();
+        let url = reqwest::Url::parse(&c.url).unwrap();
+        let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(query["callback_url"], path);
+        assert_eq!(query["code_challenge"], c.pkce.challenge);
+        for invalid in [
+            path.replace("https:", "http:"),
+            path.replace("web.", "user@web."),
+            path.replace("openrouter", "other"),
+            path.replace(&token, "short"),
+            format!("{path}?next=/"),
+            format!("{path}#x"),
+        ] {
+            assert!(Challenge::web(Provider::OpenRouter, &Config::default(), &invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn hosted_challenges_pin_the_redirect_and_refuse_a_different_login_before_exchange() {
+        let mut cfg = Config::default();
+        cfg.gemini.client_id = Some("web-client".to_owned());
+        cfg.gemini.client_secret = Some("private-client-secret".to_owned());
+        for (provider, target) in [
+            (
+                Provider::Claude,
+                "https://platform.claude.com/oauth/code/callback",
+            ),
+            (Provider::Gemini, "https://web.example.test/oauth/gemini"),
+        ] {
+            let c = Challenge::web(provider, &cfg, target).unwrap();
+            let url = reqwest::Url::parse(&c.url).unwrap();
+            let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+            assert_eq!(query["redirect_uri"], target);
+            assert_eq!(query["code_challenge"], c.pkce.challenge);
+            assert_eq!(query["state"], c.state);
+            assert!(!c.url.contains("private-client-secret"));
+            assert!(!c.url.contains(&c.pkce.verifier));
+            let wrong = format!("{target}?code=synthetic&state=wrong");
+            assert_eq!(
+                c.finish(&Client::new(), &cfg, &wrong).await.unwrap_err(),
+                RemoteError::BadCallback
+            );
+            for invalid in [
+                target.replace("https:", "http:"),
+                format!("{target}/"),
+                format!("{target}?redirect=/"),
+                format!("{target}#fragment"),
+            ] {
+                assert!(Challenge::web(provider, &cfg, &invalid).is_err());
+            }
+        }
+        assert!(Challenge::web(
+            Provider::Claude,
+            &cfg,
+            "https://example.test/oauth/code/callback"
+        )
+        .is_err());
+        assert!(
+            Challenge::web(Provider::Codex, &cfg, "https://example.test/oauth/gemini").is_err()
+        );
+        assert!(Challenge::web(Provider::Grok, &cfg, "https://example.test/oauth/gemini").is_err());
+        assert!(matches!(
+            Challenge::web(
+                Provider::Gemini,
+                &Config::default(),
+                "https://example.test/oauth/gemini"
+            ),
+            Err(RemoteError::GeminiMissing)
+        ));
     }
 }

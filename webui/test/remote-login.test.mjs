@@ -248,3 +248,142 @@ test('OpenRouter must be authorized before minting and again before registration
   assert.equal(await f.exchanged(),'openrouter');
   assert.equal(await f.committed(),'openrouter');
 });
+
+test('Claude uses a hosted return with a one-time matching code and fresh grant',async t=>{
+  const f=await setup(t,{publicOrigin:'https://dash.example.test'});
+  const begin=()=>f.post('start',{provider:'claude',flow:'code'});
+  const a=await begin();
+  assert.equal(a.flow,'code');
+  const url=new URL(a.authorize_url);
+  assert.equal(url.searchParams.get('redirect_uri'),'https://platform.claude.com/oauth/code/callback');
+  const ownerState=url.searchParams.get('state');
+  assert.notEqual(ownerState,a.state);
+  const reply={state:a.state,code:'PRIVATE_MARKER#'+ownerState};
+  assert.deepEqual(await f.post('status',{state:a.state}),{phase:'pending'});
+  await denied(f.post('code',reply,{sessionId:'other'}),403);
+  await denied(f.post('code',reply,{role:'member'}),403);
+  for(const code of [reply.code+'x','PRIVATE_MARKER',callback,'X#'+ownerState,'PRIVATE_MARKER#'+'Q'.repeat(43)]) {
+    await denied(f.post('code',{state:a.state,code}),400);
+  }
+  await denied(f.post('complete',{state:a.state,callback}),400);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+  let count=0;
+  const result=await f.post('code',reply,{authorizeLogin:async()=>{count++;return true;}});
+  assert.deepEqual(result,{phase:'done',account:'kept-label'});
+  assert.equal(count,1);
+  assert.equal(await f.committed(),'claude');
+  assert.deepEqual(await f.post('status',{state:a.state}),result);
+  const b=await begin();
+  await denied(f.post('code',{...reply,state:b.state},{authorizeLogin:async()=>false}),403);
+  await denied(f.post('code',{...reply,state:b.state}),410);
+  await f.mode('forged');
+  await denied(begin());
+});
+
+test('Google requires the matching web origin, single-use session and exact state',async t=>{
+  const publicOrigin='https://dash.example.test';
+  const f=await setup(t,{publicOrigin});
+  const begin=()=>f.post('start',{provider:'gemini',flow:'browser'});
+  const a=await begin();
+  const auth=new URL(a.authorize_url);
+  assert.equal(auth.searchParams.get('redirect_uri'),publicOrigin+'/oauth/gemini');
+  const url=new URL(publicOrigin+'/oauth/gemini?code=PRIVATE_MARKER&state='+auth.searchParams.get('state'));
+  const actor={sessionId:'one',revision:1,role:'account_manager'};
+  await denied(f.control.returnBrowser(url,{...actor,sessionId:'two'}),403);
+  await denied(f.control.returnBrowser(new URL(url+'&state=other'),actor),400);
+  await denied(f.control.returnBrowser(new URL(url.href.replace('S'.repeat(43),'X'.repeat(43))),actor));
+  await denied(f.control.returnBrowser(new URL(url+'&access_token=bad'),actor),400);
+  await f.control.returnBrowser(url,actor);
+  await denied(f.control.returnBrowser(url,actor),410);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+  await denied(f.post('status',{state:a.state},{revision:7}),403);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+  const b=await begin();
+  await f.control.returnBrowser(url,actor);
+  assert.equal((await f.post('status',{state:b.state})).phase,'done');
+  assert.equal(await f.committed(),'gemini');
+  const c=await begin();
+  await f.post('cancel',{state:c.state});
+  await denied(f.control.returnBrowser(url,actor),410);
+  await begin();
+  const now=Date.now()+350000;
+  t.mock.method(Date,'now',()=>now);
+  await denied(f.control.returnBrowser(url,actor),410);
+});
+
+test('Codex device flow shows the approval page, keeps all tokens private and waits for an authorized status read',async t=>{
+  const f=await setup(t);
+  const a=await f.post('start',{provider:'codex',flow:'device'});
+  assert.equal(a.flow,'device');
+  assert.equal(a.verification_uri,'https://auth.openai.com/codex/device');
+  assert.equal(a.user_code,'ABCD-1234');
+  assert.doesNotMatch(JSON.stringify(a),/PRIVATE|device_auth_id|verifier/);
+  await delay(160);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+  await denied(f.post('status',{state:a.state},{sessionId:'two'}),403);
+  assert.equal((await f.post('status',{state:a.state})).phase,'done');
+  assert.equal(await f.committed(),'codex');
+  await denied(f.post('start',{provider:'claude',flow:'device'}),400);
+});
+
+test('OpenRouter returns to the authenticated origin and cannot skip grant checks or inject another callback',async t=>{
+  const f=await setup(t,{publicOrigin:'https://dash.example.test'});
+  const admin={role:'admin'};
+  const a=await f.post('start',{provider:'openrouter',flow:'browser'},admin);
+  const callbackURL=new URL(new URL(a.authorize_url).searchParams.get('callback_url'));
+  assert.equal(callbackURL.origin,'https://dash.example.test');
+  assert.match(callbackURL.pathname,/^\/oauth\/openrouter\/[\w-]{43}$/);
+  const path=callbackURL.pathname;
+  const url=new URL(callbackURL+'?code=PRIVATE');
+  const actor={sessionId:'one',revision:1,role:'admin'};
+  await denied(f.control.returnBrowser(url,{...actor,sessionId:'two'}),403);
+  await denied(f.control.returnBrowser(new URL(url+'&code=bad'),actor),400);
+  await denied(f.control.returnBrowser(new URL(path+'?code=n','https://bad.example'),actor),403);
+  await f.control.returnBrowser(url,actor);
+  await denied(f.control.returnBrowser(url,actor),410);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+  let checks=0;
+  assert.equal((await f.post('status',{state:a.state},{...admin,authorizeLogin:async()=>{checks++;return true;}})).phase,'done');
+  assert.equal(checks,2);
+  assert.equal(await f.committed(),'openrouter');
+});
+
+test('approval immediately before expiry gets the full commit window and one reusable receipt',async t=>{
+  const f=await setup(t,{loginTimeoutMs:6000});
+  await f.mode('slow');
+  const {state}=await f.post('start',{provider:'claude',flow:'code'});
+  const now=Date.now();
+  let clock=now;
+  t.mock.method(Date,'now',()=>clock);
+  const completion=f.post('code',{state,code:'PRIVATE_MARKER#'+'S'.repeat(43)},{authorizeLogin:async()=>{clock=now+4600;return true;}});
+  for(let i=0;i<100&&!await f.committed().catch(()=>false);i++)await delay(10);
+  assert.equal(await f.committed(),'claude');
+  clock=now+7500;
+  const receipt=await completion;
+  assert.deepEqual(receipt,{phase:'done',account:'kept-label'});
+  assert.deepEqual(await f.post('status',{state}),receipt);
+  assert.deepEqual(await f.post('cancel',{state}),{ok:true,cancelled:false});
+});
+
+test('a denied browser authorization ends the job with no exchange or registration',async t=>{
+  const f=await setup(t,{publicOrigin:'https://dash.example.test'});
+  const actor={role:'admin',sessionId:'one',revision:1};
+  const a=await f.post('start',{provider:'openrouter',flow:'browser'},actor);
+  const deniedURL=new URL(new URL(a.authorize_url).searchParams.get('callback_url')+'?error=access_denied');
+  assert.deepEqual(await f.control.returnBrowser(deniedURL,actor),{ok:false});
+  await denied(f.control.returnBrowser(deniedURL,actor),410);
+  assert.equal((await f.post('status',{state:a.state},actor)).phase,'error');
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+  await assert.rejects(f.exchanged(),{code:'ENOENT'});
+});
+
+test('ambiguous registration is reported separately and never writes twice',async t=>{
+  const f=await setup(t);
+  await f.mode('uncertain');
+  const {state}=await f.post('start',{provider:'claude',flow:'code'});
+  const submit=()=>f.post('code',{state,code:'PRIVATE_MARKER#'+'S'.repeat(43)});
+  await assert.rejects(submit(),err=>err.status===502 && err.publicBody?.code==='registration_uncertain');
+  assert.equal(await f.committed(),'claude');
+  await denied(submit(),410);
+  assert.deepEqual(f.calls,['/llmux/keys']);
+});
