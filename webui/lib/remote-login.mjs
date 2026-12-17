@@ -83,7 +83,6 @@ function startProcess({loginHelper,daemon,configPath},provider,key,flow,webRetur
     verify(!containsKey(JSON.stringify(value),key));
     if (value.error) {
       if (value.error === 'device_unavailable') fail(422,'device_unavailable');
-      if (value.error === 'provider_key_unconfirmed') fail(409,'provider_key_unconfirmed');
       if (value.error === 'provider_changed') fail(412,'provider_changed');
       if (value.error === 'upgrade_required') fail(503,'upgrade_required');
       if (value.error === 'unconfigured') fail(503,'login_unavailable');
@@ -154,7 +153,7 @@ export function createRemoteLogin(options,deviceCode) {
   async function start({body:{provider,replace,flow},sessionId,role,revision},key) {
     const previous = [...jobs.values()].find(job=>job.sessionId === sessionId);
     if (previous) {
-      if (previous.committing && !previous.receipt) fail(409,'busy');
+      if ((previous.committing || previous.exchanging) && !previous.receipt) fail(409,'busy');
       const pending = !previous.receipt && !previous.failed && previous.deadline > Date.now() &&
         previous.role === role && previous.revision === revision;
       if (pending && !replace) fail(409,'login_pending');
@@ -290,7 +289,7 @@ export function createRemoteLogin(options,deviceCode) {
       if (job.flow === 'code') {
         check(action === 'login/code');
         const [code,state] = body.code.split('#');
-        check(state === job.expectedState && !containsKey(code,key));
+        check(state === job.expectedState);
         job.callback = job.webReturn + '?' + new URLSearchParams({code,state});
       } else check(job.device || job.flow ? action === 'login/status' : action === 'login/complete');
       job.busy = true;
@@ -305,7 +304,9 @@ export function createRemoteLogin(options,deviceCode) {
             verify(Object.keys(frame).length === 1 && frame.authorize_exchange === true);
             if (!await input.authorizeLogin()) fail(403,'forbidden');
             active(job);
-            job.exchanging = true;
+            // Legacy clients keep their existing errors and cancellation
+            // protocol. Only the web drawer can surface the cleanup warning.
+            job.exchanging = job.flow === 'browser';
             job.proc.write('exchange');
             frame = await job.proc.read();
           }
@@ -332,6 +333,11 @@ export function createRemoteLogin(options,deviceCode) {
         return receipt;
       } catch (err) {
         if (job.exchanging) {
+          // Keep actionable failure codes for the drawer alongside the
+          // possible-key warning. Never turn loss of access into a retry.
+          if (['duplicate','provider_changed','upgrade_required','registration_uncertain'].includes(err.publicBody?.code)) {
+            fail(err.status,err.publicBody.code,{check_provider_key:true});
+          }
           fail([401,403].includes(err.status) ? err.status : 409,'provider_key_unconfirmed');
         }
         if (job.flow && job.committing && (!err.publicBody || ['login_unavailable','invalid_response','login_expired'].includes(err.publicBody.code))) {

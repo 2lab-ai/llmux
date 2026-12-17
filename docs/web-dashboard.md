@@ -120,7 +120,8 @@ its desktop. Administrators can also add an Anthropic API key under a
 distinct name or authorize OpenRouter, which issues an API key. The console
 checks access immediately before the exchange and again before registration.
 If disconnected during that exchange, check OpenRouter for a newly issued,
-unused key before retrying. Revoke that unused key at the provider.
+unused key before retrying. Revoke that unused key at the provider and
+resolve any reported account conflict or pending provider setting first.
 
 For an Anthropic API key, choose an unused name up to 489 characters.
 The console reserves a trailing `~` and 22 letters, digits, underscores or

@@ -20,13 +20,16 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 
+// Five minutes for consent, up to fifteen seconds for an accepted return
+// and another fifteen for registration. Leave time for pipe startup/cleanup.
+const HELPER_SECONDS: u64 = 345;
+
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Failure {
     Unconfigured,
     GeminiMissing,
     DeviceUnavailable,
-    ProviderKeyUnconfirmed,
     ProviderChanged,
     UpgradeRequired,
     BadCallback,
@@ -166,7 +169,7 @@ fn device_backoff(headers: &http::HeaderMap, interval: Duration) -> Duration {
     retry
         .unwrap_or(interval + Duration::from_secs(5))
         .max(interval)
-        .min(Duration::from_secs(320))
+        .min(Duration::from_secs(HELPER_SECONDS))
 }
 
 async fn codex_device<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
@@ -202,9 +205,9 @@ async fn codex_device<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         .interval
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
         .unwrap_or(5)
-        // The helper exits after 320 seconds. Never shorten a provider
+        // Never shorten a provider
         // interval to poll again during the remaining lifetime.
-        .clamp(1, 320);
+        .clamp(1, HELPER_SECONDS);
     pipe.send(json!({
         "verification_uri": format!("{issuer}/codex/device"),
         "user_code": challenge.user_code,
@@ -296,13 +299,7 @@ impl Login {
             self.browser(client, cfg, pipe).await?
         };
         let warn = matches!(&account.credential, AccountCredential::Gemini{project_id,..} if project_id.is_empty());
-        let account = self.commit(cfg, account, pipe).await.map_err(|failure| {
-            if self.provider == Provider::OpenRouter {
-                Failure::ProviderKeyUnconfirmed
-            } else {
-                failure
-            }
-        })?;
+        let account = self.commit(cfg, account, pipe).await?;
         Ok(if warn {
             json!({"account":account,"warning":"project_unresolved"})
         } else {
@@ -548,7 +545,8 @@ async fn main() {
         input: BufReader::new(tokio::io::stdin()),
         output: tokio::io::stdout(),
     };
-    let outcome = tokio::time::timeout(Duration::from_secs(320), execute(&mut pipe)).await;
+    let outcome =
+        tokio::time::timeout(Duration::from_secs(HELPER_SECONDS), execute(&mut pipe)).await;
     let frame = match outcome {
         Ok(Ok(receipt)) => receipt,
         Ok(Err(error)) => json!({"error":error}),

@@ -423,7 +423,16 @@ async function handler(req, res) {
         !/^\/oauth\/(?:gemini|openrouter\/[a-zA-Z0-9_-]{43})$/.test(p) || req.url.split('?')[0] !== p)
       return returnPage(res,false);
     try {
-      const actor = await identify(req,res,false,false);
+      // Retry only the read-only identity lookup. A one-time code must
+      // never be redirected through SSO or submitted twice on a retry.
+      let actor;
+      try { actor = await identify(req,res); }
+      catch (error) {
+        if (error.status !== 503 || res.destroyed) throw error;
+        await new Promise(resolve=>setTimeout(resolve,250));
+        actor = await identify(req,res);
+      }
+      if (res.destroyed) return;
       const incoming = new URL(p + url.search, PUBLIC_ORIGIN);
       const result = await control.returnBrowser(incoming,{role:actor.role,sessionId:actor.sessionId,revision:actor.doc.revision});
       return returnPage(res,result);

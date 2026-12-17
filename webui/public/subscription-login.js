@@ -285,9 +285,12 @@ export function createLogin(page) {
       } catch (err) {
         if (!owns() || !pending) return;
         if (err.body?.code === 'registration_uncertain') return await uncertain(err.message);
-        if ([400,401,403,404,410,412,422].includes(err.status) || err.body?.code === 'provider_key_unconfirmed') {
+        if (err.body?.check_provider_key || err.body?.code === 'provider_key_unconfirmed') return await uncertain(err.message);
+        if (err.body?.code === 'duplicate') {
+          lostReply = false;
           return expired(err.message);
         }
+        if ([400,401,403,404,410,412,422].includes(err.status)) return expired(err.message);
         if (!err.status || err.status >= 500) lostReply = true;
         if (++failures < 4 || err.body?.code === 'busy') timer = setTimeout(poll,2000);
         else {
@@ -297,10 +300,15 @@ export function createLogin(page) {
         }
       } finally { busy = false; }
     }
-    const timeout = () => expired('로그인 시간이 지났습니다. 구독 목록을 확인한 후 다시 시도하세요.');
+    const timeout = () => {
+      if (!owns() || !pending) return;
+      if (busy || lostReply) return uncertain(unknown);
+      return expired('로그인 시간이 지났습니다. 구독 목록을 확인한 후 다시 시도하세요.');
+    };
     let expiry = setTimeout(() => {
-      // A timely approval may still be committing at the five-minute mark.
-      if (busy || flow === 'browser') expiry = setTimeout(timeout,20000);
+      // A last-second return has 15s to reach a poll, a 15s write
+      // window, and a 30s receipt. Do not race those with a restart.
+      if (busy || lostReply || flow === 'browser') expiry = setTimeout(timeout,60000);
       else timeout();
     },300000);
     try {

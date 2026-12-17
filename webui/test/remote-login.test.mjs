@@ -340,7 +340,7 @@ test('OpenRouter returns to the authenticated origin and cannot skip grant check
   assert.equal(callbackURL.origin,'https://dash.example.test');
   assert.match(callbackURL.pathname,/^\/oauth\/openrouter\/[\w-]{43}$/);
   const path=callbackURL.pathname;
-  const url=new URL(callbackURL+'?code=PRIVATE');
+  const url=new URL(callbackURL+'?code=PRIVATE_MARKER');
   const actor={sessionId:'one',revision:1,role:'admin'};
   await denied(f.control.returnBrowser(url,{...actor,sessionId:'two'}),403);
   await denied(f.control.returnBrowser(new URL(path+'?code=n','https://bad.example'),actor),403);
@@ -356,15 +356,13 @@ test('OpenRouter returns to the authenticated origin and cannot skip grant check
 test('approval immediately before expiry gets the full commit window and one reusable receipt',async t=>{
   const f=await setup(t,{loginTimeoutMs:6000});
   await f.mode('slow');
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});
   const start=await f.post('start',{provider:'claude',flow:'code'});
   const {state}=start;
-  const now=Date.now();
-  let clock=now;
-  t.mock.method(Date,'now',()=>clock);
-  const completion=f.post('code',claudeReply(start),{authorizeLogin:async()=>{clock=now+4600;return true;}});
+  const completion=f.post('code',claudeReply(start),{authorizeLogin:async()=>{t.mock.timers.tick(4600);return true;}});
   for(let i=0;i<100&&!await f.committed().catch(()=>false);i++)await delay(10);
   assert.equal(await f.committed(),'claude');
-  clock=now+7500;
+  t.mock.timers.tick(2900);
   const receipt=await completion;
   assert.deepEqual(receipt,{phase:'done',account:'kept-label'});
   assert.deepEqual(await f.post('status',{state}),receipt);
@@ -413,12 +411,11 @@ test('a matched malformed return fails in the drawer, without letting another se
 test('a timely authenticated HTTPS return can reach the next authorized poll',async t=>{
   const f=await setup(t,{publicOrigin:'https://dash.example.test',loginTimeoutMs:6000});
   const actor={role:'account_manager',sessionId:'one',revision:1};
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});
   const a=await f.post('start',{provider:'gemini',flow:'browser'});
-  const now=Date.now();
-  let clock=now+4800;
-  t.mock.method(Date,'now',()=>clock);
+  t.mock.timers.tick(4800);
   await f.control.returnBrowser(googleReturn(a),actor);
-  clock+=3000;
+  t.mock.timers.tick(3000);
   assert.equal((await f.post('status',{state:a.state})).phase,'done');
   assert.equal(await f.committed(),'gemini');
 });
@@ -451,4 +448,58 @@ test('return support requires a configured canonical HTTPS origin',async t=>{
     assert.equal(view.browser_login,enabled);
     assert.equal(view.remote_login,true);
   }
+});
+
+test('legacy OpenRouter preserves exchange and registration errors and cancellation after commit',async t=>{
+  const f=await setup(t);
+  const admin={role:'admin'};
+  const attempt=async mode=>{
+    await f.mode(mode);
+    const {state}=await f.start('openrouter',admin);
+    return {state,post:()=>f.post('complete',{state,callback},admin)};
+  };
+  for (const [mode,status,code] of [['exchange-error',410,'login_failed'],['duplicate',409,'duplicate'],['uncertain',502,'invalid_response']]){
+    const a=await attempt(mode);
+    await assert.rejects(a.post(),err=>err.status===status && err.publicBody?.code===code);
+  }
+  const slow=await setup(t);
+  await slow.mode('slow');
+  const {state}=await slow.start('openrouter',admin);
+  const final=slow.post('complete',{state,callback},admin);
+  for(let i=0;i<100&&!await slow.committed().catch(()=>false);i++)await delay(10);
+  assert.equal(await slow.committed(),'openrouter');
+  assert.deepEqual(await slow.post('cancel',{state},admin),{ok:true,cancelled:false});
+  assert.equal((await final).phase,'done');
+});
+
+test('OpenRouter cancellation after exchange warns, stops registration, and preserves actionable errors',async t=>{
+  const f=await setup(t,{publicOrigin:'https://dash.example.test'});
+  const actor={role:'admin',sessionId:'one',revision:1};
+  const begin=async mode=>{
+    await f.mode(mode);
+    const a=await f.post('start',{provider:'openrouter',flow:'browser'},actor);
+    const url=new URL(new URL(a.authorize_url).searchParams.get('callback_url')+'?code=PRIVATE_MARKER');
+    await f.control.returnBrowser(url,actor);
+    return {state:a.state};
+  };
+  const a=await begin('hold-exchange');
+  const warning=err=>err.status===409 && err.publicBody?.code==='provider_key_unconfirmed';
+  const pending=assert.rejects(f.post('status',a,actor),warning);
+  for(let i=0;i<100&&!await f.exchanged().catch(()=>false);i++)await delay(10);
+  assert.equal(await f.exchanged(),'openrouter');
+  await assert.rejects(f.post('cancel',a,actor),warning);
+  await pending;
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+  for(const [mode,status] of [['provider_changed',412],['duplicate',409]]){
+    const b=await begin(mode);
+    await assert.rejects(f.post('status',b,actor),err=>err.status===status &&
+      err.publicBody?.code===mode && err.publicBody.check_provider_key===true);
+  }
+});
+
+test('Claude code validation depends on the login state, independently of the daemon secret',async t=>{
+  const f=await setup(t,{adminKey:()=>'PRIVATE_MARKER'});
+  const a=await f.post('start',{provider:'claude',flow:'code'});
+  assert.equal((await f.post('code',claudeReply(a))).phase,'done');
+  assert.equal(await f.committed(),'claude');
 });

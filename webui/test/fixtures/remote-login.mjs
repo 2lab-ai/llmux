@@ -50,6 +50,7 @@ async function fakeHelper() {
   for await (const line of createInterface({input:process.stdin})) {
     if (!ready) {
       if (provider === 'openrouter' && !exchanging) {
+        if (process.env.LLMUX_WEBUI_RETURN && line !== process.env.LLMUX_WEBUI_RETURN+'?code=PRIVATE_MARKER') return send({error:'bad_callback'});
         exchanging = true;
         send({authorize_exchange:true});
         continue;
@@ -57,6 +58,8 @@ async function fakeHelper() {
       if (exchanging) {
         if (line !== 'exchange') process.exit(1);
         writeFileSync(path + '.exchanged',provider);
+        if (mode === 'hold-exchange') await new Promise(resolve=>setTimeout(resolve,800));
+        if (mode === 'exchange-error') return send({error:'provider'});
       } else if (process.env.LLMUX_WEBUI_RETURN) {
         if (line !== process.env.LLMUX_WEBUI_RETURN+'?code=PRIVATE_MARKER&state='+oauthState) return send({error:'bad_callback'});
       } else if (!line.startsWith('http://localhost:')) return send({error:'bad_callback'});
@@ -65,6 +68,7 @@ async function fakeHelper() {
       continue;
     }
     if (line !== 'commit') process.exit(1);
+    if (mode === 'duplicate' || mode === 'provider_changed') return send({error:mode});
     writeFileSync(path + '.committed',provider);
     if (mode === 'drop-receipt') process.exit(0);
     if (mode === 'uncertain') return send({error:'uncertain'});

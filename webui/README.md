@@ -158,7 +158,8 @@ HTTPS origin and forward GET requests to `/oauth/gemini` and
 all login bodies from access, analytics and error logs. Bypass any external
 SSO redirect on these two paths. The WebUI itself requires the original
 SSO session and rejects missing or mismatched state without redirecting
-the request. A callback alone cannot authorize a write.
+the request. On a transient identity service outage, only the identity
+lookup is retried once. A callback alone cannot authorize a write.
 
 For Google, register `<PUBLIC_ORIGIN>/oauth/gemini` exactly as an authorized
 redirect URI for the web OAuth client that the helper and daemon both use.

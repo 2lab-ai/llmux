@@ -75,6 +75,10 @@ async function fixture(t, { local = false, explicit = true, remoteLogin = false,
     if (url.pathname === '/auth/me') {
       const key = req.headers.cookie?.split('soma_dash_token=test-')[1];
       await state.onAuth?.(key);
+      if (state.unavailableOnce) {
+        state.unavailableOnce=false;
+        return json(503,{error:canary});
+      }
       if (key === 'down') return json(500, { error: canary });
       return identities[key] ? json(200, identities[key]) : json(401, {});
     }
@@ -737,4 +741,21 @@ test('automatic web returns never carry through SSO and require the original ses
   assert.equal((await post('code',body,{'x-llmux-csrf':'wrong'})).status,403);
   assert.equal((await (await post('code',body)).json()).phase,'done');
   assert.equal(fs.readFileSync(f.config+'.committed','utf8'),'claude');
+});
+
+test('only a transient identity outage is retried on a browser return', async t=>{
+  const f=await fixture(t,{remoteLogin:true,publicOrigin:'https://dash.example.test'});
+  const {csrf}=await f.who('owner');
+  const send=(action,body)=>f.post('owner',csrf,body,{},'/api/control/login/'+action);
+  const a=await (await send('start',{provider:'openrouter',flow:'browser'})).json();
+  const path=new URL(new URL(a.authorize_url).searchParams.get('callback_url')).pathname+'?code=PRIVATE_MARKER';
+  let count=0;
+  f.onAuth=()=>{count++;};
+  assert.equal((await f.get('unlisted',path)).status,400);
+  assert.equal(count,1);
+  f.unavailableOnce=true;
+  assert.equal((await f.get('owner',path)).status,200);
+  assert.equal(count,3);
+  assert.equal(fs.existsSync(f.config+'.exchanged'),false);
+  assert.equal((await (await send('status',{state:a.state})).json()).phase,'done');
 });
