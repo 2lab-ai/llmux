@@ -8,27 +8,29 @@ import { claudeCode,loginLink,loginMethod,providerID,providers,rosterName,startL
 // the new top-level window. In particular, never allow navigation of the
 // Accounts tab or escape from the sandbox. No provider is loaded in a frame.
 // Detaching its opener entirely would also prevent close() in WebKit/Blink.
-function approvalWindow(device) {
-  let frame, win, launched = false;
+function deviceController() {
+  const frame = document.createElement('iframe');
+  frame.hidden = true;
+  frame.title = '구독 로그인 창 제어';
+  frame.referrerPolicy = 'no-referrer';
+  frame.sandbox = 'allow-popups allow-same-origin allow-forms allow-scripts';
+  document.body.append(frame);
+  return frame;
+}
+
+function approvalWindow(device,frame) {
+  let win, launched = false;
   function dispose() {
     try {
       // HTTPS providers have a self-closing callback. Never try to navigate
       // their detached window or read a cross-origin page after launch.
       if (win && (!launched || device) && !win.closed) win.close();
     } catch { /* The provider may have isolated the browsing context. */ }
-    frame?.remove();
-    frame = win = undefined;
+    win = undefined;
   }
   try {
-    if (device) {
-      frame = document.createElement('iframe');
-      frame.hidden = true;
-      frame.title = '구독 로그인 창 제어';
-      frame.referrerPolicy = 'no-referrer';
-      frame.sandbox = 'allow-popups allow-same-origin allow-forms allow-scripts';
-      document.body.append(frame);
-    }
-    const owner = device ? frame.contentWindow : window;
+    const owner = device ? frame?.contentWindow : window;
+    if (device && owner?.location.href !== 'about:blank') return null;
     win = owner?.open('about:blank','_blank','popup,width=560,height=760');
     if (!win) { dispose(); return null; }
     if (!device) win.opener = null;
@@ -74,14 +76,22 @@ export function createLogin(page) {
     page.revealAccount(a,warning);
   };
 
-  let waitingPopup;
+  let waitingPopup, controller;
+  function releaseController() {
+    controller?.remove();
+    controller = undefined;
+  }
+  function dismissPicker() {
+    waitingPopup?.();
+    releaseController();
+  }
   async function begin(type) {
     const provider = providerID(type);
     const title = providers[type]+' 로그인';
     const method = loginMethod(page.doc,admin,type);
     if (method === 'blocked') return;
     const flow = page.doc.remote_login ? method : null;
-    let popup = method === 'desktop' ? null : approvalWindow(method === 'device');
+    let popup = method === 'desktop' ? null : approvalWindow(method === 'device',controller);
     const choosing = edit.owner();
     const controls = drawer.querySelector('.su-providers');
     controls.disabled = true;
@@ -97,7 +107,7 @@ export function createLogin(page) {
           const restart = await edit.review('진행 중인 로그인을 취소할까요?',
             '이 브라우저에서 시작한 이전 인증이 남아 있습니다. 해당 인증을 취소한 뒤 '+providers[type]+' 로그인을 시작합니다.',
             '취소하고 다시 시작');
-          if (restart && choosing() && method !== 'desktop') popup = approvalWindow(method === 'device');
+          if (restart && choosing() && method !== 'desktop') popup = approvalWindow(method === 'device',controller);
           return restart;
         });
     } catch (error) {
@@ -130,6 +140,7 @@ export function createLogin(page) {
       clearTimeout(expiry);
       window.removeEventListener('focus',wake);
       closePopup();
+      releaseController();
     }
     async function cancel() {
       if (!pending) return;
@@ -137,7 +148,7 @@ export function createLogin(page) {
       const closed = edit.owner();
       try {
         const response = await page.post('login/cancel',{state});
-        if (!closed() || !await page.reload(closed) || !closed()) return;
+        if (!await page.reload(closed) || !closed()) return;
         if (response.cancelled !== true) page.notice('이미 종료된 인증입니다. 구독 목록을 확인하세요.');
       } catch (error) {
         if (!closed()) return;
@@ -225,7 +236,7 @@ export function createLogin(page) {
         if (!pending || !owns()) { event.preventDefault(); return; }
         if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         closePopup();
-        popup = approvalWindow(method === 'device');
+        popup = approvalWindow(method === 'device',controller);
         // A native link may work even when script-created windows are blocked.
         if (launch()) event.preventDefault();
       };
@@ -347,6 +358,7 @@ export function createLogin(page) {
 
   function apiKey() {
     if (!admin) return;
+    releaseController();
     open('Anthropic API 키 추가',`
       ${field('계정 이름','<input name="name" class="ui-input" maxlength="489" autocomplete="off" autofocus>')}
       ${field('API 키','<input name="secret" type="password" class="ui-input" maxlength="512" autocomplete="new-password" spellcheck="false">')}
@@ -372,7 +384,7 @@ export function createLogin(page) {
       oauth:'Claude', codex:'ChatGPT · Codex', grok:'Grok', gemini:'Google · Gemini',
       openrouter:'OpenRouter', apikey:'Anthropic API 키'
     };
-    const events = {cancel:close,back:goBack};
+    const events = {cancel:close,back:() => { dismissPicker(); goBack?.(); }};
     const row = type => {
       const key = type === 'apikey';
       const method = loginMethod(page.doc,admin,type);
@@ -390,6 +402,12 @@ export function createLogin(page) {
         '<span class="su-copy"><strong>'+esc(label)+'</strong><span>'+esc(detail)+'</span></span>'+icon('chevron-right')+'</button>';
     };
     const choices = previous && available.includes(previous) ? [previous] : available;
+    // Chrome propagates a real click to frames already in the document.
+    // Keep this empty frame through retries, then discard it with the editor.
+    releaseController();
+    if (choices.some(t=>loginMethod(page.doc,admin,t)==='device')) {
+      try { controller = deviceController(); } catch { /* Native links still work. */ }
+    }
     const group = (list,label) => list.length ? '<div class="su-login-section"><h3>'+label+'</h3><div class="su-login-list">'+list.map(row).join('')+'</div></div>' : '';
     open(previous ? '다시 로그인' : '구독 추가',
       '<p class="su-login-intro">서비스를 선택하면 로그인 창이 열립니다.</p>'+
@@ -400,7 +418,7 @@ export function createLogin(page) {
       (page.doc.desktop_login_blocked ? hint('이 서버에 로그인 도우미가 설정되지 않았습니다. 관리자에게 문의하세요.') : '')+
       '<div class="su-login-notes">'+hint('새 구독은 공용 풀에 추가됩니다. 다시 로그인하면 기존 배정을 유지합니다.')+
       (choices.includes('gemini') ? hint('Google은 제3자 도구의 Antigravity 사용을 제한할 수 있습니다.') : '')+'</div>',
-      goBack ? back() : button('cancel','닫기'),events,() => waitingPopup?.());
+      goBack ? back() : button('cancel','닫기'),events,dismissPicker);
   }
   return choose;
 }

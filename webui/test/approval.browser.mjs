@@ -99,6 +99,7 @@ async function exercise(engine,name,provider,mobile) {
       await tab.locator('.su-tools select').selectOption('oauth');
     }
     await tab.locator('button[data-su="add"]').first().click();
+    assert.equal(await tab.locator('iframe[title="구독 로그인 창 제어"]').count(),1);
     const waiting=ctx.waitForEvent('page',{timeout:timeLimit});
     await tab.locator('[data-su="login-'+provider+'"]').click();
     const popup=await waiting;
@@ -118,6 +119,7 @@ async function exercise(engine,name,provider,mobile) {
       rows:document.querySelectorAll('[data-target="new-seat"][data-su="account"]').length,
       modal:document.querySelectorAll('ui-drawer[open],ui-dialog[open]').length
     }));
+    assert.equal(await tab.locator('iframe[title="구독 로그인 창 제어"]').count(),0);
     const result={approved,registrations,extra,returned:popup.isClosed()&&ctx.pages().length===1&&ctx.pages()[0]===tab,...observed,errors};
     console.log(name,mobile?'touch':'desktop',provider,JSON.stringify(result));
     assert.deepEqual(result,{approved:true,registrations:1,extra:0,returned:true,shown:true,focused:true,rowFocused:true,path:'/accounts',rows:1,modal:0,errors:[]});
@@ -126,7 +128,15 @@ async function exercise(engine,name,provider,mobile) {
 }
 
 for(const name of process.argv.slice(2).length ? process.argv.slice(2) : ['chromium','webkit','firefox']){
-  const engine=await (browserKit.default || browserKit)[name].launch({headless:process.env.HEADED!=='1'});
+  const engine=await (browserKit.default || browserKit)[name].launch({
+    headless:process.env.HEADED!=='1',
+    // Playwright disables Chromium popup blocking by default. Exercise
+    // the browser's own transient activation rules on a normal click.
+    ...(name==='chromium'?{
+      ignoreDefaultArgs:['--disable-popup-blocking'],
+      ...(process.env.CHROME_CHANNEL==='chrome'?{channel:'chrome'}:{})
+    }:{})
+  });
   try{
     for(const mobile of name==='firefox'?[false]:[false,true]){
       for (const provider of ['codex','grok']) await exercise(engine,name,provider,mobile);

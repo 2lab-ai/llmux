@@ -252,7 +252,9 @@ node webui/test/approval.browser.mjs chromium webkit firefox
 ```
 
 Use `PLAYWRIGHT_MODULE` for an absolute path to a local Playwright entry
-point if it is not on the module search path. The browser uses fixture
+point if it is not on the module search path. On a development computer
+with Chrome installed, use `HEADED=1 CHROME_CHANNEL=chrome node webui/test/approval.browser.mjs chromium`
+to run with Chrome's normal popup blocking enabled. The browser uses fixture
 origins and no real provider grants. For Codex and Grok it presses the
 provider's approval button once, then observes the window count, original
 tab, row focus and dismissal of the editor without any further input.

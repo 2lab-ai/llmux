@@ -296,6 +296,7 @@ export function createRemoteLogin(options,deviceCode) {
           // The response can outlive a changed or revoked SSO grant.
           if (input.authorizeWrite && !await input.authorizeWrite()) fail(403,'forbidden');
           active(job);
+          if (input.signal?.aborted) fail(410,'login_expired');
         }
       }
       if (job.receipt) {

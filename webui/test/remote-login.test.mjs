@@ -520,7 +520,7 @@ test('one waiting device request completes after provider approval without anoth
   assert.deepEqual(f.calls,['/llmux/keys']);
 });
 
-test('cancelling an outstanding wait wakes it without writing or waiting for the provider',async t=>{
+test('cancelling an outstanding wait wakes it without writing or waiting for the provider',{timeout:6000},async t=>{
   const f=await setup(t);
   await f.mode('approval');
   const {state}=await f.post('start',{provider:'grok',flow:'device'});
@@ -599,9 +599,42 @@ test('cancellation during OpenRouter registration warns until a saved receipt is
   for(let n=0;n<100&&!await f.committed().catch(()=>false);n++) await delay(10);
   assert.equal(await f.committed(),'openrouter');
   const cancellation=f.post('cancel',body,actor);
-  await assert.rejects(cancellation,err=>err.status===409&&err.publicBody?.code==='provider_key_unconfirmed');
+  await assert.rejects(cancellation,err=>err.status===409 && err.publicBody?.code==='provider_key_unconfirmed' && err.publicBody.saving===true);
   const result=await finish;
   assert.equal(result.phase,'done');
   assert.deepEqual(await f.post('status',body,actor),result);
   assert.equal((await f.post('cancel',body,actor)).cancelled,false);
+});
+
+test('a disconnect during the final identity lookup leaves the approval for a live request',{timeout:6000},async t=>{
+  const f=await setup(t);
+  await f.mode('approval');
+  const {state}=await f.post('start',{provider:'codex',flow:'device'});
+  const abort=new AbortController();
+  const blocked=denied(f.post('status',{state,wait:true},{
+    signal:abort.signal,authorizeWrite:async()=>{abort.abort();return true;}
+  }),410);
+  await f.approve('codex');
+  await blocked;
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+  assert.equal((await f.post('status',{state})).phase,'done');
+  assert.equal(await f.committed(),'codex');
+});
+
+test('a timely device grant outlives its original timeout during identity lookup',{timeout:6000},async t=>{
+  const f=await setup(t,{loginTimeoutMs:10000});
+  await f.mode('approval');
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});
+  const {state}=await f.post('start',{provider:'codex',flow:'device'});
+  t.mock.timers.tick(9500);
+  let calls=0;
+  const pending=f.post('status',{state,wait:true},{authorizeWrite:async()=>{
+    calls++;
+    t.mock.timers.tick(1500);
+    return true;
+  }});
+  await f.approve('codex');
+  assert.equal((await pending).phase,'done');
+  assert.equal(calls,1);
+  assert.equal(await f.committed(),'codex');
 });

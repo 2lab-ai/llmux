@@ -510,7 +510,7 @@ function loginDrawer({admin=false,readText,provider='claude',afterStart,blocked=
   const document={
     createElement:name=>{
       assert.equal(name,'iframe');
-      const frame={contentWindow:{open:window.open},remove(){this.removed=true;}};
+      const frame={contentWindow:{open:window.open,location:{href:'about:blank'}},remove(){this.removed=true;}};
       frames.push(frame);
       return frame;
     },body:{append(){}}
@@ -591,7 +591,9 @@ test('device approval returns to the verified row after exactly one outstanding 
     assert.equal(body.wait,true);
     return approval;
   }});
+  assert.equal(f.frames.length,1,'the controller must exist before the click');
   await f.drawer.events['login-codex']();
+  assert.equal(f.frames.length,1);
   const frame=f.frames[0];
   assert.equal(frame.hidden,true);
   assert.equal(frame.src,undefined);
