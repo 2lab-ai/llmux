@@ -126,13 +126,12 @@ export function createSubscriptions(ctx) {
       }
       receipt.hidden = false;
       const status = receipt.querySelector('[role=status]');
-      status.replaceChildren();
       const title = document.createElement('strong');
       title.textContent = rosterName(account) + ' 연결 완료';
       const detail = document.createElement('span');
       detail.textContent = '현재 배정 · ' + poolName(page.doc,account.pool) +
         (warning === 'project_unresolved' ? ' · 첫 요청에서 Google 프로젝트를 다시 확인합니다.' : '');
-      status.append(title,detail);
+      status.replaceChildren(title,detail);
       const row = targetRow();
       if (row) row.classList.add('su-arrived');
       const reveal = () => {
@@ -171,10 +170,7 @@ export function createSubscriptions(ctx) {
       options.quota = options.override || page.doc.quota_display || 'remaining';
       rows.innerHTML = accounts ? accountsHTML(page.doc,options,window.X,icon('chevron-right'))
         : poolRows(page,named,options.query);
-      if (connectedName) {
-        if (!page.doc.accounts.some(a=>a.name === connectedName)) clearReceipt();
-        else targetRow()?.classList.add('su-arrived');
-      }
+      if (connectedName) targetRow()?.classList.add('su-arrived');
     }
     async function reload(owns = page.alive) {
       if (!owns()) return false;

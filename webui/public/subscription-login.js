@@ -139,7 +139,26 @@ export function createLogin(page) {
         const response = await page.post('login/cancel',{state});
         if (!closed() || !await page.reload(closed) || !closed()) return;
         if (response.cancelled !== true) page.notice('이미 종료된 인증입니다. 구독 목록을 확인하세요.');
-      } catch {
+      } catch (error) {
+        if (!closed()) return;
+        if (provider === 'openrouter' && error.body?.code === 'provider_key_unconfirmed' && error.body.saving === true) {
+          // Cancellation lost the race with registration. Do not submit
+          // another grant. Recover the receipt or keep the key warning.
+          for (let n=0;n<12 && closed();n++) {
+            try {
+              const result = await page.post('login/status',{state});
+              if (!closed()) return;
+              if (result.phase === 'done' && result.account) {
+                await connected(result.account,closed,result.warning);
+                return;
+              }
+              break;
+            } catch (err) {
+              if (err.body?.code !== 'busy') break;
+              await new Promise(resolve=>setTimeout(resolve,1400));
+            }
+          }
+        }
         if (closed()) page.notice(provider === 'openrouter' ? checkKey : '인증 상태를 확인하지 못했습니다. 구독 목록을 새로고침하세요.');
       }
     }
@@ -173,6 +192,7 @@ export function createLogin(page) {
     };
     const manual = flow === 'code';
     const waiting = flow === 'browser' || flow === 'device';
+    let longPoll = waiting;
     let expected;
     const openAuth = (raw,code) => {
       if (shown) return;
@@ -199,14 +219,15 @@ export function createLogin(page) {
         if (manual) message('Claude는 승인 결과를 이 화면에 직접 보내지 않습니다. 완료 화면의 일회용 코드를 아래에 붙여넣으세요.');
         else if (code) message('서비스에서 요청하면 아래 기기 코드를 입력하세요. 승인하면 구독이 추가됩니다.');
         else message('서비스에서 승인하면 계정 목록으로 돌아옵니다.');
+        return opened;
       }
       anchor.onclick = event => {
+        if (!pending || !owns()) { event.preventDefault(); return; }
         if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-        event.preventDefault();
-        if (!pending || !owns()) return;
         closePopup();
         popup = approvalWindow(method === 'device');
-        launch();
+        // A native link may work even when script-created windows are blocked.
+        if (launch()) event.preventDefault();
       };
       launch();
     };
@@ -217,7 +238,7 @@ export function createLogin(page) {
       '<div class="su-login-state"><span class="su-login-logo">'+window.X.mark(provider)+'</span>'+
       '<strong>'+esc(providerName)+(manual ? ' 코드 연결' : ' 승인 대기')+'</strong><div role="status" class="su-auto-message">'+esc(label)+'</div></div>'+
       '<ui-copy-field hidden view="block" label="일회용 기기 코드" lang="ko"></ui-copy-field>'+
-      '<p class="su-popup-blocked su-note" hidden>새 창이 열리지 않았습니다. 팝업을 허용한 뒤 다시 열어 주세요.</p>'+
+      '<p class="su-popup-blocked su-note" hidden>새 창이 열리지 않았습니다. 아래 링크로 로그인하세요.</p>'+
       (manual ? field('Claude 일회용 코드','<input class="ui-input" name="paste-code" type="text" placeholder="인증 코드 붙여넣기" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="4201">') : '')+
       '<div class="su-login-actions"><a class="ui-btn su-open-login" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" data-login-link hidden>로그인 창 열기</a></div>'+
       (provider === 'openrouter' ? '<p class="su-note" data-openrouter-warning>OpenRouter에서 새 키가 발급됩니다. 연결이 중단되면 다시 시도하기 전에 발급 내역을 확인하세요.</p>' : '')+
@@ -262,7 +283,7 @@ export function createLogin(page) {
       if (busy || !owns() || !pending) return;
       busy = true;
       try {
-        const result = await page.post('login/status',waiting ? {state,wait:true} : {state});
+        const result = await page.post('login/status',longPoll ? {state,wait:true} : {state});
         if (!owns() || !pending) return;
         if (result.phase !== 'pending') return await done(result);
         if (result.verification_uri && result.user_code) openAuth(result.verification_uri,result.user_code);
@@ -274,7 +295,7 @@ export function createLogin(page) {
           fieldOf('paste-code').disabled = false;
           return showError('인증 코드가 전달되지 않았습니다. 다시 연결해 주세요.');
         }
-        timer = setTimeout(poll,waiting ? 200 : 1800);
+        timer = setTimeout(poll,longPoll ? 200 : 1800);
       } catch (err) {
         if (!owns() || !pending) return;
         if (err.body?.code === 'registration_uncertain') return await uncertain(err.message);
@@ -284,7 +305,12 @@ export function createLogin(page) {
           return expired(err.message);
         }
         if ([400,401,403,404,410,412,422].includes(err.status)) return expired(err.message);
-        if (!err.status || err.status >= 500) lostReply = true;
+        if (!err.status || err.status >= 500 || err.status === 408) {
+          lostReply = true;
+          // A proxy can time out a held request. Keep the original attempt,
+          // retry only its status, and stop asking the server to hold it.
+          longPoll = false;
+        }
         if (++failures < 4 || err.body?.code === 'busy') timer = setTimeout(poll,2000);
         else {
           live('');

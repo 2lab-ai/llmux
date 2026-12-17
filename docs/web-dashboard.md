@@ -82,7 +82,8 @@ or a context window at least 80% full.
 
 Select **계정 → 구독 추가**, then select a service. Sign in and approve
 only the request you just started. If the pop-up is blocked, choose
-**로그인 창 열기**. Keep the accounts tab open. A shared WebUI with the
+**로그인 창 열기**. The link still works when scripted windows are blocked.
+Keep the accounts tab open. A shared WebUI with the
 [server helper](../webui/README.md#provider-sign-in-without-a-host-desktop)
 requires no desktop software on the device used to sign in.
 

@@ -171,8 +171,9 @@ Claude's shared-host flow requires manual code entry. See the
 Codex and Grok device polling stays inside the server helper. Only a public
 verification page and user code go to the signed-in browser. An outstanding
 same-origin POST can wait up to 15 seconds for approval. Configure the proxy
-to allow that wait plus token exchange and registration time. The server
-checks the original session and current grant again before saving. A popup
+to allow that wait plus token exchange and registration time. On a gateway
+timeout, the drawer falls back to short status requests for the same login.
+The server checks the original session and current grant again before saving. A popup
 close, focus change or message from another origin cannot authorize a write.
 
 SSO account managers require this helper for provider sign-in. Without it,

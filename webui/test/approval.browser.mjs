@@ -93,6 +93,11 @@ async function exercise(engine,name,provider,mobile) {
   });
   try{
     await tab.goto(base+'/accounts');
+    await tab.locator('button[data-su="account"]').first().waitFor();
+    if (mobile) {
+      await tab.getByRole('searchbox').fill('initial');
+      await tab.locator('.su-tools select').selectOption('oauth');
+    }
     await tab.locator('button[data-su="add"]').first().click();
     const waiting=ctx.waitForEvent('page',{timeout:timeLimit});
     await tab.locator('[data-su="login-'+provider+'"]').click();

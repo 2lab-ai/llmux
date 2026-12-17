@@ -505,7 +505,7 @@ function loginDrawer({admin=false,readText,provider='claude',afterStart,blocked=
   const state='S'.repeat(43);
   const opened=[],revealed=[],frames=[];
   const popup={closed:false,document:{documentElement:{},body:{style:{}}},location:{replace(link){opened.push(link);}},close(){this.closed=true;}};
-  const window={X:{mark:()=>''},open:()=>{opened.push('popup');return blocked?null:popup;},
+  const window={X:{mark:()=>''},open:()=>{opened.push('popup');popup.closed=false;return blocked?null:popup;},
     addEventListener:(k,fn)=>listeners.set(k,fn),removeEventListener:k=>listeners.delete(k)};
   const document={
     createElement:name=>{
@@ -681,4 +681,53 @@ test('an actionable OpenRouter conflict is retained next to the unused key remin
   assert.match(f.drawer.body,/등록 이름 중복/);
   assert.match(f.drawer.body,/OpenRouter/);
   assert.equal(f.drawer.events.new,undefined);
+});
+
+test('a blocked retry lets a real link open, a successful controlled retry suppresses double launch',async()=>{
+  for(const blocked of [false,true]){
+    const f=loginDrawer({blocked});
+    await f.drawer.events['login-oauth']();
+    const anchor=f.elem('[data-login-link]');
+    let stopped=false;
+    anchor.onclick({preventDefault(){stopped=true;}});
+    assert.equal(stopped,!blocked);
+    assert.equal(new URL(anchor.href).hostname,'claude.ai');
+    assert.match(f.drawer.body,/target="_blank" rel="noopener noreferrer"/);
+    assert.equal(f.opened.filter(e=>e==='popup').length,2);
+  }
+});
+
+test('a proxy timeout falls back to short status posts for the original attempt',async()=>{
+  const bodies=[];
+  const f=loginDrawer({provider:'codex',afterStart:async(path,body)=>{
+    bodies.push(body);
+    if(bodies.length===1)throw Object.assign(new Error('timeout'),{status:504});
+    return {phase:'done',account:'connected'};
+  }});
+  await f.drawer.events['login-codex']();
+  await new Promise(resolve=>setImmediate(resolve));
+  await f.timers.pop()();
+  assert.equal(bodies.length,2);
+  assert.equal(bodies[0].wait,true);
+  assert.equal(bodies[1].wait,undefined);
+  assert.equal(bodies[1].state,bodies[0].state);
+  assert.deepEqual(f.revealed,['connected']);
+});
+
+test('OpenRouter cancellation that loses to commit recovers the one receipt and refreshes the account',async()=>{
+  let resolve, polls=0;
+  const first=new Promise(r=>{resolve=r;});
+  const f=loginDrawer({admin:true,provider:'openrouter',afterStart:async path=>{
+    if(path==='login/cancel') throw Object.assign(new Error('key warning'),{status:409,
+      body:{code:'provider_key_unconfirmed',saving:true}});
+    if(++polls===1) return first;
+    return {phase:'done',account:'connected'};
+  }});
+  await f.drawer.events['login-openrouter']();
+  f.drawer.events.cancel();
+  await new Promise(r=>setImmediate(r));
+  resolve({phase:'done',account:'connected'});
+  await new Promise(r=>setImmediate(r));
+  assert.deepEqual(f.calls,['login/start','login/status','login/cancel','login/status','reload']);
+  assert.deepEqual(f.revealed,['connected']);
 });

@@ -504,7 +504,7 @@ test('Claude code validation depends on the login state, independently of the da
   assert.equal(await f.committed(),'claude');
 });
 
-test('one waiting device request completes after provider approval without another browser action',async t=>{
+test('one waiting device request completes after provider approval without another browser action',{timeout:6000},async t=>{
   const f=await setup(t);
   await f.mode('approval');
   const {state}=await f.post('start',{provider:'codex',flow:'device'});
@@ -542,7 +542,7 @@ test('one status wait still checks the active grant before a device write',async
   await assert.rejects(f.committed(),{code:'ENOENT'});
 });
 
-test('an HTTPS approval only wakes its own waiting status request and is not reusable',async t=>{
+test('an HTTPS approval only wakes its own waiting status request and is not reusable',{timeout:6000},async t=>{
   const f=await setup(t,{publicOrigin:'https://dash.example.test'});
   const actor={role:'account_manager',sessionId:'one',revision:1};
   const a=await f.post('start',{provider:'gemini',flow:'browser'});
@@ -566,4 +566,42 @@ test('a bounded wait returns pending and releases its slot, and cannot extend or
   for(let n=0;n<2;n++) assert.equal((await f.post('status',{state,wait:true})).phase,'pending');
   await f.post('cancel',{state});
   await assert.rejects(f.committed(),{code:'ENOENT'});
+});
+
+test('a pending wait can never renew an unapproved challenge',async t=>{
+  const f=await setup(t,{loginTimeoutMs:10000,loginWaitMs:3500});
+  await f.mode('approval');
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});
+  const {state}=await f.post('start',{provider:'codex',flow:'device'});
+  for(let n=0;n<2;n++){
+    const p=f.post('status',{state,wait:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    t.mock.timers.tick(3500);
+    assert.equal((await p).phase,'pending');
+  }
+  const last=denied(f.post('status',{state,wait:true}),410);
+  await new Promise(resolve=>setImmediate(resolve));
+  t.mock.timers.tick(3001);
+  await last;
+  await denied(f.post('status',{state}),410);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+});
+
+test('cancellation during OpenRouter registration warns until a saved receipt is available',async t=>{
+  const f=await setup(t,{publicOrigin:'https://dash.example.test'});
+  const actor={role:'admin',sessionId:'one',revision:1};
+  await f.mode('slow');
+  const a=await f.post('start',{provider:'openrouter',flow:'browser'},actor);
+  const url=new URL(new URL(a.authorize_url).searchParams.get('callback_url')+'?code=PRIVATE_MARKER');
+  await f.control.returnBrowser(url,actor);
+  const body={state:a.state};
+  const finish=f.post('status',body,actor);
+  for(let n=0;n<100&&!await f.committed().catch(()=>false);n++) await delay(10);
+  assert.equal(await f.committed(),'openrouter');
+  const cancellation=f.post('cancel',body,actor);
+  await assert.rejects(cancellation,err=>err.status===409&&err.publicBody?.code==='provider_key_unconfirmed');
+  const result=await finish;
+  assert.equal(result.phase,'done');
+  assert.deepEqual(await f.post('status',body,actor),result);
+  assert.equal((await f.post('cancel',body,actor)).cancelled,false);
 });

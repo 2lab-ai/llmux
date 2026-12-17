@@ -311,11 +311,11 @@ export function createRemoteLogin(options,deviceCode) {
         return {phase:'error',error:'로그인에 실패했습니다.'};
       }
       if (action === 'login/cancel') {
-        if (job.committing) return {ok:true,cancelled:false};
         if (job.exchanging) {
-          stop(job);
-          fail(409,'provider_key_unconfirmed');
+          if (!job.committing) stop(job);
+          fail(409,'provider_key_unconfirmed',{saving:!!job.committing});
         }
+        if (job.committing) return {ok:true,cancelled:false};
         stop(job);
         return {ok:true,cancelled:true};
       }

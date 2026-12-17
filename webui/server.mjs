@@ -413,9 +413,9 @@ function returnPage(res, success) {
     'content-security-policy':"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'nonce-"+nonce+"'; style-src 'nonce-"+nonce+"'" });
   res.end(`<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
     <title>llmux · 구독 로그인</title><style nonce="${nonce}">body{font:16px/1.6 system-ui;max-width:32em;margin:16vh auto;padding:1em;color-scheme:light dark}h1{font-size:22px}</style>
-    <script nonce="${nonce}">history.replaceState(null,"","/accounts");if(window.opener)window.opener=null;${success ? 'window.close();setTimeout(()=>location.replace("/accounts"),450);' : ''}</script>
+    <script nonce="${nonce}">history.replaceState(null,"","/accounts");if(window.opener)window.opener=null;${success ? 'try{window.close()}catch{}' : ''}</script>
     <h1>${success ? '승인을 확인하고 있습니다' : '로그인을 완료하지 못했습니다'}</h1>
-    <p>${success ? '계정 화면으로 돌아갑니다.' : '원래 계정 화면으로 돌아가 다시 시도하세요.'}</p></html>`);
+    <p>${success ? '이 창이 닫히지 않으면 원래 계정 화면에서 연결 결과를 확인하세요.' : '원래 계정 화면으로 돌아가 다시 시도하세요.'}</p></html>`);
 }
 
 async function handler(req, res) {
@@ -548,7 +548,10 @@ async function handler(req, res) {
         return true;
       };
       const waiter = action === 'login/status' && body?.wait === true ? new AbortController() : null;
-      if (waiter) res.once('close',()=>waiter.abort());
+      if (waiter) {
+        if (res.destroyed) return;
+        res.once('close',()=>waiter.abort());
+      }
       const result = await control({ action, method, body, role, sessionId, revision,
         authorizeWrite, beforePost, authorizeLogin, signal:waiter?.signal });
       if (action === 'login/status' && result.phase === 'done') mayHaveChanged = true;
