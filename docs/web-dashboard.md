@@ -80,25 +80,33 @@ or a context window at least 80% full.
 
 ## Connect a subscription
 
-1. In **계정 → 구독 추가**, choose Claude, Codex, Grok or Gemini. Check which
-   browser will open. For Gemini, review the provider terms and account
-   suspension risk before continuing. The server needs an OAuth client.
-2. With the [login helper](../webui/README.md#provider-sign-in-without-a-host-desktop),
-   open the provider link in your browser, verify the provider and account,
-   and authorize. Copy the **complete redirected localhost URL**, including
-   the query string, into the original console tab and select **연결 완료**.
-   The local page may show a connection error because no listener is needed.
-   The helper validates the redirect as input and never fetches that address.
-   Keep the URL private. Never enter a password, token or API key in this field.
-3. **Grok** uses a device code instead. Enter the displayed code at the
-   provider's verification page and keep the console open while it polls.
-   Only approve a request you just started.
-4. The helper's handoff expires after five minutes. Use the original sign-in
-   session throughout. Cancel an abandoned login. If completion is uncertain,
-   reload the roster before trying again.
-5. Check the connected account and its current pool. Reconnecting an existing
-   identity may refresh its credential. **New subscriptions begin in shared**
-   and may be selected immediately. Review the assignment separately.
+Select **계정 → 구독 추가**, then select a service. Sign in and approve
+only the request you just started. If the pop-up is blocked, choose
+**로그인 창 열기**. Keep the accounts tab open. A shared WebUI with the
+[server helper](../webui/README.md#provider-sign-in-without-a-host-desktop)
+requires no desktop software on the device used to sign in.
+
+- **Claude** shows **Copy code** after approval. Select it and return to
+  the dashboard. If you opted in before opening Claude, the dashboard
+  attempts one clipboard read on return. Otherwise choose **복사한 코드로 연결**
+  or paste in the open drawer. If clipboard access is unavailable or
+  denied, press and hold the paste field on a touch screen. The field
+  clears immediately. Only a code bound to the current login is submitted.
+  There is no URL field or separate save step.
+- **ChatGPT · Codex** and **Grok** use device approval. Enter the displayed
+  code on the provider's page if prompted. ChatGPT may require enabling
+  device code authentication in its security settings. Approval is detected
+  automatically.
+- **Google · Gemini** returns directly to the dashboard after consent.
+  A registered web redirect and server-side OAuth client are required.
+  Read the [provider terms and account suspension risk](configuration.md#gemini-accounts)
+  before starting.
+
+The original session has five minutes to finish. Cancel an abandoned
+attempt. The dashboard checks your access again and refreshes the roster
+before displaying the connected account. Check its current pool.
+**New subscriptions begin in shared** and may be selected immediately.
+If completion is uncertain, reload the roster before trying again.
 
 In the shared browser flow, signing in again with the same provider and
 account ID keeps the existing name. An older daemon may display a new
@@ -112,7 +120,8 @@ its desktop. Administrators can also add an Anthropic API key under a
 distinct name or authorize OpenRouter, which issues an API key. The console
 checks access immediately before the exchange and again before registration.
 If disconnected during that exchange, check OpenRouter for a newly issued,
-unused key before retrying. Revoke that unused key at the provider.
+unused key before retrying. Revoke that unused key at the provider and
+resolve any reported account conflict or pending provider setting first.
 
 For an Anthropic API key, choose an unused name up to 489 characters.
 The console reserves a trailing `~` and 22 letters, digits, underscores or

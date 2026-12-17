@@ -11,6 +11,19 @@ Read it before you trust a request field on a non-Claude model. Deeper detail li
 user-facing contract) and the [responses compatibility spec](responses-compatibility/spec.md)
 (the translation rules and their receipts).
 
+## WebUI sign-in
+
+The shared [account dashboard](web-dashboard.md#connect-a-subscription)
+uses a hosted Claude approval code, Codex and Grok device authorization,
+and HTTPS returns for a configured Google web client and OpenRouter.
+The browser does not need an installed receiver. Provider grant methods
+leave the model transport, context limits, tools, reasoning and billing
+rules below unchanged. Evidence on 2026-12-17 includes
+`hosted_challenges_pin_the_redirect_and_refuse_a_different_login_before_exchange`,
+`codex_approval_is_polled_and_tokens_never_reach_the_handoff` and the
+[WebUI helper tests](../webui/test/remote-login.test.mjs). These use simulated
+grants. Individual provider accounts can have additional approval restrictions.
+
 ## Frontend transport matrix
 
 | Backend | Incoming Anthropic Messages (`run`) | Incoming OpenAI Responses (`run --codex`) | Incoming Gemini API (`run --agy`) |
