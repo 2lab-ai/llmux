@@ -82,7 +82,7 @@ export function createSubscriptions(ctx) {
     const tools = accounts ? (admin ? button('refresh-usage','사용량 갱신','','refresh') : '') + button('add','구독 추가','is-primary','plus')
       : named ? button('new-pool','풀 추가','is-primary','plus') : admin ? button('default-order','공통 순서 편집','','list') : '';
     root.innerHTML = `<div class="su-page">
-      <header class="page-heading"><h1 class="page-title">구독</h1><div class="page-actions" hidden>${tools}</div></header>
+      <header class="page-heading"><h1 class="page-title">계정</h1><div class="page-actions" hidden>${tools}</div></header>
       <nav class="subnav" aria-label="구독 관리">${navigation('accounts','구독 계정')}${navigation('users','사용자별 풀')}${admin ? navigation('named','이름 있는 풀') : ''}</nav>
       <div class="su-alert su-warning" role="alert" hidden><span></span>${symbol('dismiss','안내 닫기','close')}</div>
       <div class="su-tools" hidden>

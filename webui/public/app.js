@@ -13,7 +13,7 @@ const scheme = matchMedia('(prefers-color-scheme: dark)');
 const previewMode = url => url.searchParams.has('anon') || url.searchParams.has('shot');
 const preview = previewMode(new URL(location.href));
 const primary = { pools: 'accounts', access: 'settings', keys: 'settings' };
-const pathOf = view => view === 'sessions' ? '/' : '/' + view;
+const pathOf = view => view === 'sessions' ? '/tasks' : '/' + view;
 const roleDescription = {
   member: '팀 전체의 작업 상태를 볼 수 있습니다.',
   account_manager: '팀 작업을 보고 구독 계정과 사용자별 풀을 관리할 수 있습니다.',
@@ -42,7 +42,7 @@ function paintBar() {
 }
 bar.addEventListener('ui-navigate', event => {
   event.preventDefault();
-  go(Object.hasOwn(pages, event.detail.id) ? event.detail.id : 'sessions');
+  go(Object.hasOwn(pages, event.detail.id) ? event.detail.id : viewsFor(ctx.who)[0]);
 });
 bar.addEventListener('ui-theme-change', event => {
   const value = event.detail.theme;
@@ -155,7 +155,9 @@ function renderRoute() {
     }
   } else if (view === 'sessions') tasks.restore();
   if (url.pathname !== pathOf(view) || (url.searchParams.has('session') && !next.session)) {
-    history.replaceState(null, '', routeURL(view));
+    const canonical = routeURL(view);
+    if (next.session) canonical.searchParams.set('session', next.session);
+    history.replaceState(null, '', canonical);
   }
   if (next.session) detail?.open(next.session);
   if (history.state?.raw && history.state.raw === rawId && rawSelection) X.openRaw(rawSelection, ctx);

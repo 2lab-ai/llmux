@@ -14,6 +14,16 @@ Baseline b9515e8, 2026-12-16. Each test starts with the old behavior. These are 
 6. whoami → {user,isAdmin,role,csrf,logout}. access → {revision,grants:[{email,role}]}. Return scoped data only. Show conflicts and reload stale lists before another save.
 7. No secret or content logging. Tests include protected owner, role rejection, issuer errors, restart persistence, revocation and non-admin HEAD calls.
 
+## A1 · Home and deep links
+
+After the identity check, administrators and account managers land on the
+subscription dashboard. Members and redacted previews open the task board.
+The brand goes home. The Tasks tab has its own /tasks route. It opens the
+kanban board by default. The list, filters and focused session survive Back
+and reload. Legacy task URLs at /?layout=board and /?session=… stay usable.
+For new visits to the account home, fetch only the permitted control view,
+without waiting on activity history or exposing it to other roles.
+
 ## B · Tasks
 
 0. Display work for the whole team. Administrators can open a row, page its requests and inspect individual responses. Back returns to the same filters. Members have a list with no request links.
