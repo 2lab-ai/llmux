@@ -195,8 +195,6 @@
 .su-provider-action > svg { color: var(--su-quiet); }
 .su-login-logo { display: grid; place-items: center; width: 34px; height: 34px; color: var(--ui-text); }
 .su-login-logo .mm { width: 24px; height: 24px; margin: 0; }
-.su-read-once { font-size: 12.5px; line-height: 1.55; margin: -12px 2px -4px; color: var(--ui-text-secondary); }
-.su-providers .su-read-once input { flex: none; }
 .su-login-notes { display: grid; gap: 6px; }
 .su-login-notes .su-note { font-size: 12.5px; text-wrap: pretty; }
 .su-login-state { display: grid; justify-items: center; gap: 10px; text-align: center; margin-block: 22px 2px; }
@@ -320,3 +318,26 @@
   cursor: progress;
 }
 .su-panel:has(.su-progress)::part(close) { visibility: hidden; }
+
+.su-connected {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 16px;
+  padding: 13px 12px 13px 16px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb,var(--ui-green) 24%,var(--su-line));
+  background: color-mix(in srgb,var(--ui-green) 6%,var(--ui-surface));
+}
+.su-connected .su-copy { flex: 1; color: var(--ui-text-secondary); font-size: 13px; overflow-wrap: anywhere; }
+.su-connected .su-copy strong { color: var(--ui-text); font-size: 14px; }
+.su-connected button { flex: none; }
+.su-line.su-arrived { background: color-mix(in srgb,var(--ui-green) 6%,transparent); box-shadow: inset 3px 0 var(--ui-green); }
+.su-line.su-arrived:focus { outline-offset: -2px; }
+.su-providers:enabled .su-provider-action:disabled { cursor: not-allowed; opacity: 1; }
+.su-providers:enabled .su-provider-action:disabled strong { color: var(--ui-text-secondary); }
+@media(max-width: 480px) {
+  .su-connected { gap: 6px; padding-inline: 10px; }
+  .su-connected .ui-btn { padding-inline: 8px; }
+  .su-connected .ui-icon-btn { width: 32px; }
+}

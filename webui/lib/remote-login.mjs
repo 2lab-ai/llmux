@@ -129,7 +129,25 @@ export function createRemoteLogin(options,deviceCode) {
     delete job.callback;
   }
   const ttl = options.loginTimeoutMs ?? 300000;
+  // Keep a single authorized POST in flight while the provider owns focus.
+  // No background authority is created. The helper only signals readiness.
+  function waitForApproval(job, signal) {
+    if (job.wake) fail(409,'busy');
+    if (signal?.aborted) fail(410,'login_expired');
+    return new Promise(resolve => {
+      const wake = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort',wake);
+        delete job.wake;
+        resolve();
+      };
+      const timer = setTimeout(wake,Math.min(options.loginWaitMs ?? 15000,job.deadline-Date.now()));
+      job.wake = wake;
+      signal?.addEventListener('abort',wake,{once:true});
+    });
+  }
   function dispose(job) {
+    job.wake?.();
     job.proc?.stop();
     delete job.proc;
     delete job.device;
@@ -185,7 +203,11 @@ export function createRemoteLogin(options,deviceCode) {
         // The token stays in the child until a fresh authorized poll commits.
         proc.read().then(frame => {
           verify(Object.keys(frame).length === 1 && frame.ready === true);
+          if (!jobs.has(job.state)) return;
+          active(job);
           job.ready = true;
+          if (job.flow === 'device') allowExchange(job);
+          job.wake?.();
         }).catch(() => failedAttempt(job));
       } else {
         verify(Object.keys(initial).length === 1);
@@ -238,14 +260,18 @@ export function createRemoteLogin(options,deviceCode) {
     }
     clearReturn(job);
     job.callback = callback;
-    // A valid return in the final second still needs a separate authorized
-    // POST. Only a matched return can get this grace period, and only once.
-    if (job.deadline - Date.now() < 15000) {
-      clearTimeout(job.timer);
-      job.deadline = Date.now()+15000;
-      job.timer = setTimeout(()=>stop(job),15000);
-    }
+    job.wake?.();
+    allowExchange(job);
     return true;
+  }
+
+  // Let a matched, single-use grant finish its exchange near expiry.
+  // No pending poll or invalid code can prolong an unapproved attempt.
+  function allowExchange(job) {
+    if (job.deadline - Date.now() >= 25000) return;
+    clearTimeout(job.timer);
+    job.deadline = Date.now()+25000;
+    job.timer = setTimeout(()=>stop(job),25000);
   }
 
   async function login(input,key) {
@@ -260,6 +286,18 @@ export function createRemoteLogin(options,deviceCode) {
         stop(job);
         fail(403,'forbidden');
       }
+      if (body.wait) {
+        check(job.flow === 'device' || job.flow === 'browser');
+        if (!job.ready && !job.callback && !job.receipt && !job.failed && !job.busy) {
+          active(job);
+          await waitForApproval(job,input.signal);
+          active(job);
+          if (input.signal?.aborted) fail(410,'login_expired');
+          // The response can outlive a changed or revoked SSO grant.
+          if (input.authorizeWrite && !await input.authorizeWrite()) fail(403,'forbidden');
+          active(job);
+        }
+      }
       if (job.receipt) {
         active(job);
         if (action === 'login/cancel') return {ok:true,cancelled:false};
@@ -273,11 +311,11 @@ export function createRemoteLogin(options,deviceCode) {
         return {phase:'error',error:'로그인에 실패했습니다.'};
       }
       if (action === 'login/cancel') {
+        if (job.committing) return {ok:true,cancelled:false};
         if (job.exchanging) {
-          if (!job.committing) stop(job);
+          stop(job);
           fail(409,'provider_key_unconfirmed');
         }
-        if (job.committing) return {ok:true,cancelled:false};
         stop(job);
         return {ok:true,cancelled:true};
       }
@@ -291,6 +329,7 @@ export function createRemoteLogin(options,deviceCode) {
         const [code,state] = body.code.split('#');
         check(state === job.expectedState);
         job.callback = job.webReturn + '?' + new URLSearchParams({code,state});
+        allowExchange(job);
       } else check(job.device || job.flow ? action === 'login/status' : action === 'login/complete');
       job.busy = true;
       try {

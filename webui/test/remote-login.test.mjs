@@ -50,7 +50,7 @@ async function setup(t, options = {}) {
   const post = (action,body,options = {}) => control({action:'login/' + action, method:'POST', role:'account_manager',
     sessionId:'one', revision:1, authorizeLogin:async () => true, body,...options});
   const start = (provider = 'codex',options) => post('start',{provider},options);
-  return {start,post,mode,control,calls,exchanged:()=>readFile(configPath + '.exchanged','utf8'),keyRequest:()=>keyRequest,committed:()=>readFile(configPath + '.committed','utf8')};
+  return {start,post,mode,approve:provider=>writeFile(configPath+'.approved',provider),control,calls,exchanged:()=>readFile(configPath + '.exchanged','utf8'),keyRequest:()=>keyRequest,committed:()=>readFile(configPath + '.committed','utf8')};
 }
 
 const callback = 'http://localhost:1455/auth/callback?code=PRIVATE&state=' + 'S'.repeat(43);
@@ -502,4 +502,68 @@ test('Claude code validation depends on the login state, independently of the da
   const a=await f.post('start',{provider:'claude',flow:'code'});
   assert.equal((await f.post('code',claudeReply(a))).phase,'done');
   assert.equal(await f.committed(),'claude');
+});
+
+test('one waiting device request completes after provider approval without another browser action',async t=>{
+  const f=await setup(t);
+  await f.mode('approval');
+  const {state}=await f.post('start',{provider:'codex',flow:'device'});
+  const pending=f.post('status',{state,wait:true});
+  const second=f.post('status',{state,wait:true});
+  await denied(second,409);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+  await f.approve('codex');
+  const receipt=await pending;
+  assert.equal(receipt.phase,'done');
+  assert.deepEqual(await f.post('status',{state}),receipt);
+  assert.equal(await f.committed(),'codex');
+  assert.deepEqual(f.calls,['/llmux/keys']);
+});
+
+test('cancelling an outstanding wait wakes it without writing or waiting for the provider',async t=>{
+  const f=await setup(t);
+  await f.mode('approval');
+  const {state}=await f.post('start',{provider:'grok',flow:'device'});
+  const stopped=denied(f.post('status',{state,wait:true}),410);
+  assert.equal((await f.post('cancel',{state})).cancelled,true);
+  await stopped;
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+});
+
+test('one status wait still checks the active grant before a device write',async t=>{
+  const f=await setup(t);
+  await f.mode('approval');
+  const {state}=await f.post('start',{provider:'grok',flow:'device'});
+  let checks=0;
+  const blocked=denied(f.post('status',{state,wait:true},{authorizeLogin:async()=>{checks++;return false;}}),403);
+  await f.approve('grok');
+  await blocked;
+  assert.equal(checks,1);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+});
+
+test('an HTTPS approval only wakes its own waiting status request and is not reusable',async t=>{
+  const f=await setup(t,{publicOrigin:'https://dash.example.test'});
+  const actor={role:'account_manager',sessionId:'one',revision:1};
+  const a=await f.post('start',{provider:'gemini',flow:'browser'});
+  const pending=f.post('status',{state:a.state,wait:true});
+  const url=googleReturn(a);
+  await denied(f.control.returnBrowser(url,{...actor,revision:2}),403);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+  await f.control.returnBrowser(url,actor);
+  assert.equal((await pending).phase,'done');
+  await denied(f.control.returnBrowser(url,actor),410);
+  assert.equal(await f.committed(),'gemini');
+});
+
+test('a bounded wait returns pending and releases its slot, and cannot extend or authorize a job',async t=>{
+  const f=await setup(t,{loginWaitMs:70});
+  await f.mode('approval');
+  const {state}=await f.post('start',{provider:'grok',flow:'device'});
+  await denied(f.post('status',{state,wait:false}),400);
+  await denied(f.post('status',{state,wait:600000}),400);
+  await denied(f.post('status',{state,wait:true},{sessionId:'different'}),403);
+  for(let n=0;n<2;n++) assert.equal((await f.post('status',{state,wait:true})).phase,'pending');
+  await f.post('cancel',{state});
+  await assert.rejects(f.committed(),{code:'ENOENT'});
 });

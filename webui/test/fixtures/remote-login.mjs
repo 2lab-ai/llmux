@@ -38,14 +38,29 @@ async function fakeHelper() {
   if (mode === 'echo') url.searchParams.set('client_id','PRIVATE-admin');
   if (mode === 'early') return send({account:'unexpected'});
   let ready = false, exchanging = false;
+  function waitForApproval(ms) {
+    if (mode !== 'approval') {
+      setTimeout(()=>{ready = true;send({ready:true});},ms);
+      return;
+    }
+    // The test issuer, running outside this process, records its approval.
+    const timer=setInterval(()=>{
+      try {
+        if (readFileSync(path + '.approved','utf8') !== provider) return;
+      } catch { return; }
+      clearInterval(timer);
+      ready=true;
+      send({ready:true});
+    },25);
+  }
   if (process.env.LLMUX_WEBUI_CODEX_DEVICE === '1') {
     send({verification_uri:'https://auth.openai.com/codex/device',user_code:'ABCD-1234'});
-    setTimeout(()=>{ready=true;send({ready:true});},90);
+    waitForApproval(90);
   } else if (provider === 'grok') {
     send({verification_uri:'https://accounts.x.ai/device',user_code:'ABCD-1234'});
     if (mode === 'denied') return send({error:'PRIVATE upstream body'});
     if (mode === 'disconnect') process.exit(1);
-    setTimeout(() => {ready = true; send({ready:true});},100);
+    waitForApproval(100);
   } else send({authorize_url:url.href});
   for await (const line of createInterface({input:process.stdin})) {
     if (!ready) {
@@ -69,7 +84,7 @@ async function fakeHelper() {
     }
     if (line !== 'commit') process.exit(1);
     if (mode === 'duplicate' || mode === 'provider_changed') return send({error:mode});
-    writeFileSync(path + '.committed',provider);
+    writeFileSync(path + '.committed',provider,mode==='approval'?{flag:'a'}:{flag:'w'});
     if (mode === 'drop-receipt') process.exit(0);
     if (mode === 'uncertain') return send({error:'uncertain'});
     if (mode === 'slow') await new Promise(resolve=>setTimeout(resolve,300));

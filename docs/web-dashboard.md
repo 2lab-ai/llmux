@@ -86,25 +86,31 @@ only the request you just started. If the pop-up is blocked, choose
 [server helper](../webui/README.md#provider-sign-in-without-a-host-desktop)
 requires no desktop software on the device used to sign in.
 
-- **Claude** shows **Copy code** after approval. Select it and return to
-  the dashboard. If you opted in before opening Claude, the dashboard
-  attempts one clipboard read on return. Otherwise choose **복사한 코드로 연결**
-  or paste in the open drawer. If clipboard access is unavailable or
-  denied, press and hold the paste field on a touch screen. The field
-  clears immediately. Only a code bound to the current login is submitted.
-  There is no URL field or separate save step.
 - **ChatGPT · Codex** and **Grok** use device approval. Enter the displayed
   code on the provider's page if prompted. ChatGPT may require enabling
-  device code authentication in its security settings. Approval is detected
-  automatically.
-- **Google · Gemini** returns directly to the dashboard after consent.
-  A registered web redirect and server-side OAuth client are required.
-  Read the [provider terms and account suspension risk](configuration.md#gemini-accounts)
+  device code authentication in its security settings. After approval the
+  console requests that the provider window close and focuses the connected
+  account. If the browser isolates the popup, it may stay open even after the
+  server has saved the subscription. Check the roster before signing in again.
+- **Google · Gemini** returns to the dashboard after consent. Configure the
+  server-side OAuth client and register the web redirect. The menu indicates
+  when credentials are missing. Read the [provider terms and account suspension risk](configuration.md#gemini-accounts)
   before starting.
+- **Claude** on a shared WebUI remains a manual connection under **수동 연결**.
+  This client returns to a provider-hosted code page. Only the current
+  attempt's one-time code can be pasted into its field. The dashboard
+  does not request clipboard access. This is **not automatic return**.
+  Claude's [web sign-in](https://platform.claude.com/docs/en/manage-claude/oauth-apps/sign-in-with-claude)
+  is for identity. It does not authorize use of a personal subscription.
+  [Linked billing](https://platform.claude.com/docs/en/manage-claude/oauth-apps/linked-billing)
+  requires separate API billing. See [Anthropic's authentication rules](https://code.claude.com/docs/en/legal-and-compliance)
+  before choosing a provider.
 
 The original session has five minutes to finish. Cancel an abandoned
 attempt. The dashboard checks your access again and refreshes the roster
-before displaying the connected account. Check its current pool.
+before displaying the connected account. The sign-in sheet closes
+automatically. If a filter hid the row, the console clears the filter.
+Choose **풀 배정** on the confirmation banner to change the assignment.
 **New subscriptions begin in shared** and may be selected immediately.
 If completion is uncertain, reload the roster before trying again.
 

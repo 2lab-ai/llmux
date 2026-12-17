@@ -759,3 +759,42 @@ test('only a transient identity outage is retried on a browser return', async t=
   assert.equal(fs.existsSync(f.config+'.exchanged'),false);
   assert.equal((await (await send('status',{state:a.state})).json()).phase,'done');
 });
+
+test('the subscription menu sees Google readiness without client settings or a path', async t=>{
+  const f=await fixture(t,{remoteLogin:true,publicOrigin:'https://dash.example.test'});
+  const view=async()=> (await f.get('manager','/api/control')).json();
+  assert.equal((await view()).gemini_login,false);
+  const config=JSON.parse(fs.readFileSync(f.config,'utf8'));
+  config.gemini={client_id:'PRIVATE-client',client_secret:' '};
+  fs.writeFileSync(f.config,JSON.stringify(config));
+  assert.equal((await view()).gemini_login,false);
+  config.gemini.client_secret='PRIVATE-client-secret';
+  fs.writeFileSync(f.config,JSON.stringify(config));
+  const current=await view();
+  assert.equal(current.gemini_login,true);
+  assert.doesNotMatch(JSON.stringify(current),/PRIVATE|client_id|client_secret|config\.json/);
+});
+
+test('a long-lived approval request rechecks permission on wake and never registers after revocation',async t=>{
+  const f=await fixture(t,{remoteLogin:true,publicOrigin:'https://dash.example.test'});
+  const save=JSON.parse(fs.readFileSync(f.config,'utf8'));
+  fs.writeFileSync(f.config,JSON.stringify({...save,mode:'approval'}));
+  const {csrf}=await f.who('manager');
+  const post=(action,body)=>f.post('manager',csrf,body,{},'/api/control/login/'+action);
+  const {state}=await (await post('start',{provider:'codex',flow:'device'})).json();
+  let seen=0;
+  const entered=new Promise(resolve=>{f.onAuth=()=>{if(++seen===2)resolve();};});
+  const attempt=post('status',{state,wait:true});
+  await entered;
+  // Wait for the first POST to take ownership, without changing its authority.
+  let busy=false;
+  for (let n=0;n<20;n++) {
+    const other=await post('status',{state,wait:true});
+    if(other.status===409){busy=true;break;}
+  }
+  assert.ok(busy);
+  f.write({...initial,revision:1,grants:[member]});
+  fs.writeFileSync(f.config+'.approved','codex');
+  assert.equal((await attempt).status,403);
+  assert.equal(fs.existsSync(f.config+'.committed'),false);
+});
