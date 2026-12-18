@@ -16,6 +16,17 @@
     <string>APPL</string>
     <key>LSMinimumSystemVersion</key>
     <string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>ai.2lab.llmux.web-login</string>
+            <key>CFBundleURLSchemes</key>
+            <array><string>llmux-islands</string></array>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+        </dict>
+    </array>
     <key>LSUIElement</key>
     <true/>
     <key>NSHumanReadableCopyright</key>

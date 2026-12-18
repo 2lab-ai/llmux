@@ -354,9 +354,8 @@ function checkCsrf(req, actor) {
   if (!origin || req.headers.origin !== origin || req.headers['x-llmux-csrf'] !== actor.csrf) fail(403);
 }
 
-async function jsonBody(req) {
+async function jsonBody(req, max = 64 * 1024) {
   if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers['content-type'] || '')) fail(415);
-  const max = 64 * 1024;
   if (+req.headers['content-length'] > max) fail(413);
   const chunks = [];
   let size = 0;
@@ -430,6 +429,23 @@ async function handler(req, res) {
     res.writeHead(status, { ...sec, 'content-type': 'application/json' });
     res.end(method === 'HEAD' ? undefined : JSON.stringify(obj));
   };
+  if (p.startsWith('/api/islands-login/')) {
+    // This keyless native transport has only per-attempt capabilities. Browser
+    // Origin headers are always rejected, including our own origin; no CORS.
+    if (Object.hasOwn(req.headers,'origin')) return json({error:reason(403)},403);
+    if (method !== 'POST') return json({error:reason(405)},405);
+    if (req.url !== p) return json({error:reason(400)},400);
+    const action = p.slice('/api/islands-login/'.length);
+    if (!['attach','ready','complete','status','cancel'].includes(action)) return json({error:reason(404)},404);
+    if (!AUTH || !control.islandsLogin) return json({error:reason(503)},503);
+    try {
+      const body = await jsonBody(req,16384);
+      return json(await control.islandsLogin(action,body));
+    } catch (error) {
+      const status = Number.isInteger(error?.status) && error.status >= 400 && error.status < 600 ? error.status : 503;
+      return json(error.publicBody || {error:reason(status)},status);
+    }
+  }
   if (p.startsWith('/oauth/')) {
     if (!AUTH || !control.returnBrowser || method !== 'GET' || url.hash || req.url.length > 8192 ||
         !/^\/oauth\/(?:gemini|openrouter\/[a-zA-Z0-9_-]{43})$/.test(p) || req.url.split('?')[0] !== p)

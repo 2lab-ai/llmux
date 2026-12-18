@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import Darwin
 import SwiftUI
 
@@ -12,6 +13,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var windowManager: WindowManager?
     private var screenObserver: ScreenObserver?
+    private let webLogin = WebLoginCoordinator()
+    private var previousApplication: NSRunningApplication?
+    private var previousActivation = Date.distantPast
+    private var applicationObservers: [NSObjectProtocol] = []
 
     var windowController: NotchWindowController? {
         windowManager?.windowController
@@ -20,6 +25,40 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     override init() {
         super.init()
         AppDelegate.shared = self
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        previousApplication = NSWorkspace.shared.frontmostApplication
+        previousActivation = Date()
+        // Capture deactivation too: the browser may have been active for
+        // hours before opening the link, so its last activation can be stale.
+        applicationObservers = [NSWorkspace.didActivateApplicationNotification,
+                                NSWorkspace.didDeactivateApplicationNotification].map { name in
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
+                guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                      app.activationPolicy == .regular else { return }
+                MainActor.assumeIsolated {
+                    self?.previousApplication = app
+                    self?.previousActivation = Date()
+                }
+            }
+        }
+        NSAppleEventManager.shared().setEventHandler(
+            self, andSelector: #selector(openWebLogin(_:withReplyEvent:)),
+            forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))
+    }
+
+    @objc private func openWebLogin(_ event: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
+        guard let raw = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue else { return }
+        let senderPID = event.attributeDescriptor(forKeyword: AEKeyword(keySenderPIDAttr))?.int32Value
+        let sender = senderPID.flatMap { NSRunningApplication(processIdentifier: $0) }
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let recentCaller = Date().timeIntervalSince(previousActivation) < 10 ? previousApplication : nil
+        let browser = [sender, frontmost, recentCaller].compactMap { $0 }.first {
+            $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && $0.activationPolicy == .regular
+        }
+        webLogin.open(raw, returningTo: browser)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -48,6 +87,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        webLogin.stop()
+        applicationObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        applicationObservers.removeAll()
+        NSAppleEventManager.shared().removeEventHandler(forEventClass: AEEventClass(kInternetEventClass),
+                                                       andEventID: AEEventID(kAEGetURL))
         screenObserver = nil
     }
 

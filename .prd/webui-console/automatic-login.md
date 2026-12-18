@@ -20,14 +20,12 @@ or supply a code after approval to make an automatic-return test pass.
   change from a popup closing or a page regaining focus.
 - A configured Google web client and OpenRouter can return to the console's
   own HTTPS address. OpenRouter mints an API key and requires an administrator.
-- Claude's current shared-host grant ends on a provider page that displays
-  a code. This is a manual fallback. It does not meet automatic return.
-  [Sign in with Claude](https://platform.claude.com/docs/en/manage-claude/oauth-apps/sign-in-with-claude)
-  identifies a person and does not grant inference on their subscription.
-  [Linked billing](https://platform.claude.com/docs/en/manage-claude/oauth-apps/linked-billing)
-  covers organizations with API billing. Never turn a subscription request
-  into a billable API enrollment. Local desktop login and native Islands
-  can receive their loopback callbacks on the device running the browser.
+- Claude reuses Islands' existing subscription OAuth and loopback receiver through
+  the [scoped native handoff](islands-login.md). The browser device needs the
+  matching version of the existing Islands app. Native initiation and any
+  destination confirmation occur before provider approval. The account
+  editor exposes no code-entry field. Legacy code endpoints, retained for
+  compatibility, never count as automatic return.
 - No provider page is embedded or proxied. Never access a provider's DOM,
   credentials, clipboard or cookies. Do not install a separate receiver.
 
