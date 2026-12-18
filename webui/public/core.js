@@ -12,7 +12,6 @@
   X.usd = (v) => v == null || isNaN(v) ? '—' : v >= 1000 ? '$' + X.n(v) : v >= 1 ? '$' + Number(v).toFixed(2) : '$' + Number(v).toFixed(3);
   X.dur = (secs) => { if (secs == null || isNaN(secs)) return '—'; secs = Math.max(0, Math.round(secs)); const d = Math.floor(secs / 86400), h = Math.floor(secs % 86400 / 3600), m = Math.floor(secs % 3600 / 60), s = secs % 60; return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m ${s}s` : `${s}s`; };
   X.ms = (v) => v == null || isNaN(v) ? '—' : v >= 60000 ? X.dur(v / 1000) : v >= 1000 ? (v / 1000).toFixed(1) + 's' : Math.round(v) + 'ms';
-  X.ago = (ms) => !ms ? '—' : (Date.now() - ms < 5000 ? 'now' : X.dur((Date.now() - ms) / 1000).split(' ')[0] + ' ago');
   X.time = (ms) => { if (!ms) return ''; const d = new Date(ms); return [d.getHours(), d.getMinutes(), d.getSeconds()].map(x => String(x).padStart(2, '0')).join(':'); };
   X.when = (ms) => { if (!ms) return '—'; const d = new Date(ms), now = new Date(); return d.toDateString() === now.toDateString() ? X.time(ms).slice(0, 5) : `${d.getMonth() + 1}/${d.getDate()} ${X.time(ms).slice(0, 5)}`; };
   X.clean = (t) => String(t || '').replace(/<speaker>[^<]*<\/speaker>/g, '').replace(/<\/?[a-z_-]+(\s[^>]*)?>/gi, ' ').replace(/\s+/g, ' ').trim();

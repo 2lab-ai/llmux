@@ -216,8 +216,7 @@ enum DashboardHealth {
 
 // MARK: - Displayed quota windows (no 5h window since 2026-11-10)
 
-/// The per-account usage the compact account row reads (`CLIUsageInfo`
-/// conforms in the app target). Percents are 0...100.
+/// Both account views read the same percentage scale (0...100).
 protocol CompactUsageInput {
     var sevenDayPercent: Double? { get }
     var fableWeeklyPercent: Double? { get }
