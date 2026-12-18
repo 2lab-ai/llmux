@@ -75,11 +75,7 @@ pub fn resolve_model(requested: Option<&str>, pin: &str) -> String {
     let Some(requested) = requested else {
         return pin.to_string();
     };
-    let lowered = requested.trim().to_ascii_lowercase();
-    let lowered = lowered
-        .strip_suffix("[1m]")
-        .map(str::to_string)
-        .unwrap_or(lowered);
+    let lowered = super::strip_client_context_suffix(requested).to_ascii_lowercase();
     if lowered.is_empty() || lowered == "or" {
         return pin.to_string();
     }

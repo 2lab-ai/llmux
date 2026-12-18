@@ -1,8 +1,6 @@
-//! OpenAI Codex provider (minimum viable, Phase C): serves Anthropic
-//! Messages API requests from a ChatGPT-subscription Codex account by
-//! translating to the Responses API (`POST {base}/responses`, model pinned
-//! to [`CODEX_MODEL`]) and converting the Responses SSE stream back into
-//! Anthropic SSE on the fly.
+//! Codex subscription gateway: native Responses and translated Anthropic
+//! Messages share model policy, account headers and transport. Only Messages
+//! requests translate the transcript and derive a shared-prefix cache key.
 //!
 //! Translation logic ported from CLIProxyAPI's `codex_claude_request.go` /
 //! `codex_claude_response.go` shapes. The Anthropic passthrough never touches
@@ -15,7 +13,7 @@ use serde_json::Value;
 
 use super::responses::{self, RequestPlan};
 use super::responses_request::{self, ResponsesFlavor};
-use super::{ProviderError, ProviderRequest};
+use super::{strip_client_context_suffix, ProviderError, ProviderRequest};
 use crate::config::AccountCredential;
 
 // The shared Responses machinery moved to `super::responses` (R5,
@@ -81,6 +79,12 @@ impl Default for CodexShape {
 }
 
 impl CodexShape {
+    fn resolve(&self, model: &Value, reasoning: &Value) -> (String, Option<String>) {
+        let model = resolve_upstream_model(model.as_str(), &self.model);
+        let effort = resolve_reasoning_effort(reasoning, self.effort.as_deref(), &model);
+        (model, effort)
+    }
+
     /// Build from the on-disk codex config.
     pub fn from_config(codex: &crate::config::schema::CodexConfig) -> Self {
         Self {
@@ -178,13 +182,8 @@ impl CodexProvider {
         self.build_request_with_shape(anthropic_body, credential, &self.shape())
     }
 
-    /// A request-owned shape (auto-mode monitor) must not mutate dashboard defaults.
-    pub fn build_request_with_shape(
-        &self,
-        anthropic_body: &[u8],
-        credential: &AccountCredential,
-        shape: &CodexShape,
-    ) -> Result<(ProviderRequest, bool), ProviderError> {
+    // Check account kind before translating even a malformed client body.
+    fn codex_auth(credential: &AccountCredential) -> Result<(&str, &str), ProviderError> {
         let AccountCredential::Codex {
             account_id,
             access_token,
@@ -195,6 +194,17 @@ impl CodexProvider {
                 "codex provider requires a codex credential".into(),
             ));
         };
+        Ok((account_id, access_token))
+    }
+
+    /// A request-owned shape (auto-mode monitor) must not mutate dashboard defaults.
+    pub fn build_request_with_shape(
+        &self,
+        anthropic_body: &[u8],
+        credential: &AccountCredential,
+        shape: &CodexShape,
+    ) -> Result<(ProviderRequest, bool), ProviderError> {
+        let auth = Self::codex_auth(credential)?;
         // A body that is not JSON is the CLIENT's fault, not the provider's:
         // typed as `InvalidRequest` so the proxy answers 400 locally instead of
         // blaming the upstream with a 502.
@@ -204,9 +214,16 @@ impl CodexProvider {
         let (mut upstream_body, client_stream) =
             translate_request_with(&body, &self.session_id, shape)?;
         // Keyed by what goes on the wire: the translated tools/instructions.
-        let cache_key = responses::prefix_cache_key(&upstream_body);
-        upstream_body["prompt_cache_key"] = Value::String(cache_key.clone());
+        upstream_body["prompt_cache_key"] =
+            Value::String(responses::prefix_cache_key(&upstream_body));
+        Ok((self.wire_request(auth, &upstream_body)?, client_stream))
+    }
 
+    fn wire_request(
+        &self,
+        (account_id, access_token): (&str, &str),
+        body: &Value,
+    ) -> Result<ProviderRequest, ProviderError> {
         let mut headers = HeaderMap::new();
         let bearer = HeaderValue::from_str(&format!("Bearer {access_token}"))
             .map_err(|err| ProviderError::Auth(err.to_string()))?;
@@ -221,23 +238,24 @@ impl CodexProvider {
             HeaderValue::from_static("responses=experimental"),
         );
         headers.insert("originator", HeaderValue::from_static("codex_cli_rs"));
-        headers.insert(
-            "session-id",
-            HeaderValue::from_str(&cache_key)
-                .map_err(|err| ProviderError::Convert(err.to_string()))?,
-        );
+        // Translated bodies carry a prefix UUID. A missing or header-unsafe
+        // native key falls back for routing only; never rewrite the client's key.
+        let session = body["prompt_cache_key"]
+            .as_str()
+            .filter(|key| !key.is_empty())
+            .and_then(|key| HeaderValue::from_str(key).ok())
+            .map_or_else(|| HeaderValue::from_str(&self.session_id), Ok)
+            .map_err(|err| ProviderError::Convert(err.to_string()))?;
+        headers.insert("session-id", session);
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-        Ok((
-            ProviderRequest {
-                method: Method::POST,
-                path: RESPONSES_PATH.to_string(),
-                headers,
-                body: Bytes::from(upstream_body.to_string()),
-            },
-            client_stream,
-        ))
+        Ok(ProviderRequest {
+            method: Method::POST,
+            path: RESPONSES_PATH.to_string(),
+            headers,
+            body: Bytes::from(body.to_string()),
+        })
     }
 
     /// Native Responses frontend: retain conversation/reasoning/custom tools.
@@ -247,23 +265,9 @@ impl CodexProvider {
         input: &Value,
         credential: &AccountCredential,
     ) -> Result<ProviderRequest, ProviderError> {
-        let metadata = crate::proxy::responses::metadata_request(input);
-        let (model, effort, fast) = self.request_meta(&metadata);
-        let seed = serde_json::json!({"model":model,"messages":[{"role":"user","content":""}],"stream":true});
-        let (mut request, _) = self.build_request(seed.to_string().as_bytes(), credential)?;
-        // The seed's derived key names nothing: a native client keys its own
-        // conversation, so its `prompt_cache_key` routes the header too
-        // (the per-process id when it sent none, as before).
-        // A key that cannot be a header value keeps the per-process id, as
-        // before: never a failed request over a routing hint.
-        let session = input
-            .get("prompt_cache_key")
-            .and_then(Value::as_str)
-            .filter(|key| !key.is_empty())
-            .and_then(|key| HeaderValue::from_str(key).ok())
-            .map_or_else(|| HeaderValue::from_str(&self.session_id), Ok)
-            .map_err(|err| ProviderError::Convert(err.to_string()))?;
-        request.headers.insert("session-id", session);
+        let auth = Self::codex_auth(credential)?;
+        let shape = self.shape();
+        let (model, effort) = shape.resolve(&input["model"], &input["reasoning"]);
         let mut body = input.clone();
         body["model"] = Value::String(model);
         body["stream"] = Value::Bool(true);
@@ -286,7 +290,7 @@ impl CodexProvider {
             }
             body["reasoning"]["effort"] = Value::String(wire_effort(effort));
         }
-        if fast {
+        if shape.fast {
             body["service_tier"] = Value::String("priority".into());
         }
         // Codex subscription rejects the public API output cap; match the
@@ -294,8 +298,7 @@ impl CodexProvider {
         if let Some(object) = body.as_object_mut() {
             object.remove("max_output_tokens");
         }
-        request.body = Bytes::from(body.to_string());
-        Ok(request)
+        self.wire_request(auth, &body)
     }
 
     /// Fresh per-request stream converter, stamping responses with this
@@ -312,8 +315,8 @@ impl CodexProvider {
 // ---------------------------------------------------------------------------
 
 /// Translate an Anthropic Messages request body into a Responses API body.
-/// Returns `(upstream_body, client_requested_stream)`. The model is ALWAYS
-/// rewritten to [`CODEX_MODEL`]. Content translation and the compatibility
+/// Returns `(upstream_body, client_requested_stream)` using [`CODEX_MODEL`]
+/// as the fallback. Content translation and the compatibility
 /// contract (images kept, `tool_choice` mapped, `max_tokens` omitted + reported,
 /// unsupported content rejected) live in
 /// [`super::responses_request`] — see `docs/responses-compatibility/spec.md`.
@@ -402,16 +405,7 @@ const GENERATION_ALIASES: &[(&str, &str)] = &[
 /// The bare generation-6 id (kept named for [`supports_extended_efforts`]).
 const GPT_6_GENERATION: &str = "gpt-6";
 
-/// The client-side context-window suffix (`gpt-5.6-sol[1m]`), mirroring the
-/// claude convention (`crate::provider::anthropic`'s
-/// `strip_client_context_suffix`). It is display metadata Claude Code parses
-/// out of the model string; upstream never sees it. Clients that send the id
-/// VERBATIM (curl, SDKs) would otherwise defeat every match below and get the
-/// pin instead of the model they asked for.
-const CLIENT_CONTEXT_SUFFIX: &str = "[1m]";
-
-/// Resolve the model slug requested upstream: one trailing
-/// [`CLIENT_CONTEXT_SUFFIX`] is stripped first, so every rule below sees the
+/// Strip one trailing `[1m]` from the requested model before resolving the
 /// base slug; the bare variant aliases (`sol`/`terra`/`luna`/`astra`) map to
 /// the newest generation of that variant ([`VARIANT_ALIASES`]); bare
 /// generation ids (`gpt-5.6`/`gpt-6`/`gpt-6.1`/`gpt-6.2`/`gpt-6.3`) map to that generation's
@@ -423,11 +417,7 @@ fn resolve_upstream_model(requested: Option<&str>, pinned: &str) -> String {
     let Some(req) = requested else {
         return pinned.to_string();
     };
-    let req = req.trim().to_ascii_lowercase();
-    let req = req
-        .strip_suffix(CLIENT_CONTEXT_SUFFIX)
-        .map(str::to_string)
-        .unwrap_or(req);
+    let req = strip_client_context_suffix(req).to_ascii_lowercase();
     // Bare variant alias → newest generation of that variant.
     if let Some((_, slug)) = VARIANT_ALIASES.iter().find(|(alias, _)| *alias == req) {
         return (*slug).to_string();
@@ -638,7 +628,7 @@ fn supports_extended_efforts(model: &str) -> bool {
 /// configured effort was dead weight for Claude Code traffic, which always
 /// sends `output_config.effort` — the operator's pick could never apply.
 fn resolve_reasoning_effort(
-    body: &Value,
+    reasoning: &Value,
     shape_effort: Option<&str>,
     upstream_model: &str,
 ) -> Option<String> {
@@ -680,12 +670,11 @@ fn resolve_reasoning_effort(
         }
     });
     configured.or_else(|| {
-        body.get("output_config")
-            .and_then(|c| c.get("effort"))
-            .and_then(Value::as_str)
-            .map(|e| e.trim().to_ascii_lowercase())
+        reasoning["effort"]
+            .as_str()
+            .map(normalize_effort)
             .filter(|e| CODEX_EFFORT_VALUES.contains(&e.as_str()))
-            .map(|e| clamp(normalize_effort(&e)))
+            .map(clamp)
     })
 }
 
@@ -697,12 +686,10 @@ fn resolve_reasoning_effort(
 /// `gpt-5.5` is recorded as `gpt-5.5` even when the shape pins `gpt-5.6-sol`,
 /// and a FAILED request still names the model that failed); effort resolves
 /// against that resolved model (so a `max` on an older model is recorded as the
-/// clamped `xhigh`); `fast` is the shape's fast flag. Returning the tuple here
-/// avoids duplicating the resolution logic in the proxy forward path.
+/// clamped `xhigh`); native Responses can also request priority, while
+/// translated Messages take the tier only from the dashboard.
 pub fn effective_request_meta(body: &Value, shape: &CodexShape) -> (String, Option<String>, bool) {
-    let requested_model = body.get("model").and_then(Value::as_str);
-    let upstream_model = resolve_upstream_model(requested_model, &shape.model);
-    let effort = resolve_reasoning_effort(body, shape.effort.as_deref(), &upstream_model);
+    let (upstream_model, effort) = shape.resolve(&body["model"], &body["output_config"]);
     let fast = shape.fast
         || (body["_llmux_native_responses"] == true && body["service_tier"] == "priority");
     (upstream_model, effort, fast)
@@ -714,9 +701,8 @@ pub fn effective_request_meta(body: &Value, shape: &CodexShape) -> (String, Opti
 /// else is rewritten to `shape.model`. Content translation + compatibility
 /// policy are [`super::responses_request`]'s under
 /// [`ResponsesFlavor::Codex`]. When `shape.fast`, `service_tier: "priority"` is added (the
-/// wire value the codex CLI sends for fast mode); reasoning effort comes from
-/// the request's `output_config.effort` when valid, else `shape.effort`
-/// (`resolve_reasoning_effort`).
+/// wire value the codex CLI sends for fast mode); configured effort overrides
+/// the client's `output_config.effort` ([`resolve_reasoning_effort`]).
 pub fn translate_request_with(
     body: &Value,
     session_id: &str,
@@ -737,9 +723,8 @@ fn translate_request_at(
     shape: &CodexShape,
     now_secs: u64,
 ) -> Result<(Value, bool), ProviderError> {
-    let requested_model = body.get("model").and_then(Value::as_str);
-    let upstream_model = resolve_upstream_model(requested_model, &shape.model);
-    if let Some(model) = requested_model {
+    let (upstream_model, effort, _) = effective_request_meta(body, shape);
+    if let Some(model) = body["model"].as_str() {
         if model != upstream_model {
             tracing::debug!(
                 client_model = model,
@@ -748,7 +733,6 @@ fn translate_request_at(
             );
         }
     }
-    let effort = resolve_reasoning_effort(body, shape.effort.as_deref(), &upstream_model);
     // `persistent` survives the clamp only on a model with the mode. The turn
     // instructions are for agent turns — a request with tools. A tool-less
     // request (compaction, a summary, a title) is one generation: telling it to
@@ -779,8 +763,6 @@ fn translate_request_at(
     Ok((upstream, client_stream))
 }
 
-/// Anthropic `system` (string or content-block array) → one instruction
-/// string.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1535,22 +1517,14 @@ mod tests {
         assert!(supports_extended_efforts("GPT-6.3-ASTRA"));
         assert!(!supports_extended_efforts("gpt-6.30"));
         assert!(!supports_extended_efforts("gpt-6.30-astra"));
-        let effort = resolve_reasoning_effort(
-            &json!({ "output_config": { "effort": "max" } }),
-            None,
-            "gpt-5.60-sol",
-        );
+        let effort = resolve_reasoning_effort(&json!({ "effort": "max" }), None, "gpt-5.60-sol");
         assert_eq!(
             effort.as_deref(),
             Some("xhigh"),
             "max clamps on the unknown 5.60 generation"
         );
         for unknown in ["gpt-60-x", "gpt-6.5-x"] {
-            let effort = resolve_reasoning_effort(
-                &json!({ "output_config": { "effort": "ultra" } }),
-                None,
-                unknown,
-            );
+            let effort = resolve_reasoning_effort(&json!({ "effort": "ultra" }), None, unknown);
             assert_eq!(
                 effort.as_deref(),
                 Some("xhigh"),
@@ -1559,11 +1533,7 @@ mod tests {
         }
         // ...while astra keeps max unclamped, and its ultra lands as max.
         for (sent, wire) in [("max", "max"), ("ultra", "max")] {
-            let effort = resolve_reasoning_effort(
-                &json!({ "output_config": { "effort": sent } }),
-                None,
-                "gpt-6-astra",
-            );
+            let effort = resolve_reasoning_effort(&json!({ "effort": sent }), None, "gpt-6-astra");
             assert_eq!(effort.as_deref(), Some(wire), "{sent} on astra");
         }
     }
@@ -1869,6 +1839,72 @@ mod tests {
             responses::prefix_cache_key(&sent),
             "both carry the prefix key of the translated body"
         );
+    }
+
+    #[test]
+    fn native_and_translated_share_headers_but_not_history_or_tier_policy() {
+        let p = CodexProvider::new("http://codex.invalid");
+        let auth = codex_credential();
+        let messages = br#"{"model":" GPT-5.5[1M] ","output_config":{"effort":"max"},
+            "service_tier":"priority","messages":[{"role":"user","content":"go"}]}"#;
+        let (translated, _) = p.build_request(messages, &auth).unwrap();
+        let wire: Value = serde_json::from_slice(&translated.body).unwrap();
+        assert!(wire.get("service_tier").is_none());
+        let input = json!({
+            "model":" GPT-5.5[1M] ", "service_tier":"priority", "max_output_tokens":10,
+            "prompt_cache_key":wire["prompt_cache_key"], "reasoning":{"effort":"max","summary":"auto"},
+            "input":[{"type":"reasoning","encrypted_content":"opaque"},{"type":"additional_tools","tools":[]}],
+            "tools":[{"type":"custom","name":"edit"}]
+        });
+        let native = p.build_responses_request(&input, &auth).unwrap();
+        assert_eq!(native.headers, translated.headers);
+        let sent: Value = serde_json::from_slice(&native.body).unwrap();
+        let expected = json!({
+            "model":"gpt-5.5", "service_tier":"priority", "stream":true, "store":false,
+            "prompt_cache_key":wire["prompt_cache_key"], "reasoning":{"effort":"xhigh","summary":"auto"},
+            "input":input["input"], "tools":input["tools"]
+        });
+        assert_eq!(sent, expected);
+    }
+
+    #[test]
+    fn native_session_header_falls_back_without_rewriting_the_callers_key() {
+        let p = CodexProvider::new("http://codex.invalid");
+        let fallback = p.session_id.as_str();
+        let auth = codex_credential();
+        for (mut input, expected) in [
+            (json!({}), fallback),
+            (json!({"prompt_cache_key":""}), fallback),
+            (json!({"prompt_cache_key":"bad\r\nx: y"}), fallback),
+            (json!({"prompt_cache_key":" clé "}), " clé "),
+        ] {
+            input["input"] = json!("go");
+            let req = p.build_responses_request(&input, &auth).unwrap();
+            let sent: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(sent.get("prompt_cache_key"), input.get("prompt_cache_key"));
+            assert_eq!(req.headers["session-id"].as_bytes(), expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn malformed_credentials_fail_on_both_codex_paths() {
+        let p = CodexProvider::new("http://codex.invalid");
+        let mut auth = codex_credential();
+        for (id, token) in [("a\rb", "ok"), ("ok", "c\nd")] {
+            if let AccountCredential::Codex {
+                account_id,
+                access_token,
+                ..
+            } = &mut auth
+            {
+                *access_token = token.into();
+                *account_id = id.into();
+            }
+            let translated = p.build_request(br#"{"messages":[]}"#, &auth);
+            let native = p.build_responses_request(&json!({"input":"go"}), &auth);
+            assert!(matches!(translated, Err(ProviderError::Auth(_))));
+            assert!(matches!(native, Err(ProviderError::Auth(_))));
+        }
     }
 
     /// #240: one key per shared PREFIX. Every turn of a conversation, and every
