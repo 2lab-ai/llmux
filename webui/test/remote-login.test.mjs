@@ -639,96 +639,79 @@ test('a timely device grant outlives its original timeout during identity lookup
   assert.equal(await f.committed(),'codex');
 });
 
-test('Islands Claude handoff publishes only after receiver ready and commits once through original web session', async t => {
-  const f = await setup(t,{publicOrigin:'https://console.example',loginWaitMs:100});
+
+const browserActor={sessionId:'one',role:'account_manager',revision:1};
+const claudeReturn=start=>new URL('https://dash.example.test/oauth/claude?code=PRIVATE_MARKER&state='+authState(start));
+
+test('Claude browser approval returns directly to the console and commits once through the current session',async t=>{
+  const f=await setup(t,{publicOrigin:'https://dash.example.test'});
   await f.mode('approval');
-  const start = await f.post('start',{provider:'claude',flow:'islands'});
-  const uri = new URL(start.islands_url);
-  assert.equal(uri.protocol,'llmux-islands:');
-  assert.equal(uri.hostname,'web-login');
-  assert.equal(uri.searchParams.get('origin'),'https://console.example');
-  const ticket = uri.searchParams.get('ticket');
-  assert.match(ticket,/^[\w-]{43}$/);
-  assert.notEqual(ticket,start.state);
-  assert.equal(start.authorize_url,undefined);
-  assert.deepEqual(await f.post('status',{state:start.state}),{phase:'pending'});
-  const attach = await f.control.islandsLogin('attach',{ticket,port:52345});
-  assert.notEqual(attach.token,ticket);
-  assert.notEqual(attach.token,start.state);
-  const authorize = new URL(attach.authorize_url);
-  assert.equal(authorize.searchParams.get('redirect_uri'),'http://localhost:52345/callback');
-  assert.ok(attach.expires_in > 0 && attach.expires_in <= 300);
-  await denied(f.control.islandsLogin('attach',{ticket,port:52345}),410);
-  assert.deepEqual(await f.post('status',{state:start.state}),{phase:'pending'});
-  const waiting = f.post('status',{state:start.state,wait:true});
-  await f.control.islandsLogin('ready',{token:attach.token});
-  assert.deepEqual(await waiting,{phase:'pending',authorize_url:attach.authorize_url});
-  const callback = 'http://localhost:52345/callback?' + new URLSearchParams({code:'PRIVATE_MARKER',state:authorize.searchParams.get('state')});
-  assert.deepEqual(await f.control.islandsLogin('complete',{token:attach.token,callback}),{ok:true});
-  await denied(f.control.islandsLogin('complete',{token:attach.token,callback}),410);
-  assert.deepEqual(await f.control.islandsLogin('status',{token:attach.token}),{pending:true});
+  const a=await f.post('start',{provider:'claude',flow:'browser'});
+  assert.equal(a.flow,'browser');
+  assert.equal(a.islands_url,undefined);
+  const authorize=new URL(a.authorize_url);
+  assert.equal(authorize.origin,'https://claude.ai');
+  assert.equal(authorize.searchParams.get('redirect_uri'),'https://dash.example.test/oauth/claude');
+  assert.notEqual(authState(a),a.state);
+  assert.deepEqual(await f.post('status',{state:a.state}),{phase:'pending'});
+  await denied(f.control.returnBrowser(claudeReturn(a),{...browserActor,sessionId:'other'}),403);
+  await denied(f.control.returnBrowser(new URL(claudeReturn(a)+'&state=other'),browserActor),400);
+  await denied(f.control.returnBrowser(new URL(claudeReturn(a).href.replace(authState(a),'X'.repeat(43))),browserActor),410);
+  assert.equal(await f.control.returnBrowser(claudeReturn(a),browserActor),true);
+  await denied(f.control.returnBrowser(claudeReturn(a),browserActor),410);
   await assert.rejects(f.committed(),{code:'ENOENT'});
-  await denied(f.post('status',{state:start.state},{sessionId:'other'}),403);
-  const receipt = await f.post('status',{state:start.state});
-  assert.deepEqual(receipt,{phase:'done',account:'kept-label'});
-  assert.deepEqual(await f.post('status',{state:start.state}),receipt);
+  await denied(f.post('status',{state:a.state},{sessionId:'other'}),403);
+  let checks=0;
+  const done=await f.post('status',{state:a.state},{authorizeLogin:async()=>{checks++;return true;}});
+  assert.deepEqual(done,{phase:'done',account:'kept-label'});
+  assert.deepEqual(await f.post('status',{state:a.state}),done);
+  assert.equal(checks,1);
   assert.equal(await f.committed(),'claude');
-  await denied(f.control.islandsLogin('status',{token:attach.token}),410);
 });
 
-test('Islands tickets and tokens cannot bypass expiry, cancellation or current browser authority', async t => {
-  const f = await setup(t,{publicOrigin:'https://console.example'});
-  const start = () => f.post('start',{provider:'claude',flow:'islands'});
-  const ticketOf = reply => new URL(reply.islands_url).searchParams.get('ticket');
-  const abandoned = await start();
-  const now = Date.now();
-  const clock = t.mock.method(Date,'now',()=>now+60001);
-  await denied(f.control.islandsLogin('attach',{ticket:ticketOf(abandoned),port:52345}),410);
-  clock.mock.restore();
-  const pending = await start();
-  await f.post('cancel',{state:pending.state});
-  await denied(f.control.islandsLogin('attach',{ticket:ticketOf(pending),port:52345}),410);
-  const active = await start();
-  const attached = await f.control.islandsLogin('attach',{ticket:ticketOf(active),port:52345});
-  await f.control.islandsLogin('ready',{token:attached.token});
-  await denied(f.post('status',{state:active.state},{revision:2}),403);
-  await denied(f.control.islandsLogin('status',{token:attached.token}),410);
+test('Claude browser callbacks cannot outlive cancellation or current grant checks',async t=>{
+  const f=await setup(t,{publicOrigin:'https://dash.example.test'});
+  const begin=()=>f.post('start',{provider:'claude',flow:'browser'});
+  const a=await begin();
+  await f.post('cancel',{state:a.state});
+  await denied(f.control.returnBrowser(claudeReturn(a),browserActor),410);
+  const b=await begin();
+  await f.control.returnBrowser(claudeReturn(b),browserActor);
+  await denied(f.post('status',{state:b.state},{revision:2}),403);
+  await denied(f.post('status',{state:b.state}),410);
+  const c=await begin();
+  await f.control.returnBrowser(claudeReturn(c),browserActor);
+  await denied(f.post('status',{state:c.state},{authorizeLogin:async()=>false}),403);
+  await assert.rejects(f.committed(),{code:'ENOENT'});
+  await denied(f.post('status',{state:c.state}),410);
+  const d=await begin();
+  const future=Date.now()+300001;
+  t.mock.method(Date,'now',()=>future);
+  await denied(f.control.returnBrowser(claudeReturn(d),browserActor),410);
+});
+
+test('Claude browser rejects credential-shaped and duplicate callback fields and reports denial without registration',async t=>{
+  const f=await setup(t,{publicOrigin:'https://dash.example.test'});
+  const begin=()=>f.post('start',{provider:'claude',flow:'browser'});
+  for(const extra of ['&code=second','&access_token=PRIVATE','&code_verifier=PRIVATE']){
+    const a=await begin();
+    await denied(f.control.returnBrowser(new URL(claudeReturn(a)+extra),browserActor),400);
+    assert.equal((await f.post('status',{state:a.state})).phase,'error');
+  }
+  const a=await begin();
+  assert.equal(await f.control.returnBrowser(new URL('https://dash.example.test/oauth/claude?error=access_denied&state='+authState(a)),browserActor),false);
+  assert.equal((await f.post('status',{state:a.state})).phase,'error');
   await assert.rejects(f.committed(),{code:'ENOENT'});
 });
 
-test('Islands capability input and callback binding fail closed before any exchange', async t => {
-  const f = await setup(t,{publicOrigin:'https://console.example'});
-  const start = await f.post('start',{provider:'claude',flow:'islands'});
-  const ticket = new URL(start.islands_url).searchParams.get('ticket');
-  for (const body of [{ticket,port:49151},{ticket,port:65536},{ticket,port:'52345'},{ticket,port:52345,extra:true}])
-    await denied(f.control.islandsLogin('attach',body),400);
-  const attach = await f.control.islandsLogin('attach',{ticket,port:52345});
-  const state = new URL(attach.authorize_url).searchParams.get('state');
-  const good = 'http://localhost:52345/callback?code=PRIVATE_MARKER&state='+state;
-  await denied(f.control.islandsLogin('complete',{token:attach.token,callback:good}),410);
-  await f.control.islandsLogin('ready',{token:attach.token});
-  for (const callback of [good.replace('52345','52346'),good.replace('/callback','/else'),good+'#x',good+'&state='+state,
-    good.replace(state,'X'.repeat(43)),good+'&redirect=https://evil.example',good.replace('localhost','127.0.0.1')])
-    await denied(f.control.islandsLogin('complete',{token:attach.token,callback}),400);
-  await assert.rejects(f.committed(),{code:'ENOENT'});
-  assert.deepEqual(await f.control.islandsLogin('cancel',{token:attach.token}),{ok:true});
-  await denied(f.post('status',{state:start.state}),410);
-  await denied(f.control.islandsLogin('status',{token:attach.token}),410);
-});
-
-
-test('a validated Islands return at the approval deadline retains bounded exchange and receipt time', async t=>{
-  const f=await setup(t,{publicOrigin:'https://console.example',loginTimeoutMs:10000});
+test('Claude browser receives bounded exchange grace after a valid final-second approval',async t=>{
+  const f=await setup(t,{publicOrigin:'https://dash.example.test',loginTimeoutMs:10000});
   const now=Date.now();
-  const start=await f.post('start',{provider:'claude',flow:'islands'});
-  const ticket=new URL(start.islands_url).searchParams.get('ticket');
-  const attach=await f.control.islandsLogin('attach',{ticket,port:52345});
-  await f.control.islandsLogin('ready',{token:attach.token});
+  const a=await f.post('start',{provider:'claude',flow:'browser'});
   let clock=now+9900;
   t.mock.method(Date,'now',()=>clock);
-  const callback='http://localhost:52345/callback?code=PRIVATE_MARKER&state='+new URL(attach.authorize_url).searchParams.get('state');
-  await f.control.islandsLogin('complete',{token:attach.token,callback});
+  await f.control.returnBrowser(claudeReturn(a),browserActor);
   clock=now+10500;
-  assert.deepEqual(await f.post('status',{state:start.state}),{phase:'done',account:'kept-label'});
+  assert.deepEqual(await f.post('status',{state:a.state}),{phase:'done',account:'kept-label'});
   assert.equal(await f.committed(),'claude');
 });

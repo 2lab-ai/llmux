@@ -1,7 +1,7 @@
 import { icon } from '/ui/icons.js';
 import { back,button,esc,field,hint } from './subscription-editor.js';
 import '/ui/copy-field.js';
-import { islandsLink,loginLink,loginMethod,providerID,providers,rosterName,startLogin,subscription } from './subscription-model.js';
+import { loginLink,loginMethod,providerID,providers,rosterName,startLogin,subscription } from './subscription-model.js';
 
 // A device approval ends on the provider's origin. Give the popup a blank
 // opener with no UI, scripts or data of its own. Its sandbox is inherited by
@@ -38,27 +38,16 @@ function approvalWindow(device,frame) {
     win.document.documentElement.lang = 'ko';
     win.document.body.textContent = '로그인 페이지를 열고 있습니다…';
     win.document.body.style.cssText = 'font:15px system-ui;text-align:center;padding-top:25vh;color-scheme:light dark';
+    try { win.focus(); } catch { /* Focus remains a browser preference. */ }
   } catch { dispose(); return null; }
   return {
     dispose,
-    prepareNative(link) {
-      if (launched || !win || win.closed) return;
-      try {
-        win.document.body.textContent = '이 Mac의 llmux Islands를 열면 Claude 로그인이 이어집니다.';
-        const anchor = win.document.createElement('a');
-        anchor.href = link;
-        anchor.textContent = 'Islands 열기';
-        anchor.rel = 'noreferrer';
-        anchor.dataset.islandsLink = '';
-        anchor.style.cssText = 'display:block;width:max-content;margin:24px auto;padding:10px 18px;border:1px solid currentColor;border-radius:10px;color:inherit;text-decoration:none';
-        win.document.body.append(anchor);
-      } catch { /* The original Accounts drawer retains its retry link. */ }
-    },
     navigate(link) {
       if (launched || !win || win.closed) return false;
       try {
         win.location.replace(link);
         launched = true;
+        try { win.focus(); } catch { /* A focus restriction must not cancel sign-in. */ }
         return true;
       } catch { dispose(); return false; }
     }
@@ -214,13 +203,11 @@ export function createLogin(page) {
       box.hidden = !text;
       if (text) box.lastElementChild.textContent = text;
     };
-    const islands = flow === 'islands';
-    const waiting = flow === 'browser' || flow === 'device' || islands;
+    const waiting = flow === 'browser' || flow === 'device';
     let longPoll = waiting;
     const openAuth = (raw,code) => {
       if (shown) return;
       const link = loginLink(provider,raw);
-      if (islands) drawer.querySelector('[data-islands-link]').hidden = true;
       const anchor = drawer.querySelector('[data-login-link]');
       anchor.href = link;
       anchor.hidden = false;
@@ -251,14 +238,13 @@ export function createLogin(page) {
       launch();
     };
     const label = method === 'desktop' ? '이 컴퓨터에서 열린 로그인 창에서 승인하면 계정이 자동으로 추가됩니다.'
-      : islands ? 'Islands를 열어 로그인을 준비하고 있습니다.' : '로그인 창을 준비하고 있습니다.';
+      : '로그인 창을 준비하고 있습니다.';
     const providerName = provider === 'codex' ? 'ChatGPT' : providers[type];
     open(title,
       '<div class="su-login-state"><span class="su-login-logo">'+window.X.mark(provider)+'</span>'+
       '<strong>'+esc(providerName)+' 승인 대기'+'</strong><div role="status" class="su-auto-message">'+esc(label)+'</div></div>'+
       '<ui-copy-field hidden view="block" label="일회용 기기 코드" lang="ko"></ui-copy-field>'+
       '<p class="su-popup-blocked su-note" hidden>새 창이 열리지 않았습니다. 아래 링크로 로그인하세요.</p>'+
-      (islands ? '<p class="su-note">이 Mac에 설치된 llmux Islands가 로그인을 연결합니다. 앱을 열도록 허용하면 Claude 로그인 창이 이어집니다.</p><div class="su-login-actions"><a class="ui-btn is-primary" data-islands-link hidden>Islands 열기</a></div>' : '')+
       '<div class="su-login-actions"><a class="ui-btn su-open-login" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" data-login-link hidden>로그인 창 열기</a></div>'+
       (provider === 'openrouter' ? '<p class="su-note" data-openrouter-warning>OpenRouter에서 새 키가 발급됩니다. 연결이 중단되면 다시 시도하기 전에 발급 내역을 확인하세요.</p>' : '')+
       '<div class="su-login-live" role="status" hidden><span class="ui-spinner is-sm" aria-hidden="true"></span><span></span></div>',
@@ -277,7 +263,6 @@ export function createLogin(page) {
         const result = await page.post('login/status',longPoll ? {state,wait:true} : {state});
         if (!owns() || !pending) return;
         if (result.phase !== 'pending') return await done(result);
-        if (islands && result.authorize_url) openAuth(result.authorize_url);
         if (result.verification_uri && result.user_code) openAuth(result.verification_uri,result.user_code);
         failures = 0;
         lostReply = false;
@@ -318,17 +303,6 @@ export function createLogin(page) {
       else timeout();
     },300000);
     try {
-      if (islands) {
-        const link = islandsLink(started.islands_url,window.location.origin);
-        const anchor = drawer.querySelector('[data-islands-link]');
-        anchor.href = link;
-        anchor.hidden = false;
-        popup?.prepareNative(link);
-        anchor.onclick = event => {
-          if (!pending || !owns() || shown) event.preventDefault();
-        };
-        anchor.click();
-      }
       if (started.authorize_url) openAuth(started.authorize_url);
       else if (started.verification_uri && started.user_code) openAuth(started.verification_uri,started.user_code);
     } catch {
@@ -378,7 +352,7 @@ export function createLogin(page) {
       const label = captions[type]+(key ? ' 추가' : ' 로그인');
       const detail = method === 'blocked' && type === 'gemini' && page.doc.gemini_login === false ? 'Google OAuth 설정 필요'
         : method === 'blocked' ? (page.doc.desktop_login_blocked ? '서버 설정 필요' : 'HTTPS 로그인 설정 필요')
-        : key ? '직접 입력' : method === 'islands' ? '이 Mac의 Islands로 연결 · 승인 후 자동 등록'
+        : key ? '직접 입력'
         : method === 'device' ? '기기 승인 후 자동 등록'
         : type === 'openrouter' ? '새 키 발급' : '브라우저에서 승인';
       const action = 'login-'+type;

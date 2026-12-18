@@ -130,28 +130,17 @@ Linux preview detects Konsole, GNOME Terminal, kitty, Alacritty, WezTerm, foot, 
 
 Project launch requires a local connection. For a remote daemon, use your configured CLI directly. The Linux launcher remembers the client and folder across page changes for the current session only. It does not save the path to app settings.
 
-## Add Claude from the WebUI on macOS
+## Add Claude from the WebUI
 
-**Preview only.** Stable v0.2.28 does not include this WebUI handoff. Use the
-matching preview WebUI and Islands app; see [Install](#install).
+The [WebUI Accounts screen](web-dashboard.md#connect-a-subscription) uses its
+own browser return for Claude while reusing the same subscription OAuth code
+as Islands. It does not require Islands on the browser device.
 
-The WebUI can use the existing Islands app to receive Claude's browser sign-in.
-Keep Islands updated on the Mac where the browser is running. In the WebUI's
-Accounts screen, choose **Add subscription → Claude** and allow the browser to
-open Islands. If the WebUI address differs from your saved Islands connection,
-Islands shows that destination for confirmation before sign-in begins.
-
-The browser's existing sign-in window then shows Claude. Approve there; the
-window closes and the original Accounts screen registers and displays the
-verified subscription automatically. There is no code to copy or second save.
-The Accounts screen reports the final result; the native callback acknowledgment
-only means the browser return was received.
-
-This connection uses a short-lived capability for one attempt. It does not use
-your saved Islands API key, change your connection settings, or grant the WebUI
-local administration. Cancelling in the WebUI, starting a new native attempt, or
-quitting Islands releases the callback listener. If the browser blocks opening
-Islands, use the WebUI's retry action before approving Claude.
+The earlier preview WebUI-to-app handoff is superseded. The native URL handler
+is retained for compatibility with older WebUI versions, but the current
+WebUI does not launch it and its retired handoff endpoints return 410. Native
+Islands account management, including remote connections with an account-manager
+key, continues to use the app's existing browser login and callback receiver.
 
 ## Build and run from source
 

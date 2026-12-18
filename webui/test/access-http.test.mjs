@@ -850,36 +850,50 @@ test('disconnect releases a pending wait so the original session can recover imm
   assert.equal(fs.readFileSync(f.config+'.committed','utf8'),'codex');
 });
 
-test('Islands native HTTP routes are exact, Origin-free capability endpoints and cannot register directly', async t=>{
+
+test('retired WebUI native relay always terminates without accepting credentials or starting a job',async t=>{
+  const f=await fixture(t,{remoteLogin:true,publicOrigin:'https://dash.example.test'});
+  for(const action of ['attach','ready','complete','status','cancel']){
+    for(const method of ['POST','GET']){
+      const response=await fetch(f.root+'/api/islands-login/'+action,{method,
+        headers:{origin:'https://dash.example.test','content-type':'application/json'},
+        ...(method==='POST'?{body:JSON.stringify({token:'T'.repeat(43),ticket:'T'.repeat(43),port:52345})}:{})});
+      assert.equal(response.status,410);
+      assert.equal(response.headers.get('cache-control'),'no-store');
+      assert.equal(response.headers.get('access-control-allow-origin'),null);
+    }
+  }
+  const {csrf}=await f.who('manager');
+  assert.equal((await f.post('manager',csrf,{provider:'claude',flow:'islands'},{},'/api/control/login/start')).status,400);
+  assert.equal(fs.existsSync(f.config+'.committed'),false);
+});
+
+test('Claude HTTPS return uses the actual web callback page and only the original authorized poll can register',async t=>{
   const f=await fixture(t,{remoteLogin:true,publicOrigin:'https://dash.example.test'});
   const {csrf}=await f.who('manager');
   const post=(action,body)=>f.post('manager',csrf,body,{},'/api/control/login/'+action);
-  const start=await (await post('start',{provider:'claude',flow:'islands'})).json();
-  const ticket=new URL(start.islands_url).searchParams.get('ticket');
-  const native=(action,body,options={})=>fetch(f.root+'/api/islands-login/'+action,{
-    method:'POST',headers:{'content-type':'application/json',...options.headers},body:JSON.stringify(body),...options});
-  for (const origin of ['https://dash.example.test','https://foreign.example','null']) {
-    const r=await native('attach',{ticket,port:52345},{headers:{'content-type':'application/json',origin}});
-    assert.equal(r.status,403);
-    assert.equal(r.headers.get('access-control-allow-origin'),null);
+  const started=await post('start',{provider:'claude',flow:'browser'});
+  assert.equal(started.status,200);
+  const {state,authorize_url,islands_url}=await started.json();
+  assert.equal(islands_url,undefined);
+  assert.equal(new URL(authorize_url).searchParams.get('redirect_uri'),'https://dash.example.test/oauth/claude');
+  const path='/oauth/claude?code=PRIVATE_MARKER&state='+new URL(authorize_url).searchParams.get('state');
+  for(const who of [null,'owner','member']){
+    const denied=await f.get(who,path);
+    assert.equal(denied.status,400);
+    assert.equal(denied.headers.get('location'),null);
+    assert.doesNotMatch(await denied.text(),/PRIVATE_MARKER/);
   }
-  assert.equal((await native('attach?other=1',{ticket,port:52345})).status,400);
-  assert.equal((await fetch(f.root+'/api/islands-login/attach')).status,405);
-  assert.equal((await native('attach',{ticket,port:52345},{headers:{'content-type':'text/plain'}})).status,415);
-  assert.equal((await native('attach',{ticket,port:52345,tooMuch:'x'.repeat(17000)})).status,413);
-  assert.equal((await native('unknown',{})).status,404);
-  assert.equal((await native('attach',{ticket:'X'.repeat(43),port:52345})).status,410);
-  const r=await native('attach',{ticket,port:52345});
-  assert.equal(r.status,200);
-  assert.equal(r.headers.get('cache-control'),'no-store');
-  const attached=await r.json();
-  assert.equal((await native('ready',{token:attached.token})).status,200);
-  const callback='http://localhost:52345/callback?code=PRIVATE_MARKER&state='+new URL(attached.authorize_url).searchParams.get('state');
-  assert.equal((await native('complete',{token:attached.token,callback})).status,200);
+  const response=await f.get('manager',path);
+  assert.equal(response.status,200);
+  assert.equal(response.headers.get('cache-control'),'no-store');
+  const html=await response.text();
+  assert.doesNotMatch(html,/PRIVATE_MARKER|islands|localhost/);
+  assert.match(html,/window.close/);
+  assert.equal((await f.get('manager',path)).status,400);
   assert.equal(fs.existsSync(f.config+'.committed'),false);
-  // A native transport cannot cancel an accepted callback if its reply was lost.
-  assert.equal((await native('cancel',{token:attached.token})).status,410);
-  assert.equal((await (await post('status',{state:start.state})).json()).phase,'done');
-  assert.equal(fs.readFileSync(f.config+'.committed','utf8'),'claude');
-  assert.equal((await native('status',{token:attached.token})).status,410);
+  const revoked={...initial,revision:1,grants:[member]};
+  f.write(revoked);
+  assert.equal((await post('status',{state})).status,403);
+  assert.equal(fs.existsSync(f.config+'.committed'),false);
 });

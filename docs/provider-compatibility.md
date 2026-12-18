@@ -14,15 +14,23 @@ user-facing contract) and the [responses compatibility spec](responses-compatibi
 ## WebUI sign-in
 
 The shared [account dashboard](web-dashboard.md#connect-a-subscription)
-uses a hosted Claude approval code, Codex and Grok device authorization,
-and HTTPS returns for a configured Google web client and OpenRouter.
-The browser does not need an installed receiver. Provider grant methods
-leave the model transport, context limits, tools, reasoning and billing
-rules below unchanged. Evidence on 2026-12-17 includes
+uses HTTPS returns for Claude, a configured Google web client and OpenRouter;
+Codex and Grok use device authorization. Claude uses the same subscription
+client and scopes (including `user:inference`), token exchange and account
+construction as CLI/TUI/Islands, with the fixed `/oauth/claude` web return.
+It does not substitute identity-only OAuth or paid API enrollment. The browser
+does not need an installed receiver. Model transport, output/context limits,
+tools, images, reasoning, streaming, errors, usage and billing remain unchanged.
+
+Evidence on 2026-12-18 includes
 `hosted_challenges_pin_the_redirect_and_refuse_a_different_login_before_exchange`,
-`codex_approval_is_polled_and_tokens_never_reach_the_handoff` and the
-[WebUI helper tests](../webui/test/remote-login.test.mjs). These use simulated
-grants. Individual provider accounts can have additional approval restrictions.
+`codex_approval_is_polled_and_tokens_never_reach_the_handoff`, the
+[WebUI helper tests](../webui/test/remote-login.test.mjs) and the
+[actual-server browser fixture](../webui/test/claude-login.browser.mjs).
+These use simulated grants. Claude's real authorization page accepted the HTTPS
+return and showed subscription consent; real approval, backend redirect and
+token exchange remain **untested**, not unsupported. Individual provider accounts
+can have additional approval restrictions.
 
 ## Frontend transport matrix
 

@@ -67,7 +67,7 @@ export function loginMethod(doc,admin,type) {
   if (type === 'codex' || type === 'grok') return 'device';
   if (type === 'gemini' && doc.gemini_login === false) return 'blocked';
   if (doc.browser_login === false) return 'blocked';
-  return type === 'oauth' ? 'islands' : 'browser';
+  return 'browser';
 }
 
 export async function startLogin(doc,admin,type,owns,post,confirm) {
@@ -89,21 +89,6 @@ export function claudeCode(value, expected) {
   if (typeof value !== 'string' || value.length > 4200 || !/^[a-zA-Z0-9_-]{43}$/.test(expected || '')) return null;
   const match = /^(?!sk-|eyJ)[a-zA-Z0-9._~-]{8,4096}#([a-zA-Z0-9_-]{43})$/.exec(value.trim());
   return match && match[1] === expected ? match[0] : null;
-}
-
-// A launch link may target only this console and its single-use native ticket.
-export function islandsLink(raw,origin) {
-  if (typeof raw !== 'string' || raw.length > 2048 || /[\s\\]/.test(raw)) throw new Error('Islands 연결을 확인할 수 없습니다.');
-  const url = new URL(raw);
-  const target = new URL(origin);
-  if (target.protocol !== 'https:' || target.origin !== origin || url.protocol !== 'llmux-islands:' ||
-      url.hostname !== 'web-login' || url.port || url.username || url.password || url.pathname || url.hash ||
-      [...url.searchParams.keys()].length !== 2 || url.searchParams.getAll('origin').length !== 1 ||
-      url.searchParams.getAll('ticket').length !== 1 || url.searchParams.get('origin') !== origin ||
-      !/^[a-zA-Z0-9_-]{43}$/.test(url.searchParams.get('ticket') || '')) {
-    throw new Error('Islands 연결을 확인할 수 없습니다.');
-  }
-  return url.href;
 }
 
 export function loginLink(provider, raw) {

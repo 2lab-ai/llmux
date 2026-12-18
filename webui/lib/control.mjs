@@ -359,9 +359,6 @@ export function createControl(options) {
       default: return rosterChange(request,admin,action,path,body);
     }
   }
-  if (remote) {
-    control.returnBrowser = remote.returnBrowser;
-    control.islandsLogin = remote.islandsLogin;
-  }
+  if (remote) control.returnBrowser = remote.returnBrowser;
   return control;
 }

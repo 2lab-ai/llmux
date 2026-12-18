@@ -1,6 +1,6 @@
 # Approval and return to Accounts
 
-Status: in-progress · 2026-12-17
+Status: in-progress · 2026-12-18
 
 ## Contract
 
@@ -20,12 +20,12 @@ or supply a code after approval to make an automatic-return test pass.
   change from a popup closing or a page regaining focus.
 - A configured Google web client and OpenRouter can return to the console's
   own HTTPS address. OpenRouter mints an API key and requires an administrator.
-- Claude reuses Islands' existing subscription OAuth and loopback receiver through
-  the [scoped native handoff](islands-login.md). The browser device needs the
-  matching version of the existing Islands app. Native initiation and any
-  destination confirmation occur before provider approval. The account
-  editor exposes no code-entry field. Legacy code endpoints, retained for
-  compatibility, never count as automatic return.
+- Claude reuses Islands' existing Rust subscription OAuth client, scopes,
+  PKCE, exchange, profile lookup and account construction. The helper receives
+  the fixed `<PUBLIC_ORIGIN>/oauth/claude` HTTPS return. No installed app, native
+  URI, loopback listener, clipboard or code-entry field is part of the WebUI
+  flow. The earlier [native handoff](islands-login.md) is superseded. Legacy
+  explicit code endpoints remain compatible but never count as automatic return.
 - No provider page is embedded or proxied. Never access a provider's DOM,
   credentials, clipboard or cookies. Do not install a separate receiver.
 
@@ -51,4 +51,35 @@ or supply a code after approval to make an automatic-return test pass.
    require dismissing a success dialog.
 7. Exercise blocked windows, cancellation, delayed and duplicate replies,
    revoked roles and prior attempts. Record actual approval and simulated
-   provider results separately. Never use a live subscription as test data.
+   provider results separately. Live subscription consent is a separate explicitly authorized verification step.
+
+## Claude field trace and validation
+
+`provider=claude,flow=browser` → validated configured origin + `/oauth/claude`
+→ helper `LLMUX_WEBUI_RETURN` → `Challenge::web` → existing subscription
+`oauth::authorize_url` (client/scopes/state/PKCE) → provider GET code/state
+→ exact route, initiating session, current role/revision and state check
+→ pending callback only → authorized CSRF-checked status POST
+→ `Challenge::finish` exchanges the same client/redirect/PKCE and resolves profile
+→ `claude_account` → fresh current session/grant/daemon checks
+→ private registration socket → persisted identity receipt → fresh roster and row focus.
+
+No browser-provided redirect is accepted. Callbacks reject duplicate code/state and credential-bearing fields,
+fragments, state mismatch, other sessions and replay. Provider GET
+cannot register; role revocation or cancellation before commit prevents saving.
+The existing eight-job cap, five-minute approval deadline, matched-return
+25-second grace, 15-second commit and 30-second receipt remain bounded.
+`/api/islands-login/*` returns 410; normal Islands `/llmux/*` remains independent.
+The picker keeps the existing `@2lab.ai/ui` drawer and provider controls.
+
+`claude-login.browser.mjs` runs actual `server.mjs` HTTP and callback HTML/CSP,
+with synthetic SSO, daemon and provider/helper. The provider's approval form
+navigates to the configured return itself. Chromium, WebKit and Firefox cover
+normal, COOP-isolated, popup-blocked and cancelled attempts. No driver action
+occurs after approval. Unit/HTTP tests separately cover role revocation,
+cross-session return, replay, denial and callback deadline grace.
+
+As of 2026-12-18, the live authorization page accepts the HTTPS return and shows
+the same subscription client/scopes. Real approval, backend redirect, token
+exchange and automatic registration remain unverified. Synthetic passing tests
+cannot close that live verification gap.
