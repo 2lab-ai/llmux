@@ -15,7 +15,7 @@ const who = r => r.client_name || r.tenant || '—';
 
 function copyText(rows) {
   return rows.map(r => [time(r), '#' + r.id, requestOrigin(r), kindOf(r), r.model, r.account, who(r), statusOf(r),
-    X.ms(r.duration), X.n(r.tokens?.output), X.usd(r.cost_usd)].join('\t')).join('\n');
+    X.ms(r.duration), X.n(X.count(r.tokens, 'output')), X.requestCost(r)].join('\t')).join('\n');
 }
 
 function requestRow(row, index, expanded) {
@@ -29,9 +29,9 @@ function requestRow(row, index, expanded) {
   const fields = [
     ['유형', kindOf(row)], ['경로', [row.method, row.path].filter(Boolean).join(' ')],
     ['모델', row.model], ['계정', row.account], ['요청자', who(row)], ['첫 바이트', X.ms(row.ttfb_ms)],
-    ['첫 토큰', X.ms(row.ttft_ms)], ['입력', X.n(row.tokens?.input)], ['출력', X.n(row.tokens?.output)],
+    ['첫 토큰', X.ms(row.ttft_ms)], ['입력', X.n(X.count(row.tokens, 'input'))], ['출력', X.n(X.count(row.tokens, 'output'))],
     ['캐시 읽기', X.n(row.tokens?.cache_read)], ['캐시 쓰기', X.n(row.tokens?.cache_creation)],
-    ['예상 비용', X.usd(row.cost_usd)], ['입력 미리보기', row.excerpt],
+    ['예상 비용', row.live ? null : X.requestCost(row)], ['입력 미리보기', row.excerpt],
   ];
   return `<tr class="req-row" data-index="${index}" data-id="${E(row.id)}" data-open="${expanded}">
     <td class="req-time"><button class="req-toggle" type="button" aria-label="${E(label)}" aria-expanded="${expanded}" ${target('expand')} data-expand="${index}">${icon(expanded ? 'chevron-down' : 'chevron-right', { size: 14 })}${E(time(row))}</button></td>
@@ -42,15 +42,16 @@ function requestRow(row, index, expanded) {
     <td class="req-person" title="${E(who(row))}">${E(who(row))}</td>
     <td class="req-account" title="${E(row.account)}">${E(X.short(row.account))}</td>
     <td class="req-duration">${X.ms(row.duration)}</td>
-    <td class="req-output">${X.n(row.tokens?.output)}<span class="phone-unit"> 토큰</span></td>
-    <td class="req-cost">${X.usd(row.cost_usd)}</td>
+    <td class="req-output">${X.n(X.count(row.tokens, 'output'))}<span class="phone-unit"> 토큰</span></td>
+    <td class="req-cost">${E(X.requestCost(row))}</td>
     <td class="req-raw">${raw ? `<button type="button" class="ui-btn is-quiet" aria-label="요청 #${row.id} 원문" ${target('raw')} data-raw="${index}">원문</button>` : ''}</td>
   </tr>${expanded ? `<tr class="req-detail"><td colspan="11">
     <div class="req-detail-head"><strong>요청 #${E(row.id)}</strong>
       ${sid ? `<button class="ui-btn" type="button" ${target('task')} data-task="${E(sid)}">작업 보기</button>` : ''}
       <button class="ui-btn" type="button" ${target('copy')} data-copy-row="${index}">${icon('copy')}행 복사</button>
     </div>
-    <dl>${fields.filter(([, value]) => value && value !== '—').map(([name, value]) => `<div><dt>${name}</dt><dd>${E(value)}</dd></div>`).join('')}</dl>
+    <dl>${fields.filter(([name, value]) => value && (value !== '—' || name === '예상 비용')).map(([name, value]) => `<div><dt>${name}</dt><dd>${E(value)}</dd></div>`).join('')}</dl>
+    ${row.priced === false ? `<p class="hint">${X.incompleteCost} · ${row.cost_usd > 0 ? '+?는 확인된 금액만 더한 값입니다.' : '비용을 알 수 없습니다.'}</p>` : ''}
     ${row.live ? '<p class="hint">요청이 끝나면 원문을 확인할 수 있습니다.</p>' : ''}
   </td></tr>` : ''}`;
 }

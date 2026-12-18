@@ -145,7 +145,10 @@ export function boardCard(c, admin = false) {
     id: c.sid, title: c.title, status: bucketOf(c), statusText: statusName(c), since: (c.status === 'running' ? c.first_ms : c.last_ms) || undefined,
     badge: owner ? { text: owner.short || owner.name, hue: owner.hue ?? 7, title: owner.name } : undefined,
     lead: glyph ? { glyph, title: c.kind } : undefined,
-    metrics: [{ text: sourceOf(c) }, { text: `요청 ${c.requests}건` }],
+    metrics: [
+      ...(admin && c.costIncomplete ? [{ text: c.costEst > 0 ? '일부 비용 미포함' : '비용 — · 일부 비용 미포함', tone: 'warn' }] : []),
+      { text: sourceOf(c) }, { text: `요청 ${c.requests}건` },
+    ],
     ...(context && {
       contextPct: Math.round(context.pct * 100),
       contextLevel: c.flags?.find(f => f.id === 'context')?.tone || '',
@@ -154,7 +157,7 @@ export function boardCard(c, admin = false) {
     details: [c.first_ms && `시작  ${new Date(c.first_ms).toLocaleString('ko-KR')}`,
       c.last_ms && `최근 활동  ${new Date(c.last_ms).toLocaleString('ko-KR')}`,
       c.errors && `오류 ${c.errors}건`].filter(Boolean),
-    rows: ['usage'], costUsd: c.costEst,
+    rows: ['usage'], ...(admin && { costUsd: c.costIncomplete && !c.costEst ? undefined : c.costEst }),
   };
 }
 

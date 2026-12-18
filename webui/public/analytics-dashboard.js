@@ -1,13 +1,13 @@
 import { icon } from '/ui/icons.js';
-import { cleanLogs, costOf, dailyRates, dailyUsage, dates, heatmap, ledger, levels, modelKey, performanceRows, spans, tokens } from './analytics-data.js';
-import { X, E, counts, money, stamp, modelLabel, empty, rate, option, dayLabel } from './analytics-format.js';
+import { cleanLogs, costOf, dailyRates, dailyUsage, dates, heatmap, ledger, ledgerCost, levels, modelKey, performanceRows, spans, tokens } from './analytics-data.js';
+import { X, E, counts, tokenCount, money, stamp, modelLabel, empty, rate, option, dayLabel } from './analytics-format.js';
 
 const heading = (title, note = '') => `<div class="an-line"><h2>${E(title)}</h2><span>${E(note)}</span></div>`;
 const select = (id, label, options) => `<select class="ui-input" id="${id}" aria-label="${label}">${options}</select>`;
 const note = text => `<p class="an-note">${E(text)}</p>`;
 const group = model => `<span>${modelLabel(model)}<small>${E(model.group)}</small></span>`;
 const compact = value => `<span title="${counts(value)}">${X.n(value)}</span>`;
-const tokenTypes = m => `입력 ${counts(m.tokens_in)} · 출력 ${counts(m.tokens_out)} · 캐시 읽기 ${counts(m.cache_read)} · 쓰기 ${counts(m.cache_creation)}`;
+const tokenTypes = m => `입력 ${tokenCount(m.tokens_in, m.missing?.input)} · 출력 ${tokenCount(m.tokens_out, m.missing?.output)} · 캐시 읽기 ${counts(m.cache_read)} · 쓰기 ${counts(m.cache_creation)}`;
 
 function segmented(root, label, choices, value, change) {
   const control = root.querySelector('ui-segmented');
@@ -19,7 +19,7 @@ function modelDetail(row) {
   const list = values => (values ?? []).map(v => v.label + ' ' + counts(v.requests) + '건').join(', ') || '—';
   return `<details class="an-model"><summary>
     <span>${modelLabel(row)} <small>${E(row.group)}</small></span>
-    <span>${counts(row.requests)}건</span><span>${money(costOf(row))}</span>
+    <span>${counts(row.requests)}건</span><span>${money(costOf(row), row.priced === false)}</span>
     </summary><div class="an-inset">
     <div>성공 ${counts(row.ok)}건 · 오류 ${counts(row.errors)}건 · 실행 중 ${counts(row.in_flight)}건</div>
     ${note(tokenTypes(row))}
@@ -86,7 +86,6 @@ function statistics(root, doc, state, today) {
 }
 
 function usageLedger(root, doc, view) {
-  const subtotal = r => money(r.cost) + (r.unpriced && r.cost !== null ? ' + ?' : '');
   const labels = { hour: '시간', day: '일', month: '월' };
   root.innerHTML = `<div class="an-tools"><ui-segmented lang="ko"></ui-segmented>
     <span class="an-muted">데몬 현지 시각</span></div><div id="an-ledger"></div>`;
@@ -98,19 +97,19 @@ function usageLedger(root, doc, view) {
       return;
     }
     section.innerHTML = `<ui-stat-strip lang="ko"></ui-stat-strip>
-      ${result.unpriced ? `<p class="ui-notice" data-tone="wait">단가를 확인할 수 없는 ${counts(result.unpriced)}개 항목은 비용 합계에서 제외했습니다.</p>` : ''}
+      ${result.unpriced ? `<p class="ui-notice" data-tone="wait">${counts(result.unpriced)}개 항목은 단가나 사용량이 불완전해 확인된 금액만 더했습니다. +?는 일부만 확인된 금액이나 토큰 수입니다.</p>` : ''}
       ${heading(labels[view.gran] + '별 사용량', '표시된 모든 구간의 합계입니다. 토큰에 캐시 읽기와 쓰기를 포함합니다.')}
       <div class="an-ledger-row an-head" aria-hidden="true"><span>구간</span><span>요청</span><span>토큰</span><span>추정 비용</span></div>
       ${result.buckets.map((bucket, index) => `<details${index === 0 ? ' open' : ''}>
         <summary class="an-ledger-row"><span>${icon('chevron-right', {size:14})}${E(bucket.label)}</span>
           <span>${counts(bucket.requests)}건</span><span>${compact(bucket.tokens)}<span class="phone-unit"> 토큰</span></span>
-          <span>${subtotal(bucket)}</span></summary>
+          <span>${money(bucket.cost, bucket.unpriced)}</span></summary>
         ${bucket.rows.map(r => `<div class="an-ledger-row an-ledger-model"><span>${modelLabel(r)} · ${E(r.group)}</span>
           <span>${counts(r.requests)}건</span><span>${compact(tokens(r))}<span class="phone-unit"> 토큰</span></span>
-          <span>${money(costOf(r))}</span><small>${E(tokenTypes(r))}${r.web_search_requests ? ' · 웹 검색 ' + counts(r.web_search_requests) + '건' : ''}</small></div>`).join('')}
+          <span>${money(ledgerCost(r), r.priced === false)}</span><small>${E(tokenTypes(r))}${r.web_search_requests ? ' · 웹 검색 ' + counts(r.web_search_requests) + '건' : ''}</small></div>`).join('')}
       </details>`).join('')}`;
     section.querySelector('ui-stat-strip').data = { layout: 'cards', metrics: [
-      { key: 'cost', label: result.unpriced ? '추정 비용 (일부)' : '추정 비용', format: 'usd', value: result.cost },
+      X.costMetric(result.cost, result.unpriced),
       { key: 'req', label: '요청', value: result.requests },
       { key: 'tokens', label: '토큰', format: 'tokens', value: result.tokens },
       { key: 'periods', label: '집계 구간', value: result.buckets.length },

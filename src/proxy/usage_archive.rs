@@ -8,12 +8,11 @@
 //! day whose rows change after it was exported (late events, re-imports)
 //! gets the next generation; earlier generations stay.
 //!
-//! The live database is only read, one day per short statement on the
+//! The live database is only read, one short snapshot per day on the
 //! `usage_ts_idx` range of that day, so no read transaction is held while a
 //! day is compressed or verified and the metering writer is never starved.
-//! Rows are insert-only (`INSERT OR IGNORE`), so a day whose
-//! `v<format>:count:sum(ts_ms):max(ts_ms)` fingerprint equals its latest
-//! manifest's is skipped without reading its rows; a day exported in another
+//! A day with unchanged timestamps, count and coverage revision is skipped
+//! using the timestamp index and a metadata lookup. A day exported in another
 //! line format (an older binary) is exported again. One exporter at a time per directory
 //! (`usage-archive/.lock`, also across processes during a rolling restart).
 
@@ -44,8 +43,8 @@ pub struct UsageManifest {
     pub plain_bytes: u64,
     pub plain_sha256: String,
     pub archive_bytes: u64,
-    /// `v<format>:count:sum(ts_ms):max(ts_ms)` of the day's rows when
-    /// exported (format-1 exports have no `v` prefix).
+    /// Format, count, timestamp sum and maximum, plus the day's coverage
+    /// revision after a metadata repair. Format 1 has no `v` prefix.
     #[serde(default)]
     pub fingerprint: String,
     pub zstd: String,
@@ -259,7 +258,11 @@ fn export_day(
     added: &str,
     stop: &dyn Fn() -> bool,
 ) -> Result<Option<(u32, u64)>, StoreError> {
-    let (count, sum_off, max_ts): (i64, i64, i64) = conn.query_row(
+    let (last, generation) = latest(dir, day);
+    // Read the repair revision, timestamp index and (if changed) rows from
+    // one WAL snapshot. Release it before compression or filesystem writes.
+    let tx = conn.unchecked_transaction()?;
+    let (count, sum_off, max_ts): (i64, i64, i64) = tx.query_row(
         &format!(
             "SELECT count(*), coalesce(sum(ts_ms - ?1), 0), coalesce(max(ts_ms), 0) \
                FROM usage WHERE {DAY_FILTER}"
@@ -270,25 +273,31 @@ fn export_day(
     if count == 0 {
         return Ok(None);
     }
-    let (last, generation) = latest(dir, day);
-    if last
-        .as_ref()
-        .is_some_and(|m| m.fingerprint == fingerprint(count, sum_off, max_ts))
-    {
+    let mut read_fp = fingerprint(count, sum_off, max_ts);
+    if tx.table_exists(None, "meta")? {
+        let revision: Option<String> = tx
+            .query_row(
+                "SELECT v FROM meta WHERE k = ?1",
+                [crate::key_usage::coverage_revision(day)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(revision) = revision {
+            read_fp.push_str(&format!(":r{revision}"));
+        }
+    }
+    if last.as_ref().is_some_and(|m| m.fingerprint == read_fp) {
         return Ok(None);
     }
-    let (lines, read_fp) = read_day(conn, lo, hi, day, added, stop)?;
-    if lines.is_empty() {
-        return Ok(None);
-    }
+    let lines = read_day(&tx, lo, hi, day, added, stop)?;
+    tx.commit()?;
     Ok(
         publish_day(dir, day, generation, last.as_ref(), &lines, read_fp, stop)?
             .map(|rows| (generation, rows)),
     )
 }
 
-/// One day's rows as jsonl lines plus the fingerprint of exactly those rows,
-/// in one short statement (dropped before the caller compresses anything).
+/// One day's JSONL lines from the caller's fingerprint snapshot.
 fn read_day(
     conn: &Connection,
     lo: i64,
@@ -296,10 +305,9 @@ fn read_day(
     day: &str,
     added: &str,
     stop: &dyn Fn() -> bool,
-) -> Result<(Vec<String>, String), StoreError> {
+) -> Result<Vec<String>, StoreError> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT ts_ms,
-                json_object('event_key', event_key, 'ts_ms', ts_ms, 'tenant', tenant,
+        "SELECT json_object('event_key', event_key, 'ts_ms', ts_ms, 'tenant', tenant,
                             'grp', grp, 'model', model, 'status', status,
                             'tokens_in', tokens_in, 'tokens_out', tokens_out,
                             'cache_read', cache_read, 'cache_creation', cache_creation{added})
@@ -307,18 +315,13 @@ fn read_day(
     ))?;
     let mut rows = stmt.query(rusqlite::params![lo, hi, day])?;
     let mut lines = Vec::new();
-    let (mut sum_off, mut max_ts) = (0i64, 0i64);
     while let Some(row) = rows.next()? {
-        let ts: i64 = row.get(0)?;
-        sum_off += ts - lo;
-        max_ts = max_ts.max(ts);
-        lines.push(row.get::<_, String>(1)?);
+        lines.push(row.get::<_, String>(0)?);
         if lines.len().is_multiple_of(4096) && stop() {
             return Err(StoreError::Busy("shutdown".into()));
         }
     }
-    let fp = fingerprint(lines.len() as i64, sum_off, max_ts);
-    Ok((lines, fp))
+    Ok(lines)
 }
 
 /// Write, decode-verify and publish one day. `Ok(None)` = byte-identical to
@@ -491,6 +494,51 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(&l.expect("line")).expect("json"))
             .collect()
+    }
+
+    #[test]
+    fn v4_upgrade_republishes_only_the_day_whose_coverage_changed() {
+        let (dir, db) = db_with(&[(&format!("{T0}:7"), T0), ("other", T0 + DAY)]);
+        let mut store = crate::key_usage::UsageDb::open(&db).unwrap();
+        Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE usage SET tokens_in=0, status=502 WHERE ts_ms=?1",
+                [T0],
+            )
+            .unwrap();
+        let today = day_of(T0 + 2 * DAY);
+        let day = day_of(T0);
+        assert_eq!(export_usage_days(&db, &today, NEVER).unwrap().len(), 2);
+        let original = archive_dir_for(&db).join(name(&day, 0, "jsonl.zst"));
+        let before = archived_lines(&original);
+        assert_eq!(before[0]["price_class"], "");
+        let log = dir.join("activity.jsonl");
+        let record = serde_json::json!({"v":1, "ts_ms":T0, "id":7, "tenant":"t", "group":"claude",
+            "model":"m", "method":"POST", "path":"/v1/messages", "status":502, "tokens":null});
+        fs::write(&log, format!("{record}\n")).unwrap();
+        assert_eq!(
+            store
+                .import_activity_jsonl(&log, u64::MAX)
+                .unwrap()
+                .duplicates,
+            1
+        );
+        assert_eq!(
+            export_usage_days(&db, &today, NEVER).unwrap(),
+            [(day.clone(), 1, 1)]
+        );
+        assert_eq!(archived_lines(&original), before);
+        let after = archived_lines(&archive_dir_for(&db).join(name(&day, 1, "jsonl.zst")));
+        let facts: serde_json::Value =
+            serde_json::from_str(after[0]["price_class"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            facts["missing"],
+            serde_json::json!({"input":true,"output":true})
+        );
+        assert!(export_usage_days(&db, &today, NEVER).unwrap().is_empty());
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// #278: a sub-usage row (tokens under its own model, not a request)

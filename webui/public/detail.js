@@ -3,7 +3,6 @@ const $ = id => document.getElementById(id);
 const X = window.X;
 const E = X.esc;
 const HOUR = 3600000;
-const usd = (v) => (v == null || isNaN(v) ? '—' : v >= 1000 ? '$' + X.n(v) : v >= 10 ? '$' + Number(v).toFixed(0) : v >= 1 ? '$' + Number(v).toFixed(2) : '$' + Number(v).toFixed(3));
 const modelShort = (m) => String(m || '').replace(/^claude-/, '').replace(/-\d{8}$/, '');
 const dur = (ms) => (ms == null ? '—' : ms < 60000 ? Math.round(ms / 1000) + '초' : ms < HOUR ? Math.round(ms / 60000) + '분' : ms < 86400000 ? (ms / HOUR).toFixed(1) + '시간' : (ms / 86400000).toFixed(1) + '일');
 const placeLong = (c, hostName) => {
@@ -74,6 +73,11 @@ export function createDetail(ctx, onClose, hostName) {
       $('p-error').hidden = true;
       if (!d.same) {
         if (!d.card && !d.chat?.entries?.length && !d.requestCount) throw new Error('작업 기록이 없습니다.');
+        // The 'after' cursor only discovers new requests. A revised quote or
+        // estimate can change a row already loaded, even on a hidden tab.
+        if (st.detail && st.detail.priceVersion !== d.priceVersion) {
+          st.req = { ...newReq(st.req.limit), kind: st.req.kind };
+        }
         st.detail = d;
         $('p-tabs').hidden = false;
         $('p-status').hidden = false;
@@ -174,7 +178,7 @@ export function createDetail(ctx, onClose, hostName) {
       return `<button type="button" class="ins${i.open && c.status === 'running' ? ' live' : ''}" data-g="${E(i.i)}">
         <span class="ins-n">#${E(i.i)}</span>
         <span class="ins-b"><span class="ins-t">${E(i.text || '(지시 이전 작업)')}</span>
-          <span class="ins-m">${i.at ? X.when(i.at) : ''}${i.durationMs != null ? ' · ' + dur(i.durationMs) : ''} · 도구 ${E(i.toolCount)}${top ? ` (${E(top)})` : ''}${i.edits ? ' · 파일 수정 ' + E(i.edits) : ''}${i.agents ? ' · 에이전트 ' + E(i.agents) : ''} · 요청 ${E(i.requests)} · ${usd(i.cost)}${i.errors ? ` · <b class="bad">오류 ${E(i.errors)}</b>` : ''}</span>
+          <span class="ins-m">${i.at ? X.when(i.at) : ''}${i.durationMs != null ? ' · ' + dur(i.durationMs) : ''} · 도구 ${E(i.toolCount)}${top ? ` (${E(top)})` : ''}${i.edits ? ' · 파일 수정 ' + E(i.edits) : ''}${i.agents ? ' · 에이전트 ' + E(i.agents) : ''} · 요청 ${E(i.requests)} · ${E(X.partialUsd(i.cost, i.costIncomplete))}${i.errors ? ` · <b class="bad">오류 ${E(i.errors)}</b>` : ''}</span>
           ${i.final ? `<span class="ins-f">→ ${E(i.final)}</span>` : ''}</span></button>`;
     }).join('');
     const files = ov.files.slice(0, 40).map(f => `<div class="file"><span class="fp" title="${E(f.path)}">${E(relPath(f.path, c.cwd))}</span><span class="fn">${E(f.edits)}회${f.added || f.removed ? ` <i class="add">+${E(f.added)}</i> <i class="del">−${E(f.removed)}</i>` : ''}</span></div>`).join('');
@@ -198,7 +202,7 @@ export function createDetail(ctx, onClose, hostName) {
     $('ov-stats').data = {
       layout: 'line', label: '작업 통계',
       metrics: [
-        { key: 'cost', label: '추정 비용', value: c.costEst, format: 'usd', hint: 'llmux 단가로 계산' },
+        X.costMetric(c.costEst, c.costIncomplete, 'llmux 단가로 계산'),
         { key: 'req', label: '요청', value: c.requests, format: 'int', hint: `메인 ${c.mainRequests} · 서브에이전트 ${c.subagentRequests} · 부속 ${c.sideRequests}` },
         { key: 'tok', label: '토큰', value: (c.tokens_in || 0) + (c.tokens_out || 0), format: 'tokens', hint: `출력 ${X.n(c.tokens_out)}` },
         { key: 'ins', label: '지시', value: ov.instructions.filter(i => i.text).length, format: 'int' },
@@ -263,7 +267,7 @@ export function createDetail(ctx, onClose, hostName) {
             items.push({ id, kind: 'agent', at: e.ts, agent: { id, name: e.summary || 'agent', status: e.result ? (e.is_error ? 'failed' : 'done') : 'running', startedAt: e.ts, duration: e.done_ts && e.ts ? e.done_ts - e.ts : undefined, activity: e.prompt ? e.prompt.text.slice(0, 160) : undefined } });
           } else {
             items.push({ id, kind: 'tool', at: e.ts, tool: { name: e.name, status, summary: e.summary } });
-            if (carded.has(k)) cards.push({ id, data: { id, name: e.name, summary: e.summary, icon: TOOL_ICON[e.name] || (e.name.startsWith('mcp__') ? 'plug' : 'wrench'), status, args: e.edit ? { file: e.summary, lines: e.edit } : e.summary, result: e.result ? e.result.text + (e.result.more ? `\n… (+${e.result.more}자)` : '') : undefined, at: e.ts, duration: e.done_ts && e.ts ? e.done_ts - e.ts : undefined, maxCodeHeight: 320, openOnError: true, note: e.req ? `${X.short(e.req.account)} · ${X.ms(e.req.duration_ms)} · ${usd(e.req.cost_usd)}` : undefined } });
+            if (carded.has(k)) cards.push({ id, data: { id, name: e.name, summary: e.summary, icon: TOOL_ICON[e.name] || (e.name.startsWith('mcp__') ? 'plug' : 'wrench'), status, args: e.edit ? { file: e.summary, lines: e.edit } : e.summary, result: e.result ? e.result.text + (e.result.more ? `\n… (+${e.result.more}자)` : '') : undefined, at: e.ts, duration: e.done_ts && e.ts ? e.done_ts - e.ts : undefined, maxCodeHeight: 320, openOnError: true, note: e.req ? `${X.short(e.req.account)} · ${X.ms(e.req.duration_ms)} · ${X.requestCost(e.req)}` : undefined } });
           }
         } else if (e.kind === 'agentmsg') {
           items.push({ id, kind: 'notice', at: e.ts, text: X.clean(e.text).slice(0, 600) });
@@ -277,7 +281,7 @@ export function createDetail(ctx, onClose, hostName) {
       if (lastNarr && (g !== last || (st.detail.card && st.detail.card.status !== 'running'))) lastNarr.kind = 'final';
       return {
         id: g.id, ref: g.i ? '#' + g.i : undefined, title: g.text ? g.text.slice(0, 160) : '지시 이전 작업', at: g.at, count: g.entries.length, open,
-        meta: info ? [info.durationMs != null ? { label: '소요', value: dur(info.durationMs) } : null, { label: '도구', value: String(info.toolCount) }, { label: '요청', value: String(info.requests) }, { label: '비용', value: usd(info.cost) }].filter(Boolean) : undefined,
+        meta: info ? [info.durationMs != null ? { label: '소요', value: dur(info.durationMs) } : null, { label: '도구', value: String(info.toolCount) }, { label: '요청', value: String(info.requests) }, { label: '비용', value: X.partialUsd(info.cost, info.costIncomplete) }].filter(Boolean) : undefined,
         entries: g.text ? [{ id: g.id + '-i', kind: 'instruction', at: g.at, text: g.text }, ...items] : items,
       };
     });
@@ -419,10 +423,11 @@ export function createDetail(ctx, onClose, hostName) {
     title: `${KIND_LABEL[r.msg_kind] || r.msg_kind || '요청'} · ${modelShort(r.model)}${r.effort ? ' · ' + r.effort : ''} · #${r.id}`,
     status: r.status >= 400 || r.aborted ? 'failed' : 'done',
     startedAt: r.at_ms - (r.duration_ms || 0), endedAt: r.at_ms, durationMs: r.duration_ms,
-    tokens: r.tokens ? { input: r.tokens.input, output: r.tokens.output, cacheRead: r.tokens.cache_read, cacheWrite: r.tokens.cache_creation } : undefined,
-    costUsd: r.cost, approx: r.cost_usd == null,
+    tokens: r.tokens ? { input: X.count(r.tokens, 'input'), output: X.count(r.tokens, 'output'), cacheRead: r.tokens.cache_read, cacheWrite: r.tokens.cache_creation } : undefined,
+    costUsd: r.costIncomplete && !r.cost ? undefined : r.cost, approx: r.costIncomplete || r.cost_usd == null,
     canOpen: true,
-    notes: [{ label: '계정', value: X.short(r.account) }, { label: '첫 바이트', value: X.ms(r.ttfb_ms) }, r.status >= 400 ? { label: '상태', value: String(r.status) } : null].filter(Boolean),
+    notes: [r.costIncomplete ? { label: '비용', value: r.cost ? X.incompleteCost : `— · ${X.incompleteCost}` } : null,
+      { label: '계정', value: X.short(r.account) }, { label: '첫 바이트', value: X.ms(r.ttfb_ms) }, r.status >= 400 ? { label: '상태', value: String(r.status) } : null].filter(Boolean),
   });
   // Each loaded page is its own <ui-task-runs>: adding a page draws only that page, never the whole list again
   // (one list of 2,000 rows takes ~270 ms to redraw, which stalls the scroll on every page).

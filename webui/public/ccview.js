@@ -114,7 +114,7 @@
     }
   }
 
-  const tip = (e) => [e.ts ? new Date(e.ts).toLocaleString('ko-KR') : '', e.req ? `${X.short(e.req.account)} · ${X.ms(e.req.duration_ms)} · ${X.usd(e.req.cost_usd)}` : ''].filter(Boolean).join(' · ');
+  const tip = (e) => [e.ts ? new Date(e.ts).toLocaleString('ko-KR') : '', e.req ? `${X.short(e.req.account)} · ${X.ms(e.req.duration_ms)} · ${X.requestCost(e.req)}` : ''].filter(Boolean).join(' · ');
 
   /**
    * @param entries chat entries (lib/transcript.mjs messagesToEntries)

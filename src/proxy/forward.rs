@@ -428,8 +428,8 @@ struct ForwardContext {
     /// relay sees belongs to the attempt that actually produced the
     /// response). TTFB/TTFT are measured from THIS baseline — measuring from
     /// `started` would fold body buffering, scheduling, token refreshes, and
-    /// 429 parks into a provider metric (review MUST-FIX 7). `None` only on
-    /// pre-dispatch failures, where no timing is emitted anyway.
+    /// 429 parks into a provider metric. `None` means no attempt was sent,
+    /// including local token estimates. Never clear it between retries.
     dispatched: Option<std::time::Instant>,
     /// The model named in the request body (for the routing log line).
     model: Option<String>,
@@ -757,6 +757,16 @@ impl ForwardContext {
         );
     }
 
+    /// No response body or usage is not proof of a free request. Once any
+    /// dispatch was attempted, even a local retry exit may hide upstream work.
+    fn unmetered_class(&self) -> crate::pricing::PriceClass {
+        if self.dispatched.is_none() {
+            crate::pricing::PriceClass::NON_INFERENCE
+        } else {
+            crate::pricing::PriceClass::STANDARD
+        }
+    }
+
     /// Emit the terminal activity event for this request (no stream timing —
     /// error paths and non-streaming relays, where TTFB/first-delta were never
     /// observed).
@@ -774,7 +784,7 @@ impl ForwardContext {
             tokens,
             Vec::new(),
             None,
-            crate::pricing::PriceClass::STANDARD,
+            self.unmetered_class(),
             None,
             sse::StreamTiming::default(),
         );
@@ -795,7 +805,7 @@ impl ForwardContext {
             state,
             account,
             status,
-            Some(token_counts(&usage)),
+            reported_tokens(&usage),
             usage.sub_usage,
             usage.served_model,
             served_class(usage.unbilled_refusal, usage.us_inference),
@@ -808,9 +818,8 @@ impl ForwardContext {
     /// relay pump observed (perf telemetry v1): TTFB + first streamed output
     /// delta, both as millis offsets from this request's start.
     ///
-    /// `served_model` is the model a FALLBACK served the turn on
-    /// ([`sse::StreamUsage::served_model`]): the top-level usage is that
-    /// model's, so the record names it instead of the requested one.
+    /// `served_model` overrides the resolved request id for accounting
+    /// ([`sse::StreamUsage::served_model`]), never the backend group.
     /// `price_class` is the proxy's mark ([`served_class`]); the dashboard
     /// hub resolves the rest of the class when it records the request.
     /// `served_fast` is the tier the response reported serving the request
@@ -1034,7 +1043,7 @@ impl ForwardContext {
             excerpt: self.excerpt.clone(),
             tenant: self.tenant.clone(),
             sub_usage: Vec::new(),
-            price_class: crate::pricing::PriceClass::STANDARD,
+            price_class: self.unmetered_class(),
         });
         ingress::error(self.endpoint_origin, StatusCode::BAD_REQUEST, &message)
     }
@@ -1679,7 +1688,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
                 excerpt: None,
                 tenant,
                 sub_usage: Vec::new(),
-                price_class: crate::pricing::PriceClass::STANDARD,
+                price_class: crate::pricing::PriceClass::NON_INFERENCE,
             });
             // The Gemini API answers in its own envelope; Messages and
             // Responses keep the Anthropic shape they always had here.
@@ -1716,7 +1725,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
             excerpt: None,
             tenant: tenant.clone(),
             sub_usage: Vec::new(),
-            price_class: crate::pricing::PriceClass::STANDARD,
+            price_class: crate::pricing::PriceClass::NON_INFERENCE,
         });
         ingress::error(endpoint_origin, status, detail)
     };
@@ -2350,7 +2359,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             return ctx.claude_code_gemini_refusal(state, Some(&account));
         }
         let request_path = ctx.path_query.split('?').next().unwrap_or("").to_string();
-        let count_tokens = request_path == "/v1/messages/count_tokens";
+        let count_tokens = super::classify::is_token_count(&request_path);
 
         // 2. Responses compatibility gate (codex/grok), BEFORE the refresh:
         // a request the flavor cannot carry is answered locally, so a doomed
@@ -2363,12 +2372,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // stays the legacy local estimate in step 4), which also answers a
         // body the adapter refuses before any refresh or project lookup.
         let gate = match responses_flavor(served) {
-            Some(flavor)
-                if matches!(
-                    request_path.as_str(),
-                    "/v1/messages" | "/v1/messages/count_tokens"
-                ) =>
-            {
+            Some(flavor) if count_tokens || request_path == "/v1/messages" => {
                 Some(CompatTarget::Responses {
                     flavor,
                     count_tokens,
@@ -2706,7 +2710,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         ctx.served_by = Some(served);
         if messages_only && ctx.native.is_none() {
             let path = request_path.as_str();
-            if path == "/v1/messages/count_tokens" {
+            if count_tokens {
                 // OpenRouter and gemini: the Responses flavors already
                 // answered their count above (pre-refresh), so this arm is
                 // the unchanged legacy estimate for the groups the
@@ -4676,7 +4680,7 @@ async fn relay(
                         pool: Some(lease.lane().pool.0.clone()),
                         status: status.as_u16(),
                         duration: started.elapsed(),
-                        tokens: Some(token_counts(&usage)),
+                        tokens: reported_tokens(&usage),
                         group,
                         // A fallback-served turn is booked under the model
                         // that served it (its top-level usage is that one's).
@@ -4840,11 +4844,16 @@ impl From<gemini::GeminiSseConverter> for TranslateConverter {
 }
 
 impl TranslateConverter {
-    /// See `ResponsesSseConverter::with_safeguards_requested`.
-    fn with_safeguards_requested(self, requested: bool) -> Self {
+    fn for_client(self, endpoint: crate::tui::Endpoint, safeguards: bool) -> Self {
         match self {
-            Self::Responses(c) => Self::Responses(c.with_safeguards_requested(requested)),
-            Self::Gemini(c) => Self::Gemini(c.with_safeguards_requested(requested)),
+            Self::Responses(mut c) => {
+                c.endpoint = endpoint;
+                Self::Responses(c.with_safeguards_requested(safeguards))
+            }
+            Self::Gemini(mut c) => {
+                c.endpoint = endpoint;
+                Self::Gemini(c.with_safeguards_requested(safeguards))
+            }
             Self::GenAi(c) => Self::GenAi(c),
         }
     }
@@ -4960,7 +4969,10 @@ fn translate_converter(
                 .with_reasoning_replay(replay(responses::ResponsesFlavor::Codex)),
         }),
     };
-    converter.with_safeguards_requested(responses::requests_tool_use_review_value(&body))
+    converter.for_client(
+        ctx.endpoint_origin,
+        responses::requests_tool_use_review_value(&body),
+    )
 }
 
 /// `(client model stamp, sessionId)` for the gemini converter answering a
@@ -5127,9 +5139,8 @@ async fn relay_translate(
     }
 
     if client_stream && ctx.auto_classifier.as_ref().is_none_or(|r| !r.is_monitor()) {
-        // Streaming transform relay: upstream Responses events in, Anthropic
-        // SSE out. Usage accounting runs on the EMITTED events (converter
-        // totals), so the dashboard keeps working.
+        // Account from the converter's measurements, never from the public
+        // Messages counters, which may include schema-required placeholders.
         let converter = translate_converter(state, ctx, served);
         let totals = state.totals.clone();
         let logger = state.logger.clone();
@@ -5304,9 +5315,9 @@ async fn relay_translate(
                         pool: Some(lease.lane().pool.0.clone()),
                         status: StatusCode::OK.as_u16(),
                         duration: started.elapsed(),
-                        tokens: Some(token_counts(&usage)),
+                        tokens: reported_tokens(&usage),
                         group,
-                        model,
+                        model: usage.served_model.or(model),
                         effort,
                         fast: Some(usage.served_fast.unwrap_or(fast)),
                         ttfb_ms: timing.first_byte.map(|at| ms_since(dispatched, at)),
@@ -5413,12 +5424,7 @@ async fn relay_translate(
             if let Some(route) = &ctx.auto_classifier {
                 if let Err(detail) = route.finish(&mut message) {
                     trace.write_error(detail, trace_events_seen, trace_duration_ms);
-                    ctx.emit_finished(
-                        state,
-                        Some(&account),
-                        StatusCode::BAD_GATEWAY,
-                        Some(token_counts(&usage)),
-                    );
+                    ctx.emit_finished_usage(state, Some(&account), StatusCode::BAD_GATEWAY, usage);
                     return error_response(StatusCode::BAD_GATEWAY, "api_error", detail);
                 }
             }
@@ -5475,7 +5481,7 @@ async fn relay_translate(
                 state,
                 Some(&account),
                 StatusCode::OK,
-                Some(token_counts(&usage)),
+                reported_tokens(&usage),
                 usage.sub_usage,
                 usage.served_model,
                 served_class(usage.unbilled_refusal, usage.us_inference),
@@ -5491,14 +5497,19 @@ async fn relay_translate(
                 error_message.unwrap_or_else(|| "codex upstream produced no response".into());
             ctx.log(format!("=== ERROR ===\n{message}"));
             trace.write_error(&message, trace_events_seen, trace_duration_ms);
-            // A failed or cut-short turn still burned the tokens its terminal
-            // event reported (the converter folded them; `raw_usage` says
-            // whether there were any) — book them like the streamed leg does.
-            ctx.emit_finished(
+            // A failed or cut-short turn still bills the usage it reported.
+            // on_end can also detect a failure after the final upstream chunk.
+            timing.saw_error_event = true;
+            ctx.emit_finished_timed(
                 state,
                 Some(&account),
                 StatusCode::BAD_GATEWAY,
-                trace_raw_usage.is_some().then(|| token_counts(&usage)),
+                reported_tokens(&usage),
+                usage.sub_usage,
+                usage.served_model,
+                served_class(usage.unbilled_refusal, usage.us_inference),
+                usage.served_fast,
+                timing,
             );
             error_response(StatusCode::BAD_GATEWAY, "api_error", &message)
         }
@@ -5562,14 +5573,8 @@ fn usage_from_json_body(body: &[u8]) -> sse::StreamUsage {
             .into_iter()
             .unzip();
     sse::StreamUsage {
-        input_tokens: usage
-            .get("input_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-        output_tokens: usage
-            .get("output_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
+        input_tokens: usage["input_tokens"].as_u64(),
+        output_tokens: usage["output_tokens"].as_u64(),
         // Cache counters present only when the upstream reported them (req8/9).
         cache_read_input_tokens: usage
             .get("cache_read_input_tokens")
@@ -5592,10 +5597,7 @@ fn usage_from_json_body(body: &[u8]) -> sse::StreamUsage {
             value
                 .pointer("/stop_details/category")
                 .and_then(serde_json::Value::as_str),
-            usage
-                .get("output_tokens")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
+            usage["output_tokens"].as_u64(),
             false,
         ),
         // Claude fast mode and US-only inference, as served.
@@ -5624,14 +5626,23 @@ fn served_class(unbilled_refusal: bool, us_inference: bool) -> crate::pricing::P
 
 /// Map observed stream usage into the activity-event token counts, carrying the
 /// optional cache counters through to the model-usage rows.
+fn reported_tokens(usage: &sse::StreamUsage) -> Option<TokenCounts> {
+    (usage.input_tokens.is_some()
+        || usage.output_tokens.is_some()
+        || usage.cache_read_input_tokens.is_some()
+        || usage.cache_creation_input_tokens.is_some()
+        || usage.web_search_requests.is_some()
+        || usage.unbilled_refusal)
+        .then(|| token_counts(usage))
+}
+
 fn token_counts(usage: &sse::StreamUsage) -> TokenCounts {
     TokenCounts {
-        input: usage.input_tokens,
-        output: usage.output_tokens,
         cache_read: usage.cache_read_input_tokens,
         cache_creation: usage.cache_creation_input_tokens,
         cache_creation_extended: usage.cache_creation_extended,
         web_search_requests: usage.web_search_requests,
+        ..TokenCounts::measured(usage.input_tokens, usage.output_tokens)
     }
 }
 
@@ -5660,7 +5671,7 @@ mod tests {
         for category in [r#""cyber""#, "null"] {
             let usage = usage_from_json_body(body(category, 0).as_bytes());
             assert!(usage.unbilled_refusal, "{category}");
-            assert_eq!(usage.input_tokens, 412);
+            assert_eq!(usage.input_tokens, Some(412));
         }
         for category in crate::proxy::sse::BILLED_REFUSAL_CATEGORIES {
             let usage = usage_from_json_body(body(&format!("\"{category}\""), 0).as_bytes());
@@ -5730,6 +5741,7 @@ mod tests {
         assert_eq!(
             token_counts(&usage),
             TokenCounts {
+                missing: Default::default(),
                 input: 1760,
                 output: 531,
                 cache_read: Some(412),
@@ -5743,6 +5755,7 @@ mod tests {
             vec![crate::tui::SubUsage {
                 model: Some("claude-fable-5-1".into()),
                 tokens: TokenCounts {
+                    missing: Default::default(),
                     input: 823,
                     output: 1612,
                     cache_read: Some(0),
@@ -5781,7 +5794,10 @@ mod tests {
         };
         let unbilled = usage_from_json_body(body("cyber").as_bytes());
         assert_eq!(unbilled.served_model.as_deref(), Some("claude-opus-4-8"));
-        assert_eq!((unbilled.input_tokens, unbilled.output_tokens), (412, 264));
+        assert_eq!(
+            (unbilled.input_tokens, unbilled.output_tokens),
+            (Some(412), Some(264))
+        );
         assert!(unbilled.sub_usage.is_empty(), "{:?}", unbilled.sub_usage);
         let billed = usage_from_json_body(body("bio").as_bytes());
         assert_eq!(billed.served_model.as_deref(), Some("claude-opus-4-8"));
@@ -5790,6 +5806,7 @@ mod tests {
             vec![crate::tui::SubUsage {
                 model: Some("claude-fable-5".into()),
                 tokens: TokenCounts {
+                    missing: Default::default(),
                     input: 535,
                     output: 0,
                     cache_read: None,
@@ -9067,11 +9084,52 @@ mod tests {
         out
     }
 
+    #[test]
+    fn intermediate_messages_never_seed_a_missing_usage_counter() {
+        use crate::tui::Endpoint;
+        use serde_json::json;
+        let state = test_state("http://127.0.0.1:9", vec![oauth_account("a", "at-a")]);
+        for (model, group, endpoint) in [
+            ("grok-4.7", BackendGroup::Grok, Endpoint::OpenAi),
+            ("gpt-6.3-astra", BackendGroup::Codex, Endpoint::Google),
+            ("argon", BackendGroup::Gemini, Endpoint::OpenAi),
+        ] {
+            let mut ctx = ctx_for_group(model, group);
+            ctx.endpoint_origin = endpoint;
+            let mut converter = translate_converter(&state, &ctx, group);
+            let (events, expected) = if group == BackendGroup::Gemini {
+                (
+                    vec![
+                        json!({"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}),
+                    ],
+                    json!({}),
+                )
+            } else {
+                (
+                    vec![
+                        json!({"type":"response.created","response":{"id":"r"}}),
+                        json!({"type":"response.completed","response":{"id":"r","status":"completed","output":[],"usage":{"output_tokens":3}}}),
+                    ],
+                    json!({"output_tokens":3}),
+                )
+            };
+            let wire = String::from_utf8(feed(&mut converter, &events)).unwrap();
+            let frames: Vec<_> = wire.split("\n\n").filter_map(sse::event_json).collect();
+            assert_eq!(frames[0]["message"]["usage"], json!({}), "{model}");
+            let delta = frames
+                .iter()
+                .find(|v| v["type"] == "message_delta")
+                .unwrap();
+            assert_eq!(delta["usage"], expected, "{model}");
+            assert_eq!(converter.into_message_json().unwrap()["usage"], expected);
+        }
+    }
+
     fn wrapped_readout(
         converter: TranslateConverter,
         events: &[serde_json::Value],
     ) -> ConverterReadout {
-        let mut converter = converter.with_safeguards_requested(true);
+        let mut converter = converter.for_client(crate::tui::Endpoint::Anthropic, true);
         let bytes = feed(&mut converter, events);
         let usage = sse::SseTransform::usage(&converter);
         let events_seen = converter.events_seen();

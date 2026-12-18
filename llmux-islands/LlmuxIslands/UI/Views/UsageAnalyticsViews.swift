@@ -485,7 +485,7 @@ struct UsageModelRow: View {
     }
 }
 
-// MARK: - Client row (#68: parsed labels, zero-suppressed columns)
+// MARK: - Client row (parsed labels, optional cost and last seen)
 
 struct UsageClientRow: View {
     let client: LlmuxDashboardClientUsage
@@ -508,10 +508,8 @@ struct UsageClientRow: View {
                 width: 44,
                 color: client.errors > 0 ? TerminalColors.red.opacity(0.8) : nil
             )
-            // #32 out of scope: cost + last-seen are wire-ready zeros today —
-            // absent data is an omitted element, never a `—` column (#68).
-            if let cost = DashFormat.clientCost(client.costUsd) {
-                MetricText(cost)
+            if let cost = DashFormat.clientCost(client.costUsd, priced: client.priced) {
+                MetricText(cost).fixedSize(horizontal: true, vertical: false)
             }
             if let seen = DashFormat.clientLastSeen(client.lastSeenMs, now: now) {
                 MetricText(seen)

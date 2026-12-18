@@ -207,7 +207,7 @@ extension SharedClientStatistics {
         LlmuxDashboardClientUsage(
             client: client, requests: requests, ok: ok, errors: errors,
             tokensIn: tokensIn, tokensOut: tokensOut,
-            costUsd: costUsd, lastSeenMs: lastSeenMs
+            costUsd: costUsd, priced: priced, lastSeenMs: lastSeenMs
         )
     }
 }

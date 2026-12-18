@@ -318,12 +318,14 @@ struct LlmuxDashboardClientUsage: Decodable {
     let errors: UInt64
     let tokensIn: UInt64
     let tokensOut: UInt64
-    /// Additive (issue #62 S1) → `nil` for daemons that predate them.
     let costUsd: Double?
+    /// True includes known free usage; false means only a subtotal is known.
+    /// Older daemons omit this flag and may use zero for unattributed cost.
+    let priced: Bool?
     let lastSeenMs: UInt64?
 
     enum CodingKeys: String, CodingKey {
-        case client, requests, ok, errors
+        case client, requests, ok, errors, priced
         case tokensIn = "tokens_in"
         case tokensOut = "tokens_out"
         case costUsd = "cost_usd"

@@ -24,9 +24,7 @@ final class DashboardAnalyticsTests: XCTestCase {
     }
 
     func testClientZerosAreOmitted() {
-        // S1 ships wire-ready ZEROS for client cost/last-seen (#32 pending):
-        // 0 means "not attributed" — the element is OMITTED (nil, issue #68),
-        // never "$0.00" / a 1970 date / a `—` placeholder column.
+        // Legacy zero placeholders still omit the cost and last-seen elements.
         XCTAssertNil(DashFormat.clientCost(0))
         XCTAssertNil(DashFormat.clientCost(nil))
         XCTAssertEqual(DashFormat.clientCost(0.5), "$0.50")
@@ -35,6 +33,29 @@ final class DashboardAnalyticsTests: XCTestCase {
         XCTAssertNil(DashFormat.clientLastSeen(nil, now: now))
         let fiveMinAgo = UInt64((now.timeIntervalSince1970 - 300) * 1000)
         XCTAssertEqual(DashFormat.clientLastSeen(fiveMinAgo, now: now), "5m")
+    }
+
+    func testClientPriceCompletenessInDashboardAndSharedState() throws {
+        let cases: [(Double, Bool?, String?)] = [
+            (0, true, "$0.00"), (0, false, "—"), (0, nil, nil),
+            (0.5, true, "$0.50"), (0.5, false, "$0.50+?"), (0.5, nil, "$0.50"),
+            (0.00001, true, "<$0.01"), (0.00001, false, "<$0.01+?"),
+            (0.01, false, "$0.01+?"), (8689.71, false, "$8.7k+?"),
+        ]
+        for (amount, priced, expected) in cases {
+            var row: [String: Any] = [
+                "client": "test", "requests": 1, "ok": 1, "errors": 0,
+                "tokens_in": 5, "tokens_out": 2, "cost_usd": amount, "last_seen_ms": 0,
+            ]
+            if let priced { row["priced"] = priced }
+            let data = try JSONSerialization.data(withJSONObject: row)
+            let direct = try JSONDecoder().decode(LlmuxDashboardClientUsage.self, from: data)
+            let shared = try JSONDecoder().decode(SharedClientStatistics.self, from: data)
+            XCTAssertEqual(direct.priced, priced)
+            XCTAssertEqual(shared.priced, priced)
+            XCTAssertEqual(DashFormat.clientCost(direct.costUsd, priced: direct.priced), expected)
+            XCTAssertEqual(DashFormat.clientCost(shared.costUsd, priced: shared.priced), expected)
+        }
     }
 
     // MARK: - Client id labels (#68): raw metadata.user_id JSON → short label

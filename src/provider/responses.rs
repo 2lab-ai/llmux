@@ -10,7 +10,7 @@
 
 use serde_json::{json, Value};
 
-use crate::proxy::sse::{SseTransform, StreamUsage};
+use crate::proxy::sse::{event_data, responses_usage, SseTransform, StreamUsage};
 
 /// Request-side surface, re-exported so `provider::responses` stays the single
 /// façade every caller (proxy, adapters) imports from. The implementation —
@@ -408,14 +408,9 @@ pub(crate) fn unavailable_safeguard_results<'a>(ids: impl IntoIterator<Item = &'
 /// bytes out (`event: <type>\ndata: <json>\n\n`, indexes sequenced).
 #[derive(Debug)]
 pub struct ResponsesSseConverter {
-    /// Real codex model slug (the value requested upstream). Kept for internal
-    /// use; the client-facing stamp prefers `client_model` when set.
+    /// Fallback response stamp. A client override is display-only; it must
+    /// never reach the served model used for accounting.
     model: String,
-    /// Optional override for the model NAME stamped into the client-facing
-    /// Anthropic `message_start` / aggregate. When `Some`, Claude Code sees
-    /// this instead of `model` (so its hardcoded context-window lookup picks a
-    /// 1M denominator); routing/dashboard/trace still use `model`. `None`
-    /// (default) → stamp the real `model`.
     client_model: Option<String>,
     /// Short provider tag stamped into synthesized message ids
     /// (`msg_{tag}_…`) and diagnostic logs. `"codex"` is the historical
@@ -433,16 +428,8 @@ pub struct ResponsesSseConverter {
     /// happens to be last.
     open_pos: Option<usize>,
     saw_tool_use: bool,
-    /// `usage.input_tokens` is the FRESH (non-cached, non-written) prompt
-    /// count, matching Anthropic's convention; the cached subset lives in
-    /// `cached_input_tokens` and the written one in
-    /// `usage.cache_creation_input_tokens`. OpenAI Responses reports the
-    /// cache-INCLUSIVE total, so `record_usage()` subtracts both parts —
-    /// otherwise the dashboard counts cached tokens that the Claude side never
-    /// counts (≈90× inflation) and the client's context bar fills on cache
-    /// reads.
+    pub(crate) endpoint: crate::tui::Endpoint,
     usage: StreamUsage,
-    cached_input_tokens: u64,
     blocks: Vec<AggBlock>,
     stop_reason: Option<String>,
     error: Option<String>,
@@ -491,8 +478,8 @@ impl ResponsesSseConverter {
             next_index: 0,
             open_pos: None,
             saw_tool_use: false,
+            endpoint: crate::tui::Endpoint::Anthropic,
             usage: StreamUsage::default(),
-            cached_input_tokens: 0,
             blocks: Vec::new(),
             stop_reason: None,
             error: None,
@@ -570,11 +557,24 @@ impl ResponsesSseConverter {
         self.flush_pending(out);
     }
 
-    /// The model NAME to stamp into client-facing responses: the override when
-    /// set, else the real model. Only the two response stamps use this; every
-    /// internal path (routing, dashboard, trace, scheduler) reads `model`.
     fn client_facing_model(&self) -> &str {
         self.client_model.as_deref().unwrap_or(&self.model)
+    }
+
+    /// Only exact, priced xAI ids can change the accounting key. In particular
+    /// a group fallback price does not establish that a model is known. A
+    /// recognized terminal id supersedes the one from `response.created`.
+    fn observe_grok_model(&mut self, response: &Value) {
+        let Some(model) = response["model"].as_str() else {
+            return;
+        };
+        let model = model.trim().to_ascii_lowercase();
+        if matches!(
+            model.as_str(),
+            "grok-4.5" | "grok-4.6" | "grok-4.7" | "grok-4.7-build" | "grok-4.7-build-fast"
+        ) {
+            self.usage.served_model = Some(model);
+        }
     }
 
     fn emit(out: &mut Vec<u8>, event_type: &str, data: &Value) {
@@ -606,7 +606,7 @@ impl ResponsesSseConverter {
                     "content": [],
                     "stop_reason": null,
                     "stop_sequence": null,
-                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                    "usage": StreamUsage::default().message_usage(self.endpoint),
                 },
             }),
         );
@@ -865,10 +865,10 @@ impl ResponsesSseConverter {
     }
 
     fn fail(&mut self, out: &mut Vec<u8>, message: &str) {
-        if self.finished {
+        if self.finished || self.error.is_some() {
             return;
         }
-        self.finished = true;
+        // Stop delivery now, but the upstream may still report billable usage.
         self.error = Some(message.to_string());
         Self::emit(
             out,
@@ -890,76 +890,17 @@ impl ResponsesSseConverter {
         if self.finished {
             return;
         }
-        let Some(usage) = response.and_then(|r| r.get("usage")) else {
-            return;
-        };
-        // Keep the verbatim upstream usage for the codex trace before we
-        // reduce it (the trace wants reasoning + total splits too).
-        self.raw_usage = Some(usage.clone());
-        // OpenAI `input_tokens` is the cache-INCLUSIVE total; the cached
-        // read subset is `input_tokens_details.cached_tokens` and the cache
-        // WRITE subset `input_tokens_details.cache_write_tokens` (disjoint
-        // parts of `input_tokens`: developers.openai.com/api/docs/guides/
-        // prompt-caching, read 2026-11-11). Record fresh = total − cached −
-        // written so codex is comparable to the Anthropic side (which counts
-        // uncached, unwritten input only), preserving the invariant
-        // `total_input == fresh input + cache_read + cache_creation`.
-        let total_input = usage
-            .get("input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let details = usage.get("input_tokens_details");
-        // `cached` is `Some` only when the upstream reported the field, so
-        // the dashboard renders unavailable (not 0) when it is absent.
-        // Clamp to the total: a cache read can never exceed the tokens
-        // actually received (guards a malformed `cached > input` payload) —
-        // and a payload that actually violates the invariant is worth
-        // operator eyes, so the clamp warns with the raw values instead of
-        // silently rewriting them.
-        let cached = details
-            .and_then(|d| d.get("cached_tokens"))
-            .and_then(Value::as_u64)
-            .map(|c| {
-                if c > total_input {
-                    tracing::warn!(
-                        cached_tokens = c,
-                        input_tokens = total_input,
-                        provider = self.tag,
-                        "malformed upstream usage (cached_tokens > input_tokens); clamping"
-                    );
-                }
-                c.min(total_input)
-            });
-        // Cache writes are priced at the model's cache-write rate, so they
-        // are cache creation and never fresh input as well.
-        let cache_write = details
-            .and_then(|d| d.get("cache_write_tokens"))
-            .and_then(Value::as_u64);
-        self.cached_input_tokens = cached.unwrap_or(0);
-        self.usage = StreamUsage {
-            input_tokens: total_input
-                .saturating_sub(self.cached_input_tokens)
-                .saturating_sub(cache_write.unwrap_or(0)),
-            output_tokens: usage
-                .get("output_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            cache_read_input_tokens: cached,
-            cache_creation_input_tokens: cache_write,
-            // GPT-5.6+ 12h writes (`cache_write_tokens_details.ttl_12h_tokens`),
-            // the extended-TTL subset priced at its own rate.
-            cache_creation_extended: crate::proxy::sse::extended_cache_writes(usage, cache_write),
-            web_search_requests: None,
-            sub_usage: Vec::new(),
-            served_model: None,
-            unbilled_refusal: false,
-            // Never the response's `service_tier`: the codex backend answers
-            // "default" even to a priority request, so the requested tier
-            // stands (see `the_translate_path_ignores_the_codex_service_tier`).
-            served_fast: None,
-            us_inference: false,
-            sub_speeds: Vec::new(),
-        };
+        let Some(response) = response else { return };
+        if self.tag == "grok" {
+            self.observe_grok_model(response);
+        }
+        if let Some(usage) = response.get("usage").filter(|u| u.is_object()) {
+            self.raw_usage = Some(usage.clone());
+            self.usage = StreamUsage {
+                served_model: self.usage.served_model.take(),
+                ..responses_usage(usage, self.tag)
+            };
+        }
     }
 
     /// Terminal Anthropic tail (`message_delta` + `message_stop`) for one
@@ -1019,13 +960,7 @@ impl ResponsesSseConverter {
             &json!({
                 "type": "message_delta",
                 "delta": delta,
-                "usage": {
-                    "input_tokens": self.usage.input_tokens,
-                    "cache_read_input_tokens": self.cached_input_tokens,
-                    "cache_creation_input_tokens":
-                        self.usage.cache_creation_input_tokens.unwrap_or(0),
-                    "output_tokens": self.usage.output_tokens,
-                },
+                "usage": self.usage.message_usage(self.endpoint),
             }),
         );
         Self::emit(out, "message_stop", &json!({"type": "message_stop"}));
@@ -1171,13 +1106,7 @@ impl ResponsesSseConverter {
             "content": content,
             "stop_reason": self.stop_reason.as_deref().unwrap_or("end_turn"),
             "stop_sequence": null,
-            "usage": {
-                "input_tokens": self.usage.input_tokens,
-                "cache_read_input_tokens": self.cached_input_tokens,
-                "cache_creation_input_tokens":
-                    self.usage.cache_creation_input_tokens.unwrap_or(0),
-                "output_tokens": self.usage.output_tokens,
-            },
+            "usage": self.usage.message_usage(self.endpoint),
         });
         if let Some(results) = safeguard_results {
             message["safeguard_results"] = results;
@@ -1203,24 +1132,6 @@ impl ResponsesSseConverter {
     pub fn events_seen(&self) -> u64 {
         self.events_seen
     }
-
-    /// Concatenated `data:` payload of one SSE event (Responses events are
-    /// single-line JSON in practice; multi-line data is joined per the SSE
-    /// spec).
-    fn event_data(event: &str) -> Option<String> {
-        let lines: Vec<&str> = event
-            .lines()
-            .filter_map(|line| {
-                line.strip_prefix("data: ")
-                    .or_else(|| line.strip_prefix("data:"))
-            })
-            .collect();
-        if lines.is_empty() {
-            None
-        } else {
-            Some(lines.join("\n"))
-        }
-    }
 }
 
 impl SseTransform for ResponsesSseConverter {
@@ -1229,12 +1140,18 @@ impl SseTransform for ResponsesSseConverter {
         if self.finished {
             return out;
         }
-        let Some(data) = Self::event_data(event) else {
+        let Some(data) = event_data(event) else {
             return out; // comment/keepalive lines
         };
-        if data.trim() == "[DONE]" {
+        if matches!(data.trim(), "" | "[DONE]") {
             return out;
         }
+        let event_name = || {
+            event
+                .lines()
+                .rev()
+                .find_map(|line| line.strip_prefix("event:").map(str::trim))
+        };
         let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
             tracing::debug!(provider = self.tag, "unparseable upstream SSE data dropped");
             return out;
@@ -1245,19 +1162,29 @@ impl SseTransform for ResponsesSseConverter {
         let event_type = value
             .get("type")
             .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| {
-                event
-                    .lines()
-                    .find_map(|l| {
-                        l.strip_prefix("event: ")
-                            .or_else(|| l.strip_prefix("event:"))
-                    })
-                    .map(|s| s.trim().to_string())
-            })
+            .or_else(event_name)
             .unwrap_or_default();
+        let event_type = match event_type {
+            "response.completed" | "response.incomplete"
+                if crate::proxy::sse::response_failed(&value["response"]) =>
+            {
+                "response.failed"
+            }
+            kind => kind,
+        };
 
-        match event_type.as_str() {
+        let terminal = matches!(
+            event_type,
+            "response.completed" | "response.incomplete" | "response.failed"
+        );
+        if terminal {
+            self.record_usage(value.get("response"));
+        }
+        if self.error.is_some() {
+            self.finished = terminal;
+            return out;
+        }
+        match event_type {
             "response.created" => {
                 if let Some(id) = value
                     .get("response")
@@ -1266,19 +1193,16 @@ impl SseTransform for ResponsesSseConverter {
                 {
                     self.message_id = id.to_string();
                 }
-                // Adopt the upstream-reported model as the real model: with
-                // per-request model pass-through the request may name a
-                // different slug than the configured pin, and the upstream
-                // response is the single source of truth. `client_model`
-                // (when set) still wins for the client-facing stamp.
-                if let Some(m) = value
-                    .get("response")
-                    .and_then(|r| r.get("model"))
-                    .and_then(Value::as_str)
+                if self.tag == "grok" {
+                    self.observe_grok_model(&value["response"]);
+                }
+                // Both client formats use the creation stamp verbatim, even
+                // when a different model is ultimately booked for this turn.
+                if let Some(m) = value["response"]["model"]
+                    .as_str()
+                    .filter(|m| !m.is_empty())
                 {
-                    if !m.is_empty() {
-                        self.model = m.to_string();
-                    }
+                    self.model = m.to_string();
                 }
                 self.ensure_started(&mut out);
             }
@@ -1445,7 +1369,6 @@ impl SseTransform for ResponsesSseConverter {
             }
             "response.completed" => {
                 let response = value.get("response");
-                self.record_usage(response);
                 // A `response.completed` envelope carrying `status:
                 // "incomplete"` contradicts itself; the status is the truth
                 // about what happened to the turn, so it wins.
@@ -1459,12 +1382,8 @@ impl SseTransform for ResponsesSseConverter {
                     self.complete(&mut out, None);
                 }
             }
-            "response.incomplete" => {
-                self.record_usage(value.get("response"));
-                self.incomplete(&mut out, value.get("response"));
-            }
+            "response.incomplete" => self.incomplete(&mut out, value.get("response")),
             "response.failed" => {
-                self.record_usage(value.get("response"));
                 // `error` may be the OpenAI object shape ({message}) or the
                 // xAI string shape (external review N4; same class as the
                 // HTTP-error condense fix — never flatten a string error to
@@ -1489,6 +1408,7 @@ impl SseTransform for ResponsesSseConverter {
             // bookkeeping events carry nothing the Anthropic stream needs.
             _ => {}
         }
+        self.finished = terminal;
         out
     }
 
@@ -1657,6 +1577,30 @@ mod tests {
         )
     }
 
+    #[test]
+    fn grok_created_stamp_is_independent_of_the_metered_model() {
+        let build = "grok-4.7-build";
+        let fast = "grok-4.7-build-fast";
+        for (created, terminal, metered) in [
+            ("grok-4.7-builder", None, None),
+            (build, Some(fast), Some(fast)),
+            ("Grok-4.7-Build", None, Some(build)),
+        ] {
+            let mut converter =
+                ResponsesSseConverter::with_model("grok-4.7".into()).with_tag("grok");
+            let start = converter.on_event(&event(
+                &json!({"type":"response.created", "response":{"model":created}}),
+            ));
+            let start =
+                crate::proxy::sse::event_json(std::str::from_utf8(&start).unwrap()).unwrap();
+            converter.on_event(&event(&json!({"type":"response.completed", "response":{
+                "model":terminal, "usage":{"input_tokens":1,"output_tokens":2}}})));
+            assert_eq!(converter.usage().served_model.as_deref(), metered);
+            assert_eq!(start["message"]["model"], created);
+            assert_eq!(converter.into_message_json().unwrap()["model"], created);
+        }
+    }
+
     /// Feed a scripted upstream sequence through a fresh converter and split
     /// the emitted bytes back into `(event_type, data)` pairs.
     fn run(events: &[Value]) -> (ResponsesSseConverter, Vec<(String, Value)>) {
@@ -1817,6 +1761,54 @@ mod tests {
     }
 
     #[test]
+    fn translated_failure_keeps_only_the_first_terminal_measurement() {
+        let mut c = ResponsesSseConverter::new();
+        let failed = c.on_event(&event(&json!({"type":"error","message":"failed"})));
+        assert_eq!(c.error_message(), Some("failed"));
+        assert!(!failed.is_empty());
+        // SSE uses the last event field when the JSON has no type.
+        let terminal = "event: ping\nevent:response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":23}}}";
+        assert!(c.on_event(terminal).is_empty());
+        assert!(c
+            .on_event(&event(&incomplete_event(Some("max_output_tokens"))))
+            .is_empty());
+        assert_eq!(c.usage().input_tokens, Some(23));
+        assert_eq!(c.usage().output_tokens, None);
+        assert!(c.into_message_json().is_none());
+    }
+
+    #[test]
+    fn wire_accounting_sparse_cache_usage_survives_messages_translation() {
+        for (raw, expected) in [
+            (
+                json!({"input_tokens":null,"output_tokens":10,"input_tokens_details":{
+                    "cached_tokens":null,"cache_write_tokens":7000,
+                    "cache_write_tokens_details":{"ttl_12h_tokens":9000}
+                }}),
+                json!({"cache_creation_input_tokens":7000,"output_tokens":10}),
+            ),
+            (
+                json!({"input_tokens_details":{"cached_tokens":90,"cache_write_tokens":0}}),
+                json!({"cache_read_input_tokens":90,"cache_creation_input_tokens":0}),
+            ),
+        ] {
+            let (converter, events) = run(&[
+                json!({"type":"response.created","response":{"id":"r"}}),
+                json!({"type":"response.completed","response":{"id":"r","status":"completed","output":[],"usage":raw}}),
+            ]);
+            assert_eq!(converter.raw_usage(), Some(&raw));
+            let observed = converter.usage();
+            assert_eq!(observed.input_tokens, None);
+            assert_eq!(observed.output_tokens, raw["output_tokens"].as_u64());
+            let mut wire = expected;
+            wire["input_tokens"] = json!(0);
+            wire["output_tokens"] = json!(observed.output_tokens.unwrap_or(0));
+            assert_eq!(find(&events, "message_delta")["usage"], wire);
+            assert_eq!(converter.into_message_json().unwrap()["usage"], wire);
+        }
+    }
+
+    #[test]
     fn incomplete_retains_upstream_usage() {
         let (converter, events) = run(&[
             json!({"type": "response.created", "response": {"id": "resp_cap"}}),
@@ -1833,8 +1825,8 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
-                input_tokens: 56,
-                output_tokens: 302,
+                input_tokens: Some(56),
+                output_tokens: Some(302),
                 cache_read_input_tokens: Some(64),
                 cache_creation_input_tokens: None,
                 cache_creation_extended: None,
@@ -1862,8 +1854,8 @@ mod tests {
         // Same for a `response.completed` that fails our own tool-argument
         // check. The native passthrough already books these (sse.rs).
         let fixture = StreamUsage {
-            input_tokens: 56,
-            output_tokens: 302,
+            input_tokens: Some(56),
+            output_tokens: Some(302),
             cache_read_input_tokens: Some(64),
             cache_creation_input_tokens: None,
             cache_creation_extended: None,

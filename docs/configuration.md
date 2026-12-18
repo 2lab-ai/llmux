@@ -266,6 +266,8 @@ The GCP project is stored per account, not here (see [Gemini accounts](#gemini-a
 reference rates ([models.md](models.md#current-claude-reference-prices)) per
 model. Keys are model ids, matched case-insensitively after the display suffix
 (`[1m]`) is stripped; an entry replaces the whole built-in row for that model.
+The standard Grok serving id `grok-4.7-build` takes its own override first, then
+`grok-4.7`'s. `grok-4.7-build-fast` is a separate tier and never inherits it.
 Rates are USD per million tokens:
 
 ```json
@@ -299,9 +301,13 @@ classifies as long, and never on a model with no built-in boundary. A
 the config loads. Built-in dated rate changes (Gemini 4 Argon and Carbon
 and `gpt-5.6-sol` from 2026-12-01, Gemini 3.8 Flash from 2027-01-01, Gemini 4
 cache writes from 2027-01-12) do not apply to an entry: it
-prices every day at its own rates. Each request's class is recorded with it,
-so changing an entry reprices history consistently: aggregates still equal
-the sum of their requests.
+prices every day at its own rates. Changing an entry reprices aggregate reports
+from the recorded token counts and price classes. Individual activity rows with
+a saved quote keep the amount and completeness recorded at request time. After
+an override change their sum can differ from the repriced aggregates.
+A zero-rate override supplies a known rate, not missing token counts. The
+client and tenant reports and filtered `keys` view keep `priced: false` if
+an inference lacks input or output, even when the known subtotal is zero.
 
 ```json
 "pricing": {
@@ -367,11 +373,12 @@ same contract: SQLite stays the live store, and once a day every finished
 local day is exported to `usage-archive/usage-YYYY-MM-DD[.N].jsonl.zst` with a
 `.manifest.json` beside it (verified before it is published; a day that
 changes later gets the next generation; nothing is deleted). The database runs
-in WAL mode so the export (one short indexed read per day, skipped when the
-day's fingerprint — export format version plus `count:sum:max` — is
-unchanged; a day an older binary exported in its own line format is exported
-again) never blocks metering writes;
-an export only runs once the file is in WAL mode, and one exporter at a time
+in WAL mode, so an export reads a short snapshot per day without blocking
+metering writes. The exporter skips a day when its format, row count,
+timestamp sum and maximum, and coverage revision all match. Correcting old
+usage metadata advances that day's revision even if no requests were added.
+The next export keeps the original archive and writes a new generation.
+Only one exporter at a time
 holds `usage-archive/.lock`. It runs in its own loop (first run a minute after
 startup, then every 10 minutes, once per local day), so a long raw-io seal
 backlog never delays it and it runs even with raw-io capture off. Decode with

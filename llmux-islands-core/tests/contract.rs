@@ -35,6 +35,39 @@ fn ui_state_serialization_validates_against_the_checked_in_schema() {
 }
 
 #[test]
+fn client_prices_preserve_complete_partial_and_legacy_rows_in_the_ui_contract() {
+    let schema: Value = serde_json::from_str(include_str!("../contract/ui-contract.schema.json"))
+        .expect("schema JSON");
+    let mut dashboard: Value =
+        serde_json::from_str(include_str!("../fixtures/dashboard-current.json")).expect("fixture");
+    let row = |client: &str, cost: f64| {
+        serde_json::json!({
+            "client": client, "requests": 1, "ok": 1, "errors": 0,
+            "tokens_in": 2, "tokens_out": 1, "cost_usd": cost
+        })
+    };
+    dashboard["client_usage"] =
+        serde_json::json!([row("free", 0.0), row("partial", 0.001), row("legacy", 0.5)]);
+    dashboard["client_usage"][0]["priced"] = true.into();
+    dashboard["client_usage"][1]["priced"] = false.into();
+    let doc: DashboardDoc = serde_json::from_value(dashboard).expect("client prices");
+    let mut state = serde_json::to_value(derive_ui_state(&doc, &DeriveOptions::default(), 0))
+        .expect("UiState JSON");
+    let clients = &state["statistics"]["clients"];
+    assert_eq!(clients[0]["priced"], Value::Bool(true));
+    assert_eq!(clients[0]["cost_usd"], 0.0);
+    assert_eq!(clients[1]["priced"], Value::Bool(false));
+    assert_eq!(clients[1]["cost_usd"], 0.001);
+    assert_eq!(clients[2]["cost_usd"], 0.5);
+    assert!(clients[2].get("priced").is_none());
+    let errors = schema_errors(&schema, &state);
+    assert!(errors.is_empty(), "schema errors:\n{}", errors.join("\n"));
+
+    state["statistics"]["clients"][1]["priced"] = "false".into();
+    assert!(!schema_errors(&schema, &state).is_empty());
+}
+
+#[test]
 fn initial_ui_state_validates_before_the_first_dashboard_response() {
     let schema: Value = serde_json::from_str(include_str!("../contract/ui-contract.schema.json"))
         .expect("schema JSON");

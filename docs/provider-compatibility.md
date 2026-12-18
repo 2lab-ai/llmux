@@ -290,7 +290,65 @@ instead of claiming budget equivalence.
 
 llmux maps `incomplete_details.reason: "max_output_tokens"` to Anthropic `stop_reason:
 "max_tokens"`, keeping the partial text and the true upstream usage — the reported
-`output_tokens` is never reduced to the number you asked for (`src/provider/responses.rs:725-743`).
+`output_tokens` is never reduced to the number you asked for (`incomplete_retains_upstream_usage`).
+
+**Responses accounting (2026-12-15, local tests).** Native Codex and translated Codex/Grok
+count the first terminal event's usage once, even on failure or incomplete output. Prompt tokens
+split into cache reads, writes up to the remaining prompt, and fresh input. Extended writes are
+part of writes; reasoning is already in output. Grok uses a recognized terminal `response.model`,
+then the one from `response.created`, otherwise the resolved request model. `grok-4.7-build` uses
+standard 4.7 rates; `grok-4.7-build-fast` is a distinct model, not a service-tier flag. Neither
+`client_model` nor subscription ticks determine API-equivalent cost. Tests:
+`wire_accounting_conserves_prompt_on_both_responses_paths` and
+`wire_accounting_grok_books_the_reported_model_not_the_stamp`.
+
+For translated Grok, the Messages model label comes from `response.created` unless
+`grok.client_model` overrides it. A later model change affects accounting, not the streamed
+or JSON label. An unfamiliar label is not a pricing key (2026-12-16, local test
+`grok_created_stamp_is_independent_of_the_metered_model`).
+
+For native Codex, the first terminal determines the JSON result and recorded stream outcome.
+A missing, non-object or empty success envelope, a nested failure or a non-null response
+error means HTTP 502 for JSON and a failed activity entry. A completion needs a nonempty
+response ID or, when the ID is absent, `status: completed` with an output array. With a
+valid ID, `response.completed` can also carry `status: incomplete`: JSON preserves the
+partial output, reason and usage, and activity treats the turn as incomplete just as for
+`response.incomplete` (`native_partial_output_survives_a_completion_envelope`). Other
+nonterminal statuses are invalid. When present, `output` must be an array.
+Reported usage is still priced, even if the envelope fails validation. No later terminal
+can supply missing usage or rewrite the result. Native streaming clients
+still receive the original bytes, including repeats
+(2026-12-16, local test `native_first_terminal_controls_json_stream_and_activity`).
+
+For Messages translated to Codex or Grok, a nested failed status or error also wins over
+a completion or token-cap event. JSON returns 502 and the stream ends in an error, not a
+successful turn. Activity records the failure and keeps its reported usage.
+
+A missing or null Responses `input_tokens` leaves fresh input unknown. Native Codex and
+translated Codex/Grok still count numeric `cached_tokens` and `cache_write_tokens`, even
+if neither input nor output is reported. Only a numeric prompt total bounds the cache
+counts; 12-hour writes always require and cannot exceed the reported write count.
+On the public Messages API, translated starts use zero input and output until the final
+update. Aggregate JSON and the final stream delta supply zero for an unavailable input
+or output count so strict clients can decode them. A wire zero alone does not prove
+the request was free. Missing cache counters stay absent. Internal Messages frames for
+Responses or Gemini clients do not add these placeholders.
+Activity marks each missing side under `tokens.missing` and keeps the
+known subtotal with `priced: false`. Without any numeric input, output, read or write
+count, `tokens` stays absent or null. Explicit input and output zeros at known rates
+remain a complete zero (2026-12-16, local tests
+`wire_accounting_one_sided_responses_preserve_only_the_known_charge` and
+`wire_accounting_sparse_cache_usage_survives_messages_translation`).
+Messages streams combine prompt counts with cumulative completion updates. A serving
+fallback replaces the previous attempt’s counts. Local token estimates and refusals cost
+zero even after account selection if no inference was attempted. Native Claude
+[`POST /v1/messages/count_tokens`](https://platform.claude.com/docs/en/build-with-claude/token-counting#pricing-and-rate-limits)
+is free too: the returned input count is an estimate, not billed usage. An empty upstream
+error on a generation request is not proof of a free request. Saved quotes are not rewritten (`wire_accounting_*`).
+Gemini uses the last `usageMetadata` with numeric prompt, candidate or thought counts;
+an empty object does not erase an earlier measurement. Without a numeric snapshot,
+public Messages placeholders do not create an activity measurement. A numeric all-zero
+snapshot stays a measured zero (`gemini_public_messages_usage_is_decodable_without_a_measurement`).
 
 ## Gemini: no cap sent, thought signatures replayed
 

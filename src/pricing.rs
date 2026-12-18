@@ -294,6 +294,10 @@ pub struct PriceClass {
     /// other fact is cleared on such a request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unbilled: bool,
+    /// Local answer or free token-count endpoint. Neither an inference nor
+    /// an Anthropic refusal: there is no measured prompt or rate to require.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub non_inference: bool,
 }
 
 impl PriceClass {
@@ -304,16 +308,89 @@ impl PriceClass {
         us_inference: false,
         rates_from: None,
         unbilled: false,
+        non_inference: false,
     };
 
     /// The class of an unbilled refusal (#283).
     pub const UNBILLED: Self = Self {
-        long_context: false,
-        fast: false,
-        us_inference: false,
-        rates_from: None,
         unbilled: true,
+        ..Self::STANDARD
     };
+
+    pub const NON_INFERENCE: Self = Self {
+        non_inference: true,
+        ..Self::STANDARD
+    };
+
+    /// Recover pre-marker token counts and unrouted rejections consistently in
+    /// the live fold, activity replay and the SQLite importer. A provider error
+    /// or a missing usage block alone is not evidence of free work.
+    pub(crate) fn for_operation(
+        self,
+        method: &str,
+        path: &str,
+        tokens: Option<&TokenCounts>,
+        outcome: (u16, Option<&str>),
+        group: Option<&str>,
+        sub_usage: &[crate::tui::SubUsage],
+    ) -> Self {
+        let rejected = group.is_none()
+            && matches!(outcome, (400..=599, None))
+            && tokens.is_none()
+            && sub_usage.is_empty();
+        let count = method == "POST"
+            && crate::proxy::classify::is_token_count(path)
+            && tokens.is_none_or(TokenCounts::is_zero);
+        if count || rejected {
+            Self {
+                non_inference: true,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
+    /// Older writers defaulted each absent counter independently. A cache
+    /// hit, a search or a positive opposite counter cannot confirm a zero.
+    pub(crate) fn restore_legacy_zeros(
+        self,
+        tokens: &mut Option<TokenCounts>,
+        sub_usage: &mut [crate::tui::SubUsage],
+    ) {
+        // The first coverage-aware writer marked missing sides on every
+        // component, but did not yet tag every measured zero.
+        if tokens
+            .iter()
+            .chain(sub_usage.iter().map(|s| &s.tokens))
+            .any(|t| !t.missing.is_empty())
+        {
+            return;
+        }
+        let restore = |class: Self, t: &mut TokenCounts| {
+            if class.requires_counts() {
+                t.missing = crate::tui::MissingCounts::zero_sides(t.input, t.output);
+            }
+        };
+        if let Some(t) = tokens {
+            restore(self, t);
+        }
+        for sub in sub_usage {
+            restore(sub.price_class, &mut sub.tokens);
+        }
+    }
+
+    pub(crate) fn requires_counts(self) -> bool {
+        !self.non_inference && !self.unbilled
+    }
+
+    /// Missing counters affect only potentially billable work.
+    pub(crate) fn missing_counts(self, tokens: Option<&TokenCounts>) -> crate::tui::MissingCounts {
+        if !self.requires_counts() {
+            return Default::default();
+        }
+        tokens.map_or(crate::tui::MissingCounts::BOTH, |t| t.missing)
+    }
 
     /// Whether this is the standard class.
     pub fn is_standard(&self) -> bool {
@@ -322,9 +399,8 @@ impl PriceClass {
 
     /// Resolve the class of one request (or sub-usage) of `(group, model)`
     /// from its own facts: `tokens` (its prompt), `fast`, the UTC `day` it
-    /// was recorded on, and `self` — the class the proxy marked, of which
-    /// only [`Self::unbilled`] is read, and only on the claude group (the
-    /// only provider with that rule). Uses built-in data only, never a config
+    /// was recorded on, and the non-inference, refusal and geography marks.
+    /// Only Claude honors the latter two. Uses built-in data only, never a config
     /// override, so every path that records a request classifies it the
     /// same way: the boundary and the dated changes of the model's built-in
     /// row (exact id, prefix, then group fallback).
@@ -336,6 +412,9 @@ impl PriceClass {
         fast: bool,
         day: RateDay,
     ) -> Self {
+        if self.non_inference {
+            return Self::NON_INFERENCE;
+        }
         let claude = group.eq_ignore_ascii_case("claude");
         if self.unbilled && claude {
             return Self::UNBILLED;
@@ -358,13 +437,16 @@ impl PriceClass {
             fast,
             us_inference,
             rates_from: change.map(|c| c.from),
-            unbilled: false,
+            ..Self::STANDARD
         }
     }
 
     /// A short human label (`long context` / `fast` / `rates from
     /// 2026-12-01` / `unbilled refusal`), empty for the standard class.
     pub fn label(&self) -> String {
+        if self.non_inference {
+            return "no inference".to_string();
+        }
         if self.unbilled {
             return "unbilled refusal".to_string();
         }
@@ -385,15 +467,44 @@ impl PriceClass {
     }
 }
 
+/// Recover the operation and any legacy measurement gaps, never the rate tier.
+pub(crate) fn classify_operation(event: &mut crate::tui::ActivityEvent, explicit_zeros: bool) {
+    if let crate::tui::ActivityEvent::RequestFinished {
+        method,
+        path,
+        status,
+        account,
+        tokens,
+        group,
+        sub_usage,
+        price_class,
+        ..
+    } = event
+    {
+        *price_class = price_class.for_operation(
+            method,
+            path,
+            tokens.as_ref(),
+            (*status, account.as_deref()),
+            group.as_deref(),
+            sub_usage,
+        );
+        if !explicit_zeros {
+            price_class.restore_legacy_zeros(tokens, sub_usage);
+        }
+    }
+}
+
 /// Resolve the price class of a finished request and of each of its
 /// sub-usages, once, at the instant `at` the dashboard hub records it —
 /// before the request is persisted, metered and folded, so all three carry
-/// the same classes. The request keeps the proxy's unbilled and US-only
+/// the same classes. The request keeps the non-inference, unbilled and US-only
 /// marks ([`PriceClass::resolve`]); a sub-usage is classified on its own
 /// model (`None` → the request's) and prompt, its own speed (the proxy's
 /// mark on it) and the request's day and geography, never as an unbilled
 /// refusal. Every other event is left alone.
 pub fn classify_finished(event: &mut crate::tui::ActivityEvent, at: std::time::SystemTime) {
+    classify_operation(event, true);
     let crate::tui::ActivityEvent::RequestFinished {
         tokens,
         group,
@@ -1301,12 +1412,21 @@ pub fn price_for(
 
     // 1. Config override wins. Match case-insensitively on the normalized slug.
     if !overrides.is_empty() {
-        if let Some(p) = overrides.get(&norm) {
+        let lookup = |id: &str| {
+            overrides.get(id).or_else(|| {
+                overrides
+                    .iter()
+                    .find_map(|(k, v)| normalize_model(k).eq_ignore_ascii_case(id).then_some(v))
+            })
+        };
+        if let Some(p) = lookup(&norm) {
             return Some(*p);
         }
-        for (k, v) in overrides {
-            if normalize_model(k).eq_ignore_ascii_case(&norm) {
-                return Some(*v);
+        // Grok Build reports the standard model under a second name. Fast
+        // is a different product and must not inherit the standard override.
+        if norm_lower == "grok-4.7-build" {
+            if let Some(p) = lookup("grok-4.7") {
+                return Some(*p);
             }
         }
     }
@@ -1359,19 +1479,61 @@ pub fn request_cost_usd(
     sub_usage: &[crate::tui::SubUsage],
     overrides: &HashMap<String, ModelPrice>,
 ) -> f64 {
-    sub_usage.iter().fold(
-        class_cost(group, model, class, tokens, overrides).unwrap_or(0.0),
-        |sum, sub| {
-            sum + class_cost(
+    request_price(
+        group,
+        Some(model),
+        class,
+        Some(tokens),
+        sub_usage,
+        overrides,
+    )
+    .usd
+}
+
+/// Preserve a known subtotal for aggregation, but do not present that subtotal
+/// as the total price if any measurement or rate is missing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RequestPrice {
+    pub usd: f64,
+    pub priced: bool,
+}
+
+pub(crate) fn request_price(
+    group: &str,
+    model: Option<&str>,
+    class: PriceClass,
+    tokens: Option<&TokenCounts>,
+    sub_usage: &[crate::tui::SubUsage],
+    overrides: &HashMap<String, ModelPrice>,
+) -> RequestPrice {
+    let base = if class.non_inference {
+        Some(0.0)
+    } else {
+        model.and_then(|m| {
+            class_cost(
                 group,
-                sub.model.as_deref().unwrap_or(model),
-                sub.price_class,
-                &sub.tokens,
+                m,
+                class,
+                tokens.unwrap_or(&TokenCounts::default()),
                 overrides,
             )
-            .unwrap_or(0.0)
-        },
-    )
+        })
+    };
+    let mut quote = RequestPrice {
+        usd: base.unwrap_or_default(),
+        priced: base.is_some() && class.missing_counts(tokens).is_empty(),
+    };
+    for sub in sub_usage {
+        let charge = sub
+            .model
+            .as_deref()
+            .or(model)
+            .and_then(|m| class_cost(group, m, sub.price_class, &sub.tokens, overrides));
+        quote.usd += charge.unwrap_or_default();
+        quote.priced &=
+            charge.is_some() && sub.price_class.missing_counts(Some(&sub.tokens)).is_empty();
+    }
+    quote
 }
 
 /// [`cost_usd`] without the `0.0` sentinel: `None` means "no rate known for
@@ -1405,13 +1567,16 @@ pub fn class_cost(
     tokens: &TokenCounts,
     overrides: &HashMap<String, ModelPrice>,
 ) -> Option<f64> {
+    if class.non_inference {
+        return Some(0.0);
+    }
     let price = price_for(group, model, overrides)?;
     Some(price_tokens(&price, group, class, tokens))
 }
 
 /// The one cost formula every entry point reduces to.
 fn price_tokens(price: &ModelPrice, group: &str, class: PriceClass, tokens: &TokenCounts) -> f64 {
-    if class.unbilled {
+    if !class.requires_counts() {
         return 0.0;
     }
     let rates = price.rates(class);
@@ -1441,11 +1606,35 @@ pub fn aggregate_cost(
     overrides: &HashMap<String, ModelPrice>,
 ) -> Option<f64> {
     let price = price_for(group, model, overrides)?;
-    let standard = split.standard_part(total);
-    Some(split.0.iter().fold(
-        price_tokens(&price, group, PriceClass::STANDARD, &standard),
-        |sum, (class, tokens)| sum + price_tokens(&price, group, *class, tokens),
+    Some(price_components(
+        &price,
+        group,
+        total,
+        split.iter().map(|(c, t)| (*c, t, None)),
     ))
+}
+
+/// Price each class once. Document rows also need each individual charge;
+/// the compact aggregate needs only their sum. Neither path rebuilds a map.
+fn price_components<'a>(
+    price: &ModelPrice,
+    group: &str,
+    total: &TokenCounts,
+    parts: impl Iterator<Item = (PriceClass, &'a TokenCounts, Option<&'a mut f64>)>,
+) -> f64 {
+    let mut standard = *total;
+    let mut extra = 0.0;
+    for (class, tokens, cell) in parts {
+        let cost = price_tokens(price, group, class, tokens);
+        if let Some(cell) = cell {
+            *cell = cost;
+        }
+        if !class.is_standard() {
+            standard = standard.saturating_sub(*tokens);
+            extra += cost;
+        }
+    }
+    price_tokens(price, group, PriceClass::STANDARD, &standard) + extra
 }
 
 /// [`aggregate_cost`] with the `0.0` sentinel for an unknown rate.
@@ -1547,17 +1736,20 @@ pub fn price_shares(
     shares: &mut [ClassShare],
     overrides: &HashMap<String, ModelPrice>,
 ) -> Option<f64> {
-    let price = price_for(group, model, overrides)?;
-    for share in shares.iter_mut() {
-        share.cost_usd = price_tokens(&price, group, share.class, &share.tokens);
-    }
-    aggregate_cost(
+    let Some(price) = price_for(group, model, overrides) else {
+        for share in shares {
+            share.cost_usd = 0.0;
+        }
+        return None;
+    };
+    Some(price_components(
+        &price,
         group,
-        model,
         total,
-        &ClassSplit::from_shares(shares),
-        overrides,
-    )
+        shares
+            .iter_mut()
+            .map(|s| (s.class, &s.tokens, Some(&mut s.cost_usd))),
+    ))
 }
 
 /// Anthropic's server web-search fee: "$10 USD per 1,000 searches, plus
@@ -1779,6 +1971,22 @@ mod tests {
             (f.input, f.output),
             (2.0, 6.0),
             "unknown grok model → grok fallback"
+        );
+    }
+
+    #[test]
+    fn standard_grok_build_preserves_base_overrides_but_fast_is_distinct() {
+        let zero = ModelPrice::zero();
+        let mut overrides = HashMap::from([("GROK-4.7[1m]".to_owned(), zero)]);
+        assert_eq!(price_for("grok", "grok-4.7-build", &overrides), Some(zero));
+        assert_eq!(
+            price_for("grok", "grok-4.7-build-fast", &overrides),
+            Some(GROK_4_7_BUILD_FAST)
+        );
+        overrides.insert("GROK-4.7-BUILD".into(), GROK_4_7);
+        assert_eq!(
+            price_for("grok", "grok-4.7-build", &overrides),
+            Some(GROK_4_7)
         );
     }
 
@@ -2091,6 +2299,7 @@ mod tests {
 
     fn tc(input: u64, output: u64, cr: Option<u64>, cc: Option<u64>) -> TokenCounts {
         TokenCounts {
+            missing: Default::default(),
             input,
             output,
             cache_read: cr,
@@ -3238,6 +3447,7 @@ mod tests {
         ] {
             for extended in [None, Some(0)] {
                 let t = TokenCounts {
+                    missing: Default::default(),
                     input: 123_457,
                     output: 9_876,
                     cache_read: Some(55_555),
@@ -3555,6 +3765,7 @@ mod tests {
         );
         // Haiku 5.5: 5x every rate, 5m and 1h writes included.
         let haiku = TokenCounts {
+            missing: Default::default(),
             input: 50_000,
             output: 1_000,
             cache_read: Some(40_000),
@@ -3847,6 +4058,27 @@ mod tests {
     }
 
     #[test]
+    fn unpriced_model_does_not_keep_a_previous_document_share_price() {
+        let total = prompt(10, 0, 0);
+        let mut shares = [ClassShare {
+            class: fast(),
+            tokens: total,
+            cost_usd: 19.0,
+        }];
+        assert_eq!(
+            price_shares(
+                "openrouter",
+                "vendor/unlisted",
+                &total,
+                &mut shares,
+                &empty()
+            ),
+            None
+        );
+        assert_eq!(shares[0].cost_usd, 0.0);
+    }
+
+    #[test]
     fn an_aggregate_prices_as_the_sum_of_its_requests_per_class() {
         // Requests of one model in five classes; the aggregate keeps the
         // total plus the non-standard split.
@@ -3891,6 +4123,15 @@ mod tests {
                 (aggregate - sum).abs() < 1e-12,
                 "{model}: {aggregate} != {sum}"
             );
+            let mut shares = split.shares();
+            let quoted = price_shares(group, model, &total, &mut shares, &empty()).unwrap();
+            assert_eq!(quoted.to_bits(), aggregate.to_bits());
+            for share in shares {
+                assert_eq!(
+                    share.cost_usd,
+                    class_cost(group, model, share.class, &share.tokens, &empty()).unwrap()
+                );
+            }
             // Pricing the mixed total flat would understate it.
             assert!(priced_cost(group, model, &total, &empty()).expect("priced") < sum);
         }
@@ -3948,8 +4189,7 @@ mod tests {
             long_context: true,
             fast: true,
             rates_from: Some(RateDay::ymd(2026, 12, 1)),
-            us_inference: false,
-            unbilled: false,
+            ..PriceClass::STANDARD
         };
         assert_eq!(flat.rates(both), flat.standard());
         // With its own long rates, they apply to a request the BUILT-IN
@@ -3996,8 +4236,7 @@ mod tests {
             long_context: true,
             fast: true,
             rates_from: Some(RateDay::ymd(2026, 12, 1)),
-            us_inference: false,
-            unbilled: false,
+            ..PriceClass::STANDARD
         };
         let json = serde_json::to_string(&class).expect("ser");
         assert_eq!(
@@ -4066,7 +4305,8 @@ mod tests {
         }
         let usage = observer.finish();
         assert_eq!(
-            usage.input_tokens, 120_000,
+            usage.input_tokens,
+            Some(120_000),
             "the top level sums the executor"
         );
         let mut event = crate::tui::ActivityEvent::RequestFinished {
@@ -4079,8 +4319,8 @@ mod tests {
             status: 200,
             duration: std::time::Duration::from_millis(1),
             tokens: Some(TokenCounts {
-                input: usage.input_tokens,
-                output: usage.output_tokens,
+                input: usage.input_tokens.unwrap(),
+                output: usage.output_tokens.unwrap(),
                 ..Default::default()
             }),
             group: Some("claude".into()),
@@ -4281,7 +4521,7 @@ mod tests {
             "claude",
             "claude-opus-4-8-20260415",
             &TokenCounts {
-                input: usage.input_tokens,
+                input: usage.input_tokens.unwrap(),
                 ..Default::default()
             },
             usage.served_fast.unwrap_or(false),

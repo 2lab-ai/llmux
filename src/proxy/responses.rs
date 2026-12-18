@@ -807,36 +807,52 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
         let mut native_items = BTreeMap::<u64, Value>::new();
         loop {
             let next = tokio::select! { _=tx.closed()=>break, next=stream.next()=>next };
-            let Some(chunk) = next else {
-                break;
+            let (chunk, events, eof) = match next {
+                Some(Ok(chunk)) => {
+                    upstream_capture.push(&chunk);
+                    let events = buffer.push(&chunk);
+                    (chunk, events, false)
+                }
+                Some(Err(_)) => break,
+                None => (
+                    Bytes::new(),
+                    buffer.take_remainder().into_iter().collect(),
+                    true,
+                ),
             };
-            let Ok(chunk) = chunk else {
-                break;
-            };
-            upstream_capture.push(&chunk);
             let mut out = Vec::new();
-            for event in buffer.push(&chunk) {
-                let Some(data) = event
-                    .lines()
-                    .find_map(|l| l.strip_prefix("data:").map(str::trim))
-                else {
-                    continue;
-                };
-                let Ok(v) = serde_json::from_str::<Value>(data) else {
+            for event in events {
+                // The observer charges the first terminal only. Deliver that
+                // envelope for JSON clients, even if the upstream repeats it.
+                if terminal.is_some() {
+                    break;
+                }
+                let Some(v) = super::sse::event_json(&event) else {
                     continue;
                 };
                 if native {
-                    if v["type"] == "response.output_item.done" && v["item"].is_object() {
+                    if !streaming
+                        && v["type"] == "response.output_item.done"
+                        && v["item"].is_object()
+                    {
                         let index = v["output_index"]
                             .as_u64()
                             .unwrap_or(native_items.len() as u64);
                         native_items.insert(index, v["item"].clone());
                     }
-                    if matches!(
-                        v["type"].as_str(),
-                        Some("response.completed" | "response.incomplete" | "response.failed")
-                    ) {
-                        let mut response = v["response"].clone();
+                    if let Some(result) = super::sse::native_terminal(&v) {
+                        let mut response = match result {
+                            Ok(response) => response.clone(),
+                            Err(message) => {
+                                terminal = Some(
+                                    json!({"status":"failed", "error":{"type":"server_error","message":message}}),
+                                );
+                                break;
+                            }
+                        };
+                        if v["type"] == "response.failed" {
+                            response["status"] = json!("failed");
+                        }
                         if response
                             .get("output")
                             .is_none_or(|o| o.as_array().is_none_or(Vec::is_empty))
@@ -860,10 +876,11 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
                     break;
                 }
             }
+            if eof {
+                break;
+            }
         }
-        let failed = terminal.as_ref().is_none_or(|v| {
-            v["status"] == "failed" || v.get("error").is_some_and(|e| !e.is_null())
-        });
+        let failed = terminal.as_ref().is_none_or(super::sse::response_failed);
         if streaming {
             if terminal.is_none() {
                 let mut out = Vec::new();
@@ -911,7 +928,7 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
             header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),
         );
-        if value.get("error").is_some_and(|e| !e.is_null()) || value["status"] == "failed" {
+        if super::sse::response_failed(&value) {
             *out.status_mut() = StatusCode::BAD_GATEWAY;
         }
         out
@@ -976,6 +993,26 @@ mod tests {
         );
         response
     }
+    #[tokio::test]
+    async fn native_aggregate_and_metering_use_the_same_first_terminal() {
+        let first = "data: {\"type\":\"response.completed\",\r\ndata: \"response\":{\"id\":\"a\",\"status\":\"completed\",\"usage\":{\"input_tokens\":23}}}";
+        let repeated = "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"b\",\"status\":\"failed\"}}";
+        for wire in [first.to_string(), format!("{first}\r\n\r\n{repeated}\n\n")] {
+            let mut res = Response::new(Body::from(wire));
+            res.headers_mut().insert(
+                "x-llmux-native-responses",
+                http::HeaderValue::from_static("1"),
+            );
+            let out = adapt(res, json!({"model":"astra", "stream":false}), None).await;
+            assert_eq!(out.status(), 200);
+            let v: Value =
+                serde_json::from_slice(&axum::body::to_bytes(out.into_body(), 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(v["id"], "a");
+            assert_eq!(v["usage"]["input_tokens"], 23);
+        }
+    }
+
     #[tokio::test]
     async fn failures_never_aggregate_to_completed() {
         for events in [

@@ -10,6 +10,19 @@
   X.esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   X.n = (v) => { if (v == null || isNaN(v)) return '—'; const a = Math.abs(v); return a >= 1e9 ? (v / 1e9).toFixed(1) + 'G' : a >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : a >= 1e3 ? (v / 1e3).toFixed(1) + 'k' : String(Math.round(v)); };
   X.usd = (v) => v == null || isNaN(v) ? '—' : v >= 1000 ? '$' + X.n(v) : v >= 1 ? '$' + Number(v).toFixed(2) : '$' + Number(v).toFixed(3);
+  X.count = (tokens, side) => tokens?.missing?.[side] ? undefined : tokens?.[side];
+  X.incompleteCost = '일부 비용 미포함';
+  // Missing usage or rates make zero an unknown, not a free request.
+  X.partialUsd = (amount, incomplete) => {
+    if (!Number.isFinite(amount) || amount < 0 || (incomplete && !amount)) return '—';
+    const text = amount > 0 && amount < 0.001 ? '<$0.001' : X.usd(amount);
+    return incomplete ? `${text}+?` : text;
+  };
+  X.requestCost = r => X.partialUsd(r.cost_usd, r.priced === false);
+  X.costMetric = (amount, incomplete, hint) => ({
+    key: 'cost', label: incomplete ? '추정 비용 (일부)' : '추정 비용', format: 'usd',
+    value: incomplete && !amount ? null : amount, hint: incomplete ? X.incompleteCost : hint,
+  });
   X.dur = (secs) => { if (secs == null || isNaN(secs)) return '—'; secs = Math.max(0, Math.round(secs)); const d = Math.floor(secs / 86400), h = Math.floor(secs % 86400 / 3600), m = Math.floor(secs % 3600 / 60), s = secs % 60; return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m ${s}s` : `${s}s`; };
   X.ms = (v) => v == null || isNaN(v) ? '—' : v >= 60000 ? X.dur(v / 1000) : v >= 1000 ? (v / 1000).toFixed(1) + 's' : Math.round(v) + 'ms';
   X.ago = (ms) => !ms ? '—' : (Date.now() - ms < 5000 ? 'now' : X.dur((Date.now() - ms) / 1000).split(' ')[0] + ' ago');
@@ -94,7 +107,7 @@
 
   /* ---------- chat (Claude Code transcript look) ---------- */
   const toolName = (n) => { if (!n) return 'tool'; if (n.startsWith('mcp__')) { const p = n.split('__'); return `${p[1]}·${p.slice(2).join('_')}`; } return n; };
-  X.metric = (r) => !r ? '' : `<span class="x-metric" title="llmux request #${X.esc(r.id)} · ${X.esc(r.account || '')}">${X.esc(X.short(r.account))} · ${X.ms(r.duration_ms)} · ${X.n(r.tokens ? r.tokens.output : null)} out · ${X.usd(r.cost_usd)}</span>`;
+  X.metric = (r) => !r ? '' : `<span class="x-metric" title="llmux request #${X.esc(r.id)} · ${X.esc(r.account || '')}">${X.esc(X.short(r.account))} · ${X.ms(r.duration_ms)} · ${X.n(X.count(r.tokens, 'output'))} out · ${X.esc(X.requestCost(r))}</span>`;
 
   X.renderChat = function (entries, opt = {}) {
     const showMeta = !!opt.showMeta, showThinking = opt.showThinking !== false;

@@ -413,7 +413,7 @@ fn client_rows(document: &DashboardDoc) -> Vec<Value> {
         .client_usage
         .iter()
         .map(|row| {
-            json!({
+            let mut client = json!({
                 "client": sanitize_text(&row.client),
                 "requests": row.requests,
                 "ok": row.ok,
@@ -422,7 +422,11 @@ fn client_rows(document: &DashboardDoc) -> Vec<Value> {
                 "tokens_out": row.tokens_out,
                 "cost_usd": row.cost_usd.max(0.0),
                 "last_seen_ms": row.last_seen_ms
-            })
+            });
+            if let Some(priced) = row.priced {
+                client["priced"] = Value::Bool(priced);
+            }
+            client
         })
         .collect()
 }

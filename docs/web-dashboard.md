@@ -249,22 +249,68 @@ and the estimated 24-hour trend cover all models independently of the filter.
 
 ## Numbers
 
-- Key usage counters come directly from the daemon's rolling-window store.
-  Dollar values use API pricing to estimate equivalent usage. They do not
-  represent a subscription invoice. Calendar and performance charts use the
-  daemon dashboard's bucketed history, which may be incomplete.
-- Session cost uses the daemon's own number for recent requests. Older history rows carry no cost, so
-  they are priced from their tokens with per-token rates solved from the daemon's priced hourly
-  aggregates. That makes the session cost an estimate (`≈`). Both include a request's
-  sub-inferences (an advisor call, a compaction, a billed fallback attempt — each at its own model's
-  rates), and so do the session's token totals (2026-11-11, #278). The solved rates include the
-  extended-TTL cache-write rate (Claude 1h, OpenAI 12h) next to the short-TTL one, and the per-search
-  web-search fee, so history rows that report them price like the daemon's (2026-11-11, #278). A model
-  whose recent writes were all one TTL takes that TTL's rate for the other.
-  The solver prices history by class (long context, Fast or dated rates). It fits
-  each class on the `price_classes` parts the daemon prices separately, and the standard rates on the
-  rest of each row. A class with no solved rate falls back to the model's standard rates, which
-  understates the estimate. An unbilled refusal costs nothing (2026-11-12, #278, #283).
+### Reading costs
+
+Administrators see the API-equivalent cost, not a subscription invoice.
+**사용자별** uses the daemon’s rolling key store for the selected window and
+models. The 24-hour trend uses all session activity. Calendar and performance
+charts use the daemon’s bucketed history, which may be incomplete.
+
+| Display | Meaning |
+|---|---|
+| `$0` | The price is known to be zero. Local answers and native Claude token counts cost nothing. They count as requests, not measured inferences. |
+| `$0.750+?` or **추정 비용 (일부)** | The known subtotal is $0.75 in this example. **일부 비용 미포함** means some costs are missing. The subtotal still contributes to the total. |
+| `—` | No amount can be shown. An incomplete quote with a zero subtotal is not a free request. An absent token count is not a measured zero either. |
+| `≈` | An estimate, for example from older activity with no saved quote. |
+
+A dispatched inference without usage has an incomplete price. If only one
+side was reported, `tokens.missing.input` or `tokens.missing.output` marks
+the gap. Requests and copied rows keep the reported side. An aggregate token
+count with `+?` includes only the measured tokens. The key drawer and its
+model rows track input and output separately. A missing price alone never
+hides a measured zero.
+
+For requests, keys and models, `priced: false` marks an incomplete price.
+In **기간별**, only a row with `rate_known: true` can contribute a partial
+`cost_usd`. Older ledger rows without this evidence cannot establish a charge.
+
+### How session estimates work
+
+- Session and hourly totals use the saved `activity.jsonl` quote, even if a
+  price override changes or the web server restarts after the request leaves
+  the live list. A dashboard update replaces it only for the same tenant,
+  request ID and exact finish millisecond (`at_ms` live, `ts_ms` in history).
+  Reused IDs after a restart count separately. The open detail refreshes
+  when a quote becomes complete or newly learned rates change the estimate.
+- A daemon quote already includes advisor calls, compactions and billed
+  fallback attempts. Their tokens also count toward the session total.
+  The console never estimates on top of a partial quote: it cannot tell
+  which components were priced, even when the known components were free.
+- For older rows without a quote, the console estimates each component from
+  its own counters, model and price class. An explicit missing rate on a fully
+  measured request (`priced: false`, zero and no sub-inferences) also clears
+  a stale quote and restores the estimate. It remains marked incomplete.
+  Without counters, an attempted inference adds no invented average and
+  stays incomplete, even when its old record has no `priced` or `cost_usd`.
+  Older writers could substitute zero for either missing counter. On history
+  load, if a record has neither `explicit_zeros` nor any `missing` flag, each
+  zero input or output is unconfirmed, even alongside a positive counter.
+  This applies to sub-inferences too. The console keeps saved quotes and excludes
+  a main turn with unconfirmed counters from the current context meter.
+  Free counts, rejections before routing and unbilled refusals remain separate.
+- A partial hour or day with `rate_known: true` can establish the rate for
+  measured counters. For example, $8 for two million known input tokens can
+  price an older million-token input at $4. This says nothing about the
+  output rate. When rates cannot be solved, only complete model rows supply
+  request averages. These exclude `non_inference_requests` and sub-inference
+  charges. No average is applied to a sub-inference. An unresolved component
+  contributes no dollars and marks the estimate incomplete.
+- The calculation separates short and extended cache writes (Claude 1h,
+  OpenAI 12h), and includes the per-search fee. If only one cache lifetime
+  was observed, its rate stands in for the other. The console solves separate
+  rates for `price_classes` (long context, Fast, dated rates) and standard
+  rates for the remainder. Falling back to the standard rate for an unsolved
+  class can understate the estimate. An unbilled refusal costs nothing.
 
 ### Context fill
 
@@ -273,9 +319,11 @@ Administrators see the estimated percentage on the task list and board. Open
 session. The percentage can exceed 100%. It does not predict when the client
 will compact the conversation.
 
-- **Usage** comes from the latest successful main response with nonzero usage
-  (`user`, `sdk` or `other`, including tool continuations). Failed or aborted
-  calls, subagents, recaps and compactions do not replace it. Fresh input,
+- **Usage** comes from the latest successful main response with complete,
+  nonzero usage (`user`, `sdk` or `other`, including tool continuations).
+  Failed or aborted calls, subagents, recaps and compactions do not replace
+  it. A partial measurement contributes to totals but cannot replace a
+  complete reading. Older rows without a gap marker still work. Fresh input,
   cache reads, cache writes and output count once. Extended writes are a subset.
   Unlike session totals, this excludes earlier turns and sub-inferences.
 - **Window** comes from the selected `/llmux/models` row. Activity and history
@@ -306,4 +354,4 @@ Client metadata and labels can name only bare UUIDs. Managed threads use
 captured requests, never local Claude Code transcripts or subagents. Cache keys
 never identify conversations. Without either session signal a request counts
 toward usage but has no card. Members and account managers see only the public
-task summary, not the session ID, model, context or links.
+task summary, not the session ID, model, context, cost, warnings or links.
