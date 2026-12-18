@@ -259,7 +259,7 @@ export function createControl(options) {
   let login;
   const creating = new Set();
   async function loginAction(request, {action, body, sessionId, role, revision}, path) {
-    if (action === 'login/complete') fail(410,'login_expired');
+    if (action === 'login/complete' || action === 'login/code') fail(410,'login_expired');
     if (!sessionId) fail(403,'forbidden');
     if (role !== 'admin') fail(503,'login_unavailable');
     if (action === 'login/start') {
@@ -294,7 +294,7 @@ export function createControl(options) {
     return reply.phase === 'done' ? {phase:'done', account:reply.account} : {phase:'error', error:'로그인에 실패했습니다.'};
   }
 
-  return async function control(input) {
+  async function control(input) {
     const path = operation(input);
     const { action, role, body } = input;
     const admin = role === 'admin';
@@ -305,7 +305,10 @@ export function createControl(options) {
     switch (action) {
       case '': {
         const view = await readControl(request,admin,configPath,key);
-        if (remote) view.remote_login = true;
+        if (remote) {
+          view.remote_login = true;
+          view.browser_login = remote.browserAvailable();
+        }
         return view;
       }
       case 'keys/role': {
@@ -318,11 +321,15 @@ export function createControl(options) {
         verify(reply.ok === true && reply.id === body.id && reply.role === body.role);
         return {ok:true, id:reply.id, role:reply.role};
       }
+      case 'login/code':
       case 'login/complete':
       case 'login/start':
       case 'login/status':
       case 'login/cancel': {
-        if (!remote) return loginAction(request,input,path);
+        if (!remote) {
+          if (body.flow || body.wait) fail(503, 'login_unavailable');
+          return loginAction(request,input,path);
+        }
         // Check daemon capability before the last SSO grant check. A
         // pre-upgrade daemon would ignore the browser registration guard.
         return remote({...input,authorizeLogin:async () => {
@@ -351,5 +358,7 @@ export function createControl(options) {
       }
       default: return rosterChange(request,admin,action,path,body);
     }
-  };
+  }
+  if (remote) control.returnBrowser = remote.returnBrowser;
+  return control;
 }

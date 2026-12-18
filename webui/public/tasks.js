@@ -113,7 +113,7 @@ export function createTasks(ctx, onFilter) {
     if ($('s-q').value !== filters.q) $('s-q').value = filters.q;
     $('s-sort').value = filters.sort;
     $('s-layout').data = { label: '보기 방식', value: filters.layout, options: [
-      { value: 'list', icon: 'list', label: '목록' }, { value: 'board', icon: 'board', label: '보드' },
+      { value: 'board', icon: 'board', label: '칸반' }, { value: 'list', icon: 'list', label: '목록' },
     ] };
     if (!data) return;
     const owners = new Map();

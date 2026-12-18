@@ -253,7 +253,14 @@ test('a blocked shared desktop never starts a provider job, including Grok', asy
     assert.equal(await model.startLogin(doc,false,type,() => true,() => assert.fail('blocked job')),null);
   }
   assert.equal(model.loginMethod({},true,'codex'),'desktop');
-  assert.equal(model.loginMethod({remote_login:true},false,'oauth'),'remote');
+  for(const type of ['gemini','openrouter']) assert.equal(model.loginMethod({remote_login:true,browser_login:false},true,type),'blocked');
+  assert.equal(model.loginMethod({remote_login:true,browser_login:false},false,'oauth'),'code');
+  assert.equal(model.loginMethod({remote_login:true,browser_login:false},false,'codex'),'device');
+  assert.equal(model.loginMethod({remote_login:true},false,'oauth'),'code');
+  assert.equal(model.loginMethod({remote_login:true},false,'codex'),'device');
+  assert.equal(model.loginMethod({remote_login:true},false,'gemini'),'browser');
+  assert.equal(model.loginMethod({remote_login:true,gemini_login:false},false,'gemini'),'blocked');
+  assert.equal(model.loginMethod({remote_login:true},true,'openrouter'),'browser');
   assert.equal(model.loginMethod({remote_login:true},false,'grok'),'device');
 });
 
@@ -281,13 +288,16 @@ test('only an owned pending login can be explicitly replaced, never automaticall
   }
 });
 
-test('only a complete localhost callback is handed to the server, unmodified', () => {
-  const valid = 'http://localhost:1455/auth/callback?state=a%2Fb&code=x+y';
-  assert.equal(model.loginCallback(valid),valid);
-  for (const invalid of ['','abc','http://127.0.0.1:4000/callback?code=x','http://localhost.example.test/callback?code=x',
-    'http://localhost:41234/callback','http://localhost:41234/callback?code=x\ncommit','http://localhost:4000@evil.test/callback?code=x']) {
-    assert.throws(()=>model.loginCallback(invalid));
+test('only the current hosted code can leave the browser, never other clipboard contents', () => {
+  const expected='S'.repeat(43);
+  const ok='ONE_TIME-CODE#'+expected;
+  assert.equal(model.claudeCode(' '+ok+'\n',expected),ok);
+  for (const other of ['private note','https://localhost/callback?code=abc#'+expected,'X#'+expected,
+      'code#state',ok+'#extra','ONE_TIME-CODE#'+'Q'.repeat(43), 'a'.repeat(4097)+'#'+expected,
+      'sk-ant-PRIVATE#'+expected,'ONE_TIME-CODE#undefined']) {
+    assert.equal(model.claudeCode(other,expected),null);
   }
+  assert.equal(model.claudeCode(ok,undefined),null);
 });
 
 test('only a strict legacy random suffix is abbreviated in the roster, never in actions', () => {
@@ -486,4 +496,240 @@ test('a rejected c1 can be replaced by c2 after a fresh read and explicit confir
   assert.equal(requests.length,2);
   assert.equal(requests[1].credit_id,'c2');
   assert.notEqual(requests[1].redeem_request_id,requests[0].redeem_request_id);
+});
+
+function loginDrawer({admin=false,readText,provider='claude',afterStart,blocked=false,holdStart}={}) {
+  const source=readFileSync(new URL('../public/subscription-login.js',import.meta.url),'utf8')
+    .replace(/^import [^;]+;/gm,'').replace(/^export /gm,'');
+  const listeners=new Map(), calls=[], fields=new Map(), timers=[];
+  const state='S'.repeat(43);
+  const opened=[],revealed=[],frames=[];
+  const popup={closed:false,document:{documentElement:{},body:{style:{}}},location:{replace(link){opened.push(link);}},close(){this.closed=true;}};
+  const window={X:{mark:()=>''},open:()=>{opened.push('popup');popup.closed=false;return blocked?null:popup;},
+    addEventListener:(k,fn)=>listeners.set(k,fn),removeEventListener:k=>listeners.delete(k)};
+  const document={
+    createElement:name=>{
+      assert.equal(name,'iframe');
+      const frame={contentWindow:{open:window.open,location:{href:'about:blank'}},remove(){this.removed=true;}};
+      frames.push(frame);
+      return frame;
+    },body:{append(){}}
+  };
+  const createLogin=runInNewContext(source+'\ncreateLogin',{
+    ...model, window, URL, navigator:{clipboard:{readText}},document,
+    clearTimeout(){},setTimeout:(fn,ms)=>{fn.ms=ms;return timers.push(fn);},icon:()=>'',hint:v=>v,field:(_,html)=>html,button:(k)=>k,esc:X.esc,back:()=>''
+  });
+  const elem=key=>{
+    if(!fields.has(key))fields.set(key,{hidden:true,lastElementChild:{},setAttribute(){},focus(){},parentElement:{prepend(){}},classList:{toggle(){}}});
+    return fields.get(key);
+  };
+  const drawer={open:true,querySelector:elem};
+  let generation=0;
+  const edit={drawer,open:(title,body,footer,events,dismiss)=>{generation++;Object.assign(drawer,{title,body,footer,events,dismiss});},
+    owner:()=>{const id=generation;return ()=>id===generation;},fieldOf:elem,showError:message=>{drawer.error=message;},
+    close(){generation++;drawer.dismiss?.();}};
+  const doc={accounts:[{name:'connected'}],remote_login:true,browser_login:true};
+  createLogin({admin,edit,doc,revealAccount:account=>revealed.push(account.name),reload:async()=>{calls.push('reload');return true;},
+    post:async (path,body)=>{
+      calls.push(path);
+      if(path==='login/start' && holdStart) await holdStart;
+      if(path==='login/start' && body.flow==='device') return {provider,ok:true,state:'private-handle',flow:'device',
+        verification_uri:'https://auth.openai.com/codex/device',user_code:'TEST-1234'};
+      if(path==='login/start') return {provider:body.provider,ok:true,state:'private-handle',flow:body.flow,
+        authorize_url:provider==='claude'?'https://claude.ai/oauth/authorize?state='+state:'https://openrouter.ai/auth'};
+      if(afterStart) return afterStart(path,body);
+      if(path==='login/code'){
+        assert.equal(body.code,'ONE_TIME-CODE#'+state);
+        return {phase:'done',account:'connected'};
+      }
+      throw new Error('Unexpected operation');
+    }
+  })();
+  return {calls,drawer,listeners,elem,timers,opened,popup,frames,revealed};
+}
+
+test('subscription actions are role specific and input never exposes a redirect URL',async()=>{
+  for(const admin of [false,true]){
+    const {drawer}=loginDrawer({admin});
+    for(const name of ['oauth','codex','grok','gemini']) assert.equal(typeof drawer.events['login-'+name],'function');
+    for(const name of ['openrouter','apikey']) assert.equal(!!drawer.events['login-'+name],admin);
+    await drawer.events['login-oauth']();
+    assert.doesNotMatch(drawer.body,/input[^>]+name="callback"|localhost|llmux-islands:/);
+  }
+});
+
+test('manual fallback never reads the clipboard or captures paste outside its own input',async()=>{
+  let reads=0;
+  const f=loginDrawer({readText:async()=>{reads++;return 'never read';}});
+  assert.doesNotMatch(f.drawer.body,/auto-code|클립보드/);
+  assert.match(f.drawer.body,/자동 복귀 미지원/);
+  await f.drawer.events['login-oauth']();
+  assert.equal(f.listeners.has('paste'),false);
+  assert.equal(f.listeners.has('focus'),false);
+  assert.match(f.drawer.body,/name="paste-code"/);
+  assert.equal(reads,0);
+  const input=f.elem('paste-code');
+  input.value='sensitive unrelated text';
+  input.oninput();
+  assert.equal(input.value,'');
+  assert.deepEqual(f.calls,['login/start']);
+  input.value='ONE_TIME-CODE#'+'S'.repeat(43);
+  input.oninput();
+  input.oninput();
+  assert.equal(input.value,'');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(f.calls,['login/start','login/code','reload']);
+  assert.deepEqual(f.revealed,['connected']);
+  assert.equal(reads,0);
+});
+
+test('device approval returns to the verified row after exactly one outstanding status call',async()=>{
+  let accept;
+  const approval=new Promise(r=>{accept=r;});
+  const f=loginDrawer({provider:'codex',afterStart:(path,body)=>{
+    assert.equal(path,'login/status');
+    assert.equal(body.wait,true);
+    return approval;
+  }});
+  assert.equal(f.frames.length,1,'the controller must exist before the click');
+  await f.drawer.events['login-codex']();
+  assert.equal(f.frames.length,1);
+  const frame=f.frames[0];
+  assert.equal(frame.hidden,true);
+  assert.equal(frame.src,undefined);
+  assert.doesNotMatch(frame.sandbox,/escape-sandbox|top-navigation/);
+  assert.equal(f.popup.closed,false);
+  assert.equal(f.revealed.length,0);
+  assert.deepEqual(f.calls,['login/start','login/status']);
+  accept({phase:'done',account:'connected'});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.popup.closed,true);
+  assert.equal(frame.removed,true);
+  assert.deepEqual(f.calls,['login/start','login/status','reload']);
+  assert.deepEqual(f.revealed,['connected']);
+  assert.equal(f.listeners.size,0);
+});
+
+test('cancel discards the sign-in window and ignores a late response',async()=>{
+  let resolve;
+  const wait=new Promise(r=>{resolve=r;});
+  const f=loginDrawer({provider:'codex',afterStart:path=>path==='login/status'?wait:{ok:true,cancelled:true}});
+  await f.drawer.events['login-codex']();
+  f.drawer.events.cancel();
+  resolve({phase:'done',account:'connected'});
+  await new Promise(r=>setImmediate(r));
+  assert.equal(f.frames[0].removed,true);
+  assert.equal(f.popup.closed,true);
+  assert.deepEqual(f.revealed,[]);
+  assert.deepEqual(f.calls,['login/start','login/status','login/cancel','reload']);
+});
+
+test('expired receipt after a lost OpenRouter response reloads the roster and keeps the key warning',async()=>{
+  let polls=0;
+  const f=loginDrawer({admin:true,provider:'openrouter',afterStart:async()=>{
+    if (++polls===1) throw new Error('disconnected');
+    throw Object.assign(new Error('expired'),{status:410});
+  }});
+  await f.drawer.events['login-openrouter']();
+  await new Promise(resolve=>setImmediate(resolve));
+  await f.timers.pop()();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(f.calls,['login/start','login/status','login/status','reload']);
+  assert.match(f.drawer.body,/OpenRouter/);
+  assert.equal(f.drawer.events.new,undefined);
+});
+
+test('a provider click reserves the popup before start and exposes a validated link if blocked',async()=>{
+  for(const blocked of [false,true]){
+    let release;
+    const holdStart=new Promise(resolve=>{release=resolve;});
+    const f=loginDrawer({blocked,holdStart,readText:async()=>''});
+    const pending=f.drawer.events['login-oauth']();
+    assert.deepEqual(f.opened,['popup']);
+    assert.deepEqual(f.calls,['login/start']);
+    release();
+    await pending;
+    const link=f.elem('[data-login-link]');
+    assert.equal(link.hidden,false);
+    assert.equal(new URL(link.href).hostname,'claude.ai');
+    assert.equal(f.elem('.su-popup-blocked').hidden,!blocked);
+    assert.deepEqual(f.opened,blocked?['popup']:['popup',link.href]);
+  }
+});
+
+test('return and commit can finish past five minutes without the drawer swallowing a receipt',async()=>{
+  let release;
+  const wait=new Promise(resolve=>{release=resolve;});
+  const f=loginDrawer({admin:true,provider:'openrouter',afterStart:()=>wait});
+  await f.drawer.events['login-openrouter']();
+  assert.deepEqual(f.calls,['login/start','login/status']);
+  f.timers.find(fn=>fn.ms===300000)();
+  const grace=f.timers.at(-1);
+  assert.ok(grace.ms>=30000);
+  release({phase:'done',account:'connected'});
+  await new Promise(resolve=>setImmediate(resolve));
+  await grace();
+  assert.deepEqual(f.revealed,['connected']);
+  assert.deepEqual(f.calls,['login/start','login/status','reload']);
+});
+
+test('an actionable OpenRouter conflict is retained next to the unused key reminder',async()=>{
+  const f=loginDrawer({admin:true,provider:'openrouter',afterStart:async()=>{
+    throw Object.assign(new Error('등록 이름 중복'),{status:409,body:{code:'duplicate',check_provider_key:true}});
+  }});
+  await f.drawer.events['login-openrouter']();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(f.calls,['login/start','login/status','reload']);
+  assert.match(f.drawer.body,/등록 이름 중복/);
+  assert.match(f.drawer.body,/OpenRouter/);
+  assert.equal(f.drawer.events.new,undefined);
+});
+
+test('a blocked retry lets a real link open, a successful controlled retry suppresses double launch',async()=>{
+  for(const blocked of [false,true]){
+    const f=loginDrawer({blocked});
+    await f.drawer.events['login-oauth']();
+    const anchor=f.elem('[data-login-link]');
+    let stopped=false;
+    anchor.onclick({preventDefault(){stopped=true;}});
+    assert.equal(stopped,!blocked);
+    assert.equal(new URL(anchor.href).hostname,'claude.ai');
+    assert.match(f.drawer.body,/target="_blank" rel="noopener noreferrer"/);
+    assert.equal(f.opened.filter(e=>e==='popup').length,2);
+  }
+});
+
+test('a proxy timeout falls back to short status posts for the original attempt',async()=>{
+  const bodies=[];
+  const f=loginDrawer({provider:'codex',afterStart:async(path,body)=>{
+    bodies.push(body);
+    if(bodies.length===1)throw Object.assign(new Error('timeout'),{status:504});
+    return {phase:'done',account:'connected'};
+  }});
+  await f.drawer.events['login-codex']();
+  await new Promise(resolve=>setImmediate(resolve));
+  await f.timers.pop()();
+  assert.equal(bodies.length,2);
+  assert.equal(bodies[0].wait,true);
+  assert.equal(bodies[1].wait,undefined);
+  assert.equal(bodies[1].state,bodies[0].state);
+  assert.deepEqual(f.revealed,['connected']);
+});
+
+test('OpenRouter cancellation that loses to commit recovers the one receipt and refreshes the account',async()=>{
+  let resolve, polls=0;
+  const first=new Promise(r=>{resolve=r;});
+  const f=loginDrawer({admin:true,provider:'openrouter',afterStart:async path=>{
+    if(path==='login/cancel') throw Object.assign(new Error('key warning'),{status:409,
+      body:{code:'provider_key_unconfirmed',saving:true}});
+    if(++polls===1) return first;
+    return {phase:'done',account:'connected'};
+  }});
+  await f.drawer.events['login-openrouter']();
+  f.drawer.events.cancel();
+  await new Promise(r=>setImmediate(r));
+  resolve({phase:'done',account:'connected'});
+  await new Promise(r=>setImmediate(r));
+  assert.deepEqual(f.calls,['login/start','login/status','login/cancel','login/status','reload']);
+  assert.deepEqual(f.revealed,['connected']);
 });

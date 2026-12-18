@@ -4,6 +4,11 @@ Follow your team's tasks, lend a subscription and check whether a setting
 took effect. The console runs from source beside the shared daemon.
 See [installation and SSO](../webui/README.md).
 
+Administrators and account managers open the account dashboard at `/`
+or `/accounts`. Use **계정 → 구독 계정** to manage a subscription. The logo
+returns to the first page allowed for your role. Members start on the team
+board and receive no subscription data.
+
 ## Roles
 
 Sign in through the configured dashboard. The account menu shows your current
@@ -54,8 +59,9 @@ The administrator key type is managed separately by the CLI.
 
 ## Follow team tasks
 
-**작업** opens a list grouped by 실행 중, 대기 중 and 지난 작업. Switch to 보드
-for columns. Filter by status, owner or source and sort by recency or request
+**작업** (`/tasks`) opens the kanban board grouped by 실행 중, 대기 중 and 지난 작업.
+Choose **목록** for the compact list (`/tasks?layout=list`). Existing task links
+at the root still open the board or the requested session. Filter by status, owner or source and sort by recency or request
 count. The 30-minute summary groups tasks by their last activity. Search terms
 stay in the tab. Back returns to your filters after inspecting a task.
 
@@ -74,25 +80,40 @@ or a context window at least 80% full.
 
 ## Connect a subscription
 
-1. In **구독 → 구독 추가**, choose Claude, Codex, Grok or Gemini. Check which
-   browser will open. For Gemini, review the provider terms and account
-   suspension risk before continuing. The server needs an OAuth client.
-2. With the [login helper](../webui/README.md#provider-sign-in-without-a-host-desktop),
-   open the provider link in your browser, verify the provider and account,
-   and authorize. Copy the **complete redirected localhost URL**, including
-   the query string, into the original console tab and select **연결 완료**.
-   The local page may show a connection error because no listener is needed.
-   The helper validates the redirect as input and never fetches that address.
-   Keep the URL private. Never enter a password, token or API key in this field.
-3. **Grok** uses a device code instead. Enter the displayed code at the
-   provider's verification page and keep the console open while it polls.
-   Only approve a request you just started.
-4. The helper's handoff expires after five minutes. Use the original sign-in
-   session throughout. Cancel an abandoned login. If completion is uncertain,
-   reload the roster before trying again.
-5. Check the connected account and its current pool. Reconnecting an existing
-   identity may refresh its credential. **New subscriptions begin in shared**
-   and may be selected immediately. Review the assignment separately.
+Select **계정 → 구독 추가**, then select a service. Sign in and approve
+only the request you just started. If the pop-up is blocked, choose
+**로그인 창 열기**. If the script cannot open a window, this action uses a standard browser link.
+Keep the accounts tab open. A shared WebUI with the
+[server helper](../webui/README.md#provider-sign-in-without-a-host-desktop)
+requires no desktop software on the device used to sign in.
+
+- **ChatGPT · Codex** and **Grok** use device approval. Enter the displayed
+  code on the provider's page if prompted. ChatGPT may require enabling
+  device code authentication in its security settings. After approval the
+  console requests that the provider window close and focuses the connected
+  account. If the browser isolates the popup, it may stay open even after the
+  server has saved the subscription. Check the roster before signing in again.
+- **Google · Gemini** returns to the dashboard after consent. Configure the
+  server-side OAuth client and register the web redirect. The menu indicates
+  when credentials are missing. Read the [provider terms and account suspension risk](configuration.md#gemini-accounts)
+  before starting.
+- **Claude** on a shared WebUI remains a manual connection under **수동 연결**.
+  This client returns to a provider-hosted code page. Only the current
+  attempt's one-time code can be pasted into its field. The dashboard
+  does not request clipboard access. This is **not automatic return**.
+  Claude's [web sign-in](https://platform.claude.com/docs/en/manage-claude/oauth-apps/sign-in-with-claude)
+  is for identity. It does not authorize use of a personal subscription.
+  [Linked billing](https://platform.claude.com/docs/en/manage-claude/oauth-apps/linked-billing)
+  requires separate API billing. See [Anthropic's authentication rules](https://code.claude.com/docs/en/legal-and-compliance)
+  before choosing a provider.
+
+The original session has five minutes to finish. Cancel an abandoned
+attempt. The dashboard checks your access again and refreshes the roster
+before displaying the connected account. The sign-in sheet closes
+automatically. If a filter hid the row, the console clears the filter.
+Choose **풀 배정** on the confirmation banner to change the assignment.
+**New subscriptions begin in shared** and may be selected immediately.
+If completion is uncertain, reload the roster before trying again.
 
 In the shared browser flow, signing in again with the same provider and
 account ID keeps the existing name. An older daemon may display a new
@@ -106,7 +127,8 @@ its desktop. Administrators can also add an Anthropic API key under a
 distinct name or authorize OpenRouter, which issues an API key. The console
 checks access immediately before the exchange and again before registration.
 If disconnected during that exchange, check OpenRouter for a newly issued,
-unused key before retrying. Revoke that unused key at the provider.
+unused key before retrying. Revoke that unused key at the provider and
+resolve any reported account conflict or pending provider setting first.
 
 For an Anthropic API key, choose an unused name up to 489 characters.
 The console reserves a trailing `~` and 22 letters, digits, underscores or
@@ -116,7 +138,7 @@ before changing its settings or removing it.
 
 ## Assign capacity
 
-In **구독**, check the provider, state, weekly quota, reset and current pool.
+In **계정**, check the provider, state, weekly quota, reset and current pool.
 The display menu sets remaining or used quota, reset countdown or UTC time,
 sort order, compact rows and whether to hide exhausted accounts in this tab.
 

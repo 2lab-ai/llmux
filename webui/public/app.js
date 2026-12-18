@@ -13,7 +13,7 @@ const scheme = matchMedia('(prefers-color-scheme: dark)');
 const previewMode = url => url.searchParams.has('anon') || url.searchParams.has('shot');
 const preview = previewMode(new URL(location.href));
 const primary = { pools: 'accounts', access: 'settings', keys: 'settings' };
-const pathOf = view => view === 'sessions' ? '/' : '/' + view;
+const pathOf = view => view === 'sessions' ? '/tasks' : '/' + view;
 const roleDescription = {
   member: '팀 전체의 작업 상태를 볼 수 있습니다.',
   account_manager: '팀 작업을 보고 구독 계정과 사용자별 풀을 관리할 수 있습니다.',
@@ -42,7 +42,7 @@ function paintBar() {
 }
 bar.addEventListener('ui-navigate', event => {
   event.preventDefault();
-  go(Object.hasOwn(pages, event.detail.id) ? event.detail.id : 'sessions');
+  go(Object.hasOwn(pages, event.detail.id) ? event.detail.id : viewsFor(ctx.who)[0]);
 });
 bar.addEventListener('ui-theme-change', event => {
   const value = event.detail.theme;
@@ -155,7 +155,9 @@ function renderRoute() {
     }
   } else if (view === 'sessions') tasks.restore();
   if (url.pathname !== pathOf(view) || (url.searchParams.has('session') && !next.session)) {
-    history.replaceState(null, '', routeURL(view));
+    const canonical = routeURL(view);
+    if (next.session) canonical.searchParams.set('session', next.session);
+    history.replaceState(null, '', canonical);
   }
   if (next.session) detail?.open(next.session);
   if (history.state?.raw && history.state.raw === rawId && rawSelection) X.openRaw(rawSelection, ctx);
@@ -165,6 +167,9 @@ addEventListener('popstate', renderRoute);
 function stop(status) {
   if (stopped) return;
   stopped = true;
+  // A provider may have minted a long-lived key before access changed.
+  // Leave only a generic reminder when destroying the authenticated UI.
+  const checkProvider = !!document.querySelector('ui-drawer[open] [data-openrouter-warning]');
   api?.close();
   current?.hide();
   detail?.close();
@@ -176,6 +181,12 @@ function stop(status) {
   screen.innerHTML = '<div class="access-message" role="alert"><h1 class="page-title"></h1><a class="ui-btn is-primary" href="/"></a></div>';
   screen.querySelector('h1').textContent = status === 401 ? '로그인이 만료되었습니다.'
     : status === 403 ? '접근 권한이 변경되었습니다.' : '로그인 상태를 확인할 수 없습니다.';
+  if (checkProvider) {
+    const warning = document.createElement('p');
+    warning.id = 'key-warning';
+    warning.textContent = 'OpenRouter에서 새로 발급된 키가 있는지 확인하고 사용하지 않는 키만 폐기하세요.';
+    screen.querySelector('h1').after(warning);
+  }
   screen.querySelector('a').textContent = status === 401 ? '로그인' : '다시 확인';
   document.title = 'llmux';
   document.body.replaceChildren(screen);
@@ -230,7 +241,7 @@ async function identify() {
     if (!viewsFor(next).length) { stop(403); return; }
     if (principal && sessionChanged(principal, next)) {
       stop(403);
-      location.replace('/');
+      if (!$('key-warning')) location.replace('/');
       return;
     }
     lastCheck = Date.now();

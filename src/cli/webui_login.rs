@@ -5,7 +5,8 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use llmux::{
     auth::{
-        grok,
+        codex, grok,
+        oauth::PkcePair,
         remote::{compatible, trusted, Challenge, RemoteError},
         AuthError,
     },
@@ -19,11 +20,16 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 
+// Five minutes for consent, up to fifteen seconds for an accepted return
+// and another fifteen for registration. Leave time for pipe startup/cleanup.
+const HELPER_SECONDS: u64 = 345;
+
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Failure {
     Unconfigured,
     GeminiMissing,
+    DeviceUnavailable,
     ProviderChanged,
     UpgradeRequired,
     BadCallback,
@@ -134,6 +140,122 @@ async fn grok_login<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     )?)
 }
 
+// OpenAI Codex device authorization. Only the public user code is shown
+// to the initiating browser. The device id and PKCE material stay here.
+#[derive(serde::Deserialize)]
+struct DeviceChallenge {
+    device_auth_id: String,
+    #[serde(alias = "usercode")]
+    user_code: String,
+    interval: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct DeviceGrant {
+    authorization_code: String,
+    code_challenge: String,
+    code_verifier: String,
+}
+
+fn device_backoff(headers: &http::HeaderMap, interval: Duration) -> Duration {
+    let retry = llmux::proxy::forward::parse_retry_after(headers).or_else(|| {
+        let raw = headers.get(http::header::RETRY_AFTER)?.to_str().ok()?;
+        httpdate::parse_http_date(raw)
+            .ok()?
+            .duration_since(std::time::SystemTime::now())
+            .ok()
+    });
+    // Remain cancellable. A longer delay simply reaches the overall limit.
+    retry
+        .unwrap_or(interval + Duration::from_secs(5))
+        .max(interval)
+        .min(Duration::from_secs(HELPER_SECONDS))
+}
+
+async fn codex_device<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+    client: &Client,
+    issuer: &str,
+    token_url: &str,
+    pipe: &mut Pipe<R, W>,
+) -> Result<AccountConfig> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use sha2::{Digest, Sha256};
+    let base = format!("{issuer}/api/accounts/deviceauth");
+    let challenge: DeviceChallenge = client
+        .post(format!("{base}/usercode"))
+        .json(&json!({"client_id":codex::OPENAI_CLIENT_ID}))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| Failure::DeviceUnavailable)?
+        .json()
+        .await
+        .map_err(|_| Failure::DeviceUnavailable)?;
+    if challenge.device_auth_id.is_empty()
+        || challenge.user_code == challenge.device_auth_id
+        || !(4..=32).contains(&challenge.user_code.len())
+        || !challenge
+            .user_code
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        return Err(Failure::DeviceUnavailable);
+    }
+    let seconds = challenge
+        .interval
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
+        .unwrap_or(5)
+        // Never shorten a provider
+        // interval to poll again during the remaining lifetime.
+        .clamp(1, HELPER_SECONDS);
+    pipe.send(json!({
+        "verification_uri": format!("{issuer}/codex/device"),
+        "user_code": challenge.user_code,
+    }))
+    .await?;
+    let grant: DeviceGrant = loop {
+        let poll = client.post(format!("{base}/token")).json(&json!({
+            "device_auth_id": challenge.device_auth_id,
+            "user_code": challenge.user_code,
+        }));
+        let response = tokio::select! {
+            reply = poll.send() => reply.map_err(|_| Failure::Provider)?,
+            _ = pipe.receive() => return Err(Failure::Aborted),
+        };
+        let interval = Duration::from_secs(seconds);
+        let wait = match response.status() {
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => interval,
+            StatusCode::TOO_MANY_REQUESTS => device_backoff(response.headers(), interval),
+            StatusCode::OK => break response.json().await.map_err(|_| Failure::Provider)?,
+            _ => return Err(Failure::Provider),
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {},
+            _ = pipe.receive() => return Err(Failure::Aborted),
+        }
+    };
+    if grant.authorization_code.is_empty()
+        || !(43..=128).contains(&grant.code_verifier.len())
+        || URL_SAFE_NO_PAD.encode(Sha256::digest(grant.code_verifier.as_bytes()))
+            != grant.code_challenge
+    {
+        return Err(Failure::BadCallback);
+    }
+    let pair = PkcePair {
+        verifier: grant.code_verifier,
+        challenge: grant.code_challenge,
+    };
+    codex::finish_codex_login(
+        client,
+        token_url,
+        &grant.authorization_code,
+        &format!("{issuer}/deviceauth/callback"),
+        &pair,
+    )
+    .await
+    .map_err(Into::into)
+}
+
 impl Login {
     fn load(&self) -> Result<Config> {
         if !self.config_path.is_absolute() {
@@ -158,7 +280,17 @@ impl Login {
         cfg: &Config,
         pipe: &mut Pipe<R, W>,
     ) -> Result<Value> {
-        let account = if self.provider == Provider::Grok {
+        let account = if self.provider == Provider::Codex
+            && std::env::var("LLMUX_WEBUI_CODEX_DEVICE").as_deref() == Ok("1")
+        {
+            codex_device(
+                client,
+                "https://auth.openai.com",
+                &cfg.codex.token_url,
+                pipe,
+            )
+            .await?
+        } else if self.provider == Provider::Grok {
             // The daemon's built-in device flow also opens its local browser.
             // Request and poll here so no host desktop is involved.
             let discovery = grok::discover(client).await?;
@@ -272,7 +404,11 @@ impl Login {
         cfg: &Config,
         pipe: &mut Pipe<R, W>,
     ) -> Result<AccountConfig> {
-        let challenge = Challenge::start(self.provider, cfg, None)?;
+        let challenge = match std::env::var("LLMUX_WEBUI_RETURN") {
+            Ok(path) => Challenge::web(self.provider, cfg, &path)?,
+            Err(std::env::VarError::NotPresent) => Challenge::start(self.provider, cfg, None)?,
+            Err(_) => return Err(Failure::Unconfigured),
+        };
         pipe.send(json!({"authorize_url":challenge.url})).await?;
         let callback = pipe.receive().await?;
         if self.provider == Provider::OpenRouter {
@@ -409,14 +545,15 @@ async fn main() {
         input: BufReader::new(tokio::io::stdin()),
         output: tokio::io::stdout(),
     };
-    let outcome = tokio::time::timeout(Duration::from_secs(320), execute(&mut pipe)).await;
+    let outcome =
+        tokio::time::timeout(Duration::from_secs(HELPER_SECONDS), execute(&mut pipe)).await;
     let frame = match outcome {
         Ok(Ok(receipt)) => receipt,
         Ok(Err(error)) => json!({"error":error}),
         Err(_) if pipe.registering => json!({"error":Failure::Uncertain}),
         Err(_) => json!({"error":Failure::Aborted}),
     };
-    let _ = pipe.send(frame).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), pipe.send(frame)).await;
     // Tokio's blocking stdin reader can otherwise delay runtime shutdown.
     std::process::exit(0);
 }
@@ -822,5 +959,113 @@ mod tests {
         assert!(!label.contains("PRIVATE"));
         server.abort();
         std::fs::remove_file(config_path).unwrap();
+    }
+
+    #[test]
+    fn rate_limits_preserve_the_device_interval_and_accept_http_dates() {
+        let mut headers = HeaderMap::new();
+        let interval = Duration::from_secs(5);
+        assert_eq!(device_backoff(&headers, interval), Duration::from_secs(10));
+        headers.insert(http::header::RETRY_AFTER, "1".parse().unwrap());
+        assert_eq!(device_backoff(&headers, interval), interval);
+        let date = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(180));
+        headers.insert(http::header::RETRY_AFTER, date.parse().unwrap());
+        assert!((170..=180).contains(&device_backoff(&headers, interval).as_secs()));
+    }
+
+    #[tokio::test]
+    async fn codex_approval_is_polled_and_tokens_never_reach_the_handoff() {
+        codex_approval_fixture(false).await;
+    }
+
+    #[tokio::test]
+    async fn mismatched_pkce_device_grant_never_reaches_the_token_endpoint() {
+        codex_approval_fixture(true).await;
+    }
+
+    async fn codex_approval_fixture(mismatch: bool) {
+        use axum::response::IntoResponse;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let service=Router::new()
+        .route("/api/accounts/deviceauth/usercode",post(|Json(body):Json<Value>|async move {
+            assert_eq!(body["client_id"],codex::OPENAI_CLIENT_ID);
+            Json(json!({"device_auth_id":"private-device-id","usercode":"ABCD-1234","interval":"1"}))
+        }))
+        .route("/api/accounts/deviceauth/token",post(move|Json(body):Json<Value>|{
+            let count=count.clone();
+            async move {
+                assert_eq!(body["device_auth_id"],"private-device-id");
+                assert_eq!(body["user_code"],"ABCD-1234");
+                let n = count.fetch_add(1, Ordering::Relaxed);
+                if !mismatch {
+                    if n == 0 {
+                        return (StatusCode::TOO_MANY_REQUESTS, [("retry-after","2")]).into_response();
+                    }
+                    if n == 1 { return StatusCode::FORBIDDEN.into_response(); }
+                }
+                let verifier = "v".repeat(43);
+                let challenge = if mismatch { "z".repeat(43) } else {
+                    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+                };
+                Json(json!({"authorization_code":"private-auth-code","code_verifier":verifier,
+                    "code_challenge":challenge})).into_response()
+            }
+        }))
+        .route("/oauth/token",post(move|body:String| async move{
+            sender.send(body).await.unwrap();
+            let jwt = URL_SAFE_NO_PAD.encode(json!({"email":"fixture@example.test","https://api.openai.com/auth":{"chatgpt_account_id":"test-id"}}).to_string());
+            Json(json!({"id_token":format!("header.{jwt}.signature"),"access_token":"private-access","refresh_token":"private-refresh","expires_in":3600}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let worker = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+        let (_peer, rx) = duplex(2048);
+        let mut pipe = Pipe {
+            registering: false,
+            input: BufReader::new(rx),
+            output: Vec::new(),
+        };
+        let began = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            codex_device(
+                &http_client().unwrap(),
+                &issuer,
+                &format!("{issuer}/oauth/token"),
+                &mut pipe,
+            ),
+        )
+        .await
+        .unwrap();
+        if mismatch {
+            assert!(matches!(outcome, Err(Failure::BadCallback)));
+            assert!(receiver.try_recv().is_err());
+            worker.abort();
+            return;
+        }
+        let account = outcome.unwrap();
+        assert!(began.elapsed() >= Duration::from_secs(3));
+        assert_eq!(account.credential.account_uuid(), Some("test-id"));
+        assert_eq!(observed.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&pipe.output).unwrap(),
+            json!({"verification_uri":format!("{issuer}/codex/device"),"user_code":"ABCD-1234"})
+        );
+        let mut url = reqwest::Url::parse("http://localhost/").unwrap();
+        url.set_query(Some(&receiver.try_recv().unwrap()));
+        let form: HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(
+            form["redirect_uri"],
+            format!("{issuer}/deviceauth/callback")
+        );
+        assert_eq!(form["code_verifier"], "v".repeat(43));
+        assert_eq!(form["code"], "private-auth-code");
+        worker.abort();
     }
 }

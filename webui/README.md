@@ -152,7 +152,29 @@ The operator completes sign-in in their own browser. The helper keeps provider
 tokens server-side and supplies the authorized account to the local daemon
 only after the console rechecks the original session and grant. See the
 [browser handoff](../docs/web-dashboard.md#connect-a-subscription) for
-the one-time redirect or Grok device flow.
+provider-specific steps. Visitors need only a browser. Preserve the public
+HTTPS origin and forward GET requests to `/oauth/gemini` and
+`/oauth/openrouter/<nonce>` directly to this server. Exclude these paths and
+all login bodies from access, analytics and error logs. Bypass any external
+SSO redirect on these two paths. The WebUI itself requires the original
+SSO session and rejects missing or mismatched state without redirecting
+the request. On a transient identity service outage, only the identity
+lookup is retried once. A callback alone cannot authorize a write.
+
+For Google, register `<PUBLIC_ORIGIN>/oauth/gemini` exactly as an authorized
+redirect URI for the web OAuth client that the helper and daemon both use.
+A client registered only for a desktop loopback URI cannot receive this
+web return. Do not replace a client used by existing accounts without
+planning reauthorization. Standalone desktop login still uses loopback.
+Claude's shared-host flow requires manual code entry. See the
+[provider-specific limits](../docs/web-dashboard.md#connect-a-subscription).
+Codex and Grok device polling stays inside the server helper. Only a public
+verification page and user code go to the signed-in browser. An outstanding
+same-origin POST can wait up to 15 seconds for approval. Configure the proxy
+to allow that wait plus token exchange and registration time. On a gateway
+timeout, the drawer falls back to short status requests for the same login.
+The server checks the original session and current grant again before saving. A popup
+close, focus change or message from another origin cannot authorize a write.
 
 SSO account managers require this helper for provider sign-in. Without it,
 administrators can use the daemon's desktop sign-in flow. To use that mode,
@@ -169,7 +191,9 @@ live roster and the merged configuration while holding the write lock.
 An account replaced under the same label requires a refresh. Browser login
 checks the running and saved provider endpoints and the upstream account
 identity. A lost completion reply can be retrieved for 30 seconds by the
-initiating browser session while its grant is unchanged.
+initiating browser session while its grant is unchanged. A request approved
+just before expiry can finish its bounded registration. If the write outcome
+cannot be confirmed, inspect the roster before starting another login.
 
 For **Anthropic API key** creation, the console checks a fresh roster and
 reserves the same 23-character suffix. It sends the requested label in
@@ -216,3 +240,22 @@ Use a dedicated key per device to make revocation independent.
 From the repository root, run `node --test webui/test/*.test.mjs` and
 `cargo test --locked --example webui-login`. The HTTP and helper fixtures
 use isolated test data and require no live provider grants.
+
+
+### Approval and automatic return
+
+With the pinned UI build present, a development machine with Playwright and
+its browsers can run the isolated browser check from the repository root.
+
+```sh
+node webui/test/approval.browser.mjs chromium webkit firefox
+```
+
+Use `PLAYWRIGHT_MODULE` for an absolute path to a local Playwright entry
+point if it is not on the module search path. On a development computer
+with Chrome installed, use `HEADED=1 CHROME_CHANNEL=chrome node webui/test/approval.browser.mjs chromium`
+to run with Chrome's normal popup blocking enabled. The browser uses fixture
+origins and no real provider grants. For Codex and Grok it presses the
+provider's approval button once, then observes the window count, original
+tab, row focus and dismissal of the editor without any further input.
+The HTTP tests exercise the separate authorization and write boundary.
