@@ -169,6 +169,9 @@ export function createRemoteLogin(options,deviceCode) {
     if (!jobs.has(job.state)) fail(410,'login_expired');
   }
   async function start({body:{provider,replace,flow},sessionId,role,revision},key) {
+    // The subscription client rejects the configured hosted callback. Deny
+    // before touching an existing job or launching a helper.
+    if (provider === 'claude' && flow === 'browser') fail(422,'unsupported');
     const previous = [...jobs.values()].find(job=>job.sessionId === sessionId);
     if (previous) {
       if ((previous.committing || previous.exchanging) && !previous.receipt) fail(409,'busy');
@@ -182,7 +185,7 @@ export function createRemoteLogin(options,deviceCode) {
     const state = nonce();
     let webReturn;
     if (flow === 'browser') {
-      const path = {claude:'/oauth/claude',gemini:'/oauth/gemini',openrouter:'/oauth/openrouter/'+nonce()}[provider];
+      const path = {gemini:'/oauth/gemini',openrouter:'/oauth/openrouter/'+nonce()}[provider];
       check(!!path);
       webReturn = secureOrigin() + path;
     }

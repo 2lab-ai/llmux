@@ -350,7 +350,8 @@ export function createLogin(page) {
       const key = type === 'apikey';
       const method = loginMethod(page.doc,admin,type);
       const label = captions[type]+(key ? ' 추가' : ' 로그인');
-      const detail = method === 'blocked' && type === 'gemini' && page.doc.gemini_login === false ? 'Google OAuth 설정 필요'
+      const detail = method === 'blocked' && type === 'oauth' && page.doc.remote_login ? '웹 로그인 미지원 · 현재 WebUI에서 Claude 구독을 자동 연결할 수 없습니다.'
+        : method === 'blocked' && type === 'gemini' && page.doc.gemini_login === false ? 'Google OAuth 설정 필요'
         : method === 'blocked' ? (page.doc.desktop_login_blocked ? '서버 설정 필요' : 'HTTPS 로그인 설정 필요')
         : key ? '직접 입력'
         : method === 'device' ? '기기 승인 후 자동 등록'

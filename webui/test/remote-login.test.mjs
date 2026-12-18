@@ -249,11 +249,42 @@ test('OpenRouter must be authorized before minting and again before registration
   assert.equal(await f.committed(),'openrouter');
 });
 
+test('Claude browser start is unsupported before helper launch or job creation',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'webui-unsupported-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const helper=join(dir,'helper'),launched=join(dir,'launched');
+  await writeFile(helper,'#!'+process.execPath+'\nrequire("node:fs").writeFileSync('+JSON.stringify(launched)+',"started");\n',{mode:0o700});
+  for(const publicOrigin of ['https://dash.example.test','']) {
+    const f=await setup(t,{loginHelper:helper,publicOrigin});
+    for(const role of ['account_manager','admin']) for(const replace of [false,true]) {
+      await assert.rejects(f.post('start',{provider:'claude',flow:'browser',...(replace?{replace:true}:{})},{role}),
+        err=>err.status===422 && err.publicBody?.code==='unsupported');
+    }
+    await assert.rejects(readFile(launched),{code:'ENOENT'});
+    assert.ok(f.calls.every(path=>path==='/llmux/keys'),'no daemon mutation');
+  }
+});
+
+for(const provider of ['gemini','codex','grok']) test('unsupported Claude browser replacement preserves pending '+provider,async t=>{
+  const f=await setup(t,{publicOrigin:'https://dash.example.test',loginTimeoutMs:2000});
+  await f.mode('approval');
+  const a=await f.post('start',{provider,flow:provider==='gemini'?'browser':'device'});
+  for(const replace of [false,true]) {
+    await assert.rejects(f.post('start',{provider:'claude',flow:'browser',...(replace?{replace:true}:{})}),
+      err=>err.status===422 && err.publicBody?.code==='unsupported');
+    assert.equal((await f.post('status',{state:a.state})).phase,'pending');
+  }
+  if(provider==='gemini')await f.control.returnBrowser(googleReturn(a),{sessionId:'one',revision:1,role:'account_manager'});
+  else await f.approve(provider);
+  assert.equal((await f.post('status',{state:a.state,wait:true})).phase,'done');
+  assert.equal(await f.committed(),provider);
+});
+
 const authState = start => new URL(start.authorize_url).searchParams.get('state');
 const claudeReply = start => ({state:start.state,code:'PRIVATE_MARKER#'+authState(start)});
 const googleReturn = start => new URL('https://dash.example.test/oauth/gemini?code=PRIVATE_MARKER&state='+authState(start));
 
-test('Claude uses a hosted return with a one-time matching code and fresh grant',async t=>{
+test('Claude explicit code API keeps its official callback, matching code and fresh grant',async t=>{
   const f=await setup(t,{publicOrigin:'https://dash.example.test'});
   const begin=()=>f.post('start',{provider:'claude',flow:'code'});
   const a=await begin();
@@ -641,24 +672,23 @@ test('a timely device grant outlives its original timeout during identity lookup
 
 
 const browserActor={sessionId:'one',role:'account_manager',revision:1};
-const claudeReturn=start=>new URL('https://dash.example.test/oauth/claude?code=PRIVATE_MARKER&state='+authState(start));
 
-test('Claude browser approval returns directly to the console and commits once through the current session',async t=>{
+test('supported hosted browser approval returns directly to the console and commits once through the current session',async t=>{
   const f=await setup(t,{publicOrigin:'https://dash.example.test'});
   await f.mode('approval');
-  const a=await f.post('start',{provider:'claude',flow:'browser'});
+  const a=await f.post('start',{provider:'gemini',flow:'browser'});
   assert.equal(a.flow,'browser');
   assert.equal(a.islands_url,undefined);
   const authorize=new URL(a.authorize_url);
-  assert.equal(authorize.origin,'https://claude.ai');
-  assert.equal(authorize.searchParams.get('redirect_uri'),'https://dash.example.test/oauth/claude');
+  assert.equal(authorize.origin,'https://accounts.google.com');
+  assert.equal(authorize.searchParams.get('redirect_uri'),'https://dash.example.test/oauth/gemini');
   assert.notEqual(authState(a),a.state);
   assert.deepEqual(await f.post('status',{state:a.state}),{phase:'pending'});
-  await denied(f.control.returnBrowser(claudeReturn(a),{...browserActor,sessionId:'other'}),403);
-  await denied(f.control.returnBrowser(new URL(claudeReturn(a)+'&state=other'),browserActor),400);
-  await denied(f.control.returnBrowser(new URL(claudeReturn(a).href.replace(authState(a),'X'.repeat(43))),browserActor),410);
-  assert.equal(await f.control.returnBrowser(claudeReturn(a),browserActor),true);
-  await denied(f.control.returnBrowser(claudeReturn(a),browserActor),410);
+  await denied(f.control.returnBrowser(googleReturn(a),{...browserActor,sessionId:'other'}),403);
+  await denied(f.control.returnBrowser(new URL(googleReturn(a)+'&state=other'),browserActor),400);
+  await denied(f.control.returnBrowser(new URL(googleReturn(a).href.replace(authState(a),'X'.repeat(43))),browserActor),410);
+  assert.equal(await f.control.returnBrowser(googleReturn(a),browserActor),true);
+  await denied(f.control.returnBrowser(googleReturn(a),browserActor),410);
   await assert.rejects(f.committed(),{code:'ENOENT'});
   await denied(f.post('status',{state:a.state},{sessionId:'other'}),403);
   let checks=0;
@@ -666,52 +696,52 @@ test('Claude browser approval returns directly to the console and commits once t
   assert.deepEqual(done,{phase:'done',account:'kept-label'});
   assert.deepEqual(await f.post('status',{state:a.state}),done);
   assert.equal(checks,1);
-  assert.equal(await f.committed(),'claude');
+  assert.equal(await f.committed(),'gemini');
 });
 
-test('Claude browser callbacks cannot outlive cancellation or current grant checks',async t=>{
+test('supported hosted browser callbacks cannot outlive cancellation or current grant checks',async t=>{
   const f=await setup(t,{publicOrigin:'https://dash.example.test'});
-  const begin=()=>f.post('start',{provider:'claude',flow:'browser'});
+  const begin=()=>f.post('start',{provider:'gemini',flow:'browser'});
   const a=await begin();
   await f.post('cancel',{state:a.state});
-  await denied(f.control.returnBrowser(claudeReturn(a),browserActor),410);
+  await denied(f.control.returnBrowser(googleReturn(a),browserActor),410);
   const b=await begin();
-  await f.control.returnBrowser(claudeReturn(b),browserActor);
+  await f.control.returnBrowser(googleReturn(b),browserActor);
   await denied(f.post('status',{state:b.state},{revision:2}),403);
   await denied(f.post('status',{state:b.state}),410);
   const c=await begin();
-  await f.control.returnBrowser(claudeReturn(c),browserActor);
+  await f.control.returnBrowser(googleReturn(c),browserActor);
   await denied(f.post('status',{state:c.state},{authorizeLogin:async()=>false}),403);
   await assert.rejects(f.committed(),{code:'ENOENT'});
   await denied(f.post('status',{state:c.state}),410);
   const d=await begin();
   const future=Date.now()+300001;
   t.mock.method(Date,'now',()=>future);
-  await denied(f.control.returnBrowser(claudeReturn(d),browserActor),410);
+  await denied(f.control.returnBrowser(googleReturn(d),browserActor),410);
 });
 
-test('Claude browser rejects credential-shaped and duplicate callback fields and reports denial without registration',async t=>{
+test('supported hosted browser rejects credential-shaped and duplicate callback fields and reports denial without registration',async t=>{
   const f=await setup(t,{publicOrigin:'https://dash.example.test'});
-  const begin=()=>f.post('start',{provider:'claude',flow:'browser'});
+  const begin=()=>f.post('start',{provider:'gemini',flow:'browser'});
   for(const extra of ['&code=second','&access_token=PRIVATE','&code_verifier=PRIVATE']){
     const a=await begin();
-    await denied(f.control.returnBrowser(new URL(claudeReturn(a)+extra),browserActor),400);
+    await denied(f.control.returnBrowser(new URL(googleReturn(a)+extra),browserActor),400);
     assert.equal((await f.post('status',{state:a.state})).phase,'error');
   }
   const a=await begin();
-  assert.equal(await f.control.returnBrowser(new URL('https://dash.example.test/oauth/claude?error=access_denied&state='+authState(a)),browserActor),false);
+  assert.equal(await f.control.returnBrowser(new URL('https://dash.example.test/oauth/gemini?error=access_denied&state='+authState(a)),browserActor),false);
   assert.equal((await f.post('status',{state:a.state})).phase,'error');
   await assert.rejects(f.committed(),{code:'ENOENT'});
 });
 
-test('Claude browser receives bounded exchange grace after a valid final-second approval',async t=>{
+test('supported hosted browser receives bounded exchange grace after a valid final-second approval',async t=>{
   const f=await setup(t,{publicOrigin:'https://dash.example.test',loginTimeoutMs:10000});
   const now=Date.now();
-  const a=await f.post('start',{provider:'claude',flow:'browser'});
+  const a=await f.post('start',{provider:'gemini',flow:'browser'});
   let clock=now+9900;
   t.mock.method(Date,'now',()=>clock);
-  await f.control.returnBrowser(claudeReturn(a),browserActor);
+  await f.control.returnBrowser(googleReturn(a),browserActor);
   clock=now+10500;
   assert.deepEqual(await f.post('status',{state:a.state}),{phase:'done',account:'kept-label'});
-  assert.equal(await f.committed(),'claude');
+  assert.equal(await f.committed(),'gemini');
 });
