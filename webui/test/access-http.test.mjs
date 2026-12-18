@@ -868,16 +868,33 @@ test('retired WebUI native relay always terminates without accepting credentials
   assert.equal(fs.existsSync(f.config+'.committed'),false);
 });
 
-test('Claude HTTPS return uses the actual web callback page and only the original authorized poll can register',async t=>{
+test('Claude hosted login is an authenticated 422 with no registration or fallback',async t=>{
+  const f=await fixture(t,{remoteLogin:true,publicOrigin:'https://dash.example.test'});
+  for(const who of ['manager','owner']) {
+    const {csrf}=await f.who(who);
+    for(const replace of [false,true]) {
+      const response=await f.post(who,csrf,{provider:'claude',flow:'browser',...(replace?{replace:true}:{})},{},'/api/control/login/start');
+      assert.equal(response.status,422);
+      const body=await response.json();
+      assert.equal(body.code,'unsupported');
+      assert.equal(body.authorize_url,undefined);
+      assert.equal(body.state,undefined);
+      assert.equal(body.islands_url,undefined);
+    }
+  }
+  assert.equal(fs.existsSync(f.config+'.committed'),false);
+});
+
+test('supported hosted return uses the actual web callback page and only the original authorized poll can register',async t=>{
   const f=await fixture(t,{remoteLogin:true,publicOrigin:'https://dash.example.test'});
   const {csrf}=await f.who('manager');
   const post=(action,body)=>f.post('manager',csrf,body,{},'/api/control/login/'+action);
-  const started=await post('start',{provider:'claude',flow:'browser'});
+  const started=await post('start',{provider:'gemini',flow:'browser'});
   assert.equal(started.status,200);
   const {state,authorize_url,islands_url}=await started.json();
   assert.equal(islands_url,undefined);
-  assert.equal(new URL(authorize_url).searchParams.get('redirect_uri'),'https://dash.example.test/oauth/claude');
-  const path='/oauth/claude?code=PRIVATE_MARKER&state='+new URL(authorize_url).searchParams.get('state');
+  assert.equal(new URL(authorize_url).searchParams.get('redirect_uri'),'https://dash.example.test/oauth/gemini');
+  const path='/oauth/gemini?code=PRIVATE_MARKER&state='+new URL(authorize_url).searchParams.get('state');
   for(const who of [null,'owner','member']){
     const denied=await f.get(who,path);
     assert.equal(denied.status,400);

@@ -1,6 +1,6 @@
 # Approval and return to Accounts
 
-Status: in-progress · 2026-12-18
+Status: in-progress · Claude hosted flow contained, automatic enrollment unresolved · 2026-12-18
 
 ## Contract
 
@@ -20,12 +20,13 @@ or supply a code after approval to make an automatic-return test pass.
   change from a popup closing or a page regaining focus.
 - A configured Google web client and OpenRouter can return to the console's
   own HTTPS address. OpenRouter mints an API key and requires an administrator.
-- Claude reuses Islands' existing Rust subscription OAuth client, scopes,
-  PKCE, exchange, profile lookup and account construction. The helper receives
-  the fixed `<PUBLIC_ORIGIN>/oauth/claude` HTTPS return. No installed app, native
-  URI, loopback listener, clipboard or code-entry field is part of the WebUI
-  flow. The earlier [native handoff](islands-login.md) is superseded. Legacy
-  explicit code endpoints remain compatible but never count as automatic return.
+- Claude stays visible but unavailable in the remote picker. The existing
+  subscription client rejected the configured hosted return. Remote
+  `provider=claude,flow=browser` returns HTTP 422 (`unsupported`) before helper
+  launch or any job replacement. No popup, spinner, success message, code-entry,
+  native-app or server-browser alternative is offered. The earlier
+  [native handoff](islands-login.md) remains superseded. Local/native login and
+  explicit legacy code APIs remain compatible; neither counts as automatic WebUI enrollment.
 - No provider page is embedded or proxied. Never access a provider's DOM,
   credentials, clipboard or cookies. Do not install a separate receiver.
 
@@ -53,33 +54,36 @@ or supply a code after approval to make an automatic-return test pass.
    revoked roles and prior attempts. Record actual approval and simulated
    provider results separately. Live subscription consent is a separate explicitly authorized verification step.
 
-## Claude field trace and validation
+## Claude containment and validation
 
-`provider=claude,flow=browser` → validated configured origin + `/oauth/claude`
-→ helper `LLMUX_WEBUI_RETURN` → `Challenge::web` → existing subscription
-`oauth::authorize_url` (client/scopes/state/PKCE) → provider GET code/state
-→ exact route, initiating session, current role/revision and state check
-→ pending callback only → authorized CSRF-checked status POST
-→ `Challenge::finish` exchanges the same client/redirect/PKCE and resolves profile
-→ `claude_account` → fresh current session/grant/daemon checks
-→ private registration socket → persisted identity receipt → fresh roster and row focus.
+`provider=claude,flow=browser` → authenticated control validation →
+`remote-login.start` → HTTP 422 `unsupported`, before looking up or replacing
+an existing job, generating state, or launching a helper. The remote picker
+uses the blocked method and the existing `@2lab.ai/ui` drawer/provider controls.
+An unavailable selection cannot reserve a popup, send a start/status request,
+show progress or claim a connected account. Existing pending Gemini, Codex and
+Grok attempts remain usable even if the rejected request asks for replacement.
 
-No browser-provided redirect is accepted. Callbacks reject duplicate code/state and credential-bearing fields,
-fragments, state mismatch, other sessions and replay. Provider GET
-cannot register; role revocation or cancellation before commit prevents saving.
-The existing eight-job cap, five-minute approval deadline, matched-return
+For supported hosted providers, callbacks still reject duplicate code/state and
+credential-bearing fields, fragments, state mismatch, other sessions and replay.
+Provider GET cannot register; role revocation or cancellation before commit prevents
+saving. The existing eight-job cap, five-minute approval deadline, matched-return
 25-second grace, 15-second commit and 30-second receipt remain bounded.
 `/api/islands-login/*` returns 410; normal Islands `/llmux/*` remains independent.
-The picker keeps the existing `@2lab.ai/ui` drawer and provider controls.
 
-`claude-login.browser.mjs` runs actual `server.mjs` HTTP and callback HTML/CSP,
-with synthetic SSO, daemon and provider/helper. The provider's approval form
-navigates to the configured return itself. Chromium, WebKit and Firefox cover
-normal, COOP-isolated, popup-blocked and cancelled attempts. No driver action
-occurs after approval. Unit/HTTP tests separately cover role revocation,
-cross-session return, replay, denial and callback deadline grace.
+`claude-login.browser.mjs` checks unavailable Claude, no popup/request/poll/registration,
+and selectable Codex/Grok/Gemini. Shared successful callbacks now use a **Gemini fixture**.
+The test runs actual `server.mjs` HTTP and callback HTML/CSP with synthetic SSO,
+daemon and provider/helper. The mock provider navigates to its configured return
+after approval. Normal, COOP-isolated, popup-blocked and cancelled attempts retain
+their security checks. No driver action occurs after approval. Unit/HTTP tests
+separately cover the typed 422, no helper launch, preservation of pending jobs,
+role revocation, cross-session return, replay, denial and callback deadline grace.
 
-As of 2026-12-18, the live authorization page accepts the HTTPS return and shows
-the same subscription client/scopes. Real approval, backend redirect, token
-exchange and automatic registration remain unverified. Synthetic passing tests
-cannot close that live verification gap.
+On 2026-12-18 the actual provider rejected the configured Claude hosted callback
+with “is not supported by client.” The prior claim that the consent page established
+HTTPS-return support was incorrect. The shared client/scopes/PKCE core is not evidence
+of redirect registration. This observation concerns the existing subscription client
+and configured hosted flow. Simulated successful returns do not establish live
+provider acceptance, token exchange or enrollment. The change contains the defect;
+automatic Claude WebUI enrollment is still unresolved.

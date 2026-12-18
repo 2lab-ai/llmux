@@ -85,7 +85,8 @@ only the request you just started. If the pop-up is blocked, choose
 **로그인 창 열기**. If the script cannot open a window, this action uses a standard browser link.
 Keep the accounts tab open. A shared WebUI with the
 [server helper](../webui/README.md#provider-sign-in-without-a-host-desktop)
-handles hosted sign-in in the browser, including Claude.
+handles the supported sign-in methods below. Claude remains visible but unavailable
+in this shared WebUI.
 
 - **ChatGPT · Codex** and **Grok** use device approval. Enter the displayed
   code on the provider's page if prompted. ChatGPT may require enabling
@@ -97,14 +98,12 @@ handles hosted sign-in in the browser, including Claude.
   server-side OAuth client and register the web redirect. The menu indicates
   when credentials are missing. Read the [provider terms and account suspension risk](configuration.md#gemini-accounts)
   before starting.
-- **Claude** opens its subscription approval page directly in the browser.
-  Approve there; the return goes to the WebUI, the login popup closes, and
-  the console shows the verified account automatically. The server reuses
-  the same subscription OAuth client, PKCE flow and account creation as
-  Islands. No app installation, code entry or clipboard access is needed.
-  Identity-only web sign-in and API billing are separate flows. See the
-  [verification scope](../webui/README.md#approval-and-automatic-return)
-  for the distinction between browser fixtures and live provider grants.
+- **Claude** is marked **웹 로그인 미지원** and cannot be selected for remote
+  sign-in. The current hosted flow cannot automatically connect a Claude
+  subscription: the provider rejected the configured return for its existing
+  subscription client. The console starts no login, opens no window and offers
+  no code-entry, native-app or server-browser fallback. Local/native Claude login
+  remains unchanged. See the [verification scope](../webui/README.md#approval-and-automatic-return).
 
 The original session has five minutes for approval. A validated return near
 the deadline has bounded time to finish exchange and registration. Cancel an

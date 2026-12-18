@@ -14,23 +14,28 @@ user-facing contract) and the [responses compatibility spec](responses-compatibi
 ## WebUI sign-in
 
 The shared [account dashboard](web-dashboard.md#connect-a-subscription)
-uses HTTPS returns for Claude, a configured Google web client and OpenRouter;
-Codex and Grok use device authorization. Claude uses the same subscription
-client and scopes (including `user:inference`), token exchange and account
-construction as CLI/TUI/Islands, with the fixed `/oauth/claude` web return.
-It does not substitute identity-only OAuth or paid API enrollment. The browser
-does not need an installed receiver. Model transport, output/context limits,
-tools, images, reasoning, streaming, errors, usage and billing remain unchanged.
+uses HTTPS returns for a configured Google web client and OpenRouter;
+Codex and Grok use device authorization. **Claude hosted WebUI login is unavailable.**
+On 2026-12-18 the provider rejected the configured hosted callback for the
+existing subscription client with “is not supported by client.” Reusing the
+CLI/TUI/Islands client, scopes, PKCE and exchange does not register a new return URI.
+This finding concerns that client and hosted flow, not all possible Claude OAuth clients.
 
-Evidence on 2026-12-18 includes
-`hosted_challenges_pin_the_redirect_and_refuse_a_different_login_before_exchange`,
-`codex_approval_is_polled_and_tokens_never_reach_the_handoff`, the
-[WebUI helper tests](../webui/test/remote-login.test.mjs) and the
+The picker leaves Claude visible and disabled. Remote
+`provider=claude,flow=browser` returns HTTP 422 (`unsupported`) before helper
+launch or job replacement, with no manual-code, native-app or server-browser
+fallback. Local/native Claude login and explicit legacy code APIs remain unchanged.
+Model transport, output/context limits, tools, images, reasoning, streaming, errors,
+usage and billing remain unchanged.
+
+Containment evidence on 2026-12-18: `Claude browser start is unsupported before
+helper launch or job creation` and the pending Gemini/Codex/Grok preservation cases
+in [WebUI helper tests](../webui/test/remote-login.test.mjs), the authenticated 422
+[HTTP test](../webui/test/access-http.test.mjs), and the disabled Claude picker in the
 [actual-server browser fixture](../webui/test/claude-login.browser.mjs).
-These use simulated grants. Claude's real authorization page accepted the HTTPS
-return and showed subscription consent; real approval, backend redirect and
-token exchange remain **untested**, not unsupported. Individual provider accounts
-can have additional approval restrictions.
+Shared successful callback tests use a Gemini fixture. They prove WebUI control
+behavior with simulated grants, not provider redirect support or real enrollment.
+Claude automatic enrollment remains unresolved.
 
 ## Frontend transport matrix
 

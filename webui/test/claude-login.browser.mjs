@@ -1,7 +1,8 @@
 // Browser contract against the real WebUI HTTP server, SSO middleware,
 // subscription UI, control handler and callback page. Only external SSO,
 // daemon persistence and provider OAuth (including the helper subprocess) are
-// synthetic fixtures. This does not prove a real Rust token exchange. No native app exists.
+// synthetic fixtures. Claude must remain unavailable; supported hosted callbacks
+// use Gemini. This does not prove provider redirect support or a real token exchange.
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import https from 'node:https';
@@ -38,13 +39,13 @@ async function capture(page,path) {
 async function exercise(engine,name,scenario) {
   const dir=await mkdtemp(join(tmpdir(),'claude-webui-browser-'));
   const config=join(dir,'config.json'),access=config+'.web-access.json',helper=join(dir,'helper');
-  await writeFile(config,JSON.stringify({proxy:{api_key:'fixture-admin-key'},mode:'approval'}));
+  await writeFile(config,JSON.stringify({proxy:{api_key:'fixture-admin-key'},mode:'approval',gemini:{client_id:'fixture-client',client_secret:'fixture-secret'}}));
   await writeFile(access,JSON.stringify({version:1,revision:0,
     admins:[{email:'owner@example.test',subject:'U1'}],
     grants:[{email:'manager@example.test',subject:'U3',role:'account_manager'}]}));
   await installHelper(helper);
   const errors=[];
-  let output='',child,ctx,gateway,closing=false,approved=false,callbacks=0,clipboard=0,starts=0,cancels=0,rosters=0;
+  let output='',child,ctx,gateway,closing=false,approved=false,callbacks=0,clipboard=0,starts=0,cancels=0,rosters=0,statusReads=0;
   let callback,callbackStatus;
   const saved=()=>readFile(config+'.committed','utf8').catch(()=>null);
   const service=http.createServer(async(req,res)=>{
@@ -59,7 +60,7 @@ async function exercise(engine,name,scenario) {
     if(path==='/llmux/models')return json(200,{models:[]});
     if(path==='/llmux/dashboard') {
       const rows=[{name:'initial',type:'oauth',pool:'shared',healthy:true,status:'ok',revision:'R'.repeat(43)}];
-      if(await saved())rows.push({...rows[0],name:'kept-label'});
+      if(await saved())rows.push({...rows[0],name:'kept-label',type:'gemini'});
       return json(200,{guarded_writes:true,accounts:rows,pools:[{name:'shared',members:rows.map(row=>row.name)}]});
     }
     errors.push('unexpected-daemon:'+path);
@@ -84,11 +85,12 @@ async function exercise(engine,name,scenario) {
         const incoming=Buffer.concat(chunks);
         if(path==='/api/control/login/start') {
           starts++;
-          assert.deepEqual(JSON.parse(incoming),{provider:'claude',flow:'browser'});
+          assert.deepEqual(JSON.parse(incoming),{provider:'gemini',flow:'browser'});
         }
         if(path==='/api/control/login/cancel')cancels++;
+        if(path==='/api/control/login/status')statusReads++;
         if(path==='/api/control')rosters++;
-        if(path==='/oauth/claude') {assert.equal(approved,true);callbacks++;}
+        if(path==='/oauth/gemini') {assert.equal(approved,true);callbacks++;}
         assert.ok(!path.startsWith('/api/islands-login/'));
         const headers={...req.headers};
         for(const key of ['host','connection','content-length','accept-encoding'])delete headers[key];
@@ -97,7 +99,7 @@ async function exercise(engine,name,scenario) {
         const returned=Object.fromEntries(response.headers);
         for(const key of ['connection','content-length','content-encoding','transfer-encoding','keep-alive'])delete returned[key];
         const body=Buffer.from(await response.arrayBuffer());
-        if(path==='/oauth/claude') {
+        if(path==='/oauth/gemini') {
           callbackStatus=response.status;
           assert.equal(returned['cache-control'],'no-store');
           assert.match(returned['content-security-policy'],/default-src 'none'/);
@@ -129,11 +131,13 @@ async function exercise(engine,name,scenario) {
     tab.on('pageerror',error=>errors.push(error.name));
     await ctx.exposeBinding('__clipboard',()=>{clipboard++;});
     await ctx.addInitScript(({blocked})=>{
-      if(blocked) {
-        const open=window.open.bind(window);
-        let first=true;
-        window.open=(...args)=>{if(first){first=false;return null;}return open(...args);};
-      }
+      const open=window.open.bind(window);
+      window.__loginPopupAttempts=0;
+      window.open=(...args)=>{
+        window.__loginPopupAttempts++;
+        if(blocked && window.__loginPopupAttempts===1)return null;
+        return open(...args);
+      };
       if(navigator.clipboard)Object.defineProperty(navigator.clipboard,'readText',{value:async()=>{await window.__clipboard();throw new Error();}});
       addEventListener('paste',()=>window.__clipboard(),true);
     },{blocked:scenario==='blocked'});
@@ -141,8 +145,8 @@ async function exercise(engine,name,scenario) {
       const req=route.request(),url=new URL(req.url()),path=url.pathname;
       try {
         if(url.origin===origin)return await route.continue();
-        if(url.origin==='https://claude.ai' && path==='/oauth/authorize') {
-          assert.equal(url.searchParams.get('redirect_uri'),origin+'/oauth/claude');
+        if(url.origin==='https://accounts.google.com' && path==='/o/oauth2/v2/auth') {
+          assert.equal(url.searchParams.get('redirect_uri'),origin+'/oauth/gemini');
           assert.equal(url.searchParams.get('code_challenge_method'),'S256');
           assert.match(url.searchParams.get('state'),/^[\w-]{43}$/);
           callback=new URL(url.searchParams.get('redirect_uri'));
@@ -151,7 +155,7 @@ async function exercise(engine,name,scenario) {
           return await route.fulfill({contentType:'text/html',headers:scenario==='isolated'?{'cross-origin-opener-policy':'same-origin'}:{},
             body:'<!doctype html><title>Test subscription provider</title><form action="/approve" method="post"><button>Approve</button></form>'});
         }
-        if(url.origin==='https://claude.ai' && path==='/approve' && req.method()==='POST') {
+        if(url.origin==='https://accounts.google.com' && path==='/approve' && req.method()==='POST') {
           assert.ok(callback);
           approved=true;
           // The provider returns itself after approval. No test step copies
@@ -170,17 +174,31 @@ async function exercise(engine,name,scenario) {
     await tab.locator('button[data-su="account"]').first().waitFor();
     await tab.locator('button[data-su="add"]').first().click();
     assert.doesNotMatch(await tab.locator('ui-drawer.su-panel').innerText(),/Islands|수동 연결|클립보드/);
-    if(process.env.SHOT_DIR && scenario==='normal')await capture(tab,join(process.env.SHOT_DIR,name+'-claude-picker.png'));
+    const unavailable=tab.locator('[data-su="login-oauth"]');
+    assert.equal(await unavailable.isVisible(),true);
+    assert.equal(await unavailable.isDisabled(),true);
+    assert.match(await unavailable.innerText(),/웹 로그인 미지원/);
+    assert.match(await unavailable.innerText(),/현재 WebUI.*Claude 구독을 자동 연결할 수 없/);
+    for(const provider of ['codex','grok','gemini'])assert.equal(await tab.locator('[data-su="login-'+provider+'"]').isEnabled(),true);
+    // Even a stale/dispatched click cannot reserve a popup or start a job.
+    await unavailable.dispatchEvent('click');
+    assert.equal(await tab.evaluate(()=>window.__loginPopupAttempts),0);
+    assert.equal(ctx.pages().length,1);
+    assert.equal(starts,0);
+    assert.equal(statusReads,0);
+    assert.equal(await saved(),null);
+    assert.doesNotMatch(await tab.locator('ui-drawer.su-panel').innerText(),/Islands|수동 연결|클립보드|서버 브라우저/);
+    if(process.env.SHOT_DIR && scenario==='normal')await capture(tab,join(process.env.SHOT_DIR,name+'-claude-unavailable.png'));
     let popup;
     if(scenario==='blocked') {
-      await tab.locator('[data-su="login-oauth"]').click();
+      await tab.locator('[data-su="login-gemini"]').click();
       await tab.locator('.su-popup-blocked:not([hidden])').waitFor();
       const waiting=ctx.waitForEvent('page',{timeout:limit});
       await tab.locator('[data-login-link]').click();
       popup=await waiting;
     } else {
       const waiting=ctx.waitForEvent('page',{timeout:limit});
-      await tab.locator('[data-su="login-oauth"]').click();
+      await tab.locator('[data-su="login-gemini"]').click();
       popup=await waiting;
     }
     popup.setDefaultTimeout(limit);
@@ -213,14 +231,14 @@ async function exercise(engine,name,scenario) {
       rowFocused:document.activeElement?.dataset.target==='kept-label',path:location.pathname,
       rows:document.querySelectorAll('[data-target="kept-label"][data-su="account"]').length,
       modal:document.querySelectorAll('ui-drawer[open],ui-dialog[open]').length}));
-    assert.equal(await saved(),'claude','exactly one persisted registration');
+    assert.equal(await saved(),'gemini','exactly one persisted registration');
     assert.ok(rosters>=2);
     const result={approved,registrations:1,callbacks,callbackStatus,clipboard,starts,
       returned:popup.isClosed()&&ctx.pages().length===1,...observed,errors};
     console.log(name,scenario,JSON.stringify(result));
     assert.deepEqual(result,{approved:true,registrations:1,callbacks:1,callbackStatus:200,clipboard:0,starts:1,returned:true,
       shown:true,focused:true,rowFocused:true,path:'/accounts',rows:1,modal:0,errors:[]});
-    if(process.env.SHOT_DIR)await capture(tab,join(process.env.SHOT_DIR,name+'-claude-'+scenario+'.png'));
+    if(process.env.SHOT_DIR)await capture(tab,join(process.env.SHOT_DIR,name+'-gemini-'+scenario+'.png'));
   } finally {
     closing=true;
     if(child?.exitCode===null && !child.signalCode){child.kill();await once(child,'exit');}

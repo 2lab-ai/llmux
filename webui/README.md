@@ -152,9 +152,9 @@ The operator completes sign-in in their own browser. The helper keeps provider
 tokens server-side and supplies the authorized account to the local daemon
 only after the console rechecks the original session and grant. See the
 [browser handoff](../docs/web-dashboard.md#connect-a-subscription) for
-provider-specific steps. Hosted flows, including Claude, need only a browser.
-Preserve the public HTTPS origin and forward GET requests to `/oauth/claude`,
-`/oauth/gemini` and `/oauth/openrouter/<nonce>` directly to this server. Exclude
+provider-specific steps. Hosted returns are available for a configured Google
+web client and OpenRouter. Preserve the public HTTPS origin and forward GET
+requests to `/oauth/gemini` and `/oauth/openrouter/<nonce>` directly to this server. Exclude
 callback codes/state and all login bodies from access, analytics and proxy/error
 logs, including reverse-proxy errors that record the request URI. Disabling access
 logging alone does not remove URI fields from proxy error logs. Bypass
@@ -168,11 +168,15 @@ redirect URI for the web OAuth client that the helper and daemon both use.
 A client registered only for a desktop loopback URI cannot receive this
 web return. Do not replace a client used by existing accounts without
 planning reauthorization. Standalone desktop login still uses loopback.
-Claude reuses the subscription OAuth client, scopes, PKCE, token exchange and
-account construction used by CLI/TUI/Islands, with the fixed server-selected
-`<PUBLIC_ORIGIN>/oauth/claude` return instead of a loopback listener. A browser
-cannot supply another return address. The same helper owns the entire exchange;
-no provider token or verifier is sent to the browser.
+Claude hosted WebUI login is unavailable. On 2026-12-18 the provider rejected
+the configured hosted callback for the existing subscription client with
+“is not supported by client.” Sharing CLI/TUI/Islands OAuth code does not register
+a new redirect URI. The picker keeps Claude visible with an unavailable explanation;
+`provider=claude,flow=browser` returns HTTP 422 (`unsupported`) before helper launch
+or existing-job replacement. It opens no approval window and offers no manual-code,
+native-app or server-browser fallback. Local/native login and explicit legacy code
+APIs remain unchanged. This contains the failed hosted flow; it does not complete
+automatic Claude enrollment.
 
 The previous WebUI-to-Islands bridge is retired. `/api/islands-login/*` returns
 410 so already-open native attempts stop. The WebUI emits no native launch URI
@@ -262,7 +266,7 @@ use isolated test data and require no live provider grants.
 
 With the pinned UI build present, a development machine with Playwright and
 its browsers can run the isolated browser check from the repository root.
-The Claude check also uses OpenSSL to create a temporary local HTTPS certificate.
+The hosted-login check also uses OpenSSL to create a temporary local HTTPS certificate.
 
 ```sh
 node webui/test/approval.browser.mjs chromium webkit firefox
@@ -276,17 +280,19 @@ to run with Chrome's normal popup blocking enabled. The browser uses fixture
 origins and no real provider grants. For Codex and Grok it presses the
 provider's approval button once, then observes the window count, original
 tab, row focus and dismissal of the editor without any further input.
-The Claude browser test runs the actual `server.mjs` HTTP, SSO middleware,
-control handler, subscription UI and callback response behind a temporary local
-HTTPS proxy, preserving browser cookies and Origin headers. It substitutes external
-SSO, the daemon and provider/helper exchange; it covers approval, COOP isolation,
-blocked-popup retry and cancellation, including exactly one persisted receipt
-and no input after approval. The HTTP tests cover cross-session access, role
+The `claude-login.browser.mjs` test checks that Claude stays visible and disabled,
+with no popup, login request, polling or registration, while other subscription
+providers remain selectable. Its successful hosted callbacks use a **Gemini fixture**.
+It runs the actual `server.mjs` HTTP, SSO middleware, control handler, subscription UI
+and callback response behind a temporary local HTTPS proxy, preserving browser
+cookies and Origin headers. External SSO, the daemon and provider/helper exchange
+are synthetic. It covers approval, COOP isolation, blocked-popup retry and cancellation,
+including exactly one persisted receipt and no input after approval. The HTTP tests cover cross-session access, role
 revocation and replay separately. Set `SHOT_DIR` to an existing directory to
 capture the provider picker and the verified account.
 
-**Verification scope, 2026-12-18:** automated tests use simulated provider grants.
-The real Claude subscription client and consent page accept the configured HTTPS
-return at the authorization-page stage. Actual provider approval, backend redirect,
-token exchange and live automatic registration have not yet been verified. The
-fixture result is not a claim that a real account completed the exchange.
+**Verification scope, 2026-12-18:** the observed Claude hosted callback was
+rejected by the provider. Earlier simulated success did not establish redirect
+support. Automated tests now prove containment and shared callback behavior with
+simulated grants; they do not prove a real provider exchange or account enrollment.
+Claude automatic enrollment remains unavailable in this WebUI.
