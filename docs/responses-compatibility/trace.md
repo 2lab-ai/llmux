@@ -207,8 +207,8 @@ reason (contract §9):
 
 | `tool_args` | normal `completed` | `incomplete` / capped |
 | --- | --- | --- |
-| valid JSON **object** (`{"v":42}`) | `tool_use` with that input — unchanged | same (the cap landed after the JSON closed) |
-| empty string | `tool_use` with `{}` — a genuinely completed no-arg call, still supported | tool **never executable**: block dropped from the aggregate, and the stream is given a truncation marker (below) |
+| valid JSON **object** (`{"v":42}`) | `tool_use` with that input — unchanged | preserve completed calls only; a parseable prefix is not completion |
+| empty string | `tool_use` with `{}` — a genuinely completed no-arg call, still supported | confirmed no-arg call: `{}`; interrupted or unconfirmed: mark and drop |
 | non-empty, unparseable | **protocol error** — `event: error` / aggregate `None` / 502 | block dropped from the aggregate |
 | non-empty, parses to a non-object | **protocol error** | block dropped from the aggregate |
 
@@ -224,30 +224,30 @@ preserved verbatim and `stop_reason: "max_tokens"` still reports why — the tur
 was cut, so a missing tool is the honest rendering, and the client is told to continue
 rather than to run anything.
 
-**The stream leg cannot retract, so it marks instead.** By the time a cap fires, the
-tool's `content_block_start {"type":"tool_use", id, name, "input":{}}` is already on
-the wire. Where partial arguments were streamed, the client's accumulated
-`partial_json` is already unparseable and the block is inert. Where NO arguments
-arrived (the interrupted no-arg case), the accumulation would parse as nothing at all
-and a lenient client could materialize `{}` and execute it — so before closing an
-interrupted tool block the converter emits one final
-`input_json_delta {"partial_json": "{"}`. That single byte is a deliberate, documented
-truncation marker: it makes the accumulated argument JSON unparseable for every client,
-so an interrupted tool can never become an executable `{}` on either leg.
+**Confirmation is independent of JSON validity.** A valid `output_item.done`
+without `status` is provisional. A successful turn can confirm it. A cap, even
+one without `response.output`, keeps only explicitly completed calls. An item
+with `status: completed` and valid arguments can finish before the terminal.
+An omitted status can preserve Done. An explicit status other than `completed`
+(including null) contradicts Done, even on a retry or cap. Validate repeated
+arguments too. Fail before releasing buffered calls; previously delivered
+stops cannot be taken back. A missing `type` cannot bypass the cap rule.
+Item and call identifiers must agree. Unaddressed argument data cannot choose
+between parallel calls.
 
-The marker is appended to the block's `tool_args` BUFFER (not emitted directly), so the
-ordinary `pump` delivers it whenever that block reaches the wire. It therefore covers
-tool items that were still BUFFERED when the cap fired as well as the one holding the
-wire — a buffered call would otherwise be wired by the terminal flush and emitted as a
-pristine `input: {}`. The condition is per tool item: marked when the item is NOT
-`done` and its accumulated arguments would still parse into something (an empty buffer,
-or a scalar/array that is valid JSON but not a valid `input`). A tool closed by its own
-`output_item.done` before the cap is untouched and keeps its arguments — including a
-genuinely argument-less one, which stays `{}` on both legs (T2 test 5).
+**Claude Code:** `translate_converter` enables confirmed-only delivery for
+Messages requests from `claude-cli/`, including rerouted helpers. Hold the
+start until confirmation. On a cap, close any open text or thinking block,
+remove unconfirmed calls, then drain the remaining blocks in order. Only
+announced calls appear in the streamed review result. With a scripted stream,
+Claude Code 2.1.347 returned a tool validation error for a malformed placeholder;
+withholding the announcement avoids that attempt entirely.
 
-This is the one place stream and aggregate legs differ in CONTENT; they never differ in
-`stop_reason`. Surfacing the partial arguments as a *labelled* non-executable block has
-no Anthropic wire representation and stays out of scope.
+**Other streaming clients:** retain incremental argument delivery. An interrupted
+block can already be on the wire. `mark_interrupted_tools` appends `{` to an
+empty or parseable buffer before flushing it, including buffered siblings.
+A parser must reject that JSON rather than attempt the tool. The aggregate
+drops those calls; both modes return `max_tokens`.
 
 **4. Side effects** — `self.finished = true`, `self.stop_reason`, `self.usage`,
 `self.cached_input_tokens`, `self.raw_usage` set exactly as on the completed path.
@@ -332,25 +332,28 @@ message item), so keying on the item alone still scrambles them into one block a
 `A1B1A2B2`. A block is therefore one (item, part) pair.
 
 ```
-event                                  → item_key(event)                  (new)
-  item_id                              → "id:{item_id}"
-  else item.id                         → "id:{item.id}"
-  else output_index                    → "idx:{output_index}"
-  else                                 → None  (legacy: "whatever is active")
+event                                  → OutputItems::event → bind
+  item_id or item.id / output_index    → one stable slot; aliases may arrive later
+  call_id on a function or arguments   → same slot even without item ID or index
+  sparse argument delta or snapshot    → PendingArguments → resolve_pending in receipt order
+  conflicting addresses or types       → protocol error, even for ignored items or on a cap
+  unaddressed legacy delta             → only the unique open tool, never the wire slot
+  unaddressed snapshot or completion   → count earlier, including provisional, calls too
+  sequential content with no addresses → active item of the same kind
+  terminal output                      → reserve explicit owners, verify full_layout
+                                          before using offsets; otherwise match content
+                                          only to a unique compatible item
 
-event                                  → part_index(event)                (new)
-  content_index                        → that                (message content)
-  else summary_index                   → that                (reasoning summaries)
-  else                                 → 0   (item-level events address part 0,
-                                              the part every item starts with)
+event                                  → part_index(event)
+  content_index                        → message content part
+  else summary_index                   → reasoning summary part
+  else                                 → 0 (first part)
+  signed reasoning                     → separate part with no numeric index
 
-part_key(event) = "{item_key}#{part_index}"   — None when item_key is None
-
-part_key → route(key, item, kind)      → position in self.blocks          (new)
-  existing block with same key+kind    → that block          (NEVER "the last block")
-  key present, no match                → push a new block, key + item recorded
-  key absent, active block same kind   → the active block    (legacy behavior)
-  key absent, otherwise                → push a new block
+(item, part)                           → position_of → position in self.blocks
+  existing part                        → reuse that block
+  new content or summary part          → route → push_block
+  argument for an unknown tool         → protocol error
 
 response.output_text.delta             → blocks[pos].text     += delta
 response.reasoning_summary_text.delta  → blocks[pos].text     += delta
@@ -360,34 +363,40 @@ response.function_call_arguments.delta → blocks[pos].tool_args += delta
   then                                 → pump(pos)
 ```
 
-Accumulation and wire emission are now **two separate concerns**. `AggBlock` gains
-`key` (part identity), `item` (the part-independent half, for item-level lifecycle
-events), `wire_index: Option<usize>` (the Anthropic index while the block is open) and
+Accumulation and wire emission are **two separate concerns**. `AggBlock` stores
+`item` (the upstream slot), `part` (the content or summary part within that slot),
+`wire_index: Option<usize>` (the Anthropic index while the block is open) and
 `emitted: usize` (bytes already sent as deltas). `pump(pos)` emits the
 un-emitted tail of block `pos` — but only when `pos` is the block currently open on
 the wire, because Anthropic SSE allows exactly one open content block at a time.
-Anything else stays buffered in the `AggBlock` and is flushed later. Nothing is ever
-discarded.
+Other payloads stay buffered until the slot is free or terminal validation
+rules out the call. A client that needs confirmed tools holds back the entire
+call, including its start. Other clients keep incremental argument deltas.
 
 **Wire arbitration (who holds the single open block):**
 
 ```
-output_item.added(function_call)  → route_new(key, ToolUse), record call_id/name
-                                  → pump+close whatever is open, then open the tool
-                                    (a tool block takes and KEEPS the wire)
-output_item.added(message)        → route_new(key, Text); open it only if the wire
-                                    is free (a running tool block is not preempted)
+output_item.added(function_call)  → bind the item, call ID and name; Claude Code
+                                    waits for confirmation before the start
+output_item.added(message)        → append each initial text prefix once; validate repeats
+start_wire(text)                  → known phase, or a new scoped reference per segment;
+                                    without a session, stream without a reference
+close_wire(text)                  → record the exact byte range sent under that reference
+validated terminal                → remember each segment's scoped fingerprint and phase
 text/thinking delta               → accumulate; open the wire for it only if free
+address bridge                    → replay queued arguments, closes and retries in order;
+                                    validate this event, then flush_pending()
 function_call_arguments.delta     → accumulate; pump if that tool holds the wire
 content_part.done(part_key)       → mark THAT part done; if it holds the wire:
   (+ reasoning_summary_part.done)   pump, close, release → flush_pending(), so a
                                     buffered sibling part starts streaming at once
                                     instead of draining at the terminal event
-output_item.done(item_key)        → mark EVERY part of that item done; if one of
-                                    them holds the wire: pump, close, release →
-                                    flush_pending()
-                                    (key absent → applies to the open block: legacy)
-terminal (complete/incomplete)    → flush_all() to exhaustion, then the tail
+output_item.done(item_key)        → close finished parts; provisional tools hold
+                                    the slot until confirmed or interrupted
+terminal with failed status/error → record usage and fail before releasing any new call
+terminal (complete/incomplete)    → reconcile snapshots, validate, then flush_all()
+terminal validation error         → discard this event’s staged bytes; emit one
+                                    error, retaining the reported usage
 flush_pending()                   → while the wire is free and some block is PENDING,
                                     open it in ITEM/PART ORDER, pump; close it if it
                                     is already done, else leave it open for deltas
@@ -406,9 +415,32 @@ wires-and-closes a block, which permanently removes it from the pending set.
 
 Tool blocks hold the wire rather than yielding to interleaved text because a tool
 block **cannot be split**: two Anthropic `tool_use` blocks for one upstream call would
-be two half-written calls. A text block splits harmlessly — clients concatenate text
-blocks — and the AGGREGATE merges by key, so the text stays whole and in item order
-there regardless of how the wire sliced it.
+be two half-written calls. Some clients display only the last text block. After
+an ID-only close, keep the text block available for its first snapshot unless
+another item needs the wire. An interleaved message can still span several wire
+blocks. The aggregate joins them by item and part, in original item order.
+
+Text and reasoning use separate legacy cursors. A fragment addressed by just
+an index or an ID can be part of an existing message or a new one. Keep its
+receipt sequence while the identity is unresolved. Do not start a later block
+(including a confirmed tool) ahead of it. When a link arrives, bind **both**
+addresses and replay the writes in order. The oldest event for each part sets
+its position, even if a later announcement already allocated a block for it.
+Reorder only the suffix that has never reached the wire. Published indexes
+and the current open block stay fixed.
+
+At terminal, consider the queued and delivered bytes on both sides of a
+possible link. Before using a full layout or matching a shorter array, check
+all announced prefixes, ordered deltas and complete text parts. An empty
+content array supplies no bytes. A surviving match still has to pass exact
+replay; seeing a delta somewhere in a snapshot does not authorize a gap.
+Exactly one candidate must fit the full text. Incompatible IDs,
+indexes or distinct full snapshots can rule out all prior owners. Then replay
+the independent message against its own snapshots, even if the final array
+omits it. With no output array, a named and closed message can stand beside an
+empty announcement without borrowing its phase. Never use these text rules
+for arguments. Consecutive identical anonymous closes are retries; a new
+announcement starts another message.
 
 **Upstream text is relayed verbatim.** Deltas are appended byte-for-byte; there is no
 regex, no scrub, no filter. Literal XML, `<…>`-looking text, or anything else
@@ -420,23 +452,42 @@ reach the wire, so indexes stay dense and monotonic. `saw_tool_use` is unchanged
 item announcement creates its part-0 block, so a delta for `content_index: 0` reuses
 it and no duplicate empty block is produced.
 
-**5. Error paths** — a `function_call_arguments.delta` whose key matches no known
-tool item (arguments for an item never `added`) is dropped with a `debug!`: inventing
-a `tool_use` with an empty id/name would be worse than losing it. Legacy keyless
-argument deltas keep today's behavior (applied only when a tool block is active).
-Unparseable/non-object accumulated arguments then meet the §3b rule at terminal time.
+**5. Error paths** — a missing item ID or index can wait only if an already
+announced call could own it. Queue later tool bytes and completions behind
+that gap; replay them through the same prefix and completion checks when the
+aliases link. Resolve legacy unaddressed deltas at their place in this queue:
+apply earlier closes first, excluding calls announced after the delta. A retry
+snapshot still checks every possible owner. Repeated announcements must match
+the original prefix. A tool that has closed without arguments can receive
+its final snapshot, but not the next call's incremental input. On a cap an
+unlinked queue may be discarded if it can affect only unfinished calls and
+contains no explicit completion or conflicting status. A missing link on
+success, ambiguity or a contradiction is a protocol error, not permission
+to use the wire holder.
 
-**6. Output** — every upstream item's content reaches the client: text verbatim, tool
-arguments complete. Anthropic indexes remain dense, every opened block is closed
-exactly once, and `content_block_stop` precedes `message_delta`.
+The terminal batch must account for every streamed slot, including hidden
+items, before an offset can supply an index. A single anonymous tool entry
+can only repeat a complete, byte-identical input already linked to its indexed
+slot. Never assign two unidentified tools by position. In a partial batch,
+an item ID, explicit index or prior input must corroborate new arguments
+when a same-name indexed sibling with no input is omitted. The call ID
+alone cannot distinguish a mislabelled
+retry in this case. A new call needs its own name and call ID. An invalid
+terminal batch cannot release recovered calls, even on an output cap.
+See §3b for invalid JSON.
 
-**7. Observability** — `debug!` on an unroutable argument delta (provider tag + key).
+**6. Output** — on success the client receives the original text and complete
+arguments. Anthropic indexes remain dense, every opened block closes exactly
+once, and `content_block_stop` precedes `message_delta`.
+
+**7. Observability** — `error` on the stream or HTTP 502 for aggregate JSON.
+A later terminal event can still report metered usage after delivery fails.
 
 ---
 
 ## Contract tests (derived from the arrows above)
 
-All in `src/provider/responses.rs::tests` *(new module)*; gate
+All in `src/provider/responses.rs::tests`; gate
 `cargo test provider::responses`.
 
 | # | Test | Source § | Catches |
@@ -467,12 +518,36 @@ All in `src/provider/responses.rs::tests` *(new module)*; gate
 | 24 | `content_part_done_releases_the_wire_for_the_next_part` | T3 §3 arbitration | part-level `done` ignored → siblings drain only at the tail |
 | 25 | `a_buffered_argumentless_tool_call_still_reaches_the_stream` | T3 §3 pending | "pending = has bytes" → a zero-byte buffered call is in the aggregate but never on the wire |
 | 26 | `a_buffered_tool_call_interrupted_by_the_cap_is_inert_on_the_stream` | §3b marker | marking only the wire holder → a buffered call is flushed as a pristine runnable `{}` |
+| 27 | `terminal_anonymous_items_do_not_count_emitted_blocks` | T3 §3 | hidden reasoning shifting a later call or message |
+| 28 | `terminal_cap_overrules_a_statusless_item_before_its_block_can_close` | T2 §3b | an executable stop before the cap revokes a provisional call |
+| 29 | `terminal_recovery_releases_no_calls_when_a_later_item_is_invalid` | T3 §3 | releasing calls from a rejected terminal batch |
+| 30 | `sparse_tool_parallel_closes_use_call_ids_even_before_delivery` | T3 §3 | assigning reverse-order completions to the open wire block |
+| 31 | `sparse_tool_call_binds_late_addresses_on_arguments_or_terminal` | T3 §3 | missing an alias supplied after a tool announcement |
+| 32 | `sparse_tool_legacy_terminal_validates_every_id_before_releasing_calls` | T3 §5 | releasing calls from a batch with duplicate or invalid IDs |
+| 33 | `sparse_tool_conflicting_and_ambiguous_completions_never_claim_the_wire` | T3 §5 | guessing between two possible owners |
+| 34 | `anonymous_snapshots_skip_ignored_or_omitted_items_without_repeating_text` | T3 §3 | emitting `helhello` for a prefix followed by a final snapshot |
+| 35 | `anonymous_text_ignores_a_null_call_id_but_tool_ids_still_require_strings` | T3 §5 | treating a null non-tool field as an address |
+| 36 | `sparse_tool_unlinked_snapshot_needs_a_later_address_bridge` | T3 §5 | missing or inventing an owner for a sparse completion |
+| 37 | `sparse_tool_repeated_announcement_is_not_an_argument_delta` | T3 §3 | duplicating a replayed argument prefix |
+| 38 | `sparse_tool_terminal_with_two_anonymous_owners_cannot_guess_by_position` | T3 §5 | assigning terminal arguments by order alone |
+| 39 | `ownership_sparse_deltas_wait_for_an_explicit_bridge`, `ownership_interleaved_sparse_arguments_keep_byte_and_call_order`, `ownership_joint_argument_address_can_bridge_two_sparse_prefixes` | T3 §3 | losing or reordering deltas before alias resolution |
+| 40 | `ownership_terminal_only_call_does_not_take_an_announced_slot`, `ownership_unrelated_terminal_item_cannot_inherit_an_unfinished_call`, `ownership_anonymous_terminal_can_only_repeat_complete_indexed_input` | T3 §5 | borrowing another call's identity or authorizing new input by offset |
+| 41 | `ownership_unaddressed_retry_cannot_supply_a_parallel_call`, `ownership_partial_parallel_batch_needs_evidence_for_new_arguments` | T3 §5 | a sibling running with another call's input |
+| 42 | `ownership_ignored_item_cannot_become_a_tool`, `ownership_untyped_terminal_requires_a_real_owner` | T3 §5 | type changes or unknown item completions |
+| 43 | `ownership_compact_*`, `ownership_full_layout_*`, `ownership_two_unidentified_*`, `ownership_terminal_explicit_index_*` | T3 §3 | confusing compact offsets with explicit indexes, or losing signed reasoning |
+| 44 | `ownership_anonymous_snapshot_finishes_addressed_text_once`, `ownership_ambiguous_text_is_not_replayed_as_a_third_message` | T3 §3 | replaying streamed text on an anonymous snapshot |
+| 45 | `sparse_text_keeps_its_place_before_later_messages_and_tools`, `announced_text_cannot_overtake_a_linked_sibling_waiting_for_the_wire` | T3 §3 | a later message or tool starting before a delayed message |
+| 46 | `late_start_keeps_the_position_of_the_first_deferred_byte`, `sparse_text_validates_a_late_announcement_in_receipt_order` | T3 §3 | reordering an earlier fragment or counting an announced prefix twice |
+| 47 | `sparse_text_checks_both_queued_snapshots_before_joining_late_aliases`, `replayed_text_keeps_both_addresses_when_a_late_start_names_only_one` | T3 §3, §5 | confusing a continuation with a separate message or letting a tool reuse its address |
+| 48 | `compact_output_matches_queued_text_prefixes_not_array_offsets`, `compact_output_uses_queued_suffixes_to_distinguish_shared_prefixes` | T3 §3 | confusing two queued starts when a final list omits or reorders messages |
+| 49 | `compact_output_checks_each_part_of_deferred_closes`, `empty_terminal_content_does_not_contradict_an_indexed_message` | T3 §3 | overlooking later parts or treating absent text as an explicit empty string |
 
 ## File map
 
 | File | Change |
 | --- | --- |
-| `src/provider/responses.rs` | `serialized_chars` (new), `estimate_input_tokens` tools arrow, `complete(…, forced_stop)`, `incomplete` (new), `response.incomplete` arm, `response.completed` status guard, `item_key`/`route`/`pump`/`flush_pending` block registry (new), `AggBlock{key, wire_index, emitted, done}`, §3b terminal tool-argument rule, `mod tests` (new) |
+| `src/provider/responses/items.rs` | `OutputItems` resolves explicit aliases, validates the terminal layout and replays pending arguments independently of delivery. |
+| `src/provider/responses.rs` | Token estimates, response state, `route`/`pump`/`flush_pending`, `AggBlock{item, part, wire_index, emitted, state}`, §3b terminal tool-argument rule and regression tests |
 | `docs/responses-compatibility/trace.md` | this file |
 
 ## Implementation status
@@ -484,12 +559,49 @@ All in `src/provider/responses.rs::tests` *(new module)*; gate
 | U3 — output identity / interleaving + §3b split rule | **Verified** (tests 13-22 green) |
 | U4 — `content_index` part axis + part-level `done` | **Verified** (tests 23-24 green) |
 | U5 — never-wired blocks are pending; marker covers buffered calls | **Verified** (tests 25-26 green) |
+| U6 — sparse tool addresses, legacy slots and terminal validation | **Verified** (tests 27-38) |
+| U7 — sparse arguments and terminal ownership | **Verified** (groups 39-44, `ownership_*`) |
 
-Gate: `CARGO_TARGET_DIR=…/llmux/target cargo test provider::responses::tests` → 26
-passed, 0 failed; `cargo fmt --check` → clean; `cargo test --lib` → 1177 passed;
-`cargo clippy --all-targets -- -D warnings` → clean.
+Run the focused tests with `cargo test --lib provider::responses::tests` and the
+full formatting, lint and regression gate with `just check`.
 
 ## Trace deviations
+
+- **MODIFIED (2026-12-16)** Match terminal text using the same per-part
+  evidence for full and compact lists. Previously, two queued announcements
+  could look like empty blocks and make an otherwise unique match ambiguous.
+  Keep the exact replay and tool validation separate. See groups 48–49.
+- **MODIFIED (2026-12-16)** A deferred message keeps its first event’s
+  position. A later announcement reserves its slot and phase immediately but
+  checks its prefix in receipt order, after the earlier bytes. This prevents
+  both `abc` becoming `acb` and `b` becoming `bb`. See groups 45–46.
+- **ADDED (2026-12-16)** A partial start cannot discard the other address
+  from a queued write. Reject a later tool that reuses either one, including
+  in a capped terminal batch. See group 47.
+- **MODIFIED (2026-12-16)** If a delayed ID rules out the only possible
+  earlier owner, replay the independent text under its own address. See
+  `sparse_text_keeps_a_separate_snapshot_after_the_only_candidate_gets_another_id`.
+- **MODIFIED (2026-12-16)** A failed status or non-null provider error wins
+  over the outer event name and cap reason. Test:
+  `failed_terminal_cannot_release_a_tool_even_with_a_cap_reason`.
+
+- **MODIFIED (2026-12-15)** Claude Code must not see an unconfirmed tool start:
+  a malformed JSON marker alone still produced a tool validation error on the
+  next turn. See `claude_code_never_sees_an_interrupted_tool_or_loses_its_confirmed_sibling`
+  and `claude_code_routed_helper_does_not_attempt_an_interrupted_read`.
+- **MODIFIED (2026-12-16)** Claude Code streams text without waiting for a
+  phase. With no usable session, send only labels known at block start. With
+  a session, each unresolved start gets a fresh reference. `PhaseSession`
+  binds it to the bytes sent under that wire index only after validation,
+  not to the aggregate text of a resumed item. An edited or joined fragment
+  cannot replay a reference. The next Claude Code request must match the
+  tenant, device/session and originating provider. The cache retains no text.
+  See `scoped_phase_streams_the_first_delta_then_binds_only_a_validated_snapshot`
+  and the `segments_*` tests.
+- **MODIFIED (2026-12-15)** Anonymous output now gets sequential item slots, not
+  emitted block offsets. Hidden reasoning no longer binds to the next tool.
+- **ADDED (2026-12-15)** A provisional close waits for terminal validation. Only
+  the bytes from the rejected event are discarded, not prior text or usage.
 
 - **MODIFIED** `usage_fixture` output split. *before*: `output_tokens: 1024`,
   `reasoning_tokens: 0` (invented round numbers). *after*: `output_tokens: 302`,
@@ -511,7 +623,7 @@ passed, 0 failed; `cargo fmt --check` → clean; `cargo test --lib` → 1177 pas
   separate argument cannot be silently defaulted by a caller that forgets the field.
 - **ADDED** the part axis to output identity. *before*: a block was one upstream ITEM
   (`item_id`/`output_index` only). *after*: a block is one (item, part) pair, keyed
-  `"{item}#{content_index|summary_index}"`, plus `response.content_part.done` /
+  by slot and `content_index` or `summary_index`, plus `response.content_part.done` /
   `response.reasoning_summary_part.done` arms that finish a single part. Reason:
   contract §9 names `content_index`, and without it two interleaved content parts of
   ONE message item merge into `A1B1A2B2` (test 23 caught it as RED). Item-level

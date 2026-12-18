@@ -27,7 +27,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 
-use super::auto_classifier::{Route, Target};
+use super::auto_classifier::Target;
 use super::gemini_project::{self, GeminiProject};
 use super::ingress;
 use super::logging::BODY_LOG_LIMIT;
@@ -282,11 +282,14 @@ pub(crate) const GEMINI_CLAUDE_CODE_REFUSAL: &str = "gemini models are not avail
 /// gemini group on ANY method and path (`/v1/messages`, its `count_tokens`,
 /// the Responses ingress), and none of it may.
 fn refuses_claude_code_gemini(group: Option<BackendGroup>, headers: &HeaderMap) -> bool {
-    group == Some(BackendGroup::Gemini)
-        && headers
-            .get(header::USER_AGENT)
-            .and_then(|ua| ua.to_str().ok())
-            .is_some_and(|ua| ua.starts_with("claude-cli/"))
+    group == Some(BackendGroup::Gemini) && claude_cli(headers)
+}
+
+fn claude_cli(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|ua| ua.to_str().ok())
+        .is_some_and(|ua| ua.starts_with("claude-cli/"))
 }
 
 /// Google RPC `details[]` entry types a gemini 429 carries.
@@ -1570,6 +1573,18 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
             Ok(decoded) => decoded,
             Err((status, detail)) => return early_error(status, &detail),
         };
+    // Resolve only the opaque label on an assistant text block. The serving
+    // adapter still checks provider ownership; raw capture keeps ingress_body.
+    let body = if native.is_none()
+        && claude_cli(&parts.headers)
+        && parts.uri.path() == "/v1/messages"
+        && parts.method == Method::POST
+        && std::str::from_utf8(&body).is_ok_and(|s| s.contains("ref:"))
+    {
+        restore_late_phases(state, tenant.as_deref(), body)
+    } else {
+        body
+    };
     let log_enabled = state.logger.is_some();
     // Parse the model once (body is buffered) and classify to a backend group.
     // Routing disabled ⇒ group = None (legacy single-slot path); the
@@ -1932,21 +1947,6 @@ fn native_request(
             .build_native_request(model, super::genai::effort(body), body, credential)
             .map(|req| (req, state.gemini.endpoint().to_string(), Some(true))),
     }
-}
-
-/// A routed title request asks for the captured JSON schema as Responses
-/// `text.format` (strict), on whichever provider serves the route.
-fn with_title_format(
-    route: &Route,
-    (mut request, stream): (crate::provider::ProviderRequest, bool),
-) -> Result<(crate::provider::ProviderRequest, bool), ProviderError> {
-    if let Some(format) = &route.title_format {
-        let mut body: serde_json::Value = serde_json::from_slice(&request.body)
-            .map_err(|e| ProviderError::Convert(e.to_string()))?;
-        body["text"] = serde_json::json!({ "format": format });
-        request.body = Bytes::from(body.to_string());
-    }
-    Ok((request, stream))
 }
 
 async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Response {
@@ -2718,20 +2718,19 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     let request = match ctx.auto_classifier.as_ref().map(|r| (r, &r.target)) {
                         Some((route, Target::Codex(shape))) => state
                             .codex
-                            .build_request_with_shape(&route.body, &credential, shape)
-                            .and_then(|out| with_title_format(route, out)),
+                            .build_request_with_shape(&route.body, &credential, shape),
                         _ => state.codex.build_request(ctx.codex_body(), &credential),
                     };
                     request.map(|out| (out, state.codex.endpoint().to_string()))
                 }
                 BackendGroup::Grok => {
-                    let request = match ctx.auto_classifier.as_ref().map(|r| (r, &r.target)) {
-                        Some((route, Target::Grok(shape))) => state
-                            .grok
-                            .build_request_with_shape(&route.body, &credential, shape)
-                            .and_then(|out| with_title_format(route, out)),
-                        _ => state.grok.build_request(&ctx.body, &credential),
-                    };
+                    let request =
+                        match ctx.auto_classifier.as_ref().map(|r| (r, &r.target)) {
+                            Some((route, Target::Grok(shape))) => state
+                                .grok
+                                .build_request_with_shape(&route.body, &credential, shape),
+                            _ => state.grok.build_request(&ctx.body, &credential),
+                        };
                     request.map(|out| (out, state.grok.endpoint().to_string()))
                 }
                 // A body the adapter refuses was already a local 400 at the
@@ -4736,6 +4735,28 @@ impl sse::SseTransform for TranslateConverter {
     }
 }
 
+fn phase_session(
+    state: &AppState,
+    tenant: Option<&str>,
+    body: &serde_json::Value,
+) -> Option<responses::PhaseSession> {
+    let identity = super::auto_classifier::identity(tenant, body)?;
+    Some(responses::PhaseSession::new(
+        state.late_phases.clone(),
+        identity,
+    ))
+}
+
+fn restore_late_phases(state: &AppState, tenant: Option<&str>, body: Bytes) -> Bytes {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return body;
+    };
+    if phase_session(state, tenant, &value).is_some_and(|session| session.restore(&mut value)) {
+        return Bytes::from(value.to_string());
+    }
+    body
+}
+
 /// The converter for one translate-path response, by served group: grok and
 /// gemini from their providers, codex (or the auto classifier's pinned
 /// model) otherwise. Gemini reuses the `(stamp, sessionId)` recorded at
@@ -4755,33 +4776,43 @@ fn translate_converter(
     // Parsed once for every per-request knob below.
     let body =
         serde_json::from_slice::<serde_json::Value>(&ctx.body).unwrap_or(serde_json::Value::Null);
-    // The backend's reasoning goes back to the client only when it asked for
-    // thinking (spec §R4); the classifier's pinned route never does.
-    let replay = |flavor| responses::requests_thinking(&body).then_some(flavor);
-    let converter = match served {
-        BackendGroup::Grok => TranslateConverter::from(match &ctx.auto_classifier {
-            Some(route) => {
-                responses::ResponsesSseConverter::with_model(route.meta().0).with_tag("grok")
-            }
-            None => state
-                .grok
-                .converter()
-                .with_reasoning_replay(replay(responses::ResponsesFlavor::Grok)),
-        }),
-        BackendGroup::Gemini => {
-            let (stamp, session_id) = ctx
-                .gemini_converter
-                .clone()
-                .unwrap_or_else(|| gemini_converter_keys(state, &body));
-            TranslateConverter::from(state.gemini.converter(stamp, session_id))
-        }
-        _ => TranslateConverter::from(match &ctx.auto_classifier {
-            Some(route) => responses::ResponsesSseConverter::with_model(route.meta().0),
-            None => state
-                .codex
-                .converter()
-                .with_reasoning_replay(replay(responses::ResponsesFlavor::Codex)),
-        }),
+    let converter = if served == BackendGroup::Gemini {
+        let (stamp, session_id) = ctx
+            .gemini_converter
+            .clone()
+            .unwrap_or_else(|| gemini_converter_keys(state, &body));
+        TranslateConverter::from(state.gemini.converter(stamp, session_id))
+    } else {
+        // A routed coding helper still uses its caller's tools. Only the
+        // monitor and tool-free utility prompts skip conversation replay.
+        let flavor = if served == BackendGroup::Grok {
+            responses::ResponsesFlavor::Grok
+        } else {
+            responses::ResponsesFlavor::Codex
+        };
+        let converter = match &ctx.auto_classifier {
+            Some(route) => responses::ResponsesSseConverter::with_model(route.meta().0)
+                .with_tag(flavor.label()),
+            None if served == BackendGroup::Grok => state.grok.converter(),
+            None => state.codex.converter(),
+        };
+        let claude_code = ctx.native.is_none() && claude_cli(&ctx.headers);
+        let replay = ctx.auto_classifier.is_none()
+            || body["tools"].as_array().is_some_and(|t| !t.is_empty());
+        let phase = replay && claude_code;
+        let session = if phase && body["stream"] == true {
+            phase_session(state, ctx.tenant.as_deref(), &body)
+        } else {
+            None
+        };
+        TranslateConverter::from(
+            converter
+                .with_client_delivery(claude_code, session)
+                .with_reasoning_replay(
+                    (replay && responses::requests_thinking(&body)).then_some(flavor),
+                )
+                .with_phase_replay(phase.then_some(flavor)),
+        )
     };
     converter.with_safeguards_requested(responses::requests_tool_use_review_value(&body))
 }

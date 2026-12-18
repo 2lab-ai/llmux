@@ -58,8 +58,9 @@ When Claude Code delegates to an agent whose `model:` is `gpt-6-astra[1m]` or
 take the **incoming Anthropic Messages → Codex/Grok** rows of the matrices below,
 with the same drops and refusals: `max_tokens` is not sent to Codex at all;
 non-null `temperature`/`top_p`/`top_k` and non-empty `stop_sequences` are refused
-with a local 400; prior `thinking` blocks are dropped and there is no reasoning
-continuity across turns. The parent (Claude) keeps the native Messages path.
+with a local 400. Only the originating provider can replay its own encrypted
+reasoning ([details](#reasoning-continuity-on-codexgrok)). The parent (Claude)
+keeps the native Messages path.
 An agent on `gemini` / a Gemini 4 alias (`argon`, `neon`, `carbon`, `hydrogen`) gets a local 400 instead: since 2026-10-15 llmux does not
 forward Claude Code traffic, subagents included, to the gemini group
 ([Gemini](#gemini-no-cap-sent-thought-signatures-replayed)).
@@ -365,6 +366,105 @@ Gemini is the Antigravity subscription backend, translated Messages ↔ Cloud Co
 - **Terms of service.** Google states that using Antigravity through third-party tools or
   proxies violates the Antigravity ToS, and it has suspended accounts for it; see
   [account types](configuration.md#account-types) before you add one.
+
+## Coding turns on Codex and Grok
+
+For incoming **Messages**, llmux forwards an explicit `output_config.format` JSON
+schema as `text.format`. The default name is `response` and the default is strict.
+The recognized title request keeps its `session_title` name. Function tools keep
+explicit `strict` flags; omitted flags stay `false`. llmux does not rewrite optional
+properties into required ones. A malformed control gets a local 400; each gateway
+still decides which JSON Schema features it accepts. A client-side `StructuredOutput`
+tool stays a tool. It does not turn every response into a schema-constrained answer.
+
+The stream translator ignores empty frames and non-JSON heartbeats named
+`ping` or `heartbeat` in the SSE header. Malformed Responses data still fails
+an active turn. Arguments and text can arrive in deltas or final snapshots.
+A confirmed empty argument string becomes an explicit `{}` in Messages;
+an empty announcement alone is not confirmation.
+A matching snapshot contributes just the missing suffix. An item close without
+content stops deltas but can still receive its first complete snapshot. If the
+gateway supplies a message ID and index separately, llmux waits for a link or
+a single matching text snapshot. Two explicitly different IDs stay separate,
+even for identical text. An unresolved message keeps its place from the first
+fragment: later messages and tools wait rather than taking its position.
+Once linked, both the ID and the index belong to the message. A tool cannot
+reuse either. The queue holds at most 4,096 unresolved writes per turn.
+If the final list omits messages, llmux checks each text part against both
+queued and delivered text. A repeated opening is not another delta. An empty
+content list contributes no text. An ambiguous match fails the turn.
+Reasoning events do not displace unaddressed text. Repeated tool announcements
+do not append arguments twice.
+
+**Which call owns the input?** Item IDs, explicit output indexes and `call_id`
+must agree. If argument deltas or a snapshot arrive under a missing ID or
+index, llmux buffers them in order until the gateway links that address to
+an announced call. An unaddressed incremental fragment belongs only to the
+single call still open when it arrived, after applying any earlier queued
+closes. A full snapshot may be a retry for an earlier call, even if only
+one call remains open. Hidden reasoning and ignored items
+keep their identities. A shorter final array can omit them, so its positions
+are not output indexes. Only a verified full layout can supply a missing index.
+Even then, a tool snapshot without an address can only repeat complete input
+already received for that indexed call. It cannot introduce new arguments.
+A terminal-only call needs its own call ID and name.
+
+If a compact batch omits a same-name parallel call and both indexed calls
+still lack input, a call ID alone is not enough to introduce arguments: the
+snapshot needs an item ID or explicit index. A call that closes before its
+input arrives no longer accepts deltas, but can still receive a final snapshot.
+On an output cap, llmux can discard unlinked fragments that could belong only
+to unfinished calls. They cannot confirm a call. Other missing links, ambiguous
+matches and conflicting or duplicate IDs fail the turn (SSE `error` or HTTP 502)
+before calls recovered from that batch are released. A later usage record
+still counts once. See the local `ownership_*`, `sparse_text_*` and `sparse_tool_*`
+converter tests (2026-12-16).
+
+**Claude Code runs its own tools.** For `claude-cli/` Messages requests,
+including routed coding helpers, llmux waits to announce a tool until the
+arguments are valid and the provider confirms the item or completes the turn.
+An explicit `status: completed` can release the call before the turn ends.
+If a later event links queued arguments to that call, llmux validates the
+linking event before releasing the call. A repeat can omit the status, but
+any explicit status other than `completed`, including `null`, fails the turn
+before buffered calls are released. This cannot retract an earlier delivery.
+A cap does not confirm a statusless call, even with complete JSON. Partial
+text, reported usage and confirmed sibling calls survive. A failed status or
+non-null error takes precedence over the cap reason: llmux retains usage but
+does not release new calls from that terminal response. Other Messages
+clients can receive partial argument deltas: never run a block after a parse
+error or treat missing input as an empty object.
+
+**Assistant phases.** Claude Code receives text without waiting for the
+upstream phase. If the phase is known when a text block starts, llmux sends
+it in `llmux_phase`. Without a usable tenant and `metadata.user_id`, llmux
+sends no reference and cannot add a later phase to an already streamed block.
+The non-streaming aggregate can still include a phase supplied at completion.
+
+With a session identity, each unphased text block gets its own opaque
+reference, even when an interleaved message resumes. After validating the
+turn, llmux stores the provider-qualified phase and a fingerprint of the
+tenant, session and exact text of that fragment (4,096 references in memory).
+Only unchanged assistant blocks echoed by Claude Code in the same scope can
+restore a late phase to the originating provider. Edited or joined fragments,
+failed turns, eviction and restarts leave the reference unresolved. Native
+Messages requests strip the extension. Repeated announcements of the same
+text prefix do not duplicate it; a changed prefix fails the turn.
+
+Local converter tests (2026-12-16): `buffered_completed_call_*`,
+`confirmed_tool_closes_on_the_validated_argument_bridge_before_text`,
+`completion_named_heartbeats_keep_the_turn_open_for_tools`,
+`completion_malformed_data_is_not_a_named_heartbeat`,
+`segments_unscoped_client_streams_text_and_confirmed_tool_before_terminal`,
+`segments_split_text_replays_only_validated_wire_fragments_on_the_next_request`
+and `segments_repeated_text_announcement_validates_each_original_prefix`.
+
+Evidence (2026-12-15): `coding_controls_*`, `terminal_*`, `review_cap_*`,
+`completion_rejected_tool_still_meters_the_first_terminal_once`,
+`scoped_phase_streams_the_first_delta_then_binds_only_a_validated_snapshot` and
+`claude_code_never_sees_an_interrupted_tool_or_loses_its_confirmed_sibling`.
+Local fixtures and Claude Code 2.1.347 with scripted responses do not establish
+live gateway acceptance of every schema.
 
 ## Reasoning continuity on Codex/Grok
 
