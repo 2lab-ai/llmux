@@ -58,13 +58,14 @@ async function* messages(child) {
   verify(!text);
 }
 
-function startProcess({loginHelper,daemon,configPath},provider,key,flow,webReturn) {
+function startProcess({loginHelper,daemon,configPath},provider,key,flow,webReturn,callbackPort) {
   // Both ends independently restrict injection to a literal loopback address.
   if (!isAbsolute(loginHelper) || !isAbsolute(configPath) ||
       !/^http:\/\/(?:127\.0\.0\.1|\[::1\]):\d{1,5}\/?$/.test(daemon)) fail(503,'login_unavailable');
   const env = {LLMUX_CONFIG:configPath};
   if (provider === 'codex' && flow === 'device') env.LLMUX_WEBUI_CODEX_DEVICE = '1';
-  if (webReturn) env.LLMUX_WEBUI_RETURN = webReturn;
+  if (callbackPort) env.LLMUX_WEBUI_CALLBACK_PORT = String(callbackPort);
+  else if (webReturn) env.LLMUX_WEBUI_RETURN = webReturn;
   if (provider === 'gemini') {
     for (const name of ['LLMUX_GEMINI_CLIENT_ID','LLMUX_GEMINI_CLIENT_SECRET']) {
       if (process.env[name]) env[name] = process.env[name];
@@ -128,7 +129,7 @@ export function createRemoteLogin(options,deviceCode) {
     delete job.webReturn;
     delete job.callback;
   }
-  const ttl = options.loginTimeoutMs ?? 300000;
+  const ttl = Math.min(options.loginTimeoutMs ?? 300000,300000);
   // Keep a single authorized POST in flight while the provider owns focus.
   // No background authority is created. The helper only signals readiness.
   function waitForApproval(job, signal) {
@@ -152,6 +153,11 @@ export function createRemoteLogin(options,deviceCode) {
     delete job.proc;
     delete job.device;
     clearReturn(job);
+    delete job.ticket;
+    delete job.token;
+    delete job.attach;
+    delete job.authorizeURL;
+    delete job.callbackPort;
   }
   function stop(job) {
     clearTimeout(job.timer);
@@ -183,6 +189,7 @@ export function createRemoteLogin(options,deviceCode) {
     let webReturn;
     if (flow === 'browser') webReturn = secureOrigin() + (provider === 'gemini' ? '/oauth/gemini' : '/oauth/openrouter/'+nonce());
     if (flow === 'code') webReturn = 'https://platform.claude.com/oauth/code/callback';
+    if (flow === 'islands') return startIslands({state,sessionId,role,revision,provider,flow},key);
     const proc = startProcess(options,provider,key,flow,webReturn);
     const job = {state,sessionId,role,revision,provider,flow,proc,webReturn,deadline:Date.now()+ttl};
     jobs.set(state,job);
@@ -228,6 +235,98 @@ export function createRemoteLogin(options,deviceCode) {
       stop(job);
       throw err;
     }
+  }
+
+  // Native capabilities can only deliver a callback to one existing web job.
+  // They carry neither a web session nor account-management authority.
+  function startIslands(identity,key) {
+    const origin = secureOrigin();
+    const job = {...identity,ticket:nonce(),deadline:Date.now()+ttl};
+    job.attachDeadline = Math.min(job.deadline,Date.now()+60000);
+    job.attach = port => startProcess(options,'claude',key,'islands',null,port);
+    jobs.set(job.state,job);
+    job.timer = setTimeout(()=>stop(job),job.attachDeadline-Date.now());
+    const uri = new URL('llmux-islands://web-login');
+    uri.searchParams.set('origin',origin);
+    uri.searchParams.set('ticket',job.ticket);
+    return {ok:true,provider:'claude',flow:'islands',state:job.state,islands_url:uri.href};
+  }
+
+  function nativeJob(field,value) {
+    check(random(value));
+    const job = [...jobs.values()].find(j=>j.flow === 'islands' && j[field] === value);
+    if (!job || job.receipt || job.failed) fail(410,'login_expired');
+    active(job);
+    return job;
+  }
+
+  async function islandsLogin(action,body) {
+    check(record(body) && Object.getPrototypeOf(body) === Object.prototype);
+    const fields = {attach:['ticket','port'],ready:['token'],complete:['token','callback'],status:['token'],
+      cancel:Object.hasOwn(body,'ticket') ? ['ticket'] : ['token']}[action];
+    if (!fields) fail(404,'not_found');
+    check(Object.keys(body).length === fields.length && fields.every(k=>Object.hasOwn(body,k)));
+    if (action === 'attach') {
+      check(Number.isSafeInteger(body.port) && body.port >= 49152 && body.port <= 65535);
+      const job = nativeJob('ticket',body.ticket);
+      if (Date.now() >= job.attachDeadline) { stop(job); fail(410,'login_expired'); }
+      // Redeem before awaiting the helper so a racing second attach cannot win.
+      delete job.ticket;
+      clearTimeout(job.timer);
+      job.timer = setTimeout(()=>stop(job),Math.min(30000,job.deadline-Date.now()));
+      try {
+        job.proc = job.attach(body.port);
+        delete job.attach;
+        const frame = await job.proc.read();
+        active(job);
+        verify(Object.keys(frame).length === 1);
+        job.webReturn = 'http://localhost:'+body.port+'/callback';
+        job.authorizeURL = authorizeURL('claude',frame.authorize_url,'',job.webReturn);
+        job.expectedState = new URL(job.authorizeURL).searchParams.get('state');
+        job.callbackPort = body.port;
+        job.token = nonce();
+        clearTimeout(job.timer);
+        job.timer = setTimeout(()=>stop(job),job.deadline-Date.now());
+        job.proc.closed.then(()=>{if (!job.busy && !job.failed) stop(job);});
+        return {token:job.token,authorize_url:job.authorizeURL,expires_in:Math.max(1,Math.floor((job.deadline-Date.now())/1000))};
+      } catch (error) {
+        failedAttempt(job);
+        if (error.publicBody) throw error;
+        fail(503,'login_unavailable');
+      }
+    }
+    const field = action === 'cancel' && Object.hasOwn(body,'ticket') ? 'ticket' : 'token';
+    const job = nativeJob(field,body[field]);
+    if (action === 'cancel') {
+      if (job.callback || job.busy || job.committing) fail(410,'login_expired');
+      stop(job);
+      return {ok:true};
+    }
+    if (action === 'status') return {pending:true};
+    if (job.busy || job.callback) fail(410,'login_expired');
+    if (action === 'ready') {
+      job.nativeReady = true;
+      job.wake?.();
+      return {ok:true};
+    }
+    if (!job.nativeReady) fail(410,'login_expired');
+    const raw = body.callback;
+    check(typeof raw === 'string' && raw.length <= 8192 && !/[\s\\#\u0000-\u001f\u007f\ufffd]/.test(raw));
+    let url;
+    try { url = new URL(raw); } catch { check(false); }
+    const code = url.searchParams.get('code');
+    check(raw.startsWith(job.webReturn+'?') && url.origin+url.pathname === job.webReturn && !url.username && !url.password &&
+      [...url.searchParams.keys()].length === 2 && url.searchParams.getAll('code').length === 1 &&
+      url.searchParams.getAll('state').length === 1 && url.searchParams.get('state') === job.expectedState &&
+      code && code.length <= 4096 && !/[\s\u0000-\u001f\u007f\ufffd]/.test(code));
+    const callback = job.webReturn+'?'+new URLSearchParams({code,state:job.expectedState});
+    clearReturn(job);
+    delete job.authorizeURL;
+    job.callback = callback;
+    job.wake?.();
+    allowExchange(job);
+    // Receipt is deliberately deferred to an authenticated browser poll.
+    return {ok:true};
   }
 
   // A provider GET may deliver a code but cannot register a subscription.
@@ -287,8 +386,9 @@ export function createRemoteLogin(options,deviceCode) {
         fail(403,'forbidden');
       }
       if (body.wait) {
-        check(job.flow === 'device' || job.flow === 'browser');
-        if (!job.ready && !job.callback && !job.receipt && !job.failed && !job.busy) {
+        check(job.flow === 'device' || job.flow === 'browser' || job.flow === 'islands');
+        if (!job.ready && !job.callback && !job.receipt && !job.failed && !job.busy &&
+            !(job.nativeReady && !job.authorizePublished)) {
           active(job);
           await waitForApproval(job,input.signal);
           active(job);
@@ -323,7 +423,9 @@ export function createRemoteLogin(options,deviceCode) {
       if (job.busy) fail(409,'busy');
       active(job);
       if (action === 'login/status' && !job.ready && !job.callback) {
-        return {phase:'pending',...job.device};
+        const authorize = job.nativeReady && job.authorizeURL ? {authorize_url:job.authorizeURL} : {};
+        if (job.nativeReady) job.authorizePublished = true;
+        return {phase:'pending',...job.device,...authorize};
       }
       if (job.flow === 'code') {
         check(action === 'login/code');
@@ -391,5 +493,5 @@ export function createRemoteLogin(options,deviceCode) {
       fail(503,'login_unavailable');
     }
   }
-  return Object.assign(login,{returnBrowser,browserAvailable});
+  return Object.assign(login,{returnBrowser,browserAvailable,islandsLogin});
 }

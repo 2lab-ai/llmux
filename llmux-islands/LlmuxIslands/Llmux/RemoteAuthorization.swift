@@ -146,7 +146,19 @@ struct RemoteAuthorization: Sendable {
 final class RemoteCallbackReceiver {
     private var flow: RemoteAuthorization?
     private var listeners: [DispatchSourceRead] = []
-    private var clients: [Int32: (source: DispatchSourceRead, bytes: Data)] = [:]
+    enum Response { case islands, webPopup }
+    static let webPopupScript = "try{history.replaceState(null,'','/callback');}catch{}window.close();"
+    private struct Client {
+        let id = UUID()
+        let source: DispatchSourceRead
+        var bytes = Data()
+        var output: Data?
+        var written = 0
+        var writer: DispatchSourceWrite?
+        var callback: RemoteAuthorization.BrowserReturn?
+    }
+    private var clients: [Int32: Client] = [:]
+    private var responseMode = Response.islands
     private var result: CheckedContinuation<String, Error>?
     let port: UInt16
     private var closed = false
@@ -243,23 +255,22 @@ final class RemoteCallbackReceiver {
               setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size)) == 0
         else { Darwin.close(fd); return }
         let source = Self.watch(fd) { [weak self] in self?.read(fd) }
-        clients[fd] = (source, Data())
-        source.setCancelHandler { [weak self] in
-            MainActor.assumeIsolated { _ = self?.clients.removeValue(forKey: fd) }
-            Darwin.close(fd)
-        }
+        let client = Client(source: source)
+        clients[fd] = client
+        source.setCancelHandler { Darwin.close(fd) }
         source.resume()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-            // Cancelling this exact source cannot close a subsequent
-            // connection that happens to reuse the socket descriptor.
-            source.cancel()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            // A delayed timeout must never close a reused socket descriptor.
+            guard self?.clients[fd]?.id == client.id else { return }
+            self?.finishClient(fd)
         }
     }
 
-    func receive(_ flow: RemoteAuthorization, timeout: TimeInterval = 300, open: @MainActor (URL) -> Bool) async throws -> String {
+    func receive(_ flow: RemoteAuthorization, timeout: TimeInterval = 300, response: Response = .islands, open: @MainActor (URL) -> Bool) async throws -> String {
         try Task.checkCancellation()
         guard !closed, self.flow == nil, flow.port == port else { throw LlmuxError.invalidResponse }
         self.flow = flow
+        responseMode = response
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 result = continuation
@@ -276,28 +287,72 @@ final class RemoteCallbackReceiver {
     func close() { finish(.failure(CancellationError())) }
 
     private func read(_ fd: Int32) {
-        guard let flow, result != nil, var client = clients[fd] else { return }
+        guard let flow, result != nil, var client = clients[fd], client.output == nil else { return }
         var bytes = [UInt8](repeating: 0, count: 16384 - client.bytes.count)
         let n = Darwin.recv(fd, &bytes, bytes.count, 0)
         if n < 0 && (errno == EAGAIN || errno == EINTR) { return }
-        guard n > 0 else { client.source.cancel(); return }
+        guard n > 0 else { finishClient(fd); return }
         client.bytes.append(contentsOf: bytes.prefix(n))
         guard let end = client.bytes.range(of: Data("\r\n\r\n".utf8)) else {
-            if client.bytes.count >= 16384 { client.source.cancel() }
+            if client.bytes.count >= 16384 { finishClient(fd) }
             else { clients[fd] = client }
             return
         }
         let callback = String(data: client.bytes[..<end.upperBound], encoding: .utf8).flatMap(flow.callback)
+        client.callback = callback
+        client.output = Self.response(callback, mode: responseMode)
+        client.source.setEventHandler {}
+        clients[fd] = client
+        write(fd)
+    }
+
+    private static func response(_ callback: RemoteAuthorization.BrowserReturn?, mode: Response) -> Data {
         let status = callback == nil ? "400 Bad Request" : "200 OK"
-        let message = callback == nil ? "Invalid sign-in return." : "Return to llmux Islands to check your sign-in."
-        let response = "HTTP/1.1 \(status)\r\nContent-Type: text/plain; charset=utf-8\r\n"
-            + "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n"
-            + "Content-Length: \(message.utf8.count)\r\n\r\n" + message
-        // The small static browser acknowledgment is best effort. Never
-        // block the main actor on a client that stops reading.
-        _ = response.withCString { Darwin.send(fd, $0, response.utf8.count, 0) }
+        let isPopup = mode == .webPopup && callback != nil
+        let message: String
+        if isPopup {
+            message = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Returning to llmux</title>"
+                + "</head><body><p>Sign-in received. The account screen will show the result.</p>"
+                + "<script>\(webPopupScript)</script></body></html>"
+        } else {
+            message = callback == nil ? "Invalid sign-in return." : "Return to llmux Islands to check your sign-in."
+        }
+        let contentType = isPopup ? "text/html" : "text/plain"
+        let policy = "default-src 'none'; script-src 'sha256-ooRbP+d6dMdafq18k+rSUyif/a9cvKxkekNXU5XIV/c='; "
+            + "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        return Data(("HTTP/1.1 \(status)\r\nContent-Type: \(contentType); charset=utf-8\r\n"
+            + "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n"
+            + "Content-Security-Policy: \(policy)\r\nConnection: close\r\n"
+            + "Content-Length: \(message.utf8.count)\r\n\r\n" + message).utf8)
+    }
+
+    /// Preserve the complete small acknowledgment even if a nonblocking
+    /// write is partial. A bounded client timeout still releases the socket.
+    private func write(_ fd: Int32) {
+        guard var client = clients[fd], let output = client.output else { return }
+        let n = output.withUnsafeBytes { bytes in
+            Darwin.send(fd, bytes.baseAddress?.advanced(by: client.written), output.count - client.written, 0)
+        }
+        if n > 0 { client.written += n }
+        if client.written == output.count || (n <= 0 && errno != EAGAIN && errno != EINTR) {
+            clients[fd] = client
+            finishClient(fd)
+            return
+        }
+        if client.writer == nil {
+            let writer = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: .main)
+            writer.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.write(fd) } }
+            client.writer = writer
+            clients[fd] = client
+            writer.resume()
+        } else { clients[fd] = client }
+    }
+
+    private func finishClient(_ fd: Int32) {
+        guard let client = clients.removeValue(forKey: fd) else { return }
+        client.writer?.cancel()
         client.source.cancel()
-        switch callback {
+        switch client.callback {
         case .authorized(let url): finish(.success(url))
         case .declined: finish(.failure(LlmuxError.signInDeclined))
         case .failed: finish(.failure(LlmuxError.providerUnavailable))
@@ -313,7 +368,7 @@ final class RemoteCallbackReceiver {
         listeners.removeAll()
         let pending = result
         result = nil
-        clients.values.forEach { $0.source.cancel() }
+        clients.values.forEach { $0.writer?.cancel(); $0.source.cancel() }
         clients.removeAll()
         pending?.resume(with: outcome)
     }

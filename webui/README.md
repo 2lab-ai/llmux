@@ -152,7 +152,8 @@ The operator completes sign-in in their own browser. The helper keeps provider
 tokens server-side and supplies the authorized account to the local daemon
 only after the console rechecks the original session and grant. See the
 [browser handoff](../docs/web-dashboard.md#connect-a-subscription) for
-provider-specific steps. Visitors need only a browser. Preserve the public
+provider-specific steps. Claude also requires the updated Islands app on the
+same Mac as the browser; the other hosted flows need only a browser. Preserve the public
 HTTPS origin and forward GET requests to `/oauth/gemini` and
 `/oauth/openrouter/<nonce>` directly to this server. Exclude these paths and
 all login bodies from access, analytics and error logs. Bypass any external
@@ -166,8 +167,29 @@ redirect URI for the web OAuth client that the helper and daemon both use.
 A client registered only for a desktop loopback URI cannot receive this
 web return. Do not replace a client used by existing accounts without
 planning reauthorization. Standalone desktop login still uses loopback.
-Claude's shared-host flow requires manual code entry. See the
-[provider-specific limits](../docs/web-dashboard.md#connect-a-subscription).
+Claude uses the existing Islands loopback receiver. Allow POST requests to
+`/api/islands-login/attach`, `/ready`, `/complete`, `/status` and `/cancel`
+(the latter paths share the `/api/islands-login` prefix) without an external
+SSO redirect. These are narrow JSON endpoints, not daemon proxies. They
+reject every browser `Origin` header and authorize only a short-lived,
+single-attempt capability; do not add CORS. Cookies and model keys do not
+authorize them. Exclude their request bodies and launch URIs from all logs.
+
+The authenticated WebUI issues a single-use, 60-second attach ticket. Islands
+reserves its local receiver, attaches, then signals readiness before the
+WebUI navigates its popup. The helper receives a per-attempt high loopback
+port through `LLMUX_WEBUI_CALLBACK_PORT`; operators do not configure this
+variable. Tokens, PKCE and registration stay in the existing server helper.
+Native completion only delivers a callback: the original browser session
+must still pass current role, revision, CSRF and daemon checks before saving.
+Approval is bounded by five minutes; a matched final-second callback gets up
+to 25 seconds for exchange, then the existing 15-second commit timeout and
+30-second receipt retention. Cancellation invalidates native capabilities.
+If access is rejected before the web job handler can identify the attempt,
+the native listener can remain until the approval deadline, but cannot save
+without a freshly authorized browser request. Native cancellation after an
+accepted callback does not discard it when a completion reply is lost.
+See [connect a subscription](../docs/web-dashboard.md#connect-a-subscription).
 Codex and Grok device polling stays inside the server helper. Only a public
 verification page and user code go to the signed-in browser. An outstanding
 same-origin POST can wait up to 15 seconds for approval. Configure the proxy

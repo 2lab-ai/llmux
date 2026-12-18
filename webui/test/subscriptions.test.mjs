@@ -254,9 +254,9 @@ test('a blocked shared desktop never starts a provider job, including Grok', asy
   }
   assert.equal(model.loginMethod({},true,'codex'),'desktop');
   for(const type of ['gemini','openrouter']) assert.equal(model.loginMethod({remote_login:true,browser_login:false},true,type),'blocked');
-  assert.equal(model.loginMethod({remote_login:true,browser_login:false},false,'oauth'),'code');
+  assert.equal(model.loginMethod({remote_login:true,browser_login:false},false,'oauth'),'blocked');
   assert.equal(model.loginMethod({remote_login:true,browser_login:false},false,'codex'),'device');
-  assert.equal(model.loginMethod({remote_login:true},false,'oauth'),'code');
+  assert.equal(model.loginMethod({remote_login:true},false,'oauth'),'islands');
   assert.equal(model.loginMethod({remote_login:true},false,'codex'),'device');
   assert.equal(model.loginMethod({remote_login:true},false,'gemini'),'browser');
   assert.equal(model.loginMethod({remote_login:true,gemini_login:false},false,'gemini'),'blocked');
@@ -503,9 +503,9 @@ function loginDrawer({admin=false,readText,provider='claude',afterStart,blocked=
     .replace(/^import [^;]+;/gm,'').replace(/^export /gm,'');
   const listeners=new Map(), calls=[], fields=new Map(), timers=[];
   const state='S'.repeat(43);
-  const opened=[],revealed=[],frames=[];
-  const popup={closed:false,document:{documentElement:{},body:{style:{}}},location:{replace(link){opened.push(link);}},close(){this.closed=true;}};
-  const window={X:{mark:()=>''},open:()=>{opened.push('popup');popup.closed=false;return blocked?null:popup;},
+  const opened=[],revealed=[],frames=[],handoffs=[],waitingLinks=[];
+  const popup={closed:false,document:{createElement:()=>({style:{},dataset:{}}),documentElement:{},body:{style:{},append:link=>waitingLinks.push(link)}},location:{replace(link){opened.push(link);}},close(){this.closed=true;}};
+  const window={location:{origin:'https://console.example',assign:uri=>handoffs.push(uri)},X:{mark:()=>''},open:()=>{opened.push('popup');popup.closed=false;return blocked?null:popup;},
     addEventListener:(k,fn)=>listeners.set(k,fn),removeEventListener:k=>listeners.delete(k)};
   const document={
     createElement:name=>{
@@ -520,7 +520,7 @@ function loginDrawer({admin=false,readText,provider='claude',afterStart,blocked=
     clearTimeout(){},setTimeout:(fn,ms)=>{fn.ms=ms;return timers.push(fn);},icon:()=>'',hint:v=>v,field:(_,html)=>html,button:(k)=>k,esc:X.esc,back:()=>''
   });
   const elem=key=>{
-    if(!fields.has(key))fields.set(key,{hidden:true,lastElementChild:{},setAttribute(){},focus(){},parentElement:{prepend(){}},classList:{toggle(){}}});
+    if(!fields.has(key))fields.set(key,{hidden:true,click(){handoffs.push(this.href);},lastElementChild:{},setAttribute(){},focus(){},parentElement:{prepend(){}},classList:{toggle(){}}});
     return fields.get(key);
   };
   const drawer={open:true,querySelector:elem};
@@ -535,17 +535,16 @@ function loginDrawer({admin=false,readText,provider='claude',afterStart,blocked=
       if(path==='login/start' && holdStart) await holdStart;
       if(path==='login/start' && body.flow==='device') return {provider,ok:true,state:'private-handle',flow:'device',
         verification_uri:'https://auth.openai.com/codex/device',user_code:'TEST-1234'};
+      if(path==='login/start' && body.flow==='islands') return {provider:'claude',ok:true,state:'private-handle',flow:'islands',
+        islands_url:'llmux-islands://web-login?origin=https%3A%2F%2Fconsole.example&ticket='+'T'.repeat(43)};
       if(path==='login/start') return {provider:body.provider,ok:true,state:'private-handle',flow:body.flow,
         authorize_url:provider==='claude'?'https://claude.ai/oauth/authorize?state='+state:'https://openrouter.ai/auth'};
       if(afterStart) return afterStart(path,body);
-      if(path==='login/code'){
-        assert.equal(body.code,'ONE_TIME-CODE#'+state);
-        return {phase:'done',account:'connected'};
-      }
+      if(path==='login/status') return {phase:'pending',authorize_url:'https://claude.ai/oauth/authorize?state='+state};
       throw new Error('Unexpected operation');
     }
   })();
-  return {calls,drawer,listeners,elem,timers,opened,popup,frames,revealed};
+  return {calls,drawer,listeners,elem,timers,opened,popup,frames,revealed,handoffs,waitingLinks};
 }
 
 test('subscription actions are role specific and input never exposes a redirect URL',async()=>{
@@ -558,28 +557,29 @@ test('subscription actions are role specific and input never exposes a redirect 
   }
 });
 
-test('manual fallback never reads the clipboard or captures paste outside its own input',async()=>{
-  let reads=0;
-  const f=loginDrawer({readText:async()=>{reads++;return 'never read';}});
-  assert.doesNotMatch(f.drawer.body,/auto-code|클립보드/);
-  assert.match(f.drawer.body,/자동 복귀 미지원/);
+test('Claude uses the existing Islands app and automatically reveals the verified row without clipboard input',async()=>{
+  let reads=0,accept,polls=0;
+  const approval=new Promise(resolve=>{accept=resolve;});
+  const f=loginDrawer({readText:async()=>{reads++;return 'never read';},afterStart:()=>++polls===1?approval:{phase:'done',account:'connected'}});
+  assert.match(f.drawer.body,/Islands/);
+  assert.doesNotMatch(f.drawer.body,/자동 복귀 미지원|수동 연결/);
   await f.drawer.events['login-oauth']();
   assert.equal(f.listeners.has('paste'),false);
-  assert.equal(f.listeners.has('focus'),false);
-  assert.match(f.drawer.body,/name="paste-code"/);
-  assert.equal(reads,0);
-  const input=f.elem('paste-code');
-  input.value='sensitive unrelated text';
-  input.oninput();
-  assert.equal(input.value,'');
-  assert.deepEqual(f.calls,['login/start']);
-  input.value='ONE_TIME-CODE#'+'S'.repeat(43);
-  input.oninput();
-  input.oninput();
-  assert.equal(input.value,'');
+  assert.equal(f.listeners.has('focus'),true);
+  assert.doesNotMatch(f.drawer.body,/name="paste-code"|클립보드/);
+  assert.equal(f.handoffs.length,1);
+  assert.equal(new URL(f.handoffs[0]).protocol,'llmux-islands:');
+  assert.equal(f.elem('[data-islands-link]').hidden,false);
+  assert.deepEqual(f.opened,['popup']);
+  assert.equal(f.waitingLinks.length,1,'the waiting popup also needs a visible preapproval native retry');
+  assert.equal(f.waitingLinks[0].href,f.handoffs[0]);
+  accept({phase:'pending',authorize_url:'https://claude.ai/oauth/authorize?state='+'S'.repeat(43)});
   await new Promise(resolve=>setImmediate(resolve));
-  assert.deepEqual(f.calls,['login/start','login/code','reload']);
+  assert.equal(f.opened.length,2);
+  assert.equal(f.elem('[data-islands-link]').hidden,true);
+  await f.timers.at(-1)();
   assert.deepEqual(f.revealed,['connected']);
+  assert.deepEqual(f.calls,['login/start','login/status','login/status','reload']);
   assert.equal(reads,0);
 });
 
@@ -649,6 +649,7 @@ test('a provider click reserves the popup before start and exposes a validated l
     assert.deepEqual(f.calls,['login/start']);
     release();
     await pending;
+    await new Promise(resolve=>setImmediate(resolve));
     const link=f.elem('[data-login-link]');
     assert.equal(link.hidden,false);
     assert.equal(new URL(link.href).hostname,'claude.ai');
@@ -689,6 +690,7 @@ test('a blocked retry lets a real link open, a successful controlled retry suppr
   for(const blocked of [false,true]){
     const f=loginDrawer({blocked});
     await f.drawer.events['login-oauth']();
+    await new Promise(resolve=>setImmediate(resolve));
     const anchor=f.elem('[data-login-link]');
     let stopped=false;
     anchor.onclick({preventDefault(){stopped=true;}});
@@ -732,4 +734,15 @@ test('OpenRouter cancellation that loses to commit recovers the one receipt and 
   await new Promise(r=>setImmediate(r));
   assert.deepEqual(f.calls,['login/start','login/status','login/cancel','login/status','reload']);
   assert.deepEqual(f.revealed,['connected']);
+});
+
+
+test('Islands launch links bind to the current HTTPS console and never accept proxy destinations',()=>{
+  const origin='https://console.example';
+  const good='llmux-islands://web-login?origin='+encodeURIComponent(origin)+'&ticket='+'T'.repeat(43);
+  assert.equal(model.islandsLink(good,origin),good);
+  for(const bad of [good.replace('web-login','other'),good.replace('llmux-islands:','https:'),good+'&extra=x',good+'#x',
+    good+'&ticket='+'T'.repeat(43),good.replace(encodeURIComponent(origin),encodeURIComponent('https://other.example')),
+    good.replace('web-login?','web-login/path?'),good.replace('T'.repeat(43),'short')]) assert.throws(()=>model.islandsLink(bad,origin));
+  assert.throws(()=>model.islandsLink(good,'http://console.example'));
 });

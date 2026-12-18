@@ -85,7 +85,8 @@ only the request you just started. If the pop-up is blocked, choose
 **로그인 창 열기**. If the script cannot open a window, this action uses a standard browser link.
 Keep the accounts tab open. A shared WebUI with the
 [server helper](../webui/README.md#provider-sign-in-without-a-host-desktop)
-requires no desktop software on the device used to sign in.
+handles hosted sign-in in the browser. Claude additionally uses the updated
+Islands app on the same Mac, as described below.
 
 - **ChatGPT · Codex** and **Grok** use device approval. Enter the displayed
   code on the provider's page if prompted. ChatGPT may require enabling
@@ -97,18 +98,22 @@ requires no desktop software on the device used to sign in.
   server-side OAuth client and register the web redirect. The menu indicates
   when credentials are missing. Read the [provider terms and account suspension risk](configuration.md#gemini-accounts)
   before starting.
-- **Claude** on a shared WebUI remains a manual connection under **수동 연결**.
-  This client returns to a provider-hosted code page. Only the current
-  attempt's one-time code can be pasted into its field. The dashboard
-  does not request clipboard access. This is **not automatic return**.
-  Claude's [web sign-in](https://platform.claude.com/docs/en/manage-claude/oauth-apps/sign-in-with-claude)
-  is for identity. It does not authorize use of a personal subscription.
-  [Linked billing](https://platform.claude.com/docs/en/manage-claude/oauth-apps/linked-billing)
-  requires separate API billing. See [Anthropic's authentication rules](https://code.claude.com/docs/en/legal-and-compliance)
-  before choosing a provider.
+- **Claude** uses the subscription login receiver in the existing
+  [llmux Islands app](llmux-islands.md). The browser must run on the same Mac
+  as an updated Islands app. Choose Claude, allow **Islands 열기** if the
+  browser asks, and approve the Claude login. Islands connects the local
+  return to this attempt; the login popup closes and the console shows the
+  verified account automatically. No code entry, clipboard access or
+  separate receiver app is needed. The picker shows the Islands dependency
+  before starting. If opening the app is blocked, **Islands 열기** is available
+  both in the waiting popup and the Accounts sheet. A blocked login popup has
+  its own retry link. These retries precede provider approval.
+  This reuses Islands' Claude subscription OAuth client and PKCE flow;
+  identity-only web sign-in and API billing are separate flows.
 
-The original session has five minutes to finish. Cancel an abandoned
-attempt. The dashboard checks your access again and refreshes the roster
+The original session has five minutes for approval. A validated return near
+the deadline has bounded time to finish exchange and registration. Cancel an
+abandoned attempt. The dashboard checks your access again and refreshes the roster
 before displaying the connected account. The sign-in sheet closes
 automatically. If a filter hid the row, the console clears the filter.
 Choose **풀 배정** on the confirmation banner to change the assignment.
