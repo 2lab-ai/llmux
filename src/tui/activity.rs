@@ -1048,8 +1048,8 @@ pub(crate) struct PersistedRequest {
     pub status: u16,
     pub duration_ms: u64,
     pub tokens: Option<TokenCounts>,
-    /// Applies to the whole record, including sub-usage. Only needed when a
-    /// measured all-zero counter set could be mistaken for legacy defaults.
+    /// Applies to the whole record, including sub-usage. Missing markers
+    /// already identify any unmeasured side; confirm other numeric zeros.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     explicit_zeros: bool,
     pub group: Option<String>,
@@ -1179,7 +1179,7 @@ impl PersistedRequest {
             explicit_zeros: tokens
                 .iter()
                 .chain(sub_usage.iter().map(|s| &s.tokens))
-                .any(|t| t.is_zero() && t.missing.is_empty()),
+                .any(|t| t.missing.is_empty() && (t.input == 0 || t.output == 0)),
             group: group.clone(),
             model: model.clone(),
             context_model: context_model.clone(),

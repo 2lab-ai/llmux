@@ -39,9 +39,9 @@ PostgreSQL schema adds it as `text NOT NULL DEFAULT ''` and the loader copies
 it verbatim. Preserve optional facts such as `non_inference` and
 `"missing":{"output":true}` in this JSON. The latter marks an unreported
 counter stored numerically as zero; it does not select a different rate.
-Keep `"explicit_zeros":true` too. It distinguishes a measured zero from
-older all-zero inferences whose input and output are unconfirmed. Check for
-those rows before summing a group: a positive charge must not hide a gap.
+Keep `"explicit_zeros":true` too. Without either coverage marker, an old
+inference's zero input or output is unconfirmed. Check each side before
+summing a group: a positive charge or cache hit must not hide a gap.
 Allow the history check (`health.importing: false` with no import errors) to finish
 before taking a snapshot.
 

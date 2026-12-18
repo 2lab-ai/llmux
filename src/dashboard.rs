@@ -5784,9 +5784,24 @@ mod tests {
         let reader = DashboardHub::default();
         reader.apply_event(event(3, Some(0), Some(0)), now());
         reader.hydrate_persisted(Some(&path), u64::MAX);
+        // The previous converter defaulted each absent counter to zero without
+        // writing coverage or quotes. Replaying those bytes must agree with live.
+        let legacy = DashboardHub::default();
+        let mut lines = String::new();
+        for mut r in records {
+            let obj = r.as_object_mut().unwrap();
+            obj.remove("priced");
+            obj.remove("cost_usd");
+            obj.remove("explicit_zeros");
+            r["tokens"].as_object_mut().unwrap().remove("missing");
+            lines.push_str(&format!("{r}\n"));
+        }
+        std::fs::write(&path, lines).unwrap();
+        legacy.hydrate_persisted(Some(&path), u64::MAX);
+        legacy.apply_event(event(3, Some(0), Some(0)), now());
         writer.apply_event(event(3, Some(0), Some(0)), now());
         let _ = std::fs::remove_file(path);
-        for h in [&writer, &reader] {
+        for h in [&writer, &reader, &legacy] {
             let doc = seeded_free_doc(h);
             let mut rows: Vec<_> = doc
                 .activity

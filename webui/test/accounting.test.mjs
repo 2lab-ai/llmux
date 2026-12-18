@@ -21,7 +21,7 @@ test('a partial main turn keeps its measured cost, not a made-up context or a ne
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, 'activity.jsonl');
   const rows = [
-    { ...row, id: 1, priced: true, cost_usd: 4, tokens: { input: 1000000, output: 0 } },
+    { ...row, id: 1, priced: true, cost_usd: 4, explicit_zeros: true, tokens: { input: 1000000, output: 0 } },
     { ...row, id: 2, at_ms: 2000, priced: false, cost_usd: 0.1, tokens: { input: 0, output: 5000, missing: { input: true } } },
     { ...row, id: 3, at_ms: 3000, priced: false, cost_usd: 0, tokens: { input: 8000, output: 0, missing: { output: true } } },
   ];
@@ -336,7 +336,7 @@ test('a partial hour retains rate evidence for an unquoted request outside the l
   const dir = await mkdtemp(join(tmpdir(), 'llmux-history-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, 'activity.jsonl');
-  await writeFile(file, JSON.stringify({ ...row, ts_ms: 1000, id: 1, kind: 'user', tokens: { input: 1e6, output: 0 } }));
+  await writeFile(file, JSON.stringify({ ...row, ts_ms: 1000, id: 1, kind: 'user', explicit_zeros: true, tokens: { input: 1e6, output: 0 } }));
   const ix = new SessionIndex();
   await ix.loadHistory(file);
   const check = (sample, usd, incomplete) => {
@@ -485,10 +485,14 @@ test('unquoted dispatched failures stay incomplete across replay until a matchin
   check(false);
 });
 
-test('legacy zero defaults stay uncertain after history load unless the writer recorded coverage', async t => {
+async function coverageFile(t) {
   const dir = await mkdtemp(join(tmpdir(), 'llmux-zero-defaults-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const file = join(dir, 'activity.jsonl');
+  return join(dir, 'activity.jsonl');
+}
+
+test('legacy zero defaults stay uncertain after history load unless the writer recorded coverage', async t => {
+  const file = await coverageFile(t);
   const tokens = { input: 0, output: 0 };
   const old = { ...row, kind: 'user', id: 1, ts_ms: row.at_ms, account: 'fixture', group: 'claude',
     tokens, method: 'POST', path: '/v1/messages', status: 502 };
@@ -503,6 +507,38 @@ test('legacy zero defaults stay uncertain after history load unless the writer r
     assert.deepEqual([card.costIncomplete, ix.bucketQuote(hour(ix)).costIncomplete], [gap, gap]);
     const saved = [...ix.get(sessionId).rows.values()][0];
     assert.deepEqual((saved.sub_usage?.[0] ?? saved).tokens.missing, gap ? { input: true, output: true } : undefined);
+  }
+});
+
+test('one-sided legacy zeros keep the measured subtotal but not a complete price or context', async t => {
+  const file = await coverageFile(t);
+  const inputOnly = { input: 1e6, output: 0 };
+  const outputOnly = { input: 0, output: 50000 };
+  const legacy = { ...row, ts_ms: row.at_ms, id: 1, kind: 'user', group: 'claude' };
+  for (const [fields, usd, missing, partial] of [
+    [{ tokens: inputOnly }, 4, { output: true }, true],
+    [{ tokens: outputOnly }, 1, { input: true }, true],
+    [{ tokens: { ...outputOnly, cache_read: 1e6 } }, 1.2, { input: true }, true],
+    [{ tokens: inputOnly, sub_usage: [{ tokens: outputOnly }] }, 5, { output: true }, true],
+    [{ tokens: inputOnly, sub_usage: [{ tokens: { ...outputOnly, missing: { input: true } } }] }, 5, undefined, true],
+    [{ tokens: inputOnly, explicit_zeros: true }, 4, undefined, false],
+    [{ tokens: inputOnly, cost_usd: 3, priced: true }, 3, { output: true }, false],
+    [{ tokens: { input: 0, output: 0, missing: { output: true } } }, 0, { output: true }, true],
+  ]) {
+    await writeFile(file, JSON.stringify({ ...legacy, ...fields }));
+    const ix = new SessionIndex();
+    ix.setModels([{ id: model, max_context: 1e6 }]);
+    ix.rates.set(model, rates);
+    await ix.loadHistory(file);
+    const card = ix.card(ix.get(sessionId));
+    const bucket = ix.bucketQuote(hour(ix));
+    const [saved] = ix.rowsFor(sessionId);
+    close(card.costEst, usd);
+    close(bucket.cost, usd);
+    assert.deepEqual([card.costIncomplete, bucket.costIncomplete], [partial, partial]);
+    assert.deepEqual(saved.tokens.missing, missing);
+    if (fields.sub_usage) assert.deepEqual(saved.sub_usage[0].tokens.missing, { input: true });
+    assert.equal(!!card.context, !missing);
   }
 });
 

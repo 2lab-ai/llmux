@@ -848,18 +848,23 @@ accounts for every observed completion.
   independently of the dollar amount. In the `K` panel a missing output
   reads `—`; if a second request contributes 10 output tokens it reads `10+?`.
   New v4 rows record gaps such as `"missing":{"output":true}` and mark a
-  measured all-zero inference with `"explicit_zeros":true` in `price_class`.
-  Older readers ignore these fields. Invalid price metadata fails the query
-  rather than silently substituting standard rates.
-- **Older zeros.** Earlier daemons also wrote zeros when no usage arrived.
-  An unmarked inference with zero input, output, cache use and searches
-  therefore has two unconfirmed counters. It makes the selected subtotal
-  incomplete even alongside paid requests. Positive rows retain their
-  recorded counts. The importer can recover a free count, a rejection before
+  measured zero on either side with `"explicit_zeros":true` in `price_class`
+  when neither counter is missing. Older readers ignore these fields. Invalid
+  price metadata fails the query rather than silently substituting standard rates.
+- **Older zeros.** Earlier daemons substituted zero for each absent counter.
+  On an inference without coverage markers, zero input and zero output are
+  each unconfirmed. A record of 10,000 input and zero output keeps its input
+  charge as a subtotal, even if another request has measured output. Cache
+  charges and searches also keep their value but do not prove a zero was
+  measured. The importer can recover a free count, a rejection before
   routing or missing usage from matching activity. It checks the event key,
   timestamp, tenant, provider, model, status, counters, request count and
-  original class. It changes only the metadata on matching legacy zero rows.
-  Without that evidence, the report cannot establish a free request.
+  original class. It changes only coverage metadata on matching rows.
+  A `missing` flag anywhere in a saved request identifies a writer that
+  tracked each side, including sub-inferences. A price alone does not.
+  Earlier builds also left some real zeros unmarked. Without evidence,
+  those zeros stay unconfirmed, including in SQLite without the original log.
+  The counters and any saved request quote remain unchanged.
 - **Coverage caveat.** Rows come from the same best-effort activity-event
   stream the dashboard folds (`try_send`, dropped on a full channel). This is
   faithful metering of observed completions, not an independent billing

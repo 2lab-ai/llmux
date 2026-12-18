@@ -210,13 +210,18 @@ export function reportedCost(row) {
 const freeCount = row => row.method === 'POST' && typeof row.path === 'string' &&
   row.path.split('?', 1)[0] === '/v1/messages/count_tokens' && !hasUsage(row.tokens);
 
-// Called only on the freshly parsed JSONL object. Old writers could serialize
-// a wholly absent measurement as zeros. A saved quote still owns its price.
+// Only freshly parsed JSONL needs this: old writers defaulted each counter
+// independently. A saved quote still owns its price.
 export function restoreLegacyZeros(row) {
-  if (row.explicit_zeros === true) return;
+  const marked = ({ tokens: t }) => t?.missing?.input === true || t?.missing?.output === true;
+  if (row.explicit_zeros === true || marked(row) || row.sub_usage?.some(marked)) return;
   const restore = ({ tokens: t, price_class: cls }) => {
-    if (t?.input === 0 && t.output === 0 && !hasUsage(t) && !cls?.unbilled && !cls?.non_inference &&
-        !t.missing?.input && !t.missing?.output) t.missing = { input: true, output: true };
+    if (!t || cls?.unbilled || cls?.non_inference) return;
+    if (t.input === 0 || t.output === 0) {
+      t.missing = {};
+      if (t.input === 0) t.missing.input = true;
+      if (t.output === 0) t.missing.output = true;
+    }
   };
   if (!freeCount(row)) restore(row);
   for (const sub of row.sub_usage || []) restore(sub);

@@ -50,7 +50,7 @@ use crate::tui::{ActivityEvent, MissingCounts, SubUsage, TokenCounts};
 /// `web_search_requests`, both default 0 — what every older row means.
 /// v4 (#278): `price_class` — the row's price class
 /// ([`PriceClass`]) plus optional missing-counter flags as compact JSON.
-/// `''` is the standard class with no coverage evidence for an all-zero row.
+/// `''` is the standard class with no evidence that numeric zeros were measured.
 pub const SCHEMA_VERSION: u32 = 4;
 
 /// Schema version of `activity.jsonl` lines this importer understands — the
@@ -452,12 +452,8 @@ impl UsageRow {
         rows
     }
 
-    fn all_zero(&self) -> bool {
-        self.tokens_in == 0
-            && self.tokens_out == 0
-            && self.cache_read == 0
-            && self.cache_creation == 0
-            && self.web_search_requests == 0
+    fn has_zero_side(&self) -> bool {
+        self.tokens_in == 0 || self.tokens_out == 0
     }
 
     /// `1` for the request row, `0` for a sub-usage row.
@@ -698,8 +694,7 @@ impl UsageDb {
              SUM(CASE WHEN status >= 400 THEN requests ELSE 0 END), \
              SUM(tokens_in), SUM(tokens_out), SUM(cache_read), SUM(cache_creation), \
              MIN(ts_ms), MAX(ts_ms), SUM(cache_creation_extended), SUM(web_search_requests), \
-             price_class, MAX(tokens_in = 0 AND tokens_out = 0 AND cache_read = 0 \
-                 AND cache_creation = 0 AND web_search_requests = 0) \
+             price_class, MAX(tokens_in = 0), MAX(tokens_out = 0) \
              FROM usage WHERE ts_ms >= ?1 AND ts_ms <= ?2",
         );
         let mut params: Vec<rusqlite::types::Value> = vec![
@@ -743,7 +738,10 @@ impl UsageDb {
                     cache_creation_extended: r.get::<_, i64>(12)? as u64,
                     web_search_requests: r.get::<_, i64>(13)? as u64,
                     price_class: r.get(14)?,
-                    has_zero_row: r.get(15)?,
+                    zero_sides: MissingCounts {
+                        input: r.get(15)?,
+                        output: r.get(16)?,
+                    },
                 })
             })
             .map_err(|e| UsageError::sqlite(&self.path, e))?;
@@ -753,10 +751,10 @@ impl UsageDb {
         for row in rows {
             let row = row.map_err(|e| UsageError::sqlite(&self.path, e))?;
             let mut facts = StoredPrice::parse(&row.price_class)?;
-            // A paid request in the same SQL group must not conceal an
-            // earlier zero whose counters may never have been reported.
-            if row.has_zero_row && !facts.explicit_zeros && facts.missing.is_empty() {
-                facts.missing = facts.class.missing_counts(None);
+            // Test each side before summing: two partial rows can have
+            // positive totals for both counters without either being complete.
+            if !facts.explicit_zeros && facts.missing.is_empty() && facts.class.requires_counts() {
+                facts.missing = row.zero_sides;
             }
             total += row.requests;
             let entry = tenants
@@ -1016,7 +1014,7 @@ impl UsageDb {
                     inserted += 1;
                     continue;
                 }
-                if row.price_class.unbilled || (row.missing.is_empty() && !row.all_zero()) {
+                if row.price_class.unbilled || (row.missing.is_empty() && !row.has_zero_side()) {
                     continue;
                 }
                 // Require the exact class the previous writer would have
@@ -1173,10 +1171,9 @@ fn insert_values(row: &UsageRow) -> Result<[rusqlite::types::Value; 14], UsageEr
     let facts = StoredPrice {
         class: row.price_class,
         missing: row.missing,
-        explicit_zeros: row.all_zero()
+        explicit_zeros: row.has_zero_side()
             && row.missing.is_empty()
-            && !row.price_class.non_inference
-            && !row.price_class.unbilled,
+            && row.price_class.requires_counts(),
     };
     Ok([
         Value::Text(row.event_key()),
@@ -1212,7 +1209,7 @@ struct GroupRow {
     cache_creation_extended: u64,
     web_search_requests: u64,
     price_class: String,
-    has_zero_row: bool,
+    zero_sides: MissingCounts,
 }
 
 fn total_tokens(m: &ModelUsage) -> u64 {
@@ -1273,14 +1270,16 @@ pub(crate) fn read_chunk(
     Ok(chunk)
 }
 
-// A pre-coverage offset can already be at EOF. Replay that prefix once in
-// normal off-lock chunks. Keep both keys independent of a downgraded writer.
+// The first coverage pass only recovered wholly zero rows. Recheck the
+// retained prefix once for one-sided gaps, without moving older writers' cursors.
+const COVERAGE_PREFIX: &str = "coverage_v2";
+
 fn offset_key(path: &Path) -> String {
-    format!("coverage_v1:offset:{}", path.display())
+    format!("{COVERAGE_PREFIX}:offset:{}", path.display())
 }
 
 fn witness_key(path: &Path) -> String {
-    format!("coverage_v1:source:{}", path.display())
+    format!("{COVERAGE_PREFIX}:source:{}", path.display())
 }
 
 /// A short file can change its witness until this prefix fills. Re-reading
@@ -2508,7 +2507,11 @@ mod tests {
             .unwrap();
         assert_eq!(activity.tenant_stats()["k"].missing, gaps);
         old["tokens"]["missing"] = serde_json::json!({"output":true});
+        // Writers with per-side markers recorded missing counters on every
+        // component, even before they marked measured zeros explicitly.
+        old["sub_usage"][0]["tokens"] = serde_json::json!({"input":535,"output":0});
         let parsed = parse_legacy_line(&old.to_string()).unwrap();
+        assert!(parsed[1].missing.is_empty());
         assert_eq!(
             parsed[0].missing,
             MissingCounts {
@@ -2516,6 +2519,68 @@ mod tests {
                 output: true
             }
         );
+    }
+
+    #[test]
+    fn legacy_one_sided_usage_survives_grouping_repair_and_restart() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("usage.sqlite3");
+        let log = tmp.path().join("activity.jsonl");
+        let mut db = UsageDb::open(&path).unwrap();
+        // Bypass today's writer: all three rows have the same empty v4 class.
+        db.conn.execute_batch(
+            "INSERT INTO usage(event_key,ts_ms,tenant,grp,model,status,tokens_in,tokens_out) VALUES
+            ('1000:1',1000,'k','claude','claude-opus-5-5',200,1000000,0),
+            ('2000:2',2000,'k','claude','claude-opus-5-5',200,0,50000),
+            ('4000000:3',4000000,'k','claude','claude-opus-5-5',200,250000,50000);",
+        ).unwrap();
+        let check = |db: &UsageDb| {
+            for (window, now, usd, input, output) in [
+                (UsageWindow::All, 1000, 4.0, false, true),
+                (UsageWindow::All, 2000, 5.0, true, true),
+                (UsageWindow::All, 4_000_000, 7.0, true, true),
+                (UsageWindow::H1, 4_000_000, 2.0, false, false),
+            ] {
+                let report = db.query(&UsageQuery::new(window, now)).unwrap();
+                let doc = usage_doc(report, &[], &HashMap::new(), UsageHealth::default(), now);
+                let key = &doc.tenants[0];
+                let gaps = MissingCounts { input, output };
+                assert_eq!(
+                    (key.cost_usd, key.priced, key.missing),
+                    (usd, gaps.is_empty(), gaps)
+                );
+                assert_eq!(key.models[0].missing, gaps);
+            }
+        };
+        check(&db);
+        let mut old: serde_json::Value = serde_json::from_str(&line(1000, 1, "k")).unwrap();
+        old["model"] = "claude-opus-5-5".into();
+        old["tokens"] = serde_json::json!({"input":1000000,"output":0});
+        append(&log, &format!("{old}\n"));
+        let witness = source_witness(&log, &std::fs::metadata(&log).unwrap()).unwrap();
+        for (key, value) in [("source", witness), ("offset", len(&log).to_string())] {
+            db.conn
+                .execute(
+                    "INSERT INTO meta VALUES (?1, ?2)",
+                    rusqlite::params![format!("coverage_v1:{key}:{}", log.display()), value],
+                )
+                .unwrap();
+        }
+        let outcome = db.import_activity_jsonl(&log, len(&log)).unwrap();
+        assert_eq!((outcome.imported, outcome.duplicates), (0, 1));
+        let facts: String = db
+            .conn
+            .query_row(
+                "SELECT price_class FROM usage WHERE event_key='1000:1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(facts, r#"{"missing":{"output":true}}"#);
+        drop(db);
+        let mut db = UsageDb::open(&path).unwrap();
+        assert_eq!(db.import_activity_jsonl(&log, len(&log)).unwrap().bytes, 0);
+        check(&db);
     }
 
     #[test]
@@ -2559,6 +2624,22 @@ mod tests {
     fn rolling_cost_distinguishes_partial_usage_from_a_free_count_after_restart() {
         for (id, tokens, class, model, priced, usd) in [
             (1, None, PriceClass::STANDARD, "claude-opus-5-5", false, 0.0),
+            (
+                6,
+                Some(TokenCounts::measured(Some(1_000_000), Some(0))),
+                PriceClass::STANDARD,
+                "claude-opus-5-5",
+                true,
+                4.0,
+            ),
+            (
+                7,
+                Some(TokenCounts::measured(Some(0), Some(50_000))),
+                PriceClass::STANDARD,
+                "claude-opus-5-5",
+                true,
+                1.0,
+            ),
             (
                 2,
                 Some(TokenCounts::default()),

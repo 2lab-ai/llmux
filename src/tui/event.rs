@@ -23,8 +23,7 @@ pub enum Endpoint {
     Google,
 }
 
-/// An absent input or output is not a measured zero. Older numeric records
-/// had no marker and retain their original interpretation.
+/// Which input and output counters could not be confirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct MissingCounts {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -38,6 +37,14 @@ impl MissingCounts {
         input: true,
         output: true,
     };
+
+    /// Candidate gaps only for legacy records without coverage evidence.
+    pub(crate) fn zero_sides(input: u64, output: u64) -> Self {
+        Self {
+            input: input == 0,
+            output: output == 0,
+        }
+    }
 
     pub fn is_empty(&self) -> bool {
         !self.input && !self.output

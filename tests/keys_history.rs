@@ -1170,12 +1170,13 @@ async fn v4_upgrade_keeps_uncertain_zeros_in_filtered_and_mixed_key_prices() {
             web_search_requests INTEGER NOT NULL DEFAULT 0, price_class TEXT NOT NULL DEFAULT '');
         CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
         INSERT INTO meta VALUES ('schema_version','4');
-        INSERT INTO usage (event_key,ts_ms,tenant,grp,model,status,tokens_in,price_class) VALUES
-            ('1000:1',1000,'k-alpha','claude','claude-opus-5-5',502,0,''),
-            ('1001:2',1001,'k-alpha','claude','claude-opus-5-5',200,1000000,''),
-            ('1002:3',1002,'k-alpha','claude','claude-haiku-5-5',200,0,'{"fast":true}'),
-            ('1003:4',1003,'k-alpha','claude','refusal',200,0,'{"unbilled":true}'),
-            ('1004:5',1004,'k-alpha','claude','positive',200,2,'');"#,
+        INSERT INTO usage (event_key,ts_ms,tenant,grp,model,status,tokens_in,tokens_out,price_class) VALUES
+            ('1000:1',1000,'k-alpha','claude','claude-opus-5-5',502,0,0,''),
+            ('1001:2',1001,'k-alpha','claude','claude-opus-5-5',200,1000000,0,''),
+            ('1002:3',1002,'k-alpha','claude','claude-haiku-5-5',200,0,0,'{"fast":true}'),
+            ('1003:4',1003,'k-alpha','claude','refusal',200,0,0,'{"unbilled":true}'),
+            ('1004:5',1004,'k-alpha','claude','positive',200,2,1,''),
+            ('1006:7',1006,'k-alpha','claude','input-only',200,2,0,'');"#,
         )
         .unwrap();
     // Missing source: a 502 placeholder alone must not certify a free inference.
@@ -1203,7 +1204,8 @@ async fn v4_upgrade_keeps_uncertain_zeros_in_filtered_and_mixed_key_prices() {
         })
         .await;
         for (filter, requests, priced) in [
-            ("", 6, false),
+            ("", 7, false),
+            ("input-only", 1, false),
             ("claude-opus-5-5", 2, false),
             ("claude-haiku-5-5", 1, false),
             ("measured", 1, true),
@@ -1225,6 +1227,9 @@ async fn v4_upgrade_keeps_uncertain_zeros_in_filtered_and_mixed_key_prices() {
                 let cell = &key["models"][0];
                 assert_eq!(cell["priced"], priced, "{cell}");
                 assert_eq!(cell["missing"], key["missing"]);
+            }
+            if filter == "input-only" {
+                assert_eq!(key["missing"], serde_json::json!({"output":true}));
             }
             if requests == 2 {
                 assert_eq!(key["cost_usd"], 4.0);

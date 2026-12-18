@@ -351,16 +351,25 @@ impl PriceClass {
         }
     }
 
-    /// Older writers used numeric defaults even for wholly absent usage.
-    /// Do not turn those defaults into evidence, or erase a one-sided marker.
+    /// Older writers defaulted each absent counter independently. A cache
+    /// hit, a search or a positive opposite counter cannot confirm a zero.
     pub(crate) fn restore_legacy_zeros(
         self,
         tokens: &mut Option<TokenCounts>,
         sub_usage: &mut [crate::tui::SubUsage],
     ) {
+        // The first coverage-aware writer marked missing sides on every
+        // component, but did not yet tag every measured zero.
+        if tokens
+            .iter()
+            .chain(sub_usage.iter().map(|s| &s.tokens))
+            .any(|t| !t.missing.is_empty())
+        {
+            return;
+        }
         let restore = |class: Self, t: &mut TokenCounts| {
-            if t.is_zero() && t.missing.is_empty() {
-                t.missing = class.missing_counts(None);
+            if class.requires_counts() {
+                t.missing = crate::tui::MissingCounts::zero_sides(t.input, t.output);
             }
         };
         if let Some(t) = tokens {
@@ -371,9 +380,13 @@ impl PriceClass {
         }
     }
 
+    pub(crate) fn requires_counts(self) -> bool {
+        !self.non_inference && !self.unbilled
+    }
+
     /// Missing counters affect only potentially billable work.
     pub(crate) fn missing_counts(self, tokens: Option<&TokenCounts>) -> crate::tui::MissingCounts {
-        if self.non_inference || self.unbilled {
+        if !self.requires_counts() {
             return Default::default();
         }
         tokens.map_or(crate::tui::MissingCounts::BOTH, |t| t.missing)
@@ -1563,7 +1576,7 @@ pub fn class_cost(
 
 /// The one cost formula every entry point reduces to.
 fn price_tokens(price: &ModelPrice, group: &str, class: PriceClass, tokens: &TokenCounts) -> f64 {
-    if class.non_inference || class.unbilled {
+    if !class.requires_counts() {
         return 0.0;
     }
     let rates = price.rates(class);

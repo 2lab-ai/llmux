@@ -503,6 +503,11 @@ passed, 0 failed; `cargo fmt --check` → clean; `cargo test --lib` → 1177 pas
   a complete prompt. `message_start.usage` starts empty; terminal delta and aggregate
   include only measured counters, including explicit zeros. Local regression:
   `wire_accounting_sparse_cache_usage_survives_messages_translation`.
+- **MODIFIED** T2 §6 replay (2026-12-18). Pre-coverage writers substituted zero
+  independently for missing input and output. JSONL replay and the SQLite
+  query keep the positive side as a subtotal and flag each unconfirmed zero
+  before combining rows. A measured zero from the current writer survives
+  restart. Regression: `legacy_one_sided_usage_survives_grouping_repair_and_restart`.
 - **MODIFIED** §3b terminal tool-argument rule. *before*: unparseable arguments are
   always dropped with a `warn!`. *after*: dropping applies only to a CAPPED turn; on a
   normal `completed` turn, arguments that are not a JSON object are a protocol error
