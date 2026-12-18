@@ -126,7 +126,7 @@ const operations = {
   'pools/mode': ['/llmux/pools/mode', { pool, mode:nullable(mode) }],
   'pools/remove': ['/llmux/pools/remove', { name:namedPool, confirm:confirmed }],
   'pools/default': ['/llmux/pools/default', { pools:poolOrder }],
-  'login/start': ['/llmux/login/start', { provider:oneOf('claude','codex','grok','gemini','openrouter'), replace:confirmed, flow:oneOf('code','browser','device','islands') }, ['provider']],
+  'login/start': ['/llmux/login/start', { provider:oneOf('claude','codex','grok','gemini','openrouter'), replace:confirmed, flow:oneOf('code','browser','device') }, ['provider']],
   'login/code': [null, {state:identifier, code:v => typeof v === 'string' &&
     /^(?!sk-|eyJ)[a-zA-Z0-9._~-]{8,4096}#[a-zA-Z0-9_-]{43}$/.test(v)}],
   'login/complete': [null, { state:identifier, callback:v => typeof v === 'string' && v.length <= 8192 &&
@@ -149,7 +149,7 @@ export function operation({role, action, method, body}) {
   check(required.every(k => Object.hasOwn(body, k)));
   check(Object.entries(body).every(([k, v]) => Object.hasOwn(fields,k) && fields[k](v)));
   if (action === 'login/start' && body.flow) {
-    const paths = {islands:['claude'],code:['claude'],device:['grok','codex'],browser:['openrouter','gemini']};
+    const paths = {code:['claude'],device:['grok','codex'],browser:['claude','openrouter','gemini']};
     check(paths[body.flow].includes(body.provider));
   }
   if (action === 'pools/assign' && body.pool === 'shared') check(body.until == null);

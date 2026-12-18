@@ -404,14 +404,11 @@ impl Login {
         cfg: &Config,
         pipe: &mut Pipe<R, W>,
     ) -> Result<AccountConfig> {
-        let setting = |name| match std::env::var(name) {
-            Ok(value) => Ok(Some(value)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(_) => Err(Failure::Unconfigured),
+        let challenge = match std::env::var("LLMUX_WEBUI_RETURN") {
+            Ok(path) => Challenge::web(self.provider, cfg, &path)?,
+            Err(std::env::VarError::NotPresent) => Challenge::start(self.provider, cfg, None)?,
+            Err(_) => return Err(Failure::Unconfigured),
         };
-        let path = setting("LLMUX_WEBUI_RETURN")?;
-        let port = setting("LLMUX_WEBUI_CALLBACK_PORT")?;
-        let challenge = web_challenge(self.provider, cfg, path.as_deref(), port.as_deref())?;
         pipe.send(json!({"authorize_url":challenge.url})).await?;
         let callback = pipe.receive().await?;
         if self.provider == Provider::OpenRouter {
@@ -432,28 +429,6 @@ impl Login {
             .await?;
         }
         Ok(challenge.finish(client, cfg, &callback).await?)
-    }
-}
-
-// The native receiver chooses one high loopback port. This is not an
-// arbitrary redirect override, and cannot be combined with a hosted return.
-fn web_challenge(
-    provider: Provider,
-    cfg: &Config,
-    web_return: Option<&str>,
-    callback_port: Option<&str>,
-) -> Result<Challenge> {
-    match (web_return, callback_port) {
-        (Some(path), None) => Ok(Challenge::web(provider, cfg, path)?),
-        (None, None) => Ok(Challenge::start(provider, cfg, None)?),
-        (None, Some(raw)) if provider == Provider::Claude => {
-            if raw.len() != 5 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(Failure::Unconfigured);
-            }
-            let port = raw.parse::<u16>().map_err(|_| Failure::Unconfigured)?;
-            Ok(Challenge::start(provider, cfg, Some(port))?)
-        }
-        _ => Err(Failure::Unconfigured),
     }
 }
 
@@ -595,42 +570,6 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
     use tokio::io::duplex;
-
-    #[test]
-    fn native_web_return_uses_only_a_claude_high_port_and_rejects_conflicts() {
-        let cfg = Config::default();
-        for port in ["49152", "52345", "65535"] {
-            let challenge = web_challenge(Provider::Claude, &cfg, None, Some(port)).unwrap();
-            let url = reqwest::Url::parse(&challenge.url).unwrap();
-            assert_eq!(
-                url.query_pairs()
-                    .find(|(key, _)| key == "redirect_uri")
-                    .unwrap()
-                    .1,
-                format!("http://localhost:{port}/callback")
-            );
-        }
-        for port in [
-            "", "0", "49151", "65536", " 52345", "52345 ", "+52345", "052345", "5e4",
-        ] {
-            assert!(web_challenge(Provider::Claude, &cfg, None, Some(port)).is_err());
-        }
-        for provider in [
-            Provider::Codex,
-            Provider::Grok,
-            Provider::Gemini,
-            Provider::OpenRouter,
-        ] {
-            assert!(web_challenge(provider, &cfg, None, Some("52345")).is_err());
-        }
-        assert!(web_challenge(
-            Provider::Claude,
-            &cfg,
-            Some("https://platform.claude.com/oauth/code/callback"),
-            Some("52345")
-        )
-        .is_err());
-    }
 
     #[test]
     fn only_explicit_loopback_daemon_and_issuer_defaults_are_allowed() {

@@ -96,13 +96,16 @@ impl Challenge {
         Self::with_redirect(provider, cfg, redirect)
     }
 
-    /// The WebUI owns the return for Google and OpenRouter. The Claude
-    /// client uses its provider-hosted completion screen. Never let a
-    /// browser supply an arbitrary return address.
+    /// The server constructs the hosted return. Keep each provider on its
+    /// fixed callback path; never accept a browser-supplied return address.
+    /// The legacy Claude code page remains available to explicit old clients.
     pub fn web(provider: Provider, cfg: &Config, redirect: &str) -> Result<Self, RemoteError> {
         let uri = reqwest::Url::parse(redirect).map_err(|_| RemoteError::Unconfigured)?;
         let allowed = match provider {
-            Provider::Claude => redirect == "https://platform.claude.com/oauth/code/callback",
+            Provider::Claude => {
+                uri.path() == "/oauth/claude"
+                    || redirect == "https://platform.claude.com/oauth/code/callback"
+            }
             Provider::Gemini => uri.path() == "/oauth/gemini",
             Provider::OpenRouter => {
                 uri.path()
@@ -366,6 +369,7 @@ mod tests {
                 Provider::Claude,
                 "https://platform.claude.com/oauth/code/callback",
             ),
+            (Provider::Claude, "https://web.example.test/oauth/claude"),
             (Provider::Gemini, "https://web.example.test/oauth/gemini"),
         ] {
             let c = Challenge::web(provider, &cfg, target).unwrap();

@@ -256,7 +256,7 @@ test('a blocked shared desktop never starts a provider job, including Grok', asy
   for(const type of ['gemini','openrouter']) assert.equal(model.loginMethod({remote_login:true,browser_login:false},true,type),'blocked');
   assert.equal(model.loginMethod({remote_login:true,browser_login:false},false,'oauth'),'blocked');
   assert.equal(model.loginMethod({remote_login:true,browser_login:false},false,'codex'),'device');
-  assert.equal(model.loginMethod({remote_login:true},false,'oauth'),'islands');
+  assert.equal(model.loginMethod({remote_login:true},false,'oauth'),'browser');
   assert.equal(model.loginMethod({remote_login:true},false,'codex'),'device');
   assert.equal(model.loginMethod({remote_login:true},false,'gemini'),'browser');
   assert.equal(model.loginMethod({remote_login:true,gemini_login:false},false,'gemini'),'blocked');
@@ -498,13 +498,13 @@ test('a rejected c1 can be replaced by c2 after a fresh read and explicit confir
   assert.notEqual(requests[1].redeem_request_id,requests[0].redeem_request_id);
 });
 
-function loginDrawer({admin=false,readText,provider='claude',afterStart,blocked=false,holdStart}={}) {
+function loginDrawer({admin=false,readText,provider='claude',afterStart,blocked=false,holdStart,focusDenied=false}={}) {
   const source=readFileSync(new URL('../public/subscription-login.js',import.meta.url),'utf8')
     .replace(/^import [^;]+;/gm,'').replace(/^export /gm,'');
   const listeners=new Map(), calls=[], fields=new Map(), timers=[];
   const state='S'.repeat(43);
-  const opened=[],revealed=[],frames=[],handoffs=[],waitingLinks=[];
-  const popup={closed:false,document:{createElement:()=>({style:{},dataset:{}}),documentElement:{},body:{style:{},append:link=>waitingLinks.push(link)}},location:{replace(link){opened.push(link);}},close(){this.closed=true;}};
+  const opened=[],revealed=[],frames=[],handoffs=[],focused=[];
+  const popup={closed:false,document:{documentElement:{},body:{style:{}}},location:{replace(link){opened.push(link);}},close(){this.closed=true;},focus(){focused.push('focus');if(focusDenied)throw new Error('Focus denied');}};
   const window={location:{origin:'https://console.example',assign:uri=>handoffs.push(uri)},X:{mark:()=>''},open:()=>{opened.push('popup');popup.closed=false;return blocked?null:popup;},
     addEventListener:(k,fn)=>listeners.set(k,fn),removeEventListener:k=>listeners.delete(k)};
   const document={
@@ -535,8 +535,6 @@ function loginDrawer({admin=false,readText,provider='claude',afterStart,blocked=
       if(path==='login/start' && holdStart) await holdStart;
       if(path==='login/start' && body.flow==='device') return {provider,ok:true,state:'private-handle',flow:'device',
         verification_uri:'https://auth.openai.com/codex/device',user_code:'TEST-1234'};
-      if(path==='login/start' && body.flow==='islands') return {provider:'claude',ok:true,state:'private-handle',flow:'islands',
-        islands_url:'llmux-islands://web-login?origin=https%3A%2F%2Fconsole.example&ticket='+'T'.repeat(43)};
       if(path==='login/start') return {provider:body.provider,ok:true,state:'private-handle',flow:body.flow,
         authorize_url:provider==='claude'?'https://claude.ai/oauth/authorize?state='+state:'https://openrouter.ai/auth'};
       if(afterStart) return afterStart(path,body);
@@ -544,7 +542,7 @@ function loginDrawer({admin=false,readText,provider='claude',afterStart,blocked=
       throw new Error('Unexpected operation');
     }
   })();
-  return {calls,drawer,listeners,elem,timers,opened,popup,frames,revealed,handoffs,waitingLinks};
+  return {calls,drawer,listeners,elem,timers,opened,popup,frames,revealed,handoffs,focused};
 }
 
 test('subscription actions are role specific and input never exposes a redirect URL',async()=>{
@@ -557,30 +555,35 @@ test('subscription actions are role specific and input never exposes a redirect 
   }
 });
 
-test('Claude uses the existing Islands app and automatically reveals the verified row without clipboard input',async()=>{
-  let reads=0,accept,polls=0;
+test('Claude opens a standard provider popup and reveals the account without native app or clipboard actions',async()=>{
+  let reads=0,accept;
   const approval=new Promise(resolve=>{accept=resolve;});
-  const f=loginDrawer({readText:async()=>{reads++;return 'never read';},afterStart:()=>++polls===1?approval:{phase:'done',account:'connected'}});
-  assert.match(f.drawer.body,/Islands/);
-  assert.doesNotMatch(f.drawer.body,/자동 복귀 미지원|수동 연결/);
+  const f=loginDrawer({readText:async()=>{reads++;return 'never read';},afterStart:()=>approval});
+  assert.doesNotMatch(f.drawer.body,/Islands|수동 연결/);
   await f.drawer.events['login-oauth']();
   assert.equal(f.listeners.has('paste'),false);
   assert.equal(f.listeners.has('focus'),true);
-  assert.doesNotMatch(f.drawer.body,/name="paste-code"|클립보드/);
-  assert.equal(f.handoffs.length,1);
-  assert.equal(new URL(f.handoffs[0]).protocol,'llmux-islands:');
-  assert.equal(f.elem('[data-islands-link]').hidden,false);
-  assert.deepEqual(f.opened,['popup']);
-  assert.equal(f.waitingLinks.length,1,'the waiting popup also needs a visible preapproval native retry');
-  assert.equal(f.waitingLinks[0].href,f.handoffs[0]);
-  accept({phase:'pending',authorize_url:'https://claude.ai/oauth/authorize?state='+'S'.repeat(43)});
+  assert.doesNotMatch(f.drawer.body,/name="paste-code"|클립보드|data-islands-link/);
+  assert.equal(f.handoffs.length,0);
+  assert.equal(f.opened[0],'popup');
+  assert.equal(new URL(f.opened[1]).origin,'https://claude.ai');
+  assert.deepEqual(f.calls,['login/start','login/status']);
+  accept({phase:'done',account:'connected'});
   await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(f.opened.length,2);
-  assert.equal(f.elem('[data-islands-link]').hidden,true);
-  await f.timers.at(-1)();
   assert.deepEqual(f.revealed,['connected']);
-  assert.deepEqual(f.calls,['login/start','login/status','login/status','reload']);
+  assert.deepEqual(f.calls,['login/start','login/status','reload']);
   assert.equal(reads,0);
+});
+
+test('provider popup requests focus without treating browser focus restrictions as a login failure',async()=>{
+  for(const focusDenied of [false,true]) {
+    const f=loginDrawer({focusDenied});
+    await f.drawer.events['login-oauth']();
+    assert.equal(f.focused.length,2);
+    assert.equal(new URL(f.opened[1]).origin,'https://claude.ai');
+    assert.deepEqual(f.calls,['login/start','login/status']);
+    assert.equal(f.popup.closed,false);
+  }
 });
 
 test('device approval returns to the verified row after exactly one outstanding status call',async()=>{
@@ -734,15 +737,4 @@ test('OpenRouter cancellation that loses to commit recovers the one receipt and 
   await new Promise(r=>setImmediate(r));
   assert.deepEqual(f.calls,['login/start','login/status','login/cancel','login/status','reload']);
   assert.deepEqual(f.revealed,['connected']);
-});
-
-
-test('Islands launch links bind to the current HTTPS console and never accept proxy destinations',()=>{
-  const origin='https://console.example';
-  const good='llmux-islands://web-login?origin='+encodeURIComponent(origin)+'&ticket='+'T'.repeat(43);
-  assert.equal(model.islandsLink(good,origin),good);
-  for(const bad of [good.replace('web-login','other'),good.replace('llmux-islands:','https:'),good+'&extra=x',good+'#x',
-    good+'&ticket='+'T'.repeat(43),good.replace(encodeURIComponent(origin),encodeURIComponent('https://other.example')),
-    good.replace('web-login?','web-login/path?'),good.replace('T'.repeat(43),'short')]) assert.throws(()=>model.islandsLink(bad,origin));
-  assert.throws(()=>model.islandsLink(good,'http://console.example'));
 });

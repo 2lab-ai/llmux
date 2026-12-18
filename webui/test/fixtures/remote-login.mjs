@@ -18,8 +18,7 @@ async function fakeHelper() {
   if (mode === 'hang') return setInterval(() => {},1000);
   console.error('PRIVATE diagnostic');
   const url = new URL(({claude:'https://claude.ai/oauth/authorize',gemini:'https://accounts.google.com/o/oauth2/v2/auth',openrouter:'https://openrouter.ai/auth'})[provider] || 'https://auth.openai.com/oauth/authorize');
-  const redirect = provider === 'claude' && process.env.LLMUX_WEBUI_CALLBACK_PORT
-    ? 'http://localhost:'+process.env.LLMUX_WEBUI_CALLBACK_PORT+'/callback' : 'http://localhost:1455/auth/callback';
+  const redirect = 'http://localhost:1455/auth/callback';
   url.searchParams.set(provider === 'openrouter' ? 'callback_url' : 'redirect_uri',
     process.env.LLMUX_WEBUI_RETURN || (provider === 'openrouter' ? 'http://localhost:50111/callback' : redirect));
   url.searchParams.set('code_challenge','C'.repeat(43));
@@ -78,8 +77,7 @@ async function fakeHelper() {
         if (mode === 'exchange-error') return send({error:'provider'});
       } else if (process.env.LLMUX_WEBUI_RETURN) {
         if (line !== process.env.LLMUX_WEBUI_RETURN+'?code=PRIVATE_MARKER&state='+oauthState) return send({error:'bad_callback'});
-      } else if (process.env.LLMUX_WEBUI_CALLBACK_PORT) {
-        if (line !== redirect+'?code=PRIVATE_MARKER&state='+oauthState) return send({error:'bad_callback'});
+
       } else if (!line.startsWith('http://localhost:')) return send({error:'bad_callback'});
       ready = true;
       send({ready:true});

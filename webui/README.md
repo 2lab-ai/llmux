@@ -152,44 +152,38 @@ The operator completes sign-in in their own browser. The helper keeps provider
 tokens server-side and supplies the authorized account to the local daemon
 only after the console rechecks the original session and grant. See the
 [browser handoff](../docs/web-dashboard.md#connect-a-subscription) for
-provider-specific steps. Claude also requires the updated Islands app on the
-same Mac as the browser; the other hosted flows need only a browser. Preserve the public
-HTTPS origin and forward GET requests to `/oauth/gemini` and
-`/oauth/openrouter/<nonce>` directly to this server. Exclude these paths and
-all login bodies from access, analytics and error logs. Bypass any external
-SSO redirect on these two paths. The WebUI itself requires the original
-SSO session and rejects missing or mismatched state without redirecting
-the request. On a transient identity service outage, only the identity
-lookup is retried once. A callback alone cannot authorize a write.
+provider-specific steps. Hosted flows, including Claude, need only a browser.
+Preserve the public HTTPS origin and forward GET requests to `/oauth/claude`,
+`/oauth/gemini` and `/oauth/openrouter/<nonce>` directly to this server. Exclude
+callback codes/state and all login bodies from access, analytics and proxy/error
+logs, including reverse-proxy errors that record the request URI. Disabling access
+logging alone does not remove URI fields from proxy error logs. Bypass
+any external SSO redirect on these paths. The WebUI itself requires the original
+SSO session and rejects missing or mismatched state without redirecting the
+request. On a transient identity service outage, only the identity lookup is
+retried once. A callback alone cannot authorize a write.
 
 For Google, register `<PUBLIC_ORIGIN>/oauth/gemini` exactly as an authorized
 redirect URI for the web OAuth client that the helper and daemon both use.
 A client registered only for a desktop loopback URI cannot receive this
 web return. Do not replace a client used by existing accounts without
 planning reauthorization. Standalone desktop login still uses loopback.
-Claude uses the existing Islands loopback receiver. Allow POST requests to
-`/api/islands-login/attach`, `/ready`, `/complete`, `/status` and `/cancel`
-(the latter paths share the `/api/islands-login` prefix) without an external
-SSO redirect. These are narrow JSON endpoints, not daemon proxies. They
-reject every browser `Origin` header and authorize only a short-lived,
-single-attempt capability; do not add CORS. Cookies and model keys do not
-authorize them. Exclude their request bodies and launch URIs from all logs.
+Claude reuses the subscription OAuth client, scopes, PKCE, token exchange and
+account construction used by CLI/TUI/Islands, with the fixed server-selected
+`<PUBLIC_ORIGIN>/oauth/claude` return instead of a loopback listener. A browser
+cannot supply another return address. The same helper owns the entire exchange;
+no provider token or verifier is sent to the browser.
 
-The authenticated WebUI issues a single-use, 60-second attach ticket. Islands
-reserves its local receiver, attaches, then signals readiness before the
-WebUI navigates its popup. The helper receives a per-attempt high loopback
-port through `LLMUX_WEBUI_CALLBACK_PORT`; operators do not configure this
-variable. Tokens, PKCE and registration stay in the existing server helper.
-Native completion only delivers a callback: the original browser session
-must still pass current role, revision, CSRF and daemon checks before saving.
+The previous WebUI-to-Islands bridge is retired. `/api/islands-login/*` returns
+410 so already-open native attempts stop. The WebUI emits no native launch URI
+and no longer accepts `flow=islands`. Ordinary remote Islands management through
+`/llmux/*` and its role-bearing keys is unchanged.
+
 Approval is bounded by five minutes; a matched final-second callback gets up
 to 25 seconds for exchange, then the existing 15-second commit timeout and
-30-second receipt retention. Cancellation invalidates native capabilities.
-If access is rejected before the web job handler can identify the attempt,
-the native listener can remain until the approval deadline, but cannot save
-without a freshly authorized browser request. Native cancellation after an
-accepted callback does not discard it when a completion reply is lost.
-See [connect a subscription](../docs/web-dashboard.md#connect-a-subscription).
+30-second receipt retention. The initiating browser must still pass current
+role, revision, CSRF and daemon checks before saving. Cancellation invalidates
+the attempt. See [connect a subscription](../docs/web-dashboard.md#connect-a-subscription).
 Codex and Grok device polling stays inside the server helper. Only a public
 verification page and user code go to the signed-in browser. An outstanding
 same-origin POST can wait up to 15 seconds for approval. Configure the proxy
@@ -268,9 +262,11 @@ use isolated test data and require no live provider grants.
 
 With the pinned UI build present, a development machine with Playwright and
 its browsers can run the isolated browser check from the repository root.
+The Claude check also uses OpenSSL to create a temporary local HTTPS certificate.
 
 ```sh
 node webui/test/approval.browser.mjs chromium webkit firefox
+node webui/test/claude-login.browser.mjs chromium webkit firefox
 ```
 
 Use `PLAYWRIGHT_MODULE` for an absolute path to a local Playwright entry
@@ -280,4 +276,17 @@ to run with Chrome's normal popup blocking enabled. The browser uses fixture
 origins and no real provider grants. For Codex and Grok it presses the
 provider's approval button once, then observes the window count, original
 tab, row focus and dismissal of the editor without any further input.
-The HTTP tests exercise the separate authorization and write boundary.
+The Claude browser test runs the actual `server.mjs` HTTP, SSO middleware,
+control handler, subscription UI and callback response behind a temporary local
+HTTPS proxy, preserving browser cookies and Origin headers. It substitutes external
+SSO, the daemon and provider/helper exchange; it covers approval, COOP isolation,
+blocked-popup retry and cancellation, including exactly one persisted receipt
+and no input after approval. The HTTP tests cover cross-session access, role
+revocation and replay separately. Set `SHOT_DIR` to an existing directory to
+capture the provider picker and the verified account.
+
+**Verification scope, 2026-12-18:** automated tests use simulated provider grants.
+The real Claude subscription client and consent page accept the configured HTTPS
+return at the authorization-page stage. Actual provider approval, backend redirect,
+token exchange and live automatic registration have not yet been verified. The
+fixture result is not a claim that a real account completed the exchange.

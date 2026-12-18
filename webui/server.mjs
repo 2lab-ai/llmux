@@ -430,25 +430,14 @@ async function handler(req, res) {
     res.end(method === 'HEAD' ? undefined : JSON.stringify(obj));
   };
   if (p.startsWith('/api/islands-login/')) {
-    // This keyless native transport has only per-attempt capabilities. Browser
-    // Origin headers are always rejected, including our own origin; no CORS.
-    if (Object.hasOwn(req.headers,'origin')) return json({error:reason(403)},403);
-    if (method !== 'POST') return json({error:reason(405)},405);
-    if (req.url !== p) return json({error:reason(400)},400);
-    const action = p.slice('/api/islands-login/'.length);
-    if (!['attach','ready','complete','status','cancel'].includes(action)) return json({error:reason(404)},404);
-    if (!AUTH || !control.islandsLogin) return json({error:reason(503)},503);
-    try {
-      const body = await jsonBody(req,16384);
-      return json(await control.islandsLogin(action,body));
-    } catch (error) {
-      const status = Number.isInteger(error?.status) && error.status >= 400 && error.status < 600 ? error.status : 503;
-      return json(error.publicBody || {error:reason(status)},status);
-    }
+    // Retired WebUI-to-app handoffs terminate old listeners immediately.
+    // Ordinary Islands management continues through the /llmux routes.
+    req.resume();
+    return json({error:'이 로그인 연결은 종료되었습니다. WebUI를 새로고침하세요.',code:'login_expired'},410);
   }
   if (p.startsWith('/oauth/')) {
     if (!AUTH || !control.returnBrowser || method !== 'GET' || url.hash || req.url.length > 8192 ||
-        !/^\/oauth\/(?:gemini|openrouter\/[a-zA-Z0-9_-]{43})$/.test(p) || req.url.split('?')[0] !== p)
+        !/^\/oauth\/(?:claude|gemini|openrouter\/[a-zA-Z0-9_-]{43})$/.test(p) || req.url.split('?')[0] !== p)
       return returnPage(res,false);
     try {
       // Retry only the read-only identity lookup. A one-time code must
