@@ -33,6 +33,7 @@ use super::ingress;
 use super::logging::BODY_LOG_LIMIT;
 use super::server::AppState;
 use super::sse::{self, SseTransform as _};
+use crate::catalog::PICKER_ROWS as CONTEXT_ROWS;
 use crate::config::AccountCredential;
 use crate::provider::{
     anthropic, gemini, responses, responses_request, AnthropicRequest, Provider as _,
@@ -220,6 +221,7 @@ fn effort_header_body(
 pub fn strip_hop_by_hop(headers: &mut HeaderMap) {
     headers.remove(super::internal_requests::LAUNCH_MODEL_HEADER);
     headers.remove(super::internal_requests::LAUNCH_TIME_HEADER);
+    headers.remove(crate::catalog::CODEX_WINDOWS_HEADER);
     // llmux's own per-request effort (#349): read into the codex body, never
     // sent on to Anthropic or OpenRouter.
     headers.remove(crate::provider::codex::EFFORT_HEADER);
@@ -436,6 +438,7 @@ struct ForwardContext {
     /// attributed to the `unknown` bucket. The classifier adapter separately
     /// normalizes the identity to scope its main-model context.
     user_id: Option<String>,
+    codex_session_id: Option<String>,
     /// KEYED tenant attribution id resolved by the auth gate (multi-tenant
     /// #22): client-key id / `legacy` / `local`. Counting only; the gate
     /// already enforced access before forward ran.
@@ -833,9 +836,13 @@ impl ForwardContext {
             fast,
         } = self.finished_meta(state);
         let model = served_model.or(model);
+        let context_model = self.context_model(model.as_deref());
         state.emit(ActivityEvent::RequestFinished {
             id: self.activity_id,
             endpoint: self.endpoint_origin,
+            codex_context_window: self.picker_window(model.as_deref(), context_model.as_deref()),
+            codex_session_id: self.codex_session_id.clone(),
+            context_model,
             method: self.method.to_string(),
             path: self.path_query.clone(),
             account: account.map(|a| a.0.clone()),
@@ -864,6 +871,105 @@ impl ForwardContext {
             sub_usage,
             price_class,
         });
+    }
+
+    /// Keep the picker row separate from the served model used for billing.
+    /// Never transfer a suffix from an unrecognized request to the fallback pin.
+    fn context_model(&self, served: Option<&str>) -> Option<String> {
+        let served = served?;
+        match self.served_by? {
+            BackendGroup::Claude
+                if self.native.is_none()
+                    && self.method == Method::POST
+                    && self.path_query.split('?').next() == Some("/v1/messages")
+                    && self.headers.get_all("anthropic-beta").iter().any(|v| {
+                        v.to_str().is_ok_and(|s| {
+                            s.split(',')
+                                .any(|beta| beta.trim() == "context-1m-2025-08-07")
+                        })
+                    }) =>
+            {
+                crate::catalog::CLAUDE_MODELS.iter().find_map(|(id, ..)| {
+                    id.strip_suffix("[1m]")
+                        .filter(|base| base.eq_ignore_ascii_case(served.trim()))
+                        .map(|_| id.to_string())
+                })
+            }
+            BackendGroup::OpenRouter => crate::catalog::OPENROUTER_MODELS
+                .iter()
+                .find(|(_, slug, ..)| *slug == served)
+                .map(|(id, ..)| id.to_string()),
+            BackendGroup::Codex => {
+                // Codex alias ownership is static. A bare alias can belong to
+                // the twin (astra), or explicitly opt in (sol[1m]).
+                let requested = self.model.as_deref()?.trim().to_ascii_lowercase();
+                let bare = requested.strip_suffix("[1m]").unwrap_or(&requested);
+                let twin = CONTEXT_ROWS
+                    .iter()
+                    .find(|r| r.group == "codex" && r.id.strip_suffix("[1m]") == Some(served))?;
+                let alias = |r: &crate::catalog::ModelEntry| r.aliases.iter().any(|a| a == bare);
+                let selected = alias(twin)
+                    || (bare != requested
+                        && (bare == served
+                            || CONTEXT_ROWS.iter().any(|r| r.id == served && alias(r))));
+                selected.then(|| twin.id.to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// A per-launch picker table is advisory, never used for routing or billing.
+    /// Match the actual submitted id (or its catalog alias) AND the served row:
+    /// a request silently routed to the configured pin did not select that row.
+    fn picker_window(&self, served: Option<&str>, context_model: Option<&str>) -> Option<u64> {
+        self.responses_input()?;
+        let group = self.served_by?;
+        let table = picker_table(&self.headers)?;
+        let served = served?;
+        let requested = self.model.as_deref()?.trim().to_ascii_lowercase();
+        // context_model already proved that a Codex twin (including a
+        // suffixed alias) resolves to this served model. For base rows, still
+        // require an exact id or alias so the pin cannot inherit a hint.
+        let id = match group {
+            BackendGroup::Claude => crate::catalog::resolve_claude_alias(served).unwrap_or(served),
+            _ => context_model.unwrap_or(served),
+        };
+        let row = CONTEXT_ROWS
+            .iter()
+            .find(|r| r.group == group.as_str() && r.id.eq_ignore_ascii_case(id))?;
+        let selected = match group {
+            BackendGroup::Codex if context_model.is_some() => true,
+            BackendGroup::Grok => {
+                requested.strip_suffix("[1m]").unwrap_or(&requested) == served
+                    || matches!(requested.as_str(), "grok" | "grok[1m]")
+            }
+            BackendGroup::OpenRouter => requested == row.id || requested == "or",
+            _ => requested == row.id || row.aliases.contains(&requested),
+        };
+        if !selected {
+            return None;
+        }
+        let id = row.id.as_ref();
+        let mut matches = table
+            .split(',')
+            .filter_map(|entry| entry.split_once('='))
+            .filter(|(key, _)| *key == id);
+        let value = matches.next()?.1;
+        if matches.next().is_some() {
+            return None;
+        }
+        // Distinguish an unresolved explicit picker override from raw API
+        // traffic (no hint). The former must not display a guessed window.
+        if value == "?" {
+            return Some(0);
+        }
+        let size = value.parse::<u64>().ok()?;
+        let ceiling = if group == BackendGroup::Codex {
+            crate::catalog::codex_picker_ceiling(id, row.max_context)?
+        } else {
+            row.max_context?
+        };
+        (size > 0 && size <= ceiling).then_some(size)
     }
 
     /// The pool a record names next to `account`: the served lane's, and
@@ -910,6 +1016,9 @@ impl ForwardContext {
             account: account.map(|a| a.0.clone()),
             pool: self.pool_of(account),
             status: StatusCode::BAD_REQUEST.as_u16(),
+            context_model: None,
+            codex_context_window: None,
+            codex_session_id: self.codex_session_id.clone(),
             duration: self.started.elapsed(),
             tokens: None,
             group: Some(BackendGroup::Gemini.as_str().to_string()),
@@ -1449,6 +1558,50 @@ fn transient_response(detail: &str) -> Response {
     response
 }
 
+/// A managed Codex client sends `thread-id`, not `metadata.user_id`. Keep its
+/// session separate from billing, and never use the shared prompt cache key.
+fn picker_session(headers: &HeaderMap, tenant: Option<&str>) -> Option<String> {
+    use sha2::{Digest as _, Sha256};
+    let table = picker_table(headers)?;
+    if !table.split(',').any(|entry| {
+        entry.split_once('=').is_some_and(|(id, value)| {
+            crate::catalog::codex_limits(id.strip_suffix("[1m]").unwrap_or(id)).is_some_and(
+                |(_, max)| value == "?" || value.parse::<u64>().is_ok_and(|n| n > 0 && n <= max),
+            )
+        })
+    }) {
+        return None;
+    }
+    let mut ids = headers.get_all("thread-id").iter();
+    let id = ids.next()?.to_str().ok()?;
+    if ids.next().is_some()
+        || id.len() != 36
+        || !id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+    {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"llmux-codex-thread-v1\0");
+    hash.update(tenant?.as_bytes());
+    hash.update([0]);
+    hash.update(id.to_ascii_lowercase());
+    Some(crate::provider::responses::digest_uuid(
+        hash.finalize().into(),
+    ))
+}
+
+fn picker_table(headers: &HeaderMap) -> Option<&str> {
+    let mut entries = headers.get_all(crate::catalog::CODEX_WINDOWS_HEADER).iter();
+    let table = entries.next()?.to_str().ok()?;
+    (entries.next().is_none() && table.len() <= 2048).then_some(table)
+}
+
 /// Forward one client request upstream: buffer the body (needed for retry),
 /// then run the lease → refresh → rewrite → send → taxonomy loop until the
 /// request is relayed or the pool is exhausted. Once a response starts
@@ -1511,6 +1664,9 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
                 tokens: None,
                 group: None,
                 model: None,
+                context_model: None,
+                codex_context_window: None,
+                codex_session_id: None,
                 effort: None,
                 fast: Some(false),
                 ttfb_ms: None,
@@ -1546,6 +1702,9 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
             tokens: None,
             group: None,
             model: crate::routing::model_from_body(&body),
+            context_model: None,
+            codex_context_window: None,
+            codex_session_id: None,
             effort: None,
             fast: Some(false),
             ttfb_ms: None,
@@ -1579,6 +1738,11 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
     // buffered body, same pattern as `model`. The auto-mode adapter also uses
     // its normalized session component to isolate the main-model context.
     let user_id = crate::routing::user_id_from_body(&body);
+    let codex_session_id = if endpoint_origin == crate::tui::Endpoint::OpenAi && user_id.is_none() {
+        picker_session(&parts.headers, tenant.as_deref())
+    } else {
+        None
+    };
     // Message-kind + input excerpt (TUI UI-3 U1): same parse-once-at-entry
     // pattern; rides the RequestFinished event for the activity feed.
     let classified = crate::proxy::classify::classify(&path_query, &body);
@@ -1758,6 +1922,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         // eventual completed row renders. Cloned — the originals move into
         // `ctx` just below.
         user_id: user_id.clone(),
+        codex_session_id: codex_session_id.clone(),
         tenant: tenant.clone(),
         excerpt: classified.excerpt.clone(),
     });
@@ -1784,6 +1949,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         dispatched: None,
         model,
         user_id,
+        codex_session_id,
         tenant,
         kind: Some(classified.kind.to_string()),
         excerpt: classified.excerpt,
@@ -4397,7 +4563,10 @@ async fn relay(
             fast,
         } = ctx.finished_meta(state);
         let user_id = ctx.user_id.clone();
+        let codex_session_id = ctx.codex_session_id.clone();
         let tenant = ctx.tenant.clone();
+        let context_model = ctx.context_model(model.as_deref());
+        let codex_context_window = ctx.picker_window(model.as_deref(), context_model.as_deref());
         let kind = ctx.kind.clone();
         let excerpt = ctx.excerpt.clone();
         // Raw-io capture (Feature B) for the Claude SSE passthrough: the request
@@ -4490,8 +4659,16 @@ async fn relay(
                     }
                 }
                 if let Some(events) = events {
+                    // A fallback model did not inherit the selected row's context.
+                    let switched = usage
+                        .served_model
+                        .as_ref()
+                        .is_some_and(|v| Some(v) != model.as_ref());
                     let _ = events.try_send(ActivityEvent::RequestFinished {
                         id: activity_id,
+                        context_model: context_model.filter(|_| !switched),
+                        codex_context_window: codex_context_window.filter(|_| !switched),
+                        codex_session_id,
                         endpoint: endpoint_origin,
                         method,
                         path,
@@ -4973,7 +5150,10 @@ async fn relay_translate(
             fast,
         } = ctx.finished_meta(state);
         let user_id = ctx.user_id.clone();
+        let codex_session_id = ctx.codex_session_id.clone();
         let tenant = ctx.tenant.clone();
+        let context_model = ctx.context_model(model.as_deref());
+        let codex_context_window = ctx.picker_window(model.as_deref(), context_model.as_deref());
         let kind = ctx.kind.clone();
         let excerpt = ctx.excerpt.clone();
         // Raw-io capture (Feature B) for the codex streaming path: the request
@@ -5114,6 +5294,9 @@ async fn relay_translate(
                 if let Some(events) = events {
                     let _ = events.try_send(ActivityEvent::RequestFinished {
                         id: activity_id,
+                        context_model,
+                        codex_context_window,
+                        codex_session_id,
                         endpoint: endpoint_origin,
                         method,
                         path,
@@ -5891,6 +6074,7 @@ mod tests {
             dispatched: Some(std::time::Instant::now()),
             model: Some(model.to_string()),
             user_id: None,
+            codex_session_id: None,
             kind: None,
             excerpt: None,
             tenant: None,
@@ -5902,6 +6086,53 @@ mod tests {
             auto_classifier: None,
             gemini_converter: None,
         }
+    }
+
+    #[test]
+    fn picker_windows_require_matching_served_rows_and_respect_alternate_caps() {
+        use BackendGroup::*;
+        for (group, requested, served, expected) in [
+            (Codex, "gpt-6.3[1m]", "gpt-6.3-astra", Some(600000)),
+            (Codex, "gpt-unknown[1m]", "gpt-6.3-astra", None),
+            (Codex, "sol[1m]", "gpt-6.2-sol", Some(400000)),
+            (Grok, "grok-4.7", "grok-4.7", Some(200000)),
+            (Grok, "grok-4.6", "grok-4.6", None),
+            (Grok, "gpt-6.3-astra", "grok-4.7", None),
+            (Claude, "opus", "opus", Some(200000)),
+            (Gemini, "neon", "gemini-4-neon-high", Some(200000)),
+            (OpenRouter, "or-free", "openrouter/free", Some(100000)),
+        ] {
+            let mut ctx = ctx_for_group(requested, group);
+            ctx.served_by = Some(group);
+            ctx.headers.insert(crate::catalog::CODEX_WINDOWS_HEADER, HeaderValue::from_static(
+                "gpt-6.3-astra=272000,gpt-6.3-astra[1m]=600000,gpt-6.2-sol[1m]=400000,grok-4.7=200000,grok-4.6=500001,claude-opus-5-5[1m]=200000,gemini-4-neon-high=200000,or-free=100000"));
+            let variant = ctx.context_model(Some(served));
+            assert_eq!(ctx.picker_window(Some(served), variant.as_deref()), None);
+            ctx.native = Some(ingress::NativeInput::Responses(serde_json::json!({})));
+            assert_eq!(
+                ctx.picker_window(Some(served), variant.as_deref()),
+                expected,
+                "{requested}"
+            );
+        }
+    }
+
+    #[test]
+    fn picker_sessions_are_tenant_scoped_and_reject_duplicate_ids() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            crate::catalog::CODEX_WINDOWS_HEADER,
+            HeaderValue::from_static("gpt-6.3-astra=272000"),
+        );
+        let id = HeaderValue::from_static("12345678-1234-5678-9234-567812345678");
+        headers.insert("thread-id", id.clone());
+        let a = picker_session(&headers, Some("a")).unwrap();
+        let b = picker_session(&headers, Some("b")).unwrap();
+        assert_eq!((a.len(), b.len()), (36, 36));
+        assert_ne!(a, b);
+        assert!(picker_session(&headers, None).is_none());
+        headers.append("thread-id", id);
+        assert!(picker_session(&headers, Some("a")).is_none());
     }
 
     // ---- #349: x-llmux-effort reaches the codex body only ----
@@ -5972,10 +6203,15 @@ mod tests {
     }
 
     #[test]
-    fn the_effort_header_is_not_sent_on_to_other_backends() {
+    fn llmux_effort_and_picker_headers_are_not_sent_on_to_other_backends() {
         let mut headers = header_persistent();
+        headers.insert(
+            crate::catalog::CODEX_WINDOWS_HEADER,
+            HeaderValue::from_static("gpt-6.3-astra[1m]=600000"),
+        );
         strip_hop_by_hop(&mut headers);
         assert!(headers.get(crate::provider::codex::EFFORT_HEADER).is_none());
+        assert!(headers.get(crate::catalog::CODEX_WINDOWS_HEADER).is_none());
     }
 
     // ---- C9: grok free-usage-exhausted marker ----

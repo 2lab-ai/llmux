@@ -155,7 +155,7 @@ export function createDetail(ctx, onClose, hostName) {
   function paintOverview(d, c, ov) {
     const m = d.meta || {};
     const tools = ov.instructions.reduce((a, i) => a + Number(i.toolCount), 0);
-    const flags = (c.flags || []).map(f => `<div class="ui-notice" data-tone="${f.tone === 'danger' ? 'fail' : 'wait'}"><strong>${E(f.text)}</strong> ${E({ cost: '최근 1시간 비용이 기준($25)을 넘었습니다.', burst: '최근 10분 요청 수가 기준(150)을 넘었습니다.', errors: '최근 30분에 오류·중단이 3건 이상입니다.', stuck: '도구 호출 결과를 10분 넘게 기다리고 있습니다.', long: '마지막 지시 뒤 3시간 넘게 혼자 돌고 있습니다.', context: '컨텍스트 창이 거의 찼습니다. 곧 자동 압축되거나 품질이 떨어집니다.' }[f.id] || '')}</div>`).join('');
+    const flags = (c.flags || []).map(f => `<div class="ui-notice" data-tone="${f.tone === 'danger' ? 'fail' : 'wait'}"><strong>${E(f.text)}</strong> ${E({ cost: '최근 1시간 비용이 기준($25)을 넘었습니다.', burst: '최근 10분 요청 수가 기준(150)을 넘었습니다.', errors: '최근 30분에 오류·중단이 3건 이상입니다.', stuck: '도구 호출 결과를 10분 넘게 기다리고 있습니다.', long: '마지막 지시 뒤 3시간 넘게 혼자 돌고 있습니다.', context: '사용량이 기록된 최근 메인 응답 기준으로 컨텍스트 창을 80% 이상 사용했습니다. 자동 압축 시점은 클라이언트마다 다릅니다.' }[f.id] || '')}</div>`).join('');
     const accounts = Object.entries(c.accounts || {}).sort((a, b) => b[1] - a[1]);
     const facts = [
       ['사용자', c.owner ? `${c.owner.name}${c.owner.email ? ' · ' + c.owner.email : ''} (키 ${c.owner.tenant})` : '—'],

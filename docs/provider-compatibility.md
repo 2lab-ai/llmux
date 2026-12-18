@@ -221,6 +221,15 @@ the local-estimate behavior is `src/proxy/forward.rs:2595-2611`. The Gemini colu
 `generation_config`, and `validate_request` for the omission names), with the `/v1/messages`
 compatibility gate in `src/proxy/forward.rs` (`CompatTarget::Gemini`), 2026-10-15.
 
+**Estimates are not usage.** For text-only Messages the local counter estimates
+one token per four characters, with a minimum of one. It counts tool schemas and
+`tool_use.input` as compact JSON, including keys, numbers and booleans. It skips
+opaque thinking signatures and redacted reasoning payloads, not similarly named
+tool arguments. The trace uses the same rules; individual rows round down and
+exclude surrounding list punctuation. Use the provider's response counters for
+pricing. See `tool_schema_estimates_match_count_tokens_even_for_non_string_arguments`
+(2026-12-15).
+
 ## Codex: no output-limit guarantee — `max_tokens` is not sent at all
 
 This is the difference most likely to bite, so it gets its own section.
