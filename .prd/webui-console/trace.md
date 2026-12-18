@@ -14,6 +14,16 @@ Baseline b9515e8, 2026-12-16. Each test starts with the old behavior. These are 
 6. whoami → {user,isAdmin,role,csrf,logout}. access → {revision,grants:[{email,role}]}. Return scoped data only. Show conflicts and reload stale lists before another save.
 7. No secret or content logging. Tests include protected owner, role rejection, issuer errors, restart persistence, revocation and non-admin HEAD calls.
 
+## A1 · Home and deep links
+
+After the identity check, administrators and account managers land on the
+subscription dashboard. Members and redacted previews open the task board.
+The brand goes home. The Tasks tab has its own /tasks route. It opens the
+kanban board by default. The list, filters and focused session survive Back
+and reload. Legacy task URLs at /?layout=board and /?session=… stay usable.
+For new visits to the account home, fetch only the permitted control view,
+without waiting on activity history or exposing it to other roles.
+
 ## B · Tasks
 
 0. Display work for the whole team. Administrators can open a row, page its requests and inspect individual responses. Back returns to the same filters. Members have a list with no request links.
@@ -30,7 +40,7 @@ Baseline b9515e8, 2026-12-16. Each test starts with the old behavior. These are 
 1. GET /api/control and POST /api/control/<fixed action>. Admin and account_manager. Use the same write requirements as A. Never derive a daemon route from a string the caller supplied.
 2. Validate against a fresh roster. Only typed fields from the specified actions. Login state belongs to the initiating principal and session.
 3. GET /llmux/dashboard + /llmux/keys + /llmux/status → allowlisted {accounts,keys,pools,default_pools,...}. Never include key material or request/history text in manager data. Use the credential type as provider. POST actions map to their identically named /llmux/… endpoints:
-   - login/start {provider} → login/status by state → done/error or login/cancel. Use the daemon browser for local flows, disclose where the prompt opens. On a shared installation the remote helper owns authorization. Grok supports a device code. Mention Gemini terms before opening a browser. Confirm the actual connected account. Never imply a new connection is private until assignment succeeds.
+   - login/start {provider} → login/status by state → done/error or login/cancel. Use the daemon browser for local flows, disclose where the prompt opens. On a shared installation the remote helper owns authorization. Grok and Codex support device approval. Mention Gemini terms before opening a browser. Confirm the actual connected account. Never imply a new connection is private until assignment succeeds.
    - pause-account {account,paused} and remove-account {name,confirm:true} → daemon account mutation → config and live scheduler. Explain removed limits and assignment. Only an admin adds API keys. The daemon checks optional create-only, expected type and WebUI identity preconditions under the config write lock.
    - pools/assign {account,pool,until?}. Dedicated uses key:<id>, global is shared. Preserve pending reset status across reloads. A reset loan ends one hour before weekly reset and returns paused to shared. keys/pools {id,pools} distinguishes null, [] and ordered named pools. Key selection is separate from web access.
 4. Invalidate stale readbacks. Preserve unrelated config and token rotations. Do not edit raw daemon JSON.
@@ -51,13 +61,13 @@ Baseline b9515e8, 2026-12-16. Each test starts with the old behavior. These are 
 
 ## E · Provider authorization in a shared console
 
-0. Choose a provider, read the scope and open the supplied HTTPS authorization link. Complete authorization in the same WebUI session. Never paste an API token into a login callback field.
-1. POST /api/control/login/{start,status,complete,cancel}. Origin, session, role and X-LLMux-CSRF are required. API-key providers are admin-only.
-2. Start takes a fixed provider name. Completion takes one opaque handle and the complete registered loopback address. Grok uses the device code instead. A callback input is never a network destination.
-3. A configured server helper creates an expiring challenge. Authorization code and verifier → provider-specific Rust exchange → authenticated account → reauthorization → POST /llmux/inject-account → existing read-merge-write and pool refresh. Grok polling returns a code and verification URL to the initiating session and checks authorization before publishing the result. Use no host browser in this mode.
-4. The client clears callback fields. Cancel and expiry terminate pending work and invalidate its handle. No unattended retries.
+0. [Subscription sign-in](automatic-login.md) opens the chosen provider in a separate browser context. Sign-in uses the existing accounts page. No desktop install, address transfer or embedded provider credentials.
+1. POST /api/control/login/{start,status,code,cancel}. Origin, session, role and X-LLMux-CSRF are required. API-key providers are admin-only. Older clients without a flow retain their isolated loopback completion protocol.
+2. A compatible provider and flow pair starts a short-lived server helper. Codex and Grok issue a device challenge. Claude issues a hosted code bound to the original state. Google and OpenRouter use exact HTTPS returns bound to the original web session. A browser return alone does not commit.
+3. The signed-in tab can wait on one status POST per attempt. Device approvals or authenticated web returns wake that request. Shared Claude code submission remains manual. Rust exchanges the grant, then waits for a fresh authorization check before registering the credential. OpenRouter also requires a check immediately before key issuance.
+4. Closing the drawer cancels an unfinished login. Expiry terminates the helper. No credential is put in browser storage. A short-lived receipt can answer a lost response without repeating registration.
 5. Reject a different principal, session or provider, a reused handle and an unexpected redirect. Error messages never include response bodies, temporary codes, verifier, tokens or cookies.
-6. A successful status reports the actual account. Refetch the roster. Connecting an existing identity can refresh its credential. A newly connected subscription starts in shared.
+6. A successful status reports the actual account. Refetch the roster, dismiss the editor and focus the verified row. Test the popup returning without user or driver intervention. Connecting an existing identity can refresh its credential. A newly connected subscription starts in shared.
 
 
 ## Credential registration

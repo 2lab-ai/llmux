@@ -1,5 +1,5 @@
 import { icon } from '/ui/icons.js';
-import { accountsHTML, providers, resetCredits, subscription } from './subscription-model.js';
+import { accountsHTML, poolName, providers, resetCredits, rosterName, subscription } from './subscription-model.js';
 import { editor,button,esc,field,hint,option } from './subscription-editor.js';
 import { createPools,poolRows } from './subscription-pools.js';
 import { createAccount } from './subscription-account.js';
@@ -76,15 +76,20 @@ export function createSubscriptions(ctx) {
       post:(action,body) => ctx.post('/api/control/'+action,body),notice,reload,paint,dispose };
     current = page;
     const scope = new AbortController();
+    let connectedName;
     const accounts = tab === 'accounts', named = tab === 'named';
     const navigation = (id,text) => `<button type="button" data-su="tab-${id}"${id === tab ? ' aria-current="page"' : ''}>${text}</button>`;
     const symbol = (id,title,glyph) => `<button type="button" class="ui-icon-btn" data-su="${id}" aria-label="${title}" title="${title}">${icon(glyph)}</button>`;
     const tools = accounts ? (admin ? button('refresh-usage','사용량 갱신','','refresh') : '') + button('add','구독 추가','is-primary','plus')
       : named ? button('new-pool','풀 추가','is-primary','plus') : admin ? button('default-order','공통 순서 편집','','list') : '';
     root.innerHTML = `<div class="su-page">
-      <header class="page-heading"><h1 class="page-title">구독</h1><div class="page-actions" hidden>${tools}</div></header>
+      <header class="page-heading"><h1 class="page-title">계정</h1><div class="page-actions" hidden>${tools}</div></header>
       <nav class="subnav" aria-label="구독 관리">${navigation('accounts','구독 계정')}${navigation('users','사용자별 풀')}${admin ? navigation('named','이름 있는 풀') : ''}</nav>
       <div class="su-alert su-warning" role="alert" hidden><span></span>${symbol('dismiss','안내 닫기','close')}</div>
+      <div class="su-connected" hidden>
+        <span class="su-copy" role="status"></span>
+        ${button('pool-new','풀 배정')}${symbol('close-receipt','연결 안내 닫기','close')}
+      </div>
       <div class="su-tools" hidden>
         <label class="su-find">${icon('search')}<input type="search" class="ui-input" autocomplete="off" aria-label="목록 검색"
           value="${esc(options.query)}" placeholder="${accounts ? '계정 또는 배정 대상 검색' : named ? '풀 이름 검색' : '사용자, 키 ID, 풀 검색'}"></label>
@@ -101,11 +106,55 @@ export function createSubscriptions(ctx) {
     const search = content.querySelector('[type="search"]');
     const filter = content.querySelector('select');
     const alert = content.querySelector('.su-alert');
+    const receipt = content.querySelector('.su-connected');
     const edit = page.edit = editor(page);
     const pools = page.pools = createPools(page);
     const accountsUI = createAccount(page,receipts);
     page.account = accountsUI.account;
     page.add = createLogin(page);
+    page.revealAccount = (account,warning) => {
+      const name = account.name;
+      const owned = edit.owner();
+      connectedName = name;
+      // Keep filters unless one of them would hide the connected account.
+      if (accounts && !targetRow()) {
+        search.value = searches[tab] = options.query = '';
+        filter.value = provider = options.provider = '';
+        options.fold = false;
+        storage.write('account-fold','');
+        paint();
+      }
+      receipt.hidden = false;
+      const status = receipt.querySelector('[role=status]');
+      const title = document.createElement('strong');
+      title.textContent = rosterName(account) + ' 연결 완료';
+      const detail = document.createElement('span');
+      detail.textContent = '현재 배정 · ' + poolName(page.doc,account.pool) +
+        (warning === 'project_unresolved' ? ' · 첫 요청에서 Google 프로젝트를 다시 확인합니다.' : '');
+      status.replaceChildren(title,detail);
+      const row = targetRow();
+      if (row) row.classList.add('su-arrived');
+      const reveal = () => {
+        if (!owned() || receipt.hidden || connectedName !== name) return;
+        const focus = targetRow() || receipt.querySelector('button');
+        focus.focus({preventScroll:true});
+        focus.scrollIntoView({block:'nearest',behavior:'instant'});
+      };
+      // Run after the kit has restored the original trigger and released
+      // the modal focus trap. A new editor owns its own focus.
+      const modal = edit.drawer.shadowRoot?.querySelector('dialog[open]');
+      if (modal) modal.addEventListener('close',reveal,{once:true,signal:scope.signal});
+      else requestAnimationFrame(reveal);
+    };
+    function targetRow() {
+      return [...rows.querySelectorAll('[data-su="account"]')].find(row=>row.dataset.target===connectedName);
+    }
+    function clearReceipt() {
+      connectedName = undefined;
+      receipt.hidden = true;
+      receipt.querySelector('[role=status]').replaceChildren();
+      rows.querySelector('.su-arrived')?.classList.remove('su-arrived');
+    }
     let sequence = 0;
     function notice(message,info = false) {
       if (!page.alive()) return;
@@ -121,6 +170,7 @@ export function createSubscriptions(ctx) {
       options.quota = options.override || page.doc.quota_display || 'remaining';
       rows.innerHTML = accounts ? accountsHTML(page.doc,options,window.X,icon('chevron-right'))
         : poolRows(page,named,options.query);
+      if (connectedName) targetRow()?.classList.add('su-arrived');
     }
     async function reload(owns = page.alive) {
       if (!owns()) return false;
@@ -131,6 +181,7 @@ export function createSubscriptions(ctx) {
         if (!owns() || serial !== sequence) return false;
         if (![doc?.accounts,doc?.keys,doc?.pools,doc?.default_pools].every(Array.isArray)) throw new Error('구독 목록을 확인할 수 없습니다.');
         if (!admin) doc.accounts = doc.accounts.filter(a => subscription(a.type));
+        if (page.doc && connectedName) clearReceipt();
         page.doc = doc;
         if (doc.upgrade_required) notice('구독과 풀을 안전하게 변경하려면 데몬 업데이트가 필요합니다.');
         else if (doc.hidden_accounts) notice('표시할 수 없는 계정 '+doc.hidden_accounts+'개가 있습니다. CLI에서 이름을 확인하세요.');
@@ -184,6 +235,7 @@ export function createSubscriptions(ctx) {
       const {su,target} = control.dataset;
       if (su.startsWith('tab-')) return navigate(su.slice(4));
       if (su === 'reload') return refresh();
+      if (su === 'close-receipt') return clearReceipt();
       if (su === 'dismiss') return notice('');
       if (!page.doc) return;
       edit.run(() => {
@@ -203,7 +255,13 @@ export function createSubscriptions(ctx) {
           case 'new-pool': if (admin) return pools.create(); break;
           case 'display': return preferences(page);
           case 'refresh-usage': notice(''); return accountsUI.refresh();
-          case 'add': return page.add();
+          case 'pool-new': {
+            const fresh = page.doc.accounts.find(a=>a.name === connectedName);
+            clearReceipt();
+            if (fresh) return page.pools.assign(fresh,() => page.account(fresh.name));
+            return notice('계정이 변경되었습니다. 목록을 확인하세요.');
+          }
+          case 'add': clearReceipt(); return page.add();
         }
       },control);
     };

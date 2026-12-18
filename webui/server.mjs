@@ -32,12 +32,22 @@ if ((process.env.AUTH && !AUTH) || (!AUTH && BIND.some(h => !LOOPBACK.has(h)))) 
 
 if (BIND.some(h => h === '0.0.0.0' || h === '::')) { console.error('refusing to bind a wildcard address'); process.exit(2); }
 
-function adminKey() {
-  try { return JSON.parse(fs.readFileSync(CFG, 'utf8'))?.proxy?.api_key || null; } catch { return null; }
+function serverConfig() {
+  try { return JSON.parse(fs.readFileSync(CFG, 'utf8')); } catch { return null; }
 }
 
-const control = createControl({ daemon: DAEMON, configPath: CFG, adminKey,
-  loginHelper: process.env.LLMUX_WEBUI_LOGIN_HELPER });
+function adminKey() {
+  return serverConfig()?.proxy?.api_key || null;
+}
+
+// Match the helper's client lookup without returning credentials or a path.
+function hasGoogleClient() {
+  const saved = serverConfig()?.gemini;
+  return ['client_id','client_secret'].every(field =>
+    [process.env['LLMUX_GEMINI_'+field.toUpperCase()],saved?.[field]].some(value =>
+      typeof value === 'string' && value.trim().length > 0));
+}
+
 function stripReq(row) {
   const { user_id, codex_session_id, sid: ignored, ...r } = row;
   const sid = rowSession(row)?.sid;
@@ -239,7 +249,7 @@ async function getDoc() {
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json' };
 const ADMIN_PAGES = new Set(['/settings', '/access', '/keys', '/activity', '/users']);
 const MANAGEMENT_PAGES = new Set(['/accounts', '/pools']);
-const MANAGEMENT_ACTIONS = new Set(['login/start', 'login/complete', 'login/status', 'login/cancel', 'pause-account', 'remove-account', 'pools/assign', 'keys/pools']);
+const MANAGEMENT_ACTIONS = new Set(['login/start', 'login/code', 'login/complete', 'login/status', 'login/cancel', 'pause-account', 'remove-account', 'pools/assign', 'keys/pools']);
 const UI_DIST = process.env.UI_DIST || path.join(ROOT, '..', 'ui-dist');
 
 // The SSO bridge and direct requests intentionally resolve against the same
@@ -247,6 +257,8 @@ const UI_DIST = process.env.UI_DIST || path.join(ROOT, '..', 'ui-dist');
 const SOMA_ME = process.env.SOMA_AUTH_ME || 'http://127.0.0.1:33000/auth/me';
 const SSO_ORIGIN = (process.env.SSO_ORIGIN || '').replace(/\/$/, '');
 const PUBLIC_ORIGIN = (process.env.PUBLIC_ORIGIN || '').replace(/\/$/, '');
+const control = createControl({ daemon: DAEMON, configPath: CFG, adminKey,
+  publicOrigin: AUTH ? PUBLIC_ORIGIN : '', loginHelper: process.env.LLMUX_WEBUI_LOGIN_HELPER });
 const COOKIE_DOMAIN = process.env.COOKIE_DOMAIN || '';
 const ACCESS_FILE = process.env.LLMUX_WEBUI_ACCESS_FILE;
 const requireAdmins = AUTH && ACCESS_FILE !== undefined;
@@ -394,18 +406,51 @@ function teamList(list, limit, actor) {
   return { at: Date.now(), total: list.total, sessions: rows, users };
 }
 
+// Do not redirect a provider code to SSO, serve third-party resources, or
+// leave the code in the location bar after visiting a return page.
+function returnPage(res, success) {
+  const nonce = crypto.randomBytes(24).toString('base64');
+  res.writeHead(success ? 200 : 400,{ ...sec, 'content-type':'text/html; charset=utf-8',
+    'content-security-policy':"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'nonce-"+nonce+"'; style-src 'nonce-"+nonce+"'" });
+  res.end(`<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>llmux · 구독 로그인</title><style nonce="${nonce}">body{font:16px/1.6 system-ui;max-width:32em;margin:16vh auto;padding:1em;color-scheme:light dark}h1{font-size:22px}</style>
+    <script nonce="${nonce}">history.replaceState(null,"","/accounts");if(window.opener)window.opener=null;${success ? 'try{window.close()}catch{}' : ''}</script>
+    <h1>${success ? '승인을 확인하고 있습니다' : '로그인을 완료하지 못했습니다'}</h1>
+    <p>${success ? '이 창이 닫히지 않으면 원래 계정 화면에서 연결 결과를 확인하세요.' : '원래 계정 화면으로 돌아가 다시 시도하세요.'}</p></html>`);
+}
+
 async function handler(req, res) {
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname;
   const isApi = p.startsWith('/api/');
   const method = req.method;
   const read = method === 'GET' || method === 'HEAD';
-  const pageRoute = p === '/' || ADMIN_PAGES.has(p) || MANAGEMENT_PAGES.has(p);
+  const pageRoute = p === '/' || p === '/tasks' || ADMIN_PAGES.has(p) || MANAGEMENT_PAGES.has(p);
   const bridge = AUTH && p === '/__llmux/bridge';
   const json = (obj, status = 200) => {
     res.writeHead(status, { ...sec, 'content-type': 'application/json' });
     res.end(method === 'HEAD' ? undefined : JSON.stringify(obj));
   };
+  if (p.startsWith('/oauth/')) {
+    if (!AUTH || !control.returnBrowser || method !== 'GET' || url.hash || req.url.length > 8192 ||
+        !/^\/oauth\/(?:gemini|openrouter\/[a-zA-Z0-9_-]{43})$/.test(p) || req.url.split('?')[0] !== p)
+      return returnPage(res,false);
+    try {
+      // Retry only the read-only identity lookup. A one-time code must
+      // never be redirected through SSO or submitted twice on a retry.
+      let actor;
+      try { actor = await identify(req,res); }
+      catch (error) {
+        if (error.status !== 503 || res.destroyed) throw error;
+        await new Promise(resolve=>setTimeout(resolve,250));
+        actor = await identify(req,res);
+      }
+      if (res.destroyed) return;
+      const incoming = new URL(p + url.search, PUBLIC_ORIGIN);
+      const result = await control.returnBrowser(incoming,{role:actor.role,sessionId:actor.sessionId,revision:actor.doc.revision});
+      return returnPage(res,result);
+    } catch { return returnPage(res,false); }
+  }
   if (p.startsWith('/llmux/')) {
     return islands(req,url,{origin:AUTH ? PUBLIC_ORIGIN : '', daemon:DAEMON, readBody:jsonBody},(value,status)=>{
       if (status === 200 && (req.method === 'POST' || value.phase === 'done') &&
@@ -503,10 +548,16 @@ async function handler(req, res) {
         beforePost();
         return true;
       };
+      const waiter = action === 'login/status' && body?.wait === true ? new AbortController() : null;
+      if (waiter) {
+        if (res.destroyed) return;
+        res.once('close',()=>waiter.abort());
+      }
       const result = await control({ action, method, body, role, sessionId, revision,
-        authorizeWrite, beforePost, authorizeLogin });
+        authorizeWrite, beforePost, authorizeLogin, signal:waiter?.signal });
       if (action === 'login/status' && result.phase === 'done') mayHaveChanged = true;
       if (!action && desktopBlocked) result.desktop_login_blocked = true;
+      if (!action && result.remote_login) result.gemini_login = hasGoogleClient();
       return sendProtected(result);
     } catch (err) {
       const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 502;

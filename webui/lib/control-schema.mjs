@@ -10,13 +10,16 @@ const messages = {
   stale: '대상이 변경되었습니다. 새로고침 후 다시 선택하세요.',
   duplicate: '이미 사용 중인 이름입니다.',
   login_pending: '이 브라우저에서 진행 중인 로그인이 있습니다.',
+  device_unavailable: 'ChatGPT에서 기기 인증을 시작하지 못했습니다. 보안 설정에서 기기 인증을 허용했는지 확인하세요.',
   login_unavailable: '원격 로그인 도우미 설정을 확인하세요.',
   gemini_missing: 'Gemini OAuth 클라이언트를 먼저 설정하세요.',
-  bad_callback: '인증 후 이동한 주소가 올바르지 않습니다. 다시 시작하세요.',
+  bad_callback: '현재 로그인에 맞는 승인 코드가 아닙니다. 다시 시작하세요.',
   login_failed: '공급자 인증에 실패했습니다. 다시 시작하세요.',
+  registration_uncertain: '등록 결과를 확인하지 못했습니다. 다시 로그인하기 전에 구독 목록을 확인하세요.',
   login_expired: '로그인 요청이 만료되었습니다. 다시 시작하세요.',
   refused: '데몬이 요청을 거부했습니다.',
   unknown_account: '계정을 찾을 수 없습니다.',
+  provider_key_unconfirmed: 'OpenRouter에 키가 생성됐을 수 있습니다. 재시도 전에 사용하지 않는 키를 확인해 폐기하세요.',
   provider_changed: '인증 중 공급자 설정이 변경되었습니다. 서버에 설정을 적용한 후 다시 로그인하세요.',
   upgrade_required: '데몬을 업데이트한 뒤 구독과 풀을 변경할 수 있습니다.',
   unsupported: '이 구독에서 지원하지 않는 작업입니다.',
@@ -123,14 +126,16 @@ const operations = {
   'pools/mode': ['/llmux/pools/mode', { pool, mode:nullable(mode) }],
   'pools/remove': ['/llmux/pools/remove', { name:namedPool, confirm:confirmed }],
   'pools/default': ['/llmux/pools/default', { pools:poolOrder }],
-  'login/start': ['/llmux/login/start', { provider:oneOf('claude','codex','grok','gemini','openrouter'), replace:confirmed }, ['provider']],
+  'login/start': ['/llmux/login/start', { provider:oneOf('claude','codex','grok','gemini','openrouter'), replace:confirmed, flow:oneOf('code','browser','device') }, ['provider']],
+  'login/code': [null, {state:identifier, code:v => typeof v === 'string' &&
+    /^(?!sk-|eyJ)[a-zA-Z0-9._~-]{8,4096}#[a-zA-Z0-9_-]{43}$/.test(v)}],
   'login/complete': [null, { state:identifier, callback:v => typeof v === 'string' && v.length <= 8192 &&
     /^http:\/\/localhost:\d+\/[^\s\\#\x00-\x1f\x7f]+$/.test(v) }],
-  'login/status': ['/llmux/login/status', { state:identifier }],
+  'login/status': ['/llmux/login/status', { state:identifier, wait:confirmed }, ['state']],
   'login/cancel': ['/llmux/login/cancel', { state:identifier }]
 };
 const managerActions = new Set(['pause-account', 'remove-account', 'pools/assign', 'keys/pools',
-  'login/start', 'login/complete', 'login/status', 'login/cancel']);
+  'login/start', 'login/code', 'login/complete', 'login/status', 'login/cancel']);
 
 export function operation({role, action, method, body}) {
   if (role !== 'admin' && role !== 'account_manager') fail(403, 'forbidden');
@@ -143,6 +148,10 @@ export function operation({role, action, method, body}) {
   check(action === 'refresh-usage' || Object.keys(body).length > 0);
   check(required.every(k => Object.hasOwn(body, k)));
   check(Object.entries(body).every(([k, v]) => Object.hasOwn(fields,k) && fields[k](v)));
+  if (action === 'login/start' && body.flow) {
+    const paths = {code:['claude'],device:['grok','codex'],browser:['openrouter','gemini']};
+    check(paths[body.flow].includes(body.provider));
+  }
   if (action === 'pools/assign' && body.pool === 'shared') check(body.until == null);
   if (role !== 'admin' && body.provider === 'openrouter') fail(403, 'forbidden');
   return path;
