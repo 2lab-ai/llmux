@@ -77,11 +77,14 @@ export function buildRequest(body, credential, upstream, directory, inherited = 
   // with `_llmux_thinking_always_on` from llmux (src/catalog.rs
   // claude_thinking_always_on, the one definition); for it thinking off
   // becomes adaptive thinking at low effort, the migration guide's replacement.
+  // With the hint, `none` (not an effort the API takes) is thinking off too.
+  const thinkingAlwaysOn = body._llmux_thinking_always_on === true;
   let effort = body.output_config?.effort;
+  if (thinkingAlwaysOn && effort === 'none') effort = undefined;
   let thinking = body.thinking ? (body.thinking.type === 'enabled'
     ? {type: 'enabled', budgetTokens: body.thinking.budget_tokens} : {type: body.thinking.type})
     : {type: effort ? 'adaptive' : 'disabled'};
-  if (body._llmux_thinking_always_on === true && ['disabled', 'between_tools'].includes(thinking.type)) {
+  if (thinkingAlwaysOn && ['disabled', 'between_tools'].includes(thinking.type)) {
     thinking = {type: 'adaptive'};
     effort ??= 'low';
   }

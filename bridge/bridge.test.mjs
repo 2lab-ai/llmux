@@ -55,6 +55,10 @@ test('a model that cannot turn thinking off gets adaptive thinking at low effort
  assert.deepEqual(built({...sonnet,thinking:{type:'between_tools'}}),{thinking:{type:'adaptive'},effort:'low'});
  assert.deepEqual(built({...sonnet,output_config:{effort:'high'}}),{thinking:{type:'adaptive'},effort:'high'});
  assert.deepEqual(built({...sonnet,thinking:{type:'adaptive'},output_config:{effort:'low'}}),{thinking:{type:'adaptive'},effort:'low'});
+ // `none` is not an effort the API takes: with the hint it means thinking
+ // off, which becomes adaptive at low; it never goes out next to adaptive.
+ assert.deepEqual(built({...sonnet,output_config:{effort:'none'}}),{thinking:{type:'adaptive'},effort:'low'});
+ assert.deepEqual(built({...sonnet,thinking:{type:'disabled'},output_config:{effort:'none'}}),{thinking:{type:'adaptive'},effort:'low'});
  // Without the hint the thinking-off default stands.
  assert.deepEqual(built(basic),{thinking:{type:'disabled'},effort:undefined});
  assert.deepEqual(built({...basic,_llmux_thinking_always_on:'yes'}),{thinking:{type:'disabled'},effort:undefined});

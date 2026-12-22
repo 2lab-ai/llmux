@@ -71,9 +71,10 @@ SDK-origin account restrictions participate in immediate account failover.
   thinking is disabled — except when the body carries
   `_llmux_thinking_always_on: true`, which llmux sets for a model that cannot turn
   thinking off (Sonnet 5.6; `claude_thinking_always_on` in `src/catalog.rs` is the
-  one definition). Then any thinking off (`disabled`, `between_tools`, or the
-  no-effort default) becomes adaptive thinking at `low` effort, keeping an effort
-  the caller set. Auto/none tool choices are supported; forced tool choices
+  one definition; llmux drops any copy already in the body and sets it from the
+  resolved model). Then any thinking off (`disabled`, `between_tools`, effort
+  `none`, or the no-effort default) becomes adaptive thinking at `low` effort,
+  keeping any other effort the caller set. Auto/none tool choices are supported; forced tool choices
   must be rejected at ingress because this SDK has no equivalent control.
 - Inline settings are delivered on argv (`settingsDelivery: 'argv'`, explicit since
   0.3.354: SDK 0.3.345 deprecates leaving it unset for an app that spawns its own

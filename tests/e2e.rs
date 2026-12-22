@@ -7186,6 +7186,27 @@ esac
     fn calls(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("calls")).unwrap()
     }
+
+    /// Make the fixture node save the bridge's stdin (the request llmux hands
+    /// the Agent SDK) and answer with the healthy stream.
+    fn capture(&self) {
+        use std::os::unix::fs::PermissionsExt;
+        let node = self.dir.path().join("fixture-node");
+        std::fs::write(
+            &node,
+            "#!/bin/sh\nbase=\"$(dirname \"$0\")\"\ncat > \"$base/payload\"\ncat \"$base/success\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// The Messages body of the last captured bridge request.
+    fn sdk_body(&self) -> serde_json::Value {
+        let payload: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(self.dir.path().join("payload")).unwrap())
+                .unwrap();
+        payload["body"].clone()
+    }
 }
 
 #[cfg(unix)]
@@ -8915,16 +8936,7 @@ async fn responses_openrouter_posts_messages() {
 async fn agy_claude_through_the_agent_sdk() {
     let _lock = ENV_LOCK.lock().await;
     let fixture = SdkProcessFixture::new();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let node = fixture.dir.path().join("fixture-node");
-        std::fs::write(
-            &node,
-            "#!/bin/sh\nbase=\"$(dirname \"$0\")\"\ncat > \"$base/payload\"\ncat \"$base/success\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    fixture.capture();
     let mock = MockUpstream::spawn().await;
     let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("c", "at-sdk")]).await;
     let mut body = agy_body(serde_json::json!([
@@ -8945,10 +8957,7 @@ async fn agy_claude_through_the_agent_sdk() {
         "STOP"
     );
 
-    let payload: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(fixture.dir.path().join("payload")).unwrap())
-            .unwrap();
-    let sdk = &payload["body"];
+    let sdk = &fixture.sdk_body();
     assert_eq!(sdk["model"], "claude-opus-5-5");
     assert_eq!(sdk["system"], "You are Antigravity.");
     assert!(
@@ -8970,6 +8979,84 @@ async fn agy_claude_through_the_agent_sdk() {
         finished_origins(&proxy, 1).await,
         vec![("google".into(), "claude".into())]
     );
+}
+
+/// Sonnet 5.6 answers 400 to `thinking: {type: "disabled"}`. On the real
+/// route — the Responses (Codex) or Gemini API (agy) ingress, then the Agent
+/// SDK branch of `run_taxonomy_loop` — the request the bridge receives must
+/// name the resolved model, never turn thinking off, and carry the hint the
+/// bridge reads for its own no-effort default (that default is covered by
+/// `bridge/bridge.test.mjs`). Opus 5.6 keeps thinking off for `none`.
+#[cfg(unix)]
+#[tokio::test]
+async fn sonnet_5_6_reaches_the_agent_sdk_with_thinking_on() {
+    let _lock = ENV_LOCK.lock().await;
+    let fixture = SdkProcessFixture::new();
+    fixture.capture();
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("c", "at-sdk")]).await;
+    let responses = |body: serde_json::Value| {
+        let url = proxy.url("/v1/responses");
+        async move {
+            let response = reqwest::Client::new()
+                .post(url)
+                .bearer_auth(E2E_ADMIN_KEY)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{body}");
+        }
+    };
+
+    // Codex, effort `none`: adaptive thinking at low effort, alias resolved.
+    for (model, wire) in [
+        ("sonnet", "claude-sonnet-5-6[1m]"),
+        ("claude-sonnet-5-6", "claude-sonnet-5-6"),
+    ] {
+        responses(
+            serde_json::json!({"model": model, "input": "hi", "reasoning": {"effort": "none"}}),
+        )
+        .await;
+        let sdk = fixture.sdk_body();
+        assert_eq!(sdk["model"], wire, "{model}");
+        assert_eq!(
+            sdk["thinking"],
+            serde_json::json!({"type": "adaptive"}),
+            "{model}"
+        );
+        assert_eq!(
+            sdk["output_config"],
+            serde_json::json!({"effort": "low"}),
+            "{model}"
+        );
+        assert_eq!(sdk["_llmux_thinking_always_on"], true, "{model}");
+    }
+
+    // No effort — Codex without `reasoning`, agy with thinking off
+    // (`thinkingBudget: 0`): nothing turns thinking off here, and the hint
+    // makes the bridge default to adaptive at low instead of `disabled`.
+    responses(serde_json::json!({"model": "sonnet", "input": "hi"})).await;
+    let mut agy = agy_body(serde_json::json!([agy_user("hi")]));
+    agy["generationConfig"]["thinkingConfig"] = serde_json::json!({"thinkingBudget": 0});
+    let mut captured = vec![fixture.sdk_body()];
+    let response = post_agy(&proxy, "sonnet", "streamGenerateContent", &agy).await;
+    assert_eq!(response.status(), 200);
+    captured.push(fixture.sdk_body());
+    for sdk in captured {
+        assert_eq!(sdk["model"], "claude-sonnet-5-6[1m]", "{sdk}");
+        assert_eq!(sdk["_llmux_thinking_always_on"], true, "{sdk}");
+        assert!(sdk.get("thinking").is_none(), "{sdk}");
+        assert!(sdk.pointer("/output_config/effort").is_none(), "{sdk}");
+    }
+
+    // Opus 5.6 accepts thinking off: `none` stays `disabled`, no hint.
+    responses(serde_json::json!({"model": "opus", "input": "hi", "reasoning": {"effort": "none"}}))
+        .await;
+    let sdk = fixture.sdk_body();
+    assert_eq!(sdk["model"], "claude-opus-5-6[1m]");
+    assert_eq!(sdk["thinking"], serde_json::json!({"type": "disabled"}));
+    assert!(sdk.get("_llmux_thinking_always_on").is_none());
 }
 
 // ---------------------------------------------------------------------------

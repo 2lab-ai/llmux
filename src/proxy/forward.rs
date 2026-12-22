@@ -987,7 +987,13 @@ fn recorded_claude_model(model: Option<&str>, superseded_float: bool) -> Option<
 ///   and the body carries `_llmux_thinking_always_on: true`, so the bridge's
 ///   own thinking-off default (a body with no effort) does the same. Opus 5.6
 ///   accepts `disabled` and is shaped like every other model.
+///
+/// The hint is reserved: a copy already in the body is removed first, so only
+/// the resolved model decides it.
 fn shape_claude_sdk_body(body: &mut serde_json::Value) {
+    if let Some(fields) = body.as_object_mut() {
+        fields.remove(THINKING_ALWAYS_ON_HINT);
+    }
     if let Some(model) = body["model"].as_str() {
         let resolved = crate::catalog::resolve_claude_alias(model).unwrap_or(model);
         body["model"] = serde_json::json!(resolved);
@@ -1012,9 +1018,13 @@ fn shape_claude_sdk_body(body: &mut serde_json::Value) {
         _ => {}
     }
     if thinking_always_on {
-        body["_llmux_thinking_always_on"] = serde_json::json!(true);
+        body[THINKING_ALWAYS_ON_HINT] = serde_json::json!(true);
     }
 }
+
+/// The private body field that tells the Agent SDK bridge the model cannot
+/// turn thinking off (`bridge/claude-agent.mjs`).
+const THINKING_ALWAYS_ON_HINT: &str = "_llmux_thinking_always_on";
 
 /// The per-request effort recorded for a CLAUDE request: the raw
 /// `output_config.effort` string the client sent (Claude Code sends
@@ -6409,6 +6419,47 @@ mod tests {
             );
             assert_eq!(body["_llmux_thinking_always_on"], true, "{model}");
         }
+    }
+
+    /// `_llmux_thinking_always_on` is reserved: llmux alone decides it from
+    /// the resolved model. A copy already in the body (a client's, or a
+    /// stale one) is dropped first, so it can never switch the bridge's
+    /// thinking-off default to adaptive on a model that accepts `disabled`,
+    /// nor keep a wrong `false` on one that does not.
+    #[test]
+    fn the_thinking_hint_is_llmux_s_own_whatever_the_body_says() {
+        for (model, effort, hint) in [
+            ("claude-opus-5-6", None, true),
+            ("claude-opus-5-6", Some("none"), true),
+            ("opus", None, true),
+            ("claude-haiku-5-5", None, true),
+            ("claude-opus-5-6", None, false),
+        ] {
+            let mut body = serde_json::json!({
+                "model": model,
+                "_llmux_thinking_always_on": hint
+            });
+            if let Some(effort) = effort {
+                body["output_config"] = serde_json::json!({"effort": effort});
+            }
+            let body = shaped(body);
+            assert!(
+                body.get("_llmux_thinking_always_on").is_none(),
+                "{model} {effort:?} {hint}: the incoming hint is removed"
+            );
+        }
+        let body = shaped(serde_json::json!({
+            "model": "claude-sonnet-5-6",
+            "_llmux_thinking_always_on": false
+        }));
+        assert_eq!(body["_llmux_thinking_always_on"], true, "llmux's own value");
+        // `none` on Opus 5.6 with a forged hint still turns thinking off.
+        let body = shaped(serde_json::json!({
+            "model": "claude-opus-5-6",
+            "output_config": {"effort": "none"},
+            "_llmux_thinking_always_on": true
+        }));
+        assert_eq!(body["thinking"], serde_json::json!({"type": "disabled"}));
     }
 
     /// Any other effort on Sonnet 5.6 is left alone, but the hint still rides
