@@ -130,6 +130,26 @@ test('actual SDK verification restriction preserves permanent account code',{tim
  assert.deepEqual(result.header,{status:403,error_code:'verification_required'});
  assert.equal(result.requests.length,1);assert.equal(result.events.length,0);
 });
+// Claude Code 2.1.334+ treats a custom ANTHROPIC_BASE_URL as a gateway that may
+// rewrite API errors, and resends an error it does not know. Measured on the pinned
+// 0.3.354 (Claude Code 2.1.354), 2026-12-22, against this mock: an unknown 400 or 422
+// goes upstream 3 times without CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE and 2 times
+// with it (the bridge sets it). The switch removes the resend without earlier thinking;
+// one identical silent resend remains, and no env switch for it was found. The error
+// then reaches llmux as the SDK's `unknown` (502), not as the 400 / 422. A 500 is sent
+// once. Pinned here so an SDK bump that changes either shows up.
+for (const status of [400,422]) {
+ test(`actual SDK resends an unknown ${status} once more, not twice, and reports it as unknown`,{timeout:40000},async()=>{
+  const result=await execute({...body,tools:[]},{status,error:{type:'invalid_request_error',message:'llmux: rewritten by the gateway'}});
+  assert.equal(result.requests.length,2,`the probe's resend without earlier thinking is off; one resend remains`);
+  assert.deepEqual(result.requests[1].body,result.requests[0].body,'the remaining resend is identical');
+  assert.deepEqual(result.header,{status:502,error_code:'unknown'});assert.equal(result.events.length,0);
+ });
+}
+test('actual SDK sends a 500 once',{timeout:40000},async()=>{
+ const result=await execute({...body,tools:[]},{status:500,error:{type:'api_error',message:'llmux: upstream failed'}});
+ assert.equal(result.requests.length,1);assert.deepEqual(result.header,{status:500,error_code:'server_error'});
+});
 test('actual SDK exhausted credit balance retains billing status',{timeout:40000},async()=>{
  const result=await execute({...body,tools:[]},{status:400,error:{type:'invalid_request_error',message:'Credit balance is too low'}});
  assert.deepEqual(result.header,{status:402,error_code:'billing_error'});

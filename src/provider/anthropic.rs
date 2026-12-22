@@ -25,8 +25,9 @@ use crate::config::AccountCredential;
 /// `claude-haiku-4-5-20251001` — but only on a body [`floats_superseded_ids`]
 /// accepts), strip the Claude-Code-local `[1m]` context-window suffix from
 /// `model`, strip foreign (unsigned) thinking blocks from `messages` (issue
-/// #116), and give Claude Code's bare `quota` rate-limit probe the Claude Code
-/// system block ([`shape_quota_probe`]). The two model steps run in that order
+/// #116), keep thinking on for a model that cannot turn it off
+/// ([`keep_thinking_on`]), and give Claude Code's bare `quota` rate-limit probe
+/// the Claude Code system block ([`shape_quota_probe`]). The two model steps run in that order
 /// and compose (`opus` → `claude-opus-5-6[1m]` → `claude-opus-5-6`).
 /// Because the alias step runs FIRST, an alias that already carries the client
 /// suffix (`opus[1m]`, `fable[1m]`) must resolve too — that is handled on the
@@ -44,14 +45,53 @@ fn normalize_body(body: bytes::Bytes) -> bytes::Bytes {
     let alias = resolve_client_alias(&mut value, superseded_float);
     let model = strip_client_context_suffix(&mut value);
     let thinking = strip_foreign_thinking(&mut value);
+    let thinking_on = keep_thinking_on(&mut value);
     let quota = shape_quota_probe(&mut value);
-    if !(alias || model || thinking || quota) {
+    if !(alias || model || thinking || thinking_on || quota) {
         return body;
     }
     match serde_json::to_vec(&value) {
         Ok(bytes) => bytes::Bytes::from(bytes),
         Err(_) => body,
     }
+}
+
+/// On a model that cannot turn thinking off
+/// ([`crate::catalog::claude_thinking_always_on`]: Sonnet 5.6 and Opus 5.6),
+/// replace an explicit thinking off — `thinking: {type: "disabled"}` or
+/// `{type: "between_tools"}`, both 400 there — with adaptive thinking, at
+/// `output_config.effort: "low"` unless the body already names an effort
+/// (Anthropic's migration guide gives adaptive at `low` as the replacement).
+/// Every other body is untouched. `sonnet` / `opus` float onto these models,
+/// so without this a native caller's thinking off that worked on 5.5 would
+/// start failing at the alias move. Shared with `proxy::forward`'s Agent SDK
+/// shaping. Returns whether the body changed.
+pub(crate) fn keep_thinking_on(body: &mut serde_json::Value) -> bool {
+    let always_on = body
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(crate::catalog::claude_thinking_always_on);
+    let thinking_off = matches!(
+        body.pointer("/thinking/type")
+            .and_then(serde_json::Value::as_str),
+        Some("disabled" | "between_tools")
+    );
+    if !(always_on && thinking_off) {
+        return false;
+    }
+    body["thinking"] = serde_json::json!({"type": "adaptive"});
+    if body.pointer("/output_config/effort").is_none() {
+        match body
+            .get_mut("output_config")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            Some(config) => {
+                config.insert("effort".into(), serde_json::json!("low"));
+            }
+            None => body["output_config"] = serde_json::json!({"effort": "low"}),
+        }
+    }
+    true
 }
 
 /// Should a superseded claude id ([`crate::catalog::SUPERSEDED_CLAUDE_IDS`],
@@ -568,6 +608,66 @@ mod tests {
     fn normalize_body_resolves_an_alias_carrying_the_client_context_suffix() {
         assert_eq!(normalized_model("fable[1m]"), "claude-fable-5-2");
         assert_eq!(normalized_model("opus[1m]"), "claude-opus-5-6");
+    }
+
+    /// The upstream body `normalize_body` makes of `body`.
+    fn normalized_json(body: serde_json::Value) -> serde_json::Value {
+        let out = normalize_body(bytes::Bytes::from(body.to_string()));
+        serde_json::from_slice(&out).expect("upstream json")
+    }
+
+    /// Sonnet 5.6 and Opus 5.6 refuse thinking off: `disabled` and
+    /// `between_tools` both answer 400 (measured through the daemon
+    /// 2026-12-22, PR #393; `between_tools` was 200 on Sonnet 5.5). Since
+    /// `sonnet` / `opus` float onto them, a native caller's thinking off that
+    /// worked before the move would start failing. For those models it
+    /// becomes adaptive thinking, at `low` unless the body names an effort;
+    /// every other body is left byte-identical.
+    #[test]
+    fn normalize_body_keeps_thinking_on_where_it_cannot_be_turned_off() {
+        for (model, wire) in [
+            ("sonnet", "claude-sonnet-5-6"),
+            ("claude-sonnet-5-6[1m]", "claude-sonnet-5-6"),
+            ("opus", "claude-opus-5-6"),
+            ("claude-opus-5-6-20261221", "claude-opus-5-6-20261221"),
+        ] {
+            for off in ["disabled", "between_tools"] {
+                let body = normalized_json(serde_json::json!({
+                    "model": model, "messages": [], "thinking": {"type": off}
+                }));
+                assert_eq!(body["model"], wire, "{model} {off}");
+                assert_eq!(body["thinking"], serde_json::json!({"type": "adaptive"}));
+                assert_eq!(body["output_config"], serde_json::json!({"effort": "low"}));
+                assert!(body.get("_llmux_thinking_always_on").is_none());
+            }
+        }
+        // A named effort is kept; other `output_config` fields survive.
+        let body = normalized_json(serde_json::json!({
+            "model": "sonnet", "messages": [], "thinking": {"type": "between_tools"},
+            "output_config": {"effort": "high"}
+        }));
+        assert_eq!(body["output_config"], serde_json::json!({"effort": "high"}));
+        let format = serde_json::json!({"type": "json_schema", "schema": {"type": "object"}});
+        let body = normalized_json(serde_json::json!({
+            "model": "claude-sonnet-5-6", "messages": [], "thinking": {"type": "disabled"},
+            "output_config": {"format": format.clone()}
+        }));
+        assert_eq!(
+            body["output_config"],
+            serde_json::json!({"format": format, "effort": "low"})
+        );
+        // Untouched: the other models (`disabled` on Opus 5.5 is refused too,
+        // a separate change), thinking already on, no thinking field.
+        for body in [
+            serde_json::json!({"model": "claude-sonnet-5-5", "messages": [], "thinking": {"type": "between_tools"}}),
+            serde_json::json!({"model": "claude-opus-5-5", "messages": [], "thinking": {"type": "disabled"}}),
+            serde_json::json!({"model": "claude-sonnet-5-6", "messages": [], "thinking": {"type": "adaptive"}}),
+            serde_json::json!({"model": "claude-sonnet-5-6", "messages": [], "thinking": {"type": "enabled", "budget_tokens": 2048}}),
+            serde_json::json!({"model": "claude-opus-5-6", "messages": []}),
+        ] {
+            let bytes = bytes::Bytes::from(body.to_string());
+            assert_eq!(normalize_body(bytes.clone()), bytes, "{body}");
+        }
     }
 
     /// Floating Haiku aliases use the new wire id whatever the body shape.

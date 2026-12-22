@@ -336,6 +336,68 @@ async fn client_context_window_suffix_is_stripped_before_upstream() {
     );
 }
 
+/// Sonnet 5.6 and Opus 5.6 refuse thinking off — `disabled` and
+/// `between_tools` answer 400 (measured through the daemon 2026-12-22, PR
+/// #393) — and `sonnet` / `opus` float onto them. On the native Messages
+/// route the body reaching Anthropic therefore carries adaptive thinking at
+/// `low` (unless the client named an effort); Sonnet 5.5, which takes
+/// `between_tools`, is forwarded as it came.
+#[tokio::test]
+async fn native_messages_keep_thinking_on_where_it_cannot_be_turned_off() {
+    const UPSTREAM_BODY: &str =
+        r#"{"id":"msg_1","type":"message","usage":{"input_tokens":7,"output_tokens":3}}"#;
+    let cases = [
+        (
+            r#"{"model":"sonnet","max_tokens":64,"thinking":{"type":"between_tools"},"messages":[{"role":"user","content":"hi"}]}"#,
+            "claude-sonnet-5-6",
+        ),
+        (
+            r#"{"model":"claude-sonnet-5-6","max_tokens":64,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}"#,
+            "claude-sonnet-5-6",
+        ),
+        (
+            r#"{"model":"opus","max_tokens":64,"thinking":{"type":"between_tools"},"messages":[{"role":"user","content":"hi"}]}"#,
+            "claude-opus-5-6",
+        ),
+    ];
+    let untouched = r#"{"model":"claude-sonnet-5-5","max_tokens":64,"thinking":{"type":"between_tools"},"messages":[{"role":"user","content":"hi"}]}"#;
+    let mock = MockUpstream::spawn().await;
+    for _ in 0..=cases.len() {
+        mock.push(ScriptedResponse::ok(UPSTREAM_BODY));
+    }
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let client = reqwest::Client::new();
+    for (body, _) in cases {
+        assert_eq!(post_messages(&client, &proxy, body).await.status(), 200);
+    }
+    assert_eq!(
+        post_messages(&client, &proxy, untouched).await.status(),
+        200
+    );
+
+    let seen = mock.seen();
+    assert_eq!(seen.len(), cases.len() + 1);
+    for ((sent, wire), upstream) in cases.iter().zip(&seen) {
+        let upstream: serde_json::Value = serde_json::from_slice(&upstream.body).unwrap();
+        assert_eq!(upstream["model"], *wire, "{sent}");
+        assert_eq!(
+            upstream["thinking"],
+            serde_json::json!({"type": "adaptive"}),
+            "{sent}"
+        );
+        assert_eq!(
+            upstream["output_config"],
+            serde_json::json!({"effort": "low"}),
+            "{sent}"
+        );
+    }
+    assert_eq!(
+        seen[cases.len()].body.as_slice(),
+        untouched.as_bytes(),
+        "Sonnet 5.5 takes between_tools: forwarded byte-identical"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 2. SSE passthrough under forced chunk fragmentation
 // ---------------------------------------------------------------------------
@@ -8989,7 +9051,7 @@ async fn agy_claude_through_the_agent_sdk() {
 /// `bridge/bridge.test.mjs`). Opus 5.6 keeps thinking off for `none`.
 #[cfg(unix)]
 #[tokio::test]
-async fn sonnet_5_6_reaches_the_agent_sdk_with_thinking_on() {
+async fn the_5_6_models_reach_the_agent_sdk_with_thinking_on() {
     let _lock = ENV_LOCK.lock().await;
     let fixture = SdkProcessFixture::new();
     fixture.capture();
@@ -9050,11 +9112,20 @@ async fn sonnet_5_6_reaches_the_agent_sdk_with_thinking_on() {
         assert!(sdk.pointer("/output_config/effort").is_none(), "{sdk}");
     }
 
-    // Opus 5.6 accepts thinking off: `none` stays `disabled`, no hint.
+    // Opus 5.6 refuses thinking off too (`between_tools` → 400, measured
+    // 2026-12-22): `none` is adaptive at low there as well.
     responses(serde_json::json!({"model": "opus", "input": "hi", "reasoning": {"effort": "none"}}))
         .await;
     let sdk = fixture.sdk_body();
     assert_eq!(sdk["model"], "claude-opus-5-6[1m]");
+    assert_eq!(sdk["thinking"], serde_json::json!({"type": "adaptive"}));
+    assert_eq!(sdk["output_config"], serde_json::json!({"effort": "low"}));
+    assert_eq!(sdk["_llmux_thinking_always_on"], true);
+
+    // The other models keep the old mapping for `none` (a separate change).
+    responses(serde_json::json!({"model": "claude-sonnet-5-5", "input": "hi", "reasoning": {"effort": "none"}}))
+        .await;
+    let sdk = fixture.sdk_body();
     assert_eq!(sdk["thinking"], serde_json::json!({"type": "disabled"}));
     assert!(sdk.get("_llmux_thinking_always_on").is_none());
 
@@ -9072,7 +9143,7 @@ async fn sonnet_5_6_reaches_the_agent_sdk_with_thinking_on() {
     let sdk = fixture.sdk_body();
     assert_eq!(sdk["model"], "claude-opus-5-6[1m]");
     assert_eq!(sdk["thinking"], serde_json::json!({"type": "adaptive"}));
-    assert!(sdk.get("_llmux_thinking_always_on").is_none());
+    assert_eq!(sdk["_llmux_thinking_always_on"], true);
 }
 
 // ---------------------------------------------------------------------------

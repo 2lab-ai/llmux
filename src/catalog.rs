@@ -272,8 +272,8 @@ pub(crate) const CLAUDE_MODELS: &[(&str, &[&str], &str, u64)] = &[
     ("claude-opus-5", &[], "Claude Opus 5", 1_000_000),
     ("claude-opus-4-8[1m]", &[], "Claude Opus 4.8", 1_000_000),
     ("claude-opus-4-6[1m]", &[], "Claude Opus 4.6", 1_000_000),
-    // Sonnet 5.6 (released 2026-12-21): owns `sonnet` since 2026-12-22. It
-    // cannot turn thinking off ([`claude_thinking_always_on`]).
+    // Sonnet 5.6 (released 2026-12-21): owns `sonnet` since 2026-12-22. Like
+    // Opus 5.6 it cannot turn thinking off ([`claude_thinking_always_on`]).
     (
         "claude-sonnet-5-6[1m]",
         &["sonnet", "sonnet-5-6"],
@@ -785,23 +785,29 @@ pub(crate) fn resolve_superseded_claude_id(model: &str) -> Option<&'static str> 
         .and_then(|&(_, alias)| alias_owner(alias))
 }
 
-/// Claude models that cannot turn thinking off: Sonnet 5.6 answers 400
+/// Claude models that cannot turn thinking off. Sonnet 5.6 answers 400
 /// ("Thinking can't be disabled") to `thinking: {type: "disabled"}` and to
 /// `{type: "between_tools"}`, and Anthropic's migration guide replaces
 /// thinking off with adaptive thinking at `low` effort
 /// (https://platform.claude.com/docs/en/models/sonnet-5-6/whats-new-sonnet-5-6,
-/// read 2026-12-22). Opus 5.6 is NOT here: it "accepts the same thinking,
-/// effort, and tool choice settings as Claude Opus 5.5" (its what's-new page,
-/// same day).
-const THINKING_ALWAYS_ON: &[&str] = &["claude-sonnet-5-6"];
+/// read 2026-12-22). Opus 5.6 too, by measurement: raw `/v1/messages`
+/// through the daemon on the owner's Mac, 2026-12-22, got 400 for
+/// `between_tools` on Opus 5.6 and Sonnet 5.6 ("thinking.type.between_tools
+/// is not supported for this model") and 200 on Sonnet 5.5
+/// (https://github.com/2lab-ai/llmux/pull/393#issuecomment-7939028944).
+/// The same probes got 400 for `disabled` on every current id tried, Opus
+/// 5.5 and Fable 5.2 included; those are not listed here (a separate change).
+const THINKING_ALWAYS_ON: &[&str] = &["claude-sonnet-5-6", "claude-opus-5-6"];
 
 /// Whether `model` names a Claude model that cannot turn thinking off
-/// ([`THINKING_ALWAYS_ON`]) — the one definition behind the Agent SDK path:
-/// `proxy::forward` maps a client's `none` effort to adaptive thinking at
-/// `low` for it, and hands the bridge (`bridge/claude-agent.mjs`) the
-/// `_llmux_thinking_always_on` hint so its own thinking-off default does the
-/// same. A curated alias is resolved first (`sonnet` → Sonnet 5.6 since
-/// 2026-12-22), then the needle is trimmed, lowercased and stripped of one
+/// ([`THINKING_ALWAYS_ON`]) — the one definition behind both Claude paths:
+/// `provider::anthropic::keep_thinking_on` turns an explicit thinking off
+/// into adaptive thinking on the native Messages path and in
+/// `proxy::forward`'s Agent SDK shaping, which also maps a client's `none`
+/// effort to adaptive at `low` and hands the bridge
+/// (`bridge/claude-agent.mjs`) the `_llmux_thinking_always_on` hint so its
+/// own thinking-off default does the same. A curated alias is resolved first
+/// (`sonnet` / `opus` → the 5.6 models since 2026-12-22), then the needle is trimmed, lowercased and stripped of one
 /// `[1m]`; the id itself or a dated `-YYYYMMDD` snapshot spelling matches,
 /// a look-alike (`claude-sonnet-5-60`, `claude-sonnet-5-6x`) does not.
 pub(crate) fn claude_thinking_always_on(model: &str) -> bool {
@@ -1910,15 +1916,15 @@ mod tests {
         }
     }
 
-    /// Sonnet 5.6 always thinks: the API answers 400 ("Thinking can't be
-    /// disabled") to `thinking: {type: "disabled"}` and `{type:
-    /// "between_tools"}` (whats-new-sonnet-5-6, read 2026-12-22). Every
-    /// spelling of it — the alias that floats onto it, `[1m]`, case, a dated
-    /// snapshot — answers true; Opus 5.6 ("accepts the same thinking, effort,
-    /// and tool choice settings as Claude Opus 5.5"), the older rows and
-    /// look-alikes answer false.
+    /// Sonnet 5.6 and Opus 5.6 cannot turn thinking off: Sonnet 5.6 answers
+    /// 400 ("Thinking can't be disabled") to `thinking: {type: "disabled"}`
+    /// and `{type: "between_tools"}` (whats-new-sonnet-5-6, read
+    /// 2026-12-22), and live probes through the daemon the same day got 400
+    /// for `between_tools` on Opus 5.6 too, 200 on Sonnet 5.5 (PR #393).
+    /// Every spelling — the alias that floats onto it, `[1m]`, case, a dated
+    /// snapshot — answers true; the older rows and look-alikes answer false.
     #[test]
-    fn only_the_sonnet_5_6_family_keeps_thinking_on() {
+    fn only_the_5_6_families_keep_thinking_on() {
         for model in [
             "claude-sonnet-5-6",
             "claude-sonnet-5-6[1m]",
@@ -1927,21 +1933,29 @@ mod tests {
             "sonnet",
             "sonnet[1m]",
             "sonnet-5-6",
+            "claude-opus-5-6",
+            "claude-opus-5-6[1m]",
+            "claude-opus-5-6-20261221",
+            "opus",
+            "opus[1m]",
+            "opus-5-6",
         ] {
             assert!(claude_thinking_always_on(model), "{model:?}");
         }
         for model in [
-            "claude-opus-5-6",
-            "claude-opus-5-6[1m]",
-            "opus",
+            "claude-opus-5-5",
+            "opus-5-5",
             "claude-sonnet-5-5",
             "sonnet-5-5",
             "claude-sonnet-5",
+            "claude-fable-5-2",
             "claude-sonnet-5-60",
             "claude-sonnet-5-60-20261221",
             "claude-sonnet-5-6x",
             "claude-sonnet-5-6-",
             "claude-sonnet-5-6-preview",
+            "claude-opus-5-60",
+            "claude-opus-5-6x",
             "claude-haiku-5-5",
             "gpt-6.3-astra",
             "",

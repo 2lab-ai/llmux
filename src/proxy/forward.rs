@@ -981,14 +981,15 @@ fn recorded_claude_model(model: Option<&str>, superseded_float: bool) -> Option<
 ///   → `max`, and `none` turns thinking off (`thinking: {type: "disabled"}`,
 ///   no effort);
 /// - on a model that cannot turn thinking off
-///   ([`crate::catalog::claude_thinking_always_on`]: Sonnet 5.6, which
-///   answers 400 to `disabled`), `none` becomes adaptive thinking at `low`
+///   ([`crate::catalog::claude_thinking_always_on`]: Sonnet 5.6 and Opus
+///   5.6, which answer 400 to it), `none` becomes adaptive thinking at `low`
 ///   effort instead — the replacement Anthropic's migration guide gives —
 ///   and the body carries `_llmux_thinking_always_on: true`, so the bridge's
 ///   own thinking-off default (a body with no effort) does the same. An
 ///   explicit `thinking: {type: "disabled"}` or `{type: "between_tools"}`
-///   becomes adaptive too, at `low` unless the body names another effort.
-///   Opus 5.6 accepts `disabled` and is shaped like every other model.
+///   becomes adaptive too, at `low` unless the body names another effort
+///   ([`crate::provider::anthropic::keep_thinking_on`], shared with the
+///   native path).
 ///
 /// The hint is reserved: a copy already in the body is removed first, so only
 /// the resolved model decides it.
@@ -1020,25 +1021,7 @@ fn shape_claude_sdk_body(body: &mut serde_json::Value) {
         _ => {}
     }
     if thinking_always_on {
-        let thinking_off = matches!(
-            body.pointer("/thinking/type")
-                .and_then(serde_json::Value::as_str),
-            Some("disabled" | "between_tools")
-        );
-        if thinking_off {
-            body["thinking"] = serde_json::json!({"type": "adaptive"});
-            if body.pointer("/output_config/effort").is_none() {
-                match body
-                    .get_mut("output_config")
-                    .and_then(serde_json::Value::as_object_mut)
-                {
-                    Some(config) => {
-                        config.insert("effort".into(), serde_json::json!("low"));
-                    }
-                    None => body["output_config"] = serde_json::json!({"effort": "low"}),
-                }
-            }
-        }
+        crate::provider::anthropic::keep_thinking_on(body);
         body[THINKING_ALWAYS_ON_HINT] = serde_json::json!(true);
     }
 }
@@ -6379,13 +6362,17 @@ mod tests {
         body
     }
 
+    /// Every model outside `claude_thinking_always_on` keeps the old mapping.
+    /// Measured 2026-12-22 (PR #393): raw `disabled` is refused on Opus 5.5
+    /// and Fable 5.2 too; that is a separate change, not made here.
     #[test]
-    fn effort_none_turns_thinking_off_on_a_claude_model_that_allows_it() {
+    fn effort_none_turns_thinking_off_on_the_other_claude_models() {
         for model in [
-            "claude-opus-5-6",
-            "opus",
+            "claude-opus-5-5",
+            "opus-5-5",
             "claude-sonnet-5-5",
             "claude-haiku-5-5",
+            "claude-fable-5-2",
         ] {
             let body = shaped(serde_json::json!({
                 "model": model,
@@ -6402,10 +6389,6 @@ mod tests {
                 "{model}: no hint"
             );
         }
-        // `opus` now resolves to Opus 5.6, which accepts `disabled` ("the
-        // same thinking, effort, and tool choice settings as Claude Opus 5.5").
-        let body = shaped(serde_json::json!({"model": "opus"}));
-        assert_eq!(body["model"], "claude-opus-5-6[1m]");
     }
 
     /// Sonnet 5.6 answers 400 ("Thinking can't be disabled") to `thinking:
@@ -6422,6 +6405,11 @@ mod tests {
             ("claude-sonnet-5-6", "claude-sonnet-5-6"),
             ("claude-sonnet-5-6[1m]", "claude-sonnet-5-6[1m]"),
             ("claude-sonnet-5-6-20261221", "claude-sonnet-5-6-20261221"),
+            // Opus 5.6 too: `between_tools` is refused on it as well
+            // (measured 2026-12-22, PR #393).
+            ("opus", "claude-opus-5-6[1m]"),
+            ("claude-opus-5-6", "claude-opus-5-6"),
+            ("claude-opus-5-6-20261221", "claude-opus-5-6-20261221"),
         ] {
             let body = shaped(serde_json::json!({
                 "model": model,
@@ -6449,18 +6437,23 @@ mod tests {
     /// only `reasoning.effort`; agy only ever asks for adaptive), so this
     /// guards the Messages body itself. Other models keep them.
     #[test]
-    fn explicit_thinking_off_on_sonnet_5_6_is_adaptive_thinking() {
+    fn explicit_thinking_off_on_the_5_6_models_is_adaptive_thinking() {
         for off in ["disabled", "between_tools"] {
-            for (effort, sent) in [(None, "low"), (Some("none"), "low"), (Some("high"), "high")] {
+            for (model, wire, effort, sent) in [
+                ("sonnet", "claude-sonnet-5-6[1m]", None, "low"),
+                ("sonnet", "claude-sonnet-5-6[1m]", Some("none"), "low"),
+                ("sonnet", "claude-sonnet-5-6[1m]", Some("high"), "high"),
+                ("claude-opus-5-6", "claude-opus-5-6", None, "low"),
+            ] {
                 let mut body = serde_json::json!({
-                    "model": "sonnet",
+                    "model": model,
                     "thinking": {"type": off}
                 });
                 if let Some(effort) = effort {
                     body["output_config"] = serde_json::json!({"effort": effort});
                 }
                 let body = shaped(body);
-                assert_eq!(body["model"], "claude-sonnet-5-6[1m]", "{off} {effort:?}");
+                assert_eq!(body["model"], wire, "{off} {effort:?}");
                 assert_eq!(
                     body["thinking"],
                     serde_json::json!({"type": "adaptive"}),
@@ -6469,9 +6462,10 @@ mod tests {
                 assert_eq!(body["output_config"]["effort"], sent, "{off} {effort:?}");
                 assert_eq!(body["_llmux_thinking_always_on"], true, "{off} {effort:?}");
             }
-            // Opus 5.6 accepts thinking off: left as it came.
+            // Sonnet 5.5 accepts `between_tools` (measured 2026-12-22): the
+            // other models are left as they came.
             let body = shaped(serde_json::json!({
-                "model": "claude-opus-5-6",
+                "model": "claude-sonnet-5-5",
                 "thinking": {"type": off}
             }));
             assert_eq!(body["thinking"], serde_json::json!({"type": off}));
@@ -6494,11 +6488,11 @@ mod tests {
     #[test]
     fn the_thinking_hint_is_llmux_s_own_whatever_the_body_says() {
         for (model, effort, hint) in [
-            ("claude-opus-5-6", None, true),
-            ("claude-opus-5-6", Some("none"), true),
-            ("opus", None, true),
+            ("claude-opus-5-5", None, true),
+            ("claude-opus-5-5", Some("none"), true),
+            ("opus-5-5", None, true),
             ("claude-haiku-5-5", None, true),
-            ("claude-opus-5-6", None, false),
+            ("claude-opus-5-5", None, false),
         ] {
             let mut body = serde_json::json!({
                 "model": model,
@@ -6518,9 +6512,9 @@ mod tests {
             "_llmux_thinking_always_on": false
         }));
         assert_eq!(body["_llmux_thinking_always_on"], true, "llmux's own value");
-        // `none` on Opus 5.6 with a forged hint still turns thinking off.
+        // `none` on Opus 5.5 with a forged hint still turns thinking off.
         let body = shaped(serde_json::json!({
-            "model": "claude-opus-5-6",
+            "model": "claude-opus-5-5",
             "output_config": {"effort": "none"},
             "_llmux_thinking_always_on": true
         }));
@@ -6554,7 +6548,7 @@ mod tests {
         }
         for (effort, sent) in [("minimal", "low"), ("ultra", "max"), ("medium", "medium")] {
             let body = shaped(serde_json::json!({
-                "model": "claude-opus-5-6",
+                "model": "claude-opus-5-5",
                 "output_config": {"effort": effort}
             }));
             assert_eq!(body["output_config"]["effort"], sent, "{effort}");

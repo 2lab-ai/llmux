@@ -70,7 +70,7 @@ SDK-origin account restrictions participate in immediate account failover.
   effort, thinking and `CLAUDE_CODE_MAX_OUTPUT_TOKENS`. Without thinking/effort,
   thinking is disabled — except when the body carries
   `_llmux_thinking_always_on: true`, which llmux sets for a model that cannot turn
-  thinking off (Sonnet 5.6; `claude_thinking_always_on` in `src/catalog.rs` is the
+  thinking off (Sonnet 5.6 and Opus 5.6; `claude_thinking_always_on` in `src/catalog.rs` is the
   one definition; llmux drops any copy already in the body and sets it from the
   resolved model). Then any thinking off (`disabled`, `between_tools`, effort
   `none`, or the no-effort default) becomes adaptive thinking at `low` effort,
@@ -81,8 +81,11 @@ SDK-origin account restrictions participate in immediate account failover.
   Claude Code, and prints a `DeprecationWarning` to the bridge's stderr).
 - `CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE=1`: since Claude Code 2.1.334 a
   client behind a custom `ANTHROPIC_BASE_URL` silently resends an unknown 400/422,
-  then resends it without earlier thinking. llmux owns retries and error mapping,
-  so the replay is off.
+  then resends it without earlier thinking. The switch removes only the second
+  resend. Measured on the pinned 0.3.354 against a mock gateway (2026-12-22): an
+  unknown 400 or 422 goes upstream 3 times without it and 2 times with it, and
+  reaches llmux as the SDK's `unknown` (502); no switch for the remaining resend
+  was found. A 500 goes upstream once (`sdk-integration.test.mjs`).
 
 Each request has a private temporary cwd/HOME/config. Filesystem settings,
 plugins, skills and hooks are disabled. The SDK receives an environment
