@@ -913,7 +913,10 @@ Not changed, recorded:
     allowance, not a price.
   - Claude Code 2.1.352 falls back to the previous model when a gateway refuses the newest one.
   - Usage recorded under the bare alias `opus` or `sonnet` (a client that sent the alias itself) is
-    read under the alias's current owner. It now shows as the 5.6 model, at the same price as 5.5.
+    read under the alias's current owner. It now shows as the 5.6 model, at the same standard price
+    as 5.5. A fast-mode request recorded under the literal `opus` while it meant Opus 5.5 is now
+    priced at Opus 5.6's standard rates, because Opus 5.6 has no fast tier (`llmux run` sends the
+    full id, so only clients that send the bare alias are affected).
 - **Codex.**
   - `gpt-5.6-sol` / `gpt-5.6-terra` leave Codex on 2026-12-23. The rows stay until the probe in
     [#350](https://github.com/2lab-ai/llmux/issues/350).

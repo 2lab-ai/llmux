@@ -536,7 +536,9 @@ untouched.
   to `between_tools`; Anthropic's migration guide replaces thinking off with adaptive thinking
   at `low` effort ([what's new in Sonnet 5.6](https://platform.claude.com/docs/en/models/sonnet-5-6/whats-new-sonnet-5-6),
   read 2026-12-22). Claude Code 2.1.334 and later resend such a request without the setting,
-  which costs a round trip; the bridge turns that replay off.
+  which costs a round trip; sending adaptive thinking up front avoids it. (The bridge's
+  `CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE=1` is a different switch: it stops Claude Code
+  from resending an unknown 400/422 from a gateway, then again without earlier thinking.)
 - **Now.** For a model that cannot turn thinking off (`claude_thinking_always_on` in
   `src/catalog.rs`: `claude-sonnet-5-6`, its `[1m]` and dated spellings, and `sonnet`, which
   resolves to it), `none` is sent as `output_config.effort: "low"` with
