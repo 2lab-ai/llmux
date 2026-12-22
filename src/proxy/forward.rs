@@ -41,7 +41,7 @@ use crate::provider::{
 use crate::routing::BackendGroup;
 use crate::scheduler::select::{self, Decision};
 use crate::scheduler::{
-    headers as rl_headers, AccountFingerprint, AccountId, Lane, PoolId, PoolSnapshot,
+    affinity, headers as rl_headers, AccountFingerprint, AccountId, Lane, PoolId, PoolSnapshot,
     DEFAULT_HEURISTIC_COOLDOWN,
 };
 use crate::tui::{ActivityEvent, TokenCounts};
@@ -479,6 +479,11 @@ struct ForwardContext {
     /// turn's `build_request` derives — on the Responses ingress `body` is
     /// only the metadata summary (last user text), not that Messages body.
     gemini_converter: Option<(String, String)>,
+    /// The signed thinking blocks this request sends back, when its model can
+    /// read them only on the account that produced them (issue #392). `None` for every
+    /// other model, and on the Responses and Gemini ingresses, which never
+    /// send Claude's signed blocks back.
+    reasoning: Option<affinity::SentBack>,
 }
 
 impl ForwardContext {
@@ -500,6 +505,18 @@ impl ForwardContext {
             })
             .as_deref()
             .unwrap_or(&self.body)
+    }
+
+    /// The accounts that can read the reasoning this request sends back, the
+    /// one holding most of it first ([`crate::scheduler::affinity`]).
+    fn reasoning_holders(&self, state: &AppState) -> Vec<AccountId> {
+        self.reasoning.as_ref().map_or_else(Vec::new, |sent_back| {
+            state
+                .reasoning
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .holders(sent_back)
+        })
     }
 
     /// The Responses request body, on the Responses ingress only.
@@ -1821,6 +1838,10 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         tenant: tenant.clone(),
         excerpt: classified.excerpt.clone(),
     });
+    let reasoning = model
+        .as_deref()
+        .filter(|_| native.is_none())
+        .and_then(|model| affinity::SentBack::of_request(model, &body));
     let mut ctx = ForwardContext {
         endpoint_origin,
         native: native.clone(),
@@ -1854,6 +1875,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         compatibility: None,
         auto_classifier,
         gemini_converter: None,
+        reasoning,
     };
     if log_enabled && !ctx.body.is_empty() {
         ctx.log(format!(
@@ -2078,10 +2100,13 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // waited between attempts (save mode turned on, a ceiling moved) must
         // bind its next lease, as a pause does through the pool state.
         let params = state.select_params();
-        // 1. Walk the pools: lease the current account of the first lane that
-        // can serve (evaluate on demand when none). Every attempt starts at
-        // the first lane again, so a recovered subscription is used again.
-        let lease = match acquire_walk(state, &order, group, &params, scope, &swept) {
+        // 1. Walk the pools: lease the first lane that can serve — the account
+        // that holds the request's reasoning when it can serve there (issue
+        // #392), else the lane's current (evaluate on demand when none). Every
+        // attempt starts at the first lane again, so a recovered subscription
+        // is used again.
+        let holders = ctx.reasoning_holders(state);
+        let lease = match acquire_walk(state, &order, group, &params, scope, &swept, &holders) {
             Ok(lease) => {
                 // Forensics for the multi-park path: one quiet line per park
                 // episode when the pool recovered after grace park(s) — never
@@ -2197,6 +2222,12 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "proxy_error",
                 "internal routing error: account/group mismatch",
+            );
+        }
+        if let Some(home) = holders.first().filter(|home| **home != account) {
+            tracing::info!(
+                %home, %account, pool = %lane.pool,
+                "request served away from the account that holds its reasoning; that reasoning is not read"
             );
         }
         // One-line routing trace: model → group → pool → account.
@@ -3472,7 +3503,8 @@ fn lease_mismatch(
 /// 429-swept (`swept`), else the first one — so a burst across lanes probes
 /// every lane's candidates once and the sweep paces, as it does in one lane.
 /// When every lane failed, `Err` is the walk's ONE combined answer
-/// ([`combine_exhaustion`]).
+/// ([`combine_exhaustion`]). `holders` never changes which lane serves, only
+/// the account inside it: a key's own pool still comes first.
 fn acquire_walk(
     state: &AppState,
     order: &[PoolId],
@@ -3480,6 +3512,7 @@ fn acquire_walk(
     params: &select::SelectParams,
     scope: select::RequestScope,
     swept: &HashSet<AccountId>,
+    holders: &[AccountId],
 ) -> Result<crate::scheduler::AccountLease, ExhaustInfo> {
     /// The order a lane is tried in: serves normally, then degraded with an
     /// unswept candidate, then degraded.
@@ -3508,7 +3541,7 @@ fn acquire_walk(
     let mut failed = Vec::with_capacity(lanes.len());
     for pass in [NORMAL, UNSWEPT, SWEPT] {
         for (lane, _) in lanes.iter().filter(|(_, rank)| *rank == pass) {
-            match acquire_lease_in(state, lane, params, scope, swept) {
+            match acquire_lease_in(state, lane, params, scope, swept, holders) {
                 Ok(lease) => return Ok(lease),
                 Err(info) => failed.push(info),
             }
@@ -3616,7 +3649,9 @@ fn walk_sweep_state(
     (degraded && !serves_normally, candidates)
 }
 
-/// Lease the current account of `lane`; when that fails, run one selection
+/// Lease the account of `holders` (those holding the request's reasoning, best
+/// first) that can serve in `lane` ([`select::kept_account`]), else the
+/// current account of `lane`; when that fails, run one selection
 /// pass in the lane and try once more. A heuristic-degraded lane's selection
 /// prefers a candidate this request has not 429'd (`swept`;
 /// [`select::pick_in_avoiding`]), so a lane the walk ranked for its unswept
@@ -3628,7 +3663,11 @@ fn acquire_lease_in(
     params: &select::SelectParams,
     scope: select::RequestScope,
     swept: &HashSet<AccountId>,
+    holders: &[AccountId],
 ) -> Result<crate::scheduler::AccountLease, ExhaustInfo> {
+    if let Some(lease) = state.pool.lease_kept(lane, holders, params, scope) {
+        return Ok(lease);
+    }
     let now = SystemTime::now();
     // Heuristic-degraded selection MUST go through `pick`, not the sticky
     // fast-path. `lease_for` deliberately ignores the 7d ceiling for the
@@ -4470,11 +4509,32 @@ async fn relay(
         // The speed the request asked for each attempt, for the sub-usages a
         // fallback turn or an advisor call reports (#278).
         let requested_speed = sse::RequestedSpeed::from_body(&ctx.body);
+        // Who produced each thinking block of a 5.6 answer (issue #392), noted
+        // before the client has the block, so its next request finds it.
+        let mut producer = ctx.reasoning.as_ref().map(|sent_back| {
+            (
+                affinity::Answer::to(sent_back),
+                state.reasoning.clone(),
+                account.clone(),
+            )
+        });
+        let remember = move |event: &str| {
+            let Some((answer, reasoning, account)) = &mut producer else {
+                return;
+            };
+            if let Some((block, model)) = answer.on_event(event) {
+                reasoning
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .produced(block, model, account);
+            }
+        };
         sse::passthrough_body(
             response,
             BODY_LOG_LIMIT,
             raw_io_max_body,
             std::time::Duration::from_secs(state.config.proxy.forward_idle_timeout_secs),
+            remember,
             move |mut usage, captured, raw_captured, error, timing: sse::StreamTiming| {
                 usage.mark_sub_speeds(&requested_speed);
                 // Provider failure = transport break OR a protocol-level SSE
@@ -4577,6 +4637,16 @@ async fn relay(
                 return transient_response(&format!("upstream body read failed: {err}"));
             }
         };
+        if let Some(sent_back) = &ctx.reasoning {
+            let message = serde_json::from_slice(&bytes).unwrap_or_default();
+            let mut reasoning = state
+                .reasoning
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (block, model) in affinity::Answer::to(sent_back).whole(&message) {
+                reasoning.produced(block, model, &account);
+            }
+        }
         let usage = usage_from_json_body(&bytes);
         state.totals.record_usage(&account, &usage);
         ctx.log(format!(
@@ -5941,6 +6011,7 @@ mod tests {
             compatibility: None,
             auto_classifier: None,
             gemini_converter: None,
+            reasoning: None,
         }
     }
 
@@ -7433,6 +7504,195 @@ mod tests {
             .expect("a");
         assert!(a.cooldown_until.is_some(), "a parked by record_429");
         assert_eq!(snapshot.legacy_current(), Some(&AccountId("b".into())));
+    }
+
+    // ---- issue #392: 5.6 reasoning is read where it was produced ----
+
+    /// A Messages request that sends back one thinking block per signature.
+    fn turn(model: &str, signatures: &[&str]) -> axum::extract::Request {
+        let mut messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        for signature in signatures {
+            messages.push(serde_json::json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "", "signature": signature},
+                {"type": "text", "text": "ok"},
+            ]}));
+            messages.push(serde_json::json!({"role": "user", "content": "go on"}));
+        }
+        client_request(
+            &serde_json::json!({"model": model, "max_tokens": 16, "messages": messages})
+                .to_string(),
+        )
+    }
+
+    /// A non-streamed answer holding one signed thinking block.
+    fn thought(signature: &str) -> Scripted {
+        let body = serde_json::json!({"type": "message", "role": "assistant", "content": [
+            {"type": "thinking", "thinking": "", "signature": signature},
+            {"type": "text", "text": "ok"},
+        ]});
+        Scripted::Ok {
+            body: Box::leak(body.to_string().into_boxed_str()),
+        }
+    }
+
+    /// The same answer as a stream.
+    fn streamed_thought(signature: &str) -> Scripted {
+        let delta = serde_json::json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "signature_delta", "signature": signature}});
+        Scripted::OkSseOwned {
+            body: format!(
+                "event: content_block_delta\ndata: {delta}\n\n\
+                 event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+            ),
+        }
+    }
+
+    async fn two_accounts(shared: &MockShared) -> AppState {
+        let upstream = spawn_mock(shared.clone()).await;
+        test_state(
+            &upstream,
+            vec![oauth_account("a", "at-a"), oauth_account("b", "at-b")],
+        )
+    }
+
+    /// Send `request`, answered upstream by `script`; the account that served.
+    async fn served(
+        shared: &MockShared,
+        state: &AppState,
+        script: impl IntoIterator<Item = Scripted>,
+        request: axum::extract::Request,
+    ) -> String {
+        shared.script.lock().expect("lock").extend(script);
+        let response = forward(state, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        response_body(response).await;
+        let last = bearers(shared).pop().expect("an upstream call");
+        last.trim_start_matches("Bearer at-").to_string()
+    }
+
+    /// Make `to` score far higher than `from`, and run the 60 s tick.
+    fn tick_moves_current(state: &AppState, from: &str, to: &str) {
+        record_7d(state, from, 0.90);
+        record_7d(state, to, 0.05);
+        state
+            .pool
+            .evaluate(None, &state.select_params(), SystemTime::now());
+        assert_eq!(
+            state.pool.snapshot().legacy_current(),
+            Some(&AccountId(to.into()))
+        );
+    }
+
+    fn unpark(state: &AppState, account: &str) {
+        let id = AccountId(account.into());
+        let fingerprint = state.pool.fingerprint(&id).expect("account");
+        assert!(state
+            .pool
+            .clear_cooldown_if(&id, &fingerprint, SystemTime::now()));
+    }
+
+    #[tokio::test]
+    async fn a_5_6_conversation_stays_with_its_reasoning_when_the_current_moves() {
+        for answer in [thought, streamed_thought] {
+            let shared = MockShared::default();
+            let state = two_accounts(&shared).await;
+            let opus = "claude-opus-5-6";
+            let first = served(&shared, &state, [answer("s1")], turn(opus, &[])).await;
+            assert_eq!(first, "a");
+            tick_moves_current(&state, "a", "b");
+
+            // Its next turn, by alias too, goes back to `a`.
+            let next = served(&shared, &state, [], turn("opus[1m]", &["s1"])).await;
+            assert_eq!(next, "a");
+            // Nothing to keep: a new or compacted conversation, a block nobody
+            // here produced, and an older model all follow the current.
+            for request in [
+                turn(opus, &[]),
+                turn(opus, &["from elsewhere"]),
+                turn("claude-opus-5-5", &["s1"]),
+            ] {
+                assert_eq!(served(&shared, &state, [], request).await, "b");
+            }
+
+            let snapshot = state.pool.snapshot();
+            assert_eq!(
+                snapshot.legacy_current(),
+                Some(&AccountId("b".into())),
+                "a kept conversation never moves the current account"
+            );
+            assert!(
+                snapshot.accounts.iter().all(|a| a.in_flight == 0),
+                "kept leases are released"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_5_6_conversation_leaves_on_a_429_and_returns_to_most_of_its_reasoning() {
+        let shared = MockShared::default();
+        let state = two_accounts(&shared).await;
+        served(&shared, &state, [thought("s1")], turn("sonnet", &[])).await;
+        served(&shared, &state, [thought("s2")], turn("sonnet", &["s1"])).await;
+        // 429 on `a`: the same request is answered by `b`, and the
+        // conversation goes on there while `a` is parked.
+        let limited = Scripted::Rate {
+            retry_after: Some(60),
+        };
+        let script = [limited, thought("s3")];
+        let moved = served(&shared, &state, script, turn("sonnet", &["s1", "s2"])).await;
+        assert_eq!(moved, "b");
+        let all = ["s1", "s2", "s3"];
+        assert_eq!(served(&shared, &state, [], turn("sonnet", &all)).await, "b");
+        unpark(&state, "a");
+        assert_eq!(served(&shared, &state, [], turn("sonnet", &all)).await, "a");
+        // Compacted on `b`: what `a` produced is gone, so `b` keeps it, also
+        // when `a` is the current account.
+        tick_moves_current(&state, "b", "a");
+        let compacted = turn("sonnet", &["s3"]);
+        assert_eq!(served(&shared, &state, [], compacted).await, "b");
+    }
+
+    /// `/model` from Opus to Sonnet: Sonnet cannot read the Opus blocks on any
+    /// account, so only its own block decides.
+    #[tokio::test]
+    async fn a_sonnet_request_is_not_placed_by_opus_blocks() {
+        let shared = MockShared::default();
+        let state = two_accounts(&shared).await;
+        served(&shared, &state, [thought("o1")], turn("opus", &[])).await;
+        served(&shared, &state, [thought("o2")], turn("opus", &["o1"])).await;
+        tick_moves_current(&state, "a", "b");
+        let first = turn("sonnet", &["o1", "o2"]);
+        assert_eq!(served(&shared, &state, [thought("s1")], first).await, "b");
+        tick_moves_current(&state, "b", "a");
+        let next = turn("sonnet", &["o1", "o2", "s1"]);
+        assert_eq!(served(&shared, &state, [], next).await, "b");
+        let opus = turn("opus", &["o1", "o2", "s1"]);
+        assert_eq!(served(&shared, &state, [], opus).await, "a");
+    }
+
+    /// A key's own pool still comes first (`.prd/28` rule 3): reasoning
+    /// produced on a shared subscription does not hold the key there.
+    #[tokio::test]
+    async fn a_recovered_lent_subscription_serves_its_key_before_kept_reasoning() {
+        let shared = MockShared::default();
+        let upstream = spawn_mock(shared.clone()).await;
+        let state = pool_state(
+            &upstream,
+            vec![oauth_account("lent", "at-lent"), oauth_account("s", "at-s")],
+            |c| {
+                c.client_keys.push(live_key("k-1"));
+                assign(c, "lent", "key:k-1");
+            },
+        );
+        let k = |signatures: &[&str]| as_tenant(turn("opus", signatures), "k-1");
+        let limited = Scripted::Rate {
+            retry_after: Some(6),
+        };
+        let script = [limited, thought("s1")];
+        assert_eq!(served(&shared, &state, script, k(&[])).await, "s");
+        assert_eq!(served(&shared, &state, [], k(&["s1"])).await, "s");
+        unpark(&state, "lent");
+        assert_eq!(served(&shared, &state, [], k(&["s1"])).await, "lent");
     }
 
     #[tokio::test]
@@ -9328,7 +9588,14 @@ mod tests {
         params: &select::SelectParams,
         scope: select::RequestScope,
     ) -> Result<crate::scheduler::AccountLease, ExhaustInfo> {
-        acquire_lease_in(state, &Lane::shared(group), params, scope, &HashSet::new())
+        acquire_lease_in(
+            state,
+            &Lane::shared(group),
+            params,
+            scope,
+            &HashSet::new(),
+            &[],
+        )
     }
 
     /// A live client key `id`, so its dedicated `key:<id>` pool exists.
@@ -10128,6 +10395,7 @@ mod tests {
             &state.select_params(),
             select::RequestScope::NonFable,
             &swept,
+            &[],
         )
         .expect("pass 2 serves");
         assert_eq!(lease.account_id(), &AccountId("b".into()));

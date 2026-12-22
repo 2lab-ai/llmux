@@ -6,6 +6,7 @@
 //! `AccountLease::drop` release synchronously. Decisions are NOT made here:
 //! `select::pick` is a pure function over a `PoolSnapshot`.
 
+pub mod affinity;
 pub mod headers;
 pub mod idle_probe;
 pub mod select;
@@ -1679,15 +1680,46 @@ impl AccountPool {
         if unusable {
             return Err(no_account(&state));
         }
-        // Re-borrow mutably now that the immutable checks are done.
-        let Some(acct) = state.account_mut(&current) else {
-            return Err(NoAccountAvailable {
+        // Mutable now that the immutable checks are done.
+        self.lease_account(&mut state, lane, &current)
+            .ok_or(NoAccountAvailable {
                 kind: select::ExhaustionKind::WindowBlocked,
                 eligible: 0,
-            });
-        };
+            })
+    }
+
+    /// Lease, in `lane`, one of the accounts that hold a request's reasoning
+    /// (`accounts`, best first), when [`select::kept_account`] says it can
+    /// stay there. The lane's sticky current is neither read nor moved: one
+    /// conversation keeping its account never drags the rest of the traffic
+    /// along. Decision and lease happen under one write lock.
+    pub fn lease_kept(
+        &self,
+        lane: &Lane,
+        accounts: &[AccountId],
+        params: &select::SelectParams,
+        scope: select::RequestScope,
+    ) -> Option<AccountLease> {
+        if accounts.is_empty() {
+            return None;
+        }
+        let now = SystemTime::now();
+        let mut state = self.write();
+        let account = select::kept_account(&state.snapshot(), params, lane, accounts, now, scope)?;
+        self.lease_account(&mut state, lane, account)
+    }
+
+    /// Lease `account` from `lane`: the caller has already decided, under this
+    /// same write lock, that it may serve. `None` when it is not in the pool.
+    fn lease_account(
+        &self,
+        state: &mut PoolState,
+        lane: &Lane,
+        account: &AccountId,
+    ) -> Option<AccountLease> {
+        let acct = state.account_mut(account)?;
         acct.in_flight = acct.in_flight.saturating_add(1);
-        let lease = AccountLease {
+        Some(AccountLease {
             pool: Arc::clone(&self.inner),
             id: acct.id.clone(),
             credential: acct.credential.clone(),
@@ -1700,8 +1732,7 @@ impl AccountPool {
             // both under the same lock.
             lane: lane.clone(),
             account_pool: acct.pool.clone(),
-        };
-        Ok(lease)
+        })
     }
 
     /// Run the pure selector over a fresh snapshot and commit the resulting

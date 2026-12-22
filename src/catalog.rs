@@ -811,11 +811,42 @@ const THINKING_ALWAYS_ON: &[&str] = &["claude-sonnet-5-6", "claude-opus-5-6"];
 /// `[1m]`; the id itself or a dated `-YYYYMMDD` snapshot spelling matches,
 /// a look-alike (`claude-sonnet-5-60`, `claude-sonnet-5-6x`) does not.
 pub(crate) fn claude_thinking_always_on(model: &str) -> bool {
-    let model = resolve_claude_alias(model).unwrap_or(model);
-    let needle = claude_needle(model);
-    THINKING_ALWAYS_ON
+    names_one_of(model, THINKING_ALWAYS_ON)
+}
+
+/// Claude models whose requests go back to the account that produced their
+/// thinking blocks (issue #392), each with the models of this list whose
+/// blocks it can read. On any other account the API drops those blocks with
+/// no error and the model answers without its earlier reasoning; a block of a
+/// model it cannot read is dropped on every account
+/// (https://platform.claude.com/docs/en/build-with-claude/preserved-thinking,
+/// "Accounts and cloud platforms" and the model table, read 2026-12-22). That
+/// page also ties Fable 5.2, Mythos 5.2, Sonnet 5.5 and Haiku 5.5 blocks to
+/// an account. They are NOT listed here: keeping a conversation on its
+/// account gives up the scheduler's freedom to spend quota that is about to
+/// reset, and that trade was decided for the 5.6 models only.
+const REASONING_KEPT_ON_ACCOUNT: &[(&str, &[&str])] = &[
+    ("claude-opus-5-6", &["claude-opus-5-6", "claude-sonnet-5-6"]),
+    ("claude-sonnet-5-6", &["claude-sonnet-5-6"]),
+];
+
+/// The [`REASONING_KEPT_ON_ACCOUNT`] row `model` names, if any: its id and
+/// the models whose blocks it can read. Aliases, `[1m]` and dated spellings
+/// match as in [`claude_thinking_always_on`].
+pub(crate) fn claude_reasoning_kept_on_account(
+    model: &str,
+) -> Option<(&'static str, &'static [&'static str])> {
+    REASONING_KEPT_ON_ACCOUNT
         .iter()
-        .any(|id| is_id_or_dated(&needle, id))
+        .find(|(id, _)| names_one_of(model, &[id]))
+        .copied()
+}
+
+/// Whether `model`, with a curated alias resolved first, names one of `ids`:
+/// the id itself or a dated snapshot of it, with or without `[1m]`.
+fn names_one_of(model: &str, ids: &[&str]) -> bool {
+    let needle = claude_needle(resolve_claude_alias(model).unwrap_or(model));
+    ids.iter().any(|id| is_id_or_dated(&needle, id))
 }
 
 /// The lookup form of a client model string: trimmed, ASCII-lowercased, one
@@ -1962,6 +1993,46 @@ mod tests {
         ] {
             assert!(!claude_thinking_always_on(model), "{model:?}");
         }
+    }
+
+    /// Issue #392: only the 5.6 models keep a conversation on its account, in
+    /// every spelling a client sends; the other account-bound models are
+    /// scheduled as before.
+    #[test]
+    fn only_the_5_6_models_keep_a_conversation_on_its_account() {
+        for model in [
+            "opus",
+            "opus[1m]",
+            "sonnet",
+            "claude-opus-5-6[1m]",
+            "claude-sonnet-5-6",
+            "claude-opus-5-6-20261221",
+        ] {
+            assert!(
+                claude_reasoning_kept_on_account(model).is_some(),
+                "{model:?}"
+            );
+        }
+        for model in [
+            "fable",
+            "haiku",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-opus-5-60",
+            "gpt-6.3-astra",
+            "",
+        ] {
+            assert!(
+                claude_reasoning_kept_on_account(model).is_none(),
+                "{model:?}"
+            );
+        }
+        let reads = |model| claude_reasoning_kept_on_account(model).map(|(_, reads)| reads);
+        assert_eq!(
+            reads("opus"),
+            Some(&["claude-opus-5-6", "claude-sonnet-5-6"][..])
+        );
+        assert_eq!(reads("sonnet"), Some(&["claude-sonnet-5-6"][..]));
     }
 
     /// The client may hang the `[1m]` context suffix on an ALIAS, not just on

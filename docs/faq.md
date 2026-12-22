@@ -22,7 +22,7 @@ See [multi-model-agents.md](multi-model-agents.md).
 
 ## Does llmux switch me to GPT when my Claude quota runs out?
 
-No. The scheduler chooses among accounts in the same provider group: for a Claude model, that means your Claude accounts. Within that group it prefers quota that would otherwise expire unused, and it stays sticky to an account for prompt-cache locality.
+No. The scheduler chooses among accounts in the same provider group: for a Claude model, that means your Claude accounts. Within that group it prefers quota that would otherwise expire unused, and it stays sticky to an account for prompt-cache locality. A Claude 5.6 conversation goes back to the account that produced its earlier reasoning while that account can serve, because only that account can read it; a manual switch and a key's own pool come first ([details](schedulers.md#conversations-kept-on-their-account)).
 
 Moving to another provider is always your explicit choice, through `/model` or an agent's `model:` line. See [schedulers.md](schedulers.md).
 
