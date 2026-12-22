@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {PassThrough} from 'node:stream';
-import {buildRequest,run,errorStatus} from './claude-agent.mjs';
+import {readFileSync} from 'node:fs';
+import {buildRequest,run,errorStatus,SDK_VERSION} from './claude-agent.mjs';
 
 const credential={type:'oauth',token:'fixture-token'};
 const basic={model:'claude-sonnet-4-6',max_tokens:256,system:'system instruction',messages:[{role:'user',content:'hello'}]};
@@ -21,6 +22,43 @@ test('settings, credentials, process env and disabled builtins are isolated',()=
  assert.equal(options.env.CLAUDE_CODE_OAUTH_TOKEN,'fixture-token');assert.equal(options.env.HOME,'/private/tmp/isolated');
  for(const key of ['ANTHROPIC_AUTH_TOKEN','ANTHROPIC_API_KEY','CLAUDECODE','NODE_OPTIONS','HTTP_PROXY','OPENAI_API_KEY'])assert.equal(options.env[key],undefined);
  assert.equal(options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS,'256');assert.deepEqual(options.thinking,{type:'disabled'});
+});
+// The manifest llmux's installer checks too (src/provider/claude_sdk.rs); the
+// SDK's exports map does not export it, so it is read from disk.
+test('the pinned SDK version is the installed one',()=>{
+ const manifest=new URL('./node_modules/@anthropic-ai/claude-agent-sdk/package.json',import.meta.url);
+ assert.equal(JSON.parse(readFileSync(manifest,'utf8')).version,SDK_VERSION);
+});
+// SDK 0.3.345 deprecates an unset settingsDelivery for an app that spawns its
+// own Claude Code with inline settings (one DeprecationWarning per process).
+// 'argv' keeps the settings on the command line, where they were.
+test('inline settings are delivered on argv, explicitly',()=>{
+ assert.equal(buildRequest(basic,credential,'https://api.anthropic.com','/tmp/isolated').options.settingsDelivery,'argv');
+});
+// Claude Code 2.1.334: behind a gateway that rewrites API errors, an unknown
+// 400/422 is silently resent, then resent without earlier thinking. llmux owns
+// retries and error mapping, so the probe is off.
+test('Claude Code does not replay llmux-rewritten errors',()=>{
+ const {options}=buildRequest(basic,credential,'https://api.anthropic.com','/tmp/isolated',{PATH:'/bin',CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE:'0'});
+ assert.equal(options.env.CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE,'1');
+});
+// Sonnet 5.6 answers 400 to thinking disabled / between_tools. llmux marks a
+// model that cannot turn thinking off with `_llmux_thinking_always_on`
+// (src/catalog.rs claude_thinking_always_on, the one definition); for it every
+// thinking-off becomes adaptive thinking at low effort, the migration guide's
+// replacement. A caller's own effort is kept.
+test('a model that cannot turn thinking off gets adaptive thinking at low effort',()=>{
+ const sonnet={...basic,model:'claude-sonnet-5-6[1m]',_llmux_thinking_always_on:true};
+ const built=body=>{const {options}=buildRequest(body,credential,'https://api.anthropic.com','/tmp/isolated');return {thinking:options.thinking,effort:options.effort};};
+ assert.deepEqual(built(sonnet),{thinking:{type:'adaptive'},effort:'low'});
+ assert.deepEqual(built({...sonnet,thinking:{type:'disabled'}}),{thinking:{type:'adaptive'},effort:'low'});
+ assert.deepEqual(built({...sonnet,thinking:{type:'between_tools'}}),{thinking:{type:'adaptive'},effort:'low'});
+ assert.deepEqual(built({...sonnet,output_config:{effort:'high'}}),{thinking:{type:'adaptive'},effort:'high'});
+ assert.deepEqual(built({...sonnet,thinking:{type:'adaptive'},output_config:{effort:'low'}}),{thinking:{type:'adaptive'},effort:'low'});
+ // Without the hint the thinking-off default stands.
+ assert.deepEqual(built(basic),{thinking:{type:'disabled'},effort:undefined});
+ assert.deepEqual(built({...basic,_llmux_thinking_always_on:'yes'}),{thinking:{type:'disabled'},effort:undefined});
+ assert.deepEqual(built({...basic,output_config:{effort:'medium'}}),{thinking:{type:'adaptive'},effort:'medium'});
 });
 test('full structured transcript retains roles, images, tool IDs and JSON schema',async()=>{
  const image={type:'image',source:{type:'base64',media_type:'image/png',data:'fixture'}};

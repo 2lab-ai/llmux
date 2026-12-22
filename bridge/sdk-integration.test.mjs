@@ -52,6 +52,14 @@ test('actual SDK replays assistant/client result with exact IDs and ordered text
  const call=messages[1].content.find(b=>b.type==='tool_use');assert.equal(call.id,'call_native_sdk');assert.equal(call.name,'mcp__llmux__exec_command');assert.deepEqual(call.input,{cmd:'printf sdk_fixture'});
  const output=messages[2].content.find(b=>b.type==='tool_result');assert.equal(output.tool_use_id,call.id);assert.equal(output.content[0].text,'sdk_fixture');assert.deepEqual(output.content[1].source,image.source);
 });
+test('actual SDK keeps thinking on for a model that cannot turn it off',{timeout:40000},async()=>{
+ const result=await execute({...body,model:'claude-sonnet-5-6',tools:[],_llmux_thinking_always_on:true});
+ assert.equal(result.status,200);assert.equal(result.requests.length,1);
+ const wire=result.requests[0].body;
+ // Claude Code adds its own `display` to adaptive thinking; never disabled.
+ assert.equal(wire.model,'claude-sonnet-5-6');assert.equal(wire.thinking?.type,'adaptive');
+ assert.equal(wire.output_config?.effort,'low');
+});
 test('actual SDK 401 remains an authentication status before stream',{timeout:40000},async()=>{
  const result=await execute({...body,tools:[]},'401');assert.equal(result.status,401);assert.equal(result.requests.length,1);assert.ok(!result.output.includes('fixture-not-a-real-secret'));
 });

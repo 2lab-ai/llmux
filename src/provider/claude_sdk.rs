@@ -16,7 +16,7 @@ use crate::config::AccountCredential;
 const SCRIPT: &str = include_str!("../../bridge/claude-agent.mjs");
 const PACKAGE: &str = include_str!("../../bridge/package.json");
 const LOCK: &str = include_str!("../../bridge/package-lock.json");
-const SDK_VERSION: &str = "0.3.321";
+const SDK_VERSION: &str = "0.3.354";
 static INSTALL: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Kill the entire SDK process group when the HTTP body is abandoned, including
@@ -302,4 +302,29 @@ pub async fn send(
         response: reqwest::Response::from(response),
         account_rejected: account_rejected(&header, status),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The SDK pin lives in three places that must move together: the
+    /// installer's cache key and manifest check here, the bridge manifest and
+    /// lockfile it installs, and the bridge's own constant. Bumped together
+    /// on 2026-12-22 to 0.3.354 (Claude Code 2.1.354, the floor for Opus 5.6
+    /// and Sonnet 5.6).
+    #[test]
+    fn the_sdk_pins_agree() {
+        let manifest: serde_json::Value = serde_json::from_str(PACKAGE).expect("package.json");
+        assert_eq!(
+            manifest["dependencies"]["@anthropic-ai/claude-agent-sdk"],
+            SDK_VERSION
+        );
+        let lock: serde_json::Value = serde_json::from_str(LOCK).expect("package-lock.json");
+        assert_eq!(
+            lock["packages"]["node_modules/@anthropic-ai/claude-agent-sdk"]["version"],
+            SDK_VERSION
+        );
+        assert!(SCRIPT.contains(&format!("export const SDK_VERSION = '{SDK_VERSION}';")));
+    }
 }
