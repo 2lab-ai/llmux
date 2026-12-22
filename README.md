@@ -1,5 +1,7 @@
 # llmux
 
+English | [한국어](README.ko.md)
+
 **Several Claude subscriptions. How much is left, at a glance.**
 
 Then let Claude, GPT and Grok work in the same Claude Code session.
@@ -19,6 +21,14 @@ Then let Claude, GPT and Grok work in the same Claude Code session.
 <sub>macOS app with demo data, captured 2026-10-08 (PR #196).</sub>
 
 llmux Islands is a native desktop companion for macOS and Linux (KDE/Qt). It shows every connected account, how much of its 7-day window is left, and when it resets. Underneath is llmux: a local proxy on `localhost:3456` that holds your accounts and routes each request by model name. Claude Code, Codex CLI and Google's Antigravity CLI (`agy`) talk to llmux instead of the provider, so one session can reach Claude, Codex (GPT), Grok and OpenRouter accounts; a Codex or agy session can also reach Gemini accounts (Claude Code cannot select gemini models).
+
+## What llmux does and does not do
+
+- **Weekly quota left and reset time, per account.** [llmux Islands](docs/llmux-islands.md#what-it-shows) shows both for each Claude, Codex (ChatGPT), Grok and Gemini subscription you connect, on macOS and Linux. `llmux dashboard` shows the same in a terminal ([quota columns](docs/operational-reference.md#reading-account-quota-columns)).
+- **Another provider's model as reviewer inside Claude Code.** Claude writes the code, and a custom agent on a GPT or Grok model reviews it in the same session through your own ChatGPT or Grok account ([multi-model agents](docs/multi-model-agents.md)). Gemini models do not work from Claude Code.
+- **What your subscription usage would cost at API prices.** llmux prices each request that goes through it at the provider's published API rates, including long-context tiers, cache reads and cache writes ([price classes](docs/models.md#per-request-price-classes)). Press `U` in `llmux dashboard` to see it. It is an estimate, not your bill.
+- **Price and license.** llmux is free and open source under the [MIT license](LICENSE). You still pay for your own subscriptions.
+- **What it does not do.** By default llmux does not move you to another provider when a quota runs out ([schedulers](docs/schedulers.md#what-you-experience)). It is for one person using their own accounts, not for sharing accounts across a team ([compliance](#compliance--caveats)). It ships for macOS and Linux only; there is no Windows build ([requirements](docs/llmux-islands.md#requirements)).
 
 ## Start with Islands
 
@@ -220,7 +230,7 @@ Catalog on 2026-10-08 (`GET /models`): `claude-fable-5-1[1m]` (fable), `claude-o
 
 Inside a `llmux run` session `/model` lists the llmux [catalog](docs/models.md#claude-code-model-picker) — every codex/grok/openrouter id too, not just the built-in Claude rows. Gemini rows are left out: Google's Antigravity backend refused Claude Code requests (2026-10-15), so llmux does not forward them and answers a Claude Code request for a gemini model with a local 400. Use gemini from Codex (`llmux run --codex -- -m gemini`) or agy (`llmux run --agy -- --model gemini-4-neon-high`) ([details](docs/models.md#gemini)). The same launch exports `ANTHROPIC_DEFAULT_{OPUS,FABLE,SONNET,HAIKU}_MODEL` from the catalog's alias owners, so `/model opus` — which Claude Code resolves natively, before llmux ever sees it — lands on `claude-opus-5-6[1m]`, the catalog's own row (on Claude Code before 2.1.285 the bare id otherwise ran at a 200k window) ([alias exports](docs/models.md#alias-exports); a var you already export is left alone). `--no-model-picker` opts out of both.
 
-`haiku` now selects Haiku 5.5 (published 1M context). Since 2026-10-23 the explicit Haiku 4.5 IDs (`claude-haiku-4-5`, dated `claude-haiku-4-5-YYYYMMDD`) that Claude Code and the Agent SDK send for their built-in Haiku tier are served by Haiku 5.5 too, and the 4.5 row is retired. Only Claude Code / Agent SDK–shaped requests with default sampling (and Claude Code's quota probe) float: a bare or custom-system request naming a 4.5 ID, or one that sets `temperature` other than 1, `top_p` or `top_k`, keeps reaching Haiku 4.5, because Haiku 5.5 refuses those on the subscription endpoint ([alias stability](docs/models.md#alias-semantics)). Usage recorded before the change keeps its Haiku 4.5 identity and pricing; a floated request is recorded as `claude-haiku-5-5`. Cost displays use reference rates and do not account for Haiku 5.5’s higher >100K-prompt tier or 1h cache writes ([model and pricing notes](docs/models.md#model-sweep-2026-10-08)).
+`haiku` now selects Haiku 5.5 (published 1M context). Since 2026-10-23 the explicit Haiku 4.5 IDs (`claude-haiku-4-5`, dated `claude-haiku-4-5-YYYYMMDD`) that Claude Code and the Agent SDK send for their built-in Haiku tier are served by Haiku 5.5 too, and the 4.5 row is retired. Only Claude Code / Agent SDK–shaped requests with default sampling (and Claude Code's quota probe) float: a bare or custom-system request naming a 4.5 ID, or one that sets `temperature` other than 1, `top_p` or `top_k`, keeps reaching Haiku 4.5, because Haiku 5.5 refuses those on the subscription endpoint ([alias stability](docs/models.md#alias-semantics)). Usage recorded before the change keeps its Haiku 4.5 identity and pricing; a floated request is recorded as `claude-haiku-5-5`. Cost displays are API-equivalent estimates. They include Haiku 5.5’s higher >100K-prompt tier and 1h cache writes, except on requests recorded before llmux tracked them in November 2026 ([estimator scope](docs/models.md#current-claude-reference-prices)).
 
 Curated catalog (ids, aliases, efforts, context windows): `GET /models` and [docs/models.md](docs/models.md). Routing config: [docs/configuration.md](docs/configuration.md).
 
@@ -261,7 +271,7 @@ Details: [channels and updating](docs/operational-reference.md#channels-and-upda
 - [configuration](docs/configuration.md) — config keys, proxy/scheduler/routing, account types
 - [models](docs/models.md) — catalog, aliases, context windows, group routing
 - [provider compatibility](docs/provider-compatibility.md) — per-backend difference matrix: dropped/refused request fields, `max_tokens` on Codex/Grok/Gemini, diagnostic headers
-- [FAQ](docs/faq.md) — seeing what is left per account, subagents on GPT or Grok, what needs preview, context-window workarounds
+- [FAQ](docs/faq.md) — seeing what is left per account, API-price estimates, cost and limits, subagents on GPT or Grok, what needs preview, context-window workarounds
 - [system prompts (multi-model)](docs/system-prompts/README.md) — real captured wire system prompts
 
 ## Compliance & caveats
