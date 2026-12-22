@@ -3234,7 +3234,6 @@ pub(crate) enum ConfigAction {
     RoutingDefaultGroup,
     RoutingOnEmptyGroup,
     RawIoEnabled,
-    RawIoRetention,
     RawIoMaxBody,
     Upstream,
     CodexUpstream,
@@ -3267,7 +3266,6 @@ impl ConfigAction {
                 Some("claude | codex | grok | openrouter | gemini")
             }
             ConfigAction::RoutingOnEmptyGroup => Some("error | fallback"),
-            ConfigAction::RawIoRetention => Some("days 0-3650 (0 = keep forever)"),
             ConfigAction::RawIoMaxBody | ConfigAction::ProxyMaxBody => Some("bytes"),
             ConfigAction::Upstream | ConfigAction::CodexUpstream => Some("https://…"),
             ConfigAction::ProxyPort => Some("port 1-65535"),
@@ -3587,7 +3585,7 @@ fn config_rows(view: &DashboardView, chrome: &Chrome) -> Vec<CfgRow> {
             section: "raw-io",
             label: "retention",
             value: "never deletes".to_string(),
-            state: CfgState::Restart,
+            state: CfgState::ReadOnly,
             note: "past days archive after raw_io.hot_days (config file); restore with `llmux raw-io restore DAY`",
             action: None,
         },
@@ -21242,6 +21240,13 @@ mod tests {
             );
         }
         assert!(rows.iter().any(|r| r.note.contains("secret")));
+        let retention = rows
+            .iter()
+            .find(|r| r.section == "raw-io" && r.label == "retention")
+            .expect("raw-io retention policy");
+        assert_eq!(retention.value, "never deletes");
+        assert_eq!(retention.action, None);
+        assert_eq!(retention.state, CfgState::ReadOnly);
         let text = render(&view, &chrome, 200, 50);
         assert!(text.contains("live"), "live state label rendered");
         assert!(text.contains("restart"), "restart state label rendered");

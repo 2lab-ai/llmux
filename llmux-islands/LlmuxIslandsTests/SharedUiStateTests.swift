@@ -51,6 +51,78 @@ final class SharedUiStateTests: XCTestCase {
         XCTAssertEqual(state.settings.events.first?.id, "launch")
     }
 
+    func testDemoTileMasksOnlyTheLabelAndKeepsTheOriginalSelection() throws {
+        let state = try JSONDecoder().decode(SharedUiState.self, from: Data(Self.fixture.utf8))
+        let account = try XCTUnwrap(state.usage.accounts.first)
+        let connection = UUID()
+        let live = account.usageTile(connection: connection, demoIndex: nil)
+        let demo = account.usageTile(connection: connection, demoIndex: 2)
+        XCTAssertEqual(live.label, account.displayName)
+        XCTAssertNil(live.email, "The display label is already masked and has no @ sign")
+        XCTAssertEqual(demo.label, "demo-3@example.com")
+        XCTAssertEqual(demo.email, demo.label)
+        XCTAssertEqual(demo.id, account.id)
+        XCTAssertEqual(demo.selection, AccountSelection(
+            handle: account.id, label: demo.label, revision: account.revision, connection: connection
+        ))
+        XCTAssertEqual(demo.usage?.sevenDayPercent, 25)
+        XCTAssertEqual(demo.usage?.sevenDayReset, Date(timeIntervalSince1970: 3600))
+        XCTAssertNil(demo.usage?.fableWeeklyPercent)
+        XCTAssertNil(demo.errorMessage)
+    }
+
+    func testTileKeepsSeparateResetsAndOnlyWarnsForVisibleConstrainingFable() throws {
+        let json = #"""
+        {
+          "id": "opaque", "revision": "rev1", "display_name": "seat", "provider": "claude",
+          "current": true, "paused": true, "healthy": true, "status": "ready", "in_flight": 2,
+          "pool": "key:k-a", "pool_label": "a", "pool_until_ms": 7200500,
+          "token_expiry": {"state":"valid", "expires_at_ms":9000000, "countdown_text":"2h 30m"},
+          "warning_level": "normal", "gauges": [
+            {"kind":"seven_day", "available":true, "used_fraction":0, "remaining_fraction":1,
+             "resets_at":3600000, "constraining":false},
+            {"kind":"fable_weekly", "available":true, "used_fraction":0.5, "remaining_fraction":0.5,
+             "resets_at":7200500, "constraining":true}
+          ]
+        }
+        """#
+        let account = try JSONDecoder().decode(SharedAccountTile.self, from: Data(json.utf8))
+        let tile = account.usageTile(connection: UUID(), demoIndex: 0)
+        XCTAssertEqual(tile.selection.revision, "rev1")
+        XCTAssertTrue(tile.paused && tile.current)
+        XCTAssertEqual(tile.inFlight, 2)
+        XCTAssertEqual(tile.pool, "key:k-a")
+        XCTAssertEqual(tile.poolLabel, "a")
+        XCTAssertEqual(tile.poolUntil, Date(timeIntervalSince1970: 7200.5))
+        XCTAssertEqual(tile.tokenRefresh?.expiresAt, Date(timeIntervalSince1970: 9000))
+        let usage = try XCTUnwrap(tile.usage)
+        XCTAssertEqual(usage.sevenDayPercent, 0)
+        XCTAssertEqual(usage.sevenDayReset, Date(timeIntervalSince1970: 3600))
+        XCTAssertEqual(usage.fableWeeklyPercent, 50)
+        XCTAssertEqual(usage.fableWeeklyReset, Date(timeIntervalSince1970: 7200.5))
+        XCTAssertTrue(CompactUsageGauges.warning(usage, showFable: true))
+        XCTAssertFalse(CompactUsageGauges.warning(usage, showFable: false))
+    }
+
+    func testUnavailableTileSuppressesStaleQuotasAndRetainsTheDaemonDiagnostic() throws {
+        let offline = Self.fixture
+            .replacingOccurrences(of: #""healthy": true"#, with: #""healthy": false"#)
+            .replacingOccurrences(of: #""status": "ready""#, with: #""status": "auth_failed""#)
+        let reasons: [(String, String?)] = [
+            ("null", "auth_failed"), (#"" Login required ""#, "Login required"), (#"" ""#, nil)
+        ]
+        for (reason, expected) in reasons {
+            let json = offline.replacingOccurrences(of: #""blocked_reason": null"#, with: "\"blocked_reason\": \(reason)")
+            let state = try JSONDecoder().decode(SharedUiState.self, from: Data(json.utf8))
+            let account = try XCTUnwrap(state.usage.accounts.first)
+            XCTAssertNotNil(account.gauge(.sevenDay))
+            let tile = account.usageTile(connection: UUID(), demoIndex: nil)
+            XCTAssertFalse(tile.healthy)
+            XCTAssertNil(tile.usage)
+            XCTAssertEqual(tile.errorMessage, expected)
+        }
+    }
+
     func testActivityReceiptWithoutTenantFieldsDecodesNil() throws {
         // Older core states never wrote tenant/client_name (activity
         // client-name) — absent keys decode nil, never a parse error.

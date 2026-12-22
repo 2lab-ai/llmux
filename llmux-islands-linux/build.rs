@@ -22,7 +22,6 @@ fn main() {
             .qml_file("qml/IslandInlineMessage.qml")
             .qml_file("qml/IslandItemDelegate.qml")
             .qml_file("qml/IslandProgressBar.qml")
-            .qml_file("qml/IslandSectionLabel.qml")
             .qml_file("qml/IslandSegmentedControl.qml")
             .qml_file("qml/IslandSeparator.qml")
             .qml_file("qml/IslandSwitch.qml")
