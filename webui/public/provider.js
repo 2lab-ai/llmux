@@ -14,9 +14,9 @@
     // llmux's codex family aliases: sol / terra / luna / astra (gpt-6-astra, gpt-6.1-sol, …)
     [/^gpt|^o\d|codex|openai|chatgpt|^(sol|terra|luna|astra)\b/, 'openai'],
     [/grok|x-?ai/, 'grok'],
-    // gemini rows and the fixed `argon` alias; the `neon` / `carbon` / `hydrogen` aliases (2026-11-21)
-    // are anchored like the codex ones, since the bare words also occur in other slugs
-    [/gemini|argon|^(neon|carbon|hydrogen)\b/, 'gemini'],
+    // gemini rows, and the bare `argon` / `neon` / `carbon` / `hydrogen` / `helium` aliases as whole names
+    // (the `[1m]` suffix is stripped above), like routing's exact rules: `helium-3` or `argonaut` is not Google's
+    [/gemini|^(argon|neon|carbon|hydrogen|helium)$/, 'gemini'],
   ];
   const NAMES = { claude: 'Anthropic', openai: 'OpenAI', grok: 'xAI', gemini: 'Google', model: '' };
 

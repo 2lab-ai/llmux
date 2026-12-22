@@ -362,17 +362,29 @@ mod tests {
         assert!(position("gpt-6.3-astra") < position("gpt-6.2-sol"));
         assert!(position("gpt-6.2-sol") < position("grok-4.7"));
         assert!(position("grok-4.7") < position("gemini-3.8-flash-high"));
-        // The 2026-11-21 catalog fits: 29 ids agy does not know plus the 17
-        // Gemini level ids it does, so no model is left out.
+        // The 2026-12-22 sweep adds 6 ids agy 1.5.13 does not know
+        // (claude-opus-5-6, claude-sonnet-5-6 — each `[1m]` pair is one
+        // entry — and the four gemini-helium level ids, which are not in the
+        // measured AGY_KNOWN_IDS): 34 unknown candidates for 32 slots. The cap
+        // keeps the start model and every alias owner, then lets the groups
+        // take turns over the rest, so the two tail entries of the longest
+        // tails drop: gpt-5.6-luna (codex) and gemini-helium-low (gemini).
+        // 2026-12-13: 45 entries, 28 unknown, none left out.
         let mut bases: Vec<&str> = rows.iter().map(|row| base_id(&row.id)).collect::<Vec<_>>();
         bases.dedup();
-        for base in &bases {
-            assert!(ids.iter().any(|id| id == base), "{base} listed: {ids:?}");
+        assert_eq!(bases.len(), 51, "candidates: {bases:?}");
+        let missing: Vec<&str> = bases
+            .iter()
+            .copied()
+            .filter(|base| !ids.iter().any(|id| id == base))
+            .collect();
+        assert_eq!(missing, vec!["gpt-5.6-luna", "gemini-helium-low"]);
+        assert_eq!(ids.len(), 49);
+        assert_eq!(unknown, MAX_MODELS);
+        // Every alias owner survives the cap: the new rows' aliases included.
+        for owner in ["claude-opus-5-6", "claude-sonnet-5-6", "gemini-helium-high"] {
+            assert!(ids.iter().any(|id| id == owner), "{owner}: {ids:?}");
         }
-        // The 2026-12-13 sweep: +1 (gpt-6.3-astra) and -2 (the retired
-        // or-dots-3-note / or-north-mini-code) → 45 entries, 28 unknown.
-        assert_eq!(ids.len(), 45);
-        assert_eq!(unknown, 28);
         // Every group is represented.
         for group in ["claude", "codex", "grok", "openrouter", "gemini"] {
             assert!(
@@ -485,7 +497,8 @@ mod tests {
     #[test]
     fn a_default_alias_resolves_to_its_row() {
         let rows = live_catalog();
-        assert_eq!(ids(&models(&rows, "opus"))[0], "claude-opus-5-5");
+        assert_eq!(ids(&models(&rows, "opus"))[0], "claude-opus-5-6");
+        assert_eq!(ids(&models(&rows, "helium"))[0], "gemini-helium-high");
         assert_eq!(ids(&models(&rows, "argon"))[0], "gemini-4-argon-high");
         assert_eq!(
             ids(&models(&rows, "gemini-4-neon-xhigh"))[0],
@@ -538,6 +551,10 @@ mod tests {
         assert!(!agy_knows("gemini-4-argon-xhigh"), "never measured");
         assert!(!agy_knows("gemini-4-neon"), "a bare family is no level id");
         assert!(!agy_knows("claude-opus-5-5"), "measured as a custom id");
+        assert!(
+            !agy_knows("gemini-helium-high"),
+            "not measured on agy 1.5.13"
+        );
         let menu: &'static [&'static str] = &[];
         let row = |group: &'static str, id: String| ModelEntry {
             id: id.clone().into(),

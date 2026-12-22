@@ -149,7 +149,7 @@ mod tests {
                 "export AGY_LLM_GATEWAY_URL=http://127.0.0.1:3456\n\
                  export AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai\n\
                  export AGY_LLM_GATEWAY_API_KEY=lmk-test\n\
-                 export AGY_LLM_GATEWAY_TIER_PRO=claude-opus-5-5\n"
+                 export AGY_LLM_GATEWAY_TIER_PRO=claude-opus-5-6\n"
             ),
             "{output}"
         );
@@ -157,7 +157,7 @@ mod tests {
             output.contains("\nunset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GEMINI_BASE_URL CLOUD_CODE_URL AGY_ADC_AUTH AGY_LLM_GATEWAY_MODELS"),
             "{output}"
         );
-        assert!(output.contains("agy --model claude-opus-5-5"), "{output}");
+        assert!(output.contains("agy --model claude-opus-5-6"), "{output}");
         assert!(!output.contains("ANTHROPIC_") && !output.contains("OPENAI_"));
         let remote = Endpoint {
             base_url: "http://gateway.example:3456".into(),

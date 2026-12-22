@@ -22,7 +22,20 @@
 //! `neon` / `carbon` / `hydrogen` aliases added, and Argon given an effort
 //! menu, on 2026-11-21; the `gpt-6.3-astra` pair added and `astra` rolled
 //! onto it, the four bare Opus / Sonnet rows raised to 1M and two dead
-//! OpenRouter rows retired on 2026-12-13):
+//! OpenRouter rows retired on 2026-12-13; the `claude-opus-5-6` /
+//! `claude-sonnet-5-6` pairs added with `opus` / `sonnet` rolled onto them,
+//! and the Gemini Helium level rows with their `helium` alias, on
+//! 2026-12-22):
+//! - Opus 5.6 / Sonnet 5.6: platform.claude.com/docs/en/models/overview,
+//!   /models/opus-5-6/overview and /models/sonnet-5-6/overview, read
+//!   2026-12-22: `claude-opus-5-6` and `claude-sonnet-5-6` released
+//!   2026-12-21, 1,000,000 context, 128k output, efforts low..max. Claude
+//!   Code model-config (same day): "v2.1.354: `opus` resolves to Opus 5.6 and
+//!   `sonnet` to Sonnet 5.6", and "Use Claude Code v2.1.354 or later with
+//!   Opus 5.6 and Sonnet 5.6" (the Agent SDK bridge pins 0.3.354 = Claude
+//!   Code 2.1.354 for it). The 5.5 shape: a `[1M]` row owning the family
+//!   alias and a bare row, both 1M (the suffix "has no effect" on Opus 4.7+ /
+//!   Sonnet 5+).
 //! - Fable 5.2: platform.claude.com/docs/en/models/fable-5-2/overview and
 //!   the pricing page, read 2026-11-10: `claude-fable-5-2` released
 //!   2026-11-09, 1,000,000 context (the default and the maximum; no 200K
@@ -202,7 +215,8 @@ const CODEX_EFFORTS_LUNA: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// Adding a model = one row here; the alias follows automatically.
 /// Tuple = (id, aliases, display name, max_context).
 ///
-/// Every row advertises 1,000,000. The bare Opus 5.5 / Opus 5 / Sonnet 5.5 /
+/// Every row advertises 1,000,000 (the bare Opus 5.6 / Sonnet 5.6 rows from
+/// their start, 2026-12-22). The bare Opus 5.5 / Opus 5 / Sonnet 5.5 /
 /// Sonnet 5 rows carried 200,000 until 2026-12-13 — the window Claude Code
 /// 2.1.283 used for them behind a custom `ANTHROPIC_BASE_URL` (measured
 /// 2026-09-28). Anthropic publishes 1M for all four
@@ -232,9 +246,19 @@ pub(crate) const CLAUDE_MODELS: &[(&str, &[&str], &str, u64)] = &[
         1_000_000,
     ),
     ("claude-fable-5[1m]", &[], "Claude Fable 5", 1_000_000),
+    // Opus 5.6 (released 2026-12-21): owns the floating `opus` alias since
+    // 2026-12-22, when Claude Code 2.1.354 moved its own `opus` to it.
+    (
+        "claude-opus-5-6[1m]",
+        &["opus", "opus-5-6"],
+        "Claude Opus 5.6 [1M]",
+        1_000_000,
+    ),
+    ("claude-opus-5-6", &[], "Claude Opus 5.6", 1_000_000),
+    // `opus` moved to Opus 5.6 on 2026-12-22; the version alias stays.
     (
         "claude-opus-5-5[1m]",
-        &["opus", "opus-5-5"],
+        &["opus-5-5"],
         "Claude Opus 5.5 [1M]",
         1_000_000,
     ),
@@ -248,9 +272,19 @@ pub(crate) const CLAUDE_MODELS: &[(&str, &[&str], &str, u64)] = &[
     ("claude-opus-5", &[], "Claude Opus 5", 1_000_000),
     ("claude-opus-4-8[1m]", &[], "Claude Opus 4.8", 1_000_000),
     ("claude-opus-4-6[1m]", &[], "Claude Opus 4.6", 1_000_000),
+    // Sonnet 5.6 (released 2026-12-21): owns `sonnet` since 2026-12-22. Like
+    // Opus 5.6 it cannot turn thinking off ([`claude_thinking_always_on`]).
+    (
+        "claude-sonnet-5-6[1m]",
+        &["sonnet", "sonnet-5-6"],
+        "Claude Sonnet 5.6 [1M]",
+        1_000_000,
+    ),
+    ("claude-sonnet-5-6", &[], "Claude Sonnet 5.6", 1_000_000),
+    // `sonnet` moved to Sonnet 5.6 on 2026-12-22; the version alias stays.
     (
         "claude-sonnet-5-5[1m]",
-        &["sonnet", "sonnet-5-5"],
+        &["sonnet-5-5"],
         "Claude Sonnet 5.5 [1M]",
         1_000_000,
     ),
@@ -414,6 +448,13 @@ const GEMINI_CONTEXT: u64 = 1_048_576;
 /// The rows carry the window the serving backend publishes.
 const GEMINI_4_NEON_CONTEXT: u64 = 524_288;
 
+/// Context window of every `gemini-helium-<level>` row, the Neon precedent:
+/// the Antigravity models page (https://antigravity.google/docs/models, read
+/// 2026-12-22) gives Gemini Helium "Up to 512K tokens", while the API model
+/// page (https://aistudio.google.com/docs/models/gemini-helium) gives
+/// 1,048,576 unified.
+const GEMINI_HELIUM_CONTEXT: u64 = 524_288;
+
 /// The curated gemini catalog (docs/gemini/spec.md §R7). Tuple = (id,
 /// aliases, display name, context window). Every row is group `gemini`.
 ///
@@ -426,14 +467,15 @@ const GEMINI_4_NEON_CONTEXT: u64 = 524_288;
 /// family id (`gemini-4-neon`, `gemini-3.8-flash`) is not a row; the provider
 /// still accepts it and picks the level from the client effort.
 ///
-/// `gemini` and the four Gemini 4 aliases are fixed ids, never moved by an
+/// `gemini` and the five Gemini 4 aliases are fixed ids, never moved by an
 /// effort: `gemini` → the high-thinking Flash `[1m]` twin (operator rule
 /// 2026-09-10, the astra arrangement — the backend's real window IS ~1M);
-/// `neon` / `hydrogen` / `argon` / `carbon` → their model's `-high` row.
+/// `neon` / `helium` / `hydrogen` / `argon` / `carbon` → their model's
+/// `-high` row (`helium` since 2026-12-22).
 /// `gemini-3.8-flash` is also listed as an alias of the Flash twin, but it is
 /// the bare Flash family first, so a request naming it takes the client
 /// effort (`gemini-3.8-flash` + `low` → `gemini-3.8-flash-low`).
-/// Gemini 4 has no `[1m]` twins (Antigravity has none, Claude Code cannot
+/// Gemini 4 (Helium included) has no `[1m]` twins (Antigravity has none, Claude Code cannot
 /// select gemini, and Codex and agy read `max_context`). The provider strips
 /// one trailing `[1m]` before the request leaves llmux, so a Flash twin and
 /// its base row reach Cloud Code as the same upstream id.
@@ -501,6 +543,37 @@ pub(crate) const GEMINI_MODELS: &[(&str, &[&str], &str, u64)] = &[
         &[],
         "Gemini 4 Neon (Low)",
         GEMINI_4_NEON_CONTEXT,
+    ),
+    // Gemini Helium (GA 2026-12-18, "Google's successor to Gemini
+    // Hydrogen"; API id `gemini-helium`, no "4" in it, but filed under
+    // Gemini 4 on the models and deprecations pages). Antigravity serves it
+    // on every plan as `gemini-helium-{xhigh,high,medium,low}` (no
+    // `minimal`), labels "Gemini Helium (XHigh)" … "(Low)", default High —
+    // the `agy models` sample and https://antigravity.google/docs/models,
+    // read 2026-12-22. A new family, so its own alias, `helium`.
+    (
+        "gemini-helium-high",
+        &["helium"],
+        "Gemini Helium (High)",
+        GEMINI_HELIUM_CONTEXT,
+    ),
+    (
+        "gemini-helium-xhigh",
+        &[],
+        "Gemini Helium (XHigh)",
+        GEMINI_HELIUM_CONTEXT,
+    ),
+    (
+        "gemini-helium-medium",
+        &[],
+        "Gemini Helium (Medium)",
+        GEMINI_HELIUM_CONTEXT,
+    ),
+    (
+        "gemini-helium-low",
+        &[],
+        "Gemini Helium (Low)",
+        GEMINI_HELIUM_CONTEXT,
     ),
     (
         "gemini-4-hydrogen-high",
@@ -708,8 +781,41 @@ pub(crate) fn resolve_superseded_claude_id(model: &str) -> Option<&'static str> 
     let needle = claude_needle(model);
     SUPERSEDED_CLAUDE_IDS
         .iter()
-        .find(|(id, _)| is_superseded_spelling(&needle, id))
+        .find(|(id, _)| is_id_or_dated(&needle, id))
         .and_then(|&(_, alias)| alias_owner(alias))
+}
+
+/// Claude models that cannot turn thinking off. Sonnet 5.6 answers 400
+/// ("Thinking can't be disabled") to `thinking: {type: "disabled"}` and to
+/// `{type: "between_tools"}`, and Anthropic's migration guide replaces
+/// thinking off with adaptive thinking at `low` effort
+/// (https://platform.claude.com/docs/en/models/sonnet-5-6/whats-new-sonnet-5-6,
+/// read 2026-12-22). Opus 5.6 too, by measurement: raw `/v1/messages`
+/// through the daemon on the owner's Mac, 2026-12-22, got 400 for
+/// `between_tools` on Opus 5.6 and Sonnet 5.6 ("thinking.type.between_tools
+/// is not supported for this model") and 200 on Sonnet 5.5
+/// (https://github.com/2lab-ai/llmux/pull/393#issuecomment-7939028944).
+/// The same probes got 400 for `disabled` on every current id tried, Opus
+/// 5.5 and Fable 5.2 included; those are not listed here (a separate change).
+const THINKING_ALWAYS_ON: &[&str] = &["claude-sonnet-5-6", "claude-opus-5-6"];
+
+/// Whether `model` names a Claude model that cannot turn thinking off
+/// ([`THINKING_ALWAYS_ON`]) — the one definition behind both Claude paths:
+/// `provider::anthropic::keep_thinking_on` turns an explicit thinking off
+/// into adaptive thinking on the native Messages path and in
+/// `proxy::forward`'s Agent SDK shaping, which also maps a client's `none`
+/// effort to adaptive at `low` and hands the bridge
+/// (`bridge/claude-agent.mjs`) the `_llmux_thinking_always_on` hint so its
+/// own thinking-off default does the same. A curated alias is resolved first
+/// (`sonnet` / `opus` → the 5.6 models since 2026-12-22), then the needle is trimmed, lowercased and stripped of one
+/// `[1m]`; the id itself or a dated `-YYYYMMDD` snapshot spelling matches,
+/// a look-alike (`claude-sonnet-5-60`, `claude-sonnet-5-6x`) does not.
+pub(crate) fn claude_thinking_always_on(model: &str) -> bool {
+    let model = resolve_claude_alias(model).unwrap_or(model);
+    let needle = claude_needle(model);
+    THINKING_ALWAYS_ON
+        .iter()
+        .any(|id| is_id_or_dated(&needle, id))
 }
 
 /// The lookup form of a client model string: trimmed, ASCII-lowercased, one
@@ -734,7 +840,7 @@ fn alias_owner(alias: &str) -> Option<&'static str> {
 /// as `claude-haiku-4-5-20251001`): the `-` plus exactly 8 ASCII digits is the
 /// version boundary, so `claude-haiku-4-50` / `claude-haiku-4-5-` /
 /// `claude-haiku-4-5-foo` / a 7- or 9-digit tail stay unmatched.
-fn is_superseded_spelling(needle: &str, id: &str) -> bool {
+fn is_id_or_dated(needle: &str, id: &str) -> bool {
     match needle.strip_prefix(id) {
         Some("") => true,
         Some(rest) => rest
@@ -1131,10 +1237,10 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
     }
 
     // ---- gemini (live fetchAvailableModels 2026-10-15; Gemini 4 rows
-    //      2026-11-21) ----
+    //      2026-11-21; Gemini Helium rows 2026-12-22) ----
     // Static aliases, no pin: the bare `gemini` / `argon` / `neon` / `carbon`
-    // / `hydrogen` aliases are fixed catalog facts (spec §R7), not a live
-    // config pin like `grok` / `or`.
+    // / `hydrogen` / `helium` aliases are fixed catalog facts (spec §R7), not
+    // a live config pin like `grok` / `or`.
     for &(id, aliases, name, ctx) in GEMINI_MODELS {
         entries.push(ModelEntry {
             id: Cow::Borrowed(id),
@@ -1202,8 +1308,8 @@ mod tests {
     }
 
     #[test]
-    fn catalog_matches_user_contract_64_entries() {
-        // The pinned (curated) case: exactly 64 rows, claude ids in order.
+    fn catalog_matches_user_contract_72_entries() {
+        // The pinned (curated) case: exactly 72 rows, claude ids in order.
         // 14 before the codex `[1m]` pair landed (2026-08-21); 16 before the
         // 10 curated openrouter free rows landed (2026-08-21); 26 before the
         // fable-5.1 row landed (2026-09-02); 27 before the gpt-6-astra pair
@@ -1222,9 +1328,11 @@ mod tests {
         // after the eight Gemini 4 rows became fourteen level-id rows the same
         // day (owner instruction: the effort choice is the model id); still 64
         // after the gpt-6.3-astra pair landed (+2) and `or-dots-3-note` /
-        // `or-north-mini-code` were retired (-2) on 2026-12-13.
+        // `or-north-mini-code` were retired (-2) on 2026-12-13; 72 after the
+        // claude-opus-5-6 / claude-sonnet-5-6 pairs (+4) and the four
+        // gemini-helium level rows (+4) landed on 2026-12-22.
         let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
-        assert_eq!(entries.len(), 64);
+        assert_eq!(entries.len(), 72);
         let claude_ids: Vec<&str> = entries
             .iter()
             .filter(|e| e.group == "claude")
@@ -1236,12 +1344,16 @@ mod tests {
                 "claude-fable-5-2[1m]",
                 "claude-fable-5-1[1m]",
                 "claude-fable-5[1m]",
+                "claude-opus-5-6[1m]",
+                "claude-opus-5-6",
                 "claude-opus-5-5[1m]",
                 "claude-opus-5-5",
                 "claude-opus-5[1m]",
                 "claude-opus-5",
                 "claude-opus-4-8[1m]",
                 "claude-opus-4-6[1m]",
+                "claude-sonnet-5-6[1m]",
+                "claude-sonnet-5-6",
                 "claude-sonnet-5-5[1m]",
                 "claude-sonnet-5-5",
                 "claude-sonnet-5[1m]",
@@ -1321,6 +1433,13 @@ mod tests {
                 ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)", K512, NONE),
                 ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)", K512, NONE),
                 ("gemini-4-neon-low", "Gemini 4 Neon (Low)", K512, NONE),
+                // Gemini Helium (GA 2026-12-18): Antigravity "Up to 512K"
+                // (the API gives 1,048,576), the Neon precedent; agy's labels,
+                // which carry no "4".
+                ("gemini-helium-high", "Gemini Helium (High)", K512, NONE),
+                ("gemini-helium-xhigh", "Gemini Helium (XHigh)", K512, NONE),
+                ("gemini-helium-medium", "Gemini Helium (Medium)", K512, NONE),
+                ("gemini-helium-low", "Gemini Helium (Low)", K512, NONE),
                 (
                     "gemini-4-hydrogen-high",
                     "Gemini 4 Hydrogen (High)",
@@ -1369,6 +1488,7 @@ mod tests {
         for family in [
             "gemini-3.8-flash",
             "gemini-4-neon",
+            "gemini-helium",
             "gemini-4-hydrogen",
             "gemini-4-argon",
             "gemini-4-carbon",
@@ -1389,10 +1509,10 @@ mod tests {
             assert!(!is_gemini_row(family), "{family}: the bare id is no row");
             assert!(!is_gemini_row(&format!("{family}[1m]")));
         }
-        // Gemini 4 has no `[1m]` twins.
-        assert!(!entries
-            .iter()
-            .any(|e| e.id.starts_with("gemini-4-") && e.id.ends_with("[1m]")));
+        // Gemini 4 (Helium included) has no `[1m]` twins.
+        assert!(!entries.iter().any(|e| (e.id.starts_with("gemini-4-")
+            || e.id.starts_with("gemini-helium"))
+            && e.id.ends_with("[1m]")));
     }
 
     /// A bare family id persisted as a default before the reshape (2026-11-21
@@ -1402,6 +1522,7 @@ mod tests {
     fn g16_bare_family_defaults_name_their_high_row() {
         for (family, row) in [
             ("gemini-4-neon", "gemini-4-neon-high"),
+            ("gemini-helium", "gemini-helium-high"),
             ("gemini-4-hydrogen", "gemini-4-hydrogen-high"),
             ("gemini-4-argon", "gemini-4-argon-high"),
             ("gemini-4-carbon", "gemini-4-carbon-high"),
@@ -1441,6 +1562,9 @@ mod tests {
             ("carbon", "gemini-4-carbon-high"),
             ("hydrogen", "gemini-4-hydrogen-high"),
             ("neon", "gemini-4-neon-high"),
+            // Gemini Helium (2026-12-22): a new family name, not a level of
+            // Hydrogen, so its own alias on its own `-high` row.
+            ("helium", "gemini-helium-high"),
         ] {
             let owners: Vec<&str> = entries
                 .iter()
@@ -1454,11 +1578,14 @@ mod tests {
             );
             assert_eq!(gemini_alias_owner(alias), Some(owner), "{alias}");
         }
-        assert_eq!(gemini_alias_owner("helium"), None, "no id, no alias");
+        for no_id in ["krypton", "oxygen", "gemini-helium"] {
+            assert_eq!(gemini_alias_owner(no_id), None, "{no_id}: no alias");
+        }
         // Every other gemini row carries no alias.
         let owners = [
             "gemini-3.8-flash-high[1m]",
             "gemini-4-neon-high",
+            "gemini-helium-high",
             "gemini-4-carbon-high",
             "gemini-4-hydrogen-high",
             "gemini-4-argon-high",
@@ -1500,6 +1627,11 @@ mod tests {
         assert_eq!(
             json,
             r#"{"id":"gemini-4-neon-xhigh","aliases":[],"name":"Gemini 4 Neon (XHigh)","efforts":[],"max_context":524288,"group":"gemini","input_modalities":["text","image"]}"#
+        );
+        let json = serde_json::to_string(find(&entries, "gemini-helium-high")).unwrap();
+        assert_eq!(
+            json,
+            r#"{"id":"gemini-helium-high","aliases":["helium"],"name":"Gemini Helium (High)","efforts":[],"max_context":524288,"group":"gemini","input_modalities":["text","image"]}"#
         );
         let json = serde_json::to_string(find(&entries, "gemini-3.8-flash-low")).unwrap();
         assert_eq!(
@@ -1545,9 +1677,17 @@ mod tests {
         // 5 is legacy upstream) — same regression this guards for opus-4-8: a
         // stale alias would keep bare `fable` resolving to the old model.
         assert!(find(&entries, "claude-fable-5[1m]").aliases.is_empty());
+        // `opus` MOVED off opus-5-5 onto opus-5-6 (2026-12-22, released
+        // 2026-12-21; Claude Code 2.1.354 resolves its own `opus` to
+        // claude-opus-5-6). The version alias `opus-5-5` stays on 5.5.
+        assert_eq!(
+            find(&entries, "claude-opus-5-6[1m]").aliases,
+            vec!["opus", "opus-5-6"]
+        );
+        assert!(find(&entries, "claude-opus-5-6").aliases.is_empty());
         assert_eq!(
             find(&entries, "claude-opus-5-5[1m]").aliases,
-            vec!["opus", "opus-5-5"]
+            vec!["opus-5-5"]
         );
         assert!(find(&entries, "claude-opus-5-5").aliases.is_empty());
         // The `opus` alias MOVED off opus-5 onto opus-5-5 (2026-09-23) — the
@@ -1562,11 +1702,17 @@ mod tests {
         // resolving to the old model).
         assert!(find(&entries, "claude-opus-4-8[1m]").aliases.is_empty());
         assert!(find(&entries, "claude-opus-4-6[1m]").aliases.is_empty());
-        // `sonnet` MOVED off sonnet-5 onto sonnet-5-5 (2026-10-06); the
-        // version-pinned `sonnet-5` stays, same contract as `opus-5`.
+        // `sonnet` MOVED off sonnet-5 onto sonnet-5-5 (2026-10-06), then onto
+        // sonnet-5-6 (2026-12-22); the version-pinned `sonnet-5` and
+        // `sonnet-5-5` stay, same contract as `opus-5`.
+        assert_eq!(
+            find(&entries, "claude-sonnet-5-6[1m]").aliases,
+            vec!["sonnet", "sonnet-5-6"]
+        );
+        assert!(find(&entries, "claude-sonnet-5-6").aliases.is_empty());
         assert_eq!(
             find(&entries, "claude-sonnet-5-5[1m]").aliases,
-            vec!["sonnet", "sonnet-5-5"]
+            vec!["sonnet-5-5"]
         );
         assert!(find(&entries, "claude-sonnet-5-5").aliases.is_empty());
         assert_eq!(
@@ -1625,8 +1771,10 @@ mod tests {
         // ANTHROPIC_BASE_URL runs them at 1M with no `[1m]` variant. The rows
         // and their display names stay; only Opus 4.6 is `[1m]`-only.
         for bare in [
+            "claude-opus-5-6",
             "claude-opus-5-5",
             "claude-opus-5",
+            "claude-sonnet-5-6",
             "claude-sonnet-5-5",
             "claude-sonnet-5",
         ] {
@@ -1636,6 +1784,21 @@ mod tests {
         }
         assert_eq!(find(&entries, "claude-opus-5-5").name, "Claude Opus 5.5");
         assert_eq!(find(&entries, "claude-sonnet-5").name, "Claude Sonnet 5");
+        // Opus 5.6 and Sonnet 5.6 (released 2026-12-21): the 5.5 shape — a
+        // `[1M]` row owning the family alias plus a bare row, both 1M (the
+        // models overview publishes 1,000,000 for both, and the `[1m]` suffix
+        // "has no effect" on Opus 4.7+ / Sonnet 5+), the full effort menu.
+        for (id, name) in [
+            ("claude-opus-5-6[1m]", "Claude Opus 5.6 [1M]"),
+            ("claude-opus-5-6", "Claude Opus 5.6"),
+            ("claude-sonnet-5-6[1m]", "Claude Sonnet 5.6 [1M]"),
+            ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
+        ] {
+            let e = find(&entries, id);
+            assert_eq!(e.name, name, "{id}");
+            assert_eq!(e.max_context, Some(1_000_000), "{id}");
+            assert_eq!(e.efforts, CLAUDE_EFFORTS, "{id}");
+        }
         assert!(
             entries.iter().all(|e| e.id != "claude-opus-4-6"),
             "Opus 4.6 reaches 1M only through the suffix: no bare row"
@@ -1725,8 +1888,80 @@ mod tests {
     fn resolve_claude_alias_is_trimmed_and_case_insensitive() {
         assert_eq!(
             resolve_claude_alias("  OPUS  "),
-            Some("claude-opus-5-5[1m]")
+            Some("claude-opus-5-6[1m]")
         );
+    }
+
+    /// The 2026-12-22 move: `opus` / `sonnet` float to the 5.6 `[1m]` rows,
+    /// the new `opus-5-6` / `sonnet-5-6` sit beside them, and the 5.5
+    /// version aliases stay on 5.5 (floating them would be silent
+    /// substitution).
+    #[test]
+    fn opus_and_sonnet_float_to_5_6_and_the_5_5_version_aliases_stay() {
+        for (alias, owner) in [
+            ("opus", "claude-opus-5-6[1m]"),
+            ("opus[1m]", "claude-opus-5-6[1m]"),
+            ("opus-5-6", "claude-opus-5-6[1m]"),
+            ("opus-5-5", "claude-opus-5-5[1m]"),
+            ("opus-5", "claude-opus-5[1m]"),
+            ("sonnet", "claude-sonnet-5-6[1m]"),
+            ("SONNET[1m]", "claude-sonnet-5-6[1m]"),
+            ("sonnet-5-6", "claude-sonnet-5-6[1m]"),
+            ("sonnet-5-5", "claude-sonnet-5-5[1m]"),
+            ("sonnet-5", "claude-sonnet-5[1m]"),
+            ("fable", "claude-fable-5-2[1m]"),
+            ("haiku", "claude-haiku-5-5[1m]"),
+        ] {
+            assert_eq!(resolve_claude_alias(alias), Some(owner), "{alias}");
+        }
+    }
+
+    /// Sonnet 5.6 and Opus 5.6 cannot turn thinking off: Sonnet 5.6 answers
+    /// 400 ("Thinking can't be disabled") to `thinking: {type: "disabled"}`
+    /// and `{type: "between_tools"}` (whats-new-sonnet-5-6, read
+    /// 2026-12-22), and live probes through the daemon the same day got 400
+    /// for `between_tools` on Opus 5.6 too, 200 on Sonnet 5.5 (PR #393).
+    /// Every spelling — the alias that floats onto it, `[1m]`, case, a dated
+    /// snapshot — answers true; the older rows and look-alikes answer false.
+    #[test]
+    fn only_the_5_6_families_keep_thinking_on() {
+        for model in [
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-6[1m]",
+            " CLAUDE-SONNET-5-6[1M] ",
+            "claude-sonnet-5-6-20261221",
+            "sonnet",
+            "sonnet[1m]",
+            "sonnet-5-6",
+            "claude-opus-5-6",
+            "claude-opus-5-6[1m]",
+            "claude-opus-5-6-20261221",
+            "opus",
+            "opus[1m]",
+            "opus-5-6",
+        ] {
+            assert!(claude_thinking_always_on(model), "{model:?}");
+        }
+        for model in [
+            "claude-opus-5-5",
+            "opus-5-5",
+            "claude-sonnet-5-5",
+            "sonnet-5-5",
+            "claude-sonnet-5",
+            "claude-fable-5-2",
+            "claude-sonnet-5-60",
+            "claude-sonnet-5-60-20261221",
+            "claude-sonnet-5-6x",
+            "claude-sonnet-5-6-",
+            "claude-sonnet-5-6-preview",
+            "claude-opus-5-60",
+            "claude-opus-5-6x",
+            "claude-haiku-5-5",
+            "gpt-6.3-astra",
+            "",
+        ] {
+            assert!(!claude_thinking_always_on(model), "{model:?}");
+        }
     }
 
     /// The client may hang the `[1m]` context suffix on an ALIAS, not just on
@@ -1742,7 +1977,7 @@ mod tests {
         );
         assert_eq!(
             resolve_claude_alias("opus[1m]"),
-            Some("claude-opus-5-5[1m]")
+            Some("claude-opus-5-6[1m]")
         );
         assert_eq!(
             resolve_claude_alias("  FABLE[1m] "),
@@ -1773,6 +2008,10 @@ mod tests {
             "claude-fable-5-2",
             "claude-fable-5-2[1m]",
             "claude-fable-5-1[1m]",
+            "claude-opus-5-6",
+            "claude-opus-5-6[1m]",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-6[1m]",
             "claude-opus-5-5",
             "claude-opus-5-5[1m]",
             "claude-opus-5",
@@ -1838,7 +2077,7 @@ mod tests {
             let base = id.strip_suffix("[1m]").unwrap_or(id);
             for &(superseded, _) in SUPERSEDED_CLAUDE_IDS {
                 assert!(
-                    !is_superseded_spelling(base, superseded),
+                    !is_id_or_dated(base, superseded),
                     "curated {id:?} matches superseded {superseded:?}"
                 );
             }
@@ -1937,7 +2176,7 @@ mod tests {
             "an operator who pins the suffixed id gets the alias there"
         );
         assert!(find(&pinned, "grok-4.7").aliases.is_empty());
-        assert_eq!(pinned.len(), 64, "a curated pin synthesizes no row");
+        assert_eq!(pinned.len(), 72, "a curated pin synthesizes no row");
 
         // An older curated row can be pinned too — the alias moves to it.
         let pinned = catalog("grok-4.6", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
@@ -1984,14 +2223,14 @@ mod tests {
         // A curated pin: no synthesized row, alias on the row whose id IS the
         // pin — a base-slug pin never hands it to the `[1m]` twin (the
         // suffixed-pin case is in `grok_family_alias_follows_the_pin`),
-        // count 64.
+        // count 72.
         for (pin, owner) in [
             ("grok-4.7", "grok-4.7"),
             ("grok-4.6", "grok-4.6"),
             ("grok-4.5", "grok-4.5"),
         ] {
             let entries = catalog(pin, "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
-            assert_eq!(entries.len(), 64, "pin {pin}");
+            assert_eq!(entries.len(), 72, "pin {pin}");
             let owners: Vec<&str> = entries
                 .iter()
                 .filter(|e| e.aliases.iter().any(|a| a == "grok"))
@@ -2019,7 +2258,7 @@ mod tests {
         // A pin outside the curated set (routable via provider passthrough)
         // gets exactly one synthesized owner of the "grok" alias.
         let entries = catalog("grok-code-fast-1", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
-        assert_eq!(entries.len(), 65);
+        assert_eq!(entries.len(), 73);
         let owners: Vec<&ModelEntry> = entries
             .iter()
             .filter(|e| e.aliases.iter().any(|a| a == "grok"))
@@ -2046,7 +2285,7 @@ mod tests {
         // A known reasoner pinned outside the curated set still gets its effort
         // menu from the thinking-level lookup, even though metadata is null.
         let entries = catalog("grok-4.3", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
-        assert_eq!(entries.len(), 65);
+        assert_eq!(entries.len(), 73);
         // All four curated rows survive an out-of-catalog pin.
         assert_eq!(find(&entries, "grok-4.7[1m]").max_context, Some(500_000));
         assert_eq!(find(&entries, "grok-4.7").max_context, Some(500_000));

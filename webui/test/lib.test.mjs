@@ -316,6 +316,12 @@ test('the provider mark follows the model name, then the backend group', () => {
     ['gpt-6.1-sol', 'codex', 'openai'], ['gpt-6-astra', null, 'openai'], ['sol', null, 'openai'], ['o4-mini', null, 'openai'],
     ['grok-4.7[1m]', 'grok', 'grok'], ['gemini-3-pro', 'gemini', 'gemini'], ['argon', null, 'gemini'],
     ['neon', null, 'gemini'], ['carbon[1m]', null, 'gemini'], ['hydrogen', null, 'gemini'], ['gemini-4-neon-xhigh', null, 'gemini'],
+    ['helium', null, 'gemini'], ['gemini-helium-xhigh', null, 'gemini'], ['heliumx-1', null, 'model'],
+    // The bare Gemini aliases are whole names, as routing's exact rules are: the id alone or with
+    // the [1m] suffix. A longer name that only starts or contains one is not Google's.
+    ['HELIUM[1m]', null, 'gemini'], ['argon[1m]', null, 'gemini'], ['gemini-4-argon-high', null, 'gemini'],
+    ['helium-3', null, 'model'], ['neon-sign', null, 'model'], ['carbon-2', null, 'model'],
+    ['hydrogen-x', null, 'model'], ['argonaut', null, 'model'], ['my-argon', null, 'model'],
     ['carbonara-7b', null, 'model'],                  // the alias words are anchored
     ['anthropic/claude-x', 'openrouter', 'claude'], ['x-ai/grok-5', 'openrouter', 'grok'], ['google/gemma-9', 'openrouter', 'gemini'],
     ['meta-llama/llama-5', 'openrouter', 'model'],     // unknown maker: the generic chip

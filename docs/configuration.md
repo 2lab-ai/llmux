@@ -175,7 +175,7 @@ With `routing.enabled = true`, the inbound `model` string selects a backend grou
 - `gpt-*`, `codex`, `o1`/`o3`/`o4` route to the Codex group.
 - `grok`, `grok-*` route to the Grok group.
 - `or-*`, a bare `or`, and `openrouter/*` route to the OpenRouter group.
-- `gemini`, `gemini-*`, and the bare Gemini 4 aliases `argon`, `neon`, `carbon` and `hydrogen` route to the Gemini group.
+- `gemini`, `gemini-*`, and the bare Gemini 4 aliases `argon`, `neon`, `carbon`, `hydrogen` and `helium` route to the Gemini group.
 
 Each group keeps its own sticky current account. If the model does not match a known group, llmux uses `routing.default_group`.
 
@@ -199,7 +199,7 @@ Each group keeps its own sticky current account. If the model does not match a k
 | `codex_models` | `[]` | Override tokens for Codex-group models. Empty keeps builtin rules. |
 | `grok_models` | `[]` | Override tokens for Grok-group models. Empty keeps builtin rules. |
 | `openrouter_models` | `[]` | Override tokens for OpenRouter-group models. Empty keeps the builtin `or-` prefix, exact `or`, and `openrouter/` prefix rules. |
-| `gemini_models` | `[]` | Override tokens for Gemini-group models. Empty keeps the builtin `gemini` prefix and the exact `argon`, `neon`, `carbon` and `hydrogen` rules. |
+| `gemini_models` | `[]` | Override tokens for Gemini-group models. Empty keeps the builtin `gemini` prefix and the exact `argon`, `neon`, `carbon`, `hydrogen` and `helium` rules. |
 | `default_group` | `"claude"` | Group for unmatched or absent model names: `"claude"`, `"codex"`, `"grok"`, `"openrouter"`, or `"gemini"`. |
 | `on_empty_group` | `"error"` | `"error"` returns a 404 if the matched group has no account; `"fallback"` tries the remaining groups in `claude → codex → grok → openrouter → gemini` order. |
 
@@ -243,12 +243,12 @@ Model selection is the `or-` prefix: `or-nemotron-3-ultra` and the other curated
 
 ## Gemini backend
 
-Gemini models are served by Google's **Antigravity subscription backend** (Cloud Code), not the public Gemini API. For incoming Messages, llmux translates the request to the Cloud Code envelope and the stream back; incoming Responses (Codex) is converted to Messages first. There is no `fast` knob. The thinking level is part of the model id: every gemini catalog row names it (`gemini-3.8-flash-high` / `-medium` / `-low`, `gemini-4-neon-high` / `-xhigh` / `-medium` / `-low`, …), and an alias is a fixed row (`neon` → `gemini-4-neon-high`). A bare family id (`gemini-3.8-flash`, `gemini-4-neon`, `-carbon`, `-hydrogen`, `-argon`; accepted, not listed) takes the client's effort and llmux sends the matching level id; see [models.md](models.md#gemini). See [provider compatibility](provider-compatibility.md#gemini-no-cap-sent-thought-signatures-replayed).
+Gemini models are served by Google's **Antigravity subscription backend** (Cloud Code), not the public Gemini API. For incoming Messages, llmux translates the request to the Cloud Code envelope and the stream back; incoming Responses (Codex) is converted to Messages first. There is no `fast` knob. The thinking level is part of the model id: every gemini catalog row names it (`gemini-3.8-flash-high` / `-medium` / `-low`, `gemini-4-neon-high` / `-xhigh` / `-medium` / `-low`, `gemini-helium-high` / `-xhigh` / `-medium` / `-low`, …), and an alias is a fixed row (`neon` → `gemini-4-neon-high`). A bare family id (`gemini-3.8-flash`, `gemini-4-neon`, `-carbon`, `-hydrogen`, `-argon`, `gemini-helium`; accepted, not listed) takes the client's effort and llmux sends the matching level id; see [models.md](models.md#gemini). See [provider compatibility](provider-compatibility.md#gemini-no-cap-sent-thought-signatures-replayed).
 
 | Key | Default | Meaning |
 |---|---|---|
 | `gemini.upstream` | `https://daily-cloudcode-pa.googleapis.com` | Cloud Code base URL; chat requests go to `{upstream}/v1internal:streamGenerateContent?alt=sse`. |
-| `gemini.default_model` | `gemini-3.8-flash-high` | The model requested when a name that is not gemini-shaped (or a request that names no model) lands on the gemini group, e.g. through the empty-group fallback. It does not move the `gemini` / `argon` / `neon` / `carbon` / `hydrogen` aliases. |
+| `gemini.default_model` | `gemini-3.8-flash-high` | The model requested when a name that is not gemini-shaped (or a request that names no model) lands on the gemini group, e.g. through the empty-group fallback. It does not move the `gemini` / `argon` / `neon` / `carbon` / `hydrogen` / `helium` aliases. |
 | `gemini.client_model` | unset | When set, llmux reports this model name to the client instead of the real gemini model. |
 | `gemini.user_agent` | `antigravity/hub/2.34.0 darwin/arm64` | `User-Agent` sent upstream. Cloud Code rejects newer models for hub versions below 2.23.0, and third parties report the Gemini 4 ids hidden or 404 below 2.29. The default was `antigravity/hub/2.23.1 darwin/arm64` until 2026-11-21 (Antigravity hub manifest 2.34.0, read that day). A config that still holds exactly that old default is moved to the new default when it loads; any other value you set is kept. |
 | `gemini.token_url` | `https://oauth2.googleapis.com/token` | Google OAuth token endpoint for refresh-token grants. |

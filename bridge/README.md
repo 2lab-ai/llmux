@@ -1,9 +1,13 @@
 # Claude Agent SDK bridge
 
 The OpenAI frontend's Claude route uses the official
-`@anthropic-ai/claude-agent-sdk` **0.3.321**, including its matching native Claude
-executable (Claude Code 2.1.321 — the floor Fable 5.2 requires, and above Haiku
-5.5's 2.1.293; pinned 2026-11-21, was 0.3.292). It does not invoke a user's
+`@anthropic-ai/claude-agent-sdk` **0.3.354**, including its matching native Claude
+executable (Claude Code 2.1.354 — the floor for Opus 5.6 and Sonnet 5.6: "Use
+Claude Code v2.1.354 or later with Opus 5.6 and Sonnet 5.6",
+[model config](https://code.claude.com/docs/en/model-config), read 2026-12-22;
+pinned 2026-12-22, was 0.3.321 from 2026-11-21 and 0.3.292 before). The pin is
+exact: SDK 0.3.340 announced that a later 0.3.x replaces the MCP SDK v1 peer with
+`@modelcontextprotocol/server` v2, and this bridge builds its own v1 `McpServer`. It does not invoke a user's
 `claude` CLI or use an Anthropic HTTP fallback. Node.js 18+ (the pinned SDK
 declares `>=18.14.0`) and npm must be available on the **daemon host**. The first
 Claude request installs the embedded, integrity-locked dependencies using
@@ -64,8 +68,24 @@ SDK-origin account restrictions participate in immediate account failover.
   rounds they would read as declined fallback attempts).
 - `model`, `output_config.effort`, `thinking` and `max_tokens` map to SDK model,
   effort, thinking and `CLAUDE_CODE_MAX_OUTPUT_TOKENS`. Without thinking/effort,
-  thinking is disabled. Auto/none tool choices are supported; forced tool choices
+  thinking is disabled — except when the body carries
+  `_llmux_thinking_always_on: true`, which llmux sets for a model that cannot turn
+  thinking off (Sonnet 5.6 and Opus 5.6; `claude_thinking_always_on` in `src/catalog.rs` is the
+  one definition; llmux drops any copy already in the body and sets it from the
+  resolved model). Then any thinking off (`disabled`, `between_tools`, effort
+  `none`, or the no-effort default) becomes adaptive thinking at `low` effort,
+  keeping any other effort the caller set. Auto/none tool choices are supported; forced tool choices
   must be rejected at ingress because this SDK has no equivalent control.
+- Inline settings are delivered on argv (`settingsDelivery: 'argv'`, explicit since
+  0.3.354: SDK 0.3.345 deprecates leaving it unset for an app that spawns its own
+  Claude Code, and prints a `DeprecationWarning` to the bridge's stderr).
+- `CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE=1`: since Claude Code 2.1.334 a
+  client behind a custom `ANTHROPIC_BASE_URL` silently resends an unknown 400/422,
+  then resends it without earlier thinking. The switch removes only the second
+  resend. Measured on the pinned 0.3.354 against a mock gateway (2026-12-22): an
+  unknown 400 or 422 goes upstream 3 times without it and 2 times with it, and
+  reaches llmux as the SDK's `unknown` (502); no switch for the remaining resend
+  was found. A 500 goes upstream once (`sdk-integration.test.mjs`).
 
 Each request has a private temporary cwd/HOME/config. Filesystem settings,
 plugins, skills and hooks are disabled. The SDK receives an environment
@@ -82,7 +102,7 @@ and can start additional inference. Error output never includes raw SDK stderr o
 ## Error lifecycle
 
 The mapping covers the complete `SDKAssistantMessageError` union in pinned
-`0.3.321/sdk.d.ts` (the same 13 codes as 0.3.292's). Only a pre-stream error can
+`0.3.354/sdk.d.ts` (the same 13 codes as 0.3.321's and 0.3.292's). Only a pre-stream error can
 change account selection.
 
 | SDK code | Status / meaning |

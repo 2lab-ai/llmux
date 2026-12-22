@@ -240,10 +240,12 @@ fn builtin_openrouter_rules() -> Vec<Rule> {
 /// Builtin gemini rules (docs/gemini/spec.md §R1): the `gemini` prefix covers
 /// the bare family alias (`gemini`) and every Antigravity id
 /// (`gemini-3.8-flash-high`, `gemini-4-argon`, `gemini-4-neon-xhigh`, …); the
-/// Gemini 4 element aliases `argon`, `neon`, `carbon` and `hydrogen`
-/// (`crate::catalog::GEMINI_MODELS`; the last three since 2026-11-21) carry
-/// no `gemini` prefix and therefore NEED their exact rules (same reason as
-/// codex's bare `sol` / `astra`).
+/// Gemini 4 element aliases `argon`, `neon`, `carbon`, `hydrogen` and
+/// `helium` (`crate::catalog::GEMINI_MODELS`; `neon` / `carbon` /
+/// `hydrogen` since 2026-11-21, `helium` since 2026-12-22) carry no
+/// `gemini` prefix and therefore NEED their exact rules (same reason as
+/// codex's bare `sol` / `astra`). `gemini-helium-*` needs none: the prefix
+/// covers it.
 ///
 /// Disjoint from the other builtin families (pinned in the unit tests below):
 /// no codex/claude/grok/openrouter rule matches `gemini…` or an element
@@ -257,6 +259,7 @@ fn builtin_gemini_rules() -> Vec<Rule> {
         Rule::Exact("neon".to_string()),
         Rule::Exact("carbon".to_string()),
         Rule::Exact("hydrogen".to_string()),
+        Rule::Exact("helium".to_string()),
     ]
 }
 
@@ -946,6 +949,13 @@ mod tests {
             "carbon[1m]",
             "hydrogen",
             "Hydrogen[1M]",
+            // Gemini Helium (GA 2026-12-18): the prefix covers its level ids,
+            // the bare alias needs its own exact rule.
+            "gemini-helium-high",
+            "gemini-helium-xhigh[1m]",
+            "helium",
+            " HELIUM ",
+            "helium[1m]",
         ] {
             assert_eq!(
                 c.classify(Some(model)),
@@ -960,7 +970,8 @@ mod tests {
             "neon-sign",
             "carbonara",
             "hydrogenic",
-            "helium",
+            "heliumx",
+            "helium-3",
         ] {
             assert_eq!(
                 c.classify(Some(look_alike)),
@@ -1043,6 +1054,8 @@ mod tests {
             "neon",
             "carbon",
             "hydrogen",
+            "helium",
+            "gemini-helium-xhigh",
         ] {
             assert!(
                 !others.iter().any(|r| r.matches(model)),
@@ -1060,7 +1073,7 @@ mod tests {
             BackendGroup::Claude,
             "builtin gemini prefix dropped when config provides its own gemini list"
         );
-        for alias in ["argon", "neon", "carbon", "hydrogen"] {
+        for alias in ["argon", "neon", "carbon", "hydrogen", "helium"] {
             assert_eq!(
                 c.classify(Some(alias)),
                 BackendGroup::Claude,
@@ -1069,7 +1082,7 @@ mod tests {
         }
         // An empty list keeps the builtins.
         let c = Classifier::from_config(&[], &[], &[], &[], &[], "claude");
-        for alias in ["argon", "neon", "carbon", "hydrogen"] {
+        for alias in ["argon", "neon", "carbon", "hydrogen", "helium"] {
             assert_eq!(c.classify(Some(alias)), BackendGroup::Gemini, "{alias}");
         }
     }

@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 
-export const SDK_VERSION = '0.3.321';
+export const SDK_VERSION = '0.3.354';
 const PREFIX = 'mcp__llmux__';
 class InvalidRequest extends Error { status = 400; }
 
@@ -60,13 +60,33 @@ export function buildRequest(body, credential, upstream, directory, inherited = 
     CLAUDE_AGENT_SDK_CLIENT_APP: 'llmux', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', DISABLE_AUTOUPDATER: '1',
     CLAUDE_CODE_STARTUP_FAILURE_RESULTS: '1', CLAUDE_CODE_RETRY_WATCHDOG: '0',
-    CLAUDE_CODE_MAX_RETRIES: '0', ENABLE_TOOL_SEARCH: 'false'});
+    CLAUDE_CODE_MAX_RETRIES: '0', ENABLE_TOOL_SEARCH: 'false',
+    // Claude Code 2.1.334+ treats ANTHROPIC_BASE_URL as a gateway and resends
+    // an unknown 400/422 (then again without earlier thinking). llmux owns
+    // retries and error mapping, so the resend is off.
+    CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE: '1'});
   if (credential.type === 'oauth') env.CLAUDE_CODE_OAUTH_TOKEN = credential.token;
   else if (credential.type === 'apikey') env.ANTHROPIC_API_KEY = credential.token;
   else throw new InvalidRequest('unsupported Claude credential');
   if (body.max_tokens !== undefined) {
     if (!Number.isSafeInteger(body.max_tokens) || body.max_tokens < 1) throw new InvalidRequest('invalid max_tokens');
     env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(body.max_tokens);
+  }
+  // Thinking. No effort used to mean thinking off. A model that cannot turn
+  // thinking off (Sonnet 5.6 answers 400 to disabled and between_tools) comes
+  // with `_llmux_thinking_always_on` from llmux (src/catalog.rs
+  // claude_thinking_always_on, the one definition); for it thinking off
+  // becomes adaptive thinking at low effort, the migration guide's replacement.
+  // With the hint, `none` (not an effort the API takes) is thinking off too.
+  const thinkingAlwaysOn = body._llmux_thinking_always_on === true;
+  let effort = body.output_config?.effort;
+  if (thinkingAlwaysOn && effort === 'none') effort = undefined;
+  let thinking = body.thinking ? (body.thinking.type === 'enabled'
+    ? {type: 'enabled', budgetTokens: body.thinking.budget_tokens} : {type: body.thinking.type})
+    : {type: effort ? 'adaptive' : 'disabled'};
+  if (thinkingAlwaysOn && ['disabled', 'between_tools'].includes(thinking.type)) {
+    thinking = {type: 'adaptive'};
+    effort ??= 'low';
   }
   let systemPrompt = body.system;
   if (Array.isArray(systemPrompt)) systemPrompt = systemPrompt.map(b => b.text).join('\n\n');
@@ -75,9 +95,12 @@ export function buildRequest(body, credential, upstream, directory, inherited = 
     settingSources: [], settings: {disableAllHooks: true}, plugins: [], skills: [],
     strictMcpConfig: true, systemPrompt: systemPrompt ?? '', includePartialMessages: true,
     permissionMode: 'default', verbatimPrompts: true,
+    // SDK 0.3.345 deprecates leaving this unset for an app that spawns its own
+    // Claude Code with inline settings; argv is where they have always gone.
+    settingsDelivery: 'argv',
     model: body.model, persistSession: entries.length > 0,
     // A client tool handler never returns; only WebSearch can start another round.
-    maxTurns: webSearch || structured ? 16 : 1, thinking: {type: body.output_config?.effort ? 'adaptive' : 'disabled'},
+    maxTurns: webSearch || structured ? 16 : 1, thinking,
     stderr: () => {},
   };
   if (structured) {
@@ -92,14 +115,13 @@ export function buildRequest(body, credential, upstream, directory, inherited = 
     options.resume = sessionId;
     options.sessionStore = {load: async () => entries, append: async () => {}};
   }
-  if (body.output_config?.effort) options.effort = body.output_config.effort;
-  if (body.thinking) options.thinking = body.thinking.type === 'enabled'
-    ? {type: 'enabled', budgetTokens: body.thinking.budget_tokens} : {type: body.thinking.type};
+  if (effort) options.effort = effort;
   return {options, tools, webSearch, structured, finalHasToolResult, prompt: {type: 'user', message: finalHasToolResult ? {role:'user',content:''} : messages.at(-1),
     parent_tool_use_id: null, session_id: sessionId, client_composed: true}};
 }
 
-// Complete SDKAssistantMessageError union from the pinned 0.3.321 sdk.d.ts.
+// Complete SDKAssistantMessageError union from the pinned 0.3.354 sdk.d.ts
+// (the same 13 codes as 0.3.321's).
 // Account-policy errors are distinct from expired authentication: refreshing an
 // otherwise valid token cannot fix an organization ban, hold, or verification.
 const SDK_ERROR_STATUS = Object.freeze({

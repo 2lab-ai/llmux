@@ -52,7 +52,10 @@
 //! https://developers.openai.com/api/docs/pricing and the model pages, and
 //! the Gemini 4 cache-write charge from
 //! https://aistudio.google.com/docs/caching, all read 2026-12-13 (see the
-//! rows).
+//! rows). Opus 5.6 / Sonnet 5.6 from
+//! https://platform.claude.com/docs/en/about-claude/pricing and Gemini Helium
+//! from https://aistudio.google.com/docs/pricing#gemini-helium, all read
+//! 2026-12-22 (see the rows).
 
 use std::collections::HashMap;
 
@@ -661,6 +664,26 @@ const OPUS_5_5: ModelPrice = ModelPrice::new(4.0, 20.0, 0.20, 5.0)
     .with_extended(8.0)
     .with_fast(CLAUDE_FAST)
     .with_us_inference(CLAUDE_US_ONLY);
+/// Opus 5.6 (released 2026-12-21; https://platform.claude.com/docs/en/about-claude/pricing
+/// and /models/opus-5-6/overview, read 2026-12-22): $4 in / $20 out / $0.20
+/// cache read / $5 5m writes / $8 1h writes — Opus 5.5's card, "full 1M at
+/// standard pricing" (no long-context tier). Without this row the id fell to
+/// the `claude-opus-` prefix ([`OPUS_TIER`], 25% high on input and output,
+/// 2.5x on cache reads). No fast tier, unlike [`OPUS_5_5`]: Opus 5.6 fast
+/// mode ($8 / $40) is offered only on Claude on Google Cloud and is not GA on
+/// the Claude API or subscription plans (`speed: "fast"` returns an error;
+/// https://code.claude.com/docs/en/fast-mode, same day), so a response
+/// reporting it prices standard.
+const OPUS_5_6: ModelPrice = ModelPrice::new(4.0, 20.0, 0.20, 5.0)
+    .with_extended(8.0)
+    .with_us_inference(CLAUDE_US_ONLY);
+/// Sonnet 5.6 (released 2026-12-21; same pricing page, read 2026-12-22): $2 /
+/// $10 / $0.10 cache read / $2.50 5m writes / $4 1h writes — Sonnet 5.5's
+/// card; no long-context tier, no fast mode. Without this row the id fell to
+/// the `claude-sonnet-5-` prefix ([`SONNET_5`], cache reads at $0.20).
+const SONNET_5_6: ModelPrice = ModelPrice::new(2.0, 10.0, 0.10, 2.5)
+    .with_extended(4.0)
+    .with_us_inference(CLAUDE_US_ONLY);
 /// Claude Opus 4.1 and Claude Opus 4 (retired on the Claude API, still served
 /// on some cloud platforms): $15 in / $18.75 5m writes / $30 1h writes / $1.50
 /// cache hits / $75 out, https://platform.claude.com/docs/en/about-claude/pricing,
@@ -976,7 +999,8 @@ const GEMINI_3_8_FLASH_2027: ModelPrice = ModelPrice::new(1.50, 7.50, 0.15, 0.0)
 /// pricing page banner and
 /// https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes,
 /// read 2026-12-13). Every Gemini 4 model (Neon $3.75, Carbon $5.00,
-/// Hydrogen $1.875; Argon is served by Carbon at Carbon's rates, $5.00);
+/// Hydrogen $1.875; Argon is served by Carbon at Carbon's rates, $5.00; and,
+/// inferred, Gemini Helium $1.875 — see [`GEMINI_HELIUM`]);
 /// cached reads are unchanged; Gemini 3 and earlier — Flash included — are
 /// not affected. No time zone is named: the UTC day boundary.
 const GEMINI_4_CACHE_WRITE_FROM: RateDay = RateDay::ymd(2027, 1, 12);
@@ -1057,6 +1081,24 @@ const GEMINI_4_NEON: ModelPrice =
         from: GEMINI_4_CACHE_WRITE_FROM,
         price: ModelPrice::new(3.0, 15.0, 0.15, 3.75),
     }]);
+/// Gemini Helium (GA 2026-12-18 as `gemini-helium`, "Google's successor to
+/// Gemini Hydrogen"; https://aistudio.google.com/docs/pricing#gemini-helium
+/// and https://aistudio.google.com/docs/models/gemini-helium, read
+/// 2026-12-22): $1.50 in / $7.50 out / $0.075 cached, flat (no >200k tier) —
+/// Hydrogen's card. No cache-write rate today (implicit caching only). Cache
+/// writes $1.875 (1.25x $1.50) from 2027-01-12 ([`GEMINI_4_CACHE_WRITE_FROM`])
+/// is INFERRED: the caching page applies that change to "all Gemini 4
+/// models" and Google files Helium under Gemini 4 (models and deprecations
+/// pages), but Helium's own pricing tables do not restate it. Antigravity
+/// serves it as `gemini-helium-<level>`, which the prefix branch catches.
+/// Without this row it took the gemini group fallback (Flash): half these
+/// rates through 2026-12-31, twice the cached rate from 2027-01-01.
+/// API-list-price-equivalent estimate, like the Flash row.
+const GEMINI_HELIUM: ModelPrice =
+    ModelPrice::new(1.50, 7.50, 0.075, 0.0).with_changes(&[RateChange {
+        from: GEMINI_4_CACHE_WRITE_FROM,
+        price: ModelPrice::new(1.50, 7.50, 0.075, 1.875),
+    }]);
 
 /// Look up the built-in default price for a *normalized*, lowercased model
 /// slug. Exact matches first, then a sensible prefix fallback (so e.g.
@@ -1065,11 +1107,13 @@ const GEMINI_4_NEON: ModelPrice =
 fn builtin_price(model_norm_lower: &str) -> Option<ModelPrice> {
     // Exact (post-normalization) matches.
     let exact = match model_norm_lower {
+        "claude-opus-5-6" => Some(OPUS_5_6),
         "claude-opus-5-5" => Some(OPUS_5_5),
         // `claude-opus-4-0` is Anthropic's alias of the Opus 4 snapshot.
         "claude-opus-4-1" | "claude-opus-4" | "claude-opus-4-0" => Some(OPUS_4_1),
         "claude-opus-5" | "claude-opus-4-8" => Some(OPUS_TIER_FAST),
         "claude-opus-4-7" | "claude-opus-4-6" | "claude-opus-4-5" => Some(OPUS_TIER),
+        "claude-sonnet-5-6" => Some(SONNET_5_6),
         "claude-sonnet-5-5" => Some(SONNET_5_5),
         "claude-sonnet-5" => Some(SONNET_5),
         "claude-sonnet-4-6" | "claude-sonnet-4-5" => Some(SONNET_TIER),
@@ -1117,6 +1161,7 @@ fn builtin_price(model_norm_lower: &str) -> Option<ModelPrice> {
         "carbon" | "gemini-4-carbon" => Some(GEMINI_4_CARBON),
         "hydrogen" | "gemini-4-hydrogen" => Some(GEMINI_4_HYDROGEN),
         "neon" | "gemini-4-neon" => Some(GEMINI_4_NEON),
+        "helium" | "gemini-helium" => Some(GEMINI_HELIUM),
         _ => None,
     };
     if exact.is_some() {
@@ -1137,7 +1182,12 @@ fn builtin_price(model_norm_lower: &str) -> Option<ModelPrice> {
         return Some(OPENROUTER_FREE);
     }
     // Prefix fallback for versioned / suffixed slugs.
-    if model_norm_lower.starts_with("claude-opus-5-5-") {
+    if model_norm_lower.starts_with("claude-opus-5-6-") {
+        // Same reason and boundary as `claude-opus-5-5-` below: a dated Opus
+        // 5.6 id must not fall to the Opus tier, and `claude-opus-5-60-*` /
+        // `claude-opus-5-6x` are other models.
+        Some(OPUS_5_6)
+    } else if model_norm_lower.starts_with("claude-opus-5-5-") {
         // Opus 5.5 is CHEAPER than the opus tier ($4/$20 vs $5/$25), so a dated
         // snapshot must be caught here before the generic `claude-opus-` branch
         // below overcharges it — same ordering as `gpt-6-astra-` ahead of
@@ -1163,6 +1213,10 @@ fn builtin_price(model_norm_lower: &str) -> Option<ModelPrice> {
         Some(OPUS_TIER_FAST)
     } else if model_norm_lower.starts_with("claude-opus-") {
         Some(OPUS_TIER)
+    } else if model_norm_lower.starts_with("claude-sonnet-5-6-") {
+        // Ahead of `claude-sonnet-5-`, which would charge Sonnet 5's $0.20
+        // cache read; the trailing `-` is the version boundary.
+        Some(SONNET_5_6)
     } else if model_norm_lower.starts_with("claude-sonnet-5-5-") {
         Some(SONNET_5_5)
     } else if model_norm_lower.starts_with("claude-sonnet-5-") {
@@ -1257,6 +1311,10 @@ fn builtin_price(model_norm_lower: &str) -> Option<ModelPrice> {
         // the provider sends for every Neon request. Same `-` boundary
         // (`gemini-4-neonx` misses).
         Some(GEMINI_4_NEON)
+    } else if model_norm_lower.starts_with("gemini-helium-") {
+        // The Antigravity ids `gemini-helium-low|-medium|-high|-xhigh`. Same
+        // `-` boundary (`gemini-heliumx` misses).
+        Some(GEMINI_HELIUM)
     } else if model_norm_lower.starts_with("gpt-6-") {
         // Astra is generation 6's flagship, so it is the `gpt-6-` default
         // exactly as sol is for `gpt-5.6-` (sol/luna have their own exact and
@@ -1971,6 +2029,45 @@ mod tests {
         );
     }
 
+    /// Gemini Helium (GA 2026-12-18; aistudio.google.com/docs/pricing
+    /// #gemini-helium and the model page, read 2026-12-22): $1.50 in / $7.50
+    /// out / $0.075 cached, flat — Hydrogen's card. Before its row it fell to
+    /// the gemini group fallback (Flash): half the price through 2026-12-31,
+    /// twice the cached rate from 2027-01-01. Every spelling prices here: the
+    /// API id `gemini-helium`, the alias, the Antigravity level ids, `[1m]`.
+    #[test]
+    fn gemini_helium_takes_the_hydrogen_card_not_flash() {
+        for model in [
+            "gemini-helium",
+            "gemini-helium[1m]",
+            "GEMINI-HELIUM",
+            "helium",
+            "helium[1m]",
+            "gemini-helium-low",
+            "gemini-helium-medium",
+            "gemini-helium-high",
+            "gemini-helium-xhigh",
+        ] {
+            let p = price_for("gemini", model, &empty()).unwrap_or_else(|| panic!("{model}"));
+            assert_eq!(p, GEMINI_HELIUM, "{model}");
+            assert_eq!(
+                (p.input, p.output, p.cache_read, p.cache_creation),
+                (1.50, 7.50, 0.075, 0.0),
+                "{model}"
+            );
+            assert_ne!(p, GEMINI_3_8_FLASH, "{model}");
+        }
+        // Version boundary: look-alikes take the group fallback.
+        for lookalike in ["gemini-heliumx", "heliumx", "gemini-4-helium"] {
+            assert_eq!(builtin_price(lookalike), None, "{lookalike}");
+            assert_eq!(
+                price_for("gemini", lookalike, &empty()),
+                Some(GEMINI_3_8_FLASH),
+                "{lookalike}"
+            );
+        }
+    }
+
     #[test]
     fn gemini_4_neon_takes_its_own_flat_rate() {
         // aistudio.google.com/docs/pricing and the Neon model page, read
@@ -2191,20 +2288,107 @@ mod tests {
         approx(cost, 4.00);
     }
 
-    /// `opus` floated onto Opus 5.5 on 2026-09-23 while `opus-5` stayed pinned
-    /// to Opus 5. Pricing resolves through `normalize_model`, so the two aliases
-    /// must now land on DIFFERENT rates — this is the guard against the alias
-    /// roll silently leaving 5.5 traffic billed at the old opus tier.
+    /// `opus` floated onto Opus 5.5 on 2026-09-23 and onto Opus 5.6 on
+    /// 2026-12-22, while `opus-5` stayed pinned to Opus 5. Pricing resolves
+    /// through `normalize_model`, so the aliases must land on DIFFERENT rates
+    /// — this is the guard against an alias roll silently leaving new traffic
+    /// billed at the old opus tier.
     #[test]
-    fn opus_alias_prices_at_five_five_while_opus_5_keeps_the_opus_tier() {
-        approx(
-            cost_usd("claude", "opus", &tc(1_000_000, 0, None, None), &empty()),
-            4.00,
-        );
+    fn opus_alias_prices_at_five_six_while_opus_5_keeps_the_opus_tier() {
+        for alias in ["opus", "opus-5-6", "opus-5-5"] {
+            approx(
+                cost_usd("claude", alias, &tc(1_000_000, 0, None, None), &empty()),
+                4.00,
+            );
+        }
+        assert_eq!(price_for("claude", "opus", &empty()), Some(OPUS_5_6));
+        assert_eq!(price_for("claude", "opus-5-5", &empty()), Some(OPUS_5_5));
         approx(
             cost_usd("claude", "opus-5", &tc(1_000_000, 0, None, None), &empty()),
             5.00,
         );
+    }
+
+    /// Opus 5.6 and Sonnet 5.6 (released 2026-12-21; pricing page, read
+    /// 2026-12-22): Opus 5.6 $4 / $20 / $0.20 cache read / $5 5m writes / $8
+    /// 1h writes, Sonnet 5.6 $2 / $10 / $0.10 / $2.50 / $4 — the 5.5 cards,
+    /// no long-context tier. Before their rows the Opus id fell to the
+    /// generic `claude-opus-` prefix (the $5 / $25 / $0.50 Opus tier) and the
+    /// Sonnet id to `claude-sonnet-5-` (Sonnet 5's $0.20 cache read). Every
+    /// spelling prices here: the ids, `[1m]`, the aliases and a dated
+    /// snapshot; the trailing `-` is the version boundary, so
+    /// `claude-opus-5-60-*` / `claude-sonnet-5-60-*` / `…-5-6x` miss.
+    #[test]
+    fn opus_and_sonnet_5_6_take_their_own_rows_not_the_prefix_fallbacks() {
+        let rates = |model: &str| {
+            let p = price_for("claude", model, &empty()).unwrap_or_else(|| panic!("{model}"));
+            (
+                p.input,
+                p.output,
+                p.cache_read,
+                p.cache_creation,
+                p.cache_creation_extended,
+            )
+        };
+        for model in [
+            "claude-opus-5-6",
+            "claude-opus-5-6[1m]",
+            "CLAUDE-OPUS-5-6",
+            "opus",
+            "opus[1m]",
+            "opus-5-6",
+            "claude-opus-5-6-20261221",
+        ] {
+            assert_eq!(
+                price_for("claude", model, &empty()),
+                Some(OPUS_5_6),
+                "{model}"
+            );
+            assert_eq!(rates(model), (4.0, 20.0, 0.20, 5.0, Some(8.0)), "{model}");
+        }
+        for model in [
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-6[1m]",
+            "sonnet",
+            "sonnet[1m]",
+            "sonnet-5-6",
+            "claude-sonnet-5-6-20261221",
+        ] {
+            assert_eq!(
+                price_for("claude", model, &empty()),
+                Some(SONNET_5_6),
+                "{model}"
+            );
+            assert_eq!(rates(model), (2.0, 10.0, 0.10, 2.5, Some(4.0)), "{model}");
+        }
+        // Version boundary: other models keep their fallbacks.
+        for near_miss in ["claude-opus-5-60-20261221", "claude-opus-5-6x"] {
+            assert_eq!(builtin_price(near_miss), Some(OPUS_TIER), "{near_miss}");
+        }
+        for near_miss in ["claude-sonnet-5-60-20261221", "claude-sonnet-5-6x"] {
+            assert_eq!(builtin_price(near_miss), Some(SONNET_5), "{near_miss}");
+        }
+        // US-only inference is 1.1x on Claude 4.6 and later, these included.
+        let us = PriceClass {
+            us_inference: true,
+            ..PriceClass::STANDARD
+        };
+        for price in [OPUS_5_6, SONNET_5_6] {
+            assert_eq!(price.rates(us), price.standard().times(1.1));
+        }
+    }
+
+    /// Opus 5.6 fast mode is not GA on the Claude API or subscription plans
+    /// (`speed: "fast"` returns an error; code.claude.com/docs/en/fast-mode,
+    /// read 2026-12-22 — it exists only on Claude on Google Cloud), so the row
+    /// carries no fast tier, unlike Opus 5.5: a response reporting fast would
+    /// price standard. Sonnet 5.6 has no fast mode at all.
+    #[test]
+    fn opus_5_6_has_no_fast_tier_unlike_opus_5_5() {
+        assert_eq!(OPUS_5_6.fast, None);
+        assert_eq!(SONNET_5_6.fast, None);
+        assert!(OPUS_5_5.fast.is_some());
+        assert_eq!(OPUS_5_6.rates(fast()), OPUS_5_6.standard());
     }
 
     /// A dated Opus 5.5 snapshot takes the 5.5 rate, not the opus tier — the
@@ -2405,7 +2589,8 @@ mod tests {
             let cw = cost_usd("claude", model, &tc(0, 0, None, Some(1_000_000)), &empty());
             approx(cw, 2.50);
         }
-        // The `sonnet` alias resolves to sonnet-5-5 before pricing.
+        // The `sonnet` alias resolves to sonnet-5-6 (since 2026-12-22; 5.5
+        // before) before pricing — the same $2 input either way.
         approx(
             cost_usd("claude", "sonnet", &tc(1_000_000, 0, None, None), &empty()),
             2.00,
@@ -3767,6 +3952,13 @@ mod tests {
                 1.875,
                 1.50 + 7.50 + 0.075,
             ),
+            // Gemini Helium (2026-12-22): Google files it under Gemini 4, so
+            // the 2027-01-12 change applies (inferred; see GEMINI_HELIUM).
+            (
+                ["gemini-helium", "helium", "gemini-helium-xhigh"],
+                1.875,
+                1.50 + 7.50 + 0.075,
+            ),
             (
                 ["gemini-4-argon", "argon", "gemini-4-argon-medium"],
                 5.0,
@@ -3797,7 +3989,13 @@ mod tests {
                 "{model}"
             );
         }
-        for model in ["gemini-4-neon", "gemini-4-carbon", "hydrogen", "argon"] {
+        for model in [
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "hydrogen",
+            "helium",
+            "argon",
+        ] {
             assert_eq!(
                 PriceClass::STANDARD
                     .resolve("gemini", model, &prompt(1, 0, 0), false, jan_12)

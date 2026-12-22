@@ -29,6 +29,12 @@ from the same catalog-driven `/model` picker and short aliases they use today:
 > accepted and takes the client effort — see [R3](#r3-provider-messages--antigravity) and
 > [R7](#r7-catalog-pricing-surfaces).
 
+> **Updated 2026-12-22 (Gemini Helium).** Gemini Helium (GA 2026-12-18, API id
+> `gemini-helium`, filed under Gemini 4 by Google) joined as `gemini-helium-high` (alias
+> `helium`) / `-xhigh` / `-medium` / `-low`, the level ids Antigravity serves on every plan,
+> 524,288 context like Neon. `gemini-helium` is a `FAMILIES` entry with Neon's levels,
+> `Exact("helium")` a builtin rule. Not yet served through llmux.
+
 > **Superseded 2026-10-15 for Claude Code.** Only Codex selects Gemini models. Claude Code
 > gets no gemini rows in its picker and a local 400 for a gemini request; see
 > [Claude Code (2026-10-15)](#claude-code-2026-10-15).
@@ -94,7 +100,7 @@ predate this decision and are kept as the design record.
 | Context / output | `gemini-3.8-flash`: 1,048,576 in / 65,536 out; `gemini-4-argon` / `-carbon` / `-hydrogen` / `-neon`: 1,048,576 unified on the API, 65,536 out by default. On Antigravity, Neon is "Up to 512K tokens" | [3.8 Flash page](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash) (updated 2026-09-02); [Argon page](https://ai.google.dev/gemini-api/docs/models/gemini-4-argon) (updated 2026-10-14); [Neon page](https://aistudio.google.com/docs/models/gemini-4-neon) and [Antigravity models](https://antigravity.google/docs/models) (read 2026-11-21) |
 | Gemini 4 id form on Antigravity | Served only under thinking-level ids `gemini-4-<name>-low` / `-medium` / `-high`, plus `-xhigh` on Neon and Hydrogen. Google publishes `gemini-4-neon-xhigh` (Antigravity models page and CLI `--model` example); the rest is third-party (CLIProxyAPI registry `gemini-4-neon-xhigh` / `gemini-4-carbon-high` / `gemini-4-hydrogen-xhigh`; OmniRoute live 200 on Neon low/high/xhigh and **400 on bare `gemini-4-neon`**; 200 on `gemini-4-argon-medium` at UA ≥ 2.29 in dsh-antigravity-oauth#13). Not yet probed by llmux: the daemon's Free/Plus account lists none of them ([#244](https://github.com/2lab-ai/llmux/issues/244), [#310](https://github.com/2lab-ai/llmux/issues/310)) | [Antigravity models](https://antigravity.google/docs/models) (read 2026-11-21); third-party sources (router-for-me/CLIProxyAPI `internal/registry/models/models.json` @ c1040cc0d9, cheaper-inference/OmniRoute PR #20666, YukieMiona/dsh-antigravity-oauth#13), listed in [models.md](../models.md#model-sweep-2026-11-21) |
 | Gemini 4 plans (Antigravity) | Neon and Argon: paid Google AI Pro (or a trial on eligible premium devices), Ultra, Enterprise. Hydrogen: non-trial Pro, Ultra, Enterprise. Carbon: Ultra and Enterprise. None on Free or Plus | [Antigravity models](https://antigravity.google/docs/models) (read 2026-11-21) |
-| Pricing (API list, for cost display only) | 3.8 Flash $0.75 in / $3.75 out / $0.075 cached (through 2026-12-31, then doubles); Argon $2 / $10 / $0.10 (through 2026-11-30, then doubles); Carbon as Argon; Hydrogen $1.50 / $7.50 / $0.075 flat; Neon $3 / $15 / $0.15 flat | [pricing page](https://ai.google.dev/gemini-api/docs/pricing) (updated 2026-10-14); [aistudio pricing](https://aistudio.google.com/docs/pricing) (read 2026-11-18 and 2026-11-21) |
+| Pricing (API list, for cost display only) | 3.8 Flash $0.75 in / $3.75 out / $0.075 cached (through 2026-12-31, then doubles); Argon $2 / $10 / $0.10 (through 2026-11-30, then doubles); Carbon as Argon; Hydrogen $1.50 / $7.50 / $0.075 flat; Neon $3 / $15 / $0.15 flat; Helium $1.50 / $7.50 / $0.075 flat ([pricing#gemini-helium](https://aistudio.google.com/docs/pricing#gemini-helium), read 2026-12-22) | [pricing page](https://ai.google.dev/gemini-api/docs/pricing) (updated 2026-10-14); [aistudio pricing](https://aistudio.google.com/docs/pricing) (read 2026-11-18 and 2026-11-21) |
 | 429 shapes | `error.status = RESOURCE_EXHAUSTED`; `error.details[]` carries `google.rpc.RetryInfo.retryDelay` and `google.rpc.ErrorInfo.reason` (`QUOTA_EXHAUSTED` = window spent, `RATE_LIMIT_EXCEEDED` = burst) | `antigravity_executor_credits.go:226-282` |
 | `maxOutputTokens` | removed for non-Claude Antigravity models | `antigravity_executor_request.go:90-101` |
 | ToS risk | Google states that using Antigravity resources through third-party tools/proxies violates the Antigravity ToS and suspends accounts (repeat = permanent) | [gemini-cli discussion #20632](https://github.com/google-gemini/gemini-cli/discussions/20632); forum reports 2026-02…09 |
@@ -107,8 +113,8 @@ predate this decision and are kept as the design record.
   fallback scan order and the status representative — neither moves). `from_kind("gemini")`,
   `as_str`/`from_label` `"gemini"`, `ALL` extended. `needs_body_translation = true`,
   `serves_messages_only = true` (no count_tokens sibling upstream).
-- Builtin rules: `Prefix("gemini")`, `Exact("argon")`, and since 2026-11-21 `Exact("neon")`,
-  `Exact("carbon")`, `Exact("hydrogen")`. Config `routing.gemini_models`
+- Builtin rules: `Prefix("gemini")`, `Exact("argon")`, since 2026-11-21 `Exact("neon")`,
+  `Exact("carbon")`, `Exact("hydrogen")`, and since 2026-12-22 `Exact("helium")`. Config `routing.gemini_models`
   (additive, `#[serde(default)]`): empty keeps builtins, non-empty replaces them.
 - Disjointness with every other builtin family is unit-tested (no other family's rule
   matches `gemini…` or an element alias, and the gemini rules match none of theirs), and
@@ -160,13 +166,14 @@ client_model, user_agent }`.
   (case-insensitive); then one table, `FAMILIES` (bare family id → thinking levels), drives
   every bare-family case (2026-11-21; it replaced the flash/`argon` special cases):
   - a bare family id — `gemini-3.8-flash`, `gemini-4-neon`, `gemini-4-carbon`,
-    `gemini-4-hydrogen`, `gemini-4-argon` — becomes `<family>-<level>`, the level from
-    `output_config.effort`: `none|minimal|low` → `low`, `medium` → `medium`,
-    `xhigh|max|ultra` → `xhigh` where the family serves it (Neon, Hydrogen), else `high`;
+    `gemini-4-hydrogen`, `gemini-4-argon`, `gemini-helium` (2026-12-22) — becomes
+    `<family>-<level>`, the level from `output_config.effort`: `none|minimal|low` → `low`,
+    `medium` → `medium`, `xhigh|max|ultra` → `xhigh` where the family serves it (Neon,
+    Hydrogen, Helium), else `high`;
     unset, `high` or anything else → `high`;
   - an alias resolves through the catalog (`GEMINI_MODELS`) to the row that owns it, a
     fixed id that already names its level: `gemini` → `gemini-3.8-flash-high`, `argon` /
-    `neon` / `carbon` / `hydrogen` → their model's `-high` row; the effort does not move
+    `neon` / `carbon` / `hydrogen` / `helium` → their model's `-high` row; the effort does not move
     it;
   - any other `gemini-*` id passes verbatim — one that already carries a level suffix
     (`gemini-4-neon-xhigh`) included; non-gemini names (empty-group fallback) use
@@ -304,7 +311,7 @@ Implements `SseTransform` plus the accessor set `relay_translate` uses
 
 ### R7. Catalog, pricing, surfaces
 
-- Catalog rows (group `gemini`; 20 since the 2026-11-21 reshape):
+- Catalog rows (group `gemini`; 20 since the 2026-11-21 reshape, 24 since 2026-12-22):
   - 3.8 Flash, empty effort menu — the level is in the id: `gemini-3.8-flash-high[1m]`
     (aliases `gemini`, `gemini-3.8-flash`), `gemini-3.8-flash-high`,
     `gemini-3.8-flash-medium[1m]`, `gemini-3.8-flash-medium`, `gemini-3.8-flash-low[1m]`,
@@ -313,15 +320,17 @@ Implements `SseTransform` plus the accessor set `relay_translate` uses
     as in Antigravity's picker (owner instruction 2026-11-21): `gemini-4-neon-high` (alias
     `neon`), `-xhigh`, `-medium`, `-low`; `gemini-4-hydrogen-high` (alias `hydrogen`),
     `-xhigh`, `-medium`, `-low`; `gemini-4-argon-high` (alias `argon`), `-medium`, `-low`;
-    `gemini-4-carbon-high` (alias `carbon`), `-medium`, `-low`. Each family's rows are
-    exactly its `FAMILIES` levels (catalog test). No `[1m]` twins.
-  - Context 1,048,576 on every row except the Neon rows, 524,288 (Antigravity: "Up to
-    512K tokens"). The Flash aliases live on the `[1m]` row (operator rule 2026-09-10);
+    `gemini-4-carbon-high` (alias `carbon`), `-medium`, `-low`; and since 2026-12-22
+    `gemini-helium-high` (alias `helium`), `-xhigh`, `-medium`, `-low`. Each family's rows
+    are exactly its `FAMILIES` levels (catalog test). No `[1m]` twins.
+  - Context 1,048,576 on every row except the Neon and Helium rows, 524,288 (Antigravity:
+    "Up to 512K tokens" for both). The Flash aliases live on the `[1m]` row (operator rule 2026-09-10);
     a Gemini 4 alias is its model's `-high` row.
 - Pricing: `GEMINI_3_8_FLASH {0.75, 3.75, 0.075, 0}`, `GEMINI_4_ARGON {2.0, 10.0, 0.10,
   0}`, `GEMINI_4_CARBON` (Argon's card), `GEMINI_4_HYDROGEN {1.50, 7.50, 0.075, 0}`,
-  `GEMINI_4_NEON {3.0, 15.0, 0.15, 0}` — each on its bare id, its bare alias and its
-  `<family>-` prefix — + `group == "gemini"` fallback → flash. API-list-price-equivalent
+  `GEMINI_4_NEON {3.0, 15.0, 0.15, 0}`, `GEMINI_HELIUM {1.50, 7.50, 0.075, 0}` (2026-12-22)
+  — each on its bare id, its bare alias and its `<family>-` prefix; the Gemini 4 rows,
+  Helium included (inferred), add a 1.25x cache-write rate from 2027-01-12 — + `group == "gemini"` fallback → flash. API-list-price-equivalent
   estimates.
 - Surfaces: `/llmux/status` and `llmux status` group `gemini`, TUI group block + label,
   activity model/group, accounts list `(gemini)`, dashboard group bar. Islands render the

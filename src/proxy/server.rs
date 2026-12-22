@@ -6919,9 +6919,9 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = response_json(response).await;
         let models = body["models"].as_array().expect("models array");
-        // 64 curated (15 claude + 21 codex + 4 grok + 4 openrouter + 20
+        // 72 curated (19 claude + 21 codex + 4 grok + 4 openrouter + 24
         // gemini) + 1 synthesized (grok-4.3 is out-of-catalog now).
-        assert_eq!(models.len(), 65);
+        assert_eq!(models.len(), 73);
 
         let by_id = |id: &str| {
             models
@@ -6997,6 +6997,27 @@ mod tests {
         ] {
             assert_eq!(by_id(id)["max_context"], 1_000_000, "{id}");
         }
+        // 2026-12-22: `opus` / `sonnet` moved to the 5.6 `[1m]` rows; the 5.5
+        // rows keep their version aliases. `helium` is Gemini Helium's High
+        // row, 512K like Neon.
+        assert_eq!(
+            by_id("claude-opus-5-6[1m]")["aliases"],
+            serde_json::json!(["opus", "opus-5-6"])
+        );
+        assert_eq!(
+            by_id("claude-opus-5-5[1m]")["aliases"],
+            serde_json::json!(["opus-5-5"])
+        );
+        assert_eq!(
+            by_id("claude-sonnet-5-6[1m]")["aliases"],
+            serde_json::json!(["sonnet", "sonnet-5-6"])
+        );
+        assert_eq!(by_id("claude-sonnet-5-6")["max_context"], 1_000_000);
+        assert_eq!(
+            by_id("gemini-helium-high")["aliases"],
+            serde_json::json!(["helium"])
+        );
+        assert_eq!(by_id("gemini-helium-low")["max_context"], 524_288);
         // The four dead openrouter rows are retired (#243), and two more on
         // 2026-12-13; bare `or` lands on the Nemotron 3 Ultra row.
         for gone in [
