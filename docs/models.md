@@ -931,10 +931,20 @@ Not changed, recorded:
     1 endpoint, efforts max / high / low.
   - `recursive/flint-v1.1:free`: still live.
   - `meta/muse-ember-1.1:free` is gone (its endpoints return 404).
-- **Evidence:** no probe through the daemon was run in this sweep. Probes run on the owner's Mac
-  after merge; see the PR. Opus 5.6 and Sonnet 5.6 on the subscription backend, the Claude Code
-  version gate, the Sonnet 5.6 thinking mapping against the live API, and Helium on Antigravity are
-  all unmeasured through llmux.
+- **Evidence (the owner's Mac, 2026-12-22, through the running daemon before the update,
+  [table](https://github.com/2lab-ai/llmux/pull/393#issuecomment-7939028944)):**
+  - `claude-opus-5-6` and `claude-sonnet-5-6`, bare and `[1m]`, answered 200 on the subscription
+    backend and were served as themselves. `opus` / `sonnet` still served 5.5 there, as expected
+    before this release.
+  - Raw thinking checks: `between_tools` returned 200 on Sonnet 5.5 and 400 on Sonnet 5.6 and Opus
+    5.6. `disabled` returned 400 on every id tried. Opus 5.6's error text names the replacement:
+    "Use \"thinking.type.adaptive\" and to minimize thinking, set \"output_config.effort\" to
+    \"low\"" ([analysis](https://github.com/2lab-ai/llmux/pull/393#issuecomment-7940550567)).
+  - An Agent SDK 0.3.354 smoke (Bash tool round trip) passed for `claude-opus-5-6` and
+    `claude-sonnet-5-6`.
+  - Not measured: the Claude Code version gate (a client below 2.1.354 sending a 5.6 id). Also
+    not measured: Helium on Antigravity, because the daemon's one Gemini account answered 429.
+  - The probes after the update are posted on #393.
 
 ## Model sweep: 2026-12-13
 
