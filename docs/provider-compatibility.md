@@ -544,7 +544,10 @@ untouched.
   resolves to it), `none` is sent as `output_config.effort: "low"` with
   `thinking: {type: "adaptive"}` (`shape_claude_sdk_body` in `src/proxy/forward.rs`), and the
   body carries `_llmux_thinking_always_on: true`, so the bridge also uses adaptive thinking
-  at `low` for a request with no effort. An effort the client did set is kept.
+  at `low` for a request with no effort. An explicit `thinking: {type: "disabled"}` or
+  `{type: "between_tools"}` in the body becomes adaptive the same way (neither ingress
+  produces one today). An effort the client did set is kept; llmux drops a
+  `_llmux_thinking_always_on` already in the body and sets its own.
 - **Unchanged.** Every other Claude model, Opus 5.6 included ("accepts the same thinking,
   effort, and tool choice settings as Claude Opus 5.5"), still gets `disabled` for `none`.
 

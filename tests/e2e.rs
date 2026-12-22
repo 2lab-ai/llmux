@@ -9057,6 +9057,22 @@ async fn sonnet_5_6_reaches_the_agent_sdk_with_thinking_on() {
     assert_eq!(sdk["model"], "claude-opus-5-6[1m]");
     assert_eq!(sdk["thinking"], serde_json::json!({"type": "disabled"}));
     assert!(sdk.get("_llmux_thinking_always_on").is_none());
+
+    // The default `opus` route from agy (thoughts on, no level) also lands on
+    // Opus 5.6 since 2026-12-22; an explicit `claude-opus-5-5` stays 5.5
+    // (`agy_claude_through_the_agent_sdk`).
+    let response = post_agy(
+        &proxy,
+        "opus",
+        "streamGenerateContent",
+        &agy_body(serde_json::json!([agy_user("hi")])),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let sdk = fixture.sdk_body();
+    assert_eq!(sdk["model"], "claude-opus-5-6[1m]");
+    assert_eq!(sdk["thinking"], serde_json::json!({"type": "adaptive"}));
+    assert!(sdk.get("_llmux_thinking_always_on").is_none());
 }
 
 // ---------------------------------------------------------------------------

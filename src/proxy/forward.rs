@@ -985,8 +985,10 @@ fn recorded_claude_model(model: Option<&str>, superseded_float: bool) -> Option<
 ///   answers 400 to `disabled`), `none` becomes adaptive thinking at `low`
 ///   effort instead — the replacement Anthropic's migration guide gives —
 ///   and the body carries `_llmux_thinking_always_on: true`, so the bridge's
-///   own thinking-off default (a body with no effort) does the same. Opus 5.6
-///   accepts `disabled` and is shaped like every other model.
+///   own thinking-off default (a body with no effort) does the same. An
+///   explicit `thinking: {type: "disabled"}` or `{type: "between_tools"}`
+///   becomes adaptive too, at `low` unless the body names another effort.
+///   Opus 5.6 accepts `disabled` and is shaped like every other model.
 ///
 /// The hint is reserved: a copy already in the body is removed first, so only
 /// the resolved model decides it.
@@ -1018,6 +1020,25 @@ fn shape_claude_sdk_body(body: &mut serde_json::Value) {
         _ => {}
     }
     if thinking_always_on {
+        let thinking_off = matches!(
+            body.pointer("/thinking/type")
+                .and_then(serde_json::Value::as_str),
+            Some("disabled" | "between_tools")
+        );
+        if thinking_off {
+            body["thinking"] = serde_json::json!({"type": "adaptive"});
+            if body.pointer("/output_config/effort").is_none() {
+                match body
+                    .get_mut("output_config")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    Some(config) => {
+                        config.insert("effort".into(), serde_json::json!("low"));
+                    }
+                    None => body["output_config"] = serde_json::json!({"effort": "low"}),
+                }
+            }
+        }
         body[THINKING_ALWAYS_ON_HINT] = serde_json::json!(true);
     }
 }
@@ -6419,6 +6440,50 @@ mod tests {
             );
             assert_eq!(body["_llmux_thinking_always_on"], true, "{model}");
         }
+    }
+
+    /// An explicit thinking off — `{type: "disabled"}` or `{type:
+    /// "between_tools"}`, both 400 on Sonnet 5.6 — becomes adaptive thinking
+    /// too, at `low` unless the body already names an effort other than
+    /// `none`. Neither ingress produces these forms today (Responses maps
+    /// only `reasoning.effort`; agy only ever asks for adaptive), so this
+    /// guards the Messages body itself. Other models keep them.
+    #[test]
+    fn explicit_thinking_off_on_sonnet_5_6_is_adaptive_thinking() {
+        for off in ["disabled", "between_tools"] {
+            for (effort, sent) in [(None, "low"), (Some("none"), "low"), (Some("high"), "high")] {
+                let mut body = serde_json::json!({
+                    "model": "sonnet",
+                    "thinking": {"type": off}
+                });
+                if let Some(effort) = effort {
+                    body["output_config"] = serde_json::json!({"effort": effort});
+                }
+                let body = shaped(body);
+                assert_eq!(body["model"], "claude-sonnet-5-6[1m]", "{off} {effort:?}");
+                assert_eq!(
+                    body["thinking"],
+                    serde_json::json!({"type": "adaptive"}),
+                    "{off} {effort:?}"
+                );
+                assert_eq!(body["output_config"]["effort"], sent, "{off} {effort:?}");
+                assert_eq!(body["_llmux_thinking_always_on"], true, "{off} {effort:?}");
+            }
+            // Opus 5.6 accepts thinking off: left as it came.
+            let body = shaped(serde_json::json!({
+                "model": "claude-opus-5-6",
+                "thinking": {"type": off}
+            }));
+            assert_eq!(body["thinking"], serde_json::json!({"type": off}));
+            assert!(body.get("output_config").is_none());
+        }
+        // Thinking already on is not touched.
+        let body = shaped(serde_json::json!({
+            "model": "claude-sonnet-5-6",
+            "thinking": {"type": "adaptive"}
+        }));
+        assert_eq!(body["thinking"], serde_json::json!({"type": "adaptive"}));
+        assert!(body.get("output_config").is_none());
     }
 
     /// `_llmux_thinking_always_on` is reserved: llmux alone decides it from
