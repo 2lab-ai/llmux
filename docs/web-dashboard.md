@@ -264,5 +264,45 @@ and the estimated 24-hour trend cover all models independently of the filter.
   each class on the `price_classes` parts the daemon prices separately, and the standard rates on the
   rest of each row. A class with no solved rate falls back to the model's standard rates, which
   understates the estimate. An unbilled refusal costs nothing (2026-11-12, #278, #283).
-- Context fill is the newest main request's input plus cache plus output, set against the model window.
-  A session past 170k tokens counts as a 1M-window session.
+
+### Context fill
+
+Administrators see the estimated percentage on the task list and board. Open
+**작업 상세 → 개요** for the token breakdown. At 80% the console flags the
+session. The percentage can exceed 100%. It does not predict when the client
+will compact the conversation.
+
+- **Usage** comes from the latest successful main response with nonzero usage
+  (`user`, `sdk` or `other`, including tool continuations). Failed or aborted
+  calls, subagents, recaps and compactions do not replace it. Fresh input,
+  cache reads, cache writes and output count once. Extended writes are a subset.
+  Unlike session totals, this excludes earlier turns and sub-inferences.
+- **Window** comes from the selected `/llmux/models` row. Activity and history
+  can record `context_model` for lookup without changing the served `model`
+  used for totals. Without that hint, only the recorded ID or alias is available.
+  For example, 300k on Grok 4.7 is 60%, including its `-build` and `-build-fast`
+  names. [Why this may differ from Claude Code](faq.md#why-does-the-dashboard-show-60-when-claude-code-shows-more-room).
+- **Codex picker**: a validated `codex_context_window` on a Responses activity
+  row takes precedence even after a catalog change. It reflects local cache limits
+  and supported [launcher overrides](models.md#codex-model-picker). For example,
+  500k of a 600k extended Astra picker window is 83%. A raw SDK call to the same
+  endpoint without a picker hint uses public `max_context`: 750k of the 1M row
+  is 75%. Older history and custom catalogs without a hint also use the public
+  row. A zero hint means an unresolved override. Unknown capacity or no
+  measurement hides the percentage.
+
+### Session identity
+
+The client label and icon follow the main turn's protocol, independently of
+which provider served the model. An in-flight request can supply the client
+before the first measurement but cannot replace a measured main turn.
+
+Managed Codex 0.177.4 sends `thread-id` without `metadata.user_id`. For these
+requests, llmux derives a tenant-scoped `codex_session_id` from the thread UUID.
+The administrator's task, activity link, detail and request pages use the same
+`c-<uuid>` display key, live and on replay. It is not a billing or upstream ID.
+Client metadata and labels can name only bare UUIDs. Managed threads use
+captured requests, never local Claude Code transcripts or subagents. Cache keys
+never identify conversations. Without either session signal a request counts
+toward usage but has no card. Members and account managers see only the public
+task summary, not the session ID, model, context or links.

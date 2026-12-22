@@ -1256,6 +1256,43 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
     entries
 }
 
+/// Curated picker ids only. No user-supplied pin or cache text can enter
+/// the launcher header. The proxy validates the hint against the same rows.
+pub(crate) static PICKER_ROWS: std::sync::LazyLock<Vec<ModelEntry>> =
+    std::sync::LazyLock::new(|| {
+        catalog("", "", "")
+            .into_iter()
+            .filter(|r| r.max_context.is_some())
+            .collect()
+    });
+
+/// Session-only Codex provider header, used solely for dashboard estimates.
+pub(crate) const CODEX_WINDOWS_HEADER: &str = "x-llmux-codex-windows";
+
+/// Default and maximum from Codex 0.177.4 (models.json at 50c90d2e,
+/// 2026-12-15). These are picker limits, not the public API's window.
+pub(crate) fn codex_limits(base: &str) -> Option<(u64, u64)> {
+    let default = match base {
+        "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra" => 500_000,
+        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna"
+        | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => 272_000,
+        _ => return None,
+    };
+    Some((default, 872_000))
+}
+
+/// A base row publishes a default, not a cap. Only an unchanged known
+/// default admits larger picker overrides; smaller served caps still win.
+pub(crate) fn codex_picker_ceiling(id: &str, window: Option<u64>) -> Option<u64> {
+    let (default, max) = codex_limits(id.strip_suffix("[1m]").unwrap_or(id))?;
+    let window = window?;
+    Some(if !id.ends_with("[1m]") && window == default {
+        max
+    } else {
+        window.min(max)
+    })
+}
+
 fn codex_entry(
     id: &'static str,
     name: &'static str,

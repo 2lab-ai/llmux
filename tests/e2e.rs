@@ -1544,6 +1544,9 @@ async fn codex_without_safeguards_emits_no_safeguard_results() {
     assert!(message.get("safeguard_results").is_none(), "{message}");
 }
 
+#[path = "e2e/context.rs"]
+mod context;
+
 /// The codex twin of `client_context_window_suffix_is_stripped_before_upstream`:
 /// a raw client (curl / an SDK) sends the `[1m]` context-window annotation
 /// VERBATIM — Claude Code strips it client-side, nothing else does. Without the
