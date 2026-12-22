@@ -312,7 +312,7 @@ mod tests {
         let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
         assert_eq!(
             session_model(&args(&["-p", "hi"]), "opus"),
-            "claude-opus-5-5"
+            "claude-opus-5-6"
         );
         assert_eq!(
             session_model(&args(&["--model", "gpt-6.2-sol[1m]", "-p", "hi"]), "opus"),
@@ -324,14 +324,14 @@ mod tests {
         );
         assert_eq!(
             session_model(&args(&["--model"]), "opus"),
-            "claude-opus-5-5"
+            "claude-opus-5-6"
         );
     }
 
     #[test]
     fn the_model_is_an_id_agy_lists() {
         assert_eq!(model_id("gpt-5.6-sol"), "gpt-5.6-sol");
-        assert_eq!(model_id("opus"), "claude-opus-5-5");
+        assert_eq!(model_id("opus"), "claude-opus-5-6");
         assert_eq!(model_id("gpt-6.2-sol[1m]"), "gpt-6.2-sol");
         assert_eq!(model_id("not-in-catalog"), "not-in-catalog");
         // A bare Gemini 4 family persisted as `agy.default_model` (2026-11-21

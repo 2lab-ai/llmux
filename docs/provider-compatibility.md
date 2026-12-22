@@ -73,7 +73,7 @@ with the same drops and refusals: `max_tokens` is not sent to Codex at all;
 non-null `temperature`/`top_p`/`top_k` and non-empty `stop_sequences` are refused
 with a local 400; prior `thinking` blocks are dropped and there is no reasoning
 continuity across turns. The parent (Claude) keeps the native Messages path.
-An agent on `gemini` / a Gemini 4 alias (`argon`, `neon`, `carbon`, `hydrogen`) gets a local 400 instead: since 2026-10-15 llmux does not
+An agent on `gemini` / a Gemini 4 alias (`argon`, `neon`, `carbon`, `hydrogen`, `helium`) gets a local 400 instead: since 2026-10-15 llmux does not
 forward Claude Code traffic, subagents included, to the gemini group
 ([Gemini](#gemini-no-cap-sent-thought-signatures-replayed)).
 
@@ -186,7 +186,7 @@ recorded model agree for a bare and a Claude Code-shaped request).
 | OpenRouter (`or-*`) | `https://openrouter.ai/api/v1/messages` — a native Anthropic Messages endpoint (`src/config/schema.rs:1191-1205`) | **native Messages, no translation**, but the body IS rewritten: `model` → wire slug, and the SAME unsigned-`thinking` strip as the Claude path (`src/provider/openrouter.rs:143-167`, which calls `anthropic::strip_foreign_thinking` at `:147`); the `anthropic-beta` / `anthropic-dangerous-direct-browser-access` headers are dropped (`:300-314`) |
 | Codex (`gpt-*`, `sol`, `terra`, `luna`) | `https://chatgpt.com/backend-api/codex/responses` — the **ChatGPT subscription gateway**, not the public OpenAI API | **translation** Messages → Responses (`src/provider/responses_request.rs`) |
 | Grok (`grok-*`) | `https://cli-chat-proxy.grok.com/v1/responses` — the **Grok subscription gateway**, not api.x.ai | **translation** Messages → Responses |
-| Gemini (`gemini*`, `argon`, `neon`, `carbon`, `hydrogen`) | `https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse` (config `gemini.upstream`) — the **Antigravity subscription backend** (Google Cloud Code), not the public Gemini API | **translation** Messages → Cloud Code `contents` envelope carrying the account's GCP project (`src/provider/gemini.rs`, [`gemini/spec.md`](gemini/spec.md) §R3) |
+| Gemini (`gemini*`, `argon`, `neon`, `carbon`, `hydrogen`, `helium`) | `https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse` (config `gemini.upstream`) — the **Antigravity subscription backend** (Google Cloud Code), not the public Gemini API | **translation** Messages → Cloud Code `contents` envelope carrying the account's GCP project (`src/provider/gemini.rs`, [`gemini/spec.md`](gemini/spec.md) §R3) |
 
 The two gateways share Responses *syntax* with the vendors' public APIs; that does not make
 their *capabilities* the same. Public API docs are a hypothesis about them, not a receipt.
@@ -353,8 +353,8 @@ Gemini is the Antigravity subscription backend, translated Messages ↔ Cloud Co
   (`neon` → `gemini-4-neon-high`), so the client effort is ignored for them. Only a bare
   family id (`gemini-4-neon`, `gemini-3.8-flash`; accepted, not advertised) takes the
   level from the client effort (`output_config.effort`, or Codex's `reasoning.effort`) and
-  goes upstream as `<family>-<level>`; `xhigh` / `max` / `ultra` become `-xhigh` on Neon
-  and Hydrogen and `-high` elsewhere (`src/provider/gemini.rs` `FAMILIES`; tests
+  goes upstream as `<family>-<level>`; `xhigh` / `max` / `ultra` become `-xhigh` on Neon,
+  Helium (`gemini-helium`, since 2026-12-22) and Hydrogen and `-high` elsewhere (`src/provider/gemini.rs` `FAMILIES`; tests
   `g2_gemini_4_families_take_the_level_from_the_client_effort` and the e2e
   `gemini_messages_ingress_streams_text_for_alias_and_window_ids`). No effort field and no
   `thinkingLevel` reach the backend; whether Gemini 4 also needs `thinkingLevel` is
@@ -508,9 +508,9 @@ Codex sends Responses and the following additional contracts apply:
 
 | Axis | Codex subscription backend | Claude Agent SDK backend |
 |---|---|---|
-| Endpoint/auth | Native gateway Responses, leased Codex token; ingress Bearer is a llmux key | Official SDK 0.3.321 (Claude Code 2.1.321, pinned 2026-11-21), isolated leased Claude OAuth/API key; no direct HTTP fallback |
+| Endpoint/auth | Native gateway Responses, leased Codex token; ingress Bearer is a llmux key | Official SDK 0.3.354 (Claude Code 2.1.354, the Opus 5.6 / Sonnet 5.6 floor; pinned 2026-12-22, was 0.3.321), isolated leased Claude OAuth/API key; no direct HTTP fallback. Inline settings go on argv (`settingsDelivery: 'argv'`), and Claude Code's gateway error replay is off (`CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE=1`) |
 | Output cap | `max_output_tokens` omitted + headers; strict policy rejects | Mapped to SDK `CLAUDE_CODE_MAX_OUTPUT_TOKENS` |
-| Reasoning | Native items/encrypted content preserved; existing model effort policy applies | SDK effort mapped; foreign reasoning history omitted + headers; private signatures are not fabricated |
+| Reasoning | Native items/encrypted content preserved; existing model effort policy applies | SDK effort mapped (`minimal` → `low`, `ultra` → `max`, `none` and no effort → thinking off); on Sonnet 5.6, which cannot turn thinking off, thinking off becomes adaptive thinking at `low` effort ([below](#claude-agent-sdk-thinking-off-on-sonnet-56)); foreign reasoning history omitted + headers; private signatures are not fabricated |
 | Structured output | Native `text.format` reaches the gateway | SDK outputFormat validates the supplied JSON Schema; object and scalar/array/null results return as JSON text |
 | Tools/images | Native function/custom/namespace/additional-tools payloads preserved | Structured transcript and MCP definitions; caller executes tools in Codex; string custom inputs and namespaces restored; user/tool-result images retained |
 | Controls | Native fields reach gateway except reported cap omission | `temperature`, `top_p`, forced tool choice and `parallel_tool_calls:false` rejected400; verbosity omitted+reported |
@@ -523,6 +523,34 @@ Evidence: `tests/e2e.rs::responses_*`, `src/proxy/responses.rs::tests`,
 [Codex frontend guide](codex-frontend/README.md) explains installation, client
 configuration and unsupported stored/background response features. Claude SDK
 adds its own identity/reminders: role/content preservation is not byte-identity.
+
+### Claude Agent SDK: thinking off on Sonnet 5.6
+
+Applies to Codex (Responses) and agy (Gemini API) requests that reach Claude
+through the Agent SDK bridge; Claude Code's own Messages requests pass through
+untouched.
+
+- **Before.** Effort `none` became `thinking: {type: "disabled"}`, and a request with no
+  effort got the bridge's default, also `disabled`.
+- **Why it changed.** Sonnet 5.6 answers 400 ("Thinking can't be disabled") to `disabled` and
+  to `between_tools`; Anthropic's migration guide replaces thinking off with adaptive thinking
+  at `low` effort ([what's new in Sonnet 5.6](https://platform.claude.com/docs/en/models/sonnet-5-6/whats-new-sonnet-5-6),
+  read 2026-12-22). Claude Code 2.1.334 and later resend such a request without the setting,
+  which costs a round trip; the bridge turns that replay off.
+- **Now.** For a model that cannot turn thinking off (`claude_thinking_always_on` in
+  `src/catalog.rs`: `claude-sonnet-5-6`, its `[1m]` and dated spellings, and `sonnet`, which
+  resolves to it), `none` is sent as `output_config.effort: "low"` with
+  `thinking: {type: "adaptive"}` (`shape_claude_sdk_body` in `src/proxy/forward.rs`), and the
+  body carries `_llmux_thinking_always_on: true`, so the bridge also uses adaptive thinking
+  at `low` for a request with no effort. An effort the client did set is kept.
+- **Unchanged.** Every other Claude model, Opus 5.6 included ("accepts the same thinking,
+  effort, and tool choice settings as Claude Opus 5.5"), still gets `disabled` for `none`.
+
+Evidence: `proxy::forward::tests::effort_none_on_sonnet_5_6_is_adaptive_thinking_at_low_effort`,
+`catalog::tests::only_the_sonnet_5_6_family_keeps_thinking_on`, `bridge.test.mjs` ("a model
+that cannot turn thinking off…") and `sdk-integration.test.mjs` ("actual SDK keeps thinking on
+…": the pinned SDK sends `thinking.type: "adaptive"` and `output_config.effort: "low"` to a
+mock endpoint), 2026-12-22. Not probed against the live Claude API through the daemon.
 
 ## Claude Code auto-mode monitors
 

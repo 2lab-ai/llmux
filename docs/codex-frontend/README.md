@@ -116,8 +116,11 @@ prompt content. The SDK transport leg is not a replayable vendor HTTP request.
 Sources: `src/cli/run/codex.rs`, `src/proxy/ingress.rs`, `src/proxy/responses.rs`, `src/proxy/forward.rs`,
 `src/provider/claude_sdk.rs` and [bridge contracts](../../bridge/README.md),
 verified 2026-10-07. Native model schema and provider configuration were checked
-against Codex CLI 0.160.1; SDK is pinned to 0.3.321 (Claude Code 2.1.321, the
-Fable 5.2 floor; was 0.3.292 until 2026-11-21).
+against Codex CLI 0.160.1; SDK is pinned to 0.3.354 (Claude Code 2.1.354, the
+Opus 5.6 / Sonnet 5.6 floor; 0.3.321 from 2026-11-21 until 2026-12-22, 0.3.292
+before). Effort `none` turns Claude's thinking off, except on Sonnet 5.6, which
+cannot: there it is adaptive thinking at `low` effort
+([provider compatibility](../provider-compatibility.md#claude-agent-sdk-thinking-off-on-sonnet-56)).
 
 Codex treats the custom `llmux` provider as lacking remote compaction support,
 so context compaction uses ordinary Responses summarization requests. No separate

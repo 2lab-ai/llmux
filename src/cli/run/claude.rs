@@ -490,9 +490,13 @@ mod tests {
             aliased("claude-fable-5-2[1m]", &["fable", "fable-5-2"]),
             aliased("claude-fable-5-1[1m]", &["fable-5-1"]),
             aliased("claude-fable-5[1m]", &[]),
-            aliased("claude-opus-5-5[1m]", &["opus", "opus-5-5"]),
+            aliased("claude-opus-5-6[1m]", &["opus", "opus-5-6"]),
+            aliased("claude-opus-5-6", &[]),
+            aliased("claude-opus-5-5[1m]", &["opus-5-5"]),
             aliased("claude-opus-5-5", &[]),
-            aliased("claude-sonnet-5-5[1m]", &["sonnet", "sonnet-5-5"]),
+            aliased("claude-sonnet-5-6[1m]", &["sonnet", "sonnet-5-6"]),
+            aliased("claude-sonnet-5-6", &[]),
+            aliased("claude-sonnet-5-5[1m]", &["sonnet-5-5"]),
             aliased("claude-sonnet-5-5", &[]),
             aliased("claude-sonnet-5[1m]", &["sonnet-5"]),
             aliased("claude-sonnet-5", &[]),
@@ -502,8 +506,9 @@ mod tests {
 
     /// The whole point of the export: each Claude Code family var gets the
     /// catalog's OWN id for that alias — the `[1m]` row where one exists, so
-    /// `/model opus` stops resolving to the bare `claude-opus-5-5` (200k on
-    /// Claude Code before 2.1.285; 1M since, behind `ANTHROPIC_BASE_URL`).
+    /// `/model opus` stops resolving to the bare `claude-opus-5-6` (Claude
+    /// Code 2.1.354's own `opus`; the bare 5.x ids ran at 200k on Claude Code
+    /// before 2.1.285, 1M since, behind `ANTHROPIC_BASE_URL`).
     /// Order follows `ALIAS_ENV`, not catalog order.
     #[test]
     fn alias_env_exports_the_catalog_alias_owners() {
@@ -511,14 +516,14 @@ mod tests {
         assert_eq!(
             env,
             vec![
-                ("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-opus-5-5[1m]".into()),
+                ("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-opus-5-6[1m]".into()),
                 (
                     "ANTHROPIC_DEFAULT_FABLE_MODEL",
                     "claude-fable-5-2[1m]".into()
                 ),
                 (
                     "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                    "claude-sonnet-5-5[1m]".into()
+                    "claude-sonnet-5-6[1m]".into()
                 ),
                 ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "claude-haiku-4-5".into()),
             ]
@@ -577,14 +582,14 @@ mod tests {
         assert_eq!(
             alias_env(&rows, |_| false),
             vec![
-                ("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-opus-5-5[1m]".into()),
+                ("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-opus-5-6[1m]".into()),
                 (
                     "ANTHROPIC_DEFAULT_FABLE_MODEL",
                     "claude-fable-5-2[1m]".into()
                 ),
                 (
                     "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                    "claude-sonnet-5-5[1m]".into()
+                    "claude-sonnet-5-6[1m]".into()
                 ),
                 (
                     "ANTHROPIC_DEFAULT_HAIKU_MODEL",

@@ -1479,16 +1479,16 @@ fn run_agy_sets_the_gateway_env_and_the_default_model() {
     );
     let out = String::from_utf8(output.stdout).unwrap();
     assert!(
-        out.starts_with("--model\nclaude-opus-5-5\n-p\nhello\n"),
+        out.starts_with("--model\nclaude-opus-5-6\n-p\nhello\n"),
         "{out}"
     );
     for line in [
         "AGY_LLM_GATEWAY_URL=http://127.0.0.1:45679",
         "AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai",
         "AGY_LLM_GATEWAY_API_KEY=remote-key",
-        "AGY_LLM_GATEWAY_TIER_PRO=claude-opus-5-5",
-        "AGY_LLM_GATEWAY_TIER_FLASH=claude-opus-5-5",
-        "AGY_LLM_GATEWAY_TIER_FLASH_LITE=claude-opus-5-5",
+        "AGY_LLM_GATEWAY_TIER_PRO=claude-opus-5-6",
+        "AGY_LLM_GATEWAY_TIER_FLASH=claude-opus-5-6",
+        "AGY_LLM_GATEWAY_TIER_FLASH_LITE=claude-opus-5-6",
         "AGY_LLM_GATEWAY_CA_CERT=/tmp/ca.pem",
     ] {
         assert!(out.lines().any(|l| l == line), "{line}: {out}");

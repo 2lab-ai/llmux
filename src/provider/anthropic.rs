@@ -27,7 +27,7 @@ use crate::config::AccountCredential;
 /// `model`, strip foreign (unsigned) thinking blocks from `messages` (issue
 /// #116), and give Claude Code's bare `quota` rate-limit probe the Claude Code
 /// system block ([`shape_quota_probe`]). The two model steps run in that order
-/// and compose (`opus` → `claude-opus-5-5[1m]` → `claude-opus-5-5`).
+/// and compose (`opus` → `claude-opus-5-6[1m]` → `claude-opus-5-6`).
 /// Because the alias step runs FIRST, an alias that already carries the client
 /// suffix (`opus[1m]`, `fable[1m]`) must resolve too — that is handled on the
 /// needle side in [`crate::catalog::resolve_claude_alias`].
@@ -541,10 +541,14 @@ mod tests {
     /// the two compose into the real upstream id.
     #[test]
     fn normalize_body_resolves_curated_claude_aliases() {
-        assert_eq!(normalized_model("opus"), "claude-opus-5-5");
+        // `opus` / `sonnet` float to 5.6 since 2026-12-22; the 5.5 version
+        // aliases stay.
+        assert_eq!(normalized_model("opus"), "claude-opus-5-6");
+        assert_eq!(normalized_model("opus-5-6"), "claude-opus-5-6");
         assert_eq!(normalized_model("opus-5-5"), "claude-opus-5-5");
         assert_eq!(normalized_model("opus-5"), "claude-opus-5");
-        assert_eq!(normalized_model("sonnet"), "claude-sonnet-5-5");
+        assert_eq!(normalized_model("sonnet"), "claude-sonnet-5-6");
+        assert_eq!(normalized_model("sonnet-5-6"), "claude-sonnet-5-6");
         assert_eq!(normalized_model("sonnet-5-5"), "claude-sonnet-5-5");
         assert_eq!(normalized_model("sonnet-5"), "claude-sonnet-5");
         // `fable` floats to Fable 5.2 since 2026-11-10; `fable-5-1` stays.
@@ -563,7 +567,7 @@ mod tests {
     #[test]
     fn normalize_body_resolves_an_alias_carrying_the_client_context_suffix() {
         assert_eq!(normalized_model("fable[1m]"), "claude-fable-5-2");
-        assert_eq!(normalized_model("opus[1m]"), "claude-opus-5-5");
+        assert_eq!(normalized_model("opus[1m]"), "claude-opus-5-6");
     }
 
     /// Floating Haiku aliases use the new wire id whatever the body shape.
@@ -744,7 +748,7 @@ mod tests {
 
     #[test]
     fn normalize_body_resolves_aliases_case_insensitively_and_trimmed() {
-        assert_eq!(normalized_model("  OPUS  "), "claude-opus-5-5");
+        assert_eq!(normalized_model("  OPUS  "), "claude-opus-5-6");
     }
 
     /// A real id is not an alias: only the pre-existing suffix strip applies.

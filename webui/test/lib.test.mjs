@@ -316,6 +316,7 @@ test('the provider mark follows the model name, then the backend group', () => {
     ['gpt-6.1-sol', 'codex', 'openai'], ['gpt-6-astra', null, 'openai'], ['sol', null, 'openai'], ['o4-mini', null, 'openai'],
     ['grok-4.7[1m]', 'grok', 'grok'], ['gemini-3-pro', 'gemini', 'gemini'], ['argon', null, 'gemini'],
     ['neon', null, 'gemini'], ['carbon[1m]', null, 'gemini'], ['hydrogen', null, 'gemini'], ['gemini-4-neon-xhigh', null, 'gemini'],
+    ['helium', null, 'gemini'], ['gemini-helium-xhigh', null, 'gemini'], ['heliumx-1', null, 'model'],
     ['carbonara-7b', null, 'model'],                  // the alias words are anchored
     ['anthropic/claude-x', 'openrouter', 'claude'], ['x-ai/grok-5', 'openrouter', 'grok'], ['google/gemma-9', 'openrouter', 'gemini'],
     ['meta-llama/llama-5', 'openrouter', 'model'],     // unknown maker: the generic chip

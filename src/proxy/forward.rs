@@ -970,6 +970,52 @@ fn recorded_claude_model(model: Option<&str>, superseded_float: bool) -> Option<
     })
 }
 
+/// Shape the Messages translation of a Codex (Responses) or agy (Gemini API)
+/// request before the Claude Agent SDK bridge (`bridge/claude-agent.mjs`)
+/// sends it to Claude:
+///
+/// - a curated alias resolves to its catalog id (aliases only: an explicit
+///   Haiku 4.5 id from these frontends stays 4.5, since its record cannot
+///   cheaply know a float; `-m haiku` already reaches Haiku 5.5);
+/// - the efforts Claude lacks map onto its menu: `minimal` → `low`, `ultra`
+///   → `max`, and `none` turns thinking off (`thinking: {type: "disabled"}`,
+///   no effort);
+/// - on a model that cannot turn thinking off
+///   ([`crate::catalog::claude_thinking_always_on`]: Sonnet 5.6, which
+///   answers 400 to `disabled`), `none` becomes adaptive thinking at `low`
+///   effort instead — the replacement Anthropic's migration guide gives —
+///   and the body carries `_llmux_thinking_always_on: true`, so the bridge's
+///   own thinking-off default (a body with no effort) does the same. Opus 5.6
+///   accepts `disabled` and is shaped like every other model.
+fn shape_claude_sdk_body(body: &mut serde_json::Value) {
+    if let Some(model) = body["model"].as_str() {
+        let resolved = crate::catalog::resolve_claude_alias(model).unwrap_or(model);
+        body["model"] = serde_json::json!(resolved);
+    }
+    let thinking_always_on = body["model"]
+        .as_str()
+        .is_some_and(crate::catalog::claude_thinking_always_on);
+    match body
+        .pointer("/output_config/effort")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("none") if thinking_always_on => {
+            body["output_config"] = serde_json::json!({"effort": "low"});
+            body["thinking"] = serde_json::json!({"type": "adaptive"});
+        }
+        Some("none") => {
+            body["output_config"] = serde_json::json!({});
+            body["thinking"] = serde_json::json!({"type": "disabled"});
+        }
+        Some("minimal") => body["output_config"]["effort"] = serde_json::json!("low"),
+        Some("ultra") => body["output_config"]["effort"] = serde_json::json!("max"),
+        _ => {}
+    }
+    if thinking_always_on {
+        body["_llmux_thinking_always_on"] = serde_json::json!(true);
+    }
+}
+
 /// The per-request effort recorded for a CLAUDE request: the raw
 /// `output_config.effort` string the client sent (Claude Code sends
 /// low/medium/high/xhigh/max on the wire), when present; otherwise the
@@ -2611,27 +2657,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 };
                 if served == BackendGroup::Claude {
                     let mut body = body;
-                    match body
-                        .pointer("/output_config/effort")
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        Some("none") => {
-                            body["output_config"] = serde_json::json!({});
-                            body["thinking"] = serde_json::json!({"type":"disabled"});
-                        }
-                        Some("minimal") => {
-                            body["output_config"]["effort"] = serde_json::json!("low")
-                        }
-                        Some("ultra") => body["output_config"]["effort"] = serde_json::json!("max"),
-                        _ => {}
-                    }
-                    if let Some(model) = body["model"].as_str() {
-                        // Aliases only: an explicit Haiku 4.5 id from the Codex
-                        // frontend stays 4.5 (its record cannot cheaply know a
-                        // float); `-m haiku` already reaches Haiku 5.5.
-                        let resolved = crate::catalog::resolve_claude_alias(model).unwrap_or(model);
-                        body["model"] = serde_json::json!(resolved);
-                    }
+                    shape_claude_sdk_body(&mut body);
                     (
                         ProviderRequest {
                             method: Method::POST,
@@ -6310,6 +6336,114 @@ mod tests {
         assert_eq!(claude_effort(br#"{"messages":[]}"#), None);
         assert_eq!(claude_effort(br#"{"output_config":{"effort":"  "}}"#), None);
         assert_eq!(claude_effort(b"not json"), None);
+    }
+
+    /// The Messages body a Codex / agy request becomes before the Agent SDK
+    /// bridge sends it to Claude: the effort a Claude model lacks is mapped
+    /// (`minimal` → `low`, `ultra` → `max`), a curated alias is resolved, and
+    /// `none` turns thinking off — except on a model that cannot turn it off.
+    fn shaped(body: serde_json::Value) -> serde_json::Value {
+        let mut body = body;
+        shape_claude_sdk_body(&mut body);
+        body
+    }
+
+    #[test]
+    fn effort_none_turns_thinking_off_on_a_claude_model_that_allows_it() {
+        for model in [
+            "claude-opus-5-6",
+            "opus",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ] {
+            let body = shaped(serde_json::json!({
+                "model": model,
+                "output_config": {"effort": "none"}
+            }));
+            assert_eq!(body["output_config"], serde_json::json!({}), "{model}");
+            assert_eq!(
+                body["thinking"],
+                serde_json::json!({"type": "disabled"}),
+                "{model}"
+            );
+            assert!(
+                body.get("_llmux_thinking_always_on").is_none(),
+                "{model}: no hint"
+            );
+        }
+        // `opus` now resolves to Opus 5.6, which accepts `disabled` ("the
+        // same thinking, effort, and tool choice settings as Claude Opus 5.5").
+        let body = shaped(serde_json::json!({"model": "opus"}));
+        assert_eq!(body["model"], "claude-opus-5-6[1m]");
+    }
+
+    /// Sonnet 5.6 answers 400 ("Thinking can't be disabled") to `thinking:
+    /// {type: "disabled"}`; Anthropic's migration guide replaces thinking off
+    /// with adaptive thinking at `low` effort. So `none` becomes exactly that,
+    /// for every spelling that reaches Sonnet 5.6 — the `sonnet` alias
+    /// included, since it resolves first — and the body carries the hint the
+    /// bridge reads for its own thinking-off default.
+    #[test]
+    fn effort_none_on_sonnet_5_6_is_adaptive_thinking_at_low_effort() {
+        for (model, wire) in [
+            ("sonnet", "claude-sonnet-5-6[1m]"),
+            ("sonnet[1m]", "claude-sonnet-5-6[1m]"),
+            ("claude-sonnet-5-6", "claude-sonnet-5-6"),
+            ("claude-sonnet-5-6[1m]", "claude-sonnet-5-6[1m]"),
+            ("claude-sonnet-5-6-20261221", "claude-sonnet-5-6-20261221"),
+        ] {
+            let body = shaped(serde_json::json!({
+                "model": model,
+                "output_config": {"effort": "none"}
+            }));
+            assert_eq!(body["model"], wire, "{model}");
+            assert_eq!(
+                body["output_config"],
+                serde_json::json!({"effort": "low"}),
+                "{model}"
+            );
+            assert_eq!(
+                body["thinking"],
+                serde_json::json!({"type": "adaptive"}),
+                "{model}"
+            );
+            assert_eq!(body["_llmux_thinking_always_on"], true, "{model}");
+        }
+    }
+
+    /// Any other effort on Sonnet 5.6 is left alone, but the hint still rides
+    /// along: with no effort the bridge would otherwise default to thinking
+    /// off. The effort mapping of the other levels is model-independent.
+    #[test]
+    fn sonnet_5_6_carries_the_hint_whatever_the_effort() {
+        for (effort, sent) in [
+            (Some("minimal"), Some("low")),
+            (Some("high"), Some("high")),
+            (Some("ultra"), Some("max")),
+            (None, None),
+        ] {
+            let mut body = serde_json::json!({"model": "claude-sonnet-5-6"});
+            if let Some(effort) = effort {
+                body["output_config"] = serde_json::json!({"effort": effort});
+            }
+            let body = shaped(body);
+            assert_eq!(
+                body.pointer("/output_config/effort")
+                    .and_then(serde_json::Value::as_str),
+                sent,
+                "{effort:?}"
+            );
+            assert!(body.get("thinking").is_none(), "{effort:?}");
+            assert_eq!(body["_llmux_thinking_always_on"], true, "{effort:?}");
+        }
+        for (effort, sent) in [("minimal", "low"), ("ultra", "max"), ("medium", "medium")] {
+            let body = shaped(serde_json::json!({
+                "model": "claude-opus-5-6",
+                "output_config": {"effort": effort}
+            }));
+            assert_eq!(body["output_config"]["effort"], sent, "{effort}");
+            assert!(body.get("thinking").is_none(), "{effort}");
+        }
     }
 
     fn oauth_credential(token: &str) -> AccountCredential {

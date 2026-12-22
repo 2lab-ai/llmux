@@ -3233,10 +3233,15 @@ mod tests {
 
     #[test]
     fn normalize_model_resolves_curated_claude_aliases() {
-        assert_eq!(normalize_model("opus"), "claude-opus-5-5");
+        // `opus` / `sonnet` float to 5.6 since 2026-12-22; the 5.5 version
+        // aliases stay on 5.5.
+        assert_eq!(normalize_model("opus"), "claude-opus-5-6");
+        assert_eq!(normalize_model("opus[1m]"), "claude-opus-5-6");
+        assert_eq!(normalize_model("opus-5-6"), "claude-opus-5-6");
         assert_eq!(normalize_model("opus-5-5"), "claude-opus-5-5");
         assert_eq!(normalize_model("opus-5"), "claude-opus-5");
-        assert_eq!(normalize_model("sonnet"), "claude-sonnet-5-5");
+        assert_eq!(normalize_model("sonnet"), "claude-sonnet-5-6");
+        assert_eq!(normalize_model("sonnet-5-6"), "claude-sonnet-5-6");
         assert_eq!(normalize_model("sonnet-5-5"), "claude-sonnet-5-5");
         assert_eq!(normalize_model("sonnet-5"), "claude-sonnet-5");
         // `fable` floats to Fable 5.2 since 2026-11-10; `fable-5-1` stays.
@@ -3273,7 +3278,7 @@ mod tests {
 
     #[test]
     fn normalize_model_is_trimmed_and_case_insensitive_for_aliases() {
-        assert_eq!(normalize_model("  OPUS  "), "claude-opus-5-5");
+        assert_eq!(normalize_model("  OPUS  "), "claude-opus-5-6");
     }
 
     #[test]

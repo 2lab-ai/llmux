@@ -60,6 +60,11 @@ const LEVELS_XHIGH: &[&str] = &["low", "medium", "high", "xhigh"];
 ///   `gemini-4-neon`), not yet verified by llmux on a paid account (#244,
 ///   #310). Neon and Hydrogen serve `xhigh`; Carbon and Argon top out at
 ///   `high` (API model pages, read 2026-11-21).
+/// - `gemini-helium` (added 2026-12-22; GA 2026-12-18): Google publishes all
+///   four level ids, `gemini-helium-xhigh` / `-high` / `-medium` / `-low`,
+///   in the Antigravity headless CLI `agy models` sample and models page
+///   (read 2026-12-22). The API's `minimal` is not on Antigravity. Not yet
+///   served through llmux.
 ///
 /// The catalog lists exactly one `<family>-<level>` row per level here, so
 /// a client picks the level by picking the row; a bare family id stays
@@ -67,6 +72,7 @@ const LEVELS_XHIGH: &[&str] = &["low", "medium", "high", "xhigh"];
 const FAMILIES: &[(&str, &[&str])] = &[
     ("gemini-3.8-flash", LEVELS),
     ("gemini-4-neon", LEVELS_XHIGH),
+    ("gemini-helium", LEVELS_XHIGH),
     ("gemini-4-carbon", LEVELS),
     ("gemini-4-hydrogen", LEVELS_XHIGH),
     ("gemini-4-argon", LEVELS),
@@ -2353,6 +2359,7 @@ mod tests {
         let pin = "gemini-3.8-flash-high";
         for (family, alias, xhigh) in [
             ("gemini-4-neon", "neon", "xhigh"),
+            ("gemini-helium", "helium", "xhigh"),
             ("gemini-4-hydrogen", "hydrogen", "xhigh"),
             ("gemini-4-carbon", "carbon", "high"),
             ("gemini-4-argon", "argon", "high"),
@@ -2407,8 +2414,9 @@ mod tests {
             "gemini-4-argon-disabled"
         );
         // Unknown element names are not aliases: they never reach the
-        // gemini group by name (routing) and fall to the pin here.
-        assert_eq!(resolve_model(Some("helium"), None, pin), pin);
+        // gemini group by name (routing) and fall to the pin here. (`helium`
+        // was one until Gemini Helium shipped, 2026-12-18.)
+        assert_eq!(resolve_model(Some("krypton"), None, pin), pin);
     }
 
     #[test]
@@ -2419,6 +2427,12 @@ mod tests {
         );
         assert_eq!(
             family_levels("gemini-4-hydrogen"),
+            Some(&["low", "medium", "high", "xhigh"][..])
+        );
+        // Antigravity serves `gemini-helium-{xhigh,high,medium,low}`; the
+        // API's `minimal` is not on Antigravity (2026-12-22).
+        assert_eq!(
+            family_levels("gemini-helium"),
             Some(&["low", "medium", "high", "xhigh"][..])
         );
         assert_eq!(
@@ -2461,6 +2475,11 @@ mod tests {
             "gemini-4-hydrogen-high"
         );
         assert_eq!(stamp(json!({"model": "neon"})), "gemini-4-neon-high");
+        assert_eq!(
+            stamp(json!({"model": "helium", "output_config": {"effort": "low"}})),
+            "gemini-helium-high",
+            "an alias is a fixed id"
+        );
         assert_eq!(stamp(json!({"model": "NEON[1m]"})), "gemini-4-neon-high");
         // A Gemini 4 level id is the client's own spelling.
         assert_eq!(
@@ -2710,6 +2729,8 @@ mod tests {
             ("gemini-4-neon", Some("high"), "gemini-4-neon-high"),
             ("gemini-4-neon", Some("xhigh"), "gemini-4-neon-xhigh"),
             ("gemini-4-hydrogen", Some("max"), "gemini-4-hydrogen-xhigh"),
+            ("gemini-helium", Some("xhigh"), "gemini-helium-xhigh"),
+            ("gemini-helium", None, "gemini-helium-high"),
             ("gemini-4-argon", Some("xhigh"), "gemini-4-argon-high"),
             ("gemini-4-carbon", Some("minimal"), "gemini-4-carbon-low"),
             ("gemini-4-argon", None, "gemini-4-argon-high"),
