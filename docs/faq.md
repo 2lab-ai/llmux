@@ -2,13 +2,42 @@
 
 ## I have several Claude subscriptions. How do I see what is left on each?
 
-Run `llmux login` once per account. Islands, the macOS notch app, then shows each account's 7-day window with its reset timer:
+Run `llmux login` once per account. Islands, the desktop app for macOS and Linux, then shows each account's 7-day window with its reset timer:
 
 ```bash
 brew install --cask 2lab-ai/tap/llmux-islands
 ```
 
 The TUI (`llmux dashboard`) shows the same windows. See [llmux-islands.md](llmux-islands.md).
+
+## What would my subscription usage cost at API prices?
+
+Run `llmux dashboard` and press `U`. The usage tab shows an API-price estimate per model for each hour, day or month. It is an estimate, not your bill.
+
+llmux prices each request on its own, using the provider's published API rates:
+
+- **Prompt length.** A long prompt puts the whole request on the provider's long-context rates: over 272,000 tokens on GPT models, 200,000 or more on Grok, over 100,000 on Claude Haiku 5.5. The prompt includes cache reads and cache writes. llmux has no long-context rate for other models.
+- **Cache.** Cache reads and cache writes have their own rates. Writes with a longer lifetime (1 hour on Claude, 12 hours on GPT) are priced separately.
+
+What the estimate leaves out:
+
+- Requests that did not go through llmux. It does not read the session logs of Claude Code or Codex.
+- Models with no known rate. They show `—`, and the total is marked as incomplete.
+- Long-context rates on requests recorded before 2026-11-12. Those keep the standard rates.
+
+The rates ship with each llmux release. You can replace them with the [`pricing` setting](configuration.md#reference-price-overrides-pricing). See [per-request price classes](models.md#per-request-price-classes) for every rate and the date it was read, and the [usage tab](operational-reference.md#usage-tab-calendar-usage--cost) for how to read the table.
+
+## Can I track the subscriptions I already have without another monthly fee?
+
+Yes. llmux is free and open source ([MIT](../LICENSE)) and runs on your own computer. You keep paying Anthropic, OpenAI, xAI or Google for the subscriptions themselves.
+
+It shows the weekly quota left and the reset time for each Claude, Codex (ChatGPT), Grok and Gemini account. The limits are:
+
+- **Platforms.** The Islands app needs macOS 14 or later on Apple silicon, or Linux with glibc 2.39+, Qt 6.8+ and the [other requirements](llmux-islands.md#requirements). The command-line tool also runs on Intel Macs. There is no Windows build.
+- **Accounts with no weekly quota.** API-key and OpenRouter accounts are pay-as-you-go, so there is no weekly reading to show. A Grok account on a monthly plan has none either. If you add an Anthropic API key, Anthropic bills the requests it serves.
+- **Small probe requests.** To read a quiet Claude or Codex account, llmux may send it up to four 1-token requests an hour. Set [`proxy.idle_probe.enabled`](configuration.md#idle-probe-cold-account-refresh) to `false` to stop them.
+- **Provider terms.** Using a subscription through another client depends on that provider's current policy ([compliance](../README.md#compliance--caveats)). Google says that using Antigravity through third-party tools violates its terms, and it has suspended accounts for it. Read [Gemini accounts](configuration.md#gemini-accounts) before you add one.
+- **One person.** llmux is for your own accounts, not for [sharing across a team](#is-llmux-for-sharing-accounts-across-a-team).
 
 ## Can a Claude Code subagent run on GPT or Grok?
 
