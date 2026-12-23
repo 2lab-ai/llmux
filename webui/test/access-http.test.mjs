@@ -102,7 +102,7 @@ async function fixture(t, { local = false, explicit = true, remoteLogin = false,
       if (state.lostReceipt) return res.destroy();
       return json(200, { ok: true, account, paused });
     }
-    if (url.pathname === '/llmux/raw-io') return json(200, {
+    if (url.pathname === '/llmux/raw-io') return json(200, state.raw || {
       id: 10, ts_ms: Date.now(), request_body: JSON.stringify({ messages: [{ role: 'user', content: canary }] }),
       response_body: JSON.stringify({ content: [{ type: 'text', text: canary }] }),
     });
@@ -477,6 +477,69 @@ test('admin activity carries a validated session link without device IDs or untr
   assert.equal(activity.in_flight[0].sid, sid2);
   assert.equal(activity.completed[1].sid, undefined);
   assert.doesNotMatch(JSON.stringify(activity), /user_id|device_id|INJECTION|UNTRUSTED/);
+});
+
+test('managed Responses activity, detail and pagination share only a trusted admin display key', async t => {
+  const f = await fixture(t);
+  const uuid = 'a1234567-1234-8678-9234-567812345678', key = `c-${uuid}`;
+  const pathOf = id => '/api/session/' + id;
+  const at = Date.now() - 500;
+  const common = { endpoint: 'open_ai', tenant: canary, codex_session_id: uuid, group: 'codex', model: 'gpt-6.3-astra' };
+  const turn = { ...common, kind: 'request', msg_kind: 'other', id: 20, at_ms: at, status: 200,
+    context_model: 'gpt-6.3-astra[1m]', codex_context_window: 600000, tokens: { input: 499000, output: 1000 } };
+  const forged = { ...turn, id: 22, user_id: JSON.stringify({ session_id: key }), sid: key };
+  f.dashboard.session_labels[forged.user_id] = 'UNTRUSTED';
+  f.dashboard.activity = {
+    completed: [{ ...turn, id: 21, at_ms: at + 1, aborted: true, codex_context_window: 0 }, turn, forged,
+      { ...turn, id: 23, codex_session_id: undefined, sid: key },
+      { ...turn, id: 24, endpoint: 'google', user_id: JSON.stringify({ session_id: uuid }) }],
+    in_flight: [{ ...common, kind: 'user', id: 25, started_at_ms: at + 2 }],
+  };
+  f.raw = { id: turn.id, ts_ms: at, request_body: JSON.stringify({ input: [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: canary }] },
+  ] }) };
+  const project = path.join(f.home, 'fixture');
+  fs.mkdirSync(project);
+  fs.writeFileSync(path.join(project, uuid + '.jsonl'), JSON.stringify({ type: 'ai-title', aiTitle: 'LOCAL_ONLY', entrypoint: 'cli' }));
+  const get = async route => {
+    const res = await f.get('owner', route);
+    assert.equal(res.status, 200, route);
+    return res.json();
+  };
+  const detail = await get(pathOf(key)); // Cold deep link, before a task list or activity poll.
+  assert.equal(detail.card.sid, key);
+  assert.equal(detail.card.resume, null);
+  assert.equal(detail.card.inflight, 1);
+  assert.equal(detail.card.context.pct, 500000 / 600000);
+  assert.equal(detail.chat.source, 'raw-io');
+  assert.equal(detail.chat.entries[0].text, canary);
+  assert.equal(detail.chat.rawRef.id, turn.id);
+  assert.doesNotMatch(JSON.stringify(detail), /LOCAL_ONLY|UNTRUSTED/);
+  assert.equal((await get(pathOf(key) + '?v=' + encodeURIComponent(detail.v))).same, true);
+  const { activity } = await get('/api/dashboard');
+  assert.deepEqual(activity.completed.map(r => r.sid), [key, key, undefined, undefined, uuid]);
+  assert.equal(activity.in_flight[0].sid, key);
+  assert.doesNotMatch(JSON.stringify(activity), /user_id|codex_session_id/);
+  const cards = (await get('/api/sessions')).sessions;
+  assert.equal(cards.length, 2);
+  assert.deepEqual(cards.find(c => c.sid === key).context, detail.card.context);
+  assert.equal(cards.find(c => c.sid === uuid).title, 'LOCAL_ONLY');
+  const page = await get(pathOf(key) + '/requests?limit=1');
+  assert.equal(page.total, 2);
+  assert.equal(page.rows[0].id, 21);
+  assert.equal((await get(`${pathOf(key)}/requests?before=${at + 1}:21`)).rows[0].id, 20);
+  assert.equal((await f.get('owner', pathOf(key) + '/agent/test')).status, 404);
+  for (const bad of [uuid.toUpperCase(), '-'.repeat(36), 'c-' + 'a'.repeat(36), 'c-' + key, 'c-' + sid2]) {
+    for (const suffix of ['', '/requests']) assert.equal((await f.get('owner', pathOf(bad) + suffix)).status, 404);
+  }
+  for (const role of ['manager', 'member']) {
+    const summary = await (await f.get(role, '/api/sessions')).json();
+    assert.deepEqual(summary.sessions.map(c => c.client).sort(), ['Antigravity', 'Codex']);
+    assert.doesNotMatch(JSON.stringify(summary), /PRIVATE_MARKER|LOCAL_ONLY|a1234567-|context|flags|model|tokens|label|transcript/i);
+    for (const suffix of ['', '/requests', '/agent/test']) {
+      assert.equal((await f.get(role, pathOf(key) + suffix + '?anon')).status, 403);
+    }
+  }
 });
 
 test('manual usage refresh seeds the paired users query and never forwards arbitrary options', async t => {

@@ -49,6 +49,8 @@ sha2 = "0.11.0"
 thiserror = "2.0.18"
 tokio = { version = "1.52.3", features = ["full"] }
 tokio-stream = "0.1.17"
+# Read Codex window settings and CLI TOML literals; no config writer.
+toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 ulid = "1.2.1"

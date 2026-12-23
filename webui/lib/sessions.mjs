@@ -16,19 +16,42 @@ export const SOMA_ROOT = process.env.SOMA_CLAUDE_ROOT || '/opt/soma-work/dev/.cl
 export const ROOTS = (process.env.TRANSCRIPT_ROOTS || [path.join(HOME, '.claude/projects'), SOMA_ROOT].join(','))
   .split(',').map(s => s.trim()).filter(Boolean);
 
-const SID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// Only display keys may include c-. Metadata, labels and local transcripts use bare UUIDs.
+export const validUuid = s => typeof s === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(s);
+export const validSid = s => typeof s === 'string' && validUuid(s.replace(/^c-/, ''));
 
 export function parseUid(uid) {
-  if (!uid) return null;
-  try { const j = JSON.parse(uid); return j && typeof j.session_id === 'string' && SID.test(j.session_id) ? { sid: j.session_id, device: j.device_id || '', accountUuid: j.account_uuid || '' } : null; } catch {}
-  const m = /session_([0-9a-f-]{36})/.exec(uid);
-  return m && SID.test(m[1]) ? { sid: m[1], device: '', accountUuid: '' } : null;
+  if (typeof uid !== 'string' || !uid) return null;
+  try {
+    const j = JSON.parse(uid);
+    return validUuid(j?.session_id) ? { sid: j.session_id, device: j.device_id || '', accountUuid: j.account_uuid || '' } : null;
+  } catch {
+    const sid = /(?:^|_)session_([0-9a-f-]{36})$/.exec(uid)?.[1];
+    return validUuid(sid) ? { sid, device: '', accountUuid: '' } : null;
+  }
+}
+
+// Managed Codex lacks metadata.user_id. The proxy supplies a tenant-scoped,
+// display-only thread key; never interpret prompt-cache affinity as a session.
+export function rowSession(row) {
+  if (row.user_id != null) return parseUid(row.user_id);
+  const sid = row.codex_session_id;
+  return row.endpoint === 'open_ai' && validUuid(sid)
+    ? { sid: `c-${sid}`, device: '', accountUuid: '' } : null;
 }
 
 // soma-work and Claude Code one-shot side calls (safety review, card titles, summaries, recaps,
 // next-prompt suggestions). Each opens its own 1–3 request "session"; they are not work a person did.
 export const AUX_RE = /SAFETY REVIEWER|Summarize this AI assistant response|<session-title-pending>|Output ONLY a JSON object|Recap in under \d+ words|\[SUGGESTION MODE|Generate a concise[^.\n]{0,40}title|Write a 5-10 word title|Use the Bash tool exactly once to run this exact command/i;
-const MAIN_KINDS = new Set(['user', 'sdk', 'other', 'compact', 'recap']);
+const MAIN_KINDS = new Set(['user', 'sdk', 'other']); // includes tool-result continuations
+const modelKey = id => typeof id === 'string' ? id.trim().toLowerCase() : '';
+const successful = r => Number.isInteger(r.status) && r.status >= 200 && r.status < 300 && !r.aborted && !r.price_class?.unbilled;
+const measured = r => {
+  if (!successful(r) || !r.tokens) return false;
+  const t = r.tokens;
+  const counts = [t.input, t.cache_read, t.cache_creation, t.output];
+  return counts.every(n => n == null || (Number.isSafeInteger(n) && n >= 0)) && counts.some(n => n > 0);
+};
 const SOMA_CWD = /^\/(?:private\/)?tmp\/U[0-9A-Z]+\/session_/;
 const HOUR = 3600000;
 const RETIRED_ACTIVE_MS = 24 * HOUR;
@@ -82,7 +105,8 @@ export class SessionIndex {
     this.metaQueue = [];
     this.metaBusy = false;
     this.rates = new Map(); this.avg = new Map();
-    this.models = new Map();     // model id -> max_context
+    this.models = new Map();     // exact catalog id or alias -> catalog row
+    this.modelRevision = 0;
     this.fetchRaw = fetchRaw;
     this.host = host;
     this.somaDevices = new Set();
@@ -92,7 +116,7 @@ export class SessionIndex {
   get(sid) {
     let s = this.sessions.get(sid);
     if (!s) {
-      s = { sid, device: '', accountUuid: '', rows: new Map(), inflight: [], first_ms: null, last_ms: null, clients: new Set(), tenants: new Map(), kinds: new Map(), prompts: [], firstExcerpt: null };
+      s = { sid, device: '', accountUuid: '', rows: new Map(), inflight: [], first_ms: null, last_ms: null, clients: new Set(), tenants: new Map(), prompts: [], firstExcerpt: null };
       this.sessions.set(sid, s);
     }
     return s;
@@ -120,7 +144,7 @@ export class SessionIndex {
     }
     const live = new Map();
     for (const r of (doc.activity && doc.activity.in_flight) || []) {
-      const p = parseUid(r.user_id); if (!p) continue;
+      const p = rowSession(r); if (!p) continue;
       if (!live.has(p.sid)) live.set(p.sid, []);
       live.get(p.sid).push(r);
       if (r.tenant) { const s = this.get(p.sid); s.tenants.set(r.tenant, (s.tenants.get(r.tenant) || 0) || 1); }
@@ -133,7 +157,46 @@ export class SessionIndex {
     }
   }
 
-  setModels(list) { for (const m of list || []) { if (!m || !m.id || !m.max_context) continue; const base = m.id.replace(/\[1m\]$/, ''); if (!m.id.endsWith('[1m]') || !this.models.has(base)) this.models.set(base, m.max_context); } }
+  setModels(list) {
+    if (!Array.isArray(list)) return;
+    const models = new Map();
+    for (const m of list) {
+      const id = modelKey(m?.id), aliases = m?.aliases ?? [];
+      if (!id || !Array.isArray(aliases) || !aliases.every(modelKey)) return;
+      models.set(id, m);
+      for (const alias of aliases) models.set(modelKey(alias), m);
+    }
+    this.models = models;
+    this.modelRevision++; // An already-open detail can gain a window without another request.
+  }
+
+  contextWindow(model, endpoint, pickerWindow) {
+    const id = modelKey(model);
+    if (!id) return null;
+    const base = id.replace(/\[1m\]$/, '');
+    if (base.endsWith('[1m]')) return null;
+    // The proxy validated this turn against the picker at launch, not today's catalog.
+    if (endpoint === 'open_ai' && pickerWindow != null) {
+      return Number.isSafeInteger(pickerWindow) && pickerWindow > 0 ? pickerWindow : null;
+    }
+    let row = this.models.get(id);
+    if (!row && id !== base) {
+      // A suffixed alias (sol[1m]) selects its owner's twin when present.
+      const owner = this.models.get(base);
+      const twin = modelKey(owner?.id).replace(/\[1m\]$/, '') + '[1m]';
+      row = this.models.get(twin) ?? owner;
+    } else if (!row && /^(claude-fable-|claude-opus-4-8$)/.test(id)) {
+      // Native 1M, only listed with a suffix. Opus 4.6 needs explicit opt-in.
+      row = this.models.get(id + '[1m]');
+    }
+    // These two served ids share 4.7's published window (docs/models.md).
+    const served = modelKey(row?.id || base).replace(/\[1m\]$/, '');
+    if (row?.max_context == null && ['grok-4.7-build', 'grok-4.7-build-fast'].includes(served)) {
+      row = this.models.get('grok-4.7');
+    }
+    const win = row?.max_context;
+    return Number.isSafeInteger(win) && win > 0 ? win : null;
+  }
 
   setUser(tenant, fields) {
     if (!tenant) return;
@@ -160,16 +223,15 @@ export class SessionIndex {
     if (this.byId.size > 200000) this.byId.delete(this.byId.keys().next().value);
     if (r.tenant && r.client_name) this.setUser(r.tenant, { name: r.client_name });
     this.agg(r);
-    const p = parseUid(r.user_id); if (!p) return;
+    const p = rowSession(r); if (!p) return;
     const s = this.get(p.sid);
     if (p.device && !s.device) s.device = p.device;
     const key = r.id + ':' + r.at_ms;
-    const { user_id, excerpt, client_name, ...row } = r;
+    const { user_id, codex_session_id, sid, excerpt, client_name, ...row } = r;
     s.rows.set(key, row);
     if (client_name) s.clients.add(client_name);
     if (r.tenant) s.tenants.set(r.tenant, (s.tenants.get(r.tenant) || 0) + 1);
     const kind = r.msg_kind || 'other';
-    s.kinds.set(kind, (s.kinds.get(kind) || 0) + 1);
     if (excerpt) {
       const ex = String(excerpt).slice(0, 600);
       if (!s.firstExcerpt || r.at_ms < s.firstExcerptAt) { s.firstExcerpt = ex; s.firstExcerptAt = r.at_ms; }
@@ -250,7 +312,7 @@ export class SessionIndex {
       if (!line.startsWith('{')) continue;
       let o; try { o = JSON.parse(line); } catch { continue; }
       if (!o.ts_ms) continue;
-      this.addRow({ kind: 'request', id: o.id, at_ms: o.ts_ms, method: o.method, path: o.path, endpoint: o.endpoint, account: o.account, status: o.status, duration_ms: o.duration_ms, tokens: o.tokens, group: o.group, model: o.model, effort: o.effort, fast: o.fast, ttfb_ms: o.ttfb_ms, ttft_ms: o.ttft_ms, gen_ms: o.gen_ms, aborted: o.aborted, msg_kind: o.kind, tenant: o.tenant, user_id: o.user_id, excerpt: o.excerpt, sub_usage: o.sub_usage, price_class: o.price_class, cost_usd: null, _hist: true });
+      this.addRow({ kind: 'request', id: o.id, at_ms: o.ts_ms, method: o.method, path: o.path, endpoint: o.endpoint, account: o.account, status: o.status, duration_ms: o.duration_ms, tokens: o.tokens, group: o.group, model: o.model, context_model: o.context_model, codex_context_window: o.codex_context_window, codex_session_id: o.codex_session_id, effort: o.effort, fast: o.fast, ttfb_ms: o.ttfb_ms, ttft_ms: o.ttft_ms, gen_ms: o.gen_ms, aborted: o.aborted, msg_kind: o.kind, tenant: o.tenant, user_id: o.user_id, excerpt: o.excerpt, sub_usage: o.sub_usage, price_class: o.price_class, cost_usd: null, _hist: true });
       this.backfill.rows++;
     }
     this.backfill.state = 'done';
@@ -263,7 +325,7 @@ export class SessionIndex {
       let dirs = []; try { dirs = fs.readdirSync(root); } catch { continue; }
       for (const d of dirs) {
         let names = []; try { names = fs.readdirSync(path.join(root, d)); } catch { continue; }
-        for (const n of names) if (n.endsWith('.jsonl') && n.length === 42) this.files.set(n.slice(0, 36), path.join(root, d, n));
+        for (const n of names) if (n.endsWith('.jsonl') && validUuid(n.slice(0, -6))) this.files.set(n.slice(0, -6), path.join(root, d, n));
       }
     }
     this.somaDevices = new Set();
@@ -276,24 +338,26 @@ export class SessionIndex {
     return this.userOf(best);
   }
 
-  contextOf(rows, model) {
-    const main = rows.filter(r => MAIN_KINDS.has(r.msg_kind) && r.tokens);
-    const r = main[main.length - 1];
-    if (!r) return null;
+  contextOf(r) {
+    if (!r || !modelKey(r.model)) return null;
+    const model = r.context_model || r.model;
+    const window = this.contextWindow(model, r.endpoint, r.codex_context_window);
+    if (!window) return null;
     const t = r.tokens;
-    const used = (t.input || 0) + (t.cache_read || 0) + (t.cache_creation || 0) + (t.output || 0);
-    let win = this.models.get(model) || 200000;
-    if (used > win || used > 170000) win = Math.max(win, 1000000); // 200k sessions auto-compact before ~170k
-    return { used, window: win, pct: used / win, parts: { input: t.input || 0, cacheRead: t.cache_read || 0, cacheWrite: t.cache_creation || 0, output: t.output || 0 }, model: r.model };
+    const parts = { input: t.input || 0, cacheRead: t.cache_read || 0, cacheWrite: t.cache_creation || 0, output: t.output || 0 };
+    const used = parts.input + parts.cacheRead + parts.cacheWrite + parts.output;
+    return { used, window, pct: used / window, parts, model };
   }
 
   card(s, now = Date.now()) {
-    let file = this.files.get(s.sid);
+    let file = validUuid(s.sid) && this.files.get(s.sid);
     const t = file ? transcriptMeta(file) : null;
     if (file && !t) { this.files.delete(s.sid); file = null; } // transcript deleted since the last scan
     const rm = this.meta.get(s.sid) || null;
-    const rows = [...s.rows.values()].sort((a, b) => a.at_ms - b.at_ms);
+    const rows = [...s.rows.values()].sort(byTime);
     const main = rows.filter(r => MAIN_KINDS.has(r.msg_kind));
+    const subagentRequests = rows.filter(r => r.msg_kind === 'subagent').length;
+    const active = main.findLast(measured);
     const sum = (f) => rows.reduce((a, r) => a + (f(r) || 0), 0);
     const last = Math.max(s.last_ms || 0, (t && t.last_ts) || 0) || null;
     const running = s.inflight.length > 0 || (t && now - t.last_ts < 15000);
@@ -315,18 +379,21 @@ export class SessionIndex {
     const aux = rows.length <= 3 && AUX_RE.test(probe) && s.prompts.every(p => AUX_RE.test(p.text));
     const place = (file && file.startsWith(SOMA_ROOT)) || SOMA_CWD.test(cwd || '') || (!file && s.device && this.somaDevices.has(s.device)) ? 'soma-work'
       : file ? 'host' : 'remote';
-    const codex = rows.some(r => r.group === 'codex');
+    const endpoint = (active || s.inflight.findLast(r => MAIN_KINDS.has(r.kind)) || main.at(-1) || s.inflight.at(-1))?.endpoint;
     const entry = (t && t.entrypoint) || (rm && rm.entrypoint) || null;
-    const kind = codex ? 'Codex' : !entry || entry === 'cli' ? 'Claude Code' : /sdk/.test(entry) ? 'SDK' : 'Claude Code';
+    const kind = endpoint === 'open_ai' ? 'Codex' : endpoint === 'google' ? 'Antigravity'
+      : /sdk/.test(entry || '') ? 'SDK' : 'Claude Code';
     const client = place === 'soma-work' ? 'soma-work' : /\/soul\//.test(cwd || '') ? 'soma' : kind;
     const accounts = {}; for (const r of rows) if (r.account) accounts[r.account] = (accounts[r.account] || 0) + 1;
     const models = {}; for (const r of rows) if (r.model) models[r.model] = (models[r.model] || 0) + 1;
-    const model = (t && t.model) || Object.entries(models).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+    // Keep the legacy label for sessions without any measured turn. It must
+    // never supply a window or override a measured switch (even to an unknown id).
+    const model = active ? active.model || null : (t && t.model) || Object.entries(models).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
     const costEst = rows.reduce((a, r) => a + this.price(r), 0);
     const cost1h = rows.filter(r => r.at_ms > now - HOUR).reduce((a, r) => a + this.price(r), 0);
     const req10m = rows.filter(r => r.at_ms > now - 10 * 60000).length;
     const err30m = rows.filter(r => r.at_ms > now - 30 * 60000 && (r.status >= 400 || r.aborted)).length;
-    const ctx = this.contextOf(rows, model);
+    const ctx = this.contextOf(active);
     const lastPromptAt = s.prompts.length ? Math.max(...s.prompts.map(p => p.at)) : null;
     const flags = [];
     if (cost1h >= FLAGS.burstCostHour) flags.push({ id: 'cost', text: `1시간 $${cost1h.toFixed(0)}`, tone: 'danger' });
@@ -351,16 +418,16 @@ export class SessionIndex {
       model,
       // the backend group that served the model (claude / codex / grok / openrouter / gemini): names the
       // provider mark when the model name alone does not
-      group: (model && rows.findLast(r => r.model === model && r.group) || {}).group || null,
-      effort: (main[main.length - 1] || {}).effort || null,
+      group: active ? active.group || null : rows.findLast(r => model && r.model === model && r.group)?.group || null,
+      effort: (active || main.at(-1))?.effort || null,
       firstPrompt: firstPrompt.slice(0, 300) || null,
       lastPrompt: lastPrompt.slice(0, 300) || null,
       prompts: s.prompts.length || (t && t.prompts) || (rm && rm.promptCount) || 0,
       first_ms: s.first_ms || (t && t.first_ts) || null, last_ms: last,
       inflight: s.inflight.length,
       inflightKinds: s.inflight.map(r => r.kind),
-      requests: rows.length, mainRequests: main.length, subagentRequests: s.kinds.get('subagent') || 0,
-      sideRequests: ['title', 'status', 'recap', 'suggest', 'count', 'compact', 'audit'].reduce((a, k) => a + (s.kinds.get(k) || 0), 0),
+      requests: rows.length, mainRequests: main.length, subagentRequests,
+      sideRequests: rows.length - main.length - subagentRequests,
       errors: rows.filter(r => r.status >= 400 || r.aborted).length,
       // Session totals count each request's sub-usages too (#278), as its cost does.
       tokens_in: sum(r => { const t = rowTokens(r); return t.input + t.cache_read + t.cache_creation; }),
@@ -383,7 +450,7 @@ export class SessionIndex {
     const cards = [];
     const auxBy = {};
     for (const s of this.sessions.values()) {
-      if (!s.rows.size && !s.inflight.length && !this.files.has(s.sid)) continue; // label-only, nothing to show
+      if (!s.rows.size && !s.inflight.length && !(validUuid(s.sid) && this.files.has(s.sid))) continue; // label-only, nothing to show
       let c; try { c = this.card(s, now); } catch { console.error('[sessions] card unavailable'); continue; }
       if (c.aux) { const k = (c.owner && c.owner.tenant) || 'local'; auxBy[k] = (auxBy[k] || 0) + 1; if (!aux) continue; }
       cards.push(c);
@@ -407,8 +474,9 @@ export class SessionIndex {
 
   newestMainRow(sid) {
     const rows = this.rowsFor(sid);
-    for (let i = rows.length - 1; i >= 0; i--) if (MAIN_KINDS.has(rows[i].msg_kind) && rows[i].status < 400) return rows[i];
-    return rows.filter(r => r.status < 400).pop() || null;
+    // Chat can still recover an unmetered response. Never select a failed
+    // stream just because its initial HTTP status was successful.
+    return rows.findLast(r => MAIN_KINDS.has(r.msg_kind) && successful(r)) || rows.findLast(successful) || null;
   }
 
   async loadMeta(sid) {
@@ -486,8 +554,11 @@ export class SessionIndex {
 
   // Chat entries. Prefer the local transcript; fall back to the newest main-thread raw-io record.
   async chat(sid, fetchRaw) {
-    this.refreshFiles();
-    const file = this.files.get(sid);
+    let file;
+    if (validUuid(sid)) {
+      this.refreshFiles();
+      file = this.files.get(sid);
+    }
     const rows = this.rowsFor(sid);
     if (file) {
       const tr = readTranscript(file);
@@ -517,6 +588,7 @@ export class SessionIndex {
   }
 
   subagentChat(sid, aid) {
+    if (!validUuid(sid)) return null;
     const file = this.files.get(sid); if (!file) return null;
     const a = listSubagents(file).find(x => x.id === aid); if (!a) return null;
     const tr = readTranscript(a.file);
@@ -537,6 +609,7 @@ function sidechainMsgs(file) {
 // OpenAI Responses `input` items -> Anthropic-shaped messages (Codex sessions).
 function responsesInputToMessages(body) {
   let j; try { j = JSON.parse(body); } catch { return []; }
+  if (typeof j.input === 'string') return [{ role: 'user', content: j.input }];
   const out = [];
   for (const it of j.input || []) {
     if (it.type === 'message' || (!it.type && it.role)) {

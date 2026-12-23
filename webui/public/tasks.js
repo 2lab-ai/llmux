@@ -1,6 +1,6 @@
 import { icon } from '/ui/icons.js';
 import {
-  boardCard, bucketOf, flagsOf, isAdmin, ownerOptions, pageOf, readFilters, sourceOf, statusGroups, statusName, taskGroups, taskQuery, tokenCount, validSid, taskTime, recentActivity,
+  boardCard, bucketOf, clientGlyph, flagsOf, isAdmin, ownerOptions, pageOf, readFilters, sourceOf, statusGroups, statusName, taskGroups, taskQuery, tokenCount, validSid, taskTime, recentActivity,
 } from './shell.js';
 
 const X = window.X;
@@ -23,8 +23,10 @@ function taskRow(c, admin, now) {
   const title = String(c.title || '제목 없음');
   const owner = c.owner?.short || c.owner?.name || '미지정';
   const hue = Number(c.owner?.hue ?? 7);
-  const sub = [c.project, c.branch !== 'HEAD' && c.branch].filter(Boolean).join(' / ');
-  const flags = flagsOf(c);
+  const flags = admin ? flagsOf(c) : [];
+  // Keep the session total in its own column. Above 80% the warning already names the fill.
+  const fill = admin && c.context && !flags.some(f => f.id === 'context') ? `컨텍스트 ${Math.round(c.context.pct * 100)}%` : '';
+  const sub = admin ? [fill, [c.project, c.branch !== 'HEAD' && c.branch].filter(Boolean).join(' / ')].filter(Boolean).join(' · ') : '';
   const start = c.first_ms ? X.when(c.first_ms) + ' 시작' : '';
   const source = sourceOf(c);
   const id = admin && validSid(c.sid) ? c.sid : null;
@@ -39,7 +41,7 @@ function taskRow(c, admin, now) {
       ${flags.length || sub ? `<span class="task-note">${flags.map(f => `<span class="${f.tone === 'danger' ? 'bad' : 'warn'}">${E(f.text)}</span>`).join(' ')} ${E(sub)}</span>` : ''}
     </span>
     <span class="task-status"><span class="state-icon" aria-hidden="true">${bucket === 'running' ? icon('play') : bucket === 'waiting' ? icon('clock') : icon('archive')}</span>${E(statusName(c))}</span>
-    ${admin ? `<span class="task-origin">${E(source)}</span>` : ''}
+    ${admin ? `<span class="task-origin" title="${E(c.kind || source)}">${X.mark(clientGlyph(c))}${E(source)}</span>` : ''}
     ${admin ? `<span class="task-model" title="${E(c.model)}">${X.mark(c.model, c.group)}${E(model || '—')}</span>
       <span class="task-tokens" title="입력 ${counts(c.tokens_in)} / 출력 ${counts(c.tokens_out)}">${X.n(tokenCount(c))}<span class="phone-unit"> 토큰</span></span>` : ''}
     <span class="task-requests"><span class="phone-unit">요청 </span>${counts(c.requests)}<span class="phone-unit">건</span>${c.errors ? `<span class="task-error" title="오류 ${counts(c.errors)}건">${icon('alert', { label: `오류 ${counts(c.errors)}건`, size: 13 })}</span>` : ''}</span>
@@ -167,8 +169,8 @@ export function createTasks(ctx, onFilter) {
       const pagination = pageLinks(key, section.page, section.pages);
       if (showBoard) {
         columns.push({ id: key, label: kinds[key], emptyText: fallback[key], cards: section.rows.map(c => {
-          const card = boardCard(c);
-          if (c.model) card.metrics.push({ text: String(c.model), glyph: X.providerOf(c.model, c.group) });
+          const card = boardCard(c, admin);
+          if (admin && c.model) card.metrics.push({ text: String(c.model), glyph: X.providerOf(c.model, c.group), effort: c.effort || undefined });
           return card;
         }) });
         if (pagination) links.push(`<div>${kinds[key]} ${pagination}</div>`);

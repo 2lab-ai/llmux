@@ -4206,6 +4206,20 @@ async fn models_endpoint(State(state): State<AppState>) -> Response {
         &state.codex.model(),
         state.openrouter.model(),
     );
+    // Public picker ceiling only. A particular launcher can supply a
+    // smaller cached window; never infer picker use from ingress alone.
+    let models: Vec<_> = models
+        .iter()
+        .map(|row| {
+            let mut value = serde_json::json!(row);
+            if row.group == "codex" {
+                if let Some(max) = crate::catalog::codex_picker_ceiling(&row.id, row.max_context) {
+                    value["codex_context_window"] = serde_json::json!(max);
+                }
+            }
+            value
+        })
+        .collect();
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
@@ -6974,9 +6988,12 @@ mod tests {
             serde_json::json!(["astra", "gpt-6.3"])
         );
         assert_eq!(by_id("gpt-6.3-astra[1m]")["max_context"], 1_000_000);
+        assert_eq!(by_id("gpt-6.3-astra[1m]")["codex_context_window"], 872_000);
+        assert!(by_id("grok-4.7").get("codex_context_window").is_none());
         assert_eq!(by_id("gpt-6.3-astra[1m]")["name"], "GPT-6.3-Astra [1M]");
         assert_eq!(by_id("gpt-6.3-astra")["aliases"], serde_json::json!([]));
         assert_eq!(by_id("gpt-6.3-astra")["max_context"], 272_000);
+        assert_eq!(by_id("gpt-6.3-astra")["codex_context_window"], 872_000);
         assert_eq!(
             by_id("gpt-6.2-sol")["aliases"],
             serde_json::json!(["sol", "gpt-6.2"])

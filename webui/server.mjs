@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SessionIndex, requestPage, parseUid } from './lib/sessions.mjs';
+import { SessionIndex, requestPage, rowSession, validSid, validUuid } from './lib/sessions.mjs';
 import { modelMarkShim } from './lib/uishim.mjs';
 import { parseResponse, recoverMessages } from './lib/transcript.mjs';
 import { buildOverview } from './lib/overview.mjs';
@@ -48,8 +48,9 @@ function hasGoogleClient() {
       typeof value === 'string' && value.trim().length > 0));
 }
 
-function stripReq({ user_id, sid: ignored, ...r }) {
-  const sid = parseUid(user_id)?.sid;
+function stripReq(row) {
+  const { user_id, codex_session_id, sid: ignored, ...r } = row;
+  const sid = rowSession(row)?.sid;
   if (sid) r.sid = sid;
   if (r.excerpt) r.excerpt = String(r.excerpt).slice(0, 160);
   return r;
@@ -398,7 +399,7 @@ function teamList(list, limit, actor) {
     }
     return { sid, title: '작업 ' + code(sid, 6), owner,
       status: ['running', 'waiting', 'stalled', 'idle', 'past'].includes(c.status) ? c.status : 'past',
-      client: ['Claude Code', 'Codex', 'SDK', 'soma-work', 'soma'].includes(c.client) ? c.client : '기타',
+      client: ['Claude Code', 'Codex', 'Antigravity', 'SDK', 'soma-work', 'soma'].includes(c.client) ? c.client : '기타',
       first_ms: number(c.first_ms) || null, last_ms: number(c.last_ms) || null,
       inflight: number(c.inflight), requests: number(c.requests), errors: number(c.errors) };
   });
@@ -590,16 +591,28 @@ async function handler(req, res) {
         from_ms: ku.from_ms, to_ms: ku.to_ms, auxBy: r.auxBy, users: sessions.usersView(ku, r.cards) });
     } catch (err) { return reject(err.status === 503 ? 503 : 502); }
   }
-  let m;
-  if ((m = /^\/api\/session\/([0-9a-f-]{36})$/.exec(url.pathname))) {
-    const sid = m[1];
+  const [, sid, resource, agent] = /^\/api\/session\/([^/]+)(?:\/(requests|agent\/([0-9a-z]+)))?$/.exec(p) || [];
+  if (sid && !validUuid(sid)) {
+    if (!validSid(sid) || agent) return reject(404);
+    // An admin deep link can arrive before the first dashboard poll. Only the
+    // daemon or history can establish a managed thread, never a file or label.
+    if (!sessions.sessions.has(sid)) {
+      await getDoc();
+      checkGrant();
+      if (!sessions.sessions.has(sid)) return reject(404);
+    }
+  }
+  if (sid && !resource) {
     try {
       const s = sessions.sessions.get(sid);
       // Cheap change key: polling a long session re-sends megabytes only when something moved.
-      sessions.refreshFiles();
-      const f = sessions.files.get(sid);
-      let fsz = 0; try { fsz = f ? fs.statSync(f).size : 0; } catch {}
-      const v = `${s ? s.rows.size : 0}:${s ? s.last_ms : 0}:${s ? s.inflight.length : 0}:${fsz}`;
+      let fsz = 0;
+      if (validUuid(sid)) {
+        sessions.refreshFiles();
+        const f = sessions.files.get(sid);
+        try { if (f) fsz = fs.statSync(f).size; } catch {}
+      }
+      const v = `${s ? s.rows.size : 0}:${s ? s.last_ms : 0}:${s ? s.inflight.length : 0}:${fsz}:${sessions.modelRevision}`;
       if (url.searchParams.get('v') === v) return sendJson({ same: true, v });
       const chat = await sessions.chat(sid, fetchRaw);
       const card = s ? sessions.card(s) : null;
@@ -614,13 +627,13 @@ async function handler(req, res) {
   }
   // One page of a session's llmux requests, newest first. The 요청 tab loads the next older page with
   // ?before=<cursor> as the list scrolls, and a running session's new requests with ?after=<cursor>.
-  if ((m = /^\/api\/session\/([0-9a-f-]{36})\/requests$/.exec(url.pathname))) {
+  if (resource === 'requests') {
     const q = Object.fromEntries(['kind', 'limit', 'before', 'after', 'offset'].map(k => [k, url.searchParams.get(k) || '']));
-    const page = requestPage(sessions.rowsFor(m[1]), q);
-    return sendJson({ ...page, dropped: sessions.droppedFor(m[1]), rows: page.rows.map(r => ({ ...r, cost: sessions.price(r) })) });
+    const page = requestPage(sessions.rowsFor(sid), q);
+    return sendJson({ ...page, dropped: sessions.droppedFor(sid), rows: page.rows.map(r => ({ ...r, cost: sessions.price(r) })) });
   }
-  if ((m = /^\/api\/session\/([0-9a-f-]{36})\/agent\/([0-9a-z]+)$/.exec(url.pathname))) {
-    const r = sessions.subagentChat(m[1], m[2]);
+  if (agent) {
+    const r = sessions.subagentChat(sid, agent);
     return r ? sendJson(r) : sendJson({ error: 'not found' }, 404);
   }
   // The whole raw-io record, verbatim, for the raw viewer (bodies are bounded at capture: raw_io.max_body_bytes).
@@ -658,7 +671,8 @@ async function handler(req, res) {
       res.end(req.method === 'HEAD' ? undefined : body);
     });
   }
-  if ((m = /^\/ui\/([A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:js|css))$/.exec(url.pathname))) {
+  const m = /^\/ui\/([A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:js|css))$/.exec(url.pathname);
+  if (m) {
     const f = path.join(UI_DIST, m[1]);
     return fs.readFile(f, (err, buf) => {
       if (err) return reject(404);
