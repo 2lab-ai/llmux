@@ -260,7 +260,7 @@ export function createLogin(page) {
       {cancel:close, poll:el => {el.hidden = true; return poll();}},cancel);
     owns = edit.owner();
     function wake() {
-      if (manual || !owns() || !pending || busy) return;
+      if (!owns() || !pending || busy) return;
       clearTimeout(timer);
       void poll();
     }
@@ -275,7 +275,9 @@ export function createLogin(page) {
       };
     }
     async function submitCode(code) {
-      if (!owns() || !pending || busy || Date.now() >= deadline) return;
+      if (!owns() || !pending || busy) return;
+      // Timers stop while a laptop sleeps, so the expiry timer can be late.
+      if (Date.now() >= deadline) return timeout();
       if (!code) return showError('이번 로그인에서 받은 일회용 코드를 확인하세요.');
       busy = true;
       drawer.querySelector('[role="alert"]').hidden = true;
@@ -286,7 +288,7 @@ export function createLogin(page) {
       } catch (err) {
         if (!owns() || !pending) return;
         if (err.body?.code === 'registration_uncertain') return await uncertain(err.message);
-        if (err.status >= 400 && err.status < 500) return expired(err.message);
+        if (err.status >= 400 && err.status < 500 && ![408,429].includes(err.status)) return expired(err.message);
         // If the response was lost, query the receipt before trying again.
         lostReply = true;
         timer = setTimeout(poll,1000);

@@ -511,11 +511,10 @@ test('a rejected c1 can be replaced by c2 after a fresh read and explicit confir
   assert.notEqual(requests[1].redeem_request_id,requests[0].redeem_request_id);
 });
 
-function loginDrawer({admin=false,readText,provider='gemini',afterStart,blocked=false,holdStart,focusDenied=false}={}) {
+function loginDrawer({admin=false,readText,provider='gemini',afterStart,blocked=false,holdStart,focusDenied=false,state='S'.repeat(43),Clock=Date}={}) {
   const source=readFileSync(new URL('../public/subscription-login.js',import.meta.url),'utf8')
     .replace(/^import [^;]+;/gm,'').replace(/^export /gm,'');
   const listeners=new Map(), calls=[], sent=[], fields=new Map(), timers=[];
-  const state='S'.repeat(43);
   const opened=[],revealed=[],frames=[],handoffs=[],focused=[];
   const popup={closed:false,document:{documentElement:{},body:{style:{}}},location:{replace(link){opened.push(link);}},close(){this.closed=true;},focus(){focused.push('focus');if(focusDenied)throw new Error('Focus denied');}};
   const window={location:{origin:'https://console.example',assign:uri=>handoffs.push(uri)},X:{mark:()=>''},open:()=>{opened.push('popup');popup.closed=false;return blocked?null:popup;},
@@ -529,7 +528,7 @@ function loginDrawer({admin=false,readText,provider='gemini',afterStart,blocked=
     },body:{append(){}}
   };
   const createLogin=runInNewContext(source+'\ncreateLogin',{
-    ...model, window, URL, navigator:{clipboard:{readText}},document,
+    ...model, window, URL, Date:Clock, navigator:{clipboard:{readText}},document,
     clearTimeout(){},setTimeout:(fn,ms)=>{fn.ms=ms;return timers.push(fn);},icon:()=>'',hint:v=>v,field:(_,html)=>html,button:(k)=>k,esc:X.esc,back:()=>''
   });
   const elem=key=>{
@@ -639,7 +638,7 @@ test('a Claude code is accepted only when its state matches this attempt',async(
 });
 
 test('a lost Claude response reads the receipt and never submits the code twice',async()=>{
-  for(const lost of [new Error('disconnected'),Object.assign(new Error('gateway'),{status:504})]) {
+  for(const lost of [new Error('disconnected'),...[504,408,429].map(status=>Object.assign(new Error('gateway'),{status}))]) {
     const f=loginDrawer({afterStart:async path=>{
       if(path==='login/code') throw lost;
       return {phase:'done',account:'connected'};
@@ -683,6 +682,47 @@ test('an undelivered or expired Claude code is left to the operator, never sent 
       assert.equal(input.disabled,false);
       assert.match(f.drawer.error,/인증 코드가 전달되지 않았습니다/);
     }
+  }
+});
+
+test('a refused Claude code ends the attempt, and an uncertain one sends the operator to the roster',async()=>{
+  for(const [error,text,restart] of [
+    [Object.assign(new Error('인증이 거부되었습니다'),{status:410}),/인증이 거부되었습니다/,true],
+    [Object.assign(new Error('등록 결과가 불확실합니다'),{status:502,body:{code:'registration_uncertain'}}),/등록 결과가 불확실합니다/,false],
+  ]) {
+    const f=loginDrawer({afterStart:async()=>{throw error;}});
+    await f.drawer.events['login-oauth']();
+    const before=f.timers.length;
+    paste(f,claudeCode);
+    await settle();
+    assert.match(f.drawer.body,text);
+    assert.equal(typeof f.drawer.events.new==='function',restart);
+    assert.deepEqual(f.calls.filter(path=>path.startsWith('login/')),['login/start','login/code'],'no status poll, no second code');
+    assert.equal(f.timers.length,before);
+    assert.deepEqual(f.revealed,[]);
+  }
+});
+
+test('a Claude code pasted after the deadline says so even when the expiry timer is late',async()=>{
+  let now=1_000_000;
+  const f=loginDrawer({Clock:{now:()=>now}});
+  await f.drawer.events['login-oauth']();
+  now+=300_001; // the laptop slept: the clock moved, the timer did not
+  paste(f,claudeCode);
+  await settle();
+  assert.match(f.drawer.body,/로그인 시간이 지났습니다/);
+  assert.equal(typeof f.drawer.events.new,'function');
+  assert.deepEqual(f.calls,['login/start'],'an expired code is not sent');
+});
+
+test('a Claude login page without a usable state is never opened',async()=>{
+  for(const state of ['','short','!'.repeat(43)]) {
+    const f=loginDrawer({state,afterStart:async()=>({ok:true,cancelled:true})});
+    await f.drawer.events['login-oauth']();
+    await settle();
+    assert.match(f.drawer.body,/로그인 화면을 열 수 없습니다/);
+    assert.deepEqual(f.opened,['popup'],'the blank popup never navigates');
+    assert.deepEqual(f.calls,['login/start','login/cancel']);
   }
 });
 
