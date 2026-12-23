@@ -129,8 +129,9 @@ Besides a normal completion:
   `context_length_exceeded`. Long conversations depend on this: Claude Code
   assumes 1,000,000 tokens for these models, so it meets the provider's limit
   before its own. Until 2026-12-23 llmux called it a server error on Codex.
-  Claude Code 2.1.357 then sent the same prompt 11 times in 147 seconds and
-  gave up, on every later turn too (measured against a local mock).
+  Claude Code 2.1.357 then sent the same prompt 11 times in 138 seconds and
+  gave up, on every later turn too. Now it compacts and answers in the same
+  turn (both measured through llmux against a local mock provider).
 - **Another refusal by Codex.** `invalid_prompt` and the policy codes are
   `invalid_request_error` too. Claude Code shows the reason at once instead of
   resending the request.

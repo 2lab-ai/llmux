@@ -1635,10 +1635,12 @@ async fn native_first_terminal_controls_json_stream_and_activity() {
     let nested = r#"data: {"type":"response.completed","response":{"id":"nested","status":"failed","usage":{"input_tokens":2,"output_tokens":3}}}"#;
     let with_error = r#"data: {"type":"response.completed","response":{"id":"err","error":{"message":"bad"},"usage":{"input_tokens":5,"output_tokens":1}}}"#;
     let zero = r#"data: {"type":"response.completed","response":{"id":"zero","status":"completed","usage":{"input_tokens":0,"output_tokens":0}}}"#;
+    // The codex client reads on past an error event whose code it doesn't know.
     let notice = r#"data: {"type":"error","error":{"code":"new_notice","message":"slow"}}"#;
+    let noticed = [completed, failed].map(|end| format!("{notice}\r\n\r\n{end}"));
     for (first, last, aborted, id, input, output) in [
-        (notice, completed, false, "ok", 23, 7),
-        (notice, failed, true, "bad", 99, 2),
+        (noticed[0].as_str(), failed, false, "ok", 23, 7),
+        (noticed[1].as_str(), completed, true, "bad", 99, 2),
         (completed, failed, false, "ok", 23, 7),
         (failed, completed, true, "bad", 99, 2),
         (completed, "", false, "ok", 23, 7),
