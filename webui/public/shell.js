@@ -88,7 +88,7 @@ export function readFilters(params, admin) {
   return {
     user: admin || /^[a-zA-Z0-9_-]{18}$/.test(user) ? user : '',
     source: pick(params.get('source'), admin ? [...sources, 'remote', 'host'] : sources),
-    status: pick(params.get('status'), ['running', 'waiting', 'done']),
+    status: pick(params.get('status'), ['running', 'waiting', 'done', ...(admin ? ['attention'] : [])]),
     sort: pick(params.get('sort'), admin ? ['tokens', 'requests'] : ['requests'], 'recent'),
     layout: pick(params.get('layout'), ['list'], 'board'),
     aux: admin && params.get('aux') === '1',
@@ -110,6 +110,11 @@ export const tokenCount = c => (Number(c.tokens_in) || 0) + (Number(c.tokens_out
 export const bucketOf = c => c.status === 'running' ? 'running'
   : c.status === 'waiting' || c.status === 'stalled' ? 'waiting' : 'done';
 export const statusName = c => ({ running: '실행 중', waiting: '입력 대기', stalled: '도구 대기', idle: '유휴', past: '지난 작업' }[c.status] || '지난 작업');
+// Flags come with administrator cards only: some name a cost, and the member summary has no such field.
+// They ask for a look while the work is active. The status already says 도구 대기, so 'stuck' adds no text.
+export const needsLook = c => bucketOf(c) !== 'done' && c.flags?.length > 0;
+export const flagsOf = c => (c.flags || []).filter(f => f.id !== 'stuck');
+const flagGlyphs = { long: 'clock', context: 'context' };
 const matches = (fields, q) => fields.some(value => String(value ?? '').normalize().toLowerCase().includes(q));
 
 export function taskGroups(rows, filters) {
@@ -127,6 +132,26 @@ export function taskGroups(rows, filters) {
   return groups;
 }
 
+// The groups a status choice shows. 주의 keeps each flagged task in its own group and leaves out
+// a group without one, whose empty text would say that nothing is running.
+export function statusGroups(groups, status) {
+  if (status !== 'attention') return status ? { [status]: groups[status] } : groups;
+  return Object.fromEntries(Object.entries(groups)
+    .map(([key, rows]) => [key, rows.filter(needsLook)]).filter(([, rows]) => rows.length));
+}
+
+// Key values with display names, sorted by name. A running count follows the name.
+export function ownerOptions(rows) {
+  const owners = new Map();
+  for (const { owner, status } of rows) {
+    if (!owner?.tenant) continue;
+    const running = (owners.get(owner.tenant)?.running || 0) + (status === 'running');
+    owners.set(owner.tenant, { name: String(owner.short || owner.name), running });
+  }
+  return new Map([...owners].sort((a, b) => a[1].name.localeCompare(b[1].name, 'ko'))
+    .map(([tenant, { name, running }]) => [tenant, running ? `${name} · 실행 ${running}` : name]));
+}
+
 export function pageOf(rows, index, size) {
   const pages = Math.max(1, Math.ceil(rows.length / size));
   const page = Math.min(pages - 1, Math.max(0, index || 0));
@@ -138,7 +163,10 @@ export function boardCard(c) {
   return {
     id: c.sid, title: c.title, status: bucketOf(c), statusText: statusName(c), since: (c.status === 'running' ? c.first_ms : c.last_ms) || undefined,
     badge: owner ? { text: owner.short || owner.name, hue: owner.hue ?? 7, title: owner.name } : undefined,
-    metrics: [{ text: sourceOf(c) }, { text: `요청 ${c.requests}건` }],
+    attention: needsLook(c),
+    // The board tints only the glyph of a warning, so every flag carries one.
+    metrics: [...flagsOf(c).map(f => ({ text: f.text, tone: f.tone === 'danger' ? 'danger' : 'warn', glyph: flagGlyphs[f.id] || 'issue' })),
+      { text: sourceOf(c) }, { text: `요청 ${c.requests}건` }],
     details: [c.first_ms && `시작  ${new Date(c.first_ms).toLocaleString('ko-KR')}`,
       c.last_ms && `최근 활동  ${new Date(c.last_ms).toLocaleString('ko-KR')}`,
       c.errors && `오류 ${c.errors}건`].filter(Boolean),
