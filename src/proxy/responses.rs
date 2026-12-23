@@ -8,8 +8,8 @@ use http::{header, StatusCode};
 use serde_json::{json, Value};
 use tokio_stream::StreamExt;
 
-use super::ingress::Translated;
-use super::sse::EventBuffer;
+use super::ingress::{MessageTools, ToolUpdate, Translated};
+use super::sse::{EventBuffer, ResponseBoundary};
 use crate::provider::responses::CompatibilityReport;
 use crate::provider::responses_request::{known_phase, replay_phase, ResponsesFlavor, PHASE_FIELD};
 use crate::routing::BackendGroup;
@@ -562,8 +562,15 @@ enum ArgumentDelivery {
 struct Converter {
     id: String,
     model: Value,
+    tools: Value,
+    tool_choice: Value,
+    parallel_tool_calls: bool,
+    reasoning: Option<u64>,
+    reported_total: Option<u64>,
     sequence: u64,
+    announced: bool,
     blocks: BTreeMap<u64, usize>,
+    message_tools: MessageTools,
     output: Vec<Value>,
     published: usize,
     arguments: ArgumentDelivery,
@@ -576,8 +583,17 @@ struct Converter {
     tool_search: bool,
     tokens: crate::proxy::ingress::MessageUsage,
     done: bool,
-    incomplete: bool,
+    truncated: Option<Truncation>,
 }
+
+/// Both stop reasons leave a usable partial answer. The Responses schema has
+/// a public reason only for the output cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Truncation {
+    OutputCap,
+    ContextWindow,
+}
+
 impl Converter {
     fn new(request: &Value, served: Option<BackendGroup>) -> Self {
         let definitions = tool_definitions(request);
@@ -601,8 +617,19 @@ impl Converter {
                 .unwrap_or(0),
             id: format!("resp_{}", ulid::Ulid::new()),
             model: request["model"].clone(),
+            tools: request.get("tools").cloned().unwrap_or_else(|| json!([])),
+            tool_choice: request
+                .get("tool_choice")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .unwrap_or_else(|| json!("auto")),
+            parallel_tool_calls: request["parallel_tool_calls"].as_bool().unwrap_or(true),
+            reasoning: None,
+            reported_total: None,
             sequence: 0,
+            announced: false,
             blocks: BTreeMap::new(),
+            message_tools: MessageTools::default(),
             output: Vec::new(),
             published: 0,
             arguments: if request["stream"] == true
@@ -623,7 +650,7 @@ impl Converter {
             tool_search: definitions.iter().any(|t| t["type"] == "tool_search"),
             tokens: Default::default(),
             done: false,
-            incomplete: false,
+            truncated: None,
         }
     }
     fn restore_name(&self, item: &mut Value) {
@@ -638,37 +665,85 @@ impl Converter {
         for item in &mut output {
             self.restore_name(item);
         }
-        // Responses clients require all three totals when usage is non-null.
-        // Keep partial charges in the accounting record, not a fabricated total.
-        let usage = self
-            .tokens
-            .prompt()
-            .zip(self.tokens.output)
-            .map(|(prompt, output)| {
-                let mut details = json!({"cached_tokens": self.tokens.read.unwrap_or(0)});
-                if let Some(writes) = self.tokens.write {
-                    details["cache_write_tokens"] = json!(writes);
-                }
-                json!({
-                    "input_tokens":prompt, "input_tokens_details":details,
-                    "output_tokens":output, "total_tokens":prompt.saturating_add(output),
-                })
-            });
-        json!({
+        let mut response = json!({
             "id": self.id, "object":"response", "created_at": self.created_at,
             "model": self.model, "status": status, "output": output,
-            "usage": usage,
-            "error": null,
-            "incomplete_details": self.incomplete.then(|| json!({"reason":"max_output_tokens"})),
-        })
+            "tools": self.tools, "tool_choice": self.tool_choice,
+            "parallel_tool_calls": self.parallel_tool_calls,
+            "usage": null, "error": null,
+            "incomplete_details": (self.truncated == Some(Truncation::OutputCap))
+                .then(|| json!({"reason":"max_output_tokens"})),
+        });
+        if self.truncated == Some(Truncation::ContextWindow) {
+            response["llmux_stop_reason"] = json!("model_context_window_exceeded");
+        }
+        let prompt = self.tokens.prompt();
+        if let Some((input, output)) = prompt.zip(self.tokens.output) {
+            // Detail defaults belong to the public schema, not to metering.
+            let mut missing = Vec::new();
+            let mut detail = |key, value: Option<u64>| {
+                value.unwrap_or_else(|| {
+                    missing.push(key);
+                    0
+                })
+            };
+            response["usage"] = json!({
+                "input_tokens":input, "output_tokens":output,
+                "total_tokens":input.saturating_add(output),
+                "input_tokens_details":{
+                    "cached_tokens":detail("cached_tokens", self.tokens.read),
+                    "cache_write_tokens":detail("cache_write_tokens", self.tokens.write),
+                },
+                "output_tokens_details":{"reasoning_tokens":detail("reasoning_tokens", self.reasoning)},
+            });
+            if !missing.is_empty() {
+                response["llmux_unreported_details"] = json!(missing);
+            }
+        } else {
+            // A non-null Responses usage requires a complete pair. Preserve
+            // measured fields separately rather than inventing the other side.
+            let mut partial = json!({});
+            for (name, value) in [
+                ("input_tokens", prompt),
+                ("output_tokens", self.tokens.output),
+                ("total_tokens", self.reported_total),
+            ] {
+                if let Some(n) = value {
+                    partial[name] = json!(n);
+                }
+            }
+            for (section, name, value) in [
+                ("input_tokens_details", "cached_tokens", self.tokens.read),
+                (
+                    "input_tokens_details",
+                    "cache_write_tokens",
+                    self.tokens.write,
+                ),
+                ("output_tokens_details", "reasoning_tokens", self.reasoning),
+            ] {
+                if let Some(n) = value {
+                    partial[section][name] = json!(n);
+                }
+            }
+            if partial.as_object().is_some_and(|m| !m.is_empty()) {
+                response["llmux_partial_usage"] = partial;
+            }
+        }
+        response
     }
     fn emit(&mut self, out: &mut Vec<u8>, kind: &'static str, mut data: Value) {
         if let Some(item) = data.get_mut("item") {
             self.restore_name(item);
         }
+        if matches!(
+            kind,
+            "response.output_text.delta" | "response.output_text.done"
+        ) {
+            data["logprobs"] = json!([]);
+        }
         data["type"] = json!(kind);
         data["sequence_number"] = json!(self.sequence);
-        self.sequence += 1;
+        self.sequence = self.sequence.saturating_add(1);
         out.extend_from_slice(format!("event: {kind}\ndata: {data}\n\n").as_bytes());
     }
     // Only the published prefix owns public indices. An ordinary call can
@@ -784,31 +859,139 @@ impl Converter {
         }));
         self.publish_ready(out);
     }
+    fn announce(&mut self, out: &mut Vec<u8>) {
+        if !self.announced {
+            self.announced = true;
+            self.emit(
+                out,
+                "response.created",
+                json!({"response":self.response("in_progress")}),
+            );
+        }
+    }
+
     fn fail(&mut self, out: &mut Vec<u8>, message: &str) {
         if self.done {
             return;
         }
+        self.announce(out);
         self.finish_pending(out, false);
         let mut response = self.response("failed");
         response["error"] = json!({"code":"server_error","message":message});
         self.terminal = Some(response.clone());
         self.emit(out, "response.failed", json!({"response":response}));
     }
+    /// Never expose a partial native data line: a synthetic failure appended
+    /// to it would be part of that line, not a new event. A provider terminal
+    /// restores plain passthrough, including duplicate terminals and [DONE].
+    fn native_frame(
+        &mut self,
+        frame: super::sse::EventFrame,
+        boundary: &mut ResponseBoundary,
+        out: &mut Vec<u8>,
+    ) {
+        if self.terminal.is_some() {
+            return; // A locally generated failure already terminated this stream.
+        }
+        if self.done {
+            out.extend_from_slice(&frame.wire);
+            return;
+        }
+        let Ok(text) = frame.text() else {
+            self.fail(out, "invalid UTF-8 in upstream event");
+            return;
+        };
+        let v = match super::sse::decode_event(&text) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                if frame.complete {
+                    if super::sse::event_data(&text).is_some() {
+                        out.extend_from_slice(b": keepalive\n\n");
+                    } else {
+                        out.extend_from_slice(&frame.wire);
+                    }
+                }
+                return;
+            }
+            Err(message) => {
+                self.fail(out, message);
+                return;
+            }
+        };
+        if !boundary.accepts(&v, frame.complete) {
+            return;
+        }
+        if super::sse::native_error(&v) {
+            // Preserve a sequenced error event in an open lifecycle, but
+            // never let a later completion turn that error into a tool call.
+            if self.announced && v["type"] == "error" && !v["error"].is_object() {
+                if let Some(n) = v["sequence_number"]
+                    .as_u64()
+                    .filter(|n| *n >= self.sequence)
+                {
+                    out.extend_from_slice(&frame.wire);
+                    self.sequence = n.saturating_add(1);
+                }
+            }
+            let message = v
+                .pointer("/error/message")
+                .or_else(|| v.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("upstream error");
+            self.fail(out, &super::logging::mask_credentials(message));
+            return;
+        }
+        if !self.announced && v["type"] == "response.created" {
+            let start = &v["response"];
+            if let Some(id) = start["id"].as_str().filter(|id| !id.trim().is_empty()) {
+                self.announced = true;
+                self.id = id.to_owned();
+                if let Some(at) = start["created_at"].as_u64() {
+                    self.created_at = at;
+                }
+                if start["model"].is_string() {
+                    self.model = start["model"].clone();
+                }
+            }
+        }
+        let terminal = super::sse::native_terminal(&v);
+        if let (true, Some(Err(message))) = (self.announced, &terminal) {
+            // The client already opened this turn. Relaying the event would
+            // let it run calls from a completion the provider never confirmed.
+            self.fail(out, message);
+            return;
+        }
+        self.done = terminal.is_some();
+        if let Some(n) = v["sequence_number"].as_u64() {
+            self.sequence = self.sequence.max(n.saturating_add(1));
+        }
+        out.extend_from_slice(&frame.wire);
+        if !frame.complete && self.announced {
+            // At clean EOF only, finish the delimiter of a valid lifecycle
+            // event. Bare terminal-only recordings retain their raw shape.
+            if !frame.wire.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+            out.push(b'\n');
+        }
+    }
+
     fn event(&mut self, v: &Value, out: &mut Vec<u8>) {
         if self.done {
             return;
         }
+        let update = match self.message_tools.observe(v) {
+            Ok(update) => update,
+            Err(message) => return self.fail(out, message),
+        };
         let index = v["index"].as_u64().unwrap_or(0);
         match v["type"].as_str().unwrap_or("") {
             "message_start" => {
                 self.tokens.update(&v["message"]["usage"]);
-                self.emit(
-                    out,
-                    "response.created",
-                    json!({"response":self.response("in_progress")}),
-                );
+                self.announce(out);
             }
             "content_block_start" => {
+                self.announce(out);
                 let b = &v["content_block"];
                 let id = format!("item_{}_{}", self.id, index);
                 let item = match b["type"].as_str() {
@@ -827,10 +1010,7 @@ impl Converter {
                     }
                     _ => return,
                 };
-                if self.blocks.insert(index, self.output.len()).is_some() {
-                    self.fail(out, "repeated Messages block index");
-                    return;
-                }
+                self.blocks.insert(index, self.output.len());
                 self.output.push(item);
                 self.publish_ready(out);
             }
@@ -848,11 +1028,12 @@ impl Converter {
                         "text",
                         v["delta"]["text"].as_str().unwrap_or(""),
                     ),
-                    Some("input_json_delta") if item["type"] == "function_call" => (
-                        "response.function_call_arguments.delta",
-                        "arguments",
-                        v["delta"]["partial_json"].as_str().unwrap_or(""),
-                    ),
+                    Some("input_json_delta") => {
+                        let ToolUpdate::Fragment(part) = update else {
+                            return;
+                        };
+                        ("response.function_call_arguments.delta", "arguments", part)
+                    }
                     Some("thinking_delta") if item["type"] == "reasoning" => (
                         "response.reasoning_summary_text.delta",
                         "summary",
@@ -885,16 +1066,13 @@ impl Converter {
                 if item["status"] != "in_progress" {
                     return;
                 }
-                if item["type"] == "function_call" {
-                    let args = match serde_json::from_str::<Value>(
-                        item["arguments"].as_str().unwrap_or(""),
-                    ) {
-                        Ok(args) if args.is_object() => args,
-                        _ => {
-                            // Wait for message_stop: a confirmed cap can still release later calls.
-                            item["status"] = json!("incomplete");
-                            return;
-                        }
+                let mut snapshot = None;
+                if let ToolUpdate::Stop(input) = update {
+                    let bytes = item["arguments"].as_str().unwrap_or("");
+                    let Some(args) = input.finish(bytes) else {
+                        // Wait for message_stop: a confirmed cap can still release later calls.
+                        item["status"] = json!("incomplete");
+                        return;
                     };
                     if self.tool_search && item["name"] == "tool_search" {
                         item["type"] = json!("tool_search_call");
@@ -913,6 +1091,10 @@ impl Converter {
                         if let Some(fields) = item.as_object_mut() {
                             fields.remove("arguments");
                         }
+                    } else if bytes.is_empty() {
+                        let text = args.to_string();
+                        item["arguments"] = json!(text);
+                        snapshot = Some(text);
                     }
                 } else if item["type"] == "message" {
                     if let Some(phase) = replay_phase(v, ResponsesFlavor::Grok) {
@@ -924,31 +1106,37 @@ impl Converter {
                     self.arguments = ArgumentDelivery::Ready;
                 }
                 if index < self.published {
+                    if let Some(text) = snapshot {
+                        self.delta(out, index, "response.function_call_arguments.delta", &text);
+                    }
                     self.close_item(out, index);
                 }
                 self.publish_ready(out);
             }
             "message_delta" => {
-                self.tokens.update(&v["usage"]);
+                let usage = &v["usage"];
+                self.tokens.update(usage);
+                self.reasoning = usage["llmux_reasoning_tokens"].as_u64().or(self.reasoning);
+                self.reported_total = usage["llmux_total_tokens"].as_u64().or(self.reported_total);
                 if let Some(reason) = v["delta"]["stop_reason"].as_str() {
-                    self.incomplete = reason == "max_tokens";
+                    self.truncated = match reason {
+                        "max_tokens" => Some(Truncation::OutputCap),
+                        "model_context_window_exceeded" => Some(Truncation::ContextWindow),
+                        _ => None,
+                    };
                 }
             }
             "message_stop" => {
-                if self.closed < self.output.len() && !self.incomplete {
+                let truncated = self.truncated.is_some();
+                if self.closed < self.output.len() && !truncated {
                     self.fail(out, "unfinished content block in completed response");
                     return;
                 }
-                self.finish_pending(out, self.incomplete);
-                let status = if self.incomplete {
-                    "incomplete"
+                self.finish_pending(out, truncated);
+                let (status, kind) = if truncated {
+                    ("incomplete", "response.incomplete")
                 } else {
-                    "completed"
-                };
-                let kind = if self.incomplete {
-                    "response.incomplete"
-                } else {
-                    "response.completed"
+                    ("completed", "response.completed")
                 };
                 let response = self.response(status);
                 self.terminal = Some(response.clone());
@@ -1014,13 +1202,9 @@ impl Capture {
     }
 }
 
-/// Return conversion is outside shared accounting: the existing relay sees
-/// the provider's true usage/terminal events and retains the account lease.
+/// The relay owns measurements and the lease. This adapter reports a failed
+/// conversion separately, without inferring usage from the public envelope.
 pub async fn adapt(mut response: Response, request: Value, capture: Option<Capture>) -> Response {
-    let native = response
-        .headers_mut()
-        .remove("x-llmux-native-responses")
-        .is_some();
     if !response.status().is_success() {
         let status = response.status();
         let headers = response.headers().clone();
@@ -1052,9 +1236,12 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
     }
     let mut headers = response.headers().clone();
     headers.remove(header::CONTENT_LENGTH);
-    headers.remove("x-llmux-native-responses");
     let streaming = request["stream"].as_bool().unwrap_or(false);
     let served = response.extensions_mut().remove::<BackendGroup>();
+    let native = served == Some(BackendGroup::Codex);
+    let delivery = response
+        .extensions_mut()
+        .remove::<super::forward::ReturnActivity>();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let mut stream = response.into_body().into_data_stream();
     let mut capture_headers = headers.clone();
@@ -1074,36 +1261,55 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
         let mut converter = Converter::new(&request, served);
         let mut terminal = None;
         let mut native_items = BTreeMap::<u64, Value>::new();
+        let mut boundary = ResponseBoundary::default();
         loop {
             let next = tokio::select! { _=tx.closed()=>break, next=stream.next()=>next };
-            let (chunk, events, eof) = match next {
+            let (chunk, eof, reset) = match next {
                 Some(Ok(chunk)) => {
                     upstream_capture.push(&chunk);
-                    let events = buffer.push(&chunk);
-                    (chunk, events, false)
+                    (chunk, false, false)
                 }
-                Some(Err(_)) => break,
-                None => (
-                    Bytes::new(),
-                    buffer.take_remainder().into_iter().collect(),
-                    true,
-                ),
+                Some(Err(_)) => (Bytes::new(), true, true),
+                None => (Bytes::new(), true, false),
             };
             let mut out = Vec::new();
-            for event in events {
-                // The observer charges the first terminal only. Deliver that
-                // envelope for JSON clients, even if the upstream repeats it.
+            for frame in buffer.frames(&chunk, eof) {
+                // A transport error can resolve the last CR, but can't
+                // confirm an unfinished record, even if its JSON parses.
+                if reset && !frame.complete {
+                    break;
+                }
+                if native && streaming {
+                    converter.native_frame(frame, &mut boundary, &mut out);
+                    continue;
+                }
+                // JSON delivery and metering both take the first terminal.
                 if terminal.is_some() {
                     break;
                 }
-                let Some(v) = super::sse::event_json(&event) else {
-                    continue;
+                let v = match frame.decode() {
+                    Ok(Some(v)) => v,
+                    Ok(None) => continue,
+                    Err(message) => {
+                        converter.fail(&mut out, message);
+                        terminal = converter.terminal.take();
+                        break;
+                    }
                 };
                 if native {
-                    if !streaming
-                        && v["type"] == "response.output_item.done"
-                        && v["item"].is_object()
-                    {
+                    if super::sse::native_error(&v) {
+                        // A bare error is not a terminal Response. Preserve
+                        // the JSON error envelope, not a synthetic response
+                        // with a new ID, empty usage and the request tools.
+                        terminal = Some(json!({"error":{
+                            "type":"server_error", "message":"upstream response failed"
+                        }}));
+                        break;
+                    }
+                    if !boundary.accepts(&v, frame.complete) {
+                        break;
+                    }
+                    if v["type"] == "response.output_item.done" && v["item"].is_object() {
                         let index = v["output_index"]
                             .as_u64()
                             .unwrap_or(native_items.len() as u64);
@@ -1131,17 +1337,16 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
                         }
                         terminal = Some(response);
                     }
-                } else {
+                } else if frame.complete {
                     converter.event(&v, &mut out);
                     if converter.done {
                         terminal = converter.terminal.clone();
                     }
                 }
             }
-            if streaming {
-                let data = if native { chunk } else { Bytes::from(out) };
-                output_capture.push(&data);
-                if !data.is_empty() && tx.send(Ok(data)).await.is_err() {
+            if streaming && !out.is_empty() {
+                output_capture.push(&out);
+                if tx.send(Ok(Bytes::from(out))).await.is_err() {
                     break;
                 }
             }
@@ -1149,9 +1354,24 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
                 break;
             }
         }
-        let failed = terminal.as_ref().is_none_or(super::sse::response_failed);
+        // A native stream relays provider terminals directly, without a
+        // buffered terminal. Only a locally generated failure sets its slot.
+        let failed = if native && streaming {
+            converter.terminal.is_some() || (!converter.done && !tx.is_closed())
+        } else {
+            terminal
+                .as_ref()
+                .map_or_else(|| !tx.is_closed(), super::sse::response_failed)
+        };
+        if let Some(delivery) = delivery.filter(|_| failed) {
+            delivery.failed(if streaming {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_GATEWAY
+            });
+        }
         if streaming {
-            if terminal.is_none() {
+            if !converter.done && !tx.is_closed() {
                 let mut out = Vec::new();
                 converter.fail(&mut out, "upstream stream ended before a terminal response");
                 output_capture.push(&out);
@@ -1297,16 +1517,341 @@ mod tests {
         );
         response
     }
+    async fn stream_bytes(native: bool, input: &[u8], width: usize, reset: bool) -> Bytes {
+        let mut chunks = input
+            .chunks(width)
+            .map(|s| Ok(Bytes::copy_from_slice(s)))
+            .collect::<Vec<_>>();
+        if reset {
+            chunks.push(Err(std::io::Error::other("disconnected")));
+        }
+        let mut res = Response::new(Body::from_stream(tokio_stream::iter(chunks)));
+        if native {
+            res.extensions_mut().insert(BackendGroup::Codex);
+        }
+        let out = adapt(res, json!({"model":"alias", "stream":true}), None).await;
+        axum::body::to_bytes(out.into_body(), 16_384).await.unwrap()
+    }
+
+    fn assert_failed_stream(bytes: &[u8]) -> Vec<Value> {
+        let text = std::str::from_utf8(bytes)
+            .unwrap()
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        assert!(text.ends_with("\n\n"));
+        let frames: Vec<_> = text
+            .split("\n\n")
+            .filter_map(super::super::sse::event_data)
+            .map(|d| serde_json::from_str::<Value>(&d).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 2, "{text}");
+        assert_eq!(frames[0]["type"], "response.created");
+        assert_eq!(frames[1]["type"], "response.failed");
+        assert_eq!(frames[1]["response"]["status"], "failed");
+        assert!(frames[1]["response"]["usage"].is_null());
+        assert_eq!(frames[1]["response"]["output"], json!([]));
+        assert!(frames[0]["response"]["id"].is_string());
+        assert_eq!(frames[0]["response"]["id"], frames[1]["response"]["id"]);
+        assert_eq!(
+            frames[0]["sequence_number"].as_u64().unwrap() + 1,
+            frames[1]["sequence_number"]
+        );
+        frames
+    }
+
+    #[tokio::test]
+    async fn early_stream_failure_has_one_lifecycle_on_both_routes() {
+        for native in [true, false] {
+            for input in [
+                "",
+                ": ping\n\n",
+                "data: {\"type\":\"response.cre",
+                "data: [DONE]\n\n",
+                "event: error\ndata: {\"type\":\"error\",\"message\":\"down\"}\n\n",
+                "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"down\"}}\n\n",
+            ] {
+                let output = stream_bytes(native, input.as_bytes(), 3, false).await;
+                let frames = assert_failed_stream(&output);
+                assert_eq!(frames[0]["sequence_number"], 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_truncated_record_cannot_swallow_a_failure() {
+        for ending in ["\n", "\r\n", "\r"] {
+            let first = format!("data: {{\"type\":\"response.created\",\"sequence_number\":6,\"response\":{{\"id\":\"resp_kept\"}}}}{ending}{ending}");
+            for tail in [
+                b"data: {\"delta\":\"broken".as_slice(),
+                b"data: {\"delta\":\"\xed\x95",
+                b"data: [DONE]\n\n",
+                b"data: {\"type\":\"response.function_call_arguments.done\",\"arguments\":\"{}\"}",
+            ] {
+                let wire = [first.as_bytes(), tail].concat();
+                for reset in [false, true] {
+                    for width in [1, 7, wire.len()] {
+                        let bytes = stream_bytes(true, &wire, width, reset).await;
+                        assert!(bytes.starts_with(first.as_bytes()));
+                        let frames = assert_failed_stream(&bytes);
+                        assert_eq!(frames[1]["response"]["id"], "resp_kept");
+                        assert_eq!(frames[1]["sequence_number"], 7);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_heartbeats_do_not_hide_the_terminal_or_repair_invalid_eof() {
+        let first = "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"r\"}}\n\n";
+        let last = "data: {\"type\":\"response.completed\",\"sequence_number\":1,\"response\":{\"id\":\"r\",\"status\":\"completed\"}}\n\n";
+        for ping in [
+            "data:\n\n",
+            "event: ping\ndata: ping\n\n",
+            "event:heartbeat\rdata: alive\r\r",
+            "event: earlier\nevent: ping\ndata: idle\n\n",
+        ] {
+            let input = format!("{first}{ping}{last}");
+            let output = stream_bytes(true, input.as_bytes(), 1, false).await;
+            let events = EventBuffer::default().push(&output);
+            let records: Vec<_> = events
+                .iter()
+                .filter_map(|event| super::super::sse::event_data(event))
+                .collect();
+            assert_eq!(records.len(), 2);
+            assert!(output.starts_with(first.as_bytes()) && output.ends_with(last.as_bytes()));
+        }
+        for response in [
+            json!({"id":"r", "status":"in_progress"}),
+            json!({"id":"other", "status":"completed"}),
+            json!({"id":"r", "status":"incomplete"}),
+            json!({"id":"r", "status":"completed", "output":{}}),
+            json!({"id":"r", "status":"completed", "error":{"message":"failed"}}),
+            json!({"id":"r", "status":"completed", "output":[{"type":"function_call","arguments":"{}","status":"in_progress"}]}),
+        ] {
+            let tail =
+                json!({"type":"response.completed", "response":response, "sequence_number":1});
+            let wire = format!("{first}data: {tail}");
+            assert_failed_stream(&stream_bytes(true, wire.as_bytes(), 3, false).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_completed_frames_keep_bytes_and_only_repair_an_announced_eof() {
+        let first = "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"r\"}}\n\n";
+        let last = "data: {\"type\":\"response.completed\",\"sequence_number\":1,\"response\":{\"id\":\"r\",\"status\":\"completed\"}}";
+        for ending in ["\n\n", "\r\n\r\n", "\r\r", "\r\n\n", "\n\r\n"] {
+            let wire = format!(": ping{ending}{first}{last}{ending}");
+            for width in [1, 7, wire.len()] {
+                assert_eq!(
+                    stream_bytes(true, wire.as_bytes(), width, false).await,
+                    wire.as_bytes()
+                );
+            }
+        }
+        for tail in ["", "\r", "\n", "\r\n"] {
+            let wire = format!("{first}{last}{tail}");
+            let bytes = stream_bytes(true, wire.as_bytes(), 1, false).await;
+            assert!(bytes.starts_with(wire.as_bytes()));
+            let mut buf = EventBuffer::default();
+            let events = buf.push(&bytes);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1], last);
+            assert!(buf.take_remainder().is_none());
+            assert_failed_stream(&stream_bytes(true, wire.as_bytes(), 3, true).await);
+        }
+        assert_eq!(
+            stream_bytes(true, last.as_bytes(), 7, false).await,
+            last.as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn native_interruption_keeps_the_announced_response_identity_and_sequence() {
+        let created = json!({"type":"response.created","sequence_number":0,
+            "response":{"id":"resp_announced","created_at":42,"model":"served"}});
+        for last in [
+            json!({"type":"response.output_text.delta","sequence_number":7,"delta":"partial"}),
+            json!({"type":"error","sequence_number":7,"message":"unavailable"}),
+            json!({"type":"response.in_progress","sequence_number":7,"response":{"id":"conflict"}}),
+        ] {
+            let mut res = messages_sse(&[created.clone(), last.clone()]);
+            res.extensions_mut().insert(BackendGroup::Codex);
+            let out = adapt(res, json!({"model":"alias", "stream":true}), None).await;
+            let bytes = axum::body::to_bytes(out.into_body(), 8192).await.unwrap();
+            let events: Vec<_> = std::str::from_utf8(&bytes)
+                .unwrap()
+                .split("\n\n")
+                .filter_map(super::super::sse::event_json)
+                .collect();
+            assert_eq!(events.len(), 3);
+            assert_eq!(events[..2], [created.clone(), last]);
+            let failed = &events[2];
+            assert_eq!(failed["type"], "response.failed");
+            assert_eq!(failed["response"]["id"], "resp_announced");
+            assert_eq!(failed["response"]["created_at"], 42);
+            assert_eq!(failed["response"]["model"], "served");
+            assert_eq!(failed["sequence_number"], 8);
+            assert!(failed["response"]["usage"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn damaged_argument_record_cannot_be_skipped_between_valid_deltas() {
+        let start = json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"cut","name":"inspect","input":{}}});
+        let delta = |s: &str| json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":s}});
+        let body = format!("data: {start}\n\ndata: {}\n\ndata: {{\n\ndata: {}\n\ndata: {{\"type\":\"content_block_stop\",\"index\":1}}\n\ndata: {{\"type\":\"message_stop\"}}\n\n",delta("{"),delta("}"));
+        for stream in [false, true] {
+            let response = adapt(
+                Response::new(Body::from(body.clone())),
+                json!({"model":"alias","stream":stream}),
+                None,
+            )
+            .await;
+            let bytes = axum::body::to_bytes(response.into_body(), 16384)
+                .await
+                .unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(!text.contains("\"cut\"") && text.contains("\"failed\""));
+        }
+    }
+
+    #[tokio::test]
+    async fn native_json_distinguishes_a_bare_error_from_a_failed_response() {
+        let failure = json!({
+            "id":"resp_provider", "status":"failed", "output":[],
+            "error":{"code":"server_error","message":"failed"},
+            "usage":{"input_tokens":23,"output_tokens":7,"total_tokens":30}
+        });
+        for (event, expected) in [
+            (
+                json!({"type":"error","message":"not a Response"}),
+                json!({"error":{"type":"server_error","message":"upstream response failed"}}),
+            ),
+            (
+                json!({"type":"response.failed","response":failure}),
+                failure,
+            ),
+        ] {
+            let mut res = Response::new(Body::from(format!("data: {event}\n\n")));
+            res.extensions_mut().insert(BackendGroup::Codex);
+            let request = json!({"model":"astra","stream":false,
+                "tools":[{"type":"function","name":"private_tool"}]});
+            let out = adapt(res, request, None).await;
+            assert_eq!(out.status(), StatusCode::BAD_GATEWAY);
+            let body = axum::body::to_bytes(out.into_body(), 4096).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn framed_nonterminal_status_cannot_complete_an_announced_stream() {
+        let first = json!({"type":"response.created","sequence_number":0,"response":{"id":"r","status":"in_progress"}});
+        for status in ["in_progress", "queued"] {
+            let bad = json!({"type":"response.completed","sequence_number":1,"response":{"id":"r","status":status,"output":[{"type":"function_call","call_id":"early","name":"inspect","arguments":"{}"}]}});
+            let wire = format!("data: {first}\n\ndata: {bad}\n\n");
+            let frames = assert_failed_stream(&stream_bytes(true, wire.as_bytes(), 3, false).await);
+            assert_eq!(frames[1]["response"]["id"], "r");
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_context_exhaustion_keeps_partial_output_and_counts() {
+        let events = [
+            json!({"type":"message_start","message":{"usage":{"input_tokens":13}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"partial"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"},"usage":{"output_tokens":7}}),
+            json!({"type":"message_stop"}),
+        ];
+        for stream in [false, true] {
+            let r = adapt(
+                messages_sse(&events),
+                json!({"stream":stream,"model":"m"}),
+                None,
+            )
+            .await;
+            let bytes = axum::body::to_bytes(r.into_body(), 16384).await.unwrap();
+            let body = if stream {
+                let last = std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|s| s.strip_prefix("data: "))
+                    .next_back()
+                    .unwrap();
+                let last: Value = serde_json::from_str(last).unwrap();
+                assert_eq!(last["type"], "response.incomplete");
+                last["response"].clone()
+            } else {
+                serde_json::from_slice(&bytes).unwrap()
+            };
+            assert_eq!(body["status"], "incomplete");
+            assert_eq!(body["output"][0]["content"][0]["text"], "partial");
+            assert_eq!(body["usage"]["total_tokens"], 20);
+            assert_eq!(body["llmux_stop_reason"], "model_context_window_exceeded");
+            assert!(body["incomplete_details"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_bad_record_cannot_be_overruled_by_a_later_completion() {
+        let first = r#"data: {"type":"response.created","sequence_number":0,"response":{"id":"r","status":"in_progress"}}"#;
+        for opening in [first.to_owned(), first.replace("in_progress", "completed")] {
+            let bytes = stream_bytes(true, opening.as_bytes(), 1, false).await;
+            assert_failed_stream(&bytes);
+        }
+        let last = r#"data: {"type":"response.completed","sequence_number":2,"response":{"id":"r","status":"completed","output":[{"type":"function_call","call_id":"late","arguments":"{}"}]}}"#;
+        for bad in [
+            "data: [DONE]",
+            "data: {",
+            r#"data: {"type":"error","message":"stopped"}"#,
+            r#"data: {"type":"error","sequence_number":1,"message":"stopped"}"#,
+        ] {
+            let wire = format!("{first}\n\n{bad}\n\n{last}\n\n");
+            let bytes = stream_bytes(true, wire.as_bytes(), 5, false).await;
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(text.contains("response.failed") && !text.contains("late"));
+            let mut res = Response::new(Body::from(wire));
+            res.extensions_mut().insert(BackendGroup::Codex);
+            let out = adapt(res, json!({"model":"astra","stream":false}), None).await;
+            assert_eq!(out.status(), 502);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_tool_bytes_must_be_framed_and_valid_utf8() {
+        let first =
+            r#"data: {"type":"response.created","sequence_number":0,"response":{"id":"r"}}"#;
+        let done = r#"data: {"type":"response.completed","sequence_number":1,"response":{"id":"r","status":"completed","output":[{"type":"function_call","call_id":"cut","name":"read","status":"completed","arguments":"{\"note\":\"한\"}"}]}}"#;
+        let framed = format!("{first}\r\n\r\n{done}\r\n\r\n");
+        let mut invalid = framed.as_bytes().to_vec();
+        invalid[framed.find('한').unwrap()] = 0xff;
+        let unframed = format!("{first}\n\n{done}");
+        let prefix = r#"data: {"type":"response.function_call_arguments.delta","sequence_number":1,"item_id":"fc","delta":"{}"}"#;
+        let sparse = format!("{first}\n\n{prefix}\n\ndata: {{\"type\":\"response.completed\",\"sequence_number\":2,\"response\":{{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}}}");
+        for wire in [invalid.as_slice(), unframed.as_bytes(), sparse.as_bytes()] {
+            let mut res = Response::new(Body::from(wire.to_vec()));
+            res.extensions_mut().insert(BackendGroup::Codex);
+            let out = adapt(res, json!({"model":"astra","stream":false}), None).await;
+            assert_eq!(out.status(), 502);
+            let bytes = stream_bytes(true, wire, 1, false).await;
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(text.contains("response.failed") && !text.contains("response.completed"));
+            assert!(!text.contains("\"cut\""));
+        }
+        assert_eq!(
+            stream_bytes(true, framed.as_bytes(), 1, false).await,
+            framed
+        );
+    }
+
     #[tokio::test]
     async fn native_aggregate_and_metering_use_the_same_first_terminal() {
         let first = "data: {\"type\":\"response.completed\",\r\ndata: \"response\":{\"id\":\"a\",\"status\":\"completed\",\"usage\":{\"input_tokens\":23}}}";
         let repeated = "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"b\",\"status\":\"failed\"}}";
         for wire in [first.to_string(), format!("{first}\r\n\r\n{repeated}\n\n")] {
             let mut res = Response::new(Body::from(wire));
-            res.headers_mut().insert(
-                "x-llmux-native-responses",
-                http::HeaderValue::from_static("1"),
-            );
+            res.extensions_mut().insert(BackendGroup::Codex);
             let out = adapt(res, json!({"model":"astra", "stream":false}), None).await;
             assert_eq!(out.status(), 200);
             let v: Value =
@@ -1397,6 +1942,61 @@ mod tests {
                 assert!(done.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn translated_envelopes_keep_tool_controls_and_distinguish_partial_counts() {
+        let request = json!({"model":"grok-4.7","parallel_tool_calls":false,
+            "tool_choice":{"type":"function","name":"lookup"},
+            "tools":[{"type":"function","name":"lookup","strict":true,
+                "parameters":{"type":"object","properties":{},"additionalProperties":false}}]});
+        let mut c = Converter::new(&request, Some(BackendGroup::Grok));
+        let mut out = Vec::new();
+        c.event(
+            &json!({"type":"message_start","message":{"usage":{}}}),
+            &mut out,
+        );
+        for status in ["in_progress", "completed", "incomplete", "failed"] {
+            let envelope = c.response(status);
+            for field in ["tools", "tool_choice", "parallel_tool_calls"] {
+                assert_eq!(envelope[field], request[field], "{status}: {field}");
+            }
+            assert!(envelope["usage"].is_null());
+            assert!(envelope.get("llmux_partial_usage").is_none());
+        }
+        c.event(
+            &json!({"type":"message_delta","usage":{"input_tokens":38,
+            "cache_read_input_tokens":64, "cache_creation_input_tokens":17}}),
+            &mut out,
+        );
+        let partial = c.response("completed");
+        assert!(partial["usage"].is_null());
+        assert_eq!(
+            partial["llmux_partial_usage"],
+            json!({"input_tokens":119,
+            "input_tokens_details":{"cached_tokens":64,"cache_write_tokens":17}})
+        );
+        c.event(
+            &json!({"type":"message_delta","usage":{"output_tokens":13,
+            "llmux_reasoning_tokens":5}}),
+            &mut out,
+        );
+        let complete = c.response("completed");
+        assert_eq!(complete["usage"]["total_tokens"], 132);
+        assert_eq!(
+            complete["usage"]["output_tokens_details"]["reasoning_tokens"],
+            5
+        );
+        assert!(complete.get("llmux_partial_usage").is_none());
+        let mut c = Converter::new(&json!({"model":"m"}), None);
+        c.event(
+            &json!({"type":"message_delta","usage":{"output_tokens":0}}),
+            &mut out,
+        );
+        assert_eq!(
+            c.response("completed")["llmux_partial_usage"],
+            json!({"output_tokens":0})
+        );
     }
 
     #[test]

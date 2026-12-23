@@ -10,7 +10,10 @@
 
 use serde_json::{json, Value};
 
-use crate::proxy::sse::{event_data, responses_usage, SseTransform, StreamUsage};
+use crate::proxy::sse::{
+    event_data, event_json, responses_usage, ResponseBoundary, SseTransform, StreamUsage,
+    Unconfirmed,
+};
 
 mod items;
 mod phases;
@@ -161,21 +164,9 @@ pub fn estimate_messages_tokens(messages: &Value) -> u64 {
     messages_chars(messages) / 4
 }
 
-/// Naive input-token estimate for `/v1/messages/count_tokens` on a Responses
-/// account (no upstream equivalent): characters / 4, floor 1. A HEURISTIC,
-/// not a tokenizer — every caller surfaces it as an estimate.
-///
-/// `system` and `messages` are prose, so the string-value atom
-/// ([`section_chars`]) is a fair proxy. `tools` is not: a JSON Schema's
-/// weight lives in its object KEYS (`properties`, every property name) and
-/// its structure, none of which `section_chars` can see — and an agentic
-/// client sends the full schema of every tool on every turn, so omitting
-/// `tools` drops the dominant term of the prompt. Tools are therefore
-/// counted from their serialized form ([`serialized_chars`]).
-///
-/// Multimodal bodies are out of scope here: base64 image payloads would be
-/// counted as characters and inflate the estimate wildly, so `count_tokens`
-/// owes them an explicit unsupported answer rather than a wrong number.
+/// Legacy Messages estimate for Gemini, OpenRouter and source diagnostics.
+/// Codex and Grok preflight count translated text instead. Never use this
+/// heuristic in place of a measured response or for billing.
 pub fn estimate_input_tokens(body: &Value) -> u64 {
     let mut total = 0u64;
     if let Some(system) = body.get("system") {
@@ -593,7 +584,9 @@ pub struct ResponsesSseConverter {
     phase_flavor: Option<ResponsesFlavor>,
     phase_delivery: PhaseDelivery,
     confirmed_tools_only: bool,
+    saw_refusal: bool,
     items: OutputItems,
+    boundary: ResponseBoundary,
 }
 
 impl Default for ResponsesSseConverter {
@@ -634,7 +627,9 @@ impl ResponsesSseConverter {
             phase_flavor: None,
             phase_delivery: PhaseDelivery::Buffered,
             confirmed_tools_only: false,
+            saw_refusal: false,
             items: OutputItems::default(),
+            boundary: ResponseBoundary::default(),
         }
     }
 
@@ -722,22 +717,6 @@ impl ResponsesSseConverter {
 
     fn client_facing_model(&self) -> &str {
         self.client_model.as_deref().unwrap_or(&self.model)
-    }
-
-    /// Only exact, priced xAI ids can change the accounting key. In particular
-    /// a group fallback price does not establish that a model is known. A
-    /// recognized terminal id supersedes the one from `response.created`.
-    fn observe_grok_model(&mut self, response: &Value) {
-        let Some(model) = response["model"].as_str() else {
-            return;
-        };
-        let model = model.trim().to_ascii_lowercase();
-        if matches!(
-            model.as_str(),
-            "grok-4.5" | "grok-4.6" | "grok-4.7" | "grok-4.7-build" | "grok-4.7-build-fast"
-        ) {
-            self.usage.served_model = Some(model);
-        }
     }
 
     fn emit(out: &mut Vec<u8>, event_type: &str, data: &Value) {
@@ -1419,9 +1398,7 @@ impl ResponsesSseConverter {
             return;
         }
         let Some(response) = response else { return };
-        if self.tag == "grok" {
-            self.observe_grok_model(response);
-        }
+        self.usage.observe_response_model(self.tag, response);
         if let Some(usage) = response.get("usage").filter(|u| u.is_object()) {
             self.raw_usage = Some(usage.clone());
             self.usage = StreamUsage {
@@ -1499,6 +1476,7 @@ impl ResponsesSseConverter {
         let stop_reason = match forced_stop {
             Some(reason) => reason,
             None if self.saw_tool_use => "tool_use",
+            None if self.saw_refusal => "refusal",
             None => "end_turn",
         };
         self.stop_reason = Some(stop_reason.to_string());
@@ -1507,14 +1485,28 @@ impl ResponsesSseConverter {
             delta["safeguard_results"] =
                 unavailable_safeguard_results(self.announced_tool_ids.iter().map(String::as_str));
         }
+        let mut usage = self.usage.message_usage(self.endpoint);
+        // Only the internal Grok → Messages → Responses leg needs this
+        // breakdown. Reasoning already contributes to the output total.
+        if self.endpoint == crate::tui::Endpoint::OpenAi && self.tag == "grok" {
+            if let Some(raw) = &self.raw_usage {
+                for (field, path) in [
+                    (
+                        "llmux_reasoning_tokens",
+                        "/output_tokens_details/reasoning_tokens",
+                    ),
+                    ("llmux_total_tokens", "/total_tokens"),
+                ] {
+                    if let Some(n) = raw.pointer(path).and_then(Value::as_u64) {
+                        usage[field] = json!(n);
+                    }
+                }
+            }
+        }
         Self::emit(
             out,
             "message_delta",
-            &json!({
-                "type": "message_delta",
-                "delta": delta,
-                "usage": self.usage.message_usage(self.endpoint),
-            }),
+            &json!({"type": "message_delta", "delta": delta, "usage": usage}),
         );
         Self::emit(out, "message_stop", &json!({"type": "message_stop"}));
         self.finished = true;
@@ -1537,10 +1529,12 @@ impl ResponsesSseConverter {
             .and_then(|d| d.get("reason"))
             .and_then(Value::as_str);
         match reason {
-            Some("max_output_tokens") => match self.reconcile_output(out, response, true) {
-                Ok(()) => self.complete(out, Some("max_tokens")),
-                Err(message) => self.fail(out, message),
-            },
+            Some("max_output_tokens" | "model_context_window_exceeded") => {
+                match self.reconcile_output(out, response, true) {
+                    Ok(()) => self.complete(out, Some("max_tokens")),
+                    Err(message) => self.fail(out, message),
+                }
+            }
             Some(other) => self.fail(out, &format!("upstream response incomplete: {other}")),
             None => self.fail(out, "upstream response incomplete: reason missing"),
         }
@@ -1588,7 +1582,8 @@ impl ResponsesSseConverter {
             .blocks
             .iter()
             .filter_map(|block| match block.kind {
-                BlockKind::Text => Some(block.text_block(&block.text)),
+                BlockKind::Text => (!block.text.is_empty() || !block.snapshot)
+                    .then(|| block.text_block(&block.text)),
                 BlockKind::Thinking => {
                     let mut thinking = json!({"type": "thinking", "thinking": block.text});
                     if !block.signature.is_empty() {
@@ -1673,6 +1668,44 @@ impl ResponsesSseConverter {
     }
 }
 
+/// A refusal is assistant text under another key. Renaming it before routing
+/// gives it the same address, snapshot and replay rules as any other text.
+fn refusal_as_text(event: &mut Value) -> bool {
+    fn rename_part(part: &mut Value) -> bool {
+        if part["type"] != "refusal" {
+            return false;
+        }
+        let text = part["refusal"].take();
+        *part = json!({"type": "output_text", "text": text});
+        true
+    }
+    fn rename_item(item: &mut Value) -> bool {
+        let parts = item.get_mut("content").and_then(Value::as_array_mut);
+        parts
+            .into_iter()
+            .flatten()
+            .fold(false, |seen, part| rename_part(part) | seen)
+    }
+    let mut seen = false;
+    if let Some(text) = event.get_mut("refusal").map(Value::take) {
+        event["text"] = text;
+        seen = true;
+    }
+    if let Some(part) = event.get_mut("part") {
+        seen |= rename_part(part);
+    }
+    if let Some(item) = event.get_mut("item") {
+        seen |= rename_item(item);
+    }
+    let output = event
+        .pointer_mut("/response/output")
+        .and_then(Value::as_array_mut);
+    for item in output.into_iter().flatten() {
+        seen |= rename_item(item);
+    }
+    seen
+}
+
 impl SseTransform for ResponsesSseConverter {
     fn on_event(&mut self, event: &str) -> Vec<u8> {
         let mut out = Vec::new();
@@ -1682,16 +1715,15 @@ impl SseTransform for ResponsesSseConverter {
         let Some(data) = event_data(event) else {
             return out; // comment/keepalive lines
         };
-        if matches!(data.trim(), "" | "[DONE]") {
+        if data.trim().is_empty() {
             return out;
         }
-        let event_name = || {
-            event
-                .lines()
-                .rev()
-                .find_map(|line| line.strip_prefix("event:").map(str::trim))
-        };
-        let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
+        if data.trim() == "[DONE]" {
+            self.fail(&mut out, "upstream ended before a terminal response");
+            return out;
+        }
+        let event_name = || crate::proxy::sse::event_name(event);
+        let Ok(mut value) = serde_json::from_str::<Value>(data.trim()) else {
             // Only an explicitly named heartbeat can carry arbitrary bytes mid-turn.
             let name = event_name().unwrap_or_default();
             if !matches!(name, "ping" | "heartbeat")
@@ -1704,20 +1736,25 @@ impl SseTransform for ResponsesSseConverter {
         // One real upstream event parsed (keepalives / [DONE] / unparseable
         // lines already returned above) — surfaced in the codex trace.
         self.events_seen += 1;
+        let refusal = refusal_as_text(&mut value);
         let event_type = value
             .get("type")
             .and_then(Value::as_str)
             .or_else(event_name)
             .unwrap_or_default();
+        self.saw_refusal |= refusal || event_type.starts_with("response.refusal.");
         let event_type = match event_type {
             "response.completed" | "response.incomplete"
                 if crate::proxy::sse::response_failed(&value["response"]) =>
             {
                 "response.failed"
             }
+            "response.refusal.delta" => "response.output_text.delta",
+            "response.refusal.done" => "response.output_text.done",
             kind => kind,
         };
 
+        self.boundary.observe(event_type, &value);
         let terminal = matches!(
             event_type,
             "response.completed" | "response.incomplete" | "response.failed"
@@ -1738,9 +1775,8 @@ impl SseTransform for ResponsesSseConverter {
                 {
                     self.message_id = id.to_string();
                 }
-                if self.tag == "grok" {
-                    self.observe_grok_model(&value["response"]);
-                }
+                self.usage
+                    .observe_response_model(self.tag, &value["response"]);
                 // Both client formats use the creation stamp verbatim, even
                 // when a different model is ultimately booked for this turn.
                 if let Some(m) = value["response"]["model"]
@@ -1753,10 +1789,9 @@ impl SseTransform for ResponsesSseConverter {
             }
             "response.completed" => {
                 let response = value.get("response");
-                // A `response.completed` envelope carrying `status:
-                // "incomplete"` contradicts itself; the status is the truth
-                // about what happened to the turn, so it wins.
-                if response
+                if response.is_some_and(|r| !r.is_object()) {
+                    self.fail(&mut out, "response.completed carried an invalid response");
+                } else if response
                     .and_then(|r| r.get("status"))
                     .and_then(Value::as_str)
                     == Some("incomplete")
@@ -1802,6 +1837,34 @@ impl SseTransform for ResponsesSseConverter {
             }
         }
         self.finished = terminal;
+        out
+    }
+
+    fn on_unconfirmed(&mut self, event: &str, reason: Unconfirmed) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.finished {
+            return out;
+        }
+        let value = event_json(event);
+        if reason == Unconfirmed::Eof && value.as_ref().is_some_and(|v| self.boundary.allows_eof(v))
+        {
+            return self.on_event(event);
+        }
+        // A readable terminal can still be billed. Do not run item or delta
+        // reconciliation on unconfirmed data, even if its JSON parses.
+        self.fail(&mut out, "invalid or interrupted upstream response");
+        if let Some(v) = value {
+            let kind = v["type"]
+                .as_str()
+                .or_else(|| crate::proxy::sse::event_name(event));
+            if matches!(
+                kind,
+                Some("response.completed" | "response.incomplete" | "response.failed")
+            ) {
+                self.record_usage(v.get("response"));
+                self.finished = true;
+            }
+        }
         out
     }
 
@@ -1976,6 +2039,9 @@ mod tests {
         let fast = "grok-4.7-build-fast";
         for (created, terminal, metered) in [
             ("grok-4.7-builder", None, None),
+            ("grok-3-mini", Some("grok-4.3"), Some("grok-4.3")),
+            ("grok-4.3", Some("grok-4.30"), Some("grok-4.3")),
+            (build, Some("grok-4.3[1m]"), Some(build)),
             (build, Some(fast), Some(fast)),
             ("Grok-4.7-Build", None, Some(build)),
         ] {
@@ -2235,7 +2301,7 @@ mod tests {
                 cache_creation_extended: None,
                 web_search_requests: None,
                 sub_usage: Vec::new(),
-                served_model: None,
+                served_model: Some("gpt-5.5".into()),
                 unbilled_refusal: false,
                 served_fast: None,
                 us_inference: false,
@@ -2296,7 +2362,11 @@ mod tests {
                 converter.error_message().is_some(),
                 "{label}: still an error"
             );
-            assert_eq!(converter.usage(), fixture.clone(), "{label}");
+            let mut expected = fixture.clone();
+            if matches!(label, "content_filter" | "reason missing") {
+                expected.served_model = Some("gpt-5.5".into());
+            }
+            assert_eq!(converter.usage(), expected, "{label}");
             assert_eq!(
                 converter.raw_usage(),
                 Some(&usage_fixture()),
@@ -2367,6 +2437,90 @@ mod tests {
     }
 
     #[test]
+    fn completed_null_response_cannot_publish_a_tool_call() {
+        let flow = completed_with_tool_args(r#"{"x":1}"#);
+        for provider in ["codex", "grok"] {
+            for confirmed in [true, false] {
+                for length in [3, 4] {
+                    for bad in [Value::Null, json!(42), json!([]), json!("done")] {
+                        let converter = ResponsesSseConverter::new()
+                            .with_tag(provider)
+                            .with_client_delivery(confirmed, None);
+                        let mut items = flow[..length].to_vec();
+                        items.push(json!({"type":"response.completed","response":bad}));
+                        let (converter, events) = run_with(converter, &items);
+                        let kinds = types(&events);
+                        assert_eq!(
+                            kinds.last(),
+                            Some(&"error"),
+                            "{provider} {confirmed} {length} {bad}"
+                        );
+                        assert!(
+                            !kinds.contains(&"message_stop")
+                                && !kinds.contains(&"content_block_stop")
+                        );
+                        if confirmed {
+                            assert!(streamed_tool_calls(&events).is_empty());
+                        }
+                        assert!(converter.into_message_json().is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refusal_content_is_not_dropped_as_an_empty_message() {
+        let text = "Cannot complete this request";
+        let part = json!({"type":"refusal","refusal":text});
+        let item = json!({"id":"msg","type":"message","role":"assistant","content":[part]});
+        let terminal = json!({"type":"response.completed","response":{"id":"r","status":"completed","output":[item],"usage":usage_fixture()}});
+        for prefix in [
+            vec![],
+            vec![json!({"type":"response.output_item.added","output_index":0,"item":item})],
+            vec![
+                json!({"type":"response.refusal.delta","item_id":"msg","output_index":0,"content_index":0,"delta":"Cannot "}),
+                json!({"type":"response.refusal.done","item_id":"msg","output_index":0,"content_index":0,"refusal":text}),
+                json!({"type":"response.content_part.done","item_id":"msg","output_index":0,"content_index":0,"part":part}),
+                json!({"type":"response.output_item.done","item":item,"output_index":0}),
+            ],
+        ] {
+            for provider in ["codex", "grok"] {
+                let mut events = prefix.clone();
+                events.push(terminal.clone());
+                let (converter, wire) =
+                    run_with(ResponsesSseConverter::new().with_tag(provider), &events);
+                assert_eq!(streamed_text(&wire), text);
+                let message = converter.into_message_json().unwrap();
+                assert_eq!(message["content"], json!([{"type":"text","text":text}]));
+                assert_eq!(message["stop_reason"], "refusal");
+            }
+        }
+    }
+
+    #[test]
+    fn context_window_exhaustion_is_an_incomplete_turn() {
+        let (converter, events) = run(&[
+            json!({"type": "response.created", "response": {"id": "resp_context"}}),
+            json!({"type": "response.output_item.added", "output_index": 0,
+                "item": {"id": "msg_1", "type": "message", "role": "assistant"}}),
+            json!({"type": "response.output_text.delta", "item_id": "msg_1",
+                "output_index": 0, "delta": "partial"}),
+            json!({"type": "response.output_item.done", "output_index": 0,
+                "item": {"id": "msg_1", "type": "message", "role": "assistant",
+                         "content": [{"type": "output_text", "text": "partial"}]}}),
+            json!({"type": "response.completed", "response": {"id": "resp_context",
+                "status": "incomplete", "incomplete_details": {"reason": "model_context_window_exceeded"},
+                "usage": usage_fixture()}}),
+        ]);
+        assert_eq!(
+            find(&events, "message_delta")["delta"]["stop_reason"],
+            "max_tokens"
+        );
+        assert!(converter.into_message_json().is_some());
+    }
+
+    #[test]
     fn ordinary_completed_keeps_end_turn_and_tool_use() {
         // Regression: the widened stop-reason path must not touch normal
         // turns. `incomplete_details: null` rides on every successful
@@ -2430,6 +2584,29 @@ mod tests {
         );
         assert_eq!(content.len(), 1, "the text the model did produce survives");
         assert_eq!(content[0]["text"], "removing it now");
+    }
+
+    #[test]
+    fn premature_done_stops_tool_delivery_but_not_usage_observation() {
+        for started in [true, false] {
+            let mut c = ResponsesSseConverter::new().with_client_delivery(true, None);
+            if started {
+                c.on_event(&event(
+                    &json!({"type":"response.created","response":{"id":"r"}}),
+                ));
+            }
+            let mut wire = c.on_event("data: [DONE]");
+            wire.extend(c.on_event(&event(&json!({"type":"response.completed", "response":{
+                "id":"r","status":"completed","usage":{"input_tokens":13,"output_tokens":7},
+                "output":[{"type":"function_call","name":"inspect","call_id":"late","arguments":"{}","status":"completed"}]
+            }}))));
+            wire.extend(c.on_end());
+            let text = String::from_utf8(wire).unwrap();
+            assert!(!text.contains("late") && !text.contains("message_stop"));
+            assert!(text.contains("event: error"));
+            assert_eq!(c.usage().output_tokens, Some(7));
+            assert!(c.into_message_json().is_none());
+        }
     }
 
     #[test]

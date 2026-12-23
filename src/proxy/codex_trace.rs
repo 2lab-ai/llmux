@@ -429,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_schema_estimates_match_count_tokens_even_for_non_string_arguments() {
+    fn trace_matches_the_source_heuristic_for_non_string_arguments() {
         let key = "long_property_name".repeat(40);
         let tool =
             json!({"name":"read", "input_schema":{"properties":{(key.clone()):{"type":"number"}}}});

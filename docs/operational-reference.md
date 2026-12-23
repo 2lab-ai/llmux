@@ -1323,7 +1323,7 @@ These are **subscription gateways**, not the public OpenAI or xAI API: Codex use
 | Prior assistant `thinking` / `redacted_thinking` | A block llmux signed `llmux-rs1:codex:` (Codex's own reasoning) is replayed as a `reasoning` item in place; any other is omitted with matching omission/warning names, and strict mode returns 400 | Same, for `llmux-rs1:grok:` |
 | Top-level `thinking` configuration | Validate shape, then omit with `thinking_config` omission/warning; strict mode returns 400 | Same |
 | Other generation controls | Non-null `temperature`/`top_p`/`top_k` or nonempty `stop_sequences`: local 400; scoped monitor/title exceptions below | Same, without the scoped exceptions |
-| Text/tool-only `count_tokens` | Local heuristic, including serialized tool schemas/property names; `X-Llmux-Token-Count: estimate` | Same |
+| Text/tool-only `count_tokens` | Local `o200k_base` estimate of translated text and schemas; `X-Llmux-Token-Count: estimate` | Same |
 | Image `count_tokens` (top-level or nested) | Local HTTP 400: no reliable image-token estimate | Same |
 | `prompt_cache_key` / `session-id` | One key per shared prefix (hash of the translated tools, else the instructions), so requests that can reuse one cached prefix share a route | `prompt_cache_key` omitted |
 
@@ -1375,7 +1375,17 @@ See [provider contract and dated tests](provider-compatibility.md#claude-code-au
 
 **Reasoning continuity (since 2026-11-10).** When the client asks for thinking, each response's encrypted reasoning comes back as a `thinking` block whose `signature` is `llmux-rs1:<codex|grok>:<ciphertext>`; the client sends it back and llmux replays it to the same provider as a `reasoning` item, so the model keeps its reasoning across tool calls (live probe: the same private codeword on every replay, a different one each time without). Anthropic signatures and the other provider's ciphertext are still omitted, and a switch back to Claude strips `llmux-rs1:` blocks. Replayed reasoning counts as input tokens. Returned reasoning summaries are not a continuity mechanism. Thinking blocks in other roles are rejected. Grok's process-wide cache key is removed because the public reference describes routing through `x-grok-conv-id`, not because a cross-session data leak was established. Upstream text is relayed verbatim, including literal XML or artifact-looking text; there is no heuristic output scrub. Reported output usage retains the upstream total including reasoning, without subtracting reasoning or clamping it to the requested limit.
 
-**Counting is an estimate, not upstream usage.** For validated text/tool-only input, the heuristic sums string characters under system/messages and compact serialized tool JSON (including keys), divides by four, and floors the result at one. It is not a model tokenizer. Malformed JSON/structures and image requests return 400 instead of a plausible-looking count; Codex/Grok counting uses no upstream call or credential refresh. The estimate marker does not apply a new contract to OpenRouter's existing local count path.
+**Counting is an estimate, not upstream usage.** Codex and Grok count the translated
+instructions, roles, text, calls, arguments, results, tool definitions and structured output
+format with a bundled `o200k_base` vocabulary. Codex estimates message and call
+framing instead of counting the text of random call IDs. Grok counts fields only.
+A valid count is at least one. It uses no network request or credential refresh.
+Nested schemas, private framing and the token cost of
+replayed opaque reasoning can make measured usage differ. Only the response measurements
+feed the active window and pricing. Malformed input, images and audio return 400. If a
+local counting worker fails the proxy returns 502, not a fabricated `1`. Gemini and
+OpenRouter retain their earlier heuristic. Diagnostic trace sections still describe the
+source request in characters divided by four; they are not the client preflight total.
 
 ### Compatibility evidence and scope
 

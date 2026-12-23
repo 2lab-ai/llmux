@@ -338,6 +338,17 @@ skips the inference-only issues (`max_tokens`, `thinking_config`), since countin
 output budget or generation control anywhere. Their SHAPE is still validated: a misspelled
 `thinking` config is a client bug worth reporting on either endpoint.
 
+For Codex and Grok, the gate keeps the prompt from that conversion. Count ordinary
+`o200k_base` text for instructions, roles, messages, function names, arguments,
+results and compact schema JSON. Literal special-token strings are data. Codex adds
+[estimated framing](trace.md) for instructions, turns, calls and declarations rather
+than tokenizing the same opaque call ID twice. Grok has no such calibration: count
+its IDs and serialized tool list as text. Exclude ciphertext, omitted fields and
+transport options. Return `max(1, sum)` with `X-Llmux-Token-Count: estimate`.
+Nested schemas and private framing can cause large errors. This is not a gateway
+tokenizer or a guarantee that a request fits. Neither metering nor the measured
+window uses it.
+
 ### R7 — generation controls
 
 `temperature`, `top_p`, `top_k` and `stop_sequences` were read by nothing before this unit:

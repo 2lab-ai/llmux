@@ -95,7 +95,7 @@ In a local mock test (2026-12-15), Claude Code **2.1.347** reported `modelUsage.
 
 ## Does a bare Claude Opus 4.6 request get a 1M meter?
 
-Only with an explicit opt-in. For Claude Messages, `anthropic-beta: context-1m-2025-08-07` selects the `claude-opus-4-6[1m]` catalog window even when the request names `claude-opus-4-6`. The activity hint does not change the upstream or billing model. Without an opt-in the catalog has no bare 4.6 row, so the dashboard omits the meter.
+Only with an explicit opt-in. For Claude Messages, `anthropic-beta: context-1m-2025-08-07` selects the `claude-opus-4-6[1m]` catalog window even when the request names `claude-opus-4-6`. If another model falls back to Opus 4.6, the same opt-in applies to the fallback in both JSON and streaming replies. The activity hint does not change the upstream or billing model. Without an opt-in the catalog has no bare 4.6 row, so the dashboard omits the meter.
 
 ## `gpt-5.5` stops around 265k context. What should I do?
 

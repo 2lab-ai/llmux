@@ -11,6 +11,7 @@
 //! usage stats and never rewrites the stream, so parse failures cannot
 //! corrupt the relay.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -41,7 +42,7 @@ pub struct StreamUsage {
     /// ([`uncounted_iterations`]). Empty for every other upstream.
     pub sub_usage: Vec<SubUsage>,
     /// Book the top-level counters under this model instead of the request's
-    /// resolved id: an Anthropic fallback or a recognized Grok response id.
+    /// resolved id: an Anthropic fallback or a recognized Codex/Grok response id.
     pub served_model: Option<String>,
     /// The response is an Anthropic refusal Anthropic does not bill (#283):
     /// `stop_reason: "refusal"` before any output (no output tokens) with a
@@ -145,6 +146,26 @@ impl RequestedSpeed {
 }
 
 impl StreamUsage {
+    /// The first terminal may supply a more specific ID than creation. Only
+    /// a known wire product on this provider can change the accounting key.
+    pub(crate) fn observe_response_model(&mut self, provider: &str, response: &serde_json::Value) {
+        let Some(model) = response["model"].as_str() else {
+            return;
+        };
+        let model = model.trim().to_ascii_lowercase();
+        let known = match provider {
+            "codex" => {
+                crate::provider::codex::known_model(&model)
+                    && crate::pricing::exact_price(&model).is_some()
+            }
+            "grok" => crate::pricing::grok_price(&model).is_some(),
+            _ => false,
+        };
+        if known {
+            self.served_model = Some(model);
+        }
+    }
+
     /// Mark each sub-usage's speed on its price class (the proxy's mark the
     /// hub resolves, [`crate::pricing::classify_finished`]), per
     /// [`SubSpeed`]: its own reported speed, else the request's speed for
@@ -183,9 +204,22 @@ impl StreamUsage {
         usage
     }
 
+    pub(crate) fn observe_gemini(
+        &mut self,
+        response: &serde_json::Value,
+        raw: &mut Option<serde_json::Value>,
+    ) {
+        if let Some(usage) = response
+            .get("usageMetadata")
+            .filter(|u| self.update_gemini(u))
+        {
+            *raw = Some(usage.clone());
+        }
+    }
+
     /// Cloud Code sends cumulative snapshots. Keep the last measured one;
     /// proto3 can omit a zero cache counter, but an empty frame is not a quote.
-    pub(crate) fn update_gemini(&mut self, usage: &serde_json::Value) -> bool {
+    fn update_gemini(&mut self, usage: &serde_json::Value) -> bool {
         let count = |key: &str| usage[key].as_u64();
         let prompt = count("promptTokenCount");
         let candidates = count("candidatesTokenCount");
@@ -561,20 +595,62 @@ pub fn add_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
-/// Reassembles SSE events from arbitrarily fragmented chunks. Push bytes in,
-/// get complete events out; partial trailing data stays buffered.
-///
-/// Line endings are normalized on the way in: the SSE spec (WHATWG HTML
-/// §9.2.6) ends a line with CRLF, LF or a lone CR, so `\r\n` and a lone `\r`
-/// become `\n` before the `\n\n` event boundary is searched — every consumer
-/// sees LF-only events whatever the upstream's framing. An LF-only stream
-/// passes through byte-identical.
+/// Scan each byte once. Keep the original framing until delivery: observers
+/// need normalized lines, but a native client needs the original bytes.
 #[derive(Debug, Default)]
 pub struct EventBuffer {
-    buf: Vec<u8>,
-    /// The last byte pushed was a `\r` not yet known to be a lone CR or the
-    /// first half of a CRLF; the next byte (or the stream's end) decides.
-    pending_cr: bool,
+    buf: bytes::BytesMut,
+    scanned: usize,
+    line_end: bool,
+}
+
+pub(super) struct EventFrame {
+    pub wire: Bytes,
+    pub complete: bool,
+}
+
+impl EventFrame {
+    pub fn text(&self) -> Result<Cow<'_, str>, std::str::Utf8Error> {
+        Ok(normalize_lines(std::str::from_utf8(&self.wire)?))
+    }
+
+    pub(super) fn decode(&self) -> Result<Option<serde_json::Value>, &'static str> {
+        let text = self.text().map_err(|_| "invalid UTF-8 in upstream event")?;
+        decode_event(&text)
+    }
+
+    /// A lossy copy is for recovering terminal counters only. Never pass it
+    /// to a tool parser or return it to a client.
+    fn observation(&self) -> Cow<'_, str> {
+        normalize_lines(&String::from_utf8_lossy(&self.wire))
+            .into_owned()
+            .into()
+    }
+
+    pub(super) fn transform(&self, converter: &mut impl SseTransform, reset: bool) -> Vec<u8> {
+        let Ok(text) = self.text() else {
+            return converter.on_unconfirmed(&self.observation(), Unconfirmed::InvalidUtf8);
+        };
+        if self.complete {
+            let event = text.strip_suffix("\n\n").unwrap_or(&text);
+            if event.trim().is_empty() {
+                return Vec::new();
+            }
+            converter.on_event(event)
+        } else if reset {
+            converter.on_unconfirmed(&text, Unconfirmed::Reset)
+        } else {
+            converter.on_unconfirmed(&text, Unconfirmed::Eof)
+        }
+    }
+}
+
+fn normalize_lines(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n").into()
+    } else {
+        text.into()
+    }
 }
 
 impl EventBuffer {
@@ -582,63 +658,63 @@ impl EventBuffer {
         Self::default()
     }
 
-    /// Append `chunk` to the buffer with CRLF / lone CR rewritten to LF.
-    fn append_normalized(&mut self, chunk: &[u8]) {
-        if !self.pending_cr && !chunk.contains(&b'\r') {
-            // LF-only fast path: byte-identical to the pre-normalization
-            // buffer.
-            self.buf.extend_from_slice(chunk);
-            return;
-        }
-        for &byte in chunk {
-            if self.pending_cr {
-                self.pending_cr = false;
-                // The held `\r` is a line end either way; a following `\n`
-                // completes it as CRLF and is consumed with it.
-                self.buf.push(b'\n');
-                if byte == b'\n' {
-                    continue;
+    /// LF, CRLF and lone CR each end one line (HTML §9.2.6). Wait for the
+    /// next chunk to decide a trailing CR. Only EOF releases an unframed tail.
+    pub(super) fn frames(
+        &mut self,
+        chunk: &[u8],
+        eof: bool,
+    ) -> impl Iterator<Item = EventFrame> + '_ {
+        self.buf.extend_from_slice(chunk);
+        std::iter::from_fn(move || {
+            while let Some(&byte) = self.buf.get(self.scanned) {
+                let newline = match byte {
+                    b'\r' => match self.buf.get(self.scanned + 1) {
+                        None if !eof => return None,
+                        Some(b'\n') => {
+                            self.scanned += 1;
+                            true
+                        }
+                        _ => true,
+                    },
+                    _ => byte == b'\n',
+                };
+                self.scanned += 1;
+                let blank = self.line_end && newline;
+                self.line_end = newline;
+                if blank {
+                    return Some(self.split(true));
                 }
             }
-            if byte == b'\r' {
-                self.pending_cr = true;
-            } else {
-                self.buf.push(byte);
-            }
+            (eof && !self.buf.is_empty()).then(|| self.split(false))
+        })
+    }
+
+    fn split(&mut self, complete: bool) -> EventFrame {
+        self.line_end = false;
+        let n = std::mem::take(&mut self.scanned);
+        EventFrame {
+            wire: self.buf.split_to(n).freeze(),
+            complete,
         }
     }
 
-    /// Append a chunk and drain every COMPLETE event (terminated by a blank
-    /// line — `\n\n` after line-ending normalization) accumulated so far, in
-    /// order. Whitespace-only events (stray blank lines) are skipped.
+    /// Return normalized, nonblank events without the final separator.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
-        self.append_normalized(chunk);
-        let mut events = Vec::new();
-        while let Some(pos) = self.buf.windows(2).position(|w| w == b"\n\n") {
-            let event: Vec<u8> = self.buf.drain(..pos + 2).collect();
-            let text = String::from_utf8_lossy(&event[..pos]);
-            if !text.trim().is_empty() {
-                events.push(text.into_owned());
-            }
-        }
-        events
+        self.frames(chunk, false)
+            .filter_map(|frame| {
+                let text = frame.text().ok()?;
+                let event = text.strip_suffix("\n\n")?;
+                (!event.trim().is_empty()).then(|| event.to_owned())
+            })
+            .collect()
     }
 
-    /// Drain whatever is left after the stream ends — an unterminated final
-    /// event still gets parsed for usage (mirrors the teamclaude tail parse).
+    /// At EOF observers can still recover usage from a final JSON record.
     pub fn take_remainder(&mut self) -> Option<String> {
-        // A `\r` held at the stream's end was a line end.
-        if std::mem::take(&mut self.pending_cr) {
-            self.buf.push(b'\n');
-        }
-        let text = String::from_utf8_lossy(&self.buf);
-        let out = if text.trim().is_empty() {
-            None
-        } else {
-            Some(text.into_owned())
-        };
-        self.buf.clear();
-        out
+        let frame = self.frames(&[], true).next()?;
+        let text = frame.text().ok()?;
+        (!text.trim().is_empty()).then(|| text.into_owned())
     }
 }
 
@@ -676,10 +752,21 @@ pub(crate) fn responses_usage(usage: &serde_json::Value, provider: &str) -> Stre
     }
 }
 
+/// The last event field determines the event name, even for a keepalive.
+pub(crate) fn event_name(event: &str) -> Option<&str> {
+    event
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("event:").map(str::trim))
+}
+
 /// SSE joins data fields with LF; borrow the common single-line payload.
-pub(crate) fn event_data(event: &str) -> Option<std::borrow::Cow<'_, str>> {
-    let mut lines = event.lines().filter_map(|line| line.strip_prefix("data:"));
-    let mut data = std::borrow::Cow::Borrowed(lines.next()?);
+pub(crate) fn event_data(event: &str) -> Option<Cow<'_, str>> {
+    let mut lines = event.lines().filter_map(|line| {
+        let data = line.strip_prefix("data:")?;
+        Some(data.strip_prefix(' ').unwrap_or(data))
+    });
+    let mut data = Cow::Borrowed(lines.next()?);
     for line in lines {
         data.to_mut().push('\n');
         data.to_mut().push_str(line);
@@ -689,6 +776,29 @@ pub(crate) fn event_data(event: &str) -> Option<std::borrow::Cow<'_, str>> {
 
 pub(crate) fn event_json(event: &str) -> Option<serde_json::Value> {
     serde_json::from_str(event_data(event)?.trim()).ok()
+}
+
+/// Client adapters and native metering must agree on which records
+/// are keepalives. A premature [DONE] is neither a keepalive nor a terminal.
+pub(super) fn decode_event(text: &str) -> Result<Option<serde_json::Value>, &'static str> {
+    let Some(data) = event_data(text) else {
+        return Ok(None);
+    };
+    let data = data.trim();
+    match serde_json::from_str(data) {
+        Ok(value) => Ok(Some(value)),
+        Err(_)
+            if data.is_empty()
+                || (data != "[DONE]" && matches!(event_name(text), Some("ping" | "heartbeat"))) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err("upstream stream ended without a valid response event"),
+    }
+}
+
+pub(super) fn native_error(v: &serde_json::Value) -> bool {
+    v["type"] == "error" || v["error"].is_object()
 }
 
 /// The first terminal owns the usage, even if its response cannot be delivered.
@@ -723,6 +833,96 @@ pub(super) fn native_terminal(
         true
     };
     Some(valid.then_some(response).ok_or("invalid terminal response"))
+}
+
+/// Enough history to decide whether a missing final blank line can be
+/// supplied. A sparse terminal can complete an earlier argument prefix, so
+/// checking just the terminal's output array is not sufficient.
+#[derive(Debug, Default)]
+pub(crate) struct ResponseBoundary {
+    id: Option<String>,
+    sequence: Option<u64>,
+    saw_event: bool,
+    saw_tool: bool,
+}
+
+impl ResponseBoundary {
+    pub(super) fn accepts(&mut self, event: &serde_json::Value, complete: bool) -> bool {
+        let kind = event["type"].as_str().unwrap_or_default();
+        if complete {
+            self.observe(kind, event);
+            return true;
+        }
+        if kind == "response.created" && !self.saw_event {
+            let response = &event["response"];
+            return response["id"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty())
+                && response["status"] == "in_progress"
+                && response["error"].is_null()
+                && event["sequence_number"].is_u64()
+                && plain_output(response);
+        }
+        // Bare terminal-only recordings retain their original bytes; the
+        // JSON adapter still checks the envelope with native_terminal.
+        if !self.saw_event && terminal_payload(event).is_some() {
+            return plain_output(&event["response"]);
+        }
+        self.allows_eof(event)
+    }
+
+    pub(crate) fn observe(&mut self, kind: &str, event: &serde_json::Value) {
+        self.saw_event = true;
+        if kind == "response.created" && self.id.is_none() {
+            self.id = event["response"]["id"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+        }
+        self.sequence = self.sequence.max(event["sequence_number"].as_u64());
+        self.saw_tool |= match kind {
+            "response.output_item.added" | "response.output_item.done" => {
+                !plain_item(&event["item"])
+            }
+            _ => {
+                kind.starts_with("response.function_call_arguments.")
+                    || kind.starts_with("response.custom_tool_call_input.")
+            }
+        };
+    }
+
+    pub(crate) fn allows_eof(&self, event: &serde_json::Value) -> bool {
+        let response = &event["response"];
+        if self.saw_tool || !plain_output(response) {
+            return false;
+        }
+        let terminal = native_terminal(event);
+        let status = match event["type"].as_str() {
+            Some("response.completed") if response["error"].is_null() => "completed",
+            Some("response.incomplete") => "incomplete",
+            Some("response.failed") => "failed",
+            _ => return false,
+        };
+        terminal.is_some_and(|r| r.is_ok())
+            && self.id.as_deref().is_some_and(|id| response["id"] == id)
+            && response["status"] == status
+            && event["sequence_number"]
+                .as_u64()
+                .is_some_and(|n| Some(n) > self.sequence)
+    }
+}
+
+fn plain_output(response: &serde_json::Value) -> bool {
+    response.get("output").is_none_or(|out| {
+        out.as_array()
+            .is_some_and(|items| items.iter().all(plain_item))
+    })
+}
+
+fn plain_item(item: &serde_json::Value) -> bool {
+    matches!(item["type"].as_str(), Some("message" | "reasoning"))
+        && item.get("call_id").is_none()
+        && item.get("arguments").is_none()
 }
 
 /// Usage from one complete Messages or Responses event, best-effort.
@@ -791,21 +991,49 @@ pub struct UsageObserver {
 impl UsageObserver {
     /// The first Responses terminal closes both observations. Later events
     /// still travel to the client byte-for-byte, but cannot change the outcome.
-    fn observe_relay(&mut self, event: &str, timing: &mut StreamTiming) {
-        if !self.responses_terminal {
-            timing.on_payload(event.as_bytes());
-            self.observe(event);
+    fn observe_relay(
+        &mut self,
+        frame: &EventFrame,
+        timing: &mut StreamTiming,
+        native: Option<&mut ResponseBoundary>,
+    ) {
+        if self.responses_terminal {
+            return;
+        }
+        let text = frame.text().unwrap_or_else(|_| {
+            timing.saw_error_event = true;
+            frame.observation()
+        });
+        timing.on_payload(text.as_bytes());
+        let Some(boundary) = native else {
+            self.observe(&text);
+            return;
+        };
+        match decode_event(&text) {
+            Ok(Some(v)) => {
+                if !boundary.accepts(&v, frame.complete) || native_error(&v) {
+                    timing.saw_error_event = true;
+                }
+                if v["type"] == "response.created" || terminal_payload(&v).is_some() {
+                    self.usage.observe_response_model("codex", &v["response"]);
+                }
+                self.observe_value(v, &text);
+            }
+            Ok(None) => {}
+            Err(_) => timing.saw_error_event = true,
         }
     }
 
     /// Fold one complete SSE event. Malformed events are ignored.
     pub fn observe(&mut self, event: &str) {
-        if self.responses_terminal {
-            return;
+        if !self.responses_terminal {
+            if let Some(v) = event_json(event) {
+                self.observe_value(v, event);
+            }
         }
-        let Some(v) = event_json(event) else {
-            return;
-        };
+    }
+
+    fn observe_value(&mut self, v: serde_json::Value, event: &str) {
         self.responses_terminal = terminal_payload(&v).is_some();
         match v["type"].as_str() {
             Some("message_delta") => {
@@ -930,8 +1158,11 @@ impl UsageObserver {
             usage.output_tokens,
             self.streamed_output,
         );
-        usage.served_model =
-            fallback_served_model(&iterations, &self.hops, self.start_model.as_deref());
+        if let Some(model) =
+            fallback_served_model(&iterations, &self.hops, self.start_model.as_deref())
+        {
+            usage.served_model = Some(model);
+        }
         usage
     }
 }
@@ -1013,13 +1244,7 @@ pub fn contains_error_event(payload: &[u8]) -> bool {
     };
     // The relay normally supplies one normalized frame, but a transformed
     // payload may contain several CRLF (or lone CR) separated events.
-    let normalized;
-    let text = if text.contains('\r') {
-        normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        normalized.as_str()
-    } else {
-        text
-    };
+    let text = normalize_lines(text);
     for chunk in text.split("\n\n") {
         let failed =
             |kind: &str| matches!(kind, "error" | "response.failed" | "response.incomplete");
@@ -1133,6 +1358,14 @@ fn genai_content(frame: &serde_json::Value) -> bool {
             })
 }
 
+/// Why a buffered record cannot be treated as a complete SSE event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unconfirmed {
+    Eof,
+    Reset,
+    InvalidUtf8,
+}
+
 /// Stateful per-request SSE transformer: upstream events in, downstream SSE
 /// bytes out. The codex provider's Responses→Anthropic converter implements
 /// this; the Anthropic passthrough never goes through it (byte-identity path
@@ -1142,11 +1375,16 @@ pub trait SseTransform: Send {
     /// zero or more downstream SSE bytes.
     fn on_event(&mut self, event: &str) -> Vec<u8>;
 
+    /// Only a clean tail is eligible for protocol-specific recovery. On a
+    /// reset or invalid UTF-8 the text is for usage observation only.
+    fn on_unconfirmed(&mut self, _event: &str, _reason: Unconfirmed) -> Vec<u8> {
+        Vec::new()
+    }
+
     /// Upstream ended (cleanly or not) — flush any termination events.
     fn on_end(&mut self) -> Vec<u8>;
 
-    /// Usage accumulated from the EMITTED Anthropic events, for the
-    /// dashboard totals.
+    /// Provider measurements, independent of client delivery.
     fn usage(&self) -> StreamUsage;
 }
 
@@ -1198,57 +1436,58 @@ where
         let mut timing = StreamTiming::default();
         let mut stream = Box::pin(upstream.bytes_stream());
         let mut client_gone = false;
-        'pump: while let Some(item) = stream.next().await {
-            match item {
-                Ok(chunk) => {
+        'pump: loop {
+            let next = stream.next().await;
+            let (chunk, eof) = match next {
+                Some(Ok(chunk)) => {
                     timing.on_chunk();
                     upstream_captured.push(&chunk);
-                    for event in events.push(&chunk) {
-                        let out = transform.on_event(&event);
-                        if out.is_empty() {
-                            continue;
-                        }
-                        // Send FIRST, then observe both buffers.
-                        // Observe timing BEFORE the client send: the latch
-                        // must not absorb client backpressure.
-                        timing.on_payload(&out);
-                        if tx.send(Ok(Bytes::from(out.clone()))).await.is_err() {
-                            client_gone = true;
-                            timing.client_gone = true;
-                            break 'pump;
-                        }
-                        capture(&mut captured, &out, capture_limit);
-                        raw_captured.push(&out);
-                    }
+                    (chunk, false)
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     error = Some(err.to_string());
-                    break;
+                    (Bytes::new(), true)
                 }
+                None => (Bytes::new(), true),
+            };
+            if eof {
+                timing.on_stream_end();
+            }
+            for frame in events.frames(&chunk, eof) {
+                let out = frame.transform(&mut transform, error.is_some());
+                if out.is_empty() {
+                    continue;
+                }
+                timing.on_payload(&out);
+                let bytes = Bytes::from(out);
+                if tx.send(Ok(bytes.clone())).await.is_err() {
+                    client_gone = true;
+                    timing.client_gone = true;
+                    break 'pump;
+                }
+                capture(&mut captured, &bytes, capture_limit);
+                raw_captured.push(&bytes);
+            }
+            if eof {
+                break;
             }
         }
         timing.on_stream_end();
-        if let Some(rest) = events.take_remainder() {
-            let out = transform.on_event(&rest);
-            if !out.is_empty() && !client_gone {
-                timing.on_payload(&out);
-                if tx.send(Ok(Bytes::from(out.clone()))).await.is_err() {
-                    client_gone = true;
-                    timing.client_gone = true;
-                } else {
-                    capture(&mut captured, &out, capture_limit);
-                    raw_captured.push(&out);
-                }
+        let tail = Bytes::from(transform.on_end());
+        if !tail.is_empty() && !client_gone {
+            if tx.send(Ok(tail.clone())).await.is_ok() {
+                timing.on_payload(&tail);
+                capture(&mut captured, &tail, capture_limit);
+                raw_captured.push(&tail);
+            } else {
+                client_gone = true;
+                timing.client_gone = true;
             }
         }
-        let tail = transform.on_end();
-        if !tail.is_empty() && !client_gone && tx.send(Ok(Bytes::from(tail.clone()))).await.is_ok()
-        {
-            capture(&mut captured, &tail, capture_limit);
-            raw_captured.push(&tail);
-        }
+        // An HTTP body error can discard an SSE failure still queued in
+        // hyper. The finish callback always gets the actual transport error.
         if let Some(err) = &error {
-            if !client_gone {
+            if !client_gone && !timing.saw_error_event {
                 let _ = tx.send(Err(std::io::Error::other(err.clone()))).await;
             }
         }
@@ -1354,11 +1593,13 @@ pub fn passthrough_body<F>(
 where
     F: FnOnce(StreamUsage, Vec<u8>, RawCapture, Option<String>, StreamTiming) + Send + 'static,
 {
-    let native_responses = upstream.headers().contains_key("x-llmux-native-responses");
+    let native_responses = upstream.extensions().get::<crate::routing::BackendGroup>()
+        == Some(&crate::routing::BackendGroup::Codex);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     tokio::spawn(async move {
         let mut events = EventBuffer::new();
         let mut usage = UsageObserver::default();
+        let mut boundary = native_responses.then(ResponseBoundary::default);
         let mut captured: Vec<u8> = Vec::new();
         let mut raw_captured = RawCapture::new(raw_capture_limit);
         let mut error: Option<String> = None;
@@ -1388,8 +1629,8 @@ where
             match item {
                 Ok(chunk) => {
                     timing.on_chunk();
-                    for event in events.push(&chunk) {
-                        usage.observe_relay(&event, &mut timing);
+                    for frame in events.frames(&chunk, false) {
+                        usage.observe_relay(&frame, &mut timing, boundary.as_mut());
                     }
                     // Backpressure: bounded channel; client disconnect drops
                     // the receiver and we stop polling upstream. Send FIRST,
@@ -1409,8 +1650,8 @@ where
             }
         }
         timing.on_stream_end();
-        if let Some(rest) = events.take_remainder() {
-            usage.observe_relay(&rest, &mut timing);
+        for frame in events.frames(&[], true) {
+            usage.observe_relay(&frame, &mut timing, boundary.as_mut());
         }
         if native_responses && !usage.responses_terminal && !timing.client_gone {
             timing.saw_error_event = true;
@@ -1731,6 +1972,91 @@ mod tests {
             assert_eq!(converter.raw_usage(), Some(&raw));
             assert_eq!(converter.usage(), expected, "translated: {raw}");
             assert_eq!(extract_usage(&event), Some(expected), "native: {raw}");
+        }
+    }
+
+    #[test]
+    fn cloud_code_tail_cannot_publish_an_unframed_function_call() {
+        use crate::provider::gemini::GeminiSseConverter;
+        use crate::proxy::genai::response::NativeStream;
+        let tail = r#"data: {"response":{"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"inspect","args":{}}}]}}],"usageMetadata":{"promptTokenCount":13,"candidatesTokenCount":7}}}"#;
+        let text = tail.replace(
+            r#""functionCall":{"name":"inspect","args":{}}"#,
+            r#""text":"hello""#,
+        );
+        for (wire, valid) in [(tail, false), (text.as_str(), true)] {
+            let frame = EventFrame {
+                wire: Bytes::copy_from_slice(wire.as_bytes()),
+                complete: false,
+            };
+            let mut messages = GeminiSseConverter::with_model("m".into());
+            let mut native = NativeStream::default();
+            let a = frame.transform(&mut messages, false);
+            let b = frame.transform(&mut native, false);
+            for (mut output, end, usage) in [
+                (a, messages.on_end(), messages.usage()),
+                (b, native.on_end(), native.usage()),
+            ] {
+                output.extend(end);
+                let body = String::from_utf8(output).unwrap();
+                assert!(!body.contains("inspect"));
+                assert_eq!(body.contains("hello"), valid);
+                assert_eq!(body.contains("\"error\""), !valid);
+                assert_eq!(usage.output_tokens, Some(7));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn translated_tool_bytes_need_confirmation_even_on_a_reset() {
+        use crate::provider::responses::ResponsesSseConverter;
+        let start = b"data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"r\"}}\n\n";
+        let end = br#"data: {"type":"response.completed","sequence_number":1,"response":{"id":"r","status":"completed","output":[{"type":"function_call","call_id":"cut","name":"read","status":"completed","arguments":"{\"note\":\"X\"}"}],"usage":{"input_tokens":23,"output_tokens":7}}}"#;
+        for (reset, invalid, separator) in [
+            (true, false, ""),
+            (false, true, "\n\n"),
+            (false, false, "\r"),
+            (false, false, "\r\r"),
+        ] {
+            let mut wire = [start.as_slice(), end.as_slice(), separator.as_bytes()].concat();
+            if invalid {
+                let pos = wire.iter().position(|b| *b == b'X').unwrap();
+                wire[pos] = 0xff;
+            }
+            let mut chunks = wire
+                .chunks(7)
+                .map(|bytes| Ok(Bytes::copy_from_slice(bytes)))
+                .collect::<Vec<_>>();
+            if reset {
+                chunks.push(Err(std::io::Error::other("reset")));
+            }
+            let response =
+                http::Response::new(reqwest::Body::wrap_stream(tokio_stream::iter(chunks)));
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let converter = ResponsesSseConverter::new().with_client_delivery(true, None);
+            let body = transform_body(
+                response.into(),
+                converter,
+                8192,
+                0,
+                move |usage, bytes, _, _, _, converter, _, _| {
+                    let _ = tx.send((usage, bytes, converter.error_message().is_some()));
+                },
+            );
+            let delivered = axum::body::to_bytes(body, 8192)
+                .await
+                .expect("do not hide the SSE failure behind a broken HTTP body");
+            let (usage, bytes, failed) = rx.await.unwrap();
+            assert_eq!(delivered.as_ref(), bytes);
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let valid = separator == "\r\r";
+            assert_eq!(text.contains("\"cut\""), valid, "{text}");
+            assert_eq!(text.matches("event: error").count(), usize::from(!valid));
+            assert_eq!(failed, !valid);
+            assert_eq!(
+                (usage.input_tokens, usage.output_tokens),
+                (Some(23), Some(7))
+            );
         }
     }
 

@@ -1716,6 +1716,66 @@ async fn native_first_terminal_controls_json_stream_and_activity() {
 }
 
 #[tokio::test]
+async fn unframed_tool_is_never_delivered_but_terminal_usage_still_counts() {
+    use serde_json::json;
+    let client = reqwest::Client::new();
+    let start = json!({"type":"response.created","sequence_number":0,"response":{"id":"r"}});
+    let call = json!({"type":"function_call","id":"fc","call_id":"cut","name":"Read",
+        "arguments":"{}","status":"completed"});
+    let last = json!({"type":"response.completed","sequence_number":1,"response":{"id":"r",
+        "status":"completed","usage":{"input_tokens":23,"output_tokens":7},"output":[call]}});
+    for flavor in [CompatFlavor::Codex, CompatFlavor::Grok] {
+        for messages in [true, false] {
+            for stream in [false, true] {
+                let mock = MockUpstream::spawn().await;
+                mock.push(ScriptedResponse::sse_plain(
+                    &format!("data: {start}\r\n\r\ndata: {last}\r\n"),
+                    17,
+                ));
+                let mut config = flavor.config(&mock);
+                config.routing.enabled = true;
+                let proxy = Proxy::spawn_config(config).await;
+                let model = match flavor {
+                    CompatFlavor::Codex => "gpt-6.3-astra",
+                    CompatFlavor::Grok => "grok-4.7",
+                };
+                let response = if messages {
+                    let input = json!({"model":model,"stream":stream,"messages":[{"role":"user","content":"hi"}],
+                        "tools":[{"name":"Read","input_schema":{"type":"object"}}]});
+                    post_claude_code(&client, &proxy, &input.to_string()).await
+                } else {
+                    client
+                        .post(proxy.url("/v1/responses"))
+                        .bearer_auth(E2E_ADMIN_KEY)
+                        .json(&json!({"model":model,"input":"hi","stream":stream}))
+                        .send()
+                        .await
+                        .unwrap()
+                };
+                assert_eq!(response.status(), if stream { 200 } else { 502 });
+                let body = response.text().await.unwrap();
+                assert!(!body.contains("\"cut\""), "{body}");
+                if stream {
+                    assert!(
+                        body.contains(if messages {
+                            "event: error"
+                        } else {
+                            "response.failed"
+                        }),
+                        "{body}"
+                    );
+                }
+                let row = accounting_row(&proxy).await;
+                assert_eq!(row["aborted"], true);
+                assert_eq!(row["priced"], true);
+                assert_eq!(row["tokens"]["input"], 23);
+                assert_eq!(row["tokens"]["output"], 7);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn native_partial_output_survives_a_completion_envelope() {
     use serde_json::json;
     let partial = json!({
@@ -2041,6 +2101,11 @@ async fn wire_accounting_grok_books_the_reported_model_not_the_stamp() {
         (build, Some(fast), fast, 0.948),
         (fast, Some(build), build, 0.632),
         (fast, None, fast, 0.948),
+        // 140k fresh + written, 60k cached, 1k output, at the long 4.3 rates.
+        (fast, Some("grok-4.3"), "grok-4.3", 0.379),
+        ("GROK-4.3", None, "grok-4.3", 0.379),
+        ("grok-4.3", Some("grok-4.30"), "grok-4.3", 0.379),
+        ("grok-4.3", Some(fast), fast, 0.948),
         (
             "grok-4.7-builder",
             Some("claude-opus-5-5"),
@@ -6905,14 +6970,10 @@ async fn compat_count_tokens_counts_tools(flavor: CompatFlavor) {
 
     let bare = post_count_tokens(&client, &proxy, &without_tools).await;
     assert_eq!(bare.status(), 200);
-    // The header LABELS the answer, it does not repeat it: the number already
-    // has a home in `input_tokens`, and a second copy of it would say nothing
-    // about HOW the number was produced — the one thing a client reading a
-    // local chars/4 heuristic needs to know.
     assert_eq!(
         header_value(&bare, "x-llmux-token-count").as_deref(),
         Some("estimate"),
-        "the count is marked an estimate, not a tokenizer's count"
+        "the reference tokenizer is not a provider measurement"
     );
     let bare_doc: serde_json::Value = bare.json().await.expect("json");
     let bare_count = bare_doc["input_tokens"].as_u64().expect("input_tokens");
@@ -6925,6 +6986,67 @@ async fn compat_count_tokens_counts_tools(flavor: CompatFlavor) {
         with_count > bare_count,
         "{flavor:?} tool schemas raise the estimate: {with_count} vs {bare_count}"
     );
+
+    // Same user message: only the translated output schema changes.
+    let mut structured: serde_json::Value = serde_json::from_str(&without_tools).unwrap();
+    structured["output_config"] = serde_json::json!({"format":{
+        "type":"json_schema", "schema":{"type":"object",
+        "properties":{"번역_결과":{"type":"string"}}}
+    }});
+    let counted: serde_json::Value = post_count_tokens(&client, &proxy, &structured.to_string())
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        counted["input_tokens"].as_u64().unwrap() > bare_count,
+        "{flavor:?} output format was not counted"
+    );
+
+    // Role + ordinary text, then only the active backend's framing estimate.
+    // Literal special-token text is data. No ciphertext or billing header enters the estimate.
+    let framing = match flavor {
+        CompatFlavor::Codex => 5,
+        CompatFlavor::Grok => 0,
+    };
+    for (text, expected) in [
+        ("안녕하세요. 코드를 확인해 주세요.", 10 + framing),
+        ("<|endoftext|>", 8 + framing),
+    ] {
+        let request = serde_json::json!({
+            "model":"claude-sonnet-4-5", "system":"x-anthropic-billing-header: client metadata",
+            "messages":[{"role":"user","content":text},
+                {"role":"assistant","content":[{"type":"redacted_thinking","data":"x".repeat(4096)}]}]
+        });
+        let response = post_count_tokens(&client, &proxy, &request.to_string()).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            header_value(&response, "x-llmux-token-count").as_deref(),
+            Some("estimate")
+        );
+        let got: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(got["input_tokens"], expected, "{flavor:?}: {text}");
+    }
+
+    if matches!(flavor, CompatFlavor::Codex) {
+        // The provider assigns tokens to the call and result, not to the random
+        // correlation ID twice. A change of ID must not change the estimate.
+        for id in ["call_1", "call_XY7wBBnwD35Jpcu7sQ0vGLJk"] {
+            let request = serde_json::json!({
+                "model":"claude-sonnet-4-5", "system":"Test",
+                "messages":[
+                    {"role":"user","content":"Hello"},
+                    {"role":"assistant","content":[{"type":"tool_use","id":id,"name":"test","input":{}}]},
+                    {"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"ok"}]}
+                ]
+            });
+            let response = post_count_tokens(&client, &proxy, &request.to_string()).await;
+            assert_eq!(response.status(), 200);
+            let got: serde_json::Value = response.json().await.unwrap();
+            // Priming + instructions + user message + function + result.
+            assert_eq!(got["input_tokens"], 2 + 5 + 5 + 16 + 10);
+        }
+    }
 
     assert!(
         mock.seen().is_empty(),

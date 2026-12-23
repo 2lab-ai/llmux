@@ -402,6 +402,11 @@ const GENERATION_ALIASES: &[(&str, &str)] = &[
     ("gpt-6.3", "gpt-6.3-astra"),
 ];
 
+/// A reported model is a wire slug, never a request alias or a picker suffix.
+pub(crate) fn known_model(id: &str) -> bool {
+    PASSTHROUGH_MODELS.contains(&id)
+}
+
 /// The bare generation-6 id (kept named for [`supports_extended_efforts`]).
 const GPT_6_GENERATION: &str = "gpt-6";
 
@@ -426,7 +431,7 @@ fn resolve_upstream_model(requested: Option<&str>, pinned: &str) -> String {
     if let Some((_, slug)) = GENERATION_ALIASES.iter().find(|(gen, _)| *gen == req) {
         return (*slug).to_string();
     }
-    if PASSTHROUGH_MODELS.contains(&req.as_str()) {
+    if known_model(&req) {
         return req;
     }
     pinned.to_string()
@@ -2915,7 +2920,7 @@ mod tests {
                 cache_creation_extended: None,
                 web_search_requests: None,
                 sub_usage: Vec::new(),
-                served_model: None,
+                served_model: Some("gpt-5.5".into()),
                 unbilled_refusal: false,
                 served_fast: None,
                 us_inference: false,
@@ -2965,11 +2970,17 @@ mod tests {
     }
 
     #[test]
-    fn done_marker_and_garbage_data_are_ignored() {
+    fn trailing_done_and_initial_noise_do_not_add_events() {
         let mut converter = CodexSseConverter::new();
-        assert!(converter.on_event("data: [DONE]").is_empty());
         assert!(converter.on_event("data: {not json").is_empty());
         assert!(converter.on_event(": keepalive comment").is_empty());
+        let end = converter.on_event(
+            r#"data: {"type":"response.completed","response":{"status":"completed","output":[]}}"#,
+        );
+        assert!(std::str::from_utf8(&end).unwrap().contains("message_stop"));
+        assert!(converter.on_event("data: [DONE]").is_empty());
+        assert!(converter.on_end().is_empty());
+        assert!(converter.error_message().is_none());
     }
 
     // ---- persistent effort (#349) ----

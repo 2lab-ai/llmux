@@ -206,9 +206,10 @@ caller tools execute in Codex. Supported controls and explicit refusals are defi
   WARN records provider/fields/request id. These are machine-readable diagnostics, not proof
   of a client-visible warning. `X-Llmux-Compatibility: strict` rejects any issue before
   upstream calls or credential refresh; invalid policy values return 400.
-- Text/tool-only `count_tokens` validates input and includes serialized tool schemas/keys in
-  a chars/4 heuristic, floor one, marked `X-Llmux-Token-Count: estimate`. Malformed or image
-  counts return 400. Codex/Grok count locally without network/refresh; OpenRouter is unchanged.
+- Text/tool-only `count_tokens` uses the translated Codex/Grok prompt, including tool and
+  output schemas. It returns a local `o200k_base` estimate, minimum one, marked
+  `X-Llmux-Token-Count: estimate`. Malformed input, audio and images return 400. No network
+  call or credential refresh. Gemini and OpenRouter retain their legacy estimates.
 - Upstream incomplete output-limit termination maps to `stop_reason: max_tokens` with partial
   text and usage intact; other incomplete reasons become SSE error / aggregate HTTP 502.
   Truncated tool arguments must never become an executable repaired `{}` call. Valid upstream

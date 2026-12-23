@@ -360,6 +360,170 @@ async fn managed_codex_without_user_metadata_keeps_a_separate_dashboard_session(
 }
 
 #[tokio::test]
+async fn switch_context_keeps_only_the_selected_grok_window() {
+    let client = reqwest::Client::new();
+    let base = "grok-4.7";
+    let fast = "grok-4.7-build-fast";
+    for (request, created, terminal, served, hint, expected) in [
+        (base, base, Some("grok-4.5"), "grok-4.5", "200000", None),
+        ("grok", base, Some("grok-4.5"), "grok-4.5", "?", None),
+        (base, "grok-4.3", None, "grok-4.3", "200000", None),
+        (base, "grok-4.5", Some(base), base, "200000", Some(200000)),
+        (base, base, Some(fast), fast, "200000", Some(200000)),
+        (base, "grok-4.7-build", None, "grok-4.7-build", "?", Some(0)),
+    ] {
+        let mock = MockUpstream::spawn().await;
+        let mut config = routing_config(&mock, vec![grok_routing_account(&mock)], "error");
+        config.grok.upstream = mock.base_url();
+        let proxy = Proxy::spawn_config(config).await;
+        let start = json!({"type":"response.created","response":{"model":created}});
+        let end = json!({"type":"response.completed","response":{"model":terminal,
+            "status":"completed","output":[],"usage":{"input_tokens":200000,"output_tokens":1000}}});
+        for stream in [false, true] {
+            mock.push(ScriptedResponse::sse_plain(
+                &format!("data: {start}\n\ndata: {end}\n\n"),
+                64,
+            ));
+            client
+                .post(proxy.url("/v1/responses"))
+                .bearer_auth(E2E_ADMIN_KEY)
+                .header("thread-id", "12345678-1234-5678-9234-567812345678")
+                .header(
+                    "x-llmux-codex-windows",
+                    format!("gpt-6.3-astra=272000,{base}={hint},grok-4.5=100000"),
+                )
+                .json(&json!({"model":request,"input":"hi","stream":stream}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+        }
+        for rows in records(&proxy, served, 2).await {
+            assert!(rows[0]["codex_session_id"].is_string());
+            assert_eq!(rows[0]["codex_session_id"], rows[1]["codex_session_id"]);
+            for r in rows {
+                assert_eq!(
+                    r["codex_context_window"],
+                    json!(expected),
+                    "{request} → {served}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn switch_context_codex_prices_the_served_model_not_the_stamp_or_picker() {
+    let client = reqwest::Client::new();
+    let astra = "gpt-6.3-astra";
+    let sol = "gpt-6.2-sol";
+    for (created, reported, served, cost) in [
+        (astra, Some(sol), sol, 0.311),
+        (sol, None, sol, 0.311),
+        (sol, Some("grok-4.3"), sol, 0.311),
+        (sol, Some(astra), astra, 1.244),
+        (astra, Some("gpt-6.2-sold"), astra, 1.244),
+    ] {
+        let start = json!({"type":"response.created","response":{"id":"r","model":created}});
+        let end = json!({"type":"response.completed","response":{"id":"r","status":"completed",
+            "model":reported,"output":[],"usage":{"input_tokens":200000,"output_tokens":1000,
+            "input_tokens_details":{"cached_tokens":60000,"cache_write_tokens":30000}}}});
+        let late =
+            json!({"type":"response.failed","response":{"model":astra,"usage":{"input_tokens":2}}});
+        let wire = format!("data: {start}\n\ndata: {end}\n\ndata: {late}\n\n");
+        for native in [true, false] {
+            for stream in [false, true] {
+                let mock = MockUpstream::spawn().await;
+                mock.push(ScriptedResponse::sse_codex(&wire, 64, &[]));
+                let mut config = codex_config(&mock, vec![codex_account("cx", "at-cx")]);
+                config.codex.client_model = Some("display-only".into());
+                let proxy = Proxy::spawn_config(config).await;
+                let request = if native {
+                    client
+                        .post(proxy.url("/v1/responses"))
+                        .header(
+                            "x-llmux-codex-windows",
+                            "gpt-6.3-astra[1m]=200000,gpt-6.2-sol=220000",
+                        )
+                        .json(&json!({"model":"astra","input":"hi","stream":stream}))
+                } else {
+                    client.post(proxy.url("/v1/messages"))
+                        .json(&json!({"model":"astra","messages":[{"role":"user","content":"hi"}],"stream":stream}))
+                };
+                let body = request
+                    .bearer_auth(E2E_ADMIN_KEY)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                if native && stream {
+                    assert_eq!(body, wire);
+                }
+                if !native {
+                    assert!(body.contains("display-only"));
+                }
+                let row = accounting_row(&proxy).await;
+                assert_eq!(row["model"], served, "native={native} stream={stream}");
+                assert!((row["cost_usd"].as_f64().unwrap() - cost).abs() < 1e-9);
+                assert_eq!(
+                    row["context_model"],
+                    json!((served == astra).then_some("gpt-6.3-astra[1m]"))
+                );
+                assert_eq!(
+                    row["codex_context_window"],
+                    json!((native && served == astra).then_some(200000))
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn switch_context_applies_the_messages_beta_to_the_fallback_model() {
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let client = reqwest::Client::new();
+    let model = "claude-sonnet-5-5";
+    let served = "claude-opus-4-6";
+    let start = json!({"type":"message_start","message":{"model":model}});
+    let delta = json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+        "usage":{"iterations":[{"type":"fallback_message","model":served,"input_tokens":10,"output_tokens":5}]}});
+    for beta in [
+        "context-1m-2025-08-07-extra",
+        "other, context-1m-2025-08-07",
+    ] {
+        mock.push(ScriptedResponse::sse_plain(
+            &format!("event: message_start\ndata: {start}\n\nevent: message_delta\ndata: {delta}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"),
+            64,
+        ));
+        client
+            .post(proxy.url("/v1/messages"))
+            .header("anthropic-beta", beta)
+            .json(&json!({"model":model,"messages":[{"role":"user","content":"hi"}],"stream":true}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+    }
+    for rows in records(&proxy, served, 2).await {
+        assert!(rows[0]["context_model"].is_null());
+        assert_eq!(rows[1]["context_model"], "claude-opus-4-6[1m]");
+    }
+}
+
+#[tokio::test]
 async fn claude_context_beta_is_an_exact_messages_opt_in_not_a_billing_model() {
     let mock = MockUpstream::spawn().await;
     let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;

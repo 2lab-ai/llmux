@@ -4,111 +4,49 @@
 > during implementation updates THIS file first (Delta log at bottom). Line refs are
 > `feat/responses-compatibility` @ 8df8b1b (pre-change) unless marked *(new)*.
 
-Scope of this unit: two faithfulness gaps in the shared Responses machinery
-(`src/provider/responses.rs`), shared by the codex and grok adapters.
-
-- **U1 — counting.** `/v1/messages/count_tokens` under-reports because the estimate
-  ignores `tools[]` entirely, and because its char atom counts only string *values*.
-- **U2 — terminal output-limit semantics.** An upstream turn that stops on the output
-  cap (`response.incomplete`) falls through every match arm and is reported to the
-  client as a truncation error instead of a clean `stop_reason: "max_tokens"`.
-
-Other Responses gaps (image blocks dropped, `max_tokens`/`tool_choice` ignored,
-thinking blocks not replayed) are out of this unit.
-
----
+The client preflight, upstream stop reasons, and output identity are separate contracts.
 
 ## T1 — `POST /v1/messages/count_tokens` on a Responses-backed account
 
-**0. Client surface** — Claude Code calls `count_tokens` before a turn to draw its
-context bar. It sends the SAME Anthropic body it is about to POST to `/v1/messages`:
-`system`, `messages[]`, and — always, in an agentic session — `tools[]` carrying the
-full JSON Schema of every tool. The rendered number is `input_tokens` from the reply.
+**0–2. Client, entry and input** — Claude Code sends a Messages request to
+`POST /v1/messages/count_tokens`. Count the translated text it will send, not the JSON
+transport or a char-based approximation of the original request.
 
-**1. API entry** — `POST /v1/messages/count_tokens`, proxy client auth as today.
-No upstream call: Responses backends have no `count_tokens` equivalent
-(`forward.rs:2258-2289`, `translate_count_tokens_response`).
+**3. Transformation**
 
-**2. Input** — Anthropic Messages body.
-
-> **Contract boundary.** Under the overall API contract §6, this endpoint VALIDATES:
-> malformed JSON and a malformed `messages`/`system`/`tools` structure answer a local
-> **HTTP 400**, never a fallback `1`, and an image-bearing body is a 400 (no reliable
-> image token estimate exists — base64 must never be counted as characters). That
-> validation lives in `validate_request` + the count handler, owned by the request /
-> proxy units, NOT here.
->
-> `estimate_input_tokens` is the **low-level numeric helper** underneath it: it is
-> total-only, infallible, and keeps its `.max(1)` floor so it can never return 0 for a
-> validated body. The pre-existing `forward.rs:2274-2276` behavior (parse failure →
-> estimate `1` → HTTP 200) is the OLD unit behavior and is superseded by §6; changing
-> it is outside this file's boundary.
-
-**3. Layer flow (transformation arrows)** —
-
-```
-ctx.body (bytes)
-  → serde_json::from_slice::<Value>                      forward.rs:2274
-  → responses::estimate_input_tokens(&body)              responses.rs:332
-      body.system   → section_chars(system)     (string VALUES only, recursive)
-      body.messages → section_chars(messages)   (string VALUES only, recursive)
-      body.tools    → serialized_chars(tools)   (new) — FULL serialized JSON
-      → (sum / 4).max(1)
-  → json!({"input_tokens": estimate})                    forward.rs:2282
+```text
+compatibility_gate → prepare_count → convert(count_tokens = true)
+  → validated Prompt + compatibility report → apply strict/compat policy
+  → release account lease → count_prompt → bounded blocking worker
+  → Prompt::estimate → o200k_base per field + backend framing → max(1, sum)
 ```
 
-The `tools` arrow is the unit's change. `section_chars` (responses.rs:313) recurses
-into arrays and object *values* and sums `Value::String` lengths — object **keys**,
-braces, and non-string scalars contribute 0. For prose (`system`, `messages`) that is
-a fair chars/4 proxy. For a JSON Schema it is not: in
-`{"type":"object","properties":{"file_path":{"type":"string","description":"…"}}}`
-the property NAME `file_path`, the key `properties`, and every brace are real tokens
-the model pays for, and `section_chars` counts none of them. A single Claude Code
-tool set is tens of thousands of characters of schema, so omitting `tools` entirely
-(today) under-reports the prompt by the dominant term.
+Count instructions, roles, text, name, arguments, outputs (including error markers)
+and schemas. Ignore ciphertext, omitted fields and billing lines. A single `user`
+message `안녕하세요. 코드를 확인해 주세요.` costs 1 + 9 field tokens. Grok returns
+10; Codex estimates 15 after framing. Neither is a provider guarantee.
 
-`serialized_chars(value) = value.to_string().chars().count()` *(new,
-responses.rs)* — the compact serde_json rendering, keys and delimiters included. It is
-applied to `tools` only: `system`/`messages` keep `section_chars` so this unit does not
-move numbers that existing callers and tests already pin
-(`codex.rs:1163-1172`). Key ORDER does not affect the count, so the value is stable
-whether or not serde_json preserves insertion order.
+Codex only: allow 2 to prime a nonempty exchange, 4 per nonempty instruction
+section, 3 per message in addition to its role, 14 per call and 9 per result
+instead of counting correlation IDs. For each function add 7 to its name,
+description and compact parameters. Grok instead counts the serialized tool
+list and call IDs. The provider still receives every ID and the full tool schema.
 
-This stays a heuristic, not a tokenizer. It is exposed as a heuristic: the doc comment
-and the `estimate_` prefix both say estimate, and `forward.rs:2277` logs it as
-`count_tokens estimate: N`. No exact-tokenizer claim is made anywhere.
+These are estimates based on item attribution in the [pinned Codex recordings](https://github.com/pydantic/pydantic-ai/tree/59533d1d541bfc18c847efb9f8a52989c85d5482/tests/models/cassettes/test_openai_codex)
+and informed by the [OpenAI counting example](https://github.com/openai/openai-cookbook/blob/e072c7cf5ba84d0a63ca509ecb797e194715c4e9/examples/How_to_count_tokens_with_tiktoken.ipynb#L637-L644),
+reviewed 2026-12-18. A deeply nested declaration can cost far less on the
+provider than compact JSON suggests. Do not treat the constants as a protocol.
 
-**4. Side effects** — none (no upstream call, no config write). `ctx.emit_finished`
-records a 200 with no token counts; deliberately not codex-traced
-(`forward.rs:2264-2267`).
+**4–5. Effects and errors** — no upstream, token refresh or inference quote. Malformed
+input, images and audio return 400. A failed counting worker returns 502. The prior
+source heuristic remains available for Gemini, OpenRouter and trace diagnostics.
 
-**5. Error paths** — the helper has none by construction: it is infallible and
-total. Every rejection (malformed JSON, malformed section structure, images) is a
-local **HTTP 400** raised by the validating layer BEFORE this helper is reached, per
-§6 — see the contract boundary in §2. Reaching the helper means the body already
-validated, so the only degenerate input left is an empty/section-less body → `1`
-(floor).
+**6–7. Output and observability** — `200 {"input_tokens": n}` with
+`X-Llmux-Token-Count: estimate` and the local estimate in the request log. The active
+window and cost views use measured response counters, not this value.
 
-**6. Output** — helper: `u64 ≥ 1`. Endpoint (owned elsewhere): `200
-{"input_tokens": n}` plus `X-Llmux-Token-Count: n`, or a local 400.
-
-**7. Observability** — `=== RESPONSE ({group} count_tokens estimate: {n}) ===` in the
-request log (`forward.rs:2277-2279`).
-
-### T1 worked example (hand-derived; the contract test's literals)
-
-```json
-{"system":"abcd","messages":[{"role":"user","content":"efghijkl"}],"tools":[{"name":"ls"}]}
-```
-
-- `system` → `section_chars` → 4
-- `messages` → `section_chars` → `"user"` 4 + `"efghijkl"` 8 = 12
-- `tools` → `serialized_chars` → `[{"name":"ls"}]` = 15
-- total 31 → `31 / 4` = **7**
-
-Without the tools arrow the same body yields `16 / 4` = 4.
-
----
+Tests: `compatibility_codex_count_tokens_includes_tool_schemas` and
+`compatibility_grok_count_tokens_includes_tool_schemas` in `tests/e2e.rs`.
 
 ## T2 — Upstream turn hits the output cap (`response.incomplete`)
 
@@ -494,9 +432,9 @@ All in `src/provider/responses.rs::tests`; gate
 
 | # | Test | Source § | Catches |
 | --- | --- | --- | --- |
-| 1 | `estimate_input_tokens_counts_serialized_tool_schemas` | T1 §3 + worked example | `tools` omitted from the sum |
-| 2 | `estimate_input_tokens_counts_tool_property_names` | T1 §3 | counting tools with the string-values-only atom (property names free) |
-| 3 | `estimate_input_tokens_floor_and_toolless_bodies_unchanged` | T1 §5 | regression: existing callers' numbers moved |
+| 1 | `estimate_input_tokens_counts_serialized_tool_schemas` | Legacy source heuristic | `tools` omitted from the sum |
+| 2 | `estimate_input_tokens_counts_tool_property_names` | Legacy source heuristic | counting tools with the string-values-only atom (property names free) |
+| 3 | `estimate_input_tokens_floor_and_toolless_bodies_unchanged` | Legacy source heuristic | regression: existing callers' numbers moved |
 | 4 | `response_incomplete_max_output_tokens_stops_cleanly` | T2 §6 | the fall-through: cap hit reported as `error` |
 | 5 | `incomplete_max_tokens_overrides_tool_use_stop_reason` | T2 §3 arrows | `saw_tool_use` winning over the forced reason |
 | 6 | `incomplete_retains_upstream_usage` | T2 §3/§4 | usage zeroed or cache split lost on the incomplete path |
@@ -556,7 +494,7 @@ All in `src/provider/responses.rs::tests`; gate
 
 | Unit | Status |
 | --- | --- |
-| U1 — tools-inclusive `count_tokens` estimate | **Verified** (tests 1-3 green) |
+| U1 — translated prompt estimate | See T1 endpoint tests; 1–3 cover the separate source heuristic |
 | U2 — `response.incomplete` terminal semantics | **Verified** (tests 4-12 green) |
 | U3 — output identity / interleaving + §3b split rule | **Verified** (tests 13-22 green) |
 | U4 — `content_index` part axis + part-level `done` | **Verified** (tests 23-24 green) |
@@ -569,6 +507,37 @@ full formatting, lint and regression gate with `just check`.
 
 ## Trace deviations
 
+- **MODIFIED (2026-12-18)** OpenAI ingress → shared relay
+  observes provider usage independently → `responses::adapt` consumes complete
+  SSE frames. Keep the original bytes of valid native response events; only the
+  parse view normalizes LF, CRLF and CR. Convert empty data or named non-JSON
+  heartbeats to SSE comments, not SDK payloads. At clean EOF require a matching
+  ID, status and sequence before closing a terminal's missing blank line. Do not
+  repair an invalid terminal or promote an unfinished tool call. See
+  `native_heartbeats_do_not_hide_the_terminal_or_repair_invalid_eof`.
+  A reset does not confirm an
+  unterminated record. Do not flush a partial tool record. Once a native
+  terminal has arrived, subsequent records still pass through without a
+  second charge. See `native_completed_frames_keep_bytes_and_only_repair_an_announced_eof`
+  and `native_first_terminal_controls_json_stream_and_activity`.
+- **ADDED (2026-12-18)** Empty input or error before the
+  lifecycle starts → announce one ID before failing. After `response.created`
+  → keep its identity and continue its sequence on generated failure. Never
+  concatenate a truncated data line with `response.failed`. A generated
+  failure does not confirm a pending tool or create measured usage. See
+  `early_stream_failure_has_one_lifecycle_on_both_routes`,
+  `native_truncated_record_cannot_swallow_a_failure` and
+  `native_interruption_keeps_the_announced_response_identity_and_sequence`.
+- **MODIFIED (2026-12-23)** Inside an announced native stream, an invalid
+  terminal fails the turn instead of being relayed: its status, ID or output
+  does not confirm the calls it carries. A bare terminal-only stream still
+  passes through byte for byte. See
+  `framed_nonterminal_status_cannot_complete_an_announced_stream` and
+  `native_first_terminal_controls_json_stream_and_activity`.
+- **MODIFIED (2026-12-23)** `refusal_as_text` renames a refusal part, delta or
+  snapshot to text before routing, so it uses the same address, snapshot and
+  replay rules. The stop reason becomes `refusal`. See
+  `refusal_content_is_not_dropped_as_an_empty_message`.
 - **MODIFIED (2026-12-16)** Match terminal text using the same per-part
   evidence for full and compact lists. Previously, two queued announcements
   could look like empty blocks and make an otherwise unique match ambiguous.
@@ -615,6 +584,9 @@ full formatting, lint and regression gate with `just check`.
   a complete prompt. `message_start.usage` starts empty; terminal delta and aggregate
   include only measured counters, including explicit zeros. Local regression:
   `wire_accounting_sparse_cache_usage_survives_messages_translation`.
+- **MODIFIED** T1 (2026-12-18). The endpoint estimates the translated prompt with
+  a bundled reference vocabulary. The source-only divisor ignored response schemas
+  and assigned identical counts to equal-length text in different languages.
 - **MODIFIED** T2 §6 replay (2026-12-18). Pre-coverage writers substituted zero
   independently for missing input and output. JSONL replay and the SQLite
   query keep the positive side as a subtotal and flag each unconfirmed zero
@@ -663,19 +635,12 @@ full formatting, lint and regression gate with `just check`.
   `docs/README.md`. This is a design artifact (like `docs/grok/`), and
   `docs/README.md` is outside this unit's file boundary — the row and the link are
   owed by whoever lands the feature branch.
-- **`docs/operational-reference.md`** owns user-visible Codex backend behavior; the
-  `count_tokens` estimate becoming tools-inclusive is user-visible (the context bar
-  moves). Outside this unit's file boundary.
 - **Partial tool arguments have no Anthropic representation.** §3b drops them; a
   faithful "incomplete tool call" block would need a client-side contract that does
   not exist in the Anthropic wire format.
 - **`content_filter`** is mapped to an error, not to a stop reason. If Anthropic's
   `refusal` stop reason is ever adopted by the clients llmux serves, this is the line
   to revisit.
-- **Multimodal `count_tokens`.** Base64 image payloads counted as characters would
-  inflate the chars/4 estimate wildly, so a multimodal body owes an explicit
-  *unsupported* answer rather than a confidently wrong number. Contract pending; this
-  unit's shared helper counts `tools` only.
 - **Interleaved text ordering on the WIRE.** When a tool call holds the wire, text
   that arrives meanwhile is flushed after the tool block closes, so a streaming client
   renders it slightly later than upstream emitted it. Content is never lost and the

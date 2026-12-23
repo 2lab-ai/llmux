@@ -87,6 +87,62 @@ pre-terminal Grok stream and JSON-object checks (2026-12-16), and the cumulative
 usage test `sparse_usage_updates_keep_cache_buckets_and_explicit_zeroes`
 (2026-12-15). These are local fixtures, not live gateway probes.
 
+**Responses return contract (local review candidate, 2026-12-18).** Generated
+Responses include the request's top-level tool declarations, tool choice and
+parallel setting. The adapter supplies the schema-required empty log-probability
+list on text events. For a complete input/output pair, detail counters missing
+from the source have numeric placeholders; `llmux_unreported_details` lists
+their names. These placeholders never enter metering. An incomplete pair keeps
+`usage: null`; the optional `llmux_partial_usage` extension carries only the
+observed counters. No usage block means no extension. A reported total does not
+establish a missing side.
+
+For native Codex streams the adapter waits for a complete SSE record, not
+for a whole answer. Valid, framed response events keep their original bytes
+and line endings. Empty data and named non-JSON heartbeats become SSE comments
+so that SDKs do not try to parse them as JSON. At clean EOF the adapter only
+supplies a missing blank line for a matching ID, consistent status, advancing
+sequence and an absent, empty or text/reasoning-only output array. It does not
+turn unfinished or unconfirmed tool records into calls. Bare terminal-only
+recordings retain their original framing; clients that require an opening
+lifecycle event cannot consume those recordings directly.
+
+If an upstream stream cuts off mid-record, the client receives a failure
+rather than an invalid JSON fragment. The adapter reuses the announced ID
+and advances the sequence. An empty stream or an error before the start
+gets one `response.created` before `response.failed`, on both native and
+translated paths. A client must not execute incomplete tool calls or treat a
+failed response as completed.
+
+How an answer can end, besides a normal completion:
+
+- **A completion that is not one.** After `response.created`, a
+  `response.completed` whose status is still `queued` or `in_progress`, or
+  whose ID or output is malformed, becomes `response.failed`. Its tool calls
+  never reach the client. A completion with status `incomplete` stays a
+  partial answer.
+- **A refusal.** Codex and Grok send refusal text in its own field. Messages
+  clients receive it as assistant text with `stop_reason: refusal`.
+- **A full context window.** The Responses reply is `incomplete` with its
+  partial text and counts. The public schema has no reason for this case, so
+  `incomplete_details` stays null and `llmux_stop_reason` is
+  `model_context_window_exceeded`.
+- **Late Gemini counts.** Final `usageMetadata` can follow the finished
+  answer. llmux uses the counts and ignores anything else sent after it.
+
+These are local contract tests, not gateway availability or latency
+guarantees. See
+`framed_nonterminal_status_cannot_complete_an_announced_stream`,
+`native_partial_output_survives_a_completion_envelope`,
+`refusal_content_is_not_dropped_as_an_empty_message`,
+`messages_context_exhaustion_keeps_partial_output_and_counts`,
+`native_gemini_late_usage_survives_without_reopening_content`,
+`translated_envelopes_keep_tool_controls_and_distinguish_partial_counts`,
+`early_stream_failure_has_one_lifecycle_on_both_routes`,
+`native_truncated_record_cannot_swallow_a_failure`,
+`native_completed_frames_keep_bytes_and_only_repair_an_announced_eof` and
+`native_interruption_keeps_the_announced_response_identity_and_sequence`.
+
 ## Collaboration is not wire parity
 
 When Claude Code delegates to an agent whose `model:` is `gpt-6-astra[1m]` or
@@ -253,19 +309,17 @@ This is what makes a mid-session `/model` switch back to a native-Messages group
 
 Sources: matrix rows and their refusal reasons are enumerated in
 [responses-compatibility/spec.md §2](responses-compatibility/spec.md#2-compatibility-matrix);
-the local-estimate behavior is `src/proxy/forward.rs:2595-2611`. The Gemini column is
+see [the counting contract](responses-compatibility/spec.md#r6--counting). The Gemini column is
 [`gemini/spec.md`](gemini/spec.md) §R3–§R4 and `src/provider/gemini.rs` (`translate_request`,
 `generation_config`, and `validate_request` for the omission names), with the `/v1/messages`
 compatibility gate in `src/proxy/forward.rs` (`CompatTarget::Gemini`), 2026-10-15.
 
-**Estimates are not usage.** For text-only Messages the local counter estimates
-one token per four characters, with a minimum of one. It counts tool schemas and
-`tool_use.input` as compact JSON, including keys, numbers and booleans. It skips
-opaque thinking signatures and redacted reasoning payloads, not similarly named
-tool arguments. The trace uses the same rules; individual rows round down and
-exclude surrounding list punctuation. Use the provider's response counters for
-pricing. See `tool_schema_estimates_match_count_tokens_even_for_non_string_arguments`
-(2026-12-15).
+**Estimates are not usage.** Codex and Grok preflight uses a local `o200k_base`
+reference over the translated text and schemas. Only Codex adds estimated message
+and tool framing; Grok uses field counts. Neither is a verified match for the
+subscription tokenizer. Opaque reasoning is excluded, but a tool argument named
+`signature` is ordinary input. Source diagnostic traces still use characters divided by
+four. For current context and pricing, use the provider's response measurements.
 
 ## Codex: no output-limit guarantee — `max_tokens` is not sent at all
 
@@ -329,11 +383,13 @@ llmux maps `incomplete_details.reason: "max_output_tokens"` to Anthropic `stop_r
 "max_tokens"`, keeping the partial text and the true upstream usage — the reported
 `output_tokens` is never reduced to the number you asked for (`incomplete_retains_upstream_usage`).
 
-**Responses accounting (2026-12-15, local tests).** Native Codex and translated Codex/Grok
+**Responses accounting (2026-12-18, local tests).** Native Codex and translated Codex/Grok
 count the first terminal event's usage once, even on failure or incomplete output. Prompt tokens
 split into cache reads, writes up to the remaining prompt, and fresh input. Extended writes are
 part of writes; reasoning is already in output. Grok uses a recognized terminal `response.model`,
-then the one from `response.created`, otherwise the resolved request model. `grok-4.7-build` uses
+then the one from `response.created`, otherwise the resolved request model. Recognition
+uses the same exact IDs as the built-in Grok rate table. A reported `grok-4.3` can
+replace an older requested ID; `grok-4.30` cannot. `grok-4.7-build` uses
 standard 4.7 rates; `grok-4.7-build-fast` is a distinct model, not a service-tier flag. Neither
 `client_model` nor subscription ticks determine API-equivalent cost. Tests:
 `wire_accounting_conserves_prompt_on_both_responses_paths` and
@@ -354,8 +410,11 @@ partial output, reason and usage, and activity treats the turn as incomplete jus
 nonterminal statuses are invalid. When present, `output` must be an array.
 Reported usage is still priced, even if the envelope fails validation. No later terminal
 can supply missing usage or rewrite the result. Native streaming clients
-still receive the original bytes, including repeats
-(2026-12-16, local test `native_first_terminal_controls_json_stream_and_activity`).
+receive the original framed response events, including repeats. The adapter
+will not repair an unterminated success that includes tool output items,
+a mismatched ID or a nonterminal status; the SDK sees a failure instead
+(2026-12-18, local tests `native_first_terminal_controls_json_stream_and_activity`
+and `native_heartbeats_do_not_hide_the_terminal_or_repair_invalid_eof`).
 
 For Messages translated to Codex or Grok, a nested failed status or error also wins over
 a completion or token-cap event. JSON returns 502 and the stream ends in an error, not a
@@ -644,7 +703,7 @@ headers at all, so their **presence** is the signal:
 | --- | --- |
 | `X-Llmux-Omitted-Fields` | fields that were **not** sent upstream (e.g. `max_tokens` on Codex and Gemini, `thinking`, `thinking_config`) |
 | `X-Llmux-Compatibility-Warnings` | the omissions plus semantic caveats (e.g. `max_tokens_semantics` on Grok) |
-| `X-Llmux-Token-Count: estimate` | this count came from a local heuristic, not a tokenizer |
+| `X-Llmux-Token-Count: estimate` | local reference estimate, not a measured provider count |
 
 Two ways to act on them:
 

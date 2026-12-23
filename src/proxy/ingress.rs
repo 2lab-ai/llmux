@@ -25,10 +25,9 @@
 //! - the Responses-only checks behind `responses_input()` [none: the Gemini
 //!   API validates in [`decode`], and drops what a backend refuses in
 //!   [`messages_request`]];
-//! - the relay's native-stream handling, keyed on the
-//!   `x-llmux-native-responses` header in `sse.rs` [not used: the native
-//!   gemini answer goes through the transform relay, `native_request`
-//!   returning `Some(true)`, and its `NativeStream` reads usage and ends];
+//! - the native Responses relay in `sse.rs`, selected by the leased group
+//!   on the native upstream response [the native Gemini answer goes through
+//!   the transform relay and its `NativeStream` reads usage and ends];
 //! - the `client_auth` key extraction [Bearer, `x-api-key` or
 //!   `x-goog-api-key`, refusals in the Google envelope];
 //! - the count-tokens path test [`:countTokens` has its own route in
@@ -47,6 +46,118 @@ use crate::routing::BackendGroup;
 use crate::tui::Endpoint;
 
 pub(crate) use super::responses::Capture;
+
+/// Validate Messages tool identity and input once per block. Each adapter owns
+/// its argument buffer so a streaming function need not copy every fragment.
+#[derive(Debug, Default)]
+pub(super) struct MessageTools {
+    open: std::collections::HashMap<u64, ToolInput>,
+    ids: std::collections::HashSet<String>,
+    seen: std::collections::HashSet<u64>,
+    server: std::collections::HashSet<u64>,
+}
+
+#[derive(Debug)]
+pub(super) struct ToolInput {
+    snapshot: Option<Value>,
+    fragmented: bool,
+}
+
+impl ToolInput {
+    /// An empty object at start is a placeholder until the block stops. A
+    /// nonempty snapshot and streamed arguments must describe the same call.
+    pub fn finish(self, bytes: &str) -> Option<Value> {
+        if !self.fragmented {
+            return self.snapshot;
+        }
+        let args: Value = serde_json::from_str(bytes).ok()?;
+        let object = args.as_object()?;
+        if let Some(initial) = self.snapshot.as_ref().and_then(Value::as_object) {
+            if !initial.is_empty() && initial != object {
+                return None;
+            }
+        }
+        Some(args)
+    }
+}
+
+pub(super) enum ToolUpdate<'a> {
+    Other,
+    Fragment(&'a str),
+    Stop(ToolInput),
+}
+
+impl MessageTools {
+    pub fn unfinished(&self) -> bool {
+        !self.open.is_empty()
+    }
+
+    pub fn observe<'a>(&mut self, v: &'a Value) -> Result<ToolUpdate<'a>, &'static str> {
+        let index = v["index"].as_u64();
+        match v["type"].as_str() {
+            Some("content_block_start") => {
+                let block = &v["content_block"];
+                let index = index.ok_or("missing Messages block index")?;
+                if !self.seen.insert(index) {
+                    return Err("repeated Messages block index");
+                }
+                if block["type"] == "server_tool_use" {
+                    self.server.insert(index);
+                } else if block["type"] == "tool_use" {
+                    let id = block["id"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or("missing tool id")?;
+                    if block["name"].as_str().is_none_or(|s| s.trim().is_empty())
+                        || !self.ids.insert(id.to_owned())
+                    {
+                        return Err("missing tool name or repeated tool id");
+                    }
+                    let snapshot = block.get("input");
+                    if snapshot.is_some_and(|v| !v.is_object()) {
+                        return Err("invalid tool input snapshot");
+                    }
+                    self.open.insert(
+                        index,
+                        ToolInput {
+                            snapshot: snapshot.cloned(),
+                            fragmented: false,
+                        },
+                    );
+                }
+            }
+            Some("content_block_delta") => {
+                let delta = &v["delta"];
+                let argument = delta["type"] == "input_json_delta";
+                if let Some(input) = index.and_then(|i| self.open.get_mut(&i)) {
+                    if !argument {
+                        return Err("unexpected delta inside tool input");
+                    }
+                    input.fragmented = true;
+                    return delta["partial_json"]
+                        .as_str()
+                        .map(ToolUpdate::Fragment)
+                        .ok_or("invalid tool input fragment");
+                }
+                if (argument || delta.get("partial_json").is_some())
+                    && !index.is_some_and(|i| self.server.contains(&i))
+                {
+                    return Err("tool input without an open tool block");
+                }
+            }
+            Some("content_block_stop") => {
+                let index = index.ok_or("missing Messages stop index")?;
+                self.server.remove(&index);
+                if let Some(input) = self.open.remove(&index) {
+                    return Ok(ToolUpdate::Stop(input));
+                }
+            }
+            Some(_) => {}
+            None => return Err("missing Messages event type"),
+        }
+        Ok(ToolUpdate::Other)
+    }
+}
 
 /// Cumulative Messages counters shared by both return adapters. A partial
 /// observation cannot establish a prompt total, even with measured cache use.
@@ -274,34 +385,6 @@ pub(crate) fn messages_request(
         .warnings
         .extend(adapter.warnings.into_iter().map(field));
     Ok(translated)
-}
-
-/// Mark a successful response from the native backend so [`adapt`] relays its
-/// native stream instead of converting a Messages one: on Responses the
-/// subscription gateway streams Responses SSE even when its content-type is
-/// absent. The gemini group's Cloud Code stream goes through the relay's
-/// [`genai::response::NativeStream`] transform, whose frames carry no
-/// Messages `type` — [`adapt`] tells them apart per event, so only the
-/// content-type is set.
-pub(crate) fn mark_native_response(native: &NativeInput, headers: &mut http::HeaderMap) {
-    match native {
-        NativeInput::GenAi { .. } => {
-            headers.insert(
-                http::header::CONTENT_TYPE,
-                http::HeaderValue::from_static("text/event-stream"),
-            );
-        }
-        NativeInput::Responses(_) => {
-            headers.insert(
-                http::header::CONTENT_TYPE,
-                http::HeaderValue::from_static("text/event-stream"),
-            );
-            headers.insert(
-                "x-llmux-native-responses",
-                http::HeaderValue::from_static("1"),
-            );
-        }
-    }
 }
 
 /// Convert the shared loop's response back to the client protocol of

@@ -380,6 +380,229 @@ async fn live_messages_streams_arguments_before_stop_but_never_completes_a_cut_c
     }
 }
 
+// Return-adapter test: a JSON-valid event can still be a damaged tool delta.
+async fn check_messages_call(responses: bool, stream: bool, case: &str) {
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn_config(openrouter_config(
+        &mock,
+        vec![openrouter_account("or", "or-test")],
+    ))
+    .await;
+    let snapshot = json!({"note":"한글"});
+    let mut block = json!({"type":"tool_use","name":"inspect","id":"a","input":{}});
+    let part = |v: Value| json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":v}});
+    let mut middle = vec![];
+    let expected = match case {
+        "empty" => Some(json!({})),
+        "snapshot" | "matching" | "conflict" => {
+            block["input"] = snapshot.clone();
+            if case != "snapshot" {
+                middle.push(part(json!(if case == "matching" {
+                    snapshot.to_string()
+                } else {
+                    "{}".into()
+                })));
+            }
+            (case != "conflict").then_some(snapshot)
+        }
+        "missing" => {
+            block.as_object_mut().unwrap().remove("input");
+            None
+        }
+        "non-string" => {
+            middle.extend([part(json!("{")), part(json!(42)), part(json!("}"))]);
+            None
+        }
+        "misplaced" | "missing-index" | "mismatched-type" => {
+            let mut broken = part(json!("{}"));
+            match case {
+                "misplaced" => broken["index"] = json!(1),
+                "missing-index" => broken["index"] = Value::Null,
+                _ => broken["delta"]["type"] = json!("text_delta"),
+            }
+            middle.push(broken);
+            None
+        }
+        "repeated" | "same-id" => {
+            let other = u8::from(case == "same-id");
+            middle.push(json!({"type":"content_block_start","index":other,"content_block":block}));
+            None
+        }
+        "wrong-protocol" => {
+            middle.push(json!({"candidates":[{"content":{"parts":[{"functionCall":{"id":"foreign","name":"inspect","args":{}}}]},"finishReason":"STOP"}]}));
+            None
+        }
+        "null-input" => {
+            block["input"] = Value::Null;
+            middle.push(part(json!("{}")));
+            None
+        }
+        "empty-fragment" => {
+            middle.push(part(json!("")));
+            None
+        }
+        "wrong-stop" | "missing-stop" => {
+            middle.push(part(json!("{}")));
+            None
+        }
+        "missing-name" => {
+            block["name"] = Value::Null;
+            middle.push(part(json!("{}")));
+            None
+        }
+        _ => unreachable!(),
+    };
+    let mut turn = vec![
+        json!({"type":"message_start","message":{"usage":{"input_tokens":7}}}),
+        json!({"type":"content_block_start","index":0,"content_block":block}),
+    ];
+    turn.extend(middle);
+    if case != "missing-stop" {
+        turn.push(json!({"type":"content_block_stop","index":u8::from(case == "wrong-stop")}));
+    }
+    turn.extend([
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    ]);
+    let mut upstream = ScriptedResponse::sse_plain(&sse_frames(&turn), 17);
+    if case == "matching" {
+        // Only the leased route can select the protocol, not an upstream header.
+        if let ScriptedResponse::Sse { extra_headers, .. } = &mut upstream {
+            extra_headers.push(("x-llmux-native-responses".into(), "1".into()));
+        }
+    }
+    mock.push(upstream);
+    let model = "or-nemotron-3-ultra";
+    let reply = if responses {
+        post(&proxy, &json!({"model":model,"input":"test","stream":stream,"tools":[{"type":"function","name":"inspect","parameters":{"type":"object"}}]}), "strict").await
+    } else {
+        let method = if stream {
+            "streamGenerateContent"
+        } else {
+            "generateContent"
+        };
+        post_agy(&proxy,model,method,&json!({"contents":[agy_user("test")],"tools":[{"functionDeclarations":[{"name":"inspect","parameters":{"type":"object"}}]}]})).await
+    };
+    let desc = format!("{case}, responses={responses}, stream={stream}");
+    let status = reply.status();
+    let body = reply.text().await.unwrap();
+    assert_eq!(mock.seen().len(), 1, "{desc}: {body}");
+    let events: Vec<Value> = if stream {
+        body.lines()
+            .filter_map(|s| s.strip_prefix("data: "))
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect()
+    } else {
+        vec![serde_json::from_str(&body).unwrap()]
+    };
+    let last = events.last().unwrap();
+    let public = if responses && stream {
+        &last["response"]
+    } else {
+        last
+    };
+    let row = accounting_row(&proxy).await;
+    let failed = expected.is_none();
+    if let Some(args) = expected {
+        assert_eq!(status, 200, "{desc}: {body}");
+        if responses {
+            let item = &public["output"][0];
+            assert_eq!(item["call_id"], "a", "{desc}: {body}");
+            assert_eq!(
+                serde_json::from_str::<Value>(item["arguments"].as_str().unwrap()).unwrap(),
+                args,
+                "{desc}"
+            );
+            if stream {
+                let combined: String = events
+                    .iter()
+                    .filter(|e| e["type"] == "response.function_call_arguments.delta")
+                    .map(|e| e["delta"].as_str().unwrap())
+                    .collect();
+                assert_eq!(combined, item["arguments"], "{desc}");
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e["type"] == "response.function_call_arguments.done")
+                        .count(),
+                    1
+                );
+            }
+        } else {
+            let calls: Vec<_> = genai_parts(&events)
+                .into_iter()
+                .filter_map(|mut p| p.get_mut("functionCall").map(Value::take))
+                .collect();
+            assert_eq!(
+                calls,
+                [json!({"name":"inspect","id":"a","args":args})],
+                "{desc}"
+            );
+        }
+    } else {
+        assert!(
+            public["error"].is_object()
+                && !body.contains("arguments.done")
+                && !body.contains("functionCall")
+                && !body.contains("output_item.done"),
+            "{desc}: {body}"
+        );
+        assert_eq!(status.is_success(), stream, "{desc}");
+    }
+    assert_eq!(row["tokens"]["input"], 7, "{desc}: {row}");
+    assert_eq!(row["tokens"]["output"], 5, "{desc}: {row}");
+    assert_eq!(
+        row["aborted"].as_bool().unwrap_or(false),
+        failed,
+        "{desc}: {row}"
+    );
+}
+
+#[tokio::test]
+async fn messages_calls_cannot_switch_to_native_frames_on_a_leased_messages_route() {
+    for responses in [false, true] {
+        for stream in [false, true] {
+            check_messages_call(responses, stream, "wrong-protocol").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn messages_calls_preserve_confirmed_snapshots() {
+    for case in ["snapshot", "empty", "matching"] {
+        for responses in [false, true] {
+            for stream in [false, true] {
+                check_messages_call(responses, stream, case).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn messages_calls_refuse_damaged_arguments_and_keep_usage() {
+    for case in [
+        "non-string",
+        "conflict",
+        "missing",
+        "misplaced",
+        "missing-index",
+        "mismatched-type",
+        "repeated",
+        "same-id",
+        "null-input",
+        "empty-fragment",
+        "missing-stop",
+        "wrong-stop",
+        "missing-name",
+    ] {
+        for responses in [true, false] {
+            for stream in [true, false] {
+                check_messages_call(responses, stream, case).await;
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn grok_rejects_an_operator_only_transcript_before_refresh() {
     let mock = MockUpstream::spawn().await;

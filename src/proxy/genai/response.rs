@@ -10,8 +10,8 @@
 //!   its `{"response":…}` wrapper already removed by [`NativeStream`] in the
 //!   relay, `thoughtSignature`s and all. Relayed as they are.
 //!
-//! A Messages event always carries a `type`; a genai frame never does, so
-//! each event says which it is. Frames go out as `data: <json>\r\n\r\n` (the
+//! The leased backend selects the protocol for the whole response. Frames
+//! go out as `data: <json>\r\n\r\n` (the
 //! public API's framing); `generateContent` folds them into one response
 //! ([`Aggregate`]). Non-2xx answers become Google errors (`retry-after`
 //! kept); a stream that fails mid-way ends in an `{"error":…}` frame.
@@ -22,22 +22,13 @@ use http::{header, StatusCode};
 use serde_json::{json, Value};
 use tokio_stream::StreamExt;
 
-use super::super::sse::{EventBuffer, SseTransform, StreamUsage};
+use super::super::sse::{event_data, EventBuffer, SseTransform, StreamUsage, Unconfirmed};
 use super::{error, error_object, Method};
-use crate::proxy::ingress::Capture;
+use crate::proxy::ingress::{Capture, MessageTools, ToolUpdate};
 
 /// One genai SSE frame.
 fn frame(value: &Value) -> Vec<u8> {
     format!("data: {value}\r\n\r\n").into_bytes()
-}
-
-/// The concatenated `data:` payload of one SSE event (`None` for comments).
-fn event_data(event: &str) -> Option<String> {
-    let lines: Vec<&str> = event
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
-        .collect();
-    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// The Google error object for a mid-stream failure of `kind` (the
@@ -52,16 +43,12 @@ fn stream_error(kind: Option<&str>, message: &str) -> Value {
     json!({"error": error_object(status, message)})
 }
 
-/// One open Anthropic content block (text and thinking stream straight
-/// through; a tool call is held until its block stops).
+/// A Messages call is held until its block stops.
 #[derive(Debug)]
-enum Block {
-    Streamed,
-    ToolUse {
-        id: String,
-        name: String,
-        args: String,
-    },
+struct Call {
+    id: String,
+    name: String,
+    args: String,
 }
 
 // Bound both JSON payload and per-fragment overhead while waiting for message_stop.
@@ -85,7 +72,8 @@ impl std::fmt::Write for HeldBudget {
 pub(crate) struct FromMessages {
     model: String,
     response_id: String,
-    blocks: std::collections::HashMap<u64, Block>,
+    calls: std::collections::HashMap<u64, Call>,
+    message_tools: MessageTools,
     tokens: crate::proxy::ingress::MessageUsage,
     stop_reason: Option<String>,
     malformed_tool: Option<String>,
@@ -101,7 +89,8 @@ impl FromMessages {
         Self {
             model: model.to_string(),
             response_id: format!("llmux-{}", ulid::Ulid::new().to_string().to_lowercase()),
-            blocks: std::collections::HashMap::new(),
+            calls: std::collections::HashMap::new(),
+            message_tools: MessageTools::default(),
             tokens: Default::default(),
             stop_reason: None,
             malformed_tool: None,
@@ -180,6 +169,10 @@ impl FromMessages {
         if self.done {
             return;
         }
+        let update = match self.message_tools.observe(v) {
+            Ok(update) => update,
+            Err(message) => return self.fail(out, None, message),
+        };
         let index = v["index"].as_u64().unwrap_or(0);
         match v["type"].as_str().unwrap_or("") {
             "message_start" => {
@@ -194,27 +187,29 @@ impl FromMessages {
             }
             "content_block_start" => {
                 let block = &v["content_block"];
-                let opened = match block["type"].as_str() {
+                match block["type"].as_str() {
                     Some("text") => {
                         if let Some(text) = block["text"].as_str().filter(|t| !t.is_empty()) {
                             self.part(out, json!({"text": text}));
                         }
-                        Block::Streamed
                     }
                     Some("thinking") => {
                         if let Some(text) = block["thinking"].as_str().filter(|t| !t.is_empty()) {
                             self.part(out, json!({"text": text, "thought": true}));
                         }
-                        Block::Streamed
                     }
-                    Some("tool_use") => Block::ToolUse {
-                        id: block["id"].as_str().unwrap_or("").to_string(),
-                        name: block["name"].as_str().unwrap_or("").to_string(),
-                        args: String::new(),
-                    },
-                    _ => return,
-                };
-                self.blocks.insert(index, opened);
+                    Some("tool_use") => {
+                        self.calls.insert(
+                            index,
+                            Call {
+                                id: block["id"].as_str().unwrap_or_default().to_owned(),
+                                name: block["name"].as_str().unwrap_or_default().to_owned(),
+                                args: String::new(),
+                            },
+                        );
+                    }
+                    _ => {}
+                }
             }
             "content_block_delta" => {
                 // Text and thinking deltas stand on their own (a relay that
@@ -233,31 +228,27 @@ impl FromMessages {
                         }
                     }
                     Some("input_json_delta") => {
-                        if let Some(Block::ToolUse { args, .. }) = self.blocks.get_mut(&index) {
-                            args.push_str(delta["partial_json"].as_str().unwrap_or(""));
+                        if let (ToolUpdate::Fragment(part), Some(call)) =
+                            (update, self.calls.get_mut(&index))
+                        {
+                            call.args.push_str(part);
                         }
                     }
                     _ => {}
                 }
             }
             "content_block_stop" => {
-                if let Some(Block::ToolUse { id, name, args }) = self.blocks.remove(&index) {
-                    let args = if args.trim().is_empty() {
-                        Ok(json!({}))
+                if let (ToolUpdate::Stop(input), Some(Call { id, name, args })) =
+                    (update, self.calls.remove(&index))
+                {
+                    if let Some(args) = input.finish(&args) {
+                        self.part(
+                            out,
+                            json!({"functionCall":{"name": name, "id":id, "args":args}}),
+                        );
                     } else {
-                        serde_json::from_str::<Value>(&args)
-                    };
-                    match args {
-                        Ok(args) if args.is_object() => {
-                            let mut call = json!({"name": name, "args": args});
-                            if !id.is_empty() {
-                                call["id"] = json!(id);
-                            }
-                            self.part(out, json!({"functionCall": call}));
-                        }
-                        // The stop reason follows the block. A cap can interrupt
-                        // the JSON; never emit that call as an empty object.
-                        _ => self.malformed_tool = Some(name),
+                        // A later cap can explain truncated JSON, not turn it into a call.
+                        self.malformed_tool = Some(name);
                     }
                 }
             }
@@ -273,6 +264,9 @@ impl FromMessages {
                     Some("refusal") => "SAFETY",
                     _ => "STOP",
                 };
+                if finish != "MAX_TOKENS" && self.message_tools.unfinished() {
+                    return self.fail(out, None, "unfinished tool block in completed response");
+                }
                 if let Some(name) = self
                     .malformed_tool
                     .take()
@@ -314,6 +308,19 @@ fn is_terminal(frame: &Value) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|reason| !reason.is_empty())
         || frame.pointer("/promptFeedback/blockReason").is_some()
+}
+
+/// The usage of a frame that reports counts, without anything else it carries.
+fn usage_only(frame: &Value) -> Option<Value> {
+    let usage = frame.get("usageMetadata")?;
+    let counted = [
+        "promptTokenCount",
+        "candidatesTokenCount",
+        "thoughtsTokenCount",
+    ]
+    .iter()
+    .any(|key| usage[key].is_u64());
+    counted.then(|| json!({"usageMetadata": usage}))
 }
 
 /// `generateContent`: every frame of a stream folded into one response.
@@ -401,7 +408,7 @@ impl Aggregate {
 /// Convert the shared loop's response for a genai request of `method` back to
 /// the Gemini API, capturing both sides at this boundary when `capture` is set.
 pub(crate) async fn adapt(
-    response: Response,
+    mut response: Response,
     model: String,
     method: Method,
     capture: Option<Capture>,
@@ -409,6 +416,11 @@ pub(crate) async fn adapt(
     if !response.status().is_success() {
         return adapt_error(response, capture).await;
     }
+    let native = response.extensions().get::<crate::routing::BackendGroup>()
+        == Some(&crate::routing::BackendGroup::Gemini);
+    let delivery = response
+        .extensions_mut()
+        .remove::<crate::proxy::forward::ReturnActivity>();
     let mut headers = response.headers().clone();
     headers.remove(header::CONTENT_LENGTH);
     let streaming = method.streams();
@@ -432,27 +444,44 @@ pub(crate) async fn adapt(
         let mut converter = FromMessages::new(&model);
         let mut aggregate = Aggregate::default();
         let mut terminal = false;
+        let mut failed = false;
         // Overflow is a local terminal error; don't wait for upstream EOF.
         while !converter.overflowed {
             let next = tokio::select! { _ = tx.closed() => break, next = stream.next() => next };
-            let Some(Ok(chunk)) = next else {
-                break;
+            let (chunk, eof) = match next {
+                Some(Ok(chunk)) => (chunk, false),
+                _ => (Bytes::new(), true),
             };
             upstream_capture.push(&chunk);
             let mut frames = Vec::new();
-            for event in buffer.push(&chunk) {
-                let Some(data) = event_data(&event) else {
-                    continue;
-                };
-                let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
-                    continue;
-                };
-                if value.get("type").is_some() {
-                    converter.event(&value, &mut frames);
-                } else if !terminal {
-                    frames.push(value);
+            for record in buffer.frames(&chunk, eof) {
+                if failed || !record.complete || (terminal && !native) {
+                    break;
                 }
-                terminal |= frames.iter().any(is_terminal);
+                let value = match record.decode() {
+                    Ok(Some(value)) => value,
+                    Ok(None) => continue,
+                    // Nothing after a finished answer can turn it into a failure.
+                    Err(_) if terminal => continue,
+                    Err(message) => {
+                        converter.fail(&mut frames, None, message);
+                        failed = true;
+                        terminal = true;
+                        break;
+                    }
+                };
+                if terminal {
+                    // The answer is finished, but its final counts can follow.
+                    frames.extend(usage_only(&value));
+                    continue;
+                }
+                if native {
+                    frames.push(value);
+                } else {
+                    converter.event(&value, &mut frames);
+                }
+                terminal = frames.last().is_some_and(is_terminal);
+                failed = frames.last().is_some_and(|f| f.get("error").is_some());
                 if converter.overflowed {
                     break;
                 }
@@ -471,8 +500,12 @@ pub(crate) async fn adapt(
                     break;
                 }
             }
+            if eof {
+                break;
+            }
         }
         if !terminal {
+            failed = !tx.is_closed();
             let failure = json!({"error": error_object(
                 StatusCode::BAD_GATEWAY,
                 "upstream stream ended before a terminal response",
@@ -500,6 +533,9 @@ pub(crate) async fn adapt(
             let data = body.to_string();
             output_capture.push(data.as_bytes());
             let _ = tx.send(Ok(Bytes::from(data))).await;
+        }
+        if let Some(delivery) = delivery.filter(|_| failed) {
+            delivery.failed(status);
         }
         if let Some(capture) = capture {
             capture.finish(status, &upstream_capture, &output_capture, &capture_headers);
@@ -634,14 +670,27 @@ impl SseTransform for NativeStream {
             return self.fail(&message, status);
         }
         let response = value.get("response").unwrap_or(&value);
-        if let Some(usage) = response
-            .get("usageMetadata")
-            .filter(|u| self.usage.update_gemini(u))
-        {
-            self.raw_usage = Some(usage.clone());
-        }
+        self.usage.observe_gemini(response, &mut self.raw_usage);
         self.terminal |= is_terminal(response);
         frame(response)
+    }
+
+    fn on_unconfirmed(&mut self, event: &str, reason: Unconfirmed) -> Vec<u8> {
+        if self.error.is_some() {
+            return Vec::new();
+        }
+        if crate::provider::gemini::accept_cloud_tail(
+            event,
+            reason,
+            &mut self.usage,
+            &mut self.raw_usage,
+        ) {
+            return self.on_event(event);
+        }
+        self.fail(
+            "invalid or interrupted Cloud Code record",
+            StatusCode::BAD_GATEWAY,
+        )
     }
 
     fn on_end(&mut self) -> Vec<u8> {
@@ -769,6 +818,21 @@ mod tests {
                    "candidatesTokenCount": 42, "totalTokenCount": 142})
         );
         assert_eq!(frames.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn damaged_argument_record_cannot_turn_into_an_empty_function_call() {
+        let begin = json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"cut","name":"inspect","input":{}}});
+        let stop = json!({"type":"content_block_stop","index":1});
+        let end = json!({"type":"message_stop"});
+        for damaged in [b"data: {".as_slice(), b"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\xff\"}}"] {
+            for method in [Method::GenerateContent, Method::StreamGenerateContent] {
+                let wire = [format!("data: {begin}\n\n").as_bytes(), damaged, format!("\n\ndata: {stop}\n\ndata: {end}\n\n").as_bytes()].concat();
+                let reply = adapt(Response::new(Body::from(wire)), "m".into(), method, None).await;
+                let body = body_of(reply).await;
+                assert!(!body.contains("functionCall") && body.contains("\"error\""), "{body}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1074,6 +1138,35 @@ mod tests {
     /// Native gemini frames (already unwrapped by `NativeStream`) are relayed
     /// as they are — signatures included — and aggregate the same way.
     #[tokio::test]
+    async fn native_gemini_late_usage_survives_without_reopening_content() {
+        let usage = json!({"promptTokenCount":12,"cachedContentTokenCount":2,"candidatesTokenCount":3,"thoughtsTokenCount":4});
+        let stop = json!({"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8}});
+        let late = json!({"usageMetadata":usage});
+        let invalid = json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"late","args":{}}}]}}]});
+        let empty = json!({"usageMetadata":{}});
+        let error = json!({"error":{"code":500,"message":"late"}});
+        let text = [&stop, &late, &invalid, &empty, &error]
+            .map(|v| format!("data: {v}\n\n"))
+            .concat()
+            + "data: [DONE]\n\n";
+        for method in [Method::GenerateContent, Method::StreamGenerateContent] {
+            let mut response = Response::new(Body::from(text.clone()));
+            response
+                .extensions_mut()
+                .insert(crate::routing::BackendGroup::Gemini);
+            let output = body_of(adapt(response, "m".into(), method, None).await).await;
+            assert!(!output.contains("functionCall") && !output.contains("\"error\""));
+            if method.streams() {
+                assert_eq!(frames(&output), [stop.clone(), late.clone()]);
+            } else {
+                let json: Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(json["usageMetadata"], usage);
+                assert_eq!(json["candidates"][0]["finishReason"], "STOP");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn native_frames_pass_through_and_aggregate() {
         let native = [
             json!({"candidates":[{"content":{"role":"model","parts":[{"text":"pl","thought":true}]},"index":0}],"responseId":"r"}),
@@ -1084,21 +1177,22 @@ mod tests {
             .iter()
             .map(|v| format!("data: {v}\r\n\r\n"))
             .collect();
+        let provider_stream = || {
+            let mut response = Response::new(Body::from(body.clone()));
+            response
+                .extensions_mut()
+                .insert(crate::routing::BackendGroup::Gemini);
+            response
+        };
         let out = adapt(
-            Response::new(Body::from(body.clone())),
+            provider_stream(),
             "m".into(),
             Method::StreamGenerateContent,
             None,
         )
         .await;
         assert_eq!(frames(&body_of(out).await), native.to_vec());
-        let out = adapt(
-            Response::new(Body::from(body)),
-            "m".into(),
-            Method::GenerateContent,
-            None,
-        )
-        .await;
+        let out = adapt(provider_stream(), "m".into(), Method::GenerateContent, None).await;
         let value: Value = serde_json::from_str(&body_of(out).await).unwrap();
         assert_eq!(
             value["candidates"][0]["content"]["parts"],

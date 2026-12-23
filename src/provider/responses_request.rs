@@ -260,9 +260,10 @@ pub fn build_responses_body(
 ) -> Result<(Value, bool), ProviderError> {
     let client_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let converted = convert(body, flavor, false)?;
+    let prompt = converted.prompt;
     // Backstop to the entry gate: audio reaches only a model that takes it,
     // judged on the model actually sent upstream.
-    if has_input_audio(&converted.input) && !crate::catalog::takes_audio(plan.upstream_model) {
+    if has_input_audio(&prompt.input) && !crate::catalog::takes_audio(plan.upstream_model) {
         return Err(invalid(
             "messages",
             &crate::audio::refusal(plan.upstream_model),
@@ -271,19 +272,19 @@ pub fn build_responses_body(
 
     let mut upstream = json!({
         "model": plan.upstream_model,
-        "instructions": converted.instructions,
-        "input": converted.input,
+        "instructions": prompt.instructions,
+        "input": prompt.input,
         "store": false,
         "stream": true,
     });
-    if let Some(format) = converted.output_format {
+    if let Some(format) = prompt.output_format {
         upstream["text"] = json!({"format": format});
     }
     // Tools travel as a trio. With no tools, `tool_choice` is vacuous
     // (`auto`/`none` mean the same thing) and `parallel_tool_calls` has nothing
     // to parallelize, while xAI is documented to REJECT a `tool_choice` without
     // tools — so all three are omitted together on both flavors.
-    if let Some(tools) = converted.tools {
+    if let Some(tools) = prompt.tools {
         upstream["tools"] = json!(tools);
         upstream["parallel_tool_calls"] = json!(converted.parallel_tool_calls.unwrap_or(true));
         if let Some(choice) = converted.tool_choice {
@@ -324,15 +325,85 @@ pub fn build_responses_body(
 /// residual-loss report. Kept separate from the JSON assembly so
 /// [`validate_request`] can run the identical checks without building a body.
 struct Converted {
-    input: Vec<Value>,
-    instructions: String,
-    /// `None` = emit no `tools`/`tool_choice`/`parallel_tool_calls` at all.
-    tools: Option<Vec<Value>>,
+    prompt: Prompt,
     tool_choice: Option<Value>,
     parallel_tool_calls: Option<bool>,
     max_output_tokens: Option<u64>,
-    output_format: Option<Value>,
     report: CompatibilityReport,
+}
+
+/// Shared by upstream assembly and text-only preflight. Never count transport
+/// metadata or generation budgets as part of the prompt.
+pub(crate) struct Prompt {
+    flavor: ResponsesFlavor,
+    input: Vec<Value>,
+    instructions: String,
+    tools: Option<Vec<Value>>,
+    output_format: Option<Value>,
+}
+
+pub(crate) fn prepare_count(
+    body: &Value,
+    flavor: ResponsesFlavor,
+) -> Result<(CompatibilityReport, Prompt), ProviderError> {
+    let converted = convert(body, flavor, true)?;
+    Ok((converted.report, converted.prompt))
+}
+
+impl Prompt {
+    /// Reference BPE plus a Codex framing estimate. The allowances below come
+    /// from recorded item attribution, not a gateway contract (counting trace §3).
+    pub(crate) fn estimate(self) -> u64 {
+        let encoder = bpe_openai::o200k_base();
+        let count = |s: &str| encoder.count(s) as u64;
+        let text = |value: &Value| value.as_str().map_or(0, count);
+        let codex = self.flavor == ResponsesFlavor::Codex;
+        let mut total = count(&self.instructions);
+        if codex && !self.instructions.is_empty() {
+            total += 4;
+        }
+        for item in &self.input {
+            match item["type"].as_str() {
+                Some("message") => {
+                    total += text(&item["role"]) + if codex { 3 } else { 0 };
+                    if let Some(parts) = item["content"].as_array() {
+                        for part in parts {
+                            total += text(&part["text"]);
+                        }
+                    }
+                }
+                // The Codex recordings assign the same cost to calls with
+                // different random IDs. The IDs still go upstream unmodified.
+                Some("function_call") => {
+                    total += text(&item["name"]) + text(&item["arguments"]);
+                    total += if codex { 14 } else { text(&item["call_id"]) };
+                }
+                Some("function_call_output") => {
+                    total += text(&item["output"]);
+                    total += if codex { 9 } else { text(&item["call_id"]) };
+                }
+                // Opaque reasoning is not text. Count-mode conversion rejects media.
+                _ => {}
+            }
+        }
+        if let Some(tools) = self.tools {
+            if codex {
+                for tool in tools {
+                    total += 7 + text(&tool["name"]) + text(&tool["description"]);
+                    total += count(&tool["parameters"].to_string());
+                }
+            } else {
+                total += count(&Value::Array(tools).to_string());
+            }
+        }
+        if let Some(format) = &self.output_format {
+            total += count(&format.to_string());
+        }
+        if codex && total > 0 {
+            total += 2; // Prime the response only for a nonempty prompt.
+        }
+        total.max(1)
+    }
 }
 
 fn invalid(path: &str, message: &str) -> ProviderError {
@@ -480,13 +551,16 @@ fn convert(
     }
 
     Ok(Converted {
-        input,
-        instructions,
-        tools,
+        prompt: Prompt {
+            flavor,
+            input,
+            instructions,
+            tools,
+            output_format: output_format(body)?,
+        },
         tool_choice,
         parallel_tool_calls,
         max_output_tokens,
-        output_format: output_format(body)?,
         report: report.finish(),
     })
 }

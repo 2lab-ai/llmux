@@ -26,7 +26,7 @@ use super::responses::{self, unavailable_safeguard_results};
 use super::responses_request::{system_message_text, without_billing_header, CompatibilityReport};
 use super::{strip_client_context_suffix, ProviderError, ProviderRequest, CLIENT_CONTEXT_SUFFIX};
 use crate::config::{AccountCredential, GeminiConfig};
-use crate::proxy::sse::{SseTransform, StreamUsage};
+use crate::proxy::sse::{event_data, event_json, SseTransform, StreamUsage, Unconfirmed};
 
 /// Request path appended to the Cloud Code base URL (`config.gemini.upstream`).
 pub const GEMINI_STREAM_PATH: &str = "/v1internal:streamGenerateContent?alt=sse";
@@ -1921,20 +1921,30 @@ impl GeminiSseConverter {
     }
 }
 
-/// Concatenated `data:` payload of one SSE event.
-fn event_data(event: &str) -> Option<String> {
-    let lines: Vec<&str> = event
-        .lines()
-        .filter_map(|line| {
-            line.strip_prefix("data: ")
-                .or_else(|| line.strip_prefix("data:"))
+/// A clean Cloud Code tail can carry text or late usage. A functionCall
+/// needs a complete frame before either adapter publishes or caches it.
+pub(crate) fn accept_cloud_tail(
+    event: &str,
+    reason: Unconfirmed,
+    usage: &mut StreamUsage,
+    raw_usage: &mut Option<Value>,
+) -> bool {
+    let Some(value) = event_json(event) else {
+        return reason == Unconfirmed::Eof;
+    };
+    let response = value.get("response").unwrap_or(&value);
+    let has_call = response["candidates"].as_array().is_some_and(|items| {
+        items.iter().any(|candidate| {
+            candidate["content"]["parts"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part.get("functionCall").is_some()))
         })
-        .collect();
-    if lines.is_empty() {
-        None
-    } else {
-        Some(lines.join("\n"))
+    });
+    if reason == Unconfirmed::Eof && !has_call {
+        return true;
     }
+    usage.observe_gemini(response, raw_usage);
+    false
 }
 
 /// Human-readable message of an upstream `error` value (Google RPC object
@@ -1976,12 +1986,7 @@ impl SseTransform for GeminiSseConverter {
         // the bare shape too.
         let response = value.get("response").unwrap_or(&value);
         self.ensure_started(&mut out, response);
-        if let Some(usage) = response
-            .get("usageMetadata")
-            .filter(|u| self.usage.update_gemini(u))
-        {
-            self.raw_usage = Some(usage.clone());
-        }
+        self.usage.observe_gemini(response, &mut self.raw_usage);
         if let Some(reason) = response
             .get("promptFeedback")
             .and_then(|feedback| feedback.get("blockReason"))
@@ -2042,6 +2047,18 @@ impl SseTransform for GeminiSseConverter {
                 .and_then(Value::as_str)
                 .map(str::to_string);
         }
+        out
+    }
+
+    fn on_unconfirmed(&mut self, event: &str, reason: Unconfirmed) -> Vec<u8> {
+        if self.finished {
+            return Vec::new();
+        }
+        if accept_cloud_tail(event, reason, &mut self.usage, &mut self.raw_usage) {
+            return self.on_event(event);
+        }
+        let mut out = Vec::new();
+        self.fail(&mut out, "invalid or interrupted Cloud Code record");
         out
     }
 

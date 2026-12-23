@@ -18,6 +18,8 @@ test = true
 [dependencies]
 axum = "0.8.9"
 base64 = "0.22.1"
+# Bundled vocabulary: translated preflight never sends prompts to a tokenizer service.
+bpe-openai = "0.3.3"
 bytes = "1.11.1"
 clap = { version = "4.6.1", features = ["derive", "string"] }
 crossterm = { version = "0.29.0", features = ["event-stream"] }

@@ -645,10 +645,71 @@ impl ForwardContext {
         }
     }
 
+    /// Only the validated selection and exact Messages opt-in outlive dispatch.
+    /// Never keep the launcher's picker table or raw request headers for metering.
+    fn activity(&self, state: &AppState, account: Option<&AccountId>) -> RequestActivity {
+        let meta = self.finished_meta(state);
+        let context_model = self.context_model(meta.model.as_deref());
+        let codex_context_window =
+            self.picker_window(meta.model.as_deref(), context_model.as_deref());
+        let claude_1m = self.served_by == Some(BackendGroup::Claude)
+            && self.native.is_none()
+            && self.method == Method::POST
+            && self.path_query.split('?').next() == Some("/v1/messages")
+            && self.headers.get_all("anthropic-beta").iter().any(|v| {
+                v.to_str().is_ok_and(|s| {
+                    s.split(',')
+                        .any(|beta| beta.trim() == "context-1m-2025-08-07")
+                })
+            });
+        RequestActivity {
+            events: state.events.clone(),
+            delivery: None,
+            activity_id: self.activity_id,
+            method: self.method.to_string(),
+            path: self.path_query.clone(),
+            endpoint_origin: self.endpoint_origin,
+            account: account.map(|a| a.0.clone()),
+            pool: self.pool_of(account),
+            started: self.started,
+            dispatched: self.dispatched.unwrap_or(self.started),
+            meta,
+            user_id: self.user_id.clone(),
+            codex_session_id: self.codex_session_id.clone(),
+            tenant: self.tenant.clone(),
+            context_model,
+            codex_context_window,
+            claude_1m,
+            kind: self.kind.clone(),
+            excerpt: self.excerpt.clone(),
+        }
+    }
+
+    /// Take the log sections but leave the request intact for `ingress::adapt`.
+    fn take_relay_capture(&mut self, state: &AppState, account: &AccountId) -> RelayCapture {
+        let raw_io_path = self.raw_io_path(state).map(std::path::Path::to_path_buf);
+        RelayCapture {
+            totals: state.totals.clone(),
+            logger: state.logger.clone(),
+            request_id: self.request_id,
+            sections: std::mem::take(&mut self.sections),
+            log_enabled: self.log_enabled,
+            activity: self.activity(state, Some(account)),
+            raw_io_request: raw_io_path
+                .as_ref()
+                .map(|_| self.ingress_body.clone())
+                .unwrap_or_default(),
+            raw_io_req_headers: raw_io_path
+                .as_ref()
+                .map(|_| redacted_header_pairs(&self.headers)),
+            raw_io_path,
+        }
+    }
+
     /// Best-effort raw payload capture (Feature B) for the NON-streaming /
     /// buffered terminal points (codex aggregate, codex error, the JSON relay
-    /// path). The streaming relays capture inside their `finish` closures with
-    /// the teed bytes instead, because `ctx` is moved into the closure there.
+    /// path). Streaming relays use `RelayCapture` and the teed bytes in their
+    /// `finish` closures instead.
     /// `response` is the body delivered to the client (or the error body).
     /// `upstream` is the proxy→API half of a TRANSLATED exchange (`None` on
     /// the byte-identity passthrough — the 2-payload case). A `None` path
@@ -694,119 +755,30 @@ impl ForwardContext {
         }
     }
 
-    /// Emit the terminal activity event for this request (no stream timing —
-    /// error paths and non-streaming relays, where TTFB/first-delta were never
-    /// observed).
+    /// No pump timing for a buffered upstream body or an early exit. An
+    /// unmeasured dispatch is not proof of a free request.
     fn emit_finished(
         &self,
         state: &AppState,
         account: Option<&AccountId>,
         status: StatusCode,
-        tokens: Option<TokenCounts>,
+        usage: Option<sse::StreamUsage>,
     ) {
-        self.emit_finished_timed(
-            state,
-            account,
+        let (usage, class) = match usage {
+            Some(mut usage) => {
+                usage.mark_sub_speeds(&sse::RequestedSpeed::from_body(&self.body));
+                let class = served_class(usage.unbilled_refusal, usage.us_inference);
+                (usage, class)
+            }
+            None => (sse::StreamUsage::default(), self.unmetered_class()),
+        };
+        self.activity(state, account).finish(
             status,
-            tokens,
-            Vec::new(),
-            None,
-            self.unmetered_class(),
-            None,
+            usage,
+            class,
             sse::StreamTiming::default(),
+            false,
         );
-    }
-
-    /// [`Self::emit_finished`] for a relay that observed upstream usage: the
-    /// top-level counters plus the sub-inferences they leave out
-    /// ([`sse::StreamUsage::sub_usage`]).
-    fn emit_finished_usage(
-        &self,
-        state: &AppState,
-        account: Option<&AccountId>,
-        status: StatusCode,
-        mut usage: sse::StreamUsage,
-    ) {
-        usage.mark_sub_speeds(&sse::RequestedSpeed::from_body(&self.body));
-        self.emit_finished_timed(
-            state,
-            account,
-            status,
-            reported_tokens(&usage),
-            usage.sub_usage,
-            usage.served_model,
-            served_class(usage.unbilled_refusal, usage.us_inference),
-            usage.served_fast,
-            sse::StreamTiming::default(),
-        );
-    }
-
-    /// Emit the terminal activity event with the stream-timing landmarks the
-    /// relay pump observed (perf telemetry v1): TTFB + first streamed output
-    /// delta, both as millis offsets from this request's start.
-    ///
-    /// `served_model` overrides the resolved request id for accounting
-    /// ([`sse::StreamUsage::served_model`]), never the backend group.
-    /// `price_class` is the proxy's mark ([`served_class`]); the dashboard
-    /// hub resolves the rest of the class when it records the request.
-    /// `served_fast` is the tier the response reported serving the request
-    /// at (Claude `usage.speed`, OpenAI `service_tier`); `None` records the
-    /// requested tier.
-    #[allow(clippy::too_many_arguments)]
-    fn emit_finished_timed(
-        &self,
-        state: &AppState,
-        account: Option<&AccountId>,
-        status: StatusCode,
-        tokens: Option<TokenCounts>,
-        sub_usage: Vec<crate::tui::SubUsage>,
-        served_model: Option<String>,
-        price_class: crate::pricing::PriceClass,
-        served_fast: Option<bool>,
-        timing: sse::StreamTiming,
-    ) {
-        let FinishedMeta {
-            group,
-            model,
-            effort,
-            fast,
-        } = self.finished_meta(state);
-        let model = served_model.or(model);
-        let context_model = self.context_model(model.as_deref());
-        state.emit(ActivityEvent::RequestFinished {
-            id: self.activity_id,
-            endpoint: self.endpoint_origin,
-            codex_context_window: self.picker_window(model.as_deref(), context_model.as_deref()),
-            codex_session_id: self.codex_session_id.clone(),
-            context_model,
-            method: self.method.to_string(),
-            path: self.path_query.clone(),
-            account: account.map(|a| a.0.clone()),
-            pool: self.pool_of(account),
-            status: status.as_u16(),
-            duration: self.started.elapsed(),
-            tokens,
-            group,
-            model,
-            effort,
-            fast: Some(served_fast.unwrap_or(fast)),
-            ttfb_ms: self
-                .dispatched
-                .and_then(|d| timing.first_byte.map(|at| ms_since(d, at))),
-            ttft_ms: self
-                .dispatched
-                .and_then(|d| timing.first_content.map(|at| ms_since(d, at))),
-            // Fixed inside the pump at upstream EOF (StreamTiming::gen_ms) —
-            // JSON assembly / raw-io capture never inflates the span.
-            gen_ms: timing.gen_ms(),
-            aborted: timing.saw_error_event,
-            user_id: self.user_id.clone(),
-            kind: self.kind.clone(),
-            excerpt: self.excerpt.clone(),
-            tenant: self.tenant.clone(),
-            sub_usage,
-            price_class,
-        });
     }
 
     /// Keep the picker row separate from the served model used for billing.
@@ -814,23 +786,6 @@ impl ForwardContext {
     fn context_model(&self, served: Option<&str>) -> Option<String> {
         let served = served?;
         match self.served_by? {
-            BackendGroup::Claude
-                if self.native.is_none()
-                    && self.method == Method::POST
-                    && self.path_query.split('?').next() == Some("/v1/messages")
-                    && self.headers.get_all("anthropic-beta").iter().any(|v| {
-                        v.to_str().is_ok_and(|s| {
-                            s.split(',')
-                                .any(|beta| beta.trim() == "context-1m-2025-08-07")
-                        })
-                    }) =>
-            {
-                crate::catalog::CLAUDE_MODELS.iter().find_map(|(id, ..)| {
-                    id.strip_suffix("[1m]")
-                        .filter(|base| base.eq_ignore_ascii_case(served.trim()))
-                        .map(|_| id.to_string())
-                })
-            }
             BackendGroup::OpenRouter => crate::catalog::OPENROUTER_MODELS
                 .iter()
                 .find(|(_, slug, ..)| *slug == served)
@@ -985,6 +940,160 @@ struct FinishedMeta {
     model: Option<String>,
     effort: Option<String>,
     fast: bool,
+}
+
+/// Request state owned by the `'static` SSE finish callback. The response
+/// headers, converter and lease stay with the relay that handles the stream.
+///
+/// Raw I/O keeps the original client input only when capture is enabled.
+/// Both relays tee the client bytes AFTER forwarding them (unchanged on
+/// passthrough, emitted SSE on translation). The debug excerpt (`captured`,
+/// 8 KiB `BODY_LOG_LIMIT`) and raw payload (`raw_captured`, `max_body_bytes`)
+/// are observe-only and capped independently.
+struct RelayCapture {
+    totals: std::sync::Arc<super::server::UsageTotals>,
+    logger: Option<std::sync::Arc<super::logging::RequestLogger>>,
+    request_id: u64,
+    sections: Vec<String>,
+    log_enabled: bool,
+    activity: RequestActivity,
+    raw_io_path: Option<std::path::PathBuf>,
+    raw_io_request: Bytes,
+    raw_io_req_headers: super::raw_io::HeaderPairs,
+}
+
+/// A Messages relay can finish before the return adapter validates its last
+/// block. The two tasks each hold one handle. The last one to exit publishes
+/// the single measured event, without keeping the account lease alive.
+#[derive(Clone, Default)]
+pub(super) struct ReturnActivity(std::sync::Arc<ReturnOutcome>);
+
+#[derive(Default)]
+struct ReturnOutcome {
+    measured: std::sync::OnceLock<(tokio::sync::mpsc::Sender<ActivityEvent>, ActivityEvent)>,
+    failure: std::sync::OnceLock<StatusCode>,
+}
+
+impl ReturnActivity {
+    pub(super) fn failed(&self, status: StatusCode) {
+        let _ = self.0.failure.set(status);
+    }
+}
+
+impl Drop for ReturnOutcome {
+    fn drop(&mut self) {
+        let Some((events, mut event)) = self.measured.take() else {
+            return;
+        };
+        if let (
+            Some(code),
+            ActivityEvent::RequestFinished {
+                status, aborted, ..
+            },
+        ) = (self.failure.get(), &mut event)
+        {
+            *status = code.as_u16();
+            *aborted = true;
+        }
+        let _ = events.try_send(event);
+    }
+}
+
+/// Shared by buffered, passthrough and translated completions. A streamed
+/// provider can change the serving model after the request has been routed.
+struct RequestActivity {
+    events: Option<tokio::sync::mpsc::Sender<ActivityEvent>>,
+    delivery: Option<ReturnActivity>,
+    activity_id: u64,
+    method: String,
+    path: String,
+    endpoint_origin: crate::tui::Endpoint,
+    started: std::time::Instant,
+    dispatched: std::time::Instant,
+    account: Option<String>,
+    pool: Option<String>,
+    meta: FinishedMeta,
+    user_id: Option<String>,
+    codex_session_id: Option<String>,
+    tenant: Option<String>,
+    claude_1m: bool,
+    context_model: Option<String>,
+    codex_context_window: Option<u64>,
+    kind: Option<String>,
+    excerpt: Option<String>,
+}
+
+impl RequestActivity {
+    fn finish(
+        self,
+        status: StatusCode,
+        usage: sse::StreamUsage,
+        price_class: crate::pricing::PriceClass,
+        timing: sse::StreamTiming,
+        aborted: bool,
+    ) {
+        let Some(events) = self.events else { return };
+        let tokens = reported_tokens(&usage);
+        let FinishedMeta {
+            group,
+            model,
+            effort,
+            fast,
+        } = self.meta;
+        // Build and Build Fast share the 4.7 context row, not necessarily its price.
+        let same_window = usage.served_model.as_deref().is_none_or(|reported| {
+            model.as_deref() == Some(reported)
+                || (group.as_deref() == Some("grok")
+                    && model.as_deref() == Some("grok-4.7")
+                    && matches!(reported, "grok-4.7-build" | "grok-4.7-build-fast"))
+        });
+        let model = usage.served_model.or(model);
+        let context_model = if self.claude_1m {
+            model.as_deref().and_then(|served| {
+                crate::catalog::CLAUDE_MODELS.iter().find_map(|(id, ..)| {
+                    id.strip_suffix("[1m]")
+                        .filter(|base| base.eq_ignore_ascii_case(served.trim()))
+                        .map(|_| id.to_string())
+                })
+            })
+        } else {
+            self.context_model.filter(|_| same_window)
+        };
+        let finished = ActivityEvent::RequestFinished {
+            id: self.activity_id,
+            endpoint: self.endpoint_origin,
+            codex_context_window: self.codex_context_window.filter(|_| same_window),
+            codex_session_id: self.codex_session_id,
+            context_model,
+            method: self.method,
+            path: self.path,
+            account: self.account,
+            pool: self.pool,
+            status: status.as_u16(),
+            duration: self.started.elapsed(),
+            tokens,
+            group,
+            model,
+            effort,
+            fast: Some(usage.served_fast.unwrap_or(fast)),
+            ttfb_ms: timing.first_byte.map(|at| ms_since(self.dispatched, at)),
+            ttft_ms: timing.first_content.map(|at| ms_since(self.dispatched, at)),
+            // Measured inside the pump, before raw capture or JSON assembly.
+            gen_ms: timing.gen_ms(),
+            aborted,
+            user_id: self.user_id,
+            kind: self.kind,
+            excerpt: self.excerpt,
+            tenant: self.tenant,
+            sub_usage: usage.sub_usage,
+            price_class,
+        };
+        if let Some(delivery) = self.delivery {
+            let _ = delivery.0.measured.set((events, finished));
+        } else {
+            let _ = events.try_send(finished);
+        }
+    }
 }
 
 /// The model a CLAUDE activity record names: the inbound string exactly as
@@ -1340,10 +1449,9 @@ fn responses_flavor(group: BackendGroup) -> Option<responses_request::ResponsesF
     }
 }
 
-/// A request the gate accepted: the body parsed ONCE (the count path answers
-/// straight out of it) plus what serving it will cost in fidelity.
+/// Only preflight needs to keep the translated prompt after validation.
 struct CompatibilityCheck {
-    body: serde_json::Value,
+    count_prompt: Option<responses_request::Prompt>,
     report: responses_request::CompatibilityReport,
 }
 
@@ -1418,12 +1526,20 @@ fn compatibility_gate(
     let validated = match target {
         CompatTarget::Responses {
             flavor,
-            count_tokens,
-        } => responses_request::validate_request(&body, flavor, count_tokens),
-        CompatTarget::Gemini => state.gemini.validate_request(&body),
+            count_tokens: true,
+        } => responses_request::prepare_count(&body, flavor)
+            .map(|(report, prompt)| (report, Some(prompt))),
+        CompatTarget::Responses {
+            flavor,
+            count_tokens: false,
+        } => responses_request::validate_request(&body, flavor, false).map(|report| (report, None)),
+        CompatTarget::Gemini => state
+            .gemini
+            .validate_request(&body)
+            .map(|report| (report, None)),
     };
-    let mut report = match validated {
-        Ok(report) => report,
+    let (mut report, count_prompt) = match validated {
+        Ok(result) => result,
         Err(ProviderError::InvalidRequest(message)) => {
             return Err(Box::new(invalid_request_response(
                 state, ctx, account, &message,
@@ -1481,7 +1597,10 @@ fn compatibility_gate(
             "compatibility: serving a lossy request"
         );
     }
-    Ok(CompatibilityCheck { body, report })
+    Ok(CompatibilityCheck {
+        count_prompt,
+        report,
+    })
 }
 
 /// The compatibility headers for one report, as `(name, value)` pairs. Empty
@@ -2375,15 +2494,23 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         if let Some(target) = gate {
             match compatibility_gate(state, ctx, &account, served, target) {
                 Ok(check) => {
-                    if count_tokens {
+                    if let Some(prompt) = check.count_prompt {
                         ctx.served_by = Some(served);
                         drop(lease);
+                        let Ok(estimate) = count_prompt(prompt).await else {
+                            ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
+                            return error_response(
+                                StatusCode::BAD_GATEWAY,
+                                "proxy_error",
+                                "local token estimate unavailable",
+                            );
+                        };
                         return translate_count_tokens_response(
                             state,
                             ctx,
                             &account,
                             served,
-                            Some(&check.body),
+                            Some(estimate),
                         );
                     }
                     ctx.compatibility = Some(check.report);
@@ -2608,7 +2735,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         }
 
         // 4. Non-anthropic accounts (codex, grok, openrouter, gemini) serve the
-        // Messages API only: count_tokens is answered locally with a naive
+        // Messages API only: count_tokens is answered locally with an
         // estimate (no upstream equivalent); any other endpoint is a clear
         // 501.
         //
@@ -2956,10 +3083,16 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             },
         };
 
+        // Only the local lease determines which protocol arrived. Never let
+        // a provider's header change metering or select the return adapter.
+        response.headers_mut().remove("x-llmux-native-responses");
         if serves_native && response.status().is_success() {
-            if let Some(native) = &ctx.native {
-                ingress::mark_native_response(native, response.headers_mut());
-            }
+            response.extensions_mut().insert(served);
+            // The Codex subscription gateway can stream without a content type.
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            );
         }
         // 4. Feed rate-limit evidence to the scheduler. If this evidence
         // just pushed the CURRENT account over a threshold, re-evaluate NOW
@@ -4442,53 +4575,19 @@ async fn relay(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.contains("text/event-stream"));
 
+    let delivery =
+        (is_sse && status.is_success() && ctx.native.is_some() && state.events.is_some())
+            .then(ReturnActivity::default);
     let body = if is_sse {
-        let totals = state.totals.clone();
-        let logger = state.logger.clone();
-        let request_id = ctx.request_id;
-        let mut sections = std::mem::take(&mut ctx.sections);
-        let log_enabled = ctx.log_enabled;
-        let events = state.events.clone();
-        let activity_id = ctx.activity_id;
-        let method = ctx.method.to_string();
-        let path = ctx.path_query.clone();
-        let endpoint_origin = ctx.endpoint_origin;
-        let started = ctx.started;
-        let dispatched = ctx.dispatched.unwrap_or(started);
-        let FinishedMeta {
-            group,
-            model,
-            effort,
-            fast,
-        } = ctx.finished_meta(state);
-        let user_id = ctx.user_id.clone();
-        let codex_session_id = ctx.codex_session_id.clone();
-        let tenant = ctx.tenant.clone();
-        let context_model = ctx.context_model(model.as_deref());
-        let codex_context_window = ctx.picker_window(model.as_deref(), context_model.as_deref());
-        let kind = ctx.kind.clone();
-        let excerpt = ctx.excerpt.clone();
-        // Raw-io capture (Feature B) for the Claude SSE passthrough: the request
-        // body + a tee of the bytes streamed to the client. The relay keeps TWO
-        // observe-only buffers, both filled AFTER each chunk is forwarded (never
-        // blocks/mutates/slows the client stream): `captured` (8 KiB
-        // `BODY_LOG_LIMIT`, the debug log excerpt) and `raw_captured` (capped at
-        // the configurable `max_body_bytes`, the FULL raw-io payload — decoupled
-        // from the 8 KiB debug cap). Owned here so the closure stays `'static`;
-        // `None` path when capture is disabled.
-        let raw_io_path = ctx.raw_io_path(state).map(std::path::Path::to_path_buf);
-        let raw_io_request = raw_io_path
-            .as_ref()
-            .map(|_| ctx.ingress_body.clone())
-            .unwrap_or_default();
-        let raw_io_req_headers = raw_io_path
-            .as_ref()
-            .map(|_| redacted_header_pairs(&ctx.headers));
-        let raw_io_res_headers = raw_io_path
+        let mut relay = ctx.take_relay_capture(state, &account);
+        relay.activity.delivery = delivery.clone();
+        // Capture the same sanitized headers and byte-identical SSE the client receives.
+        let raw_io_res_headers = relay
+            .raw_io_path
             .as_ref()
             .map(|_| redacted_header_pairs(&headers));
-        let raw_io_group = group.clone();
-        let raw_io_model = model.clone();
+        let raw_io_group = relay.activity.meta.group.clone();
+        let raw_io_model = relay.activity.meta.model.clone();
         let raw_io_max_body = state.config.raw_io.max_body_bytes;
         // The upstream RESPONSE half is byte-identical to the client's here (no
         // transform), so it is filled from the same tee; only the REQUEST half
@@ -4513,25 +4612,28 @@ async fn relay(
                     false,
                     timing.saw_error_event,
                 );
-                totals.record_usage(&account, &usage);
+                relay.totals.record_usage(&account, &usage);
                 // Best-effort: write the raw record from the FULL raw-io tee
                 // (whatever was captured, even on a mid-stream disconnect/error).
                 // `raw_captured` carries the bounded prefix + the total streamed
                 // length, so an over-cap body is marker-truncated accurately.
                 crate::proxy::raw_io::capture_streamed(
-                    raw_io_path.as_deref(),
-                    activity_id,
+                    relay.raw_io_path.as_deref(),
+                    relay.activity.activity_id,
                     raw_io_group,
                     raw_io_model,
                     Some(account.0.clone()),
                     Some(lease.lane().pool.0.clone()),
                     Some(status.as_u16()),
-                    Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-                    &raw_io_request,
+                    Some(
+                        u64::try_from(relay.activity.started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    ),
+                    &relay.raw_io_request,
                     raw_captured.bytes(),
                     raw_captured.total(),
                     raw_io_max_body,
-                    raw_io_req_headers,
+                    relay.raw_io_req_headers,
                     raw_io_res_headers,
                     raw_io_upstream_meta.map(|m| {
                         m.into_raw(
@@ -4544,58 +4646,25 @@ async fn relay(
                         )
                     }),
                 );
-                if log_enabled {
-                    sections.push(format!(
+                if relay.log_enabled {
+                    relay.sections.push(format!(
                         "=== RESPONSE BODY (streamed, first {} bytes) ===\n{}",
                         captured.len(),
                         String::from_utf8_lossy(&captured)
                     ));
                     if let Some(error) = error {
-                        sections.push(format!("=== ERROR ===\nstream aborted: {error}"));
+                        relay
+                            .sections
+                            .push(format!("=== ERROR ===\nstream aborted: {error}"));
                     }
-                    if let Some(logger) = logger {
-                        logger.write(request_id, sections);
+                    if let Some(logger) = relay.logger {
+                        logger.write(relay.request_id, relay.sections);
                     }
                 }
-                if let Some(events) = events {
-                    // A fallback model did not inherit the selected row's context.
-                    let switched = usage
-                        .served_model
-                        .as_ref()
-                        .is_some_and(|v| Some(v) != model.as_ref());
-                    let _ = events.try_send(ActivityEvent::RequestFinished {
-                        id: activity_id,
-                        context_model: context_model.filter(|_| !switched),
-                        codex_context_window: codex_context_window.filter(|_| !switched),
-                        codex_session_id,
-                        endpoint: endpoint_origin,
-                        method,
-                        path,
-                        account: Some(account.0.clone()),
-                        pool: Some(lease.lane().pool.0.clone()),
-                        status: status.as_u16(),
-                        duration: started.elapsed(),
-                        tokens: reported_tokens(&usage),
-                        group,
-                        // A fallback-served turn is booked under the model
-                        // that served it (its top-level usage is that one's).
-                        model: usage.served_model.clone().or(model),
-                        effort,
-                        fast: Some(usage.served_fast.unwrap_or(fast)),
-                        ttfb_ms: timing.first_byte.map(|at| ms_since(dispatched, at)),
-                        ttft_ms: timing.first_content.map(|at| ms_since(dispatched, at)),
-                        // Fixed INSIDE the pump at upstream EOF — finish-side
-                        // raw-io/log work never inflates the span.
-                        gen_ms: timing.gen_ms(),
-                        aborted: upstream_error,
-                        user_id,
-                        kind,
-                        excerpt,
-                        tenant,
-                        sub_usage: usage.sub_usage,
-                        price_class: served_class(usage.unbilled_refusal, usage.us_inference),
-                    });
-                }
+                let class = served_class(usage.unbilled_refusal, usage.us_inference);
+                relay
+                    .activity
+                    .finish(status, usage, class, timing, upstream_error);
                 // The lease (and its in-flight pin) lives exactly as long as
                 // the stream: dropped here, when the relay finishes.
                 drop(lease);
@@ -4642,51 +4711,50 @@ async fn relay(
             Some(&headers),
             upstream_raw,
         );
-        ctx.emit_finished_usage(state, Some(&account), status, usage);
+        ctx.emit_finished(state, Some(&account), status, Some(usage));
         drop(lease);
         axum::body::Body::from(bytes)
     };
 
     let mut out = Response::new(body);
+    if let Some(delivery) = delivery {
+        out.extensions_mut().insert(delivery);
+    }
     *out.status_mut() = status;
     *out.headers_mut() = headers;
     out
 }
 
-/// `/v1/messages/count_tokens` on a codex, grok or openrouter account: no
-/// upstream equivalent — answer locally with a naive chars/4 estimate (good
-/// enough for Claude Code's context-window bookkeeping, and strictly better
-/// than an error). OpenRouter genuinely 404s that path (live probe
-/// 2026-08-21), so this is not a convenience for it but a correctness fix.
-///
-/// For the Responses flavors the body arrives pre-validated (`validated`):
-/// the shapes with no honest estimate were already refused with a 400, so
-/// what reaches here is a number the caller may act on — and it is labeled as
-/// an estimate on the way out. "Better than an error" stops being true once
-/// the alternative is a fabricated count.
-///
-/// Deliberately NOT codex-traced: it makes no upstream call, so there is no
-/// "hung vs completed" question and no real upstream usage to record — the
-/// trace exists to diagnose the `/v1/messages` relay path. Tracing it would
-/// only add instant, usage-less noise to the file.
+/// Bound CPU work independently of inference. The permit follows the worker
+/// even if the waiting HTTP client disconnects after the job has started.
+async fn count_prompt(prompt: responses_request::Prompt) -> Result<u64, ProviderError> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let permit = SLOTS
+        .acquire()
+        .await
+        .map_err(|_| ProviderError::Convert("count queue closed".into()))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        prompt.estimate()
+    })
+    .await
+    .map_err(|_| ProviderError::Convert("local count worker failed".into()))
+}
+
+/// Local counts never create inference usage. Gemini and OpenRouter retain
+/// the original source heuristic; Responses preflight supplies its own count.
 fn translate_count_tokens_response(
     state: &AppState,
     ctx: &mut ForwardContext,
     account: &AccountId,
     served: BackendGroup,
-    validated: Option<&serde_json::Value>,
+    validated: Option<u64>,
 ) -> Response {
-    // `Some` = the Responses compatibility gate already parsed AND validated
-    // this body (rejecting the shapes that have no honest estimate, e.g.
-    // images), so the number is answerable and rides in a header that names
-    // it an estimate. `None` = OpenRouter's untouched legacy path, including
-    // its historical `1` fallback for a body it cannot parse.
-    let estimate = match validated {
-        Some(body) => responses::estimate_input_tokens(body),
-        None => serde_json::from_slice::<serde_json::Value>(&ctx.body)
+    let estimate = validated.unwrap_or_else(|| {
+        serde_json::from_slice::<serde_json::Value>(&ctx.body)
             .map(|v| responses::estimate_input_tokens(&v))
-            .unwrap_or(1),
-    };
+            .unwrap_or(1)
+    });
     ctx.log(format!(
         "=== RESPONSE ({served} count_tokens estimate: {estimate}) ==="
     ));
@@ -4699,10 +4767,6 @@ fn translate_count_tokens_response(
         HeaderValue::from_static("application/json"),
     );
     if validated.is_some() {
-        // A LABEL, not a second copy of the number: `input_tokens` already
-        // carries the value, and repeating it would say nothing about how it
-        // was produced. This header is the provenance — a local chars/4
-        // heuristic, never a tokenizer's count.
         response
             .headers_mut()
             .insert(TOKEN_COUNT_HEADER, HeaderValue::from_static("estimate"));
@@ -4717,24 +4781,24 @@ fn translate_count_tokens_response(
 /// through this one type.
 #[derive(Debug)]
 enum TranslateConverter {
-    Responses(responses::ResponsesSseConverter),
-    Gemini(gemini::GeminiSseConverter),
+    Responses(Box<responses::ResponsesSseConverter>),
+    Gemini(Box<gemini::GeminiSseConverter>),
     /// The Gemini API ingress served natively by the gemini group: Cloud
     /// Code frames in, public genai frames out (not Anthropic SSE — the
     /// ingress's `adapt` relays them as they are). Always streamed, so the
     /// aggregate path never sees it.
-    GenAi(super::genai::response::NativeStream),
+    GenAi(Box<super::genai::response::NativeStream>),
 }
 
 impl From<responses::ResponsesSseConverter> for TranslateConverter {
     fn from(converter: responses::ResponsesSseConverter) -> Self {
-        Self::Responses(converter)
+        Self::Responses(Box::new(converter))
     }
 }
 
 impl From<gemini::GeminiSseConverter> for TranslateConverter {
     fn from(converter: gemini::GeminiSseConverter) -> Self {
-        Self::Gemini(converter)
+        Self::Gemini(Box::new(converter))
     }
 }
 
@@ -4743,11 +4807,11 @@ impl TranslateConverter {
         match self {
             Self::Responses(mut c) => {
                 c.endpoint = endpoint;
-                Self::Responses(c.with_safeguards_requested(safeguards))
+                Self::Responses(Box::new(c.with_safeguards_requested(safeguards)))
             }
             Self::Gemini(mut c) => {
                 c.endpoint = endpoint;
-                Self::Gemini(c.with_safeguards_requested(safeguards))
+                Self::Gemini(Box::new(c.with_safeguards_requested(safeguards)))
             }
             Self::GenAi(c) => Self::GenAi(c),
         }
@@ -4797,6 +4861,14 @@ impl sse::SseTransform for TranslateConverter {
             Self::Responses(c) => c.on_event(event),
             Self::Gemini(c) => c.on_event(event),
             Self::GenAi(c) => c.on_event(event),
+        }
+    }
+
+    fn on_unconfirmed(&mut self, event: &str, reason: sse::Unconfirmed) -> Vec<u8> {
+        match self {
+            Self::Responses(c) => c.on_unconfirmed(event, reason),
+            Self::Gemini(c) => c.on_unconfirmed(event, reason),
+            Self::GenAi(c) => c.on_unconfirmed(event, reason),
         }
     }
 
@@ -4853,7 +4925,7 @@ fn translate_converter(
     if served == BackendGroup::Gemini
         && matches!(ctx.native, Some(ingress::NativeInput::GenAi { .. }))
     {
-        return TranslateConverter::GenAi(Default::default());
+        return TranslateConverter::GenAi(Box::default());
     }
     // Parsed once for every per-request knob below.
     let body =
@@ -5073,52 +5145,16 @@ async fn relay_translate(
         // Account from the converter's measurements, never from the public
         // Messages counters, which may include schema-required placeholders.
         let converter = translate_converter(state, ctx, served);
-        let totals = state.totals.clone();
-        let logger = state.logger.clone();
-        let request_id = ctx.request_id;
-        let mut sections = std::mem::take(&mut ctx.sections);
-        let log_enabled = ctx.log_enabled;
-        let events = state.events.clone();
-        let activity_id = ctx.activity_id;
-        let method = ctx.method.to_string();
-        let path = ctx.path_query.clone();
-        let endpoint_origin = ctx.endpoint_origin;
-        let started = ctx.started;
-        let dispatched = ctx.dispatched.unwrap_or(started);
-        let FinishedMeta {
-            group,
-            model,
-            effort,
-            fast,
-        } = ctx.finished_meta(state);
-        let user_id = ctx.user_id.clone();
-        let codex_session_id = ctx.codex_session_id.clone();
-        let tenant = ctx.tenant.clone();
-        let context_model = ctx.context_model(model.as_deref());
-        let codex_context_window = ctx.picker_window(model.as_deref(), context_model.as_deref());
-        let kind = ctx.kind.clone();
-        let excerpt = ctx.excerpt.clone();
-        // Raw-io capture (Feature B) for the codex streaming path: the request
-        // body + a tee of the Anthropic-SSE bytes EMITTED to the client. The
-        // relay keeps TWO observe-only buffers, both filled after each chunk is
-        // forwarded (never blocks/mutates/slows the client stream): `captured`
-        // (8 KiB `BODY_LOG_LIMIT`, debug log excerpt) and `raw_captured`
-        // (`max_body_bytes`, the FULL raw-io payload — decoupled from the 8 KiB
-        // debug cap). Owned for the `'static` closure; `None` when disabled.
-        let raw_io_path = ctx.raw_io_path(state).map(std::path::Path::to_path_buf);
-        let raw_io_request = raw_io_path
-            .as_ref()
-            .map(|_| ctx.ingress_body.clone())
-            .unwrap_or_default();
-        let raw_io_req_headers = raw_io_path
-            .as_ref()
-            .map(|_| redacted_header_pairs(&ctx.headers));
+        let mut relay = ctx.take_relay_capture(state, &account);
+        let delivery =
+            (ctx.native.is_some() && state.events.is_some()).then(ReturnActivity::default);
+        relay.activity.delivery = delivery.clone();
         // 4-payload split (UI-8): the transform relay synthesizes its own SSE
         // response, so the CLIENT response headers are the synthesized ones
         // (mirroring what `out` sets below); the upstream's real headers
         // (request ids, ratelimits) ride in the record's `upstream` half.
         let compat_pairs = compatibility_header_pairs(ctx.compatibility.as_ref());
-        let raw_io_res_headers = raw_io_path.as_ref().map(|_| {
+        let raw_io_res_headers = relay.raw_io_path.as_ref().map(|_| {
             let mut pairs = vec![
                 ("content-type".to_string(), "text/event-stream".to_string()),
                 ("cache-control".to_string(), "no-cache".to_string()),
@@ -5133,16 +5169,17 @@ async fn relay_translate(
             pairs.extend(redacted_header_pairs(&quota_headers));
             pairs
         });
-        let raw_io_upstream_res_headers = raw_io_path
+        let raw_io_upstream_res_headers = relay
+            .raw_io_path
             .as_ref()
             .map(|_| redacted_header_pairs(response.headers()));
-        let raw_io_group = group.clone();
-        let raw_io_model = model.clone();
+        let raw_io_group = relay.activity.meta.group.clone();
+        let raw_io_model = relay.activity.meta.model.clone();
         let raw_io_max_body = state.config.raw_io.max_body_bytes;
         // With capture off, a 0 tee limit keeps the relay from copying (and
         // pinning up to 2×max_body_bytes of) stream bytes that `finish` would
         // only throw away (hotpath review).
-        let raw_io_tee_limit = if raw_io_path.is_some() {
+        let raw_io_tee_limit = if relay.raw_io_path.is_some() {
             raw_io_max_body
         } else {
             0
@@ -5170,7 +5207,7 @@ async fn relay_translate(
                     converter.error_message().is_some(),
                     timing.saw_error_event,
                 );
-                totals.record_usage(&account, &usage);
+                relay.totals.record_usage(&account, &usage);
                 // Raw-io capture: request + the FULL emitted-SSE tee (best-effort;
                 // on a client disconnect we still record whatever was delivered).
                 // `raw_captured` carries the bounded prefix + the total emitted
@@ -5188,26 +5225,29 @@ async fn relay_translate(
                     )
                 });
                 crate::proxy::raw_io::capture_streamed(
-                    raw_io_path.as_deref(),
-                    activity_id,
+                    relay.raw_io_path.as_deref(),
+                    relay.activity.activity_id,
                     raw_io_group,
                     raw_io_model,
                     Some(account.0.clone()),
                     Some(lease.lane().pool.0.clone()),
                     Some(StatusCode::OK.as_u16()),
-                    Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-                    &raw_io_request,
+                    Some(
+                        u64::try_from(relay.activity.started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    ),
+                    &relay.raw_io_request,
                     raw_captured.bytes(),
                     raw_captured.total(),
                     raw_io_max_body,
-                    raw_io_req_headers,
+                    relay.raw_io_req_headers,
                     raw_io_res_headers,
                     upstream_raw,
                 );
                 // Codex trace: terminal outcome of the streamed request. A
                 // client disconnect mid-stream, an upstream stream error, or a
                 // clean completion are distinct outcomes for diagnosis.
-                let duration_ms = started.elapsed().as_millis();
+                let duration_ms = relay.activity.started.elapsed().as_millis();
                 let upstream_events = converter.events_seen();
                 if client_gone {
                     trace.write_client_disconnect(upstream_events, duration_ms);
@@ -5220,54 +5260,36 @@ async fn relay_translate(
                 } else {
                     trace.write_completed(converter.raw_usage(), upstream_events, duration_ms);
                 }
-                if log_enabled {
-                    sections.push(format!(
+                if relay.log_enabled {
+                    relay.sections.push(format!(
                         "=== RESPONSE BODY (translate→anthropic, first {} bytes) ===\n{}",
                         captured.len(),
                         String::from_utf8_lossy(&captured)
                     ));
                     if let Some(error) = error {
-                        sections.push(format!("=== ERROR ===\nstream aborted: {error}"));
+                        relay
+                            .sections
+                            .push(format!("=== ERROR ===\nstream aborted: {error}"));
                     }
-                    if let Some(logger) = logger {
-                        logger.write(request_id, sections);
+                    if let Some(logger) = relay.logger {
+                        logger.write(relay.request_id, relay.sections);
                     }
                 }
-                if let Some(events) = events {
-                    let _ = events.try_send(ActivityEvent::RequestFinished {
-                        id: activity_id,
-                        context_model,
-                        codex_context_window,
-                        codex_session_id,
-                        endpoint: endpoint_origin,
-                        method,
-                        path,
-                        account: Some(account.0.clone()),
-                        pool: Some(lease.lane().pool.0.clone()),
-                        status: StatusCode::OK.as_u16(),
-                        duration: started.elapsed(),
-                        tokens: reported_tokens(&usage),
-                        group,
-                        model: usage.served_model.or(model),
-                        effort,
-                        fast: Some(usage.served_fast.unwrap_or(fast)),
-                        ttfb_ms: timing.first_byte.map(|at| ms_since(dispatched, at)),
-                        ttft_ms: timing.first_content.map(|at| ms_since(dispatched, at)),
-                        gen_ms: timing.gen_ms(),
-                        aborted: upstream_error,
-                        user_id,
-                        kind,
-                        excerpt,
-                        tenant,
-                        sub_usage: usage.sub_usage,
-                        price_class: crate::pricing::PriceClass::STANDARD,
-                    });
-                }
+                relay.activity.finish(
+                    StatusCode::OK,
+                    usage,
+                    crate::pricing::PriceClass::STANDARD,
+                    timing,
+                    upstream_error,
+                );
                 // Lease pinned for the stream's whole lifetime, as always.
                 drop(lease);
             },
         );
         let mut out = Response::new(body);
+        if let Some(delivery) = delivery {
+            out.extensions_mut().insert(delivery);
+        }
         out.headers_mut().extend(quota_headers);
         *out.status_mut() = StatusCode::OK;
         out.headers_mut().insert(
@@ -5299,6 +5321,7 @@ async fn relay_translate(
     let mut timing = sse::StreamTiming::default();
     let mut stream = Box::pin(response.bytes_stream());
     let mut classifier_bytes = 0usize;
+    let mut transport_error = None;
     while let Some(item) = stream.next().await {
         match item {
             Ok(chunk) => {
@@ -5317,34 +5340,44 @@ async fn relay_translate(
                 if let Some(tee) = upstream_tee.as_mut() {
                     tee.push(&chunk);
                 }
-                for event in events.push(&chunk) {
-                    let out = converter.on_event(&event);
-                    timing.on_payload(&out);
+                for frame in events.frames(&chunk, false) {
+                    timing.on_payload(&frame.transform(&mut converter, false));
                 }
             }
             Err(err) => {
-                // Nothing was sent to the client yet — transient.
-                ctx.log(format!("=== ERROR ===\ncodex stream read failed: {err}"));
-                ctx.flush_log(state);
-                trace.write_error(
-                    &format!("codex upstream stream failed: {err}"),
-                    converter.events_seen(),
-                    ctx.started.elapsed().as_millis(),
-                );
-                ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                drop(lease);
-                return transient_response(&format!("codex upstream stream failed: {err}"));
+                transport_error = Some(err);
+                break;
             }
         }
     }
     timing.on_stream_end();
-    if let Some(rest) = events.take_remainder() {
-        let out = converter.on_event(&rest);
-        timing.on_payload(&out);
+    for frame in events.frames(&[], true) {
+        timing.on_payload(&frame.transform(&mut converter, transport_error.is_some()));
     }
-    let _ = converter.on_end();
+    timing.on_payload(&converter.on_end());
     let usage = converter.usage();
     state.totals.record_usage(&account, &usage);
+    if let Some(err) = transport_error {
+        // No body has gone to the client, but the provider may already have
+        // reported billable usage. Keep the transient HTTP failure either way.
+        let message = format!("codex upstream stream failed: {err}");
+        ctx.log(format!("=== ERROR ===\n{message}"));
+        ctx.flush_log(state);
+        trace.write_error(
+            &message,
+            converter.events_seen(),
+            ctx.started.elapsed().as_millis(),
+        );
+        let class = served_class(usage.unbilled_refusal, usage.us_inference);
+        ctx.activity(state, Some(&account)).finish(
+            StatusCode::BAD_GATEWAY,
+            usage,
+            class,
+            timing,
+            true,
+        );
+        return transient_response(&message);
+    }
     // Capture converter-level trace detail BEFORE into_message_json consumes it.
     let trace_raw_usage = converter.raw_usage().cloned();
     let trace_events_seen = converter.events_seen();
@@ -5355,7 +5388,7 @@ async fn relay_translate(
             if let Some(route) = &ctx.auto_classifier {
                 if let Err(detail) = route.finish(&mut message) {
                     trace.write_error(detail, trace_events_seen, trace_duration_ms);
-                    ctx.emit_finished_usage(state, Some(&account), StatusCode::BAD_GATEWAY, usage);
+                    ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, Some(usage));
                     return error_response(StatusCode::BAD_GATEWAY, "api_error", detail);
                 }
             }
@@ -5408,17 +5441,6 @@ async fn relay_translate(
                 Some(&client_headers),
                 upstream_raw,
             );
-            ctx.emit_finished_timed(
-                state,
-                Some(&account),
-                StatusCode::OK,
-                reported_tokens(&usage),
-                usage.sub_usage,
-                usage.served_model,
-                served_class(usage.unbilled_refusal, usage.us_inference),
-                usage.served_fast,
-                timing,
-            );
             let mut out = Response::new(axum::body::Body::from(message_bytes));
             *out.headers_mut() = client_headers;
             out
@@ -5431,20 +5453,13 @@ async fn relay_translate(
             // A failed or cut-short turn still bills the usage it reported.
             // on_end can also detect a failure after the final upstream chunk.
             timing.saw_error_event = true;
-            ctx.emit_finished_timed(
-                state,
-                Some(&account),
-                StatusCode::BAD_GATEWAY,
-                reported_tokens(&usage),
-                usage.sub_usage,
-                usage.served_model,
-                served_class(usage.unbilled_refusal, usage.us_inference),
-                usage.served_fast,
-                timing,
-            );
             error_response(StatusCode::BAD_GATEWAY, "api_error", &message)
         }
     };
+    let class = served_class(usage.unbilled_refusal, usage.us_inference);
+    let aborted = timing.saw_error_event;
+    ctx.activity(state, Some(&account))
+        .finish(result.status(), usage, class, timing, aborted);
     ctx.flush_log(state);
     drop(lease);
     result
@@ -6034,6 +6049,85 @@ mod tests {
             auto_classifier: None,
             gemini_converter: None,
         }
+    }
+
+    #[test]
+    fn relay_capture_keeps_original_input_and_served_attribution_separate() {
+        let mut state = test_state("http://127.0.0.1:9", vec![]);
+        state.raw_io_path = Some("unused.jsonl".into());
+        let mut ctx = ctx_for_group("or-free", BackendGroup::Claude);
+        ctx.served_by = Some(BackendGroup::OpenRouter);
+        ctx.tenant = Some("client-a".into());
+        ctx.user_id = Some("user-b".into());
+        ctx.request_id = 11;
+        ctx.activity_id = 42;
+        ctx.dispatched = None;
+        ctx.log_enabled = true;
+        ctx.log("request".into());
+        ctx.ingress_body = Bytes::from_static(br#"{"model":"or-free","stream":true}"#);
+        ctx.headers
+            .insert("x-api-key", HeaderValue::from_static("test-only"));
+
+        let relay = ctx.take_relay_capture(&state, &AccountId("test".into()));
+        assert!(ctx.sections.is_empty());
+        assert!(relay.log_enabled);
+        assert_eq!(relay.sections, ["request"]);
+        assert_eq!((relay.request_id, relay.activity.activity_id), (11, 42));
+        assert_eq!(relay.activity.dispatched, ctx.started);
+        assert_eq!(relay.activity.tenant, ctx.tenant);
+        assert_eq!(relay.activity.user_id, ctx.user_id);
+        assert_eq!(relay.activity.meta.group.as_deref(), Some("openrouter"));
+        assert_eq!(
+            relay.activity.meta.model.as_deref(),
+            Some("openrouter/free")
+        );
+        assert_eq!(relay.activity.context_model.as_deref(), Some("or-free"));
+        assert_eq!(relay.raw_io_path, state.raw_io_path);
+        assert_eq!(relay.raw_io_request, ctx.ingress_body);
+        assert_eq!(
+            relay.raw_io_req_headers,
+            Some(vec![("x-api-key".into(), "•••redacted".into())])
+        );
+    }
+
+    #[test]
+    fn relay_capture_skips_raw_input_when_disabled_or_owned_by_native_ingress() {
+        let mut state = test_state("http://127.0.0.1:9", vec![]);
+        state.raw_io_path = Some("unused.jsonl".into());
+        let mut ctx = ctx_for_group("or-free", BackendGroup::OpenRouter);
+        ctx.served_by = Some(BackendGroup::OpenRouter);
+        ctx.ingress_body = ctx.body.clone();
+        ctx.headers.insert(
+            crate::catalog::CODEX_WINDOWS_HEADER,
+            HeaderValue::from_static("or-free=100000"),
+        );
+        let no_raw_input = |relay: &RelayCapture| {
+            assert!(relay.raw_io_path.is_none());
+            assert!(relay.raw_io_request.is_empty());
+            assert!(relay.raw_io_req_headers.is_none());
+        };
+        state
+            .settings_live
+            .raw_io_enabled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        no_raw_input(&ctx.take_relay_capture(&state, &AccountId("test".into())));
+
+        state
+            .settings_live
+            .raw_io_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        ctx.native = Some(ingress::NativeInput::Responses(serde_json::json!({})));
+        ctx.endpoint_origin = crate::tui::Endpoint::OpenAi;
+        ctx.path_query = "/v1/responses".into();
+        ctx.codex_session_id = Some("picker-thread".into());
+        ctx.dispatched = Some(ctx.started + Duration::from_millis(10));
+        let relay = ctx.take_relay_capture(&state, &AccountId("test".into()));
+        no_raw_input(&relay);
+        assert_eq!(relay.activity.endpoint_origin, crate::tui::Endpoint::OpenAi);
+        assert_eq!(relay.activity.path, ctx.path_query);
+        assert_eq!(relay.activity.codex_session_id, ctx.codex_session_id);
+        assert_eq!(relay.activity.codex_context_window, Some(100_000));
+        assert_eq!(Some(relay.activity.dispatched), ctx.dispatched);
     }
 
     #[test]
