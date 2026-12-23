@@ -106,7 +106,7 @@ async function fixture(t, { local = false, explicit = true, remoteLogin = false,
       id: 10, ts_ms: Date.now(), request_body: JSON.stringify({ messages: [{ role: 'user', content: canary }] }),
       response_body: JSON.stringify({ content: [{ type: 'text', text: canary }] }),
     });
-    if (url.pathname === '/llmux/models') return json(200, { models: [] });
+    if (url.pathname === '/llmux/models') return json(200, { models: state.models || [] });
     if (url.pathname === '/llmux/dashboard') return json(state.down ? 503 : 200, state.dashboard);
     if (url.pathname === '/llmux/keys/usage') {
       const from_ms = await state.onUsage?.();
@@ -281,7 +281,9 @@ test('team summaries stay anonymous across both cache orders and never trigger r
 test('flags and the cost in them reach administrators only', async t => {
   const f = await fixture(t);
   const [row] = f.dashboard.activity.completed;
-  for (let id = 20; id < 23; id++) f.dashboard.activity.completed.push({ ...row, id, cost_usd: 12, tokens: { input: 165000, output: 10 } });
+  // Context use is only known for a finished answer from a model with a known window.
+  f.models = [{ id: 'known-model', max_context: 200000 }];
+  for (let id = 20; id < 23; id++) f.dashboard.activity.completed.push({ ...row, id, model: 'known-model', status: id < 22 ? 400 : 200, cost_usd: 12, tokens: { input: 165000, output: 10 } });
   await f.start(); // a fresh index reads the new rows on its first poll
   const read = async name => (await f.get(name, '/api/sessions')).json();
   const hot = (await read('owner')).sessions.find(c => c.sid === sid);
