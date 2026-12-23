@@ -736,9 +736,10 @@ pub(crate) struct Chrome {
     /// Enter answers it, ↑↓ move it. The account gates (remove / reset) keep
     /// their mark on Cancel, so Enter there never spends or deletes anything.
     pub confirm_choice: usize,
-    /// The redemption this client still holds, if any — the reset gate names
-    /// it (and its request id) for as long as the gate is open.
-    pub reset_held: Option<PendingRedemption>,
+    /// The redemptions this client still holds, one per account at most. The
+    /// reset gate names its account's (and the request id) for as long as the
+    /// gate is open.
+    pub reset_held: Vec<PendingRedemption>,
     /// Restart-only values saved THIS session (action → new value): the row
     /// keeps showing the effective boot value, and this map drives an
     /// explicit "saved: X (restart)" note — pending must never masquerade
@@ -1036,6 +1037,10 @@ pub(crate) enum ControlOp {
         account: String,
         request_id: String,
         credit_id: Option<String>,
+        /// This action minted `request_id`. Only then does a refusal that
+        /// spent nothing settle it: a refused RETRY says nothing about the
+        /// earlier attempt, which may have spent the credit.
+        fresh: bool,
     },
     /// Manual switch, which refreshes the target's usage first (including an
     /// already-active target) and may come back with a refresh warning.
@@ -1061,7 +1066,8 @@ struct ControlResult {
     /// A redemption to hold (uncertain outcome / a conflicting pending id the
     /// daemon reported), replacing whatever the client held.
     hold: Option<PendingRedemption>,
-    /// A terminal redemption outcome: stop holding the key.
+    /// A settled redemption (a terminal outcome, or a refusal of a request
+    /// this action created that spent nothing): stop holding the key.
     resolved: Option<String>,
 }
 
@@ -1440,12 +1446,21 @@ struct App {
     /// makes a second Enter/`f`/`y` a no-op instead of a second refresh — or,
     /// far worse, a second redemption.
     control_inflight: bool,
-    /// Sender the background control task delivers its outcome on.
-    control_tx: Option<mpsc::Sender<ControlResult>>,
+    /// True while a refresh of EVERY account runs. It has a slot of its own:
+    /// it starts by itself on entering Accounts and can take minutes, and the
+    /// operator must be able to switch or redeem meanwhile. The daemon's
+    /// per-account lock keeps the two apart.
+    refresh_all_inflight: bool,
+    /// Sender the background control task delivers its outcome on, with
+    /// whether the operation was a refresh of every account.
+    control_tx: Option<mpsc::Sender<(bool, ControlResult)>>,
     /// A redemption this client is still holding (see [`PendingRedemption`]).
-    /// Closing the confirm dialog does NOT clear it; only a terminal outcome
-    /// does.
+    /// Closing the confirm dialog does NOT clear it; only settling it does (see
+    /// [`ControlResult::resolved`]).
     pending_redemption: Option<PendingRedemption>,
+    /// Unresolved redemptions of OTHER accounts, displaced from
+    /// `pending_redemption` by a newer one and restored once that settles.
+    older_redemptions: Vec<PendingRedemption>,
     /// Keys panel: the durable-usage query and its answer (keys-history K).
     keys: KeysPanel,
     /// A keys-usage query queued by a key press, dispatched by the event loop
@@ -1540,8 +1555,10 @@ impl App {
             compact_accounts: false,
             pending_control: None,
             control_inflight: false,
+            refresh_all_inflight: false,
             control_tx: None,
             pending_redemption: None,
+            older_redemptions: Vec::new(),
             keys: KeysPanel::default(),
             pending_keys: None,
             keys_tx: None,
@@ -1751,7 +1768,7 @@ impl App {
             config_cursor: self.config_cursor,
             config_input: self.config_input.clone(),
             confirm_choice: self.confirm_choice,
-            reset_held: self.pending_redemption.clone(),
+            reset_held: self.held_redemptions().cloned().collect(),
             config_saved: self.config_saved.clone(),
             // Only while a field is open; a masked clone hides its text
             // the same way the original does.
@@ -1891,7 +1908,11 @@ impl App {
     /// still installed a hold would invent an unresolved redemption that was
     /// never sent.
     fn queue_control(&mut self, op: ControlOp, pending_status: String) -> bool {
-        if self.control_inflight || self.pending_control.is_some() {
+        let refresh_all = op == ControlOp::Refresh { account: None };
+        if self.control_inflight
+            || self.pending_control.is_some()
+            || (refresh_all && self.refresh_all_inflight)
+        {
             self.set_status(StatusMsg::warn(
                 "a usage-control operation is already running — wait for it to finish",
             ));
@@ -1916,13 +1937,18 @@ impl App {
             // the QUEUED operation, not on its delivery.
             return;
         };
-        self.control_inflight = true;
+        let refresh_all = op == ControlOp::Refresh { account: None };
+        if refresh_all {
+            self.refresh_all_inflight = true;
+        } else {
+            self.control_inflight = true;
+        }
         match &self.backend {
             Backend::Local(state) => {
                 let state = (**state).clone();
                 tokio::spawn(async move {
                     let result = run_control_local(&state, op).await;
-                    let _ = tx.send(result).await;
+                    let _ = tx.send((refresh_all, result)).await;
                 });
             }
             Backend::Remote(remote) => {
@@ -1932,16 +1958,30 @@ impl App {
                 tokio::spawn(async move {
                     let result =
                         run_control_remote(&client, &base_url, api_key.as_deref(), op).await;
-                    let _ = tx.send(result).await;
+                    let _ = tx.send((refresh_all, result)).await;
                 });
             }
+        }
+    }
+
+    /// A background control operation delivered: free ITS slot, then apply the
+    /// outcome. A finished refresh must not free the slot of a redemption that
+    /// is still under way.
+    fn control_finished(&mut self, refresh_all: bool, result: ControlResult) {
+        let other = self.control_inflight;
+        self.apply_control_result(result);
+        if refresh_all {
+            self.refresh_all_inflight = false;
+            self.control_inflight = other;
         }
     }
 
     /// Apply a delivered control outcome: free the single-flight slot, show
     /// the message, and update the held redemption. `hold` replaces the held
     /// key (uncertain outcome, or a pending id the daemon reported); `resolved`
-    /// clears it — and ONLY a terminal outcome resolves.
+    /// clears it, and brings back the hold another account had before. Only a
+    /// terminal outcome, or a clean refusal of a request this action created,
+    /// resolves.
     fn apply_control_result(&mut self, result: ControlResult) {
         self.control_inflight = false;
         if let Some(hold) = result.hold {
@@ -1953,7 +1993,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|p| p.account == account)
             {
-                self.pending_redemption = None;
+                self.pending_redemption = self.older_redemptions.pop();
             }
         }
         self.set_status(result.message);
@@ -4487,6 +4527,13 @@ impl App {
                 .iter()
                 .position(|&i| view.snapshot.accounts[i].id.0 == p.account)
         });
+        // Holding none itself (it was restarted), it resumes the one the
+        // daemon reports.
+        let held = held.or_else(|| {
+            order
+                .iter()
+                .position(|&i| held_redemption([], view, &view.snapshot.accounts[i].id.0).is_some())
+        });
         let Some(pos) = held.or_else(|| {
             order
                 .iter()
@@ -4503,8 +4550,8 @@ impl App {
     }
 
     /// Status line for the open confirm gate: names the account under the
-    /// cursor and its inventory, or the pending redemption this client is
-    /// still holding for it (which `y` retries with the SAME id).
+    /// cursor and its inventory, or the pending redemption this client or the
+    /// daemon still holds for it (which `y` retries with the SAME id).
     fn set_reset_confirm_status(&mut self, idx: usize, view: &DashboardView) {
         let now = SystemTime::now();
         let order = view.display_order(self.account_sort, now);
@@ -4512,12 +4559,8 @@ impl App {
             return;
         };
         let account = target.id.0.clone();
-        if let Some(pending) = self
-            .pending_redemption
-            .as_ref()
-            .filter(|p| p.account == account)
-        {
-            let request_id = pending.request_id.clone();
+        if let Some(pending) = held_redemption(self.held_redemptions(), view, &account) {
+            let request_id = pending.request_id;
             self.set_status(StatusMsg::warn(format!(
                 "{account} has an UNRESOLVED redemption (request id {request_id}) — y retries \
                  THAT id, Esc closes this dialog (it does not abandon the redemption)"
@@ -4568,7 +4611,13 @@ impl App {
             // Any other key (Esc/n/2/Enter/q/…) closes the dialog only.
             _ => {
                 self.mode = Mode::Normal;
-                self.set_status(StatusMsg::warn(match self.pending_redemption.as_ref() {
+                let order = view.display_order(self.account_sort, SystemTime::now());
+                let pending = order
+                    .get(idx)
+                    .and_then(|&i| view.snapshot.accounts.get(i))
+                    .and_then(|a| held_redemption(self.held_redemptions(), view, &a.id.0))
+                    .or_else(|| self.pending_redemption.clone());
+                self.set_status(StatusMsg::warn(match pending {
                     Some(pending) => format!(
                         "closed — {} still has an unresolved redemption (request id {})",
                         pending.account, pending.request_id
@@ -4577,6 +4626,13 @@ impl App {
                 }));
             }
         }
+    }
+
+    /// Every redemption this client holds, the latest first.
+    fn held_redemptions(&self) -> impl Iterator<Item = &PendingRedemption> {
+        self.pending_redemption
+            .iter()
+            .chain(self.older_redemptions.iter().rev())
     }
 
     /// Queue the redemption for the row under the cursor. The account must be
@@ -4600,22 +4656,8 @@ impl App {
         // Reuse an unresolved key for this account: the first attempt may
         // already have spent the credit, so only THAT id may be retried. The
         // daemon's own pending receipt is the second line of defense.
-        let held = self
-            .pending_redemption
-            .as_ref()
-            .filter(|p| p.account == account)
-            .cloned()
-            .or_else(|| {
-                view.usage_control(&account)
-                    .and_then(|c| c.pending_request_id.as_ref())
-                    .map(|request_id| PendingRedemption {
-                        account: account.clone(),
-                        request_id: request_id.clone(),
-                        credit_id: view
-                            .usage_control(&account)
-                            .and_then(|c| c.pending_credit_id.clone()),
-                    })
-            });
+        let held = held_redemption(self.held_redemptions(), view, &account);
+        let fresh = held.is_none();
         let (request_id, credit_id, pending_text) = match held {
             Some(pending) => (
                 pending.request_id.clone(),
@@ -4641,10 +4683,19 @@ impl App {
                 account: account.clone(),
                 request_id: request_id.clone(),
                 credit_id: credit_id.clone(),
+                fresh,
             },
             pending_text,
         );
         if accepted {
+            // Another account's unresolved hold steps back, it is not dropped:
+            // its key is still the only one that may be retried there.
+            self.older_redemptions.retain(|p| p.account != account);
+            self.older_redemptions.extend(
+                self.pending_redemption
+                    .take()
+                    .filter(|p| p.account != account),
+            );
             self.pending_redemption = Some(PendingRedemption {
                 account,
                 request_id,
@@ -6178,6 +6229,28 @@ fn switch_message(response: &crate::proxy::usage_controls::SwitchResponse) -> St
     }
 }
 
+/// The redemption that binds `account`: the one this client holds, else the one
+/// the daemon reports as pending (after a restart of this client only the
+/// daemon knows it). The gate's card, its status line and `y` all read it from
+/// here, so what the operator confirms is what gets sent.
+pub(crate) fn held_redemption<'a>(
+    held: impl IntoIterator<Item = &'a PendingRedemption>,
+    view: &DashboardView,
+    account: &str,
+) -> Option<PendingRedemption> {
+    held.into_iter()
+        .find(|p| p.account == account)
+        .cloned()
+        .or_else(|| {
+            let control = view.usage_control(account)?;
+            Some(PendingRedemption {
+                account: account.to_string(),
+                request_id: control.pending_request_id.clone()?,
+                credit_id: control.pending_credit_id.clone(),
+            })
+        })
+}
+
 /// The redemption confirm prompt: names the ACCOUNT and the ONE reset, with
 /// the inventory (unknown stays unknown).
 pub(crate) fn reset_confirm_status(
@@ -6328,7 +6401,7 @@ fn control_error_result(
 
 /// Execute one control operation against the IN-PROCESS daemon (local mode).
 async fn run_control_local(state: &crate::proxy::server::AppState, op: ControlOp) -> ControlResult {
-    use crate::proxy::usage_controls::ConsumeRequest;
+    use crate::proxy::usage_controls::{refused_before_spending, ConsumeRequest};
     match op {
         ControlOp::Refresh { account } => match state.refresh_usage(account.as_deref()).await {
             Ok(response) => ControlResult {
@@ -6346,6 +6419,7 @@ async fn run_control_local(state: &crate::proxy::server::AppState, op: ControlOp
             account,
             request_id,
             credit_id,
+            fresh,
         } => {
             let request = ConsumeRequest {
                 account: account.clone(),
@@ -6355,7 +6429,18 @@ async fn run_control_local(state: &crate::proxy::server::AppState, op: ControlOp
             };
             match state.consume_reset(&request).await {
                 Ok(response) => consume_result(&account, response),
-                Err(err) => control_error_result(&account, &err),
+                Err(err) => {
+                    let mut result = control_error_result(&account, &err);
+                    if refused_before_spending(err.status(), err.code()) {
+                        result.resolved = fresh.then_some(account);
+                    } else if result.hold.is_none() {
+                        result.message.text.push_str(&format!(
+                            ". Press R again to retry the SAME id ({})",
+                            request.redeem_request_id
+                        ));
+                    }
+                    result
+                }
             }
         }
         ControlOp::Switch { account } => match state.manual_switch(&account).await {
@@ -6381,8 +6466,17 @@ async fn run_control_remote(
     api_key: Option<&str>,
     op: ControlOp,
 ) -> ControlResult {
+    // The client's own total timeout is sized for the 1 s document poll; these
+    // calls wait on several upstream reads, so each carries its own.
+    let timeout = crate::proxy::usage_controls::client_timeout(matches!(
+        op,
+        ControlOp::Refresh { account: None }
+    ));
     let post = |path: &str, body: serde_json::Value| {
-        let mut request = client.post(format!("{base_url}{path}")).json(&body);
+        let mut request = client
+            .post(format!("{base_url}{path}"))
+            .timeout(timeout)
+            .json(&body);
         if let Some(key) = api_key {
             request = request.header("x-api-key", key);
         }
@@ -6434,6 +6528,7 @@ async fn run_control_remote(
             account,
             request_id,
             credit_id,
+            fresh,
         } => {
             let mut body = serde_json::json!({
                 "account": account,
@@ -6468,7 +6563,7 @@ async fn run_control_remote(
                             },
                         };
                     }
-                    remote_consume_error(&account, &text, request_id, credit_id, status)
+                    remote_consume_error(&account, &text, request_id, credit_id, status, fresh)
                 }
                 // A transport failure is uncertain by definition.
                 Err(err) => ControlResult {
@@ -6524,13 +6619,14 @@ async fn run_control_remote(
 }
 
 /// Classify a FAILED consume response by the daemon's stable error code (the
-/// same codes the CLI branches on).
+/// same codes the CLI branches on). `fresh` = this action minted `request_id`.
 fn remote_consume_error(
     account: &str,
     body: &str,
     request_id: String,
     credit_id: Option<String>,
     status: reqwest::StatusCode,
+    fresh: bool,
 ) -> ControlResult {
     let value: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
     let code = value["error"]["type"].as_str().unwrap_or("");
@@ -6560,7 +6656,15 @@ fn remote_consume_error(
                 resolved: None,
             }
         }
-        "uncertain" => {
+        _ if crate::proxy::usage_controls::refused_before_spending(status, code) => ControlResult {
+            message: StatusMsg::fail(format!("{account}: redemption refused: {message}")),
+            hold: None,
+            resolved: fresh.then(|| account.to_string()),
+        },
+        // `uncertain`, and every answer that is not the daemon's own refusal
+        // (a proxy's error page, an unlisted code): the redemption may have
+        // happened, so the key stays.
+        _ => {
             let id = value["request_id"]
                 .as_str()
                 .unwrap_or(&request_id)
@@ -6578,11 +6682,6 @@ fn remote_consume_error(
                 resolved: None,
             }
         }
-        _ => ControlResult {
-            message: StatusMsg::fail(format!("{account}: redemption refused — {message}")),
-            hold: None,
-            resolved: None,
-        },
     }
 }
 
@@ -6815,7 +6914,7 @@ async fn event_loop(
     // upstream round-trip, so they run in a background task and deliver here.
     // Running them inline would freeze input for the length of the call — and
     // a frozen TUI is exactly how an operator ends up pressing Enter twice.
-    let (control_tx, mut control_rx) = mpsc::channel::<ControlResult>(4);
+    let (control_tx, mut control_rx) = mpsc::channel::<(bool, ControlResult)>(4);
     app.control_tx = Some(control_tx);
     // Keys panel (keys-history K): the windowed/filtered usage query answers
     // here — SQLite locally, HTTP when attached — so neither ever blocks this
@@ -6906,8 +7005,8 @@ async fn event_loop(
             // A usage-control operation finished (.prd/16): free the
             // single-flight slot, show the outcome, and update the held
             // redemption key (only a TERMINAL outcome releases it).
-            Some(result) = control_rx.recv() => {
-                app.apply_control_result(result);
+            Some((refresh_all, result)) = control_rx.recv() => {
+                app.control_finished(refresh_all, result);
                 true
             }
             // A keys-usage query answered (keys-history K): apply it unless a
@@ -12052,6 +12151,41 @@ mod tests {
         );
     }
 
+    /// A refresh of every account can take minutes and starts by itself on
+    /// entering Accounts, so it must not stand in the way of a switch or a
+    /// redemption. A second refresh of every account still waits, and the
+    /// refresh's end does not free the slot of what was started meanwhile.
+    #[test]
+    fn a_running_refresh_of_every_account_does_not_block_a_switch() {
+        let mut app = remote_app();
+        app.refresh_all_inflight = true;
+        assert!(!app.queue_control(ControlOp::Refresh { account: None }, "refresh".into()));
+        assert!(app.queue_control(
+            ControlOp::Switch {
+                account: "claude:a@x.com".into()
+            },
+            "switch".into()
+        ));
+        app.take_pending_control().expect("queued");
+        app.control_inflight = true;
+        app.control_finished(
+            true,
+            ControlResult {
+                message: StatusMsg::ok("refreshed".to_string()),
+                hold: None,
+                resolved: None,
+            },
+        );
+        assert!(!app.refresh_all_inflight);
+        assert!(app.control_inflight, "the switch is still running");
+        assert!(!app.queue_control(
+            ControlOp::Switch {
+                account: "claude:b@x.com".into()
+            },
+            "switch".into()
+        ));
+    }
+
     /// `f` in the switcher refreshes the HIGHLIGHTED account (display order),
     /// not the whole roster.
     #[test]
@@ -13183,6 +13317,385 @@ mod tests {
         let busy = control_error_result("codex:c@x.com", &E::Busy("codex:c@x.com".into()));
         assert!(busy.hold.is_none());
         assert!(busy.resolved.is_none());
+    }
+
+    // --- reset credits: what the operator is told (.prd/16, .prd/20) --------
+
+    /// A stand-in for the attached daemon: every request gets `status` and
+    /// `body` after `delay`.
+    async fn fake_daemon(delay: Duration, status: u16, body: String) -> String {
+        let app = axum::Router::new().fallback(move || {
+            let body = body.clone();
+            async move {
+                tokio::time::sleep(delay).await;
+                (http::StatusCode::from_u16(status).expect("status"), body)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        base
+    }
+
+    /// The daemon's typed error body.
+    fn typed(code: &str) -> String {
+        serde_json::json!({"type": "error", "error": {"type": code, "message": "said no"}})
+            .to_string()
+    }
+
+    fn display_pos(view: &DashboardView, account: &str) -> usize {
+        view.display_order(Default::default(), SystemTime::now())
+            .iter()
+            .position(|&i| view.snapshot.accounts[i].id.0 == account)
+            .expect("row")
+    }
+
+    /// `y` on the codex row, answered by the daemon at `base`. Returns the
+    /// request id that was sent.
+    async fn redeem_attached(app: &mut App, view: &DashboardView, base: &str) -> String {
+        app.submit_reset(display_pos(view, "codex:c@x.com"), view);
+        let op = app.take_pending_control().expect("queued redemption");
+        let ControlOp::Reset { request_id, .. } = op.clone() else {
+            panic!("expected a redemption, got {op:?}");
+        };
+        let result = run_control_remote(&reqwest::Client::new(), base, None, op).await;
+        app.apply_control_result(result);
+        request_id
+    }
+
+    fn held(account: &str, request_id: &str) -> PendingRedemption {
+        PendingRedemption {
+            account: account.into(),
+            request_id: request_id.into(),
+            credit_id: None,
+        }
+    }
+
+    /// The web client's rule (`webui/test/subscriptions.test.mjs`, "a
+    /// pre-spend refusal releases only a newly created request"): a typed
+    /// refusal that spent nothing releases the request THIS action created,
+    /// so the card does not call it unresolved. A refused retry cannot settle
+    /// an earlier, possibly spent request, and another account's older hold
+    /// survives too.
+    #[tokio::test]
+    async fn reset_safety_refusal_releases_only_the_request_it_created() {
+        let view = control_view();
+        for (status, code) in [
+            (409, "no_credit_available"),
+            (409, "busy"),
+            (409, "account_changed"),
+            (400, "invalid_request"),
+            (404, "unknown_account"),
+            (422, "unsupported"),
+            (500, "persistence_error"),
+        ] {
+            let base = fake_daemon(Duration::ZERO, status, typed(code)).await;
+            let mut app = remote_app();
+            redeem_attached(&mut app, &view, &base).await;
+            assert_eq!(app.pending_redemption, None, "{code}: nothing was spent");
+            app.mode = Mode::ConfirmReset {
+                idx: display_pos(&view, "codex:c@x.com"),
+            };
+            let frame = render_app(&app, &view, 80, 24);
+            assert!(!frame.contains("UNRESOLVED"), "{code}: {frame}");
+
+            for older in [
+                held("codex:c@x.com", "01OLD"),
+                held("claude:a@x.com", "01A"),
+            ] {
+                app.pending_redemption = Some(older.clone());
+                redeem_attached(&mut app, &view, &base).await;
+                assert_eq!(app.pending_redemption, Some(older), "{code}");
+            }
+        }
+    }
+
+    /// Everything that is not the daemon's typed pre-spend refusal leaves the
+    /// outcome unknown: a proxy's 502 page, a daemon code on another status,
+    /// an unlisted code. The id is kept and named, and a later refusal of its
+    /// retry does not release it.
+    #[tokio::test]
+    async fn reset_safety_unproven_refusal_keeps_the_request_id() {
+        let view = control_view();
+        let busy = fake_daemon(Duration::ZERO, 409, typed("busy")).await;
+        for (status, body) in [
+            (502, "<html>502 Bad Gateway</html>".to_string()),
+            (409, "{}".to_string()),
+            (502, typed("no_credit_available")),
+            (502, typed("upstream_error")),
+            (500, typed("unknown")),
+        ] {
+            let base = fake_daemon(Duration::ZERO, status, body.clone()).await;
+            let mut app = remote_app();
+            let sent = redeem_attached(&mut app, &view, &base).await;
+            let status_line = app.status_line().expect("outcome").to_string();
+            assert!(!status_line.contains("refused"), "{body}: {status_line}");
+            assert!(status_line.contains("UNCERTAIN"), "{body}: {status_line}");
+            assert!(status_line.contains(&sent), "{body}: {status_line}");
+            assert_eq!(
+                app.pending_redemption,
+                Some(held("codex:c@x.com", &sent)),
+                "{body}"
+            );
+            let retried = redeem_attached(&mut app, &view, &busy).await;
+            assert_eq!(retried, sent, "{body}: the retry keeps the id");
+            assert_eq!(
+                app.pending_redemption,
+                Some(held("codex:c@x.com", &sent)),
+                "{body}: a refused retry settles nothing"
+            );
+        }
+    }
+
+    /// Two accounts can each hold an unresolved redemption. Starting the
+    /// second must not drop the first: its card and its `y` would then offer
+    /// a NEW redemption and spend a second reset.
+    #[tokio::test]
+    async fn reset_safety_two_accounts_each_keep_their_unresolved_request() {
+        let view = control_view();
+        let base = fake_daemon(Duration::ZERO, 502, "<html>".into()).await;
+        let mut app = remote_app();
+        app.pending_redemption = Some(held("claude:a@x.com", "01A"));
+        let sent = redeem_attached(&mut app, &view, &base).await;
+        let claude = display_pos(&view, "claude:a@x.com");
+        for (account, id) in [("claude:a@x.com", "01A"), ("codex:c@x.com", sent.as_str())] {
+            app.mode = Mode::ConfirmReset {
+                idx: display_pos(&view, account),
+            };
+            let frame = render_app(&app, &view, 80, 24);
+            assert!(frame.contains(id), "{account}: {frame}");
+        }
+        app.on_key_confirm_reset(KeyCode::Char('y'), claude, Some(&view));
+        match app.take_pending_control() {
+            Some(ControlOp::Reset { request_id, .. }) => assert_eq!(request_id, "01A"),
+            other => panic!("expected the held redemption, got {other:?}"),
+        }
+    }
+
+    /// The in-process daemon follows the same rule as an attached one.
+    #[tokio::test]
+    async fn reset_safety_local_refusal_releases_the_request_it_created() {
+        let view = control_view();
+        let accounts = vec![crate::config::AccountConfig {
+            name: "codex:c@x.com".into(),
+            credential: crate::config::AccountCredential::Codex {
+                account_id: "acct-c".into(),
+                access_token: "at-c".into(),
+                refresh_token: "rt-c".into(),
+                expires_at_ms: 0,
+                last_refresh_ms: None,
+            },
+        }];
+        let mut config = crate::config::Config {
+            accounts,
+            ..Default::default()
+        };
+        // Nothing listens here: the inventory read fails before any spend.
+        config.codex.upstream = "http://127.0.0.1:1/backend-api/codex".into();
+        let pool = crate::scheduler::AccountPool::new(&config.accounts);
+        let mut state =
+            crate::proxy::server::AppState::new(config, pool, None, None).expect("state");
+        state.config_path = None;
+        let redeem = |state: crate::proxy::server::AppState| {
+            let view = &view;
+            async move {
+                let mut app = remote_app();
+                app.submit_reset(display_pos(view, "codex:c@x.com"), view);
+                let op = app.take_pending_control().expect("queued redemption");
+                let result = run_control_local(&state, op).await;
+                app.apply_control_result(result);
+                app
+            }
+        };
+
+        // No receipt can be written: refused before the provider call.
+        state.usage_control_state_path = None;
+        let app = redeem(state.clone()).await;
+        assert_eq!(app.pending_redemption, None, "{:?}", app.status_line());
+
+        // `upstream_error` is not on the list: the id is kept and named.
+        state.usage_control_state_path =
+            Some(std::env::temp_dir().join(format!("llmux-tui-reset-{}.json", ulid::Ulid::new())));
+        let app = redeem(state).await;
+        let kept = app.pending_redemption.clone().expect("the id is kept");
+        assert!(
+            app.status_line()
+                .is_some_and(|s| s.contains(&kept.request_id)),
+            "{:?}",
+            app.status_line()
+        );
+    }
+
+    /// After a TUI restart only the daemon knows the pending redemption. The
+    /// gate opens on it and names its id, because that is what `y` retries.
+    #[test]
+    fn reset_safety_card_names_the_redemption_the_daemon_holds() {
+        let mut view = control_view();
+        let mut doc = control_doc(Some(3), None);
+        doc.pending_request_id = Some("01DAEMON".into());
+        view.usage_controls.insert("codex:c@x.com".into(), doc);
+        let mut app = remote_app();
+        app.overlay = Overlay::Accounts;
+        app.on_key_accounts(KeyCode::Char('R'), Some(&view));
+        let idx = display_pos(&view, "codex:c@x.com");
+        assert_eq!(app.mode, Mode::ConfirmReset { idx });
+        assert!(
+            app.status_line().is_some_and(|s| s.contains("01DAEMON")),
+            "{:?}",
+            app.status_line()
+        );
+        for (w, h) in [(80, 24), (179, 43)] {
+            let frame = render_app(&app, &view, w, h);
+            assert!(frame.contains("UNRESOLVED redemption"), "{frame}");
+            assert!(frame.contains("01DAEMON"), "{frame}");
+            assert!(frame.contains("1) Retry the held redemption"), "{frame}");
+            assert!(!frame.contains("Redeem ONE"), "{frame}");
+        }
+        // Closing it does not claim there is nothing outstanding.
+        app.on_key_confirm_reset(KeyCode::Esc, idx, Some(&view));
+        assert!(
+            app.status_line()
+                .is_some_and(|s| s.contains("01DAEMON") && !s.contains("nothing was spent")),
+            "{:?}",
+            app.status_line()
+        );
+    }
+
+    /// The attach client's short total timeout is for the 1 s document poll.
+    /// Refresh, redeem and switch each wait on several upstream calls, so they
+    /// carry their own: a slow success must not read as a failure.
+    #[tokio::test]
+    async fn reset_safety_attach_controls_outlive_the_poll_timeout() {
+        let poll_client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .expect("client");
+        let account = || "codex:c@x.com".to_string();
+        for (op, body) in [
+            (
+                ControlOp::Refresh { account: None },
+                serde_json::json!({"ok": true, "results": [{"account": account(), "ok": true}]}),
+            ),
+            (
+                ControlOp::Refresh {
+                    account: Some(account()),
+                },
+                serde_json::json!({"ok": true, "results": [{"account": account(), "ok": true}]}),
+            ),
+            (
+                ControlOp::Switch { account: account() },
+                serde_json::json!({"ok": true, "current": account()}),
+            ),
+        ] {
+            let base = fake_daemon(Duration::from_millis(400), 200, body.to_string()).await;
+            let result = run_control_remote(&poll_client, &base, None, op.clone()).await;
+            assert_eq!(
+                result.message.outcome,
+                twolab_tui::banner::Outcome::Ok,
+                "{op:?}: {:?}",
+                result.message
+            );
+        }
+
+        let view = control_view();
+        let mut app = remote_app();
+        app.submit_reset(display_pos(&view, "codex:c@x.com"), &view);
+        let op = app.take_pending_control().expect("queued redemption");
+        let body = serde_json::json!({
+            "outcome": "reset", "request_id": "01RID", "windows_reset": 1,
+        });
+        let base = fake_daemon(Duration::from_millis(400), 200, body.to_string()).await;
+        let result = run_control_remote(&poll_client, &base, None, op).await;
+        app.apply_control_result(result);
+        assert_eq!(app.pending_redemption, None, "{:?}", app.status_line());
+        assert!(
+            app.status_line().is_some_and(|s| s.contains("redeemed")),
+            "{:?}",
+            app.status_line()
+        );
+    }
+
+    /// A longer wait must not hold up the dashboard: the call runs in its own
+    /// task, so keys and frames keep working until its outcome is delivered.
+    #[tokio::test]
+    async fn reset_safety_ui_answers_while_a_control_call_runs() {
+        let view = control_view();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let released = std::sync::Arc::new(tokio::sync::Mutex::new(Some(released)));
+        let router = axum::Router::new().fallback(move || {
+            let released = released.clone();
+            async move {
+                if let Some(released) = released.lock().await.take() {
+                    let _ = released.await;
+                }
+                r#"{"ok":true,"results":[{"account":"codex:c@x.com","ok":true}]}"#
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let mut app = remote_app();
+        if let Backend::Remote(remote) = &mut app.backend {
+            remote.base_url = base;
+        }
+        let (tx, mut rx) = mpsc::channel::<(bool, ControlResult)>(1);
+        app.control_tx = Some(tx);
+        app.overlay = Overlay::Accounts;
+        app.on_key_accounts(KeyCode::Char('f'), Some(&view));
+        let op = app.take_pending_control().expect("queued refresh");
+        app.spawn_control(op);
+
+        // Still running: the gate opens, closes and draws.
+        assert!(rx.try_recv().is_err(), "the call is still running");
+        app.on_key_accounts(KeyCode::Char('R'), Some(&view));
+        assert!(matches!(app.mode, Mode::ConfirmReset { .. }));
+        assert!(render_app(&app, &view, 80, 24).contains("Redeem ONE"));
+        app.on_key(press(KeyCode::Esc), Some(&view));
+        assert_eq!(app.mode, Mode::Normal);
+
+        release.send(()).expect("the daemon is waiting");
+        assert!(app.refresh_all_inflight, "its own slot, still taken");
+        assert!(!app.control_inflight, "a switch or redemption may start");
+        let (refresh_all, result) = rx.recv().await.expect("delivered");
+        app.control_finished(refresh_all, result);
+        assert!(!app.refresh_all_inflight, "the slot is free again");
+    }
+
+    /// `.prd/16`: with 0 applicable the card says, before `y`, that upstream
+    /// may answer nothing_to_reset or no_credit. The choices still fit.
+    #[test]
+    fn reset_safety_card_warns_when_nothing_is_applicable() {
+        let mut view = control_view();
+        view.usage_controls
+            .insert("codex:c@x.com".into(), control_doc(Some(3), None));
+        let mut app = remote_app();
+        app.overlay = Overlay::Accounts;
+        app.mode = Mode::ConfirmReset {
+            idx: display_pos(&view, "codex:c@x.com"),
+        };
+        for (w, h) in [(80, 24), (179, 43)] {
+            let frame = render_app(&app, &view, w, h);
+            assert!(frame.contains("nothing_to_reset"), "{frame}");
+            assert!(frame.contains("no_credit"), "{frame}");
+            assert!(frame.contains("1) Redeem one reset"), "{frame}");
+            assert!(frame.contains("2) Cancel"), "{frame}");
+        }
+        for applicable in [Some(1), None] {
+            let mut doc = control_doc(Some(3), None);
+            doc.applicable_resets = applicable;
+            view.usage_controls.insert("codex:c@x.com".into(), doc);
+            let frame = render_app(&app, &view, 80, 24);
+            assert!(!frame.contains("nothing_to_reset"), "{frame}");
+        }
     }
 
     // --- pool picker (`d` in the switcher, .prd/28 W21) ---------------------
