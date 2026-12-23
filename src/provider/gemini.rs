@@ -24,7 +24,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::responses::{self, unavailable_safeguard_results};
 use super::responses_request::{system_message_text, without_billing_header, CompatibilityReport};
-use super::{ProviderError, ProviderRequest};
+use super::{strip_client_context_suffix, ProviderError, ProviderRequest, CLIENT_CONTEXT_SUFFIX};
 use crate::config::{AccountCredential, GeminiConfig};
 use crate::proxy::sse::{SseTransform, StreamUsage};
 
@@ -87,10 +87,6 @@ pub(crate) fn family_levels(id: &str) -> Option<&'static [&'static str]> {
         .find(|(family, _)| *family == id)
         .map(|&(_, levels)| levels)
 }
-
-/// The client-side context-window suffix (`gemini-3.8-flash-high[1m]`), the same
-/// display metadata grok and codex strip; upstream never sees it.
-const CLIENT_CONTEXT_SUFFIX: &str = "[1m]";
 
 /// `sessionId` is a non-negative i64 rendered with a leading `-` (reference
 /// parity: CLIProxyAPI `generateStableSessionID`).
@@ -718,21 +714,6 @@ fn requested_effort(body: &Value) -> Option<&str> {
     body.get("output_config")
         .and_then(|config| config.get("effort"))
         .and_then(Value::as_str)
-}
-
-/// One trailing [`CLIENT_CONTEXT_SUFFIX`] off `model` (case-insensitively,
-/// after trimming), or `model` unchanged.
-fn strip_client_context_suffix(model: &str) -> &str {
-    let model = model.trim();
-    match model.len().checked_sub(CLIENT_CONTEXT_SUFFIX.len()) {
-        Some(cut)
-            if model.is_char_boundary(cut)
-                && model[cut..].eq_ignore_ascii_case(CLIENT_CONTEXT_SUFFIX) =>
-        {
-            &model[..cut]
-        }
-        _ => model,
-    }
 }
 
 /// The level of `levels` a client effort selects: `none|minimal|low` →
