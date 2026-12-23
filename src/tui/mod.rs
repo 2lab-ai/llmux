@@ -2688,7 +2688,7 @@ impl App {
                 id,
                 at_ms: key.at_ms,
                 general: ui::RawGeneral {
-                    lines: ui::raw_general_lines(&entry, view.is_some_and(|v| v.email_anonymous)),
+                    lines: ui::raw_general_lines(&entry, view.is_none_or(|v| v.email_anonymous)),
                     method: key.method.clone(),
                     path: key.path.clone(),
                     base_url,
@@ -7993,6 +7993,34 @@ mod tests {
         app.overlay = Overlay::Perf;
         assert!(app.on_mouse(ev(MouseEventKind::ScrollDown), Some(&view)));
         assert_eq!(app.perf_cursor, 0, "clamped to an empty table");
+        let today = view.today(SystemTime::now());
+        view.daily_perf = ["a", "b", "c"]
+            .map(|model| crate::dashboard::DailyPerfDoc {
+                day: today,
+                group: "claude".into(),
+                model: model.into(),
+                fast: None,
+                requests: 1,
+                ok: 1,
+                errors: 0,
+                tps_n: 1,
+                output_tokens: 10,
+                e2e_ms: 100,
+                measured_n: 0,
+                measured_output: 0,
+                post_ttft_ms: 0,
+                ttfb_n: 0,
+                ttfb_ms_sum: 0,
+            })
+            .to_vec();
+        for (kind, at) in [
+            (MouseEventKind::ScrollDown, 1),
+            (MouseEventKind::ScrollDown, 2),
+            (MouseEventKind::ScrollUp, 1),
+        ] {
+            assert!(app.on_mouse(ev(kind), Some(&view)));
+            assert_eq!(app.perf_cursor, at);
+        }
     }
 
     /// UI-3 U11: right-click on an accounts row opens the context menu; the

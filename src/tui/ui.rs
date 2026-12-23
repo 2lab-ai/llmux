@@ -20049,6 +20049,17 @@ mod tests {
             assert!(parked(row("lent-parked")), "{w}x{h}:\n{frame}");
             assert!(!parked(row("lent-free")), "{w}x{h}:\n{frame}");
         }
+        let mut compact = chrome_overlay(Overlay::Accounts);
+        compact.compact_accounts = true;
+        let rows = render_rows(&view, &compact, 200, 24);
+        let blocked: Vec<&str> = ["a", "b", "lent-parked", "lent-free"]
+            .into_iter()
+            .filter(|name| {
+                rows.iter()
+                    .any(|r| r.contains(&format!(" {name} ")) && r.contains("cooling"))
+            })
+            .collect();
+        assert_eq!(blocked, ["lent-parked"], "{}", rows.join("\n"));
         let chrome = chrome_overlay(Overlay::None);
         let ctx = frame_ctx(&view, &chrome);
         for (idx, blocked) in [(0, false), (2, true), (3, false)] {
