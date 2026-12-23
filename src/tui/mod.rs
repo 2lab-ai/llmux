@@ -6663,25 +6663,21 @@ fn remote_consume_error(
         },
         // `uncertain`, and every answer that is not the daemon's own refusal
         // (a proxy's error page, an unlisted code): the redemption may have
-        // happened, so the key stays.
-        _ => {
-            let id = value["request_id"]
-                .as_str()
-                .unwrap_or(&request_id)
-                .to_string();
-            ControlResult {
-                message: StatusMsg::fail(format!(
-                    "{account}: redemption outcome UNCERTAIN — {message}. Press R again to \
-                     retry the SAME id ({id})"
-                )),
-                hold: Some(PendingRedemption {
-                    account: account.to_string(),
-                    request_id: id,
-                    credit_id,
-                }),
-                resolved: None,
-            }
-        }
+        // happened, so the key stays. It is the key that was SENT: an id in
+        // the answer may be anybody's, and a retry under another id would be a
+        // second redemption.
+        _ => ControlResult {
+            message: StatusMsg::fail(format!(
+                "{account}: redemption outcome UNCERTAIN — {message}. Press R again to \
+                 retry the SAME id ({request_id})"
+            )),
+            hold: Some(PendingRedemption {
+                account: account.to_string(),
+                request_id,
+                credit_id,
+            }),
+            resolved: None,
+        },
     }
 }
 
@@ -13408,7 +13404,12 @@ mod tests {
                 held("claude:a@x.com", "01A"),
             ] {
                 app.pending_redemption = Some(older.clone());
-                redeem_attached(&mut app, &view, &base).await;
+                let sent = redeem_attached(&mut app, &view, &base).await;
+                assert_eq!(
+                    sent == older.request_id,
+                    older.account == "codex:c@x.com",
+                    "{code}: only its own account's id is retried"
+                );
                 assert_eq!(app.pending_redemption, Some(older), "{code}");
             }
         }
@@ -13428,6 +13429,13 @@ mod tests {
             (502, typed("no_credit_available")),
             (502, typed("upstream_error")),
             (500, typed("unknown")),
+            // An id in the answer is not the one that was sent: a retry under
+            // it would be a second redemption.
+            (502, r#"{"request_id":"01OTHER"}"#.to_string()),
+            (
+                502,
+                r#"{"error":{"type":"uncertain"},"request_id":"01OTHER"}"#.to_string(),
+            ),
         ] {
             let base = fake_daemon(Duration::ZERO, status, body.clone()).await;
             let mut app = remote_app();
@@ -13563,6 +13571,15 @@ mod tests {
             "{:?}",
             app.status_line()
         );
+        app.submit_reset(idx, &view);
+        let op = app.take_pending_control().expect("queued redemption");
+        let ControlOp::Reset {
+            request_id, fresh, ..
+        } = op
+        else {
+            panic!("expected a redemption, got {op:?}");
+        };
+        assert_eq!((request_id.as_str(), fresh), ("01DAEMON", false));
     }
 
     /// The attach client's short total timeout is for the 1 s document poll.

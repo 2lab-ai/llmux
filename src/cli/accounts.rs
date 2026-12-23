@@ -637,14 +637,12 @@ fn consume_error_message(
                 uncertain_retry_hint(account, &pending, credit)
             )
         }
-        "uncertain" => {
-            let id = value["request_id"].as_str().unwrap_or(request_id);
-            format!(
-                "redemption outcome UNCERTAIN ({message}) — it may already have been \
-                 redeemed. Do NOT start a new one; {}",
-                uncertain_retry_hint(account, id, credit_id)
-            )
-        }
+        // The id to retry is the one that was sent, never one from the answer.
+        "uncertain" => format!(
+            "redemption outcome UNCERTAIN ({message}) — it may already have been \
+             redeemed. Do NOT start a new one; {}",
+            uncertain_retry_hint(account, request_id, credit_id)
+        ),
         // no_credit / unsupported / unknown_account / busy / invalid: the
         // daemon refused before spending anything.
         _ if refused_before_spending(status, code) => {
@@ -1112,6 +1110,11 @@ mod tests {
         );
         assert!(msg.contains("UNCERTAIN"), "{msg}");
         assert!(msg.contains("--request-id 01RID"), "{msg}");
+        // The id to retry is the one that was sent, whatever the answer says.
+        let status = reqwest::StatusCode::BAD_GATEWAY;
+        let msg = consume_error_message("acct", status, &uncertain, "01SENT", None);
+        assert!(msg.contains("--request-id 01SENT"), "{msg}");
+        assert!(!msg.contains("01RID"), "{msg}");
 
         let pending = serde_json::json!({
             "type": "error",
@@ -1639,6 +1642,7 @@ mod tests {
         for (status, body) in [
             (502, serde_json::json!("<html>502 Bad Gateway</html>")),
             (504, serde_json::json!({ "message": "upstream timed out" })),
+            (502, serde_json::json!({ "request_id": "01OTHER" })),
             // A daemon code on the wrong status is not the daemon talking.
             (
                 502,
