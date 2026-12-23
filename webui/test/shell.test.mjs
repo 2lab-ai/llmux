@@ -406,6 +406,15 @@ test('a partial price stays visible on the board without marking a known zero in
   assert.ok(!free.metrics.some(m => m.text === '일부 비용 미포함'));
 });
 
+test('the board says when a cost uses a default rate, to administrators only', () => {
+  const says = (card, admin) => boardCard(card, admin).metrics.some(m => m.text === '기본 단가 포함');
+  const estimate = { costEst: 5, group_rate: true };
+  assert.equal(says(estimate, true), true);
+  assert.equal(says({ ...estimate, group_rate: false }, true), false);
+  assert.equal(says({ ...estimate, costEst: 0 }, true), false);
+  assert.doesNotMatch(JSON.stringify(boardCard(estimate, false)), /단가|costUsd/);
+});
+
 function requestRenderer() {
   // Exercise the actual row renderer without loading the browser-only icon bundle.
   const source = readFileSync(new URL('../public/activity.js', import.meta.url), 'utf8');

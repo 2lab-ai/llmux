@@ -175,6 +175,7 @@ export function boardCard(c, admin = false) {
     // The context ring already shows its number and tone.
     metrics: [
       ...(admin && c.costIncomplete ? [{ text: c.costEst > 0 ? '일부 비용 미포함' : '비용 — · 일부 비용 미포함', tone: 'warn', glyph: 'issue' }] : []),
+      ...(admin && c.group_rate && c.costEst > 0 ? [{ text: '기본 단가 포함' }] : []),
       ...(admin ? flagsOf(c) : []).filter(f => !context || f.id !== 'context')
         .map(f => ({ text: f.text, tone: f.tone === 'danger' ? 'danger' : 'warn', glyph: flagGlyphs[f.id] || 'issue' })),
       { text: sourceOf(c) }, { text: `요청 ${c.requests}건` },

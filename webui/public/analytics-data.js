@@ -98,7 +98,7 @@ export function hourlyBars(users) {
     const date = new Date(at);
     const label = date.getHours() + '시';
     const title = (date.getMonth() + 1) + '/' + date.getDate() + ' ' + label + ' · 요청 ' + h.requests + '건 · 오류 ' + h.errors + '건' +
-      (h.incomplete ? ' · 일부 비용 미포함' : '') + (h.group_rate ? ' · 공급자 기본 단가 포함' : '');
+      (h.incomplete ? ' · 일부 비용 미포함' : '') + (h.group_rate ? ' · 기본 단가 포함' : '');
     return { key: String(at), label, title, values: h.values, value: h.values.p0 ?? null };
   });
   return { bars, series: series.length > 1 ? series : undefined };

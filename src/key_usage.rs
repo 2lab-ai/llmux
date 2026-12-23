@@ -1280,17 +1280,18 @@ pub(crate) fn read_chunk(
         .seek(SeekFrom::Start(offset))
         .map_err(|e| UsageError::io(path, e))?;
     let mut reader = reader.take(end - offset);
-    let mut line = String::new();
+    let mut line = Vec::new();
     while chunk.rows.len() + (chunk.skipped as usize) < max_rows {
         line.clear();
         let read = reader
-            .read_line(&mut line)
+            .read_until(b'\n', &mut line)
             .map_err(|e| UsageError::io(path, e))?;
-        if read == 0 || !line.ends_with('\n') {
+        if read == 0 || !line.ends_with(b"\n") {
             break; // end of range, or a torn trailing record
         }
         chunk.bytes += read as u64;
-        match parse_legacy_line(&line) {
+        // Bytes, not text: one damaged character costs its own line only.
+        match std::str::from_utf8(&line).ok().and_then(parse_legacy_line) {
             Some(rows) => chunk.rows.extend(rows),
             None => chunk.skipped += 1,
         }
@@ -2426,6 +2427,10 @@ mod tests {
             rows.push(row.to_string());
         }
         append(&log, &(rows.join("\n") + "\nbad line\n"));
+        // A line that is not even UTF-8 is one more skipped line.
+        let mut bytes = std::fs::read(&log).unwrap();
+        bytes.extend_from_slice(b"{\"v\":1,\"model\":\"\xff\"}\n");
+        std::fs::write(&log, bytes).unwrap();
         let cut = len(&log);
         append(&log, "{\"v\":1");
         {
@@ -2470,7 +2475,7 @@ mod tests {
                 outcome.skipped,
                 outcome.bytes
             ),
-            (0, 10, 1, cut)
+            (0, 10, 2, cut)
         );
         let facts = |id| {
             let text: String = db

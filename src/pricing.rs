@@ -1451,12 +1451,29 @@ fn builtin_price(model_norm_lower: &str) -> Option<ModelPrice> {
     }
 }
 
+fn is_date(suffix: &str) -> bool {
+    suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Whether `model` is `prefix` followed by exactly an 8-digit date
 /// (`claude-opus-4-20250514`).
 fn is_dated_snapshot(model: &str, prefix: &str) -> bool {
-    model
-        .strip_prefix(prefix)
-        .is_some_and(|rest| rest.len() == 8 && rest.bytes().all(|b| b.is_ascii_digit()))
+    model.strip_prefix(prefix).is_some_and(is_date)
+}
+
+/// The rate card names a model once. Its dated snapshots and Antigravity's
+/// thinking levels are that model; any other suffix is a different one.
+fn listed_id(model: &str) -> &str {
+    match model.rsplit_once('-') {
+        Some((base, suffix))
+            if is_date(suffix)
+                || (base.starts_with("gemini-")
+                    && matches!(suffix, "low" | "medium" | "high" | "xhigh")) =>
+        {
+            base
+        }
+        _ => model,
+    }
 }
 
 /// Resolve the price for `(group, model)`, honoring config `overrides` first.
@@ -1485,15 +1502,11 @@ struct Rate {
     group_rate: bool,
 }
 
-/// Return the tariff and its provenance together. A provider default is
-/// useful for a projection, but tells us nothing about the model's identity.
+/// Return the tariff and its provenance together. A family or provider default
+/// is useful for a projection, but tells us nothing about the model's identity.
 fn resolve_rate(group: &str, model: &str, overrides: &HashMap<String, ModelPrice>) -> Option<Rate> {
     let norm = normalize_model(model);
     let norm_lower = norm.to_ascii_lowercase();
-    let model_rate = |price| Rate {
-        price,
-        group_rate: false,
-    };
 
     // The returned provider name must never take priority over a configured price.
     if !overrides.is_empty() {
@@ -1511,12 +1524,20 @@ fn resolve_rate(group: &str, model: &str, overrides: &HashMap<String, ModelPrice
             _ => None,
         });
         if let Some(&price) = configured {
-            return Some(model_rate(price));
+            return Some(Rate {
+                price,
+                group_rate: false,
+            });
         }
     }
 
     if let Some(price) = builtin_price(&norm_lower) {
-        return Some(model_rate(price));
+        // A new model in a known family borrows its relative's rates.
+        let own = exact_price(listed_id(&norm_lower)) == Some(price);
+        return Some(Rate {
+            price,
+            group_rate: !own,
+        });
     }
 
     // `openrouter` deliberately has no group fallback: it spans
@@ -1583,7 +1604,7 @@ pub fn request_cost_usd(
 pub(crate) struct RequestPrice {
     pub usd: f64,
     pub priced: bool,
-    /// At least one positive contribution used a provider-wide rate.
+    /// At least one positive contribution used a family or provider default.
     pub group_rate: bool,
 }
 
@@ -2121,10 +2142,13 @@ mod tests {
         for (group, model, per_m, group_rate) in [
             ("claude", "opus", Some(4.0), false),
             ("claude", "claude-opus-5-5-20261007", Some(4.0), false),
+            ("claude", "claude-opus-6", Some(5.0), true),
             ("claude", "claude-future-9", Some(5.0), true),
             ("codex", "gpt-6.2-sol", Some(2.0), false),
             ("codex", "gpt-7-mini", Some(5.0), true),
             ("grok", "grok-4.30", Some(2.0), true),
+            ("gemini", "gemini-4-neon-high", Some(3.0), false),
+            ("gemini", "gemini-4-neon-lite", Some(3.0), true),
             ("gemini", "unlisted", Some(0.75), true),
             ("codex", "special", Some(0.0), false),
             ("openrouter", "vendor/unknown", None, false),

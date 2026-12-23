@@ -13,7 +13,7 @@
   X.count = (tokens, side) => tokens?.missing?.[side] ? undefined : tokens?.[side];
   X.incompleteCost = '일부 비용 미포함';
   // Missing usage or rates make zero an unknown, not a free request.
-  X.groupRate = '모델별 단가 대신 공급자 기본 단가를 적용한 금액이 포함됩니다.';
+  X.groupRate = '모델별 단가가 없어 같은 계열이나 공급자의 기본 단가를 적용한 금액이 포함됩니다.';
   X.partialUsd = (amount, incomplete, groupRate) => {
     if (!Number.isFinite(amount) || amount < 0 || (incomplete && !amount)) return '—';
     const text = amount > 0 && amount < 0.001 ? '<$0.001' : X.usd(amount);

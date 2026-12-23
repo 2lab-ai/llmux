@@ -275,7 +275,7 @@ charts use the daemon’s bucketed history, which may be incomplete.
 | `$0` | The price is known to be zero. Local answers and native Claude token counts cost nothing. They count as requests, not measured inferences. |
 | `$0.750+?` or **추정 비용 (일부)** | The known subtotal is $0.75 in this example. **일부 비용 미포함** means some costs are missing. The subtotal still contributes to the total. |
 | `—` | No amount can be shown. An incomplete quote with a zero subtotal is not a free request. An absent token count is not a measured zero either. |
-| `≈` | An estimate: older activity with no saved quote, or a model without its own price, charged at its provider’s default rate. |
+| `≈` | An estimate: older activity with no saved quote, or a model without its own price, charged at a default rate of its family or provider. Board cards say **기본 단가 포함** instead. |
 
 A dispatched inference without usage has an incomplete price. If only one
 side was reported, `tokens.missing.input` or `tokens.missing.output` marks
@@ -285,7 +285,7 @@ model rows track input and output separately. A missing price alone never
 hides a measured zero.
 
 For requests, keys and models, `priced: false` marks an incomplete price and
-`group_rate: true` an amount that includes a provider default rate.
+`group_rate: true` an amount that includes a family or provider default rate.
 In **기간별**, only a row with `rate_known: true` can contribute a partial
 `cost_usd`. Older ledger rows without this evidence cannot establish a charge.
 

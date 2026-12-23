@@ -1168,7 +1168,7 @@ pub struct UsageStatDoc {
     /// `cost_usd` holds only the known subtotal, which may be zero.
     #[serde(default = "default_true")]
     pub priced: bool,
-    /// Includes a positive amount at the provider default, not a model override.
+    /// Includes a positive amount at a family or provider default rate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub group_rate: bool,
 }
@@ -1603,7 +1603,7 @@ pub struct TenantUsageDoc {
     /// False if any selected inference lacks measurements or a rate.
     #[serde(default = "default_true")]
     pub priced: bool,
-    /// Includes a positive amount at the provider default, not a model override.
+    /// Includes a positive amount at a family or provider default rate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub group_rate: bool,
     /// First/last finished-request stamps (epoch ms; 0 = no data) — the
@@ -1644,7 +1644,7 @@ pub struct TenantModelDoc {
     pub cost_usd: f64,
     #[serde(default = "default_true")]
     pub priced: bool,
-    /// Includes a positive amount at the provider default, not a model override.
+    /// Includes a positive amount at a family or provider default rate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub group_rate: bool,
 }

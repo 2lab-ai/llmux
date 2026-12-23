@@ -1548,15 +1548,12 @@ impl ActivityLog {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err),
         };
-        let mut contents = String::new();
-        file.take(up_to).read_to_string(&mut contents)?;
-        for line in contents.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let Ok(record) = serde_json::from_str::<PersistedRequest>(line) else {
-                continue; // corrupt / not a PersistedRequest line
+        let mut contents = Vec::new();
+        file.take(up_to).read_to_end(&mut contents)?;
+        // Bytes, not text: one damaged character costs its own line only.
+        for line in contents.split(|&byte| byte == b'\n') {
+            let Ok(record) = serde_json::from_slice::<PersistedRequest>(line) else {
+                continue; // blank, corrupt or not a PersistedRequest line
             };
             if record.v != PERSIST_VERSION {
                 continue; // older/newer schema — skip rather than misread
@@ -5335,6 +5332,8 @@ mod tests {
                 .open(&path)
                 .expect("reopen");
             writeln!(f, "this is not json {{").expect("write garbage");
+            f.write_all(b"{\"v\":1,\"model\":\"\xff\"}\n")
+                .expect("write invalid UTF-8");
             writeln!(f).expect("write blank");
             // Structurally valid JSON but a future/unknown schema version.
             writeln!(
