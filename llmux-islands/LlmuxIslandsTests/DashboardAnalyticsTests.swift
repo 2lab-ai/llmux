@@ -52,10 +52,25 @@ final class DashboardAnalyticsTests: XCTestCase {
             let direct = try JSONDecoder().decode(LlmuxDashboardClientUsage.self, from: data)
             let shared = try JSONDecoder().decode(SharedClientStatistics.self, from: data)
             XCTAssertEqual(direct.priced, priced)
+            let projected = shared.dashboardProjection
             XCTAssertEqual(shared.priced, priced)
+            XCTAssertEqual(projected.priced, priced)
             XCTAssertEqual(DashFormat.clientCost(direct.costUsd, priced: direct.priced), expected)
-            XCTAssertEqual(DashFormat.clientCost(shared.costUsd, priced: shared.priced), expected)
+            XCTAssertEqual(DashFormat.clientCost(projected.costUsd, priced: projected.priced, groupRate: projected.groupRate), expected)
         }
+    }
+
+    func testRateSourceSurvivesClientAndActivityProjection() throws {
+        let client = #"{"client":"local","requests":1,"ok":1,"errors":0,"tokens_in":3,"tokens_out":1,"last_seen_ms":12,"cost_usd":1.25,"group_rate":true,"priced":false}"#
+        let projected = try JSONDecoder().decode(SharedClientStatistics.self, from: Data(client.utf8)).dashboardProjection
+        XCTAssertEqual(DashFormat.clientCost(projected.costUsd, priced: projected.priced, groupRate: projected.groupRate), "≈$1.25+?")
+        let sample = #"{"kind":"request","receipt_id":"r","occurred_at_ms":12,"fast":false,"error":true,"cost_usd":1.25,"group_rate":true,"priced":false}"#
+        let receipt = try JSONDecoder().decode(SharedActivityReceipt.self, from: Data(sample.utf8))
+        let entry = try XCTUnwrap(receipt.completedProjection)
+        XCTAssertEqual(ActivityRowModel.receipt(receipt, now: Date()).trailing, "≈$1.25+?")
+        XCTAssertEqual(ActivityRowModel.completed(entry, now: Date()).trailing, "≈$1.25+?")
+        XCTAssertEqual(DashFormat.quotedCost(0, priced: false, groupRate: nil), "—")
+        XCTAssertEqual(DashFormat.quotedCost(0, priced: true, groupRate: nil), "$0.00")
     }
 
     // MARK: - Client id labels (#68): raw metadata.user_id JSON → short label

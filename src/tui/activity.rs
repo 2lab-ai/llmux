@@ -305,7 +305,7 @@ impl UsageCoverage {
         self.has_inference |= other.has_inference;
     }
 
-    pub(crate) fn priced(self, cost: Option<f64>) -> bool {
+    pub(crate) fn priced(self, cost: Option<crate::pricing::ShareQuote>) -> bool {
         self.non_inference_only() || (cost.is_some() && self.missing.is_empty())
     }
 
@@ -1035,7 +1035,9 @@ pub(crate) struct PersistedRequest {
     /// Completion timestamp, millis since the Unix epoch.
     pub ts_ms: u64,
     pub id: u64,
+    #[serde(default, deserialize_with = "operation_hint")]
     pub method: String,
+    #[serde(default, deserialize_with = "operation_hint")]
     pub path: String,
     #[serde(default)]
     pub endpoint: crate::tui::Endpoint,
@@ -1125,6 +1127,17 @@ pub(crate) struct PersistedRequest {
     cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     priced: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    group_rate: bool,
+}
+
+/// Bad operation hints cannot establish a free token-count request. Keep
+/// the typed counters and saved quote even when these hints are unreadable.
+pub(crate) fn operation_hint<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => s,
+        _ => String::new(),
+    })
 }
 
 impl PersistedRequest {
@@ -1199,6 +1212,7 @@ impl PersistedRequest {
             price_class: *price_class,
             cost_usd: None,
             priced: None,
+            group_rate: false,
         })
     }
 
@@ -1251,6 +1265,7 @@ pub(crate) fn persist_priced_request(
     if let Some(price) = price {
         record.cost_usd = Some(price.usd);
         record.priced = Some(price.priced);
+        record.group_rate = price.group_rate;
     }
     let Ok(line) = serde_json::to_string(&record) else {
         return;
@@ -1457,6 +1472,7 @@ pub(crate) struct ClientStats {
     pub last_ms: u64,
     pub cost_usd: f64,
     pub incomplete: bool,
+    pub group_rate: bool,
 }
 
 impl ClientStats {
@@ -1465,6 +1481,7 @@ impl ClientStats {
         self.last_ms = self.last_ms.max(other.last_ms);
         self.cost_usd += other.cost_usd;
         self.incomplete |= other.incomplete;
+        self.group_rate |= other.group_rate;
     }
 }
 
@@ -1544,10 +1561,13 @@ impl ActivityLog {
             if record.v != PERSIST_VERSION {
                 continue; // older/newer schema — skip rather than misread
             }
-            let price = record
-                .cost_usd
-                .zip(record.priced)
-                .map(|(usd, priced)| crate::pricing::RequestPrice { usd, priced });
+            let price = record.cost_usd.zip(record.priced).map(|(usd, priced)| {
+                crate::pricing::RequestPrice {
+                    usd,
+                    priced,
+                    group_rate: record.group_rate,
+                }
+            });
             let explicit_zeros = record.explicit_zeros;
             let (event, ts) = record.into_event();
             self.apply_recorded(event, ts, price, prices, explicit_zeros);
@@ -1941,6 +1961,7 @@ impl ActivityLog {
                 missing: c.coverage.missing,
                 non_inference_only: c.coverage.non_inference_only(),
                 rate_known: None,
+                group_rate: false,
                 // Priced at doc-build time (the log holds no pricing config);
                 // conservative `false` here so a row that ever bypasses the
                 // doc build renders `—`, never a fabricated $0.
@@ -2400,6 +2421,7 @@ impl ActivityLog {
                     last_ms: at,
                     cost_usd: client_price.usd,
                     incomplete: !client_price.priced,
+                    group_rate: client_price.group_rate,
                 });
                 let key = tenant
                     .as_deref()

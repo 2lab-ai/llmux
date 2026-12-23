@@ -9640,6 +9640,7 @@ mod tests {
             web_search_requests: 0,
             cost_usd: 0.1,
             priced: true,
+            group_rate: false,
             price_classes: Vec::new(),
         };
         let mut view = empty_view();
@@ -9835,6 +9836,7 @@ mod tests {
                 tokens_out: 1,
                 missing: Default::default(),
                 priced: true,
+                group_rate: false,
                 cost_usd: 0.0,
                 first_ms: 1,
                 last_ms: 2,
@@ -9850,6 +9852,7 @@ mod tests {
                     web_search_requests: 0,
                     missing: Default::default(),
                     priced: true,
+                    group_rate: false,
                     cost_usd: 0.0,
                     price_classes: Vec::new(),
                 }],
@@ -10329,6 +10332,7 @@ mod tests {
             web_search_requests: 0,
             cost_usd: 0.1,
             priced: true,
+            group_rate: false,
             price_classes: Vec::new(),
         };
         let mut view = empty_view();
@@ -10412,6 +10416,7 @@ mod tests {
             // Cost descending keeps the drawn order model-00 … model-39.
             cost_usd: 100.0 - i as f64,
             priced: true,
+            group_rate: false,
             price_classes: Vec::new(),
         };
         let mut view = empty_view();
@@ -11940,6 +11945,7 @@ mod tests {
             endpoints: Vec::new(),
             cost_usd: 0.0,
             priced: None,
+            group_rate: false,
             sub_cost_usd: 0.0,
             price_classes: Vec::new(),
         }];

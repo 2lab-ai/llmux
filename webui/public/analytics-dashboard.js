@@ -19,7 +19,7 @@ function modelDetail(row) {
   const list = values => (values ?? []).map(v => v.label + ' ' + counts(v.requests) + '건').join(', ') || '—';
   return `<details class="an-model"><summary>
     <span>${modelLabel(row)} <small>${E(row.group)}</small></span>
-    <span>${counts(row.requests)}건</span><span>${money(costOf(row), row.priced === false)}</span>
+    <span>${counts(row.requests)}건</span><span>${money(costOf(row), row.priced === false, row.group_rate)}</span>
     </summary><div class="an-inset">
     <div>성공 ${counts(row.ok)}건 · 오류 ${counts(row.errors)}건 · 실행 중 ${counts(row.in_flight)}건</div>
     ${note(tokenTypes(row))}
@@ -103,13 +103,13 @@ function usageLedger(root, doc, view) {
       ${result.buckets.map((bucket, index) => `<details${index === 0 ? ' open' : ''}>
         <summary class="an-ledger-row"><span>${icon('chevron-right', {size:14})}${E(bucket.label)}</span>
           <span>${counts(bucket.requests)}건</span><span>${compact(bucket.tokens)}<span class="phone-unit"> 토큰</span></span>
-          <span>${money(bucket.cost, bucket.unpriced)}</span></summary>
+          <span>${money(bucket.cost, bucket.unpriced, bucket.group_rate)}</span></summary>
         ${bucket.rows.map(r => `<div class="an-ledger-row an-ledger-model"><span>${modelLabel(r)} · ${E(r.group)}</span>
           <span>${counts(r.requests)}건</span><span>${compact(tokens(r))}<span class="phone-unit"> 토큰</span></span>
-          <span>${money(ledgerCost(r), r.priced === false)}</span><small>${E(tokenTypes(r))}${r.web_search_requests ? ' · 웹 검색 ' + counts(r.web_search_requests) + '건' : ''}</small></div>`).join('')}
+          <span>${money(ledgerCost(r), r.priced === false, r.group_rate)}</span><small>${E(tokenTypes(r))}${r.web_search_requests ? ' · 웹 검색 ' + counts(r.web_search_requests) + '건' : ''}</small></div>`).join('')}
       </details>`).join('')}`;
     section.querySelector('ui-stat-strip').data = { layout: 'cards', metrics: [
-      X.costMetric(result.cost, result.unpriced),
+      X.costMetric(result.cost, result.unpriced, null, result.group_rate),
       { key: 'req', label: '요청', value: result.requests },
       { key: 'tokens', label: '토큰', format: 'tokens', value: result.tokens },
       { key: 'periods', label: '집계 구간', value: result.buckets.length },

@@ -1496,3 +1496,13 @@ final class IslandUsageModel: ObservableObject {
         login = nil
     }
 }
+
+private extension SharedUiState {
+    var connectionState: IslandUsageModel.Connection {
+        switch lifecycle {
+        case "ready": .online
+        case "offline", "fatal": .offline(connection.error ?? "llmux not reachable")
+        default: .connecting
+        }
+    }
+}

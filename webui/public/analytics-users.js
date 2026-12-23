@@ -22,7 +22,7 @@ function userRow(u, index) {
       <small>${E(u.email || (u.tenant === 'local' ? '이 기기에서 키 없이 보낸 요청' : u.tenant))}</small></span></span>
     <span class="an-now">${status(live.running, '실행', 'run')}${status(waiting, '대기', 'wait')}${status(live.flagged, '주의', 'fail')}
       <small>${E(origins || '최근 24시간 세션 없음')}</small></span>
-    <span class="an-cost">${money(costOf(u.usage), u.usage?.priced === false)}</span>
+    <span class="an-cost">${money(costOf(u.usage), u.usage?.priced === false, u.usage?.group_rate)}</span>
     <span class="an-req">${counts(u.usage?.requests)}<span class="phone-unit"> 요청</span>${u.usage?.errors ? `<small class="bad">오류 ${counts(u.usage.errors)}</small>` : ''}</span>
     <ui-sparkline lang="ko"></ui-sparkline>
     <span class="an-last" title="${E(stamp(u.last_ms))}">${E(X.when(u.last_ms))}</span>
@@ -51,7 +51,7 @@ export function paintKeys(root, keys, users) {
     ${idle.length ? `<details><summary>사용 기록 없는 키 ${idle.length}개</summary>${idle.map((u, i) => userRow(u, used.length + i)).join('')}</details>` : ''}
     <p class="an-note">키별 토큰은 입력과 출력의 합입니다. 비용은 API 단가 추정치입니다. 현재 작업과 24시간 추이는 기간·모델 필터와 별개입니다.</p>`;
   root.querySelector('ui-stat-strip').data = { layout: 'cards', metrics: [
-    X.costMetric(summary.cost, summary.costIncomplete),
+    X.costMetric(summary.cost, summary.costIncomplete, null, summary.group_rate),
     { key: 'requests', label: '요청', value: summary.requests },
     tokenMetric(summary.tokens, summary.tokensIncomplete),
     { key: 'errors', label: '오류', value: summary.errors },
@@ -135,7 +135,7 @@ export function filterModels(dialog, keys, apply) {
 function sessionRow(row) {
   const tone = row.status === 'running' ? 'run' : ['waiting', 'stalled'].includes(row.status) ? 'wait' : 'done';
   const info = [row.client, row.place === 'remote' ? '개인 PC' : row.place === 'host' ? '이 기기' : row.place,
-    row.project, X.when(row.last_ms), X.partialUsd(row.costEst, row.costIncomplete)].filter(Boolean);
+    row.project, X.when(row.last_ms), X.partialUsd(row.costEst, row.costIncomplete, row.group_rate)].filter(Boolean);
   return `<button type="button" class="an-session" data-open-session="${E(row.sid)}">
     <span class="ui-status is-pill" data-tone="${tone}">${E(statusName(row))}</span><span>
     <strong>${E(row.title || '제목 없는 작업')}</strong><small>${E(info.join(' · '))}</small>
@@ -173,7 +173,7 @@ export async function openUser(drawer, u, keys, ctx) {
     <h3>모델별 사용량</h3>
     ${modelRows.map(m => `<div class="an-pair"><span>${modelLabel(m)}
       <small>${E(m.group)} · 입력 ${tokenCount(m.tokens_in, m.missing?.input)} · 출력 ${tokenCount(m.tokens_out, m.missing?.output)} · 캐시 읽기 ${counts(m.cache_read)} · 쓰기 ${counts(m.cache_creation)}</small>
-      </span><span>${money(costOf(m), m.priced === false)}<small>${counts(m.requests)}건</small></span></div>`).join('') || empty('선택한 조건에 해당하는 기록이 없습니다.')}
+      </span><span>${money(costOf(m), m.priced === false, m.group_rate)}<small>${counts(m.requests)}건</small></span></div>`).join('') || empty('선택한 조건에 해당하는 기록이 없습니다.')}
     <h3>최근 24시간 · 모든 모델</h3><p class="an-note">세션 ${counts(u.live?.today)}개 ${E(origins)}</p>
     <ui-bar-chart lang="ko"></ui-bar-chart>
     <h3>사용한 구독 계정</h3>
@@ -181,7 +181,7 @@ export async function openUser(drawer, u, keys, ctx) {
     </div><button type="button" slot="footer" id="an-owner" class="ui-btn is-primary">이 사용자의 작업 보기</button>`;
   drawer.querySelector('#an-sessions').replaceWith(sessions);
   drawer.querySelector('ui-stat-strip').data = { layout: 'cards', metrics: [
-    X.costMetric(costOf(usage), usage?.priced === false),
+    X.costMetric(costOf(usage), usage?.priced === false, null, usage?.group_rate),
     { key: 'requests', label: '요청', value: usage?.requests },
     { key: 'errors', label: '오류', value: usage?.errors },
     tokenMetric(usage ? usage.tokens_in + usage.tokens_out : null, usage?.missing?.input || usage?.missing?.output),

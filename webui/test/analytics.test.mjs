@@ -129,6 +129,24 @@ function renderers() {
 
 const costMetric = node => node.querySelector('ui-stat-strip').data.metrics.find(m => m.key === 'cost');
 
+test('a fallback tariff is not a missing counter or a model-specific price', () => {
+  const ctx = { window: {} };
+  runInNewContext(source('core'), ctx);
+  const sample = { group: 'claude', model: 'claude-future-9', priced: true, group_rate: true, cost_usd: 5, rate_known: true, tokens_in: 1e6, tokens_out: 0, gran: 'day', bucket: 1, requests: 1, errors: 0 };
+  assert.equal(ctx.window.X.requestCost(sample), '≈$5.00');
+  assert.equal(ctx.window.X.requestCost({ ...sample, priced: false }), '≈$5.00+?');
+  const result = ledger([sample], 'day');
+  assert.equal(result.cost, 5);
+  assert.equal(result.unpriced, 0);
+  assert.equal(result.group_rate, true);
+  assert.equal(result.buckets[0].group_rate, true);
+  const keys = { tenants: [{ ...sample, tenant: 'a', models: [sample] }] };
+  const people = new SessionIndex().usersView(keys, []);
+  assert.equal(people[0].usage.group_rate, true);
+  assert.equal(people[0].usage.models[0].group_rate, true);
+  assert.equal(keyOverview(keys, people).group_rate, true);
+});
+
 test('filtered key and user model tables keep positive partials distinct from free and unknown', async () => {
   const { element, paintKeys, openUser } = renderers();
   const rows = [['part', 0.75, false], ['free', 0, true], ['unknown', 0, false]].map(([model, cost_usd, priced]) =>

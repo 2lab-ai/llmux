@@ -53,7 +53,7 @@ enum DashFormat {
 
     /// nil → `—`, never $0.00 for an absent value (old daemon). 0.42 → "$0.42".
     static func cost(_ value: Double?) -> String {
-        guard let value else { return unavailable }
+        guard let value, value >= 0, value < Double(UInt64.max) else { return unavailable }
         if value < 10 { return String(format: "$%.2f", value) }
         if value < 1_000 { return String(format: "$%.0f", value) }
         return "$" + count(UInt64(value.rounded()))
@@ -61,7 +61,7 @@ enum DashFormat {
 
     /// Only legacy clients omit a zero. An explicit incomplete price shows
     /// either the known subtotal or a dash, never a free-looking zero.
-    static func clientCost(_ value: Double?, priced: Bool? = nil) -> String? {
+    static func clientCost(_ value: Double?, priced: Bool? = nil, groupRate: Bool? = nil) -> String? {
         guard let value, value >= 0, value < Double(UInt64.max) else {
             return priced == nil ? nil : unavailable
         }
@@ -70,7 +70,12 @@ enum DashFormat {
             return priced ? cost(0) : unavailable
         }
         let amount = value < 0.01 ? "<$0.01" : cost(value)
-        return priced == false ? amount + "+?" : amount
+        return (groupRate == true ? "≈" : "") + amount + (priced == false ? "+?" : "")
+    }
+
+    static func quotedCost(_ value: Double?, priced: Bool?, groupRate: Bool?) -> String {
+        if priced == nil && groupRate != true { return cost(value) }
+        return clientCost(value, priced: priced, groupRate: groupRate) ?? unavailable
     }
 
     /// Client-usage last-seen: 0/absent → omitted (nil), never a 1970 date.
@@ -456,7 +461,7 @@ struct ActivityRowModel: Equatable {
             label: ClientNameLabel.completedLabel(entry),
             trailing: [
                 entry.tokens.map { "\(DashFormat.count($0.input))→\(DashFormat.count($0.output))" },
-                entry.costUsd.map { DashFormat.cost($0) },
+                entry.costUsd.map { DashFormat.quotedCost($0, priced: entry.priced, groupRate: entry.groupRate) },
                 entry.durationMs.map { DashFormat.duration(ms: $0) },
             ]
             .compactMap { $0 }
@@ -475,7 +480,7 @@ struct ActivityRowModel: Equatable {
                 ? (receipt.elapsedMs.map { DashFormat.duration(ms: $0) } ?? "in flight")
                 : [
                     receipt.tokens.map { "\(DashFormat.count($0.input))→\(DashFormat.count($0.output))" },
-                    receipt.costUsd.map { DashFormat.cost($0) },
+                    receipt.costUsd.map { DashFormat.quotedCost($0, priced: receipt.priced, groupRate: receipt.groupRate) },
                     receipt.durationMs.map { DashFormat.duration(ms: $0) },
                 ]
                 .compactMap { $0 }

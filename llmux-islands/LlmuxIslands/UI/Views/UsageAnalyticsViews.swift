@@ -349,7 +349,7 @@ struct UsageSummaryCards: View {
             card("Requests", DashFormat.count(totals.requests), nil)
             card("Tokens", DashFormat.count(totals.totalTokens), nil)
             // nil cost (old daemon) renders `—`, never $0.00.
-            card("Cost", DashFormat.cost(totals.costUsd), costCaption)
+            card("Cost", DashFormat.quotedCost(totals.costUsd, priced: totals.priced, groupRate: totals.groupRate), costCaption)
             card(
                 "Errors",
                 DashFormat.percent(DashFormat.errorRate(errors: totals.errors, requests: totals.requests)),
@@ -439,7 +439,8 @@ struct UsageModelRow: View {
             MetricText("\(DashFormat.count(row.requests)) req", width: 54)
             // Absent cost (old daemon / no pricing) = omitted, not `—` (#68).
             if let costUsd = row.costUsd {
-                MetricText(DashFormat.cost(costUsd), width: 44)
+                MetricText(DashFormat.quotedCost(costUsd, priced: row.priced, groupRate: row.groupRate))
+                    .fixedSize(horizontal: true, vertical: false)
             }
             Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                 .font(.system(size: 8, weight: .semibold))
@@ -508,7 +509,7 @@ struct UsageClientRow: View {
                 width: 44,
                 color: client.errors > 0 ? TerminalColors.red.opacity(0.8) : nil
             )
-            if let cost = DashFormat.clientCost(client.costUsd, priced: client.priced) {
+            if let cost = DashFormat.clientCost(client.costUsd, priced: client.priced, groupRate: client.groupRate) {
                 MetricText(cost).fixedSize(horizontal: true, vertical: false)
             }
             if let seen = DashFormat.clientLastSeen(client.lastSeenMs, now: now) {

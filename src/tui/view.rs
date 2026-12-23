@@ -423,6 +423,7 @@ impl DashboardView {
                     client_name,
                     cost_usd,
                     priced,
+                    group_rate,
                     sub_usage,
                     price_class,
                 } => Completed {
@@ -466,6 +467,7 @@ impl DashboardView {
                             .map(|known| crate::pricing::RequestPrice {
                                 usd: *cost_usd,
                                 priced: known,
+                                group_rate: *group_rate,
                             }),
                     },
                 },

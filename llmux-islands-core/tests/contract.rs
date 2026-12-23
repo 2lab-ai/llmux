@@ -68,6 +68,59 @@ fn client_prices_preserve_complete_partial_and_legacy_rows_in_the_ui_contract() 
 }
 
 #[test]
+fn price_source_and_partial_status_survive_native_projection() {
+    let mut d: Value =
+        serde_json::from_str(include_str!("../fixtures/dashboard-current.json")).unwrap();
+    d["client_usage"] = serde_json::json!([{"client":"fixture", "requests":1, "ok":1, "errors":0, "tokens_in":1, "tokens_out":1}]);
+    for path in [
+        "/totals",
+        "/model_usage/0",
+        "/client_usage/0",
+        "/activity/completed/0",
+    ] {
+        let row = d.pointer_mut(path).unwrap();
+        row["cost_usd"] = 0.25.into();
+        row["group_rate"] = true.into();
+        row["priced"] = false.into();
+    }
+    d["activity"]["completed"][0]["aborted"] = true.into();
+    let doc: DashboardDoc = serde_json::from_value(d).unwrap();
+    let state = serde_json::to_value(derive_ui_state(&doc, &DeriveOptions::default(), 0)).unwrap();
+    let stats = &state["statistics"];
+    let receipt = stats["activity_receipts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "request")
+        .unwrap();
+    for row in [
+        &stats["overview"],
+        &stats["models"][0],
+        &stats["clients"][0],
+        receipt,
+    ] {
+        assert_eq!(row["cost_usd"], 0.25);
+        assert_eq!(row["priced"], false, "{row}");
+        assert_eq!(row["group_rate"], true, "{row}");
+    }
+    assert_eq!(receipt["status"], 200);
+    assert_eq!(receipt["error"], true);
+    let schema: Value =
+        serde_json::from_str(include_str!("../contract/ui-contract.schema.json")).unwrap();
+    assert!(schema_errors(&schema, &state).is_empty());
+    for path in [
+        "/statistics/overview",
+        "/statistics/models/0",
+        "/statistics/clients/0",
+        "/statistics/activity_receipts/0",
+    ] {
+        let mut bad = state.clone();
+        bad.pointer_mut(path).unwrap()["group_rate"] = "true".into();
+        assert!(!schema_errors(&schema, &bad).is_empty(), "{path}");
+    }
+}
+
+#[test]
 fn initial_ui_state_validates_before_the_first_dashboard_response() {
     let schema: Value = serde_json::from_str(include_str!("../contract/ui-contract.schema.json"))
         .expect("schema JSON");

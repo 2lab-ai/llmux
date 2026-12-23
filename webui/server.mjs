@@ -612,15 +612,15 @@ async function handler(req, res) {
         const f = sessions.files.get(sid);
         try { if (f) fsz = fs.statSync(f).size; } catch {}
       }
-      // A later poll can solve a rate even after the request left the daemon's ring.
-      let estimate = 0, incomplete = 0;
+      // Two estimates can move in opposite directions without changing the
+      // total. Include each unresolved quote in the detail page revision.
+      const estimates = [];
       if (s) for (const row of s.rows.values()) {
         if (row.cost_usd != null && row.priced !== false) continue;
         const quote = sessions.quote(row);
-        estimate += quote.cost;
-        if (quote.costIncomplete) incomplete++;
+        estimates.push([row.id, row.at_ms, quote.cost, quote.costIncomplete, !!quote.group_rate]);
       }
-      const priceVersion = `${s?.quoteVersion || 0}:${estimate}:${incomplete}`;
+      const priceVersion = `${s?.quoteVersion || 0}:${estimates.length ? digest(estimates) : ''}`;
       const v = `${s ? s.rows.size : 0}:${s ? s.last_ms : 0}:${s ? s.inflight.length : 0}:${fsz}:${sessions.modelRevision}:${priceVersion}`;
       if (url.searchParams.get('v') === v) return sendJson({ same: true, v });
       const chat = await sessions.chat(sid, fetchRaw);

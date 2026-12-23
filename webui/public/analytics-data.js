@@ -32,13 +32,14 @@ export const costOf = row => Number.isFinite(row?.cost_usd) && row.cost_usd >= 0
 export const ledgerCost = row => row.priced === false && row.rate_known !== true ? null : costOf(row);
 
 function subtotal(rows, read) {
-  let cost = null, unpriced = 0;
+  let cost = null, unpriced = 0, group_rate = false;
   for (const row of rows) {
     const amount = read(row);
     if (amount !== null) cost = (cost ?? 0) + amount;
+    if (amount > 0 && row.group_rate) group_rate = true;
     if (amount === null || row.priced === false) unpriced++;
   }
-  return { cost, unpriced };
+  return { cost, unpriced, group_rate };
 }
 
 export function keyOverview(keys, users) {
@@ -60,7 +61,7 @@ export function keyOverview(keys, users) {
     const r = row.usage;
     (r && (r.requests || r.tokens_in || r.tokens_out || r.cost_usd || r.models?.length) ? used : idle).push(row);
   }
-  const { cost, unpriced } = subtotal(keys.tenants, costOf);
+  const { cost, unpriced, group_rate } = subtotal(keys.tenants, costOf);
   return {
     used, idle,
     activeKeys: used.filter(u => !u.system).length,
@@ -69,7 +70,7 @@ export function keyOverview(keys, users) {
     errors: sum(keys.tenants, t => t.errors),
     tokens: sum(keys.tenants, t => t.tokens_in + t.tokens_out),
     tokensIncomplete: keys.tenants.some(t => t.missing?.input || t.missing?.output),
-    cost: keys.tenants.length ? cost : 0, costIncomplete: unpriced > 0,
+    cost: keys.tenants.length ? cost : 0, costIncomplete: unpriced > 0, group_rate,
   };
 }
 
@@ -90,13 +91,14 @@ export function hourlyBars(users) {
       hour.requests += h.req || 0;
       hour.errors += h.err || 0;
       hour.incomplete ||= h.costIncomplete;
+      hour.group_rate ||= h.group_rate;
     }
   });
   const bars = [...hours].sort(([a], [b]) => a - b).map(([at, h]) => {
     const date = new Date(at);
     const label = date.getHours() + '시';
     const title = (date.getMonth() + 1) + '/' + date.getDate() + ' ' + label + ' · 요청 ' + h.requests + '건 · 오류 ' + h.errors + '건' +
-      (h.incomplete ? ' · 일부 비용 미포함' : '');
+      (h.incomplete ? ' · 일부 비용 미포함' : '') + (h.group_rate ? ' · 공급자 기본 단가 포함' : '');
     return { key: String(at), label, title, values: h.values, value: h.values.p0 ?? null };
   });
   return { bars, series: series.length > 1 ? series : undefined };

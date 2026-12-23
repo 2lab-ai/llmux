@@ -1357,7 +1357,7 @@ served speed.
 
 | Fact | When | Rates |
 | --- | --- | --- |
-| Long context | The prompt (input + cache reads + cache writes) is over 272,000 tokens on a listed GPT row, 200,000 or more on `grok-4.5` / `grok-4.6` / `grok-4.7` / `grok-4.7-build` / `grok-4.7-build-fast` (and the grok fallback), over 100,000 on `claude-haiku-5-5`. Built-in data, not configurable. | The whole request at the long rates below. |
+| Long context | The prompt (input + cache reads + cache writes) is over 272,000 tokens on a listed GPT row, 200,000 or more on `grok-4.3` / `grok-4.5` / `grok-4.6` / `grok-4.7` / `grok-4.7-build` / `grok-4.7-build-fast` (and the grok fallback), over 100,000 on `claude-haiku-5-5`. Built-in data, not configurable. | The whole request at the long rates below. |
 | Fast | The request was served at the Fast tier: codex Fast mode (the requested `service_tier: "priority"`: the codex backend does not report the tier that served a request — it answered `"default"` to every priority request in llmux's raw-io capture) or Claude fast mode (the response's `usage.speed: "fast"`). | The Fast rates below; Claude fast mode is 2× every standard rate on Fable 5.2, Mythos 5.2, Opus 5.5, Opus 5 and Opus 4.8 ($16 / $80, $16 / $80, $8 / $40, $10 / $50, $10 / $50, cache rates doubled too). Rows with no fast price stay standard — Opus 5.6 among them: its fast mode is not GA on the Claude API or subscription plans (read 2026-12-22). |
 | US-only inference | The response's `usage.inference_geo` is `"us"` (claude group). | 1.1× every rate the other facts select (on top of fast mode, and of Haiku 5.5's long tier), on Claude 4.6 and later rows. |
 | Dated rates | The request's UTC day is on or after a built-in rate change (the pricing page names no time zone, so the change is at 00:00 UTC). | That change's rates. |
@@ -1385,6 +1385,7 @@ pages:
 | gpt-5.6-terra | > 272,000 | $4 / $0.40 / $5 / $10 / $18 | 2× Standard | 2× long |
 | gpt-5.6-luna | > 272,000 | $0.40 / $0.04 / $0.50 / $1 / $1.80 | 2× Standard | 2× long |
 | gpt-5.5 | > 272,000 | $10 / $1 / $10 (input rate) / $10 / $45 | $12.50 / $1.25 / $75 (2.5×) | long rates (none published) |
+| grok-4.3 ([xAI](https://docs.grok.com/developers/pricing), read 2026-12-18; below 200,000: $1.25 / $0.20 / $1.25 / — / $2.50) | ≥ 200,000 | $2.50 / $0.40 / $2.50 (input rate) / — / $5 | — | — |
 | grok-4.5 | ≥ 200,000 | $4 / $0.60 / $4 (input rate) / — / $12 | — | — |
 | grok-4.6, grok-4.7, grok-4.7-build | ≥ 200,000 | $4 / $1.00 / $4 (input rate) / — / $12 | — | — |
 | grok-4.7-build-fast (Grok 4.7 Fast, read 2026-11-21; below 200,000: $4 / $1.00 / $4 / — / $12) | ≥ 200,000 | $6 / $1.50 / $6 (input rate) / — / $18 | — | — |

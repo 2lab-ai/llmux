@@ -35,7 +35,13 @@ pub struct Classified {
 /// Shared by activity labels and pricing. The query can contain arbitrary
 /// client data and must never change the operation being billed.
 pub(crate) fn is_token_count(path: &str) -> bool {
-    path.split('?').next() == Some("/v1/messages/count_tokens")
+    let route = path.split('?').next().unwrap_or(path);
+    route == "/v1/messages/count_tokens"
+        || (route.starts_with("/v1beta/")
+            && matches!(
+                super::genai::parse_target(route),
+                Ok((_, super::genai::Method::CountTokens))
+            ))
 }
 
 /// Classify one inbound request. `path` is the request path (for the

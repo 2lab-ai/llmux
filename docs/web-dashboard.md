@@ -275,7 +275,7 @@ charts use the daemon’s bucketed history, which may be incomplete.
 | `$0` | The price is known to be zero. Local answers and native Claude token counts cost nothing. They count as requests, not measured inferences. |
 | `$0.750+?` or **추정 비용 (일부)** | The known subtotal is $0.75 in this example. **일부 비용 미포함** means some costs are missing. The subtotal still contributes to the total. |
 | `—` | No amount can be shown. An incomplete quote with a zero subtotal is not a free request. An absent token count is not a measured zero either. |
-| `≈` | An estimate, for example from older activity with no saved quote. |
+| `≈` | An estimate: older activity with no saved quote, or a model without its own price, charged at its provider’s default rate. |
 
 A dispatched inference without usage has an incomplete price. If only one
 side was reported, `tokens.missing.input` or `tokens.missing.output` marks
@@ -284,7 +284,8 @@ count with `+?` includes only the measured tokens. The key drawer and its
 model rows track input and output separately. A missing price alone never
 hides a measured zero.
 
-For requests, keys and models, `priced: false` marks an incomplete price.
+For requests, keys and models, `priced: false` marks an incomplete price and
+`group_rate: true` an amount that includes a provider default rate.
 In **기간별**, only a row with `rate_known: true` can contribute a partial
 `cost_usd`. Older ledger rows without this evidence cannot establish a charge.
 
@@ -353,6 +354,13 @@ will compact the conversation.
   is 75%. Older history and custom catalogs without a hint also use the public
   row. A zero hint means an unresolved override. Unknown capacity or no
   measurement hides the percentage.
+- **Model changes during a turn**: a picker override, including an unresolved
+  one, belongs to the selected row. If Grok 4.5 serves a 4.7 request, the
+  dashboard uses 4.5’s catalog window, not either picker override. The two
+  4.7 Build names keep the 4.7 window but retain their own billing IDs.
+  For Claude Messages, the [1M beta](faq.md#does-a-bare-claude-opus-46-request-get-a-1m-meter)
+  selects the serving model’s extended row if it exists, even after fallback.
+  The router records this choice at completion. It does not rewrite old history.
 
 ### Session identity
 

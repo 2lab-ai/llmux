@@ -186,7 +186,7 @@ export function createDetail(ctx, onClose, hostName) {
       return `<button type="button" class="ins${i.open && c.status === 'running' ? ' live' : ''}" data-g="${E(i.i)}">
         <span class="ins-n">#${E(i.i)}</span>
         <span class="ins-b"><span class="ins-t">${E(i.text || '(지시 이전 작업)')}</span>
-          <span class="ins-m">${i.at ? X.when(i.at) : ''}${i.durationMs != null ? ' · ' + dur(i.durationMs) : ''} · 도구 ${E(i.toolCount)}${top ? ` (${E(top)})` : ''}${i.edits ? ' · 파일 수정 ' + E(i.edits) : ''}${i.agents ? ' · 에이전트 ' + E(i.agents) : ''} · 요청 ${E(i.requests)} · ${E(X.partialUsd(i.cost, i.costIncomplete))}${i.errors ? ` · <b class="bad">오류 ${E(i.errors)}</b>` : ''}</span>
+          <span class="ins-m">${i.at ? X.when(i.at) : ''}${i.durationMs != null ? ' · ' + dur(i.durationMs) : ''} · 도구 ${E(i.toolCount)}${top ? ` (${E(top)})` : ''}${i.edits ? ' · 파일 수정 ' + E(i.edits) : ''}${i.agents ? ' · 에이전트 ' + E(i.agents) : ''} · 요청 ${E(i.requests)} · ${E(X.partialUsd(i.cost, i.costIncomplete, i.group_rate))}${i.errors ? ` · <b class="bad">오류 ${E(i.errors)}</b>` : ''}</span>
           ${i.final ? `<span class="ins-f">→ ${E(i.final)}</span>` : ''}</span></button>`;
     }).join('');
     const files = ov.files.slice(0, 40).map(f => `<div class="file"><span class="fp" title="${E(f.path)}">${E(relPath(f.path, c.cwd))}</span><span class="fn">${E(f.edits)}회${f.added || f.removed ? ` <i class="add">+${E(f.added)}</i> <i class="del">−${E(f.removed)}</i>` : ''}</span></div>`).join('');
@@ -210,7 +210,7 @@ export function createDetail(ctx, onClose, hostName) {
     $('ov-stats').data = {
       layout: 'line', label: '작업 통계',
       metrics: [
-        X.costMetric(c.costEst, c.costIncomplete, 'llmux 단가로 계산'),
+        X.costMetric(c.costEst, c.costIncomplete, 'llmux 단가로 계산', c.group_rate),
         { key: 'req', label: '요청', value: c.requests, format: 'int', hint: `메인 ${c.mainRequests} · 서브에이전트 ${c.subagentRequests} · 부속 ${c.sideRequests}` },
         { key: 'tok', label: '토큰', value: (c.tokens_in || 0) + (c.tokens_out || 0), format: 'tokens', hint: `출력 ${X.n(c.tokens_out)}` },
         { key: 'ins', label: '지시', value: ov.instructions.filter(i => i.text).length, format: 'int' },
@@ -289,7 +289,7 @@ export function createDetail(ctx, onClose, hostName) {
       if (lastNarr && (g !== last || (st.detail.card && st.detail.card.status !== 'running'))) lastNarr.kind = 'final';
       return {
         id: g.id, ref: g.i ? '#' + g.i : undefined, title: g.text ? g.text.slice(0, 160) : '지시 이전 작업', at: g.at, count: g.entries.length, open,
-        meta: info ? [info.durationMs != null ? { label: '소요', value: dur(info.durationMs) } : null, { label: '도구', value: String(info.toolCount) }, { label: '요청', value: String(info.requests) }, { label: '비용', value: X.partialUsd(info.cost, info.costIncomplete) }].filter(Boolean) : undefined,
+        meta: info ? [info.durationMs != null ? { label: '소요', value: dur(info.durationMs) } : null, { label: '도구', value: String(info.toolCount) }, { label: '요청', value: String(info.requests) }, { label: '비용', value: X.partialUsd(info.cost, info.costIncomplete, info.group_rate) }].filter(Boolean) : undefined,
         entries: g.text ? [{ id: g.id + '-i', kind: 'instruction', at: g.at, text: g.text }, ...items] : items,
       };
     });
@@ -432,9 +432,9 @@ export function createDetail(ctx, onClose, hostName) {
     status: r.status >= 400 || r.aborted ? 'failed' : 'done',
     startedAt: r.at_ms - (r.duration_ms || 0), endedAt: r.at_ms, durationMs: r.duration_ms,
     tokens: r.tokens ? { input: X.count(r.tokens, 'input'), output: X.count(r.tokens, 'output'), cacheRead: r.tokens.cache_read, cacheWrite: r.tokens.cache_creation } : undefined,
-    costUsd: r.costIncomplete && !r.cost ? undefined : r.cost, approx: r.costIncomplete || r.cost_usd == null,
+    costUsd: r.costIncomplete && !r.cost ? undefined : r.cost, approx: r.costIncomplete || r.cost_usd == null || !!r.group_rate,
     canOpen: true,
-    notes: [r.costIncomplete ? { label: '비용', value: r.cost ? X.incompleteCost : `— · ${X.incompleteCost}` } : null,
+    notes: [r.group_rate ? { label: '단가', value: X.groupRate } : null, r.costIncomplete ? { label: '비용', value: r.cost ? X.incompleteCost : `— · ${X.incompleteCost}` } : null,
       { label: '계정', value: X.short(r.account) }, { label: '첫 바이트', value: X.ms(r.ttfb_ms) }, r.status >= 400 ? { label: '상태', value: String(r.status) } : null].filter(Boolean),
   });
   // Each loaded page is its own <ui-task-runs>: adding a page draws only that page, never the whole list again

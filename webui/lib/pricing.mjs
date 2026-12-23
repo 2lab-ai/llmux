@@ -37,7 +37,13 @@ export function classKey(c) {
     .filter(Boolean).join(',');
 }
 
-const rateKey = (model, c) => { const k = classKey(c); return k ? `${model}|${k}` : model; };
+// Historical model labels can occur on several providers with different
+// tariffs. Old documents with no group retain their original lookup key.
+const modelKey = (model, group) => group ? JSON.stringify([group, model]) : model;
+const rateKey = (model, c, group) => {
+  const k = classKey(c), id = modelKey(model, group);
+  return k ? `${id}|${k}` : id;
+};
 
 // A share's `tokens` (activity shape) under the usage-row column names.
 const SHARE_FIELD = { tokens_in: 'input', tokens_out: 'output', cache_read: 'cache_read', cache_creation: 'cache_creation', cache_creation_extended: 'cache_creation_extended', web_search_requests: 'web_search_requests' };
@@ -46,12 +52,12 @@ const SHARE_FIELD = { tokens_in: 'input', tokens_out: 'output', cache_read: 'cac
  *  model, each priced share under its class. An unbilled share costs 0 and is not solved. */
 function samples(u) {
   const all = (u.price_classes || []).filter(s => s && s.class);
-  const std = { key: u.model, cost_usd: (u.cost_usd || 0) - all.reduce((a, s) => a + (s.cost_usd || 0), 0) };
+  const std = { key: modelKey(u.model, u.group), cost_usd: (u.cost_usd || 0) - all.reduce((a, s) => a + (s.cost_usd || 0), 0) };
   for (const [f, t] of Object.entries(SHARE_FIELD)) std[f] = (u[f] || 0) - all.reduce((a, s) => a + ((s.tokens || {})[t] || 0), 0);
   const out = [std];
   for (const s of all) {
     if (s.class.unbilled) continue;
-    const x = { key: rateKey(u.model, s.class), cost_usd: s.cost_usd || 0 };
+    const x = { key: rateKey(u.model, s.class, u.group), cost_usd: s.cost_usd || 0 };
     for (const [f, t] of Object.entries(SHARE_FIELD)) x[f] = (s.tokens || {})[t] || 0;
     out.push(x);
   }
@@ -104,7 +110,7 @@ export function solveRates(usageStats) {
     for (const x of samples(u)) {
       if (allowZero ? !(x.cost_usd >= 0) || !COLS.some(c => c.get(x) > 0) : !(x.cost_usd > 0)) continue;
       if (!byModel.has(x.key)) byModel.set(x.key, []);
-      byModel.get(x.key).push(x);
+      byModel.get(x.key).push({ ...x, group_rate: u.group_rate });
     }
   }
   const out = new Map();
@@ -139,6 +145,7 @@ export function solveRates(usageStats) {
     if (!Object.keys(rate).length) continue;
     if (!seen.some(c => c.key === 'ce')) rate.ce = rate.cc;
     if (!seen.some(c => c.key === 'cc')) rate.cc = rate.ce;
+    if (rows.some(r => r.group_rate)) rate.group_rate = true;
     out.set(model, rate);
   }
   return out;
@@ -147,13 +154,17 @@ export function solveRates(usageStats) {
 /** Average cost per request per model — the fallback when a model's rates cannot be solved. A row's
  *  `sub_cost_usd` (#278: advisor / compaction / billed fallback work other requests ran on this
  *  model) is not any of its requests' cost, so it is left out of the average. */
-export function avgPerRequest(modelUsage) {
+export function avgPerRequest(modelUsage, defaults = new Set()) {
   const m = new Map();
   for (const u of modelUsage || []) {
     const requests = u.requests - (u.non_inference_requests || 0);
     if (!(requests > 0) || u.priced === false || u.cost_usd == null) continue;
     const own = u.cost_usd - (u.sub_cost_usd || 0);
-    if (own > 0 || (own === 0 && u.priced === true)) m.set(u.model, own / requests);
+    if (own > 0 || (own === 0 && u.priced === true)) {
+      const key = modelKey(u.model, u.group);
+      m.set(key, own / requests);
+      if (u.group_rate) defaults.add(key);
+    }
   }
   return m;
 }
@@ -179,8 +190,10 @@ function countQuote(t, r) {
 
 /** The solved rates for `model` in price class `cls`: the class's own, else the model's standard
  *  rates (an estimate below the real class price), else none. */
-export function ratesFor(rates, model, cls) {
+export function ratesFor(rates, model, cls, group) {
   if (!rates) return null;
+  const scoped = rates.get(rateKey(model, cls, group)) || rates.get(modelKey(model, group));
+  if (scoped || !group) return scoped || null;
   return rates.get(rateKey(model, cls)) || rates.get(model) || null;
 }
 
@@ -189,14 +202,20 @@ export function hasUsage(t) {
   return !!(t && (t.input || t.output || t.cache_read || t.cache_creation || t.web_search_requests));
 }
 
-// A bucket combines counters only within one (model, class, request vs sub-usage).
+// A bucket combines counters only within one (group, model, class, request vs sub-usage).
 // Sub-usages have no requests of their own and never take a per-request average.
-export function estimateTokens(model, t, cls, rates, avg, requests) {
+export function estimateTokens(model, t, cls, rates, avg, requests, defaults, group) {
   if (!hasUsage(t) || cls?.unbilled || cls?.non_inference) return { cost: 0, costIncomplete: false };
-  const r = ratesFor(rates, model, cls);
-  if (r) return countQuote(t, r);
-  const unit = requests ? avg?.get(model) : null;
-  return { cost: (unit ?? 0) * requests, costIncomplete: unit == null };
+  const r = ratesFor(rates, model, cls, group);
+  if (r) {
+    const quote = countQuote(t, r);
+    if (r.group_rate && quote.cost > 0) quote.group_rate = true;
+    return quote;
+  }
+  const scoped = modelKey(model, group);
+  const key = avg?.has(scoped) ? scoped : model;
+  const unit = requests ? avg?.get(key) : null;
+  return { cost: (unit ?? 0) * requests, costIncomplete: unit == null, group_rate: unit > 0 && !!defaults?.has(key) };
 }
 
 // A partial quote is a subtotal, not permission to price every component again.
@@ -207,8 +226,17 @@ export function reportedCost(row) {
   return row.cost_usd ?? null;
 }
 
-const freeCount = row => row.method === 'POST' && typeof row.path === 'string' &&
-  row.path.split('?', 1)[0] === '/v1/messages/count_tokens' && !hasUsage(row.tokens);
+function freeCount(row) {
+  if (row.method !== 'POST' || typeof row.path !== 'string' || hasUsage(row.tokens)) return false;
+  const path = row.path.split('?', 1)[0];
+  if (path === '/v1/messages/count_tokens') return true;
+  const target = /^\/v1beta(?:\/v1beta)?\/models\/(.+)$/.exec(path);
+  if (!target) return false;
+  try {
+    const decoded = decodeURIComponent(target[1]).replace(/^models\//, '');
+    return decoded.endsWith(':countTokens') && !!decoded.slice(0, -':countTokens'.length).trim();
+  } catch { return false; }
+}
 
 // Only freshly parsed JSONL needs this: old writers defaulted each counter
 // independently. A saved quote still owns its price.
@@ -246,16 +274,17 @@ export function incompleteMeasurement(row, cost) {
  *  row's sub-usages), else priced from tokens — the request's own at its model's rates plus each
  *  sub-usage (#278: advisor / compaction / billed fallback attempt) at its own model's rates. A
  *  sub-usage on a model with no solved rate adds nothing (a per-request average would overcount). */
-export function rowQuote(row, rates, avg) {
+export function rowQuote(row, rates, avg, defaults) {
   const cost = reportedCost(row);
   const costIncomplete = incompleteMeasurement(row, cost);
-  if (cost != null) return { cost, costIncomplete };
-  const quote = estimateTokens(row.model, row.tokens, row.price_class, rates, avg, 1);
+  if (cost != null) return { cost, costIncomplete, group_rate: row.group_rate === true };
+  const quote = estimateTokens(row.model, row.tokens, row.price_class, rates, avg, 1, defaults, row.group);
   quote.costIncomplete ||= costIncomplete;
   for (const s of row.sub_usage || []) {
-    const sub = estimateTokens(s.model || row.model, s.tokens, s.price_class, rates, avg, 0);
+    const sub = estimateTokens(s.model || row.model, s.tokens, s.price_class, rates, avg, 0, defaults, row.group);
     quote.cost += sub.cost;
     quote.costIncomplete ||= sub.costIncomplete;
+    if (sub.group_rate) quote.group_rate = true;
   }
   return quote;
 }

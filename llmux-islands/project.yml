@@ -85,6 +85,7 @@ targets:
       - path: LlmuxIslands/Settings/LlmuxSettings.swift
       # Pure Swift decode mirror of Rust's versioned UiState JSON contract.
       - path: LlmuxIslands/SharedCore/SharedUiState.swift
+      - path: LlmuxIslands/SharedCore/SharedUiProjection.swift
       - path: LlmuxIslands/SharedCore/SharedCoreEffect.swift
       # Foundation-only tile Pool menu rows and pool label (`.prd/28`).
       - path: LlmuxIslands/Dashboard/PoolMenu.swift

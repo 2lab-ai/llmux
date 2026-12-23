@@ -295,6 +295,22 @@ test('session HTTP poll refreshes on quote-only and estimate-only changes', asyn
   assert.equal(withContext.priceVersion, free.priceVersion);
   assert.equal(withContext.card.context.pct, 0.5);
   assert.equal((await poll(withContext.v)).same, true);
+  // The two request prices move in opposite directions. Neither a total nor
+  // a count of incomplete rows identifies the now stale detail page.
+  index.addRow({ ...call, id: 28, model: 'second', sub_usage: [], cost_usd: null, priced: undefined, _hist: true });
+  const prices = (a, b) => index.ingest({ usage_stats: [[model, a], ['second', b]].map(([model, cost_usd]) =>
+    ({ gran: 'hour', model, tokens_in: 1e6, priced: true, cost_usd })) });
+  prices(3, 4);
+  const one = await poll();
+  assert.equal(one.card.costEst, 7);
+  prices(4, 3);
+  const swapped = await poll(one.v);
+  assert.equal(swapped.card?.costEst, 7);
+  assert.notEqual(swapped.priceVersion, one.priceVersion);
+  const page = await requests();
+  assert.deepEqual(page.filter(r => r.id >= 27).map(r => [r.id, r.cost]), [[28, 3], [27, 4]]);
+  prices(4, 3);
+  assert.equal((await poll(swapped.v)).same, true);
 });
 
 test('a live subtotal replaces only its legacy estimate, leaving free and unquoted rows intact', () => {
@@ -542,11 +558,77 @@ test('one-sided legacy zeros keep the measured subtotal but not a complete price
   }
 });
 
+test('unquoted activity cannot inherit another provider’s average or model rate', () => {
+  const shared = { gran: 'hour', model: 'unlisted', requests: 1, tokens_in: 1e6, group_rate: true, priced: true, rate_known: true };
+  const samples = [{ ...shared, group: 'claude', cost_usd: 5 }, { ...shared, group: 'grok', cost_usd: 2 }];
+  for (const rows of [samples, [...samples].reverse()]) {
+    for (const solve of [true, false]) {
+      const ix = new SessionIndex();
+      ix.ingest({ model_usage: rows, usage_stats: solve ? rows : [] });
+      const charge = { ...row, model: shared.model, tokens: { input: 1e6, output: 0 } };
+      ix.addRow({ ...charge, id: 1, group: 'claude' });
+      ix.addRow({ ...charge, id: 2, group: 'grok' });
+      ix.addRow({ ...charge, id: 3, group: 'openrouter' });
+      ix.addRow({ ...charge, id: 4 }); // no safe choice for older history
+      ix.addRow({ ...charge, id: 5, group: 'grok', sub_usage: [{ tokens: charge.tokens }] });
+      const amounts = ix.rowsFor(sessionId).sort((a, b) => a.id - b.id).map(r => ix.quote(r));
+      assert.deepEqual(amounts.map(r => r.cost), [5, 2, 0, 0, solve ? 4 : 2]);
+      assert.deepEqual(amounts.map(r => r.costIncomplete), [false, false, true, true, !solve]);
+      assert.deepEqual(amounts.map(r => !!r.group_rate), [true, true, false, false, true]);
+      assert.equal(ix.bucketCost(hour(ix)), solve ? 11 : 9);
+      assert.equal(ix.card(ix.get(sessionId), 2000).costEst, solve ? 11 : 9);
+    }
+  }
+});
+
+test('a provider-wide price stays distinct from a model rate across matching quote updates', () => {
+  const ix = new SessionIndex();
+  const base = { ...row, model: 'claude-future-9', id: 1, tokens: { input: 1e6, output: 0 }, cost_usd: 5, priced: true, group_rate: true };
+  ix.addRow({ ...base, _hist: true });
+  const check = (estimated, value) => {
+    const c = ix.card(ix.get(sessionId), 2000), b = ix.bucketQuote(hour(ix));
+    assert.deepEqual([c.costEst, b.cost, c.costIncomplete, b.costIncomplete], [value, value, false, false]);
+    assert.deepEqual([!!c.group_rate, !!b.group_rate], [estimated, estimated]);
+  };
+  check(true, 5);
+  ix.addRow({ ...base, group_rate: false });
+  check(false, 5);
+  ix.addRow({ ...base });
+  check(true, 5);
+  ix.addRow({ ...base, group_rate: false, cost_usd: 0 });
+  check(false, 0);
+});
+
+test('legacy estimates carry the provider default through nested usage, averages and history', async () => {
+  const ix = new SessionIndex();
+  const model = 'claude-future-9';
+  const usage = { gran: 'hour', model, tokens_in: 1e6, cost_usd: 5, group_rate: true, priced: true, requests: 1 };
+  const original = { ...row, id: 1, tokens: { input: 1e6, output: 0 }, model };
+  ix.addRow(original);
+  for (const gran of [null, 'hour']) {
+    ix.ingest({ model_usage: [usage], usage_stats: gran ? [usage] : [] });
+    const card = ix.card(ix.get(sessionId), 2000), bucket = ix.bucketQuote(hour(ix));
+    assert.deepEqual([card.costEst, card.group_rate, bucket.cost, bucket.group_rate], [5, true, 5, true]);
+  }
+  ix.addRow({ ...row, id: 2, price_class: { non_inference: true }, sub_usage: [original] });
+  assert.equal(ix.bucketCost(hour(ix)), 10);
+  assert.equal(ix.quote(ix.rowsFor(sessionId).find(r => r.id === 2)).group_rate, true);
+  ix.ingest({ model_usage: [{ ...usage, group_rate: false }], usage_stats: [] });
+  assert.equal(ix.card(ix.get(sessionId)).group_rate, false);
+  assert.equal(ix.bucketQuote(hour(ix)).group_rate, false);
+});
+
 test('missing historical usage stays separate from a measured zero, a free count and a priced advisor', () => {
   const dispatched = { ...row, id: 1, group: 'claude', account: 'fixture', method: 'POST', path: '/v1/messages', tokens: null };
   for (const [extra, expected, gap] of [
     [{}, 0, true], [{ tokens: {} }, 0, true], [{ tokens: { input: 0, output: 0 } }, 0, false],
     [{ path: '/v1/messages/count_tokens?beta=1' }, 0, false],
+    [{ path: '/v1beta/models/argon:countTokens?alt=json' }, 0, false],
+    [{ path: '/v1beta/v1beta/models/models%2Fneon%3AcountTokens' }, 0, false],
+    [{ path: '/v1beta/models/x:generateContent?method=:countTokens' }, 0, true],
+    [{ path: '/v1beta/models/%FF:countTokens' }, 0, true],
+    [{ path: '/v1beta/models/:countTokens' }, 0, true],
+    [{ path: '/v1beta/models/x:countTokens', method: 'GET' }, 0, true],
     [{ path: '/v1/messages?count_tokens' }, 0, true],
     [{ method: 'GET', path: '/v1/messages/count_tokens' }, 0, true],
     [{ price_class: { non_inference: true } }, 0, false],

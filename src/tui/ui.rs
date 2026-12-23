@@ -13,6 +13,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 use twolab_tui::fact_table::{Fact, FactTable};
+use twolab_tui::ledger::Tier as UsageCostTier;
 use twolab_tui::meter::{Fill, Meter};
 use twolab_tui::packed_grid::{self, GridPlan, PackedGrid};
 use twolab_tui::spinner::SpinnerKind;
@@ -390,20 +391,24 @@ fn format_cost(usd: f64) -> String {
     }
 }
 
-/// Cells of a ledger cost column (models strip and table): the
-/// `$`, a `999,999` integer part and a `.0000` fraction — twolab-tui's
-/// `Amount::width`, so no amount up to $999,999.99 loses a digit (the
-/// 9-cell column cut `$112293.04` to `$112293.0`).
+/// Reserve the last two cells for a partial subtotal. A group-rate sign
+/// uses an integer padding cell, so even an 80-column key list keeps cost.
 const COST_COL_WIDTH: u16 =
-    (1 + twolab_tui::ledger::INT_WIDTH + twolab_tui::ledger::FRAC_WIDTH) as u16;
+    (1 + twolab_tui::ledger::INT_WIDTH + twolab_tui::ledger::FRAC_WIDTH + 2) as u16;
 
-/// A cost on twolab-tui's ledger: the decimal point in one column for every
-/// row, dollars at the row's weight, cents a tier dimmer, the `$` quietest,
-/// and `—` where the ones digit would be when the cost is unknown. A
-/// [`twolab_tui::ledger::Tier::Detail`] row (a per-model line under a total)
-/// is one tier dimmer throughout.
-fn cost_amount(usd: Option<f64>, tier: twolab_tui::ledger::Tier) -> twolab_tui::ledger::Amount {
-    twolab_tui::ledger::Amount::new(usd).tier(tier).theme(THEME)
+fn cost_amount(
+    usd: Option<f64>,
+    tier: UsageCostTier,
+    group_rate: bool,
+    partial: bool,
+) -> twolab_tui::ledger::Amount {
+    let amount = twolab_tui::ledger::Amount::new(usd).tier(tier).theme(THEME);
+    let known = amount.valid().is_some();
+    let fallback = group_rate && known;
+    amount
+        .int_width(twolab_tui::ledger::INT_WIDTH - usize::from(fallback))
+        .currency(if fallback { "~$" } else { "$" })
+        .marker(if partial && known { "+?" } else { "" })
 }
 
 /// Everything a row/pane needs that is derived once per frame.
@@ -1514,7 +1519,8 @@ fn draw_usage_overlay(
                 usage_cost_cell(
                     Some(cost),
                     UsageCostTier::Total,
-                    if bucket_unpriced { "+?" } else { "" },
+                    group.iter().any(|r| r.group_rate),
+                    bucket_unpriced,
                 ),
             ])
             .style(Style::new().add_modifier(Modifier::BOLD)),
@@ -1544,7 +1550,8 @@ fn draw_usage_overlay(
                 usage_cost_cell(
                     usage_cost_valid(m),
                     UsageCostTier::Detail,
-                    if m.priced { "" } else { "+?" },
+                    m.group_rate,
+                    !m.priced,
                 ),
             ]));
         }
@@ -1562,7 +1569,7 @@ fn draw_usage_overlay(
         Constraint::Length(8),
         Constraint::Length(8),
         Constraint::Length(8),
-        Constraint::Length(USAGE_COST_COL_WIDTH),
+        Constraint::Length(COST_COL_WIDTH),
     ];
     let body = section(frame, area, &title);
     let (table_area, track) = table_scroll_split(body, bar_pos);
@@ -1631,102 +1638,13 @@ fn usage_cost_valid(r: &crate::dashboard::UsageStatDoc) -> Option<f64> {
         .then_some(r.cost_usd)
 }
 
-/// Which display tier a Usage-table cost amount belongs to (ledger polish):
-/// bucket totals read at full strength, per-model detail rows a tier darker
-/// so the eye lands on the totals first (weight-hierarchy).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UsageCostTier {
-    Total,
-    Detail,
-}
-
-/// Width of the integer part of a Usage cost amount ("999,999" — six years
-/// of this daemon's heaviest month fits). Fixing this width is what anchors
-/// the DECIMAL POINT to one column for every row (number-tabular): amounts
-/// align like a ledger instead of drifting with their magnitude.
-const USAGE_COST_INT_WIDTH: usize = 7;
-/// `$` + integer part + `.` + up to 4 fraction digits + `+?` marker.
-const USAGE_COST_COL_WIDTH: u16 = (1 + USAGE_COST_INT_WIDTH as u16) + 1 + 4 + 2;
-
-/// One Usage-table cost cell (usage-stats ledger polish). `None` = no rate
-/// known → an explicit `—` at the ones column, never a fabricated $0.
-///
-/// Financial-display conventions, adapted to the terminal:
-/// - the decimal point sits at a FIXED column (integer part right-aligned in
-///   [`USAGE_COST_INT_WIDTH`], with thousands separators) so a column of
-///   amounts scans like a ledger;
-/// - digits ABOVE the point carry the emphasis, digits BELOW it render a
-///   tier dimmer (the eye reads dollars first, cents on demand), and the
-///   `$` sign is quieter than both;
-/// - sub-dollar amounts keep 4 fraction digits (per-request costs stay
-///   legible), dollar-plus amounts keep 2 — the point column never moves.
-fn usage_cost_cell(cost: Option<f64>, tier: UsageCostTier, marker: &str) -> Cell<'static> {
-    let (int_style, frac_style) = match tier {
-        UsageCostTier::Total => (Style::new(), Style::new().fg(THEME.muted)),
-        UsageCostTier::Detail => (
-            Style::new().fg(THEME.muted),
-            Style::new().fg(THEME.muted).add_modifier(Modifier::DIM),
-        ),
-    };
-    // The `$` sign sits at the QUIETEST tier — never louder than the
-    // fraction (on Detail rows the fraction is already at the floor, so
-    // they share it).
-    let sign_style = Style::new().fg(THEME.muted).add_modifier(Modifier::DIM);
-    // No rate known — or an INVALID amount (negative / non-finite, reachable
-    // through a pathological config `pricing` override) — renders as the
-    // explicit dash: invalid data must never dress up as a credible $0
-    // (review R1 MUST-FIX, same honesty contract as `priced: false`). The
-    // dash lands where the ones digit would be, keeping the ledger column.
-    let cost = cost.filter(|c| c.is_finite() && *c >= 0.0);
-    let Some(cost) = cost else {
-        return Cell::from(Line::from(vec![
-            Span::raw(" ".repeat(1 + USAGE_COST_INT_WIDTH - 1)),
-            Span::styled("—", frac_style),
-        ]));
-    };
-    let (int_part, frac) = usage_cost_parts(cost);
-    Cell::from(Line::from(vec![
-        Span::raw(" ".repeat(USAGE_COST_INT_WIDTH.saturating_sub(int_part.len()))),
-        Span::styled("$", sign_style),
-        Span::styled(int_part, int_style),
-        Span::styled(format!("{frac}{marker}"), frac_style),
-    ]))
-}
-
-/// Split a non-negative cost into its grouped integer part and its fraction
-/// string. Integer arithmetic on the rounded sub-units so a carry can't
-/// produce an 11-character fraction (0.99999 must render `("1", ".00")`,
-/// not `("0", ".10000")`); sub-dollar amounts keep 4 fraction digits,
-/// dollar-plus amounts 2. Grouped integers past [`USAGE_COST_INT_WIDTH`]
-/// keep rendering, merely unaligned — alignment is guaranteed up to
-/// $999,999 per bucket.
-fn usage_cost_parts(cost: f64) -> (String, String) {
-    let (dollars, frac) = if cost < 0.995 {
-        let tenths_of_mill = (cost * 10_000.0).round() as u64;
-        (
-            tenths_of_mill / 10_000,
-            format!(".{:04}", tenths_of_mill % 10_000),
-        )
-    } else {
-        let cents = (cost * 100.0).round() as u64;
-        (cents / 100, format!(".{:02}", cents % 100))
-    };
-    (group_thousands(dollars), frac)
-}
-
-/// `1234567` → `"1,234,567"` — plain thousands grouping for ledger integer
-/// parts ([`format::human_count`] compresses to `1.2M`, which a cost column
-/// must not do).
-fn group_thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
+fn usage_cost_cell(
+    cost: Option<f64>,
+    tier: UsageCostTier,
+    group_rate: bool,
+    partial: bool,
+) -> Cell<'static> {
+    Cell::from(cost_amount(cost, tier, group_rate, partial).line())
 }
 
 /// A table's scrollbar as one frame drew it (keys, sessions, usage): where
@@ -2746,7 +2664,7 @@ pub(crate) const KEYS_COLUMNS: [KeysColumn; 10] = [
     },
     KeysColumn {
         header: "cost",
-        width: USAGE_COST_COL_WIDTH,
+        width: COST_COL_WIDTH,
         shed: 5,
     },
     KeysColumn {
@@ -2849,6 +2767,7 @@ pub(crate) fn keys_rows(view: &DashboardView, chrome: &Chrome) -> Vec<KeysRow> {
                 cost: Some(crate::pricing::RequestPrice {
                     usd: m.cost_usd,
                     priced: m.priced,
+                    group_rate: m.group_rate,
                 }),
                 kind: KeysRowKind::Model,
             });
@@ -2890,6 +2809,7 @@ pub(crate) fn keys_rows(view: &DashboardView, chrome: &Chrome) -> Vec<KeysRow> {
             cost: usage.map(|t| crate::pricing::RequestPrice {
                 usd: t.cost_usd,
                 priced: t.priced,
+                group_rate: t.group_rate,
             }),
             kind: KeysRowKind::Key(state),
         });
@@ -2917,6 +2837,7 @@ pub(crate) fn keys_rows(view: &DashboardView, chrome: &Chrome) -> Vec<KeysRow> {
             cost: Some(crate::pricing::RequestPrice {
                 usd: t.cost_usd,
                 priced: t.priced,
+                group_rate: t.group_rate,
             }),
             kind: KeysRowKind::Builtin,
         });
@@ -3053,7 +2974,8 @@ fn draw_keys_overlay(
                                     } else {
                                         UsageCostTier::Total
                                     },
-                                    if quote.priced { "" } else { "+?" },
+                                    quote.group_rate,
+                                    !quote.priced,
                                 )
                             }
                             _ => Cell::from(text),
@@ -9853,13 +9775,15 @@ fn request_totals(
 }
 
 fn quote_label(quote: crate::pricing::RequestPrice) -> String {
-    if quote.priced {
-        format_cost(quote.usd)
-    } else if quote.usd > 0.0 {
-        format!("{}+?", format_cost(quote.usd))
-    } else {
-        "—".into()
+    if !quote.priced && quote.usd <= 0.0 {
+        return "—".into();
     }
+    format!(
+        "{}{}{}",
+        if quote.group_rate { "~" } else { "" },
+        format_cost(quote.usd),
+        if quote.priced { "" } else { "+?" }
+    )
 }
 
 /// Collapsed-row cell for the throughput column: `45t/s` / `7.2t/s`, `—`
@@ -11234,7 +11158,7 @@ fn model_total(m: &ModelUsageDoc) -> u64 {
 /// rates, so a row of unbilled refusals (#283) stays `$0`.
 fn model_cost(m: &ModelUsageDoc) -> Option<f64> {
     if let Some(priced) = m.priced {
-        return priced.then_some(m.cost_usd);
+        return (priced || m.cost_usd > 0.0).then_some(m.cost_usd);
     }
     if m.cost_usd > 0.0 {
         return Some(m.cost_usd);
@@ -11249,6 +11173,16 @@ fn model_cost(m: &ModelUsageDoc) -> Option<f64> {
         &crate::pricing::ClassSplit::from_shares(&m.price_classes),
         &std::collections::HashMap::new(),
     )
+}
+
+fn model_amount(m: &ModelUsageDoc) -> Line<'static> {
+    cost_amount(
+        model_cost(m),
+        UsageCostTier::Total,
+        m.group_rate,
+        m.priced == Some(false),
+    )
+    .line()
 }
 
 /// "—" when unavailable (the upstream never reported it), else a human count —
@@ -11412,7 +11346,7 @@ fn strip_fields(
         share,
         packed_grid::Field::new(format::human_count(m.requests)),
         packed_grid::Field::new(format::human_count(model_total(m))),
-        packed_grid::Field::new(cost_amount(model_cost(m), twolab_tui::ledger::Tier::Total).line()),
+        packed_grid::Field::new(model_amount(m)),
         packed_grid::Field::new(Span::styled(strip_last(m, now), dim()))
             .widest(&strip_last_widest()),
     ]
@@ -11658,9 +11592,7 @@ fn draw_models_strip(
         cells.push(Cell::from(format::human_count(model_total(m))));
         // API-equivalent cost ($) cell, right after tok (item #4), on the
         // ledger: the point in one column, every digit kept.
-        cells.push(Cell::from(
-            cost_amount(model_cost(m), twolab_tui::ledger::Tier::Total).line(),
-        ));
+        cells.push(Cell::from(model_amount(m)));
         let mut last = model_age_compact(m.last_used_ms, now);
         if m.in_flight > 0 {
             last = format!("{} in-flight", m.in_flight);
@@ -11795,7 +11727,7 @@ fn draw_models_table(
                 Cell::from(format::human_count(m.tokens_out)),
                 // API-equivalent cost ($) column, after out (item #4), on
                 // the ledger.
-                Cell::from(cost_amount(model_cost(m), twolab_tui::ledger::Tier::Total).line()),
+                Cell::from(model_amount(m)),
             ];
             if wide {
                 cells.push(Cell::from(Span::styled(opt_count(m.cache_read), dim())));
@@ -11843,8 +11775,8 @@ fn draw_models_table(
                 Constraint::Fill(1),
                 Constraint::Length(7),
                 Constraint::Length(9),
-                Constraint::Length(8),
-                Constraint::Length(8),
+                Constraint::Length(7),
+                Constraint::Length(7),
                 Constraint::Length(COST_COL_WIDTH),
                 Constraint::Length(3),
             ],
@@ -11932,11 +11864,14 @@ fn draw_model_detail(
         }),
         Fact::maybe(
             "cost",
-            if m.priced == Some(false) && m.cost_usd > 0.0 {
-                Some(format!("{}+?", twolab_tui::fact_table::money(m.cost_usd)))
-            } else {
-                model_cost(m).map(twolab_tui::fact_table::money)
-            },
+            model_cost(m).map(|amount| {
+                format!(
+                    "{}{}{}",
+                    if m.group_rate { "~" } else { "" },
+                    twolab_tui::fact_table::money(amount),
+                    if m.priced == Some(false) { "+?" } else { "" }
+                )
+            }),
         ),
         Fact::maybe(
             "tok/req",
@@ -13213,6 +13148,7 @@ mod tests {
             // Old-daemon default: tests exercise the local pricing fallback.
             cost_usd: 0.0,
             priced: None,
+            group_rate: false,
             sub_cost_usd: 0.0,
             price_classes: Vec::new(),
         }
@@ -13471,6 +13407,7 @@ mod tests {
                     tokens_out: 900,
                     missing: Default::default(),
                     priced: true,
+                    group_rate: false,
                     cost_usd: 1.25,
                     first_ms: 1_700_000_000_000,
                     last_ms: 1_700_100_000_000,
@@ -13486,6 +13423,7 @@ mod tests {
                         web_search_requests: 0,
                         missing: Default::default(),
                         priced: true,
+                        group_rate: false,
                         cost_usd: 1.25,
                         price_classes: Vec::new(),
                     }],
@@ -13501,6 +13439,7 @@ mod tests {
                     tokens_out: 5,
                     missing: Default::default(),
                     priced: true,
+                    group_rate: false,
                     cost_usd: 0.0,
                     first_ms: 1_700_000_000_000,
                     last_ms: 1_700_000_000_000,
@@ -13691,6 +13630,7 @@ mod tests {
                 tokens_out: 1,
                 missing: Default::default(),
                 priced: true,
+                group_rate: false,
                 cost_usd: 0.0,
                 first_ms: 1_700_000_000_000,
                 last_ms: 1_700_000_000_000,
@@ -13706,6 +13646,7 @@ mod tests {
                     web_search_requests: 0,
                     missing: Default::default(),
                     priced: true,
+                    group_rate: false,
                     cost_usd: 0.0,
                     price_classes: Vec::new(),
                 }],
@@ -13819,6 +13760,7 @@ mod tests {
             web_search_requests: 0,
             cost_usd: 0.1,
             priced: true,
+            group_rate: false,
             price_classes: Vec::new(),
         };
         let mut view = view_with(Vec::new());
@@ -15699,7 +15641,7 @@ mod tests {
         ]);
         assert_eq!(
             usize::from(COST_COL_WIDTH),
-            cost_amount(None, twolab_tui::ledger::Tier::Total).width()
+            cost_amount(Some(0.01), UsageCostTier::Total, true, true).width()
         );
         for overlay in [Overlay::None, Overlay::Stats] {
             let rows = render_rows(&view, &chrome_overlay(overlay), 80, 24);
@@ -15916,6 +15858,7 @@ mod tests {
             web_search_requests: 0,
             cost_usd,
             priced: true,
+            group_rate: false,
             price_classes: Vec::new(),
         }
     }
@@ -16583,6 +16526,7 @@ mod tests {
     /// the sub-dollar 4-digit fraction, and thousands grouping.
     #[test]
     fn usage_cost_parts_carry_grouping_and_subdollar_precision() {
+        use twolab_tui::format::{cost_parts as usage_cost_parts, group_thousands};
         assert_eq!(usage_cost_parts(0.99999), ("1".into(), ".00".into()));
         assert_eq!(usage_cost_parts(0.0076), ("0".into(), ".0076".into()));
         assert_eq!(usage_cost_parts(0.0), ("0".into(), ".0000".into()));
@@ -19166,6 +19110,28 @@ mod tests {
                 "{row} / {detail}"
             );
             assert!(!row.contains("$1.5000") && !detail.contains("$1.5000"));
+        }
+    }
+
+    #[test]
+    fn metering_model_costs_show_the_positive_subtotal_in_both_tables() {
+        let mut model = model_row("claude", "claude-opus-5-5", 1_000_000, 0);
+        model.missing.output = true;
+        model.priced = Some(false);
+        model.cost_usd = 4.0;
+        let view = view_with(vec![model]);
+        for overlay in [Overlay::None, Overlay::Stats] {
+            for w in [80, 160] {
+                let rows = render_rows(&view, &chrome_overlay(overlay), w, 24);
+                // At 160 cells, the detail heading repeats the model name
+                // beside the table header. Check the cost in the table row.
+                assert!(
+                    rows.iter()
+                        .any(|r| r.contains("claude-opus-5-5") && r.contains("$4.00+?")),
+                    "{w}: {}",
+                    rows.join("\n")
+                );
+            }
         }
     }
 
@@ -22742,6 +22708,7 @@ mod tests {
             endpoints: Vec::new(),
             cost_usd: 0.0,
             priced: None,
+            group_rate: false,
             sub_cost_usd: 0.0,
             price_classes: Vec::new(),
         }]);

@@ -66,13 +66,17 @@ const zeroCounts = () => Object.fromEntries(COUNTS.map(k => [k, 0]));
 function addCost(bucket, row, sign) {
   const cost = reportedCost(row);
   if (incompleteMeasurement(row, cost)) bucket.incomplete += sign;
-  if (cost != null) { bucket.cost += sign * cost; return; }
+  if (cost != null) {
+    bucket.cost += sign * cost;
+    if (row.group_rate) bucket.groupRates += sign;
+    return;
+  }
   const add = (usage, request) => {
     const { tokens, price_class: cls } = usage;
     if (!hasUsage(tokens) || cls?.unbilled || cls?.non_inference) return;
-    const model = usage.model || row.model, key = JSON.stringify([model, classKey(cls), request]);
+    const model = usage.model || row.model, key = JSON.stringify([row.group, model, classKey(cls), request]);
     let t = bucket.models.get(key);
-    if (!t) { t = { model, cls, requests: 0, ...zeroCounts() }; bucket.models.set(key, t); }
+    if (!t) { t = { group: row.group, model, cls, requests: 0, ...zeroCounts() }; bucket.models.set(key, t); }
     // A sub-inference has its own rates but is not another request for the average fallback.
     if (request) t.requests += sign;
     for (const k of COUNTS) t[k] += sign * (tokens[k] || 0);
@@ -123,7 +127,7 @@ export class SessionIndex {
     this.meta = new Map();       // sid -> parsed raw-io meta (remote sessions)
     this.metaQueue = [];
     this.metaBusy = false;
-    this.rates = new Map(); this.avg = new Map();
+    this.rates = new Map(); this.avg = new Map(); this.defaultAverages = new Set();
     this.models = new Map();     // exact catalog id or alias -> catalog row
     this.modelRevision = 0;
     this.fetchRaw = fetchRaw;
@@ -141,11 +145,12 @@ export class SessionIndex {
     return s;
   }
 
-  quote(r) { return rowQuote(r, this.rates, this.avg); }
+  quote(r) { return rowQuote(r, this.rates, this.avg, this.defaultAverages); }
 
   // Feed the raw daemon dashboard doc (before any slimming — it carries user_id).
   ingest(doc) {
-    this.avg = avgPerRequest(doc.model_usage);
+    this.defaultAverages.clear();
+    this.avg = avgPerRequest(doc.model_usage, this.defaultAverages);
     if (doc.usage_stats) this.rates = solveRates(doc.usage_stats);
     for (const k of doc.client_keys || []) {
       this.setUser(k.id, { name: k.name, email: k.email, kind: k.kind, suspended: !!k.suspended, created_at_ms: k.created_at_ms });
@@ -241,10 +246,10 @@ export class SessionIndex {
       // An explicit missing rate is also a pricing update: remove the old quote
       // and put its counters back in the estimate. Legacy rows may omit both fields.
       // Keep the session's original hour and paging cursor.
-      if (!r._hist && r.cost_usd != null && (match._hist || match.cost_usd !== r.cost_usd || match.priced !== r.priced)) {
+      if (!r._hist && r.cost_usd != null && (match._hist || match.cost_usd !== r.cost_usd || match.priced !== r.priced || !!match.group_rate !== !!r.group_rate)) {
         const b = this.hourly.get(r.tenant || 'local')?.get(Math.floor(match.at_ms / HOUR));
         if (b) addCost(b, match, -1);
-        Object.assign(match, { cost_usd: r.cost_usd, priced: r.priced, _hist: false });
+        Object.assign(match, { cost_usd: r.cost_usd, priced: r.priced, group_rate: r.group_rate, _hist: false });
         if (b) addCost(b, match, 1);
         // A subtotal can become complete without a new request or a change in dollars.
         const s = this.sessions.get(rowSession(r)?.sid);
@@ -285,20 +290,21 @@ export class SessionIndex {
     if (!this.hourly.has(tenant)) this.hourly.set(tenant, new Map());
     const m = this.hourly.get(tenant);
     let b = m.get(h);
-    if (!b) { b = { n: 0, err: 0, models: new Map(), accounts: new Map(), cost: 0, incomplete: 0 }; m.set(h, b); if (m.size > KEEP_HOURS + 4) for (const k of [...m.keys()].sort((a, c) => a - c).slice(0, m.size - KEEP_HOURS)) m.delete(k); }
+    if (!b) { b = { n: 0, err: 0, models: new Map(), accounts: new Map(), cost: 0, incomplete: 0, groupRates: 0 }; m.set(h, b); if (m.size > KEEP_HOURS + 4) for (const k of [...m.keys()].sort((a, c) => a - c).slice(0, m.size - KEEP_HOURS)) m.delete(k); }
     b.n++; if (r.status >= 400 || r.aborted) b.err++;
     if (r.account) b.accounts.set(r.account, (b.accounts.get(r.account) || 0) + 1);
     addCost(b, r, 1);
   }
 
   bucketQuote(b) {
-    let cost = b.cost, costIncomplete = b.incomplete > 0;
+    let cost = b.cost, costIncomplete = b.incomplete > 0, group_rate = b.groupRates > 0;
     for (const t of b.models.values()) {
-      const part = estimateTokens(t.model, t, t.cls, this.rates, this.avg, t.requests);
+      const part = estimateTokens(t.model, t, t.cls, this.rates, this.avg, t.requests, this.defaultAverages, t.group);
       cost += part.cost;
       costIncomplete ||= part.costIncomplete;
+      group_rate ||= !!part.group_rate;
     }
-    return { cost, costIncomplete };
+    return { cost, costIncomplete, group_rate };
   }
 
   bucketCost(b) { return this.bucketQuote(b).cost; }
@@ -323,7 +329,7 @@ export class SessionIndex {
       let o; try { o = JSON.parse(line); } catch { continue; }
       if (!o.ts_ms) continue;
       restoreLegacyZeros(o);
-      this.addRow({ kind: 'request', id: o.id, at_ms: o.ts_ms, method: o.method, path: o.path, endpoint: o.endpoint, account: o.account, status: o.status, duration_ms: o.duration_ms, tokens: o.tokens, group: o.group, model: o.model, context_model: o.context_model, codex_context_window: o.codex_context_window, codex_session_id: o.codex_session_id, effort: o.effort, fast: o.fast, ttfb_ms: o.ttfb_ms, ttft_ms: o.ttft_ms, gen_ms: o.gen_ms, aborted: o.aborted, msg_kind: o.kind, tenant: o.tenant, user_id: o.user_id, excerpt: o.excerpt, sub_usage: o.sub_usage, price_class: o.price_class, priced: o.priced, cost_usd: o.cost_usd ?? null, _hist: true });
+      this.addRow({ kind: 'request', id: o.id, at_ms: o.ts_ms, method: o.method, path: o.path, endpoint: o.endpoint, account: o.account, status: o.status, duration_ms: o.duration_ms, tokens: o.tokens, group: o.group, model: o.model, context_model: o.context_model, codex_context_window: o.codex_context_window, codex_session_id: o.codex_session_id, effort: o.effort, fast: o.fast, ttfb_ms: o.ttfb_ms, ttft_ms: o.ttft_ms, gen_ms: o.gen_ms, aborted: o.aborted, msg_kind: o.kind, tenant: o.tenant, user_id: o.user_id, excerpt: o.excerpt, sub_usage: o.sub_usage, price_class: o.price_class, priced: o.priced, group_rate: o.group_rate, cost_usd: o.cost_usd ?? null, _hist: true });
       this.backfill.rows++;
     }
     this.backfill.state = 'done';
@@ -400,12 +406,13 @@ export class SessionIndex {
     // Keep the legacy label for sessions without any measured turn. It must
     // never supply a window or override a measured switch (even to an unknown id).
     const model = active ? active.model || null : (t && t.model) || Object.entries(models).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
-    let costEst = 0, cost1h = 0, costIncomplete = false;
+    let costEst = 0, cost1h = 0, costIncomplete = false, group_rate = false;
     for (const r of rows) {
       const quote = this.quote(r);
       costEst += quote.cost;
       if (r.at_ms > now - HOUR) cost1h += quote.cost;
       costIncomplete ||= quote.costIncomplete;
+      group_rate ||= !!quote.group_rate;
     }
     const req10m = rows.filter(r => r.at_ms > now - 10 * 60000).length;
     const err30m = rows.filter(r => r.at_ms > now - 30 * 60000 && (r.status >= 400 || r.aborted)).length;
@@ -448,7 +455,7 @@ export class SessionIndex {
       // Session totals count each request's sub-usages too (#278), as its cost does.
       tokens_in: sum(r => { const t = rowTokens(r); return t.input + t.cache_read + t.cache_creation; }),
       tokens_out: sum(r => rowTokens(r).output),
-      costEst, cost1h, costIncomplete, req10m,
+      costEst, cost1h, costIncomplete, group_rate, req10m,
       ccCost: t && t.cost,
       context: ctx,
       flags,
@@ -559,9 +566,9 @@ export class SessionIndex {
         ...u, kind: full.kind || null, suspended: !!full.suspended, created_at_ms: full.created_at_ms || null, retired: full.retired || null,
         usage: usage ? {
           requests: usage.requests, ok: usage.ok, errors: usage.errors, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out,
-          cost_usd: usage.cost_usd, priced: usage.priced, missing: usage.missing, first_ms: usage.first_ms, last_ms: usage.last_ms,
-          models: (usage.models || []).map(({ model, group, requests, tokens_in, tokens_out, cache_read, cache_creation, missing, cost_usd, priced }) =>
-            ({ model, group, requests, tokens_in, tokens_out, cache_read, cache_creation, missing, cost_usd, priced })),
+          cost_usd: usage.cost_usd, priced: usage.priced, group_rate: usage.group_rate, missing: usage.missing, first_ms: usage.first_ms, last_ms: usage.last_ms,
+          models: (usage.models || []).map(({ model, group, requests, tokens_in, tokens_out, cache_read, cache_creation, missing, cost_usd, priced, group_rate }) =>
+            ({ model, group, requests, tokens_in, tokens_out, cache_read, cache_creation, missing, cost_usd, priced, group_rate })),
         } : null,
         live, origins, devices: devices.size,
         active: mine.filter(c => c.status === 'running' || c.status === 'waiting' || c.status === 'stalled').slice(0, 6).map(c => ({ sid: c.sid, title: c.title, status: c.status, client: c.client, project: c.project })),
@@ -667,7 +674,7 @@ function joinMetrics(entries, rows) {
     }
     if (best) {
       used.add(best.id + ':' + best.at_ms);
-      const ref = { id: best.id, at_ms: best.at_ms, account: best.account, duration_ms: best.duration_ms, ttfb_ms: best.ttfb_ms, tokens: best.tokens, cost_usd: best.cost_usd, priced: best.priced, status: best.status, model: best.model };
+      const ref = { id: best.id, at_ms: best.at_ms, account: best.account, duration_ms: best.duration_ms, ttfb_ms: best.ttfb_ms, tokens: best.tokens, cost_usd: best.cost_usd, priced: best.priced, group_rate: best.group_rate, status: best.status, model: best.model };
       e.req = ref; lastReq = { rid: e.requestId, ref };
     }
   }

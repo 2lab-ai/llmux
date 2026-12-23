@@ -534,6 +534,7 @@ fn activity_price(
         None => crate::pricing::RequestPrice {
             usd: 0.0,
             priced: class.non_inference && sub_usage.is_empty(),
+            group_rate: false,
         },
     }
 }
@@ -617,6 +618,7 @@ fn trace_event(event: &ActivityEvent, quote: crate::pricing::RequestPrice) {
                     .saturating_add(crate::tui::SubUsage::total(sub_usage)),
                 cost = format!("{:.4}", quote.usd),
                 priced = quote.priced,
+                group_rate = quote.group_rate,
                 group = group.as_deref().unwrap_or("-"),
                 model = model.as_deref().unwrap_or("-"),
                 effort = effort.as_deref().unwrap_or("-"),
@@ -1166,6 +1168,9 @@ pub struct UsageStatDoc {
     /// `cost_usd` holds only the known subtotal, which may be zero.
     #[serde(default = "default_true")]
     pub priced: bool,
+    /// Includes a positive amount at the provider default, not a model override.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_rate: bool,
 }
 
 /// Live grok provider settings (UI-3 U12), mirroring [`CodexSettingsDoc`]:
@@ -1452,6 +1457,11 @@ pub struct GlobalTotalsDoc {
     /// price. Additive: absent in docs written before Feature D → `0.0`.
     #[serde(default)]
     pub cost_usd: f64,
+    /// Missing on older dashboards, not evidence of a complete amount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priced: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_rate: bool,
 }
 
 /// One model-usage row in the document (req1-20). Cache counters are omitted
@@ -1511,6 +1521,8 @@ pub struct ModelUsageDoc {
     /// still carry a subtotal from the measurements we have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priced: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_rate: bool,
     /// The part of `cost_usd` booked from SUB-USAGES (#278: advisor /
     /// compaction / billed fallback attempt that requests of any model ran
     /// on this one) — tokens with no request of this row, so a per-request
@@ -1559,6 +1571,8 @@ pub struct ClientUsageDoc {
     /// `false` means a known subtotal only. Older daemons omit coverage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priced: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_rate: bool,
     /// Epoch ms of this client's most recent request (issue #62 S1).
     #[serde(default)]
     pub last_seen_ms: u64,
@@ -1589,6 +1603,9 @@ pub struct TenantUsageDoc {
     /// False if any selected inference lacks measurements or a rate.
     #[serde(default = "default_true")]
     pub priced: bool,
+    /// Includes a positive amount at the provider default, not a model override.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_rate: bool,
     /// First/last finished-request stamps (epoch ms; 0 = no data) — the
     /// "used from … to …" span the keys panel renders.
     #[serde(default)]
@@ -1627,23 +1644,29 @@ pub struct TenantModelDoc {
     pub cost_usd: f64,
     #[serde(default = "default_true")]
     pub priced: bool,
+    /// Includes a positive amount at the provider default, not a model override.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_rate: bool,
 }
 
 impl TenantModelDoc {
     /// The same price and coverage rules apply to rolling SQLite queries
     /// and the in-memory dashboard. A partial cell still contributes USD.
     pub(crate) fn from_usage(
-        group: String,
-        model: String,
+        (group, model): (String, String),
         requests: u64,
         tokens: TokenCounts,
+        unclassified: Option<TokenCounts>,
         coverage: UsageCoverage,
         classes: &crate::pricing::ClassSplit,
         overrides: &HashMap<String, crate::pricing::ModelPrice>,
     ) -> Self {
         let mut price_classes = classes.shares();
+        // Damaged metadata has no trustworthy class. Retain the counters for
+        // display but do not let them fall into the standard-rate remainder.
+        let billable = unclassified.map_or(tokens, |t| tokens.saturating_sub(t));
         let cost =
-            crate::pricing::price_shares(&group, &model, &tokens, &mut price_classes, overrides);
+            crate::pricing::share_quote(&group, &model, &billable, &mut price_classes, overrides);
         Self {
             group,
             model,
@@ -1655,9 +1678,10 @@ impl TenantModelDoc {
             cache_creation_extended: tokens.cache_creation_extended.unwrap_or_default(),
             web_search_requests: tokens.web_search_requests.unwrap_or_default(),
             price_classes,
-            cost_usd: cost.unwrap_or_default(),
+            cost_usd: cost.map_or(0.0, |c| c.usd),
             missing: coverage.missing,
-            priced: coverage.priced(cost),
+            priced: unclassified.is_none() && coverage.priced(cost),
+            group_rate: cost.is_some_and(|c| c.group_rate),
         }
     }
 }
@@ -1807,6 +1831,8 @@ pub enum CompletedDoc {
         /// Whether all components have rates. Absent from older documents.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         priced: Option<bool>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        group_rate: bool,
         /// Backend group / served model / reasoning effort (additive: absent
         /// in docs written before these fields existed).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2137,7 +2163,7 @@ fn model_usage_docs(
 ) -> (Vec<ModelUsageDoc>, f64) {
     let row = |m: &ModelUsage| {
         let mut price_classes = m.classes.shares();
-        let cost_usd = crate::pricing::price_shares(
+        let cost_usd = crate::pricing::share_quote(
             &m.group,
             &m.model,
             &m.token_counts(),
@@ -2162,7 +2188,8 @@ fn model_usage_docs(
             missing: m.coverage.missing,
             non_inference_requests: m.coverage.non_inference_requests,
             priced: Some(m.coverage.priced(cost_usd)),
-            cost_usd: cost_usd.unwrap_or_default(),
+            cost_usd: cost_usd.map_or(0.0, |c| c.usd),
+            group_rate: cost_usd.is_some_and(|c| c.group_rate),
             accounts: m
                 .accounts
                 .iter()
@@ -2243,6 +2270,7 @@ fn model_usage_docs(
             missing: Default::default(),
             non_inference_requests: 0,
             priced: Some(true),
+            group_rate: false,
             sub_cost_usd: 0.0,
         });
     }
@@ -2499,6 +2527,7 @@ pub(crate) fn dashboard_doc(
                         tokens: tokens.as_ref().map(TokensDoc::from),
                         cost_usd: quote.usd,
                         priced: Some(quote.priced),
+                        group_rate: quote.group_rate,
                         group: group.clone(),
                         model: model.clone(),
                         context_model: context_model.clone(),
@@ -2542,7 +2571,7 @@ pub(crate) fn dashboard_doc(
         .iter()
         .map(|r| {
             let mut price_classes = r.price_classes.clone();
-            let cost = crate::pricing::price_shares(
+            let cost = crate::pricing::share_quote(
                 &r.group,
                 &r.model,
                 &r.token_counts(),
@@ -2552,7 +2581,8 @@ pub(crate) fn dashboard_doc(
             UsageStatDoc {
                 rate_known: Some(cost.is_some()),
                 priced: r.non_inference_only || (cost.is_some() && r.missing.is_empty()),
-                cost_usd: cost.unwrap_or(0.0),
+                cost_usd: cost.map_or(0.0, |c| c.usd),
+                group_rate: cost.is_some_and(|c| c.group_rate),
                 price_classes,
                 ..r.clone()
             }
@@ -2574,6 +2604,7 @@ pub(crate) fn dashboard_doc(
                 tokens_out: totals.tokens_out,
                 cost_usd: c.stats.cost_usd,
                 priced: Some(!c.stats.incomplete),
+                group_rate: c.stats.group_rate,
                 last_seen_ms: c.stats.last_ms,
             }
         })
@@ -2593,10 +2624,10 @@ pub(crate) fn dashboard_doc(
                 .iter()
                 .map(|((group, model), cell)| {
                     TenantModelDoc::from_usage(
-                        group.clone(),
-                        model.clone(),
+                        (group.clone(), model.clone()),
                         cell.requests,
                         cell.token_counts(),
+                        None,
                         cell.coverage,
                         &cell.classes,
                         &meta.pricing_overrides,
@@ -2619,6 +2650,7 @@ pub(crate) fn dashboard_doc(
                 cost_usd: models.iter().map(|m| m.cost_usd).sum(),
                 missing: t.missing,
                 priced: !t.unattributed_inference && models.iter().all(|m| m.priced),
+                group_rate: models.iter().any(|m| m.group_rate),
                 first_ms: t.first_ms,
                 last_ms: t.last_ms,
                 models,
@@ -2666,6 +2698,12 @@ pub(crate) fn dashboard_doc(
             rpm_5m: hub.rpm_5m,
             in_flight: in_flight_total,
             cost_usd: total_cost_usd,
+            // Tenant coverage includes dispatched work without a model row.
+            priced: Some(
+                tenant_usage.iter().all(|row| row.priced)
+                    && model_usage.iter().all(|row| row.priced == Some(true)),
+            ),
+            group_rate: model_usage.iter().any(|row| row.group_rate),
         },
         model_usage,
         client_usage,
@@ -5155,6 +5193,7 @@ mod tests {
         let doc = seeded_free_doc(&hub);
         assert_eq!(doc.client_usage[0].cost_usd, 4.0);
         assert_eq!(doc.tenant_usage[0].cost_usd, 4.0);
+        assert_eq!(serde_json::to_value(doc.totals).unwrap()["priced"], false);
         assert_eq!(
             serde_json::to_value(&doc.client_usage[0]).unwrap()["priced"],
             false
@@ -5710,6 +5749,141 @@ mod tests {
     }
 
     #[test]
+    fn metering_damaged_path_does_not_remove_a_saved_quote_from_history() {
+        let path = hydrate_tmp("damaged-path");
+        let event = finished_for(1, "a");
+        let mut row = serde_json::to_value(
+            crate::tui::activity::PersistedRequest::from_event(&event, now()).unwrap(),
+        )
+        .unwrap();
+        row["path"] = serde_json::Value::Null;
+        row["priced"] = true.into();
+        row["cost_usd"] = 0.6.into();
+        std::fs::write(&path, format!("{row}\n")).unwrap();
+        let reader = DashboardHub::default();
+        reader.hydrate_persisted(Some(&path), u64::MAX);
+        let doc = seeded_free_doc(&reader);
+        assert_eq!(doc.model_usage.len(), 1);
+        assert_eq!(doc.model_usage[0].tokens_in, 10);
+        assert!(doc.activity.completed.iter().any(|r| matches!(r, CompletedDoc::Request { id:1, cost_usd, priced:Some(true),.. } if *cost_usd == 0.6)));
+    }
+
+    #[test]
+    fn metering_group_rate_belongs_to_the_quote_not_the_display_name() {
+        use crate::pricing::{ModelPrice, PriceClass};
+        let provider = "claude-future-9";
+        let billed = TokenCounts::measured(Some(1_000_000), Some(0));
+        let event = |id, primary: &str, advisor: Option<&str>| {
+            let mut e = finished_for(id, "a");
+            if let ActivityEvent::RequestFinished {
+                model,
+                tokens,
+                sub_usage,
+                ..
+            } = &mut e
+            {
+                *model = Some(primary.into());
+                *tokens = Some(billed);
+                if let Some(n) = advisor {
+                    sub_usage.push(crate::tui::SubUsage {
+                        model: Some(n.into()),
+                        tokens: billed,
+                        price_class: PriceClass::STANDARD,
+                    });
+                }
+            }
+            e
+        };
+        let path = hydrate_tmp("group-rate");
+        let writer = DashboardHub::default();
+        writer.arm_persistence(Some(path.clone()));
+        writer.apply_event(event(1, "opus", Some(provider)), now());
+        writer.apply_event(event(2, provider, None), now());
+        writer.apply_event(event(3, "claude-opus-5-5-20261007", None), now());
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        let check = |r: &serde_json::Value, cost: f64, group_rate: bool| {
+            assert_eq!(r["cost_usd"], cost, "{r}");
+            assert_eq!(r["priced"], true, "fallback estimates remain useful: {r}");
+            assert_eq!(
+                r["group_rate"].as_bool().unwrap_or_default(),
+                group_rate,
+                "{r}"
+            );
+        };
+        for (line, expected) in bytes.lines().zip([9.0, 5.0, 4.0]) {
+            check(
+                &serde_json::from_str(line).unwrap(),
+                expected,
+                expected != 4.0,
+            );
+        }
+        for override_rate in [false, true] {
+            let mut config = meta();
+            if override_rate {
+                config
+                    .pricing_overrides
+                    .insert(provider.into(), ModelPrice::zero());
+            }
+            let reader = DashboardHub::with_pricing_overrides(&config.pricing_overrides);
+            reader.hydrate_persisted(Some(&path), u64::MAX);
+            let pool = AccountPool::new(&[oauth_account("a")]);
+            let doc = serde_json::to_value(dashboard_doc(
+                &pool.snapshot(),
+                &reader.view(now()),
+                &UsageTotals::default(),
+                &params(),
+                now(),
+                &config,
+            ))
+            .unwrap();
+            // Hydration also emits a note, which is not a fourth request.
+            let completed: Vec<_> = doc["activity"]["completed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["kind"] == "request")
+                .collect();
+            let mut ids = completed
+                .iter()
+                .map(|r| r["id"].as_u64().unwrap())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            assert_eq!(ids, [1, 2, 3]);
+            for request in completed {
+                let id = request["id"].as_u64().unwrap();
+                check(request, [0.0, 9.0, 5.0, 4.0][id as usize], id != 3);
+            }
+            for row in [
+                &doc["totals"],
+                &doc["client_usage"][0],
+                &doc["tenant_usage"][0],
+            ] {
+                check(row, if override_rate { 8.0 } else { 18.0 }, !override_rate);
+            }
+            for rows in [
+                &doc["model_usage"],
+                &doc["usage_stats"],
+                &doc["tenant_usage"][0]["models"],
+            ] {
+                let mut unknown = 0;
+                for cell in rows.as_array().unwrap() {
+                    let estimated = cell["model"] == provider;
+                    unknown += usize::from(estimated);
+                    let cost = if !estimated {
+                        4.0
+                    } else if override_rate {
+                        0.0
+                    } else {
+                        10.0
+                    };
+                    check(cell, cost, estimated && !override_rate);
+                }
+                assert_eq!(unknown, if rows == &doc["usage_stats"] { 3 } else { 1 });
+            }
+        }
+    }
+
+    #[test]
     fn local_quotes_need_no_model_rate_and_never_mask_a_real_inference() {
         let path = hydrate_tmp("local-only");
         let writer = DashboardHub::default();
@@ -5990,10 +6164,12 @@ mod tests {
         use crate::tui::activity::persist_priced_request;
         let path = hydrate_tmp("legacy-quotes");
         let free = RequestPrice {
+            group_rate: false,
             usd: 0.0,
             priced: true,
         };
         let partial = RequestPrice {
+            group_rate: false,
             usd: 2.0,
             priced: false,
         };

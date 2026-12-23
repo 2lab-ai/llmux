@@ -4,14 +4,6 @@ import Foundation
 /// an alternate source of display truth: every value below comes from
 /// `SharedUiState` after privacy and receipt normalization in Rust.
 extension SharedUiState {
-    var connectionState: IslandUsageModel.Connection {
-        switch lifecycle {
-        case "ready": .online
-        case "offline", "fatal": .offline(connection.error ?? "llmux not reachable")
-        default: .connecting
-        }
-    }
-
     var dashboardProjection: LlmuxDashboard {
         let nowMs = connection.lastSuccessMs ?? UInt64(Date().timeIntervalSince1970 * 1_000)
         let healthByID = Dictionary(uniqueKeysWithValues: statistics.health.map { ($0.id, $0) })
@@ -110,7 +102,7 @@ extension SharedOverview {
         LlmuxDashboardTotals(
             requests: requests, ok: ok, errors: errors,
             tokensIn: tokensIn, tokensOut: tokensOut,
-            rpm5m: rpm5m, inFlight: inFlight, costUsd: costUsd
+            rpm5m: rpm5m, inFlight: inFlight, costUsd: costUsd, priced: priced, groupRate: groupRate
         )
     }
 }
@@ -123,7 +115,7 @@ extension SharedModelStatistics {
             cacheCreation: cacheCreation, lastUsedMs: lastUsedMs, inFlight: inFlight,
             accounts: accounts.map(\.dashboardProjection),
             efforts: efforts.map(\.dashboardProjection),
-            endpoints: endpoints.map(\.dashboardProjection), costUsd: costUsd
+            endpoints: endpoints.map(\.dashboardProjection), costUsd: costUsd, priced: priced, groupRate: groupRate
         )
     }
 }
@@ -148,7 +140,7 @@ extension SharedClientStatistics {
         LlmuxDashboardClientUsage(
             client: client, requests: requests, ok: ok, errors: errors,
             tokensIn: tokensIn, tokensOut: tokensOut,
-            costUsd: costUsd, priced: priced, lastSeenMs: lastSeenMs
+            costUsd: costUsd, priced: priced, groupRate: groupRate, lastSeenMs: lastSeenMs
         )
     }
 }
@@ -188,7 +180,7 @@ extension SharedActivityReceipt {
             return LlmuxDashboardCompleted(
                 kind: "note", atMs: occurredAtMs,
                 method: nil, path: nil, account: nil, status: nil, durationMs: nil,
-                tokens: nil, costUsd: nil, group: nil, model: nil, effort: nil,
+                tokens: nil, costUsd: nil, priced: nil, groupRate: nil, group: nil, model: nil, effort: nil,
                 tenant: tenant, clientName: clientName,
                 text: message, error: error
             )
@@ -202,7 +194,8 @@ extension SharedActivityReceipt {
             method: method, path: path, account: accountDisplay, status: status,
             durationMs: durationMs,
             tokens: tokens.map { .init(input: $0.input, output: $0.output) },
-            costUsd: costUsd, group: provider?.rawValue, model: model, effort: effort,
+            costUsd: costUsd, priced: priced, groupRate: groupRate,
+            group: provider?.rawValue, model: model, effort: effort,
             tenant: tenant, clientName: clientName,
             text: nil, error: error
         )
@@ -253,13 +246,15 @@ extension LlmuxDashboardModelUsage {
         group: String, model: String, requests: UInt64, ok: UInt64, errors: UInt64,
         tokensIn: UInt64, tokensOut: UInt64, cacheRead: UInt64?, cacheCreation: UInt64?,
         lastUsedMs: UInt64, inFlight: Int, accounts: [LlmuxDashboardModelAccount],
-        efforts: [LlmuxDashboardModelCount], endpoints: [LlmuxDashboardModelCount], costUsd: Double?
+        efforts: [LlmuxDashboardModelCount], endpoints: [LlmuxDashboardModelCount], costUsd: Double?,
+        priced: Bool?, groupRate: Bool?
     ) {
         self.group = group; self.model = model; self.requests = requests; self.ok = ok
         self.errors = errors; self.tokensIn = tokensIn; self.tokensOut = tokensOut
         self.cacheRead = cacheRead; self.cacheCreation = cacheCreation; self.lastUsedMs = lastUsedMs
         self.inFlight = inFlight; self.accounts = accounts; self.efforts = efforts
         self.endpoints = endpoints; self.costUsd = costUsd
+        self.priced = priced; self.groupRate = groupRate
     }
 }
 

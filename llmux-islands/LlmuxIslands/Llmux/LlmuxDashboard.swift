@@ -218,6 +218,7 @@ struct LlmuxDashboardTotals: Decodable {
     /// API-equivalent USD estimate. Additive → `nil` for old daemons; render
     /// `nil` as unavailable (`—`), never as 0 (gist data-quality rule).
     let costUsd: Double?
+    let priced, groupRate: Bool?
 
     var totalTokens: UInt64 { tokensIn &+ tokensOut }
 
@@ -228,6 +229,8 @@ struct LlmuxDashboardTotals: Decodable {
         case rpm5m = "rpm_5m"
         case inFlight = "in_flight"
         case costUsd = "cost_usd"
+        case priced
+        case groupRate = "group_rate"
     }
 }
 
@@ -252,6 +255,7 @@ struct LlmuxDashboardModelUsage: Decodable {
     /// Server-computed API-equivalent cost (issue #62 S1, additive). `nil` =
     /// daemon predates it — Islands must not re-derive pricing locally.
     let costUsd: Double?
+    let priced, groupRate: Bool?
 
     var totalTokens: UInt64 {
         tokensIn &+ tokensOut &+ (cacheRead ?? 0) &+ (cacheCreation ?? 0)
@@ -266,6 +270,8 @@ struct LlmuxDashboardModelUsage: Decodable {
         case lastUsedMs = "last_used_ms"
         case inFlight = "in_flight"
         case costUsd = "cost_usd"
+        case priced
+        case groupRate = "group_rate"
     }
 
     init(from decoder: Decoder) throws {
@@ -285,6 +291,8 @@ struct LlmuxDashboardModelUsage: Decodable {
         efforts = try c.decodeIfPresent([LlmuxDashboardModelCount].self, forKey: .efforts) ?? []
         endpoints = try c.decodeIfPresent([LlmuxDashboardModelCount].self, forKey: .endpoints) ?? []
         costUsd = try c.decodeIfPresent(Double.self, forKey: .costUsd)
+        priced = try c.decodeIfPresent(Bool.self, forKey: .priced)
+        groupRate = try c.decodeIfPresent(Bool.self, forKey: .groupRate)
     }
 }
 
@@ -319,16 +327,16 @@ struct LlmuxDashboardClientUsage: Decodable {
     let tokensIn: UInt64
     let tokensOut: UInt64
     let costUsd: Double?
-    /// True includes known free usage; false means only a subtotal is known.
-    /// Older daemons omit this flag and may use zero for unattributed cost.
-    let priced: Bool?
+    let priced, groupRate: Bool?
     let lastSeenMs: UInt64?
 
     enum CodingKeys: String, CodingKey {
-        case client, requests, ok, errors, priced
+        case client, requests, ok, errors
         case tokensIn = "tokens_in"
         case tokensOut = "tokens_out"
         case costUsd = "cost_usd"
+        case priced
+        case groupRate = "group_rate"
         case lastSeenMs = "last_seen_ms"
     }
 }
@@ -430,6 +438,7 @@ struct LlmuxDashboardCompleted: Decodable {
     let durationMs: UInt64?
     let tokens: Tokens?
     let costUsd: Double?         // additive
+    let priced, groupRate: Bool?
     let group: String?           // additive
     let model: String?           // additive
     let effort: String?          // additive
@@ -453,6 +462,8 @@ struct LlmuxDashboardCompleted: Decodable {
         case atMs = "at_ms"
         case durationMs = "duration_ms"
         case costUsd = "cost_usd"
+        case priced
+        case groupRate = "group_rate"
         case clientName = "client_name"
     }
 }

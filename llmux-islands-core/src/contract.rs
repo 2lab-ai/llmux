@@ -444,6 +444,10 @@ pub struct ActivityReceipt {
     pub tokens: Option<ReceiptTokens>,
     pub cache: Option<ReceiptCache>,
     pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priced: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_rate: bool,
     pub duration_ms: Option<u64>,
     pub elapsed_ms: Option<u64>,
     pub message: Option<String>,

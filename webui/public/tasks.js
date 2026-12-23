@@ -24,7 +24,7 @@ function taskRow(c, admin, now) {
   const owner = c.owner?.short || c.owner?.name || '미지정';
   const hue = Number(c.owner?.hue ?? 7);
   const flags = admin ? flagsOf(c) : [];
-  if (admin && c.costIncomplete) flags.unshift({ text: `${X.partialUsd(c.costEst, true)} · ${X.incompleteCost}`, tone: 'warn' });
+  if (admin && c.costIncomplete) flags.unshift({ text: `${X.partialUsd(c.costEst, true, c.group_rate)} · ${X.incompleteCost}`, tone: 'warn' });
   // Keep the session total in its own column. Above 80% the warning already names the fill.
   const fill = admin && c.context && !flags.some(f => f.id === 'context') ? `컨텍스트 ${Math.round(c.context.pct * 100)}%` : '';
   const sub = admin ? [fill, [c.project, c.branch !== 'HEAD' && c.branch].filter(Boolean).join(' / ')].filter(Boolean).join(' · ') : '';

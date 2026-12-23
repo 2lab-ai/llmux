@@ -220,10 +220,11 @@ impl RateDay {
 
     fn parse(text: &str) -> Option<Self> {
         let mut parts = text.splitn(3, '-');
-        let y: i64 = parts.next()?.parse().ok()?;
+        // Validate the stored four-digit year before doing calendar arithmetic.
+        let y = i64::from(parts.next()?.parse::<u16>().ok()?);
         let m: u32 = parts.next()?.parse().ok()?;
         let d: u32 = parts.next()?.parse().ok()?;
-        if !(1..=12).contains(&m) || !(1..=31).contains(&d) || y < 1970 {
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(1970..=9999).contains(&y) {
             return None;
         }
         let day = Self::ymd(y, m, d);
@@ -1038,6 +1039,11 @@ const GPT_6_LUNA: ModelPrice = ModelPrice::new(0.10, 0.50, 0.01, 0.125)
     .with_extended(0.25)
     .with_long(OPENAI_LONG, tier(0.20, 0.75, 0.02, 0.25, Some(0.50)))
     .with_fast(OPENAI_FAST);
+/// Explicit grok-4.3 pins and history use the xAI price, not the 4.5 fallback.
+/// https://docs.grok.com/developers/pricing (2026-12-18): all rates double
+/// from 200k prompt tokens. Writes use the input rate, as for the other Grok rows.
+const GROK_4_3: ModelPrice =
+    ModelPrice::new(1.25, 2.50, 0.20, 1.25).with_long(XAI_LONG, tier(2.50, 5.00, 0.40, 2.50, None));
 /// grok-4.5 (docs.x.ai/developers/models, read 2026-10-23): $2 in / $6 out /
 /// $0.30 cached input below 200k prompt tokens (corrected from the $0.50
 /// cached carried since 2026-07-14). xAI lists no cache-write price (re-read
@@ -1211,13 +1217,22 @@ const GEMINI_HELIUM: ModelPrice =
         price: ModelPrice::new(1.50, 7.50, 0.075, 1.875),
     }]);
 
-/// Look up the built-in default price for a *normalized*, lowercased model
-/// slug. Exact matches first, then a sensible prefix fallback (so e.g.
-/// `claude-opus-4-8-20260101` still resolves to the opus tier). Returns `None`
-/// when nothing matches — callers apply the group fallback.
-fn builtin_price(model_norm_lower: &str) -> Option<ModelPrice> {
-    // Exact (post-normalization) matches.
-    let exact = match model_norm_lower {
+/// Only these exact lowercased provider IDs can override the request's
+/// accounting identity. Config overrides and group fallbacks are not IDs.
+pub(crate) fn grok_price(model: &str) -> Option<ModelPrice> {
+    match model {
+        "grok-4.3" => Some(GROK_4_3),
+        "grok-4.5" => Some(GROK_4_5),
+        "grok-4.6" => Some(GROK_4_6),
+        "grok-4.7" | "grok-4.7-build" => Some(GROK_4_7),
+        "grok-4.7-build-fast" => Some(GROK_4_7_BUILD_FAST),
+        _ => None,
+    }
+}
+
+/// An exact price is evidence for a known product; a prefix or group rate is not.
+pub(crate) fn exact_price(model_norm_lower: &str) -> Option<ModelPrice> {
+    match model_norm_lower {
         "claude-opus-5-6" => Some(OPUS_5_6),
         "claude-opus-5-5" => Some(OPUS_5_5),
         // `claude-opus-4-0` is Anthropic's alias of the Opus 4 snapshot.
@@ -1250,14 +1265,7 @@ fn builtin_price(model_norm_lower: &str) -> Option<ModelPrice> {
         "gpt-6.2-astra" => Some(GPT_6_2_ASTRA),
         // 6.3 ships only Astra, so the bare generation id is astra.
         "gpt-6.3" | "gpt-6.3-astra" => Some(GPT_6_3_ASTRA),
-        "grok-4.5" => Some(GROK_4_5),
-        // `grok-4.7-build`: Grok Build's name for standard Grok 4.7 traffic,
-        // served for a `grok` request on 2026-11-21 (no docs.x.ai page; usage
-        // is booked under the requested id, so this row guards a client or
-        // pin that sends it).
-        "grok-4.7" | "grok-4.7-build" => Some(GROK_4_7),
-        "grok-4.7-build-fast" => Some(GROK_4_7_BUILD_FAST),
-        "grok-4.6" => Some(GROK_4_6),
+        id if id.starts_with("grok-") => grok_price(id),
         // `[1m]` ids arrive here already stripped by `normalize_model`. The
         // bare family aliases are listed too: unlike the claude aliases they
         // are not resolved by `normalize_model`, and without its own row an
@@ -1274,9 +1282,13 @@ fn builtin_price(model_norm_lower: &str) -> Option<ModelPrice> {
         "neon" | "gemini-4-neon" => Some(GEMINI_4_NEON),
         "helium" | "gemini-helium" => Some(GEMINI_HELIUM),
         _ => None,
-    };
-    if exact.is_some() {
-        return exact;
+    }
+}
+
+/// Exact, curated free and prefix rates, before any group fallback.
+fn builtin_price(model_norm_lower: &str) -> Option<ModelPrice> {
+    if let Some(price) = exact_price(model_norm_lower) {
+        return Some(price);
     }
     // Curated OpenRouter free models, keyed by the UPSTREAM slug — which is
     // what the activity log records (the proxy rewrites `or-nemotron-3-ultra`
@@ -1465,10 +1477,25 @@ pub fn price_for(
     model: &str,
     overrides: &HashMap<String, ModelPrice>,
 ) -> Option<ModelPrice> {
+    resolve_rate(group, model, overrides).map(|rate| rate.price)
+}
+
+struct Rate {
+    price: ModelPrice,
+    group_rate: bool,
+}
+
+/// Return the tariff and its provenance together. A provider default is
+/// useful for a projection, but tells us nothing about the model's identity.
+fn resolve_rate(group: &str, model: &str, overrides: &HashMap<String, ModelPrice>) -> Option<Rate> {
     let norm = normalize_model(model);
     let norm_lower = norm.to_ascii_lowercase();
+    let model_rate = |price| Rate {
+        price,
+        group_rate: false,
+    };
 
-    // 1. Config override wins. Match case-insensitively on the normalized slug.
+    // The returned provider name must never take priority over a configured price.
     if !overrides.is_empty() {
         let lookup = |id: &str| {
             overrides.get(id).or_else(|| {
@@ -1477,35 +1504,37 @@ pub fn price_for(
                     .find_map(|(k, v)| normalize_model(k).eq_ignore_ascii_case(id).then_some(v))
             })
         };
-        if let Some(p) = lookup(&norm) {
-            return Some(*p);
-        }
-        // Grok Build reports the standard model under a second name. Fast
-        // is a different product and must not inherit the standard override.
-        if norm_lower == "grok-4.7-build" {
-            if let Some(p) = lookup("grok-4.7") {
-                return Some(*p);
-            }
+        // Two names for the same standard product. Never inherit Fast.
+        let configured = lookup(&norm).or_else(|| match norm_lower.as_str() {
+            "grok-4.7" => lookup("grok-4.7-build"),
+            "grok-4.7-build" => lookup("grok-4.7"),
+            _ => None,
+        });
+        if let Some(&price) = configured {
+            return Some(model_rate(price));
         }
     }
 
-    // 2. Built-in default table.
-    if let Some(p) = builtin_price(&norm_lower) {
-        return Some(p);
+    if let Some(price) = builtin_price(&norm_lower) {
+        return Some(model_rate(price));
     }
 
-    // 3. Group fallback. `openrouter` deliberately has NONE: the group spans
+    // `openrouter` deliberately has no group fallback: it spans
     // free and paid models from ~60 vendors, so there is no defensible
     // representative rate — an uncurated openrouter model is priced `None`
     // (unknown), which `cost_usd` renders as 0.0 exactly as it does for any
     // other unknown group.
-    match group.to_ascii_lowercase().as_str() {
-        "claude" => Some(OPUS_TIER),
-        "codex" => Some(GPT_5_5_FLAT),
-        "grok" => Some(GROK_4_5),
-        "gemini" => Some(GEMINI_3_8_FLASH),
-        _ => None,
-    }
+    let price = match group.to_ascii_lowercase().as_str() {
+        "claude" => OPUS_TIER,
+        "codex" => GPT_5_5_FLAT,
+        "grok" => GROK_4_5,
+        "gemini" => GEMINI_3_8_FLASH,
+        _ => return None,
+    };
+    Some(Rate {
+        price,
+        group_rate: true,
+    })
 }
 
 /// API-equivalent USD cost of `tokens` in the STANDARD class under
@@ -1554,6 +1583,8 @@ pub fn request_cost_usd(
 pub(crate) struct RequestPrice {
     pub usd: f64,
     pub priced: bool,
+    /// At least one positive contribution used a provider-wide rate.
+    pub group_rate: bool,
 }
 
 pub(crate) fn request_price(
@@ -1564,32 +1595,38 @@ pub(crate) fn request_price(
     sub_usage: &[crate::tui::SubUsage],
     overrides: &HashMap<String, ModelPrice>,
 ) -> RequestPrice {
-    let base = if class.non_inference {
-        Some(0.0)
-    } else {
-        model.and_then(|m| {
-            class_cost(
-                group,
-                m,
-                class,
-                tokens.unwrap_or(&TokenCounts::default()),
-                overrides,
-            )
-        })
+    let component = |model: Option<&str>, class: PriceClass, counts: Option<&TokenCounts>| {
+        if class.non_inference {
+            return RequestPrice {
+                priced: true,
+                ..Default::default()
+            };
+        }
+        let Some(rate) = model.and_then(|id| resolve_rate(group, id, overrides)) else {
+            return RequestPrice::default();
+        };
+        let usd = price_tokens(
+            &rate.price,
+            group,
+            class,
+            counts.unwrap_or(&TokenCounts::default()),
+        );
+        RequestPrice {
+            usd,
+            priced: class.missing_counts(counts).is_empty(),
+            group_rate: rate.group_rate && usd > 0.0,
+        }
     };
-    let mut quote = RequestPrice {
-        usd: base.unwrap_or_default(),
-        priced: base.is_some() && class.missing_counts(tokens).is_empty(),
-    };
+    let mut quote = component(model, class, tokens);
     for sub in sub_usage {
-        let charge = sub
-            .model
-            .as_deref()
-            .or(model)
-            .and_then(|m| class_cost(group, m, sub.price_class, &sub.tokens, overrides));
-        quote.usd += charge.unwrap_or_default();
-        quote.priced &=
-            charge.is_some() && sub.price_class.missing_counts(Some(&sub.tokens)).is_empty();
+        let charge = component(
+            sub.model.as_deref().or(model),
+            sub.price_class,
+            Some(&sub.tokens),
+        );
+        quote.usd += charge.usd;
+        quote.priced &= charge.priced;
+        quote.group_rate |= charge.group_rate;
     }
     quote
 }
@@ -1794,20 +1831,42 @@ pub fn price_shares(
     shares: &mut [ClassShare],
     overrides: &HashMap<String, ModelPrice>,
 ) -> Option<f64> {
-    let Some(price) = price_for(group, model, overrides) else {
+    share_quote(group, model, total, shares, overrides).map(|quote| quote.usd)
+}
+
+/// Unlike the public numeric helper this also carries the source used to
+/// price the cell. Coverage is computed *before* combining request counters.
+pub(crate) fn share_quote(
+    group: &str,
+    model: &str,
+    total: &TokenCounts,
+    shares: &mut [ClassShare],
+    overrides: &HashMap<String, ModelPrice>,
+) -> Option<ShareQuote> {
+    let Some(rate) = resolve_rate(group, model, overrides) else {
         for share in shares {
             share.cost_usd = 0.0;
         }
         return None;
     };
-    Some(price_components(
-        &price,
+    let usd = price_components(
+        &rate.price,
         group,
         total,
         shares
             .iter_mut()
             .map(|s| (s.class, &s.tokens, Some(&mut s.cost_usd))),
-    ))
+    );
+    Some(ShareQuote {
+        usd,
+        group_rate: rate.group_rate && usd > 0.0,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ShareQuote {
+    pub usd: f64,
+    pub group_rate: bool,
 }
 
 /// Anthropic's server web-search fee: "$10 USD per 1,000 searches, plus
@@ -2029,6 +2088,90 @@ mod tests {
             (f.input, f.output),
             (2.0, 6.0),
             "unknown grok model → grok fallback"
+        );
+    }
+
+    #[test]
+    fn grok_4_3_uses_its_own_rates_for_pinned_and_historical_requests() {
+        // 197 prompt (128 cached) and 114 output, including reasoning.
+        let tokens = tc(69, 114, Some(128), None);
+        approx(cost_usd("grok", "grok-4.3", &tokens, &empty()), 0.00039685);
+        let model = "GROK-4.3[1m]";
+        let price = price_for("grok", model, &empty()).unwrap();
+        for (fresh, is_long, expected) in [
+            (99_999, false, rates(1.25, 2.50, 0.20, 1.25, None)),
+            (100_000, true, rates(2.50, 5.00, 0.40, 2.50, None)),
+        ] {
+            let t = prompt(fresh, 80_000, 20_000);
+            let class = PriceClass::STANDARD.resolve("grok", model, &t, false, NOV_11);
+            assert_eq!(class.long_context, is_long);
+            assert_eq!(price.rates(class), expected);
+        }
+        let overrides = HashMap::from([("grok-4.3".to_owned(), ModelPrice::zero())]);
+        assert_eq!(
+            price_for("grok", model, &overrides),
+            Some(ModelPrice::zero())
+        );
+        assert_eq!(price_for("grok", "grok-4.30", &empty()), Some(GROK_4_5));
+    }
+
+    #[test]
+    fn metering_group_defaults_are_estimates_without_changing_counter_coverage() {
+        let overrides = HashMap::from([("special".into(), ModelPrice::zero())]);
+        for (group, model, per_m, group_rate) in [
+            ("claude", "opus", Some(4.0), false),
+            ("claude", "claude-opus-5-5-20261007", Some(4.0), false),
+            ("claude", "claude-future-9", Some(5.0), true),
+            ("codex", "gpt-6.2-sol", Some(2.0), false),
+            ("codex", "gpt-7-mini", Some(5.0), true),
+            ("grok", "grok-4.30", Some(2.0), true),
+            ("gemini", "unlisted", Some(0.75), true),
+            ("codex", "special", Some(0.0), false),
+            ("openrouter", "vendor/unknown", None, false),
+            (
+                "openrouter",
+                "nvidia/nemotron-3-ultra-550b-a55b:free",
+                Some(0.0),
+                false,
+            ),
+        ] {
+            for output in [Some(0), None] {
+                let tokens = TokenCounts::measured(Some(1_000_000), output);
+                let quote = request_price(
+                    group,
+                    Some(model),
+                    PriceClass::STANDARD,
+                    Some(&tokens),
+                    &[],
+                    &overrides,
+                );
+                assert_eq!(quote.usd, per_m.unwrap_or_default(), "{model}");
+                assert_eq!(quote.group_rate, group_rate, "{model}");
+                assert_eq!(quote.priced, per_m.is_some() && output.is_some(), "{model}");
+                assert_eq!(
+                    price_shares(group, model, &tokens, &mut [], &overrides),
+                    per_m
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn metering_build_override_follows_the_canonical_serving_id_but_not_fast() {
+        let mut overrides = HashMap::from([("GROK-4.7-BUILD[1m]".to_owned(), ModelPrice::zero())]);
+        assert_eq!(
+            price_for("grok", "grok-4.7", &overrides),
+            Some(ModelPrice::zero())
+        );
+        assert_eq!(
+            price_for("grok", "grok-4.7-build-fast", &overrides),
+            Some(GROK_4_7_BUILD_FAST)
+        );
+        overrides.insert("grok-4.7".into(), GROK_4_7);
+        assert_eq!(price_for("grok", "grok-4.7", &overrides), Some(GROK_4_7));
+        assert_eq!(
+            price_for("grok", "grok-4.7-build", &overrides),
+            Some(ModelPrice::zero())
         );
     }
 

@@ -13,15 +13,16 @@
   X.count = (tokens, side) => tokens?.missing?.[side] ? undefined : tokens?.[side];
   X.incompleteCost = '일부 비용 미포함';
   // Missing usage or rates make zero an unknown, not a free request.
-  X.partialUsd = (amount, incomplete) => {
+  X.groupRate = '모델별 단가 대신 공급자 기본 단가를 적용한 금액이 포함됩니다.';
+  X.partialUsd = (amount, incomplete, groupRate) => {
     if (!Number.isFinite(amount) || amount < 0 || (incomplete && !amount)) return '—';
     const text = amount > 0 && amount < 0.001 ? '<$0.001' : X.usd(amount);
-    return incomplete ? `${text}+?` : text;
+    return (groupRate ? '≈' : '') + text + (incomplete ? '+?' : '');
   };
-  X.requestCost = r => X.partialUsd(r.cost_usd, r.priced === false);
-  X.costMetric = (amount, incomplete, hint) => ({
+  X.requestCost = r => X.partialUsd(r.cost_usd, r.priced === false, r.group_rate);
+  X.costMetric = (amount, incomplete, hint, groupRate) => ({
     key: 'cost', label: incomplete ? '추정 비용 (일부)' : '추정 비용', format: 'usd',
-    value: incomplete && !amount ? null : amount, hint: incomplete ? X.incompleteCost : hint,
+    value: incomplete && !amount ? null : amount, hint: groupRate ? [incomplete && X.incompleteCost, X.groupRate].filter(Boolean).join(' · ') : incomplete ? X.incompleteCost : hint,
   });
   X.dur = (secs) => { if (secs == null || isNaN(secs)) return '—'; secs = Math.max(0, Math.round(secs)); const d = Math.floor(secs / 86400), h = Math.floor(secs % 86400 / 3600), m = Math.floor(secs % 3600 / 60), s = secs % 60; return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m ${s}s` : `${s}s`; };
   X.ms = (v) => v == null || isNaN(v) ? '—' : v >= 60000 ? X.dur(v / 1000) : v >= 1000 ? (v / 1000).toFixed(1) + 's' : Math.round(v) + 'ms';
