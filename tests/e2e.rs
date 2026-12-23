@@ -5489,6 +5489,68 @@ impl CompatFlavor {
     }
 }
 
+/// Claude Code can try an announced tool even when its JSON never parses.
+/// A capped turn may expose only calls positively confirmed by the provider.
+#[tokio::test]
+async fn claude_code_never_sees_an_interrupted_tool_or_loses_its_confirmed_sibling() {
+    use serde_json::json;
+    let client = reqwest::Client::new();
+    let body = json!({"model":"claude-sonnet-4-5", "stream":true,
+        "messages":[{"role":"user","content":"Check the samples."}],
+        "tools":[{"name":"Read","input_schema":{"type":"object"}}],
+        "safeguards":[{"type":"dangerous_tool_use"}]})
+    .to_string();
+    for flavor in [CompatFlavor::Codex, CompatFlavor::Grok] {
+        let mock = MockUpstream::spawn().await;
+        let proxy = Proxy::spawn_config(flavor.config(&mock)).await;
+        for provisional in [false, true] {
+            let mut frames = vec![json!({"type":"response.output_item.added","output_index":0,
+                    "item":{"type":"function_call","id":"a","name":"Read","call_id":"cut","arguments":""}})];
+            if provisional {
+                frames.extend([
+                    json!({"type":"response.function_call_arguments.delta","item_id":"a","delta":"{\"file"}),
+                    json!({"type":"response.function_call_arguments.done","item_id":"a","arguments":r#"{"file_path":"x"}"#}),
+                    json!({"type":"response.output_item.done","item":{"type":"function_call","id":"a"}}),
+                ]);
+            }
+            frames.extend([
+                json!({"type":"response.output_item.done","output_index":1,
+                    "item":{"type":"function_call","id":"b","name":"Read","call_id":"ok",
+                        "status":"completed","arguments":r#"{"file_path":"y"}"#}}),
+                json!({"type":"response.output_text.delta","output_index":2,"delta":"partial"}),
+                json!({"type":"response.incomplete","response":{"status":"incomplete",
+                    "incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":21,"output_tokens":9}}}),
+            ]);
+            let wire: String = frames
+                .iter()
+                .map(|frame| format!("data: {frame}\n\n"))
+                .collect();
+            mock.push(ScriptedResponse::sse_plain(&wire, 13));
+            let res = post_claude_code(&client, &proxy, &body).await;
+            assert_eq!(res.status(), 200);
+            let events = parse_anthropic_sse(&res.text().await.unwrap());
+            let blocks: Vec<_> = events
+                .iter()
+                .filter(|(t, _)| t == "content_block_start")
+                .map(|(_, v)| &v["content_block"])
+                .collect();
+            assert_eq!(blocks.len(), 2, "{flavor:?}: {events:?}");
+            assert_eq!(blocks[0]["id"], "ok");
+            assert_eq!(blocks[1]["type"], "text");
+            assert_eq!(events[2].1["delta"]["partial_json"], r#"{"file_path":"y"}"#);
+            assert_eq!(events[5].1["delta"]["text"], "partial");
+            let delta = &events[7].1;
+            assert_eq!(delta["delta"]["stop_reason"], "max_tokens");
+            assert_eq!(delta["usage"]["output_tokens"], 9);
+            assert_eq!(
+                delta["delta"]["safeguard_results"][0]["status"]["tool_uses"],
+                json!({"ok":{"type":"unavailable","reason":"unsupported"}})
+            );
+            assert_eq!(events.last().unwrap().0, "message_stop");
+        }
+    }
+}
+
 /// POST `/v1/messages` with an optional `x-llmux-compatibility` mode header.
 async fn post_compat(
     client: &reqwest::Client,
@@ -7934,6 +7996,40 @@ fn stale_launch(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
 }
 fn upstream_body(mock: &MockUpstream, index: usize) -> serde_json::Value {
     serde_json::from_slice(&mock.seen()[index].body).unwrap()
+}
+
+#[tokio::test]
+async fn claude_code_routed_helper_does_not_attempt_an_interrupted_read() {
+    use serde_json::json;
+    let client = reqwest::Client::new();
+    for (flavor, model) in [(CompatFlavor::Codex, "astra"), (CompatFlavor::Grok, "grok")] {
+        let mock = MockUpstream::spawn().await;
+        let mut config = flavor.config(&mock);
+        config.routing.enabled = true;
+        let proxy = Proxy::spawn_config(config).await;
+        mock.push(ScriptedResponse::sse_plain(COMPAT_RESPONSES_SSE, 128));
+        let warmup = harness_warmup("helper-cap", model);
+        let first = post_claude_code(&client, &proxy, &warmup.to_string()).await;
+        assert_eq!(first.status(), 200);
+        first.bytes().await.unwrap();
+        let mut helper = harness_subagent("helper-cap", "claude-sonnet-5-5", "medium");
+        helper["stream"] = json!(true);
+        helper["thinking"] = json!({"type":"adaptive"});
+        let wire: String = [
+            json!({"type":"response.output_item.done","item":{"type":"reasoning","id":"r","encrypted_content":"opaque"}}),
+            json!({"type":"response.output_item.added","item":{"type":"function_call","id":"f","call_id":"cut","name":"Read","arguments":""}}),
+            json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}),
+        ].iter().map(|frame| format!("data: {frame}\n\n")).collect();
+        mock.push(ScriptedResponse::sse_plain(&wire, 19));
+        let res = post_claude_code(&client, &proxy, &helper.to_string()).await;
+        assert_eq!(res.status(), 200);
+        let sse = res.text().await.unwrap();
+        assert!(
+            sse.contains("max_tokens") && sse.contains("signature_delta"),
+            "{sse}"
+        );
+        assert!(!sse.contains("tool_use"), "{flavor:?}: {sse}");
+    }
 }
 
 /// Spec A1 (live #50915 → #50916): the title starts before the first main

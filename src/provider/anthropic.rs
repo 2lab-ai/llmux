@@ -304,7 +304,8 @@ fn is_quota_content(content: &serde_json::Value) -> bool {
     }
 }
 
-/// Strip `thinking` blocks the real Anthropic API cannot verify — blocks with
+/// Remove llmux's phase metadata from replayed text, and strip `thinking`
+/// blocks the real Anthropic API cannot verify — blocks with
 /// a MISSING or EMPTY `signature` — from `messages` (issue #116). The
 /// responses-family translator (grok/codex) synthesizes thinking blocks
 /// without a signature (it has nothing to sign them with), the client stores
@@ -335,7 +336,15 @@ pub(crate) fn strip_foreign_thinking(value: &mut serde_json::Value) -> bool {
             return true;
         };
         let before = content.len();
-        content.retain(|block| {
+        content.retain_mut(|block| {
+            if block.get("type").and_then(serde_json::Value::as_str) == Some("text") {
+                if let Some(fields) = block.as_object_mut() {
+                    changed |= fields
+                        .remove(super::responses_request::PHASE_FIELD)
+                        .is_some();
+                }
+                return true;
+            }
             block.get("type").and_then(serde_json::Value::as_str) != Some("thinking")
                 || block
                     .get("signature")
@@ -354,10 +363,7 @@ pub(crate) fn strip_foreign_thinking(value: &mut serde_json::Value) -> bool {
         !content.is_empty()
     });
     if changed {
-        tracing::info!(
-            "stripped unsigned or llmux-signed (translate-synthesized) thinking \
-             blocks from an anthropic-bound request (issues #116, #239)"
-        );
+        tracing::debug!("stripped foreign replay metadata from a native Messages request");
     }
     changed
 }
@@ -1045,8 +1051,22 @@ mod tests {
         assert_eq!(upstream["thinking"]["type"], "disabled");
     }
 
-    /// An empty-string signature is the other foreign shape (a client that
-    /// serializes the missing field as `""`) — same strip.
+    #[test]
+    fn native_messages_remove_only_the_text_block_phase_extension() {
+        let body = serde_json::json!({"messages":[{"role":"assistant","content":[
+            {"type":"text","text":"checking","llmux_phase":"codex:commentary"},
+            {"type":"tool_use","id":"a","name":"read","input":{"llmux_phase":"data"}}
+        ]}]});
+        let normalized = normalize_body(bytes::Bytes::from(body.to_string()));
+        let value: serde_json::Value = serde_json::from_slice(&normalized).unwrap();
+        let content = &value["messages"][0]["content"];
+        assert_eq!(
+            content[0],
+            serde_json::json!({"type":"text","text":"checking"})
+        );
+        assert_eq!(content[1], body["messages"][0]["content"][1]);
+    }
+
     #[test]
     fn request_in_strips_empty_signature_thinking_blocks() {
         let body = r#"{"model":"claude-sonnet-5","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"x","signature":""},{"type":"text","text":"t"}]}]}"#;
