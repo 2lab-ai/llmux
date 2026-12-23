@@ -91,8 +91,8 @@ only the request you just started. If the pop-up is blocked, choose
 **로그인 창 열기**. If the script cannot open a window, this action uses a standard browser link.
 Keep the accounts tab open. A shared WebUI with the
 [server helper](../webui/README.md#provider-sign-in-without-a-host-desktop)
-handles the supported sign-in methods below. Claude remains visible but unavailable
-in this shared WebUI.
+handles the sign-in methods below. Codex, Grok and Gemini connect by themselves
+after you approve. Claude needs one more step: you paste a one-time code.
 
 - **ChatGPT · Codex** and **Grok** use device approval. Enter the displayed
   code on the provider's page if prompted. ChatGPT may require enabling
@@ -104,14 +104,20 @@ in this shared WebUI.
   server-side OAuth client and register the web redirect. The menu indicates
   when credentials are missing. Read the [provider terms and account suspension risk](configuration.md#gemini-accounts)
   before starting.
-- **Claude** is marked **웹 로그인 미지원** and cannot be selected for remote
-  sign-in. The current hosted flow cannot automatically connect a Claude
-  subscription: the provider rejected the configured return for its existing
-  subscription client. The console starts no login, opens no window and offers
-  no code-entry, native-app or server-browser fallback. Local/native Claude login
-  remains unchanged. See the [verification scope](../webui/README.md#approval-and-automatic-return).
+- **Claude** is connected by hand with a one-time code. Find it under **수동 연결**.
+  1. Select **Claude 로그인** and approve in the window that opens.
+  2. Claude shows a one-time code on its own page. Copy the whole code.
+  3. Paste it into **Claude 일회용 코드** in the dashboard. Paste it in one go,
+     because the field clears after every change. The account is then connected.
 
-The original session has five minutes for approval. A validated return near
+  The dashboard accepts only the code from the login you just started. It never
+  reads your clipboard. The Claude window stays open, so close it yourself.
+  Automatic return is not available for Claude, because the provider rejected
+  the hosted return address on 2026-12-18. Local and native Claude login are
+  unchanged. See the [verification scope](../webui/README.md#approval-and-automatic-return).
+
+The original session has five minutes for approval. For Claude, paste the code
+within the same five minutes. A validated return or code near
 the deadline has bounded time to finish exchange and registration. Cancel an
 abandoned attempt. The dashboard checks your access again and refreshes the roster
 before displaying the connected account. The sign-in sheet closes

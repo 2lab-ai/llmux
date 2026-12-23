@@ -1,8 +1,9 @@
 // Browser contract against the real WebUI HTTP server, SSO middleware,
 // subscription UI, control handler and callback page. Only external SSO,
 // daemon persistence and provider OAuth (including the helper subprocess) are
-// synthetic fixtures. Claude must remain unavailable; supported hosted callbacks
-// use Gemini. This does not prove provider redirect support or a real token exchange.
+// synthetic fixtures. Claude is connected by hand with a one-time code and never
+// returns to the console; supported hosted callbacks use Gemini. This does not
+// prove provider redirect support or a real token exchange.
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import https from 'node:https';
@@ -45,8 +46,8 @@ async function exercise(engine,name,scenario) {
     grants:[{email:'manager@example.test',subject:'U3',role:'account_manager'}]}));
   await installHelper(helper);
   const errors=[];
-  let output='',child,ctx,gateway,closing=false,approved=false,callbacks=0,clipboard=0,starts=0,cancels=0,rosters=0,statusReads=0;
-  let callback,callbackStatus;
+  let output='',child,ctx,gateway,closing=false,approved=false,callbacks=0,clipboard=0,starts=0,cancels=0,rosters=0,statusReads=0,codes=0;
+  let callback,callbackStatus,claudeState;
   const saved=()=>readFile(config+'.committed','utf8').catch(()=>null);
   const service=http.createServer(async(req,res)=>{
     const path=new URL(req.url,'http://localhost').pathname;
@@ -85,10 +86,11 @@ async function exercise(engine,name,scenario) {
         const incoming=Buffer.concat(chunks);
         if(path==='/api/control/login/start') {
           starts++;
-          assert.deepEqual(JSON.parse(incoming),{provider:'gemini',flow:'browser'});
+          assert.deepEqual(JSON.parse(incoming),scenario==='claude'?{provider:'claude',flow:'code'}:{provider:'gemini',flow:'browser'});
         }
         if(path==='/api/control/login/cancel')cancels++;
         if(path==='/api/control/login/status')statusReads++;
+        if(path==='/api/control/login/code')codes++;
         if(path==='/api/control')rosters++;
         if(path==='/oauth/gemini') {assert.equal(approved,true);callbacks++;}
         assert.ok(!path.startsWith('/api/islands-login/'));
@@ -145,6 +147,14 @@ async function exercise(engine,name,scenario) {
       const req=route.request(),url=new URL(req.url()),path=url.pathname;
       try {
         if(url.origin===origin)return await route.continue();
+        if(url.origin==='https://claude.ai' && path==='/oauth/authorize') {
+          assert.equal(url.searchParams.get('redirect_uri'),'https://platform.claude.com/oauth/code/callback');
+          assert.equal(url.searchParams.get('code_challenge_method'),'S256');
+          claudeState=url.searchParams.get('state');
+          assert.match(claudeState,/^[\w-]{43}$/);
+          // The provider shows the code on its own page. It never navigates to the console.
+          return await route.fulfill({contentType:'text/html',body:'<!doctype html><title>Test Claude</title><h1>One-time code</h1>'});
+        }
         if(url.origin==='https://accounts.google.com' && path==='/o/oauth2/v2/auth') {
           assert.equal(url.searchParams.get('redirect_uri'),origin+'/oauth/gemini');
           assert.equal(url.searchParams.get('code_challenge_method'),'S256');
@@ -173,22 +183,42 @@ async function exercise(engine,name,scenario) {
     await tab.goto(origin+'/accounts');
     await tab.locator('button[data-su="account"]').first().waitFor();
     await tab.locator('button[data-su="add"]').first().click();
-    assert.doesNotMatch(await tab.locator('ui-drawer.su-panel').innerText(),/Islands|수동 연결|클립보드/);
-    const unavailable=tab.locator('[data-su="login-oauth"]');
-    assert.equal(await unavailable.isVisible(),true);
-    assert.equal(await unavailable.isDisabled(),true);
-    assert.match(await unavailable.innerText(),/웹 로그인 미지원/);
-    assert.match(await unavailable.innerText(),/현재 WebUI.*Claude 구독을 자동 연결할 수 없/);
-    for(const provider of ['codex','grok','gemini'])assert.equal(await tab.locator('[data-su="login-'+provider+'"]').isEnabled(),true);
-    // Even a stale/dispatched click cannot reserve a popup or start a job.
-    await unavailable.dispatchEvent('click');
+    assert.doesNotMatch(await tab.locator('ui-drawer.su-panel').innerText(),/Islands|클립보드|서버 브라우저/);
+    const manual=tab.locator('[data-su="login-oauth"]');
+    assert.equal(await manual.isVisible(),true);
+    assert.match(await manual.innerText(),/수동 코드 입력 · 자동 복귀 미지원/);
+    for(const provider of ['oauth','codex','grok','gemini'])assert.equal(await tab.locator('[data-su="login-'+provider+'"]').isEnabled(),true);
     assert.equal(await tab.evaluate(()=>window.__loginPopupAttempts),0);
-    assert.equal(ctx.pages().length,1);
     assert.equal(starts,0);
-    assert.equal(statusReads,0);
-    assert.equal(await saved(),null);
-    assert.doesNotMatch(await tab.locator('ui-drawer.su-panel').innerText(),/Islands|수동 연결|클립보드|서버 브라우저/);
-    if(process.env.SHOT_DIR && scenario==='normal')await capture(tab,join(process.env.SHOT_DIR,name+'-claude-unavailable.png'));
+    if(scenario==='claude') {
+      if(process.env.SHOT_DIR)await capture(tab,join(process.env.SHOT_DIR,name+'-claude-picker.png'));
+      const waiting=ctx.waitForEvent('page',{timeout:limit});
+      await manual.click();
+      const popup=await waiting;
+      await popup.getByRole('heading',{name:'One-time code'}).waitFor({timeout:limit});
+      assert.equal(await popup.evaluate(()=>window.opener),null);
+      const input=tab.locator('ui-drawer input[name="paste-code"]');
+      await input.waitFor();
+      assert.equal(await input.isEnabled(),true);
+      assert.equal(await tab.locator('.su-popup-blocked').isVisible(),false);
+      assert.match(await tab.locator('.su-auto-message').innerText(),/일회용 코드를 아래에 붙여넣으세요/);
+      if(process.env.SHOT_DIR)await capture(tab,join(process.env.SHOT_DIR,name+'-claude-code.png'));
+      // A code from any other attempt is refused in the page and never sent.
+      await input.fill('PRIVATE_MARKER#'+'Q'.repeat(43));
+      await tab.locator('ui-drawer [role="alert"]',{hasText:'이번 로그인에서 받은 일회용 코드'}).waitFor();
+      assert.equal(await input.inputValue(),'');
+      const cancelled=tab.waitForResponse(response=>response.url()===origin+'/api/control/login/cancel');
+      await tab.locator('ui-drawer [data-su="cancel"]').click();
+      const reply=await cancelled;
+      assert.equal(reply.status(),200);
+      assert.equal((await reply.json()).cancelled,true);
+      await tab.locator('ui-drawer[open]').waitFor({state:'detached'});
+      const result={popups:await tab.evaluate(()=>window.__loginPopupAttempts),starts,codes,statusReads,cancels,callbacks,clipboard,
+        registered:await saved(),rows:await tab.locator('[data-target="kept-label"]').count(),errors};
+      console.log(name,scenario,JSON.stringify(result));
+      assert.deepEqual(result,{popups:1,starts:1,codes:0,statusReads:0,cancels:1,callbacks:0,clipboard:0,registered:null,rows:0,errors:[]});
+      return;
+    }
     let popup;
     if(scenario==='blocked') {
       await tab.locator('[data-su="login-gemini"]').click();
@@ -247,13 +277,13 @@ async function exercise(engine,name,scenario) {
     await close(service);
     await rm(dir,{recursive:true,force:true});
     assert.doesNotMatch(output,/PRIVATE_MARKER|upstream-only|fixture-admin-key|test-manager/);
-    if(callback)assert.ok(!output.includes(callback.searchParams.get('state')));
+    for(const state of [callback?.searchParams.get('state'),claudeState])if(state)assert.ok(!output.includes(state));
   }
 }
 for(const name of process.argv.slice(2).length?process.argv.slice(2):['chromium','webkit','firefox']) {
   const engine=await (kit.default||kit)[name].launch({headless:process.env.HEADED!=='1',
     ...(name==='chromium'?{ignoreDefaultArgs:['--disable-popup-blocking'],
       ...(process.env.CHROME_CHANNEL==='chrome'?{channel:'chrome'}:{})}:{})});
-  try {for(const scenario of ['normal','isolated','blocked','cancel'])await exercise(engine,name,scenario);}
+  try {for(const scenario of ['claude','normal','isolated','blocked','cancel'])await exercise(engine,name,scenario);}
   finally {await engine.close();}
 }

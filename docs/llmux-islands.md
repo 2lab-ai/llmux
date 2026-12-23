@@ -132,9 +132,9 @@ Project launch requires a local connection. For a remote daemon, use your config
 
 ## Add Claude from the WebUI
 
-The [WebUI Accounts screen](web-dashboard.md#connect-a-subscription) uses its
-own browser return for Claude while reusing the same subscription OAuth code
-as Islands. It does not require Islands on the browser device.
+The [WebUI Accounts screen](web-dashboard.md#connect-a-subscription) connects Claude
+by hand with a one-time code. It reuses the same subscription OAuth code as Islands.
+It does not require Islands on the browser device.
 
 The earlier preview WebUI-to-app handoff is superseded. The native URL handler
 is retained for compatibility with older WebUI versions, but the current

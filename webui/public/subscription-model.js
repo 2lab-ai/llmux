@@ -64,11 +64,10 @@ export function loginMethod(doc,admin,type) {
   if (!admin && (doc.desktop_login_blocked || !subscription(type))) return 'blocked';
   if (type === 'apikey') return 'key';
   if (!doc.remote_login) return type === 'grok' ? 'device' : 'desktop';
-  if (type === 'oauth') return 'blocked';
   if (type === 'codex' || type === 'grok') return 'device';
   if (type === 'gemini' && doc.gemini_login === false) return 'blocked';
-  if (doc.browser_login === false) return 'blocked';
-  return 'browser';
+  if (type !== 'oauth' && doc.browser_login === false) return 'blocked';
+  return type === 'oauth' ? 'code' : 'browser';
 }
 
 export async function startLogin(doc,admin,type,owns,post,confirm) {
