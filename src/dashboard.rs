@@ -4159,9 +4159,13 @@ mod tests {
         // Additive contract: a document from an OLDER daemon (field absent)
         // parses to an empty list, never an error.
         let mut value: serde_json::Value = serde_json::to_value(&doc).expect("to_value");
-        value.as_object_mut().expect("object").remove("usage_stats");
+        assert!(value["calendar_day"].is_u64(), "the daemon names its today");
+        let object = value.as_object_mut().expect("object");
+        object.remove("usage_stats");
+        object.remove("calendar_day");
         let old: DashboardDoc = serde_json::from_value(value).expect("parse older doc");
         assert!(old.usage_stats.is_empty());
+        assert_eq!(old.calendar_day, None, "the client falls back to UTC days");
     }
 
     #[test]
