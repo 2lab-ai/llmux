@@ -184,6 +184,17 @@ pub struct ConsumeResponse {
     pub usage_control: Option<UsageControlDoc>,
 }
 
+/// How long a CLIENT (CLI, attached TUI) waits for one control call. The
+/// daemon answers only when the whole operation is done, and that is several
+/// upstream calls in turn, each allowed [`codex_usage::CONTROL_TIMEOUT`]
+/// (15 s): a redemption reads the inventory, redeems, then re-reads usage and
+/// inventory, after a Claude profile read that only the forward idle timeout
+/// bounds (120 s by default). A refresh of every account reads them one by
+/// one, so its limit covers 40 accounts at the full 15 s each.
+pub fn client_timeout(every_account: bool) -> std::time::Duration {
+    std::time::Duration::from_secs(if every_account { 600 } else { 240 })
+}
+
 /// `POST /llmux/switch` response (additive: `refresh_warning`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwitchResponse {
@@ -330,6 +341,23 @@ impl UsageControlError {
     }
 }
 
+/// Does this answer prove the daemon refused a redemption BEFORE the provider
+/// call, so nothing was spent? Only these typed codes on their own status do
+/// (the web client keeps the same table: `preSpendRefusal` in
+/// `webui/public/subscription-model.js`). Anything else, a proxy's error page
+/// and `upstream_error` included, leaves the outcome unknown and the request
+/// id in force.
+pub fn refused_before_spending(status: http::StatusCode, code: &str) -> bool {
+    matches!(
+        (code, status.as_u16()),
+        ("invalid_request", 400)
+            | ("unknown_account", 404)
+            | ("unsupported", 422)
+            | ("busy" | "account_changed" | "no_credit_available", 409)
+            | ("persistence_error", 500)
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Store: per-account metadata, pending receipts, and the per-account try-lock
 // ---------------------------------------------------------------------------
@@ -377,11 +405,26 @@ impl UsageControlStore {
         self.meta.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn update<F: FnOnce(&mut UsageControlDoc)>(&self, account: &str, edit: F) -> UsageControlDoc {
+    fn update<F: FnOnce(&mut UsageControlDoc)>(&self, account: &str, edit: F) {
+        self.update_if(account, || true, edit);
+    }
+
+    /// [`Self::update`] unless `owned` says the name has passed to another
+    /// account. Asked under the metadata lock, so a roster change is either
+    /// seen here or clears this write afterwards ([`Self::forget`]).
+    fn update_if<F: FnOnce(&mut UsageControlDoc)>(
+        &self,
+        account: &str,
+        owned: impl FnOnce() -> bool,
+        edit: F,
+    ) -> Option<UsageControlDoc> {
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        if !owned() {
+            return None;
+        }
         let doc = meta.entry(account.to_string()).or_default();
         edit(doc);
-        doc.clone()
+        Some(doc.clone())
     }
 
     /// Drop an account's observation METADATA: its credential was replaced or
@@ -829,6 +872,25 @@ impl AppState {
         Err(UsageControlError::AccountChanged(target.id.0.clone()))
     }
 
+    /// Edit the control metadata of the account `target` was captured from.
+    /// Metadata is filed by NAME, so once that name belongs to another
+    /// upstream account nothing is written and the answer is `None`: a late
+    /// result must not land on the successor. Compares the stable identity,
+    /// the key a receipt is filed under, because a token refresh mid-flight
+    /// keeps the account and must still release its pending id here.
+    fn update_doc<F: FnOnce(&mut UsageControlDoc)>(
+        &self,
+        target: &Target,
+        edit: F,
+    ) -> Option<UsageControlDoc> {
+        let owned = || {
+            self.pool
+                .fingerprint(&target.id)
+                .is_some_and(|live| live.identity == target.identity)
+        };
+        self.usage_controls.update_if(&target.id.0, owned, edit)
+    }
+
     /// Resolve a name to a live account, its credential and its fingerprint,
     /// BEFORE any IO. The fingerprint is read from the same pool state as the
     /// credential, so the pair is self-consistent.
@@ -1166,10 +1228,10 @@ impl AppState {
             account: account.to_string(),
             ok: false,
             provider: Some(provider.to_string()),
-            usage_control: Some(state.usage_controls.update(account, |doc| {
+            usage_control: state.update_doc(target, |doc| {
                 doc.last_error = Some(error.clone());
                 doc.last_error_ms = Some(now_ms());
-            })),
+            }),
             error: Some(error),
         };
         let fresh = match outcome {
@@ -1199,7 +1261,7 @@ impl AppState {
                 true,
             );
         }
-        let doc = self.usage_controls.update(account, |doc| {
+        let usage_control = self.update_doc(target, |doc| {
             // Absent counters stay UNKNOWN rather than overwriting a known
             // value with `None` — the usage body omits them for non-codex.
             if fresh.available_resets.is_some() {
@@ -1242,7 +1304,7 @@ impl AppState {
                 ok: true,
                 provider: Some(provider.to_string()),
                 error: None,
-                usage_control: Some(doc),
+                usage_control,
             },
             false,
         )
@@ -1278,7 +1340,7 @@ impl AppState {
         // The list is IO: publish it only if it still describes the account
         // that currently holds this name.
         self.still_current(&target)?;
-        Ok(self.credits_response(account, credits))
+        Ok(self.credits_response(&target, credits))
     }
 
     /// An account whose provider has reset entitlements: codex (WHAM reset
@@ -1327,7 +1389,7 @@ impl AppState {
                 // shape) is the SAME unknown as `eligible: null` below: same
                 // retained error, same refusal, previous rows untouched.
                 let Some(status) = read.resets else {
-                    self.usage_controls.update(&target.id.0, |doc| {
+                    self.update_doc(target, |doc| {
                         doc.last_error = Some(RESET_STATUS_UNKNOWN.into());
                         doc.last_error_ms = Some(now_ms());
                     });
@@ -1339,13 +1401,13 @@ impl AppState {
                 // listing reports the failure, and a new redemption's
                 // fresh-inventory gate refuses (never fed the retained rows).
                 if eligibility.eligible.is_none() {
-                    self.usage_controls.update(&target.id.0, |doc| {
+                    self.update_doc(target, |doc| {
                         doc.last_error = Some(RESET_STATUS_UNKNOWN.into());
                         doc.last_error_ms = Some(now_ms());
                     });
                     return Err(UsageControlError::Upstream(RESET_STATUS_UNKNOWN.into()));
                 }
-                self.usage_controls.update(&target.id.0, |doc| {
+                self.update_doc(target, |doc| {
                     match eligibility.eligible {
                         // Revoked for this surface: the counts are unknown.
                         Some(false) => {
@@ -1365,14 +1427,11 @@ impl AppState {
         }
     }
 
-    fn credits_response(&self, account: &str, credits: ResetCredits) -> ResetCreditsResponse {
+    fn credits_response(&self, target: &Target, credits: ResetCredits) -> ResetCreditsResponse {
+        let account = target.id.0.as_str();
         let redeemable = redeemable_credit(&credits, None).is_some();
-        let provider = self
-            .target(account)
-            .ok()
-            .and_then(|t| provider_of(&t.credential))
-            .map(str::to_string);
-        let doc = self.usage_controls.update(account, |doc| {
+        let provider = provider_of(&target.credential).map(str::to_string);
+        let doc = self.update_doc(target, |doc| {
             doc.credits = credits.credits.clone();
             // A list with a known count overwrites; a list WITHOUT one (an
             // ineligible or unknown Claude read) leaves whatever the last
@@ -1385,6 +1444,7 @@ impl AppState {
             doc.last_error = None;
             doc.last_error_ms = None;
         });
+        let doc = doc.unwrap_or_default();
         ResetCreditsResponse {
             account: account.to_string(),
             provider,
@@ -1528,7 +1588,7 @@ impl AppState {
                             None => format!("account {account} has no redeemable reset credit"),
                         })
                     })?;
-                let response = self.credits_response(account, credits);
+                let response = self.credits_response(&target, credits);
                 (chosen, response.applicability_warning)
             }
         };
@@ -1551,7 +1611,7 @@ impl AppState {
             self.usage_controls
                 .open_pending(self.usage_control_state_path.as_deref(), receipt.clone())
                 .await?;
-            self.usage_controls.update(account, |doc| {
+            self.update_doc(&target, |doc| {
                 doc.pending_request_id = Some(receipt.request_id.clone());
                 doc.pending_credit_id = receipt.credit_id.clone();
             });
@@ -1619,7 +1679,7 @@ impl AppState {
                 // Transport failure, malformed body or an unknown code: the
                 // credit MAY be spent. Keep the receipt so only this id can
                 // retry, and say so.
-                self.usage_controls.update(account, |doc| {
+                self.update_doc(&target, |doc| {
                     doc.last_error = Some(err.sanitized());
                     doc.last_error_ms = Some(now_ms());
                 });
@@ -1651,7 +1711,7 @@ impl AppState {
                  request id {request_id} stays held — retry with THAT id, never a new one"
             ));
         }
-        self.usage_controls.update(account, |doc| {
+        self.update_doc(&target, |doc| {
             if released.is_ok() {
                 doc.pending_request_id = None;
                 doc.pending_credit_id = None;
@@ -1705,7 +1765,7 @@ impl AppState {
             }
             match self.read_credits(&target).await {
                 Ok(credits) => {
-                    self.credits_response(account, credits);
+                    self.credits_response(&target, credits);
                 }
                 Err(err) => warnings.push(format!(
                     "redemption succeeded but the follow-up reset-credit read failed: {err}"
@@ -1719,7 +1779,8 @@ impl AppState {
             windows_reset: result.windows_reset,
             refresh_warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
             applicability_warning,
-            usage_control: self.usage_controls.doc(account),
+            // This account's metadata, never that of a successor.
+            usage_control: self.update_doc(&target, |_| {}),
         })
     }
 
@@ -1794,30 +1855,39 @@ fn redeemable_credit(credits: &ResetCredits, requested: Option<&str>) -> Option<
     if !credits.available_count.is_some_and(|owned| owned > 0) {
         return None;
     }
-    let rows: Vec<&ResetCredit> = credits
-        .credits
-        .iter()
-        .filter(|c| c.is_redeemable())
-        .collect();
     if let Some(requested) = requested {
-        return rows
+        return credits
+            .credits
             .iter()
-            .find(|c| c.id.as_deref() == Some(requested))
+            .find(|c| c.is_redeemable() && c.id.as_deref() == Some(requested))
             .map(|c| c.id.clone());
     }
-    if rows.is_empty() {
-        return None;
-    }
-    // Earliest expiration first; rows without an expiry sort last.
-    let chosen = rows
+    earliest_expiring(&credits.credits).map(|c| c.id.clone())
+}
+
+/// The credit a redemption spends when the operator names none: the redeemable
+/// row that expires first (`.prd/16`). One rule for the daemon and the CLI.
+/// Expiries compare as instants, because RFC3339 with mixed UTC offsets does
+/// not sort as text; rows without a readable expiry come last.
+pub fn earliest_expiring(credits: &[ResetCredit]) -> Option<&ResetCredit> {
+    credits
         .iter()
-        .min_by_key(|c| c.expires_at.clone().unwrap_or_else(|| "~".into()))?;
-    Some(chosen.id.clone())
+        .filter(|c| c.is_redeemable())
+        .min_by_key(|c| {
+            let at = c
+                .expires_at
+                .as_deref()
+                .and_then(crate::scheduler::headers::parse_rfc3339);
+            (at.is_none(), at)
+        })
 }
 
 /// The server says this account owns resets but reports none applicable right
 /// now. Informational — the operator may still attempt a redemption.
-fn applicability_warning(available: Option<u64>, applicable: Option<u64>) -> Option<String> {
+pub(crate) fn applicability_warning(
+    available: Option<u64>,
+    applicable: Option<u64>,
+) -> Option<String> {
     match (available, applicable) {
         (Some(owned), Some(0)) if owned > 0 => Some(format!(
             "owned {owned} · currently applicable 0 (server-reported); upstream may answer nothing_to_reset or no_credit"
@@ -1897,6 +1967,26 @@ mod tests {
             redeemable_credit(&credits, Some("redeemed")),
             None,
             "an explicitly requested non-available credit is refused"
+        );
+    }
+
+    /// Expiries are compared as instants: `08:00+09:00` is an hour BEFORE
+    /// `00:00Z` although it sorts after it as text. Rows with no readable
+    /// expiry go last, whatever their text.
+    #[test]
+    fn reset_safety_earliest_expiry_compares_instants_not_text() {
+        let credits = ResetCredits {
+            available_count: Some(4),
+            credits: vec![
+                credit("unreadable", "available", Some("")),
+                credit("none", "available", None),
+                credit("utc", "available", Some("2026-09-21T00:00:00Z")),
+                credit("seoul", "available", Some("2026-09-21T08:00:00+09:00")),
+            ],
+        };
+        assert_eq!(
+            redeemable_credit(&credits, None),
+            Some(Some("seoul".into()))
         );
     }
 

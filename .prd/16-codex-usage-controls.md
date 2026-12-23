@@ -1,6 +1,6 @@
 # Codex usage controls
 
-Status: in-progress
+Status: shipped, extended by [20-claude-reset-grants.md](20-claude-reset-grants.md)
 Date: 2026-09-11
 
 ## Problem and target

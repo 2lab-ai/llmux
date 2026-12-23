@@ -14,6 +14,7 @@
 use crate::auth::codex_usage::ResetCredit;
 use crate::config::{AccountCredential, Config};
 use crate::proxy::usage_controls::{
+    applicability_warning, client_timeout, earliest_expiring, refused_before_spending,
     ConsumeResponse, RefreshResponse, RefreshResult, ResetCreditsResponse, ResetOutcome,
 };
 
@@ -23,12 +24,11 @@ use super::{
     CliError, Endpoint, RemoveArgs,
 };
 
-/// Timeouts for the control calls. A redemption POST may wait on an upstream
-/// round-trip, so it gets more room than a plain read — but it is still
+/// Connect limit of the control calls. The answer itself may take several
+/// upstream round-trips, so it gets [`client_timeout`], which is still
 /// BOUNDED: an unbounded wait would leave the operator unable to tell a slow
 /// success from a hang, and the safe recovery is an explicit same-id retry.
 const CONTROL_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-const CONTROL_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// `llmux accounts [SUBCOMMAND]` — route the bare listing (offline roster /
 /// live dashboard) or one of the usage-control subcommands. The endpoint is
@@ -226,7 +226,7 @@ async fn list_live(endpoint: &Endpoint) -> Result<(), CliError> {
 fn control_client() -> Result<reqwest::Client, CliError> {
     super::daemon_client()
         .connect_timeout(CONTROL_CONNECT_TIMEOUT)
-        .timeout(CONTROL_READ_TIMEOUT)
+        .timeout(client_timeout(false))
         .build()
         .map_err(|err| CliError::Message(format!("http client init failed: {err}")))
 }
@@ -293,7 +293,10 @@ async fn refresh(endpoint: &Endpoint, account: Option<&str>) -> Result<(), CliEr
         Some(name) => serde_json::json!({ "account": name }),
         None => serde_json::json!({}),
     };
-    let mut request = control_client()?.post(&url).json(&body);
+    let mut request = control_client()?
+        .post(&url)
+        .timeout(client_timeout(account.is_none()))
+        .json(&body);
     if let Some(key) = endpoint.api_key.as_deref() {
         request = request.header("x-api-key", key);
     }
@@ -458,7 +461,8 @@ async fn resets(endpoint: &Endpoint, account: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Pick the credit a NEW redemption would spend, or say why none may be spent.
+/// Pick the credit a NEW redemption would spend (the named one, else the
+/// earliest to expire, the daemon's own rule), or say why none may be spent.
 /// Refuses on UNKNOWN inventory and on zero owned — llmux never starts a
 /// redemption it has no fresh evidence for. `applicable_available_count == 0`
 /// does NOT refuse: its semantics are undocumented and the consume response is
@@ -507,30 +511,31 @@ fn choose_credit<'a>(
         }
         return Ok(credit);
     }
-    list.credits
-        .iter()
-        .find(|c| c.is_redeemable())
-        .ok_or_else(|| {
-            format!(
-                "no redeemable reset: {owned} owned, but no credit row is `available` with \
-                 a known reset_type ({})",
-                crate::auth::codex_usage::REDEEMABLE_RESET_TYPES.join(", ")
-            )
-        })
+    earliest_expiring(&list.credits).ok_or_else(|| {
+        format!(
+            "no redeemable reset: {owned} owned, but no credit row is `available` with \
+             a known reset_type ({})",
+            crate::auth::codex_usage::REDEEMABLE_RESET_TYPES.join(", ")
+        )
+    })
 }
 
 /// The confirmation line for a redemption: it names the ACCOUNT and the ONE
 /// reset being spent, plus the owned/applicable split, so the operator is
-/// never asked a bare y/N with no subject.
+/// never asked a bare y/N with no subject. With 0 applicable it also warns that
+/// the attempt may come back empty.
 fn reset_confirm_prompt(
     account: &str,
     available: Option<u64>,
     applicable: Option<u64>,
     title: Option<&str>,
 ) -> String {
+    let warning = applicability_warning(available, applicable)
+        .map(|w| format!(" Warning: {w}."))
+        .unwrap_or_default();
     format!(
         "Redeem ONE rate-limit reset ({}) for account {account:?}? \
-         Inventory: {}. This spends a reset upstream and cannot be undone. [y/N] ",
+         Inventory: {}.{warning} This spends a reset upstream and cannot be undone. [y/N] ",
         title.unwrap_or("Full reset"),
         reset_count_label(available, applicable),
     )
@@ -632,17 +637,23 @@ fn consume_error_message(
                 uncertain_retry_hint(account, &pending, credit)
             )
         }
-        "uncertain" => {
-            let id = value["request_id"].as_str().unwrap_or(request_id);
-            format!(
-                "redemption outcome UNCERTAIN ({message}) — it may already have been \
-                 redeemed. Do NOT start a new one; {}",
-                uncertain_retry_hint(account, id, credit_id)
-            )
-        }
+        // The id to retry is the one that was sent, never one from the answer.
+        "uncertain" => format!(
+            "redemption outcome UNCERTAIN ({message}) — it may already have been \
+             redeemed. Do NOT start a new one; {}",
+            uncertain_retry_hint(account, request_id, credit_id)
+        ),
         // no_credit / unsupported / unknown_account / busy / invalid: the
         // daemon refused before spending anything.
-        _ => format!("redemption refused: {message}"),
+        _ if refused_before_spending(status, code) => {
+            format!("redemption refused: {message} · request id {request_id}")
+        }
+        // Not the daemon's own refusal (a proxy's error page, an unlisted
+        // code): it says nothing about the redemption behind it.
+        _ => format!(
+            "redemption outcome UNKNOWN ({message}). It may already have been redeemed; {}",
+            uncertain_retry_hint(account, request_id, credit_id)
+        ),
     }
 }
 
@@ -720,6 +731,9 @@ async fn reset(endpoint: &Endpoint, args: AccountsResetArgs) -> Result<(), CliEr
             println!("Aborted — no reset was spent.");
             return Ok(());
         }
+    } else if let Some(warning) = applicability_warning(owned, applicable) {
+        // No prompt to carry it with --yes: say it before the send.
+        println!("note: {warning}");
     }
 
     let request_id = request_id.unwrap_or_else(mint_request_id);
@@ -1096,6 +1110,11 @@ mod tests {
         );
         assert!(msg.contains("UNCERTAIN"), "{msg}");
         assert!(msg.contains("--request-id 01RID"), "{msg}");
+        // The id to retry is the one that was sent, whatever the answer says.
+        let status = reqwest::StatusCode::BAD_GATEWAY;
+        let msg = consume_error_message("acct", status, &uncertain, "01SENT", None);
+        assert!(msg.contains("--request-id 01SENT"), "{msg}");
+        assert!(!msg.contains("01RID"), "{msg}");
 
         let pending = serde_json::json!({
             "type": "error",
@@ -1569,5 +1588,123 @@ mod tests {
         };
         assert!(msg.contains("01PENDING"), "{msg}");
         assert!(msg.contains("--request-id 01PENDING"), "{msg}");
+    }
+
+    /// `.prd/16`: "choose an available credit by explicit ID or earliest
+    /// expiration". The CLI names a credit in the prompt and sends its id, so
+    /// taking the first row would override the daemon's earliest-expiry pick.
+    #[tokio::test]
+    async fn reset_safety_no_credit_id_spends_the_earliest_expiring_credit() {
+        let fake = FakeDaemon::start(
+            serde_json::json!({ "account": "codex:a@x.com", "available_count": 3,
+                                "redeemable": true, "credits": [
+                { "id": "none", "reset_type": "codex_rate_limits", "status": "available" },
+                { "id": "late", "reset_type": "codex_rate_limits", "status": "available",
+                  "expires_at": "2026-10-05T00:00:00Z" },
+                { "id": "early", "reset_type": "codex_rate_limits", "status": "available",
+                  "expires_at": "2026-09-21T00:00:00Z" }
+            ]}),
+            serde_json::json!({ "outcome": "reset", "request_id": "01RID", "windows_reset": 1 }),
+        )
+        .await;
+        let mut args = reset_args("codex:a@x.com");
+        args.yes = true;
+        reset(&fake.endpoint, args).await.expect("redeemed");
+        let body: serde_json::Value =
+            serde_json::from_str(&fake.consume_posts()[0]).expect("json body");
+        assert_eq!(body["credit_id"], "early", "{body}");
+    }
+
+    /// The daemon spends up to 15 s on each upstream call and a redemption
+    /// makes five of them; a refresh of every account reads them one by one.
+    /// A client that gives up sooner reports a failure for work going fine.
+    #[test]
+    fn reset_safety_cli_waits_longer_than_the_daemon_can_take() {
+        use crate::auth::codex_usage::CONTROL_TIMEOUT;
+        use crate::proxy::usage_controls::client_timeout;
+        assert!(
+            client_timeout(false) > 5 * CONTROL_TIMEOUT,
+            "one redemption: {:?}",
+            client_timeout(false)
+        );
+        assert!(
+            client_timeout(true) >= 40 * CONTROL_TIMEOUT,
+            "a refresh of 40 accounts: {:?}",
+            client_timeout(true)
+        );
+    }
+
+    /// Only the daemon's own typed refusal proves nothing was spent. A
+    /// proxy's 502 page says nothing about the redemption behind it, so the
+    /// outcome is unknown and the SAME id is the only safe retry.
+    #[tokio::test]
+    async fn reset_safety_untyped_cli_error_is_an_unknown_outcome() {
+        for (status, body) in [
+            (502, serde_json::json!("<html>502 Bad Gateway</html>")),
+            (504, serde_json::json!({ "message": "upstream timed out" })),
+            (502, serde_json::json!({ "request_id": "01OTHER" })),
+            // A daemon code on the wrong status is not the daemon talking.
+            (
+                502,
+                serde_json::json!({ "error": { "type": "busy", "message": "try later" } }),
+            ),
+        ] {
+            let fake = FakeDaemon::start_with_status(
+                serde_json::json!({ "account": "codex:a@x.com", "available_count": 1,
+                                    "redeemable": true, "credits": [
+                    { "id": "c1", "reset_type": "codex_rate_limits", "status": "available" }
+                ]}),
+                axum::http::StatusCode::from_u16(status).expect("status"),
+                body,
+            )
+            .await;
+            let mut args = reset_args("codex:a@x.com");
+            args.yes = true;
+            let msg = fake_reset_err(&fake, args).await;
+            let sent: serde_json::Value =
+                serde_json::from_str(&fake.consume_posts()[0]).expect("json body");
+            let id = sent["redeem_request_id"].as_str().expect("request id");
+            assert!(msg.contains("UNKNOWN"), "{msg}");
+            assert!(!msg.contains("refused"), "{msg}");
+            assert!(msg.contains(&format!("--request-id {id}")), "{msg}");
+            assert!(msg.contains("--credit-id c1"), "{msg}");
+        }
+    }
+
+    /// `.prd/16`: the CLI prints the request id "in every result/error".
+    #[test]
+    fn reset_safety_cli_refusal_names_the_request_id() {
+        let refused = serde_json::json!({
+            "type": "error",
+            "error": { "type": "busy", "message": "another control operation is running" },
+        })
+        .to_string();
+        let msg = consume_error_message(
+            "acct",
+            reqwest::StatusCode::CONFLICT,
+            &refused,
+            "01RID",
+            None,
+        );
+        assert!(msg.contains("refused"), "{msg}");
+        assert!(msg.contains("request id 01RID"), "{msg}");
+    }
+
+    /// `.prd/16`: a redemption with 0 applicable is allowed, but the operator
+    /// is told BEFORE the confirm that upstream may answer
+    /// nothing_to_reset/no_credit. Unknown applicability claims nothing.
+    #[test]
+    fn reset_safety_cli_confirm_warns_when_nothing_is_applicable() {
+        let warned = reset_confirm_prompt("codex:me@x.com", Some(3), Some(0), None);
+        assert!(warned.contains("nothing_to_reset"), "{warned}");
+        assert!(warned.contains("no_credit"), "{warned}");
+        assert!(
+            warned.trim_end().ends_with("[y/N]"),
+            "the question still comes last: {warned}"
+        );
+        for applicable in [Some(1), None] {
+            let plain = reset_confirm_prompt("codex:me@x.com", Some(3), applicable, None);
+            assert!(!plain.contains("nothing_to_reset"), "{plain}");
+        }
     }
 }

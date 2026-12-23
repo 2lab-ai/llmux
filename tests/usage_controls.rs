@@ -91,6 +91,8 @@ struct MockState {
     credits: Mutex<VecDeque<Scripted>>,
     consume: Mutex<VecDeque<Scripted>>,
     usage_gate: Mutex<Option<UsageGate>>,
+    /// The same one-shot gate on the next redemption POST, either provider.
+    consume_gate: Mutex<Option<UsageGate>>,
     /// Anthropic side (Claude reset grants, `.prd/20`): scripted replies for
     /// `GET /api/oauth/usage` and `POST /api/organizations/{org}/reset_rate_limits`.
     claude_usage: Mutex<VecDeque<Scripted>>,
@@ -172,6 +174,19 @@ impl WhamMock {
         let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         *self.state.usage_gate.lock().expect("lock") = Some((arrived_tx, release_rx));
+        (arrived_rx, release_tx)
+    }
+
+    /// [`Self::gate_usage`] for the next redemption POST.
+    fn gate_consume(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.state.consume_gate.lock().expect("lock") = Some((arrived_tx, release_rx));
         (arrived_rx, release_tx)
     }
 
@@ -324,11 +339,21 @@ async fn handle_claude_consume(
         &headers,
         body,
     );
+    wait_for_consume_gate(&state).await;
     next(
         &state.claude_consume,
         r#"{"result":"reset","reason":null,"reset":true,"grant_id":"opus55-launch-promax-20260921","resets_left":0,"cleared":["five_hour","seven_day"],"weekly_resets_at":null,"cooldown_until":null}"#,
     )
     .await
+}
+
+/// Announce an armed redemption POST and hold it until the test releases it.
+async fn wait_for_consume_gate(state: &MockState) {
+    let gate = state.consume_gate.lock().expect("lock").take();
+    if let Some((arrived, release)) = gate {
+        let _ = arrived.send(());
+        let _ = release.await;
+    }
 }
 
 async fn next(queue: &Mutex<VecDeque<Scripted>>, default: &str) -> (http::StatusCode, String) {
@@ -381,6 +406,7 @@ async fn handle_consume(
         &headers,
         body,
     );
+    wait_for_consume_gate(&state).await;
     next(&state.consume, r#"{"code":"reset","windows_reset":2}"#).await
 }
 
@@ -2025,6 +2051,108 @@ async fn credential_replaced_during_inventory_read_blocks_the_redemption() {
         listed.is_empty(),
         "no receipt at all should have been written: {listed:?}"
     );
+}
+
+/// §Account identity/generation safety: "a completed consume for a
+/// removed/replaced account reports its outcome without mutating the new
+/// account". The name changes hands while the redemption POST is in flight;
+/// whatever upstream then answers, the successor's control metadata stays
+/// blank (no last reset, credits, eligibility, error or pending id) and the
+/// reply does not carry the successor's metadata as this redemption's own.
+#[tokio::test]
+async fn reset_safety_consume_for_a_replaced_account_leaves_the_successor_blank() {
+    let successor = |account: AccountConfig| {
+        let mut body = serde_json::to_value(&account).expect("account json");
+        for key in [
+            "account_id",
+            "account_uuid",
+            "access_token",
+            "refresh_token",
+        ] {
+            if let Some(value) = body.get_mut(key) {
+                *value = format!("successor-{key}").into();
+            }
+        }
+        body
+    };
+    let mut leaks: Vec<String> = Vec::new();
+    for (account, claude, answer, status, outcome) in [
+        (
+            codex_account("cx"),
+            false,
+            r#"{"code":"reset","windows_reset":2}"#,
+            200,
+            "reset",
+        ),
+        (
+            codex_account("cx"),
+            false,
+            r#"{"code":"nothing_to_reset","windows_reset":0}"#,
+            200,
+            "nothing_to_reset",
+        ),
+        (
+            codex_account("cx"),
+            false,
+            r#"{"code":"teleported"}"#,
+            502,
+            "",
+        ),
+        (
+            oauth_account("cx"),
+            true,
+            r#"{"result":"reset","reset":true,"cleared":["seven_day"]}"#,
+            200,
+            "reset",
+        ),
+    ] {
+        let label = format!("{} {answer}", account.credential.kind());
+        let mock = WhamMock::spawn().await;
+        let proxy = Proxy::spawn(&mock, vec![account.clone()]).await;
+        if claude {
+            mock.push_claude_consume(200, answer);
+        } else {
+            mock.push_consume(200, answer);
+        }
+        let (arrived, release) = mock.gate_consume();
+        let attempt = tokio::spawn(post_admin_owned(
+            proxy.url("/llmux/reset-credits/consume"),
+            serde_json::json!({"account":"cx","redeem_request_id":"rid-1","confirm":true}),
+        ));
+        arrived.await.expect("the redemption reached upstream");
+
+        // The daemon's own roster path: remove, then log another account in
+        // under the same name.
+        let (code, body) = post_admin(
+            &proxy,
+            "/llmux/remove-account",
+            serde_json::json!({"name":"cx","confirm":true}),
+        )
+        .await;
+        assert_eq!(code, 200, "{label}: {body}");
+        let (code, body) =
+            post_admin(&proxy, "/llmux/inject-account", successor(account.clone())).await;
+        assert_eq!(code, 200, "{label}: {body}");
+        assert_eq!(body["name"], "cx", "{label}: {body}");
+
+        release.send(()).expect("the mock is waiting");
+        let (code, body) = attempt.await.expect("consume task");
+        assert_eq!(
+            code, status,
+            "{label}: the outcome is still reported: {body}"
+        );
+        if status == 200 {
+            assert_eq!(body["outcome"], outcome, "{label}: {body}");
+        }
+        let reply = body["usage_control"].clone();
+        let control = dashboard_account(&proxy, "cx").await["usage_control"].clone();
+        for (place, doc) in [("the reply", reply), ("the successor", control)] {
+            if !doc.is_null() && doc != serde_json::json!({}) {
+                leaks.push(format!("{label}: {place} carries {doc}"));
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "{}", leaks.join("\n"));
 }
 
 /// §Crash boundary: after a restart the operator must be able to SEE the

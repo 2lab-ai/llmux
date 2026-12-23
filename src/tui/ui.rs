@@ -12331,10 +12331,8 @@ fn gate_card(view: &DashboardView, ctx: &FrameCtx, chrome: &Chrome) -> Option<Ga
         Mode::ConfirmReset { idx } => {
             let target = account(idx);
             let who = name(target);
-            let held = chrome
-                .reset_held
-                .as_ref()
-                .filter(|p| target.is_some_and(|a| a.id.0 == p.account));
+            let held =
+                target.and_then(|a| super::held_redemption(&chrome.reset_held, view, &a.id.0));
             let (question, options) = if let Some(held) = held {
                 (
                     format!(
@@ -12372,14 +12370,17 @@ fn gate_card(view: &DashboardView, ctx: &FrameCtx, chrome: &Chrome) -> Option<Ga
                 )
             } else {
                 let control = target.and_then(|a| view.usage_control(&a.id.0));
+                let owned = control.and_then(|c| c.available_resets);
+                let applicable = control.and_then(|c| c.applicable_resets);
+                let warning =
+                    crate::proxy::usage_controls::applicability_warning(owned, applicable)
+                        .map(|w| format!("\nWarning: {w}."))
+                        .unwrap_or_default();
                 (
                     format!(
-                        "Redeem ONE rate-limit reset for {who}? ({})\nThis spends a reset \
-                         upstream and cannot be undone.",
-                        super::reset_inventory(
-                            control.and_then(|c| c.available_resets),
-                            control.and_then(|c| c.applicable_resets),
-                        )
+                        "Redeem ONE rate-limit reset for {who}? ({}){warning}\nThis spends a \
+                         reset upstream and cannot be undone.",
+                        super::reset_inventory(owned, applicable)
                     ),
                     [
                         ("Redeem one reset", "y · spends it upstream".to_string()),
@@ -15439,7 +15440,7 @@ mod tests {
             config_cursor: 0,
             config_input: String::new(),
             confirm_choice: 0,
-            reset_held: None,
+            reset_held: Vec::new(),
             config_saved: Default::default(),
             field: Default::default(),
             quota_display_override: None,
