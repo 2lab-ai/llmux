@@ -1,6 +1,6 @@
 # magpie-gaps — loop
 
-Status: not started (2026-10-20). Only open work lives here; closed rounds move to `loop.done.md`.
+Status: item 1 overtaken by the web console (.prd/26, .prd/30); the rest not started (2026-12-23). Only open work lives here; closed rounds move to `loop.done.md`.
 
 ## Next starting point
 

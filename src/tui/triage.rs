@@ -22,11 +22,12 @@
 //!
 //! No persistence, no config surface: thresholds are the named constants below.
 
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
 use crate::routing::BackendGroup;
 use crate::scheduler::select::{self, IneligibleReason, SelectParams};
-use crate::scheduler::{AccountSnapshot, PoolSnapshot};
+use crate::scheduler::{AccountSnapshot, Lane, PoolSnapshot};
 
 use super::activity::{Completed, CompletedBody};
 use super::view::DashboardView;
@@ -89,6 +90,63 @@ impl Verdict {
     pub(crate) fn more(&self) -> usize {
         self.conditions.len().saturating_sub(1)
     }
+}
+
+/// The gate every account's own lane selects it with, by index into
+/// `snapshot.accounts`: what the scheduler decides for a non-Fable request.
+/// The table, the compact list, the fold, the detail pane and the account
+/// modal all read this one list, so they cannot disagree about an account.
+///
+/// Both degraded modes belong to a LANE (provider group + pool), never to the
+/// whole frame. With every Claude account parked by a 429 burst and one Codex
+/// account free, a pool-wide flag reads "not degraded" and shows accounts as
+/// cooling down that the Claude lane is in fact serving from. With routing off
+/// the scheduler has one group-less lane per pool, and so does this list.
+pub(crate) fn account_gates(
+    view: &DashboardView,
+    now: SystemTime,
+) -> Vec<Option<IneligibleReason>> {
+    let (snapshot, params) = (&view.snapshot, &view.select_params);
+    let mut degraded: HashMap<Lane, (bool, bool)> = HashMap::new();
+    snapshot
+        .accounts
+        .iter()
+        .map(|account| {
+            let (headers_only, heuristic) = *degraded
+                .entry(account_lane(view, account))
+                .or_insert_with_key(|lane| lane_degraded(snapshot, params, lane, now));
+            select::gate_scoped(
+                account,
+                params,
+                now,
+                headers_only,
+                heuristic,
+                select::RequestScope::NonFable,
+            )
+        })
+        .collect()
+}
+
+/// The lane that selects `account`: [`PoolSnapshot::lanes`], for one account.
+/// A daemon too old to send its config facts (it names no default group) has
+/// routing on, the default.
+pub(crate) fn account_lane(view: &DashboardView, account: &AccountSnapshot) -> Lane {
+    let facts = &view.config_facts;
+    let grouped = facts.routing_enabled || facts.routing_default_group.is_empty();
+    Lane::new(grouped.then_some(account.group), account.pool.clone())
+}
+
+/// `(headers-only, heuristic-degraded)` of one lane.
+pub(crate) fn lane_degraded(
+    snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    lane: &Lane,
+    now: SystemTime,
+) -> (bool, bool) {
+    (
+        select::headers_only_mode_in(snapshot, params, lane, now),
+        select::heuristic_degraded_mode_in(snapshot, params, lane, now),
+    )
 }
 
 /// Compute the dominance-ordered condition list for one frame. Pure: reads
@@ -863,6 +921,7 @@ mod tests {
             session_labels: Default::default(),
             grok: Default::default(),
             daily_usage: Vec::new(),
+            calendar_day: None,
             daily_perf: Vec::new(),
             config_facts: Default::default(),
             usage_stats: Vec::new(),

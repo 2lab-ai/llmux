@@ -1809,9 +1809,19 @@ impl AppState {
         self.pool_routing.swap(config);
     }
 
-    /// Re-select every lane ([`eval_lanes`]) for non-Fable requests.
+    /// The lanes of the live pool under the LIVE routing switch. The config
+    /// tab applies `routing enabled` without a restart, so a boot-time copy
+    /// would keep re-evaluating the lanes of the old mode.
+    fn eval_lanes(&self) -> Vec<Lane> {
+        eval_lanes(
+            &self.pool,
+            self.settings_live.routing_enabled.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Re-select every lane ([`Self::eval_lanes`]) for non-Fable requests.
     fn evaluate_lanes(&self, params: &SelectParams, now: SystemTime) {
-        for lane in eval_lanes(&self.pool, self.config.routing.enabled) {
+        for lane in self.eval_lanes() {
             self.pool.evaluate_in(
                 &lane,
                 params,
@@ -2015,32 +2025,24 @@ pub async fn serve(
         });
 
     // Background: subscription plan per account (`.prd/25`) — first pass right
-    // away (off the readiness path), then PLAN_RETRY while a plan is missing,
-    // PLAN_TICK once all are known. Display data only.
+    // away (off the readiness path), then whenever one is due
+    // ([`super::plans::next_pass`]). Display data only.
     let plan_state = state.clone();
     let plan_task = tokio::spawn(async move {
         loop {
-            let missing = super::plans::refresh_plans(
+            super::plans::refresh_plans(
                 &plan_state.plans,
                 &plan_state.pool,
                 &plan_state.client,
                 &plan_state.config.upstream,
             )
             .await;
-            // Review P1: an account still without a plan (expired token at
-            // start, failed read, fresh login) is retried soon, not in 6 h.
-            let next = if missing > 0 {
-                super::plans::PLAN_RETRY
-            } else {
-                super::plans::PLAN_TICK
-            };
-            tokio::time::sleep(next).await;
+            super::plans::next_pass(&plan_state.plans, &plan_state.pool).await;
         }
     });
 
     let tick_pool = state.pool.clone();
     let tick_events = state.events.clone();
-    let tick_routing_enabled = state.config.routing.enabled;
     // The tick reads the LIVE params every round: live settings (thresholds,
     // scheduler mode, save mode) must reach the re-evaluation too, or a tick
     // with the boot-time view would switch back onto an account the request
@@ -2055,7 +2057,7 @@ pub async fn serve(
             // lane before the lanes below are re-evaluated.
             tick_state.settle_loans(SystemTime::now());
             let params = tick_state.select_params();
-            for lane in eval_lanes(&tick_pool, tick_routing_enabled) {
+            for lane in tick_state.eval_lanes() {
                 let non_fable = crate::scheduler::select::RequestScope::NonFable;
                 let before = tick_pool.snapshot().current_in(&lane, non_fable).cloned();
                 let decision = tick_pool.evaluate_in(&lane, &params, SystemTime::now(), non_fable);
@@ -9190,6 +9192,38 @@ mod tests {
     /// Scenario 10: a config carrying `account_pools` / `key_pools` /
     /// `default_pools`, applied at boot, puts every member in its lane and
     /// the routing in force — with no config write.
+    /// `routing enabled` in the config tab is a live setting: background
+    /// re-evaluation follows the switch, not the value read at boot.
+    #[test]
+    fn lane_evaluation_follows_the_live_routing_switch() {
+        let config = Config {
+            accounts: vec![oauth_account("a"), codex_account("cx", "acct-cx")],
+            ..Default::default()
+        };
+        assert!(config.routing.enabled, "routing is on by default");
+        let pool = AccountPool::new(&config.accounts);
+        let state = AppState::new(config, pool, None, None).expect("state");
+        let groups = |state: &AppState| -> Vec<_> {
+            state
+                .eval_lanes()
+                .into_iter()
+                .map(|lane| lane.group)
+                .collect()
+        };
+        assert_eq!(
+            groups(&state),
+            [
+                Some(crate::routing::BackendGroup::Claude),
+                Some(crate::routing::BackendGroup::Codex)
+            ]
+        );
+        state
+            .settings_live
+            .routing_enabled
+            .store(false, Ordering::Relaxed);
+        assert_eq!(groups(&state), [None], "one pool-wide lane");
+    }
+
     #[test]
     fn scenario_10_pools_apply_at_boot_without_a_write() {
         let dir = TempDir::new();

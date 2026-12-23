@@ -1,6 +1,10 @@
 # llmux — Improvement roadmap from the magpie gap (2026-10-20)
 
-Status: planned (2026-10-20). Nothing below is built yet. Evidence: [23-research-magpie.md](23-research-magpie.md).
+Status: partly overtaken (checked 2026-12-23). Item 1 shipped in another form: the web console of
+[26](26-web-session-dashboard.md) and [30](30-web-console.md), a separate service with its own
+sign-in, not a page of the daemon. Its reset notice, USD per account and `llmux dashboard --web` are
+not built. Item 10(a) has no subject any more: llmux dropped the 5h window (.prd/18, 2026-11-10).
+The other items are not started. Evidence: [23-research-magpie.md](23-research-magpie.md).
 Workstream driver: [magpie-gaps/](magpie-gaps/).
 
 Owner's request and follow-ups (verbatim, 2026-10-20):

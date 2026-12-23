@@ -113,3 +113,8 @@ organization), so the second login replaces the first and the row shows the new 
 **2026-11-17 (owner):** in the TUI, `type` names team seats only; a personal subscription is the
 default and shows nothing there (`.prd/18` amendment of the same date). `/llmux/status`,
 `llmux status` and the web page keep `personal` explicit.
+
+**2026-12-23.** The ten-minute retry now also covers an account added after a pass that knew every
+plan; it used to wait for the six-hour pass and show `?`. `/llmux/status` sends `null` for an unknown
+plan. On the web page the plan and type are one line per subscription, for administrators
+(`.prd/30` replaced the table with columns).

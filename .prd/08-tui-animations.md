@@ -1,5 +1,10 @@
 # TUI status animations — ideas + design (2026-06-14)
 
+Status: shipped, design record. The code moved to the `twolab-tui` crate's spinners (5294c7dc), so
+`src/tui/anim.rs` is gone. There every kind is a one-cell braille cycle, chosen for CJK width: read
+the glyph column in §2 as the first version. Two uses ended on purpose: the 5h half of "over
+threshold" (.prd/18, 2026-11-10) and the blinking `!` on an auth failure, whose label now says it.
+
 ## 1. Ideas extracted from `agents-are-thinking`
 
 Source: https://github.com/czl9707/agents-are-thinking (Rust crate, no runtime deps,

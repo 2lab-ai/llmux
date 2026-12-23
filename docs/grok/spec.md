@@ -171,9 +171,8 @@ core with thin per-provider adapters.
     `seven_day = {utilization: creditUsagePercent/100 clamped, resets_at:
     currentPeriod.end ?? billingPeriodEnd}`; `MONTHLY` (or any other period name) → a
     SCOPED reading labelled "Monthly limit" / the raw enum, so a 30-day allowance can
-    never masquerade as the weekly gauge. The snapshot carries no `five_hour`, and
-    `PoolState::record_usage` merges `Some` windows only, so the header-fed burst gauge is
-    left intact.
+    never masquerade as the weekly gauge. There is no 5h window on any provider since
+    2026-11-10 (`.prd/18`), so nothing feeds a burst gauge.
   - **Unknown is never zero.** No `currentPeriod`, no period `type` or no usable reset
     instant ⇒ NO window (not 0%). The single exception is upstream's proto3 JSON encoding,
     which omits zero scalars: an ABSENT `creditUsagePercent` next to a PRESENT period

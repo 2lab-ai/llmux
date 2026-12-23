@@ -168,7 +168,7 @@
 1. **Entry** — `GET /llmux/status` (daemon JSON), `llmux status` CLI, islands poller.
 2. **Input** — none.
 3. **Layer flow** — pool snapshot → per-account `{name:"grok:{email}", type:"grok",
-   group:"grok", in_flight, five_hour:null, seven_day:null, parked_until?}` →
+   group:"grok", in_flight, seven_day:null, parked_until?}` →
    CLI table renders the grok rows with "—" gauges (existing accountless-gauge glyph);
    TUI groups by `BackendGroup::as_str` (adds "grok" bucket);
    islands `LlmuxStatus.group == "grok"` → `UsageProvider.grok` →

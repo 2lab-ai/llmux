@@ -2,9 +2,9 @@
 //!
 //! Display/consumer data only: the scheduler never reads it. The store is
 //! filled by [`refresh_plans`] — once at daemon start (off the readiness path),
-//! then every [`PLAN_RETRY`] while a plan-capable account has no plan yet (an
-//! expired token, a failed read, a fresh login) and every [`PLAN_TICK`] once all
-//! are known — and read by `/llmux/status` and the dashboard document. It is
+//! then whenever [`next_pass`] says one is due: [`PLAN_RETRY`] while a
+//! plan-capable account has no plan yet (an expired token, a failed read, a
+//! fresh login), [`PLAN_TICK`] once all are known — and read by `/llmux/status` and the dashboard document. It is
 //! daemon state, not config: nothing is persisted, a restart re-learns it.
 
 use std::collections::HashMap;
@@ -183,37 +183,23 @@ pub fn plan_source(credential: &AccountCredential, now_ms: u64) -> PlanSource {
 /// and expired tokens read as "unknown this pass" (the store keeps the last
 /// known value); a profile with neither a `rate_limit_tier` nor an
 /// `organization_type` reads the same.
-/// Returns how many plan-capable accounts (Claude oauth, Codex) still have no
-/// plan after the pass — the caller retries soon while that is non-zero.
 pub async fn refresh_plans(
     store: &PlanStore,
     pool: &crate::scheduler::AccountPool,
     client: &reqwest::Client,
     upstream: &str,
-) -> usize {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0);
+) {
+    let now_ms = epoch_ms();
     let mut pass = Vec::new();
-    let mut capable = Vec::new();
     for account in pool.snapshot().accounts {
         let Some(credential) = pool.credential(&account.id) else {
             continue;
         };
         let name = account.id.0.clone();
         let plan = match plan_source(&credential, now_ms) {
-            PlanSource::None => None,
-            PlanSource::Known(plan) => {
-                capable.push(name.clone());
-                plan
-            }
-            PlanSource::NotNow => {
-                capable.push(name.clone());
-                None
-            }
+            PlanSource::None | PlanSource::NotNow => None,
+            PlanSource::Known(plan) => plan,
             PlanSource::ClaudeProfile { access_token } => {
-                capable.push(name.clone());
                 match crate::auth::profile::fetch_profile(client, upstream, &access_token).await {
                     Ok(profile) => AccountPlan::from_claude_profile(&profile),
                     Err(err) => {
@@ -226,16 +212,48 @@ pub async fn refresh_plans(
         pass.push((name, plan));
     }
     store.apply(pass);
-    missing(store, &capable)
 }
 
-/// How many of `capable` have no plan in `store`.
-fn missing(store: &PlanStore, capable: &[String]) -> usize {
+/// Wait until the next pass is due: [`PLAN_TICK`] after this one, or sooner at
+/// a [`PLAN_RETRY`] step that finds an account in the LIVE roster without a
+/// plan. Asking the roster at every step, and not only the accounts of the
+/// last pass, is what shows a fresh login its plan in minutes instead of hours.
+pub async fn next_pass(store: &PlanStore, pool: &crate::scheduler::AccountPool) {
+    wait_for_pass(store, pool, PLAN_TICK, PLAN_RETRY).await;
+}
+
+async fn wait_for_pass(
+    store: &PlanStore,
+    pool: &crate::scheduler::AccountPool,
+    tick: Duration,
+    retry: Duration,
+) {
+    let due = tokio::time::Instant::now() + tick;
+    loop {
+        tokio::time::sleep(retry).await;
+        if tokio::time::Instant::now() >= due || plan_missing(store, pool) {
+            return;
+        }
+    }
+}
+
+/// Whether an account that can have a plan has none in `store`.
+fn plan_missing(store: &PlanStore, pool: &crate::scheduler::AccountPool) -> bool {
     let known = store.all();
-    capable
-        .iter()
-        .filter(|name| !known.contains_key(*name))
-        .count()
+    let now_ms = epoch_ms();
+    pool.snapshot().accounts.iter().any(|account| {
+        !known.contains_key(&account.id.0)
+            && pool
+                .credential(&account.id)
+                .is_some_and(|c| plan_source(&c, now_ms) != PlanSource::None)
+    })
+}
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -270,16 +288,46 @@ mod tests {
         assert_eq!(plan_source(&oauth(0), now), PlanSource::NotNow);
     }
 
-    #[test]
-    fn missing_counts_plan_capable_accounts_without_a_plan() {
+    /// `.prd/25`: the next pass comes within one retry step once an account
+    /// without a plan is in the roster, also when it was added after a pass
+    /// that knew every plan. Before, the wait was fixed when that pass ended
+    /// and a fresh login showed no plan for up to six hours.
+    #[tokio::test]
+    async fn a_login_after_a_complete_pass_gets_its_plan_at_the_next_retry() {
+        let account = |name: &str, credential| crate::config::AccountConfig {
+            name: name.into(),
+            credential,
+        };
+        let known = account("claude:a", oauth(0));
+        let pool = crate::scheduler::AccountPool::new(std::slice::from_ref(&known));
         let store = PlanStore::default();
+        assert!(plan_missing(&store, &pool), "no pass has run yet");
         store.apply(vec![(
             "claude:a".into(),
             Some(AccountPlan::claude("default_claude_max_20x")),
         )]);
-        let capable = vec!["claude:a".to_string(), "claude:b".to_string()];
-        assert_eq!(missing(&store, &capable), 1);
-        assert_eq!(missing(&store, &capable[..1]), 0);
+        let step = Duration::from_millis(10);
+        let wait = wait_for_pass(&store, &pool, Duration::from_secs(600), step);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(step * 20, &mut wait).await.is_err(),
+            "every plan is known: nothing to do before the slow tick"
+        );
+
+        // An account that has no plan by nature does not bring the pass on.
+        let key = account(
+            "key:x",
+            AccountCredential::Apikey {
+                api_key: "k".into(),
+            },
+        );
+        pool.reload_accounts(&[known.clone(), key.clone()]);
+        assert!(!plan_missing(&store, &pool));
+
+        pool.reload_accounts(&[known, key, account("claude:new", oauth(0))]);
+        tokio::time::timeout(Duration::from_secs(30), &mut wait)
+            .await
+            .expect("the new login brings the next pass on");
     }
 
     #[test]

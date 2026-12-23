@@ -71,6 +71,9 @@ pub(crate) struct DashboardView {
     pub daily_usage: Vec<crate::dashboard::DailyUsageDoc>,
     /// Observed-performance rows (perf telemetry v1), oldest day first.
     pub daily_perf: Vec<crate::dashboard::DailyPerfDoc>,
+    /// The daemon's current civil day, on the calendar the two day-keyed row
+    /// sets above use; `None` from a daemon that keyed them by UTC day.
+    pub calendar_day: Option<u64>,
     /// Config-editor facts (config-editor v1).
     pub config_facts: crate::dashboard::ConfigFactsDoc,
     /// Usage-tab calendar rows (usage-stats), straight from the document —
@@ -467,6 +470,7 @@ impl DashboardView {
             grok: doc.grok.clone(),
             daily_usage: doc.daily_usage.clone(),
             daily_perf: doc.daily_perf.clone(),
+            calendar_day: doc.calendar_day,
             config_facts: doc.config_facts.clone(),
             usage_stats: doc.usage_stats.clone(),
             version: doc.version.clone(),
@@ -573,6 +577,15 @@ impl DashboardView {
     /// never mis-target.
     pub(crate) fn display_order(&self, sort: AccountSort, now: SystemTime) -> Vec<usize> {
         super::triage::display_order(&self.snapshot, &self.select_params, sort, now)
+    }
+
+    /// Today as a day number of `daily_usage` / `daily_perf`: the daemon says
+    /// which civil day it is; an older daemon's rows are keyed by UTC day.
+    pub(crate) fn today(&self, now: SystemTime) -> u64 {
+        self.calendar_day.unwrap_or_else(|| {
+            now.duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() / 86_400)
+        })
     }
 
     pub(crate) fn totals_for(&self, account: &str) -> Totals {

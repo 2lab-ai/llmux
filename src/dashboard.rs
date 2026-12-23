@@ -372,6 +372,7 @@ impl DashboardHub {
             session_labels: state.log.session_labels(),
             daily_usage: state.log.daily_usage(),
             daily_perf: state.log.daily_perf(),
+            calendar_day: state.log.civil_day(now),
             usage_stats: state.log.usage_stats(now),
         }
     }
@@ -412,6 +413,8 @@ pub(crate) struct HubView {
     pub daily_usage: Vec<DailyUsageDoc>,
     /// Observed-performance rows (perf telemetry v1).
     pub daily_perf: Vec<DailyPerfDoc>,
+    /// The civil day `now` falls on, on the calendar of the two rows above.
+    pub calendar_day: u64,
     /// Usage-tab calendar rows (usage-stats), cost not yet priced (the doc
     /// build adds it — pricing overrides live in the app state, not the log).
     pub usage_stats: Vec<UsageStatDoc>,
@@ -727,6 +730,11 @@ pub struct DashboardDoc {
     /// `skip_serializing_if` keeps it off the wire with no history.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub daily_perf: Vec<DailyPerfDoc>,
+    /// Today on the calendar `daily_usage` and `daily_perf` are keyed by: the
+    /// daemon's local civil day, as days since the epoch. Absent from a daemon
+    /// that keyed those rows by UTC day, so a reader falls back to the UTC day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar_day: Option<u64>,
     /// Config-editor facts (additive: defaults on older daemons).
     #[serde(default)]
     pub config_facts: ConfigFactsDoc,
@@ -941,7 +949,8 @@ pub struct CodexSettingsDoc {
 }
 
 /// One (day, group, model) row of the Tokens-per-Day chart (UI-3 U14).
-/// `day` is epoch DAYS (UTC). Additive: absent in older docs → no chart.
+/// `day` is a day number since the epoch on the daemon's local calendar
+/// ([`DashboardDoc::calendar_day`]). Additive: absent in older docs → no chart.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DailyUsageDoc {
     pub day: u64,
@@ -1020,8 +1029,8 @@ fn persist_file_sizes(
 }
 
 /// One (day, group, model, fast) row of the observed-performance stats
-/// (perf telemetry v1 — the Perf tab). `day` is epoch DAYS (UTC, same
-/// bucketing as [`DailyUsageDoc`]). All counters are raw sums; clients derive
+/// (perf telemetry v1 — the Perf tab). `day` is bucketed like
+/// [`DailyUsageDoc::day`]. All counters are raw sums; clients derive
 /// throughput as `Σoutput/Σms` and NEVER average per-request rates. `fast`
 /// is three-state: `None` = recorded before the field existed ("unknown"),
 /// rendered as its own series — never merged into fast=off. Additive: absent
@@ -2559,6 +2568,7 @@ pub(crate) fn dashboard_doc(
         grok: meta.grok.clone(),
         daily_usage: hub.daily_usage.clone(),
         daily_perf: hub.daily_perf.clone(),
+        calendar_day: Some(hub.calendar_day),
         usage_stats,
         email_anonymous: meta.email_anonymous,
         tui_effects: meta.tui_effects,
@@ -4138,9 +4148,13 @@ mod tests {
         // Additive contract: a document from an OLDER daemon (field absent)
         // parses to an empty list, never an error.
         let mut value: serde_json::Value = serde_json::to_value(&doc).expect("to_value");
-        value.as_object_mut().expect("object").remove("usage_stats");
+        assert!(value["calendar_day"].is_u64(), "the daemon names its today");
+        let object = value.as_object_mut().expect("object");
+        object.remove("usage_stats");
+        object.remove("calendar_day");
         let old: DashboardDoc = serde_json::from_value(value).expect("parse older doc");
         assert!(old.usage_stats.is_empty());
+        assert_eq!(old.calendar_day, None, "the client falls back to UTC days");
     }
 
     #[test]

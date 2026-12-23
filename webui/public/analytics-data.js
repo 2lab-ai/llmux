@@ -88,6 +88,11 @@ export function hourlyBars(users) {
 const inSpan = (row, today, span) => row.day > today - span && row.day <= today;
 export const dates = (today, span) => Array.from({ length: span }, (_, i) => today + 1 - span + i);
 
+// Day rows are keyed by the daemon's local calendar, and the document says
+// which day is today on it. An older daemon keyed them by UTC day.
+export const todayOf = doc => doc.calendar_day ?? Math.floor((doc.fetched_at_ms || Date.now()) / 86400000);
+export const calendarOf = doc => doc.calendar_day == null ? 'UTC 기준' : '데몬 현지 날짜';
+
 export function dailyUsage(rows, today, span, filter = '') {
   const history = rows.filter(r => inSpan(r, today, span));
   const seen = new Set(history.map(r => r.day));

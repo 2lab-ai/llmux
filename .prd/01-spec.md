@@ -54,10 +54,11 @@ The daemon remains the authority for subscription and scheduler writes.
 
 - No hosted subscription brokerage. One human’s own accounts, with local or remote clients
   and issued client keys; see [remote CLI](13-remote-cli.md).
-- No analytics database or browser dashboard. The dashboard is terminal-native ratatui.
+- No analytics database. The daemon's own dashboard is terminal-native ratatui; the browser
+  console is a separate service (amendment above).
   Amended (keys-history K): one LOCAL SQLite file holds per-tenant keys usage metadata so the
   `keys` tab can answer windowed/filtered questions across restarts. Still no analytics service,
-  no exporter, no browser UI — and no prompt/response content in it.
+  no exporter — and no prompt/response content in it.
 - No general task-content routing (claude-code-router). Narrow compatibility exception
   ([27](27-claude-code-harness-requests.md)): recognized Claude Code harness requests in a
   Codex main session use configurable Opus→terra/Sonnet→terra/Haiku→luna aliases (monitors
@@ -234,12 +235,14 @@ Public Responses schemas alone are not evidence of subscription-endpoint equival
 - Endpoint origin is independent of backend: OpenAI rows use dark gray (RGB(40,40,40) in the TUI); Anthropic rows
   retain the existing background. Origin survives failures/cancellation, persistence, attached
   TUI and native Islands; missing legacy fields default to Anthropic.
-- Rich ratatui dashboard: account table in actual selection order; quota bars; reset countdown +
-  local reset time; token expiry + last-refresh marker (`7h53m ↻6m`); per-account in-flight and
-  totals; scheduler pane; poller health; request/min; activity and log panes.
+- Rich ratatui dashboard: account table grouped by provider and sorted by name, or by next pick
+  with `o` ([19](19-tui-accounts-sort-detail.md)); quota bars; reset countdown + local reset time;
+  per-account in-flight and totals; scheduler pane; poller health; request/min; activity pane.
+  Token expiry and last refresh are in the detail pane and the account modal; logs are a tab (`l`).
 - Attach mode: `llmux dashboard` displays `attached → pid N`; `q` exits client only;
-  `d` toggles detail; `s` + arrows + Enter switches account through `POST /llmux/switch`.
-  Config mutation keys (`a`, `r`, `R`) are local/server-TUI only.
+  `a` opens the accounts tab, where `s` + arrows + Enter switches account through
+  `POST /llmux/switch`. Adding, removing and pausing accounts work attached too; only `R`
+  (reload the config file) is local.
 
 ## Distribution & release
 

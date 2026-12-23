@@ -1653,13 +1653,23 @@ impl ActivityLog {
             .collect()
     }
 
+    /// The civil day of `at` on the daemon's local calendar, at the offset in
+    /// force at that instant. The ONE day every per-day surface is keyed by:
+    /// the usage tab, the tokens-per-day chart and the perf tab (#110).
+    pub(crate) fn civil_day(&self, at: SystemTime) -> u64 {
+        let secs = at
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let offset = self
+            .usage_offset_override
+            .unwrap_or_else(|| crate::tui::format::local_offset_secs(at));
+        crate::tui::format::local_civil_day(secs, offset)
+    }
+
     /// Fold one attributed token count into its Tokens-per-Day chart cell
     /// (UI-3 U14), keyed by the RAW model like the chart always was.
     fn record_daily(&mut self, group: &str, model: &str, t: TokenCounts, now: SystemTime) {
-        let day = now
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() / 86_400)
-            .unwrap_or(0);
+        let day = self.civil_day(now);
         let cell = self
             .daily
             .entry(day)
@@ -2395,12 +2405,9 @@ impl ActivityLog {
                     // requests column matches the per-model row semantics.
                     self.record_usage(group, model, true, tokens, price_class, now);
                     // Observed-performance fold (perf telemetry v1): raw sums
-                    // per (day, group, model, fast). Same UTC-day bucketing
-                    // and retention as the chart fold; replay fills history.
-                    let day = now
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs() / 86_400)
-                        .unwrap_or(0);
+                    // per (day, group, model, fast). Same day and retention
+                    // as the chart fold; replay fills history.
+                    let day = self.civil_day(now);
                     let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
                     self.perf_daily
                         .entry(day)
@@ -2413,10 +2420,7 @@ impl ActivityLog {
                     // an out-of-order replay can't rewind the window, and one
                     // future-dated line can't prune real history (same rule
                     // as the usage hwm).
-                    let wall_day = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs() / 86_400)
-                        .unwrap_or(0);
+                    let wall_day = self.civil_day(SystemTime::now());
                     self.perf_day_hwm = self.perf_day_hwm.max(day.min(wall_day + 1));
                     let cutoff = self.perf_day_hwm.saturating_sub(DAILY_RETAIN_DAYS - 1);
                     self.perf_daily.retain(|d, _| *d >= cutoff);
@@ -4582,6 +4586,45 @@ mod tests {
         assert_eq!(months.len(), 2, "one month bucket, two model rows");
         assert!(months.iter().all(|r| r.label == "2024-01"));
         assert!(months.iter().all(|r| r.bucket == 2024 * 12));
+    }
+
+    /// One definition of a day (#110): the tokens-per-day chart, the perf tab
+    /// and the usage tab file the same request under the same date, and the
+    /// document says which day is today on that calendar. At UTC+9 a request
+    /// at 08:30 belongs to the new day on all three; the chart and the perf
+    /// tab used to keep it on yesterday until 09:00.
+    #[test]
+    fn every_per_day_surface_files_a_request_under_the_same_local_day() {
+        let mut log = ActivityLog::new(LOG_CAPACITY);
+        log.set_usage_offset(KST);
+        // A recent day: perf retention is anchored to the wall clock.
+        let utc_day = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_secs()
+            / 86_400
+            - 2;
+        let at = at_day_hm(utc_day, 23, 30);
+        log.apply(
+            finished_full(
+                1,
+                "a",
+                "claude",
+                "m",
+                None,
+                200,
+                100,
+                10,
+                None,
+                "/v1/messages",
+            ),
+            at,
+        );
+        let local = utc_day + 1;
+        assert_eq!(usage_rows(&log, UsageGran::Day, at)[0].bucket, local);
+        assert_eq!(log.daily_usage()[0].day, local, "tokens per day");
+        assert_eq!(log.daily_perf()[0].day, local, "perf");
+        assert_eq!(log.civil_day(at), local, "today, as the document says it");
     }
 
     #[test]

@@ -410,7 +410,9 @@ struct FrameCtx {
     tz_offset: i64,
     /// Indices into `view.snapshot.accounts` in scheduler preference order.
     order: Vec<usize>,
-    headers_only: bool,
+    /// Each account's gate, by index into `view.snapshot.accounts`
+    /// ([`triage::account_gates`]).
+    gates: Vec<Option<IneligibleReason>>,
     /// Monotonic animation frame counter (drives `anim` glyphs).
     frame: usize,
     /// Live `email_anonymous` display setting (SSOT E4) — carried here so
@@ -497,7 +499,7 @@ pub(crate) fn draw(
         now,
         tz_offset: format::local_offset_secs(now),
         order: view.display_order(chrome.account_sort, now),
-        headers_only: select::headers_only_mode(&view.snapshot, &view.select_params, None, now),
+        gates: triage::account_gates(view, now),
         frame: chrome.frame,
         mask: view.email_anonymous,
         quota_display: chrome.quota_display_override.unwrap_or(view.quota_display),
@@ -559,6 +561,32 @@ pub(crate) fn draw(
             let bar = draw_keys_overlay(frame, overlay_area, view, chrome);
             main.record_table_scroll(bar);
         }
+    }
+
+    // The account context menu (UI-3 U11) floats over MAIN and the accounts
+    // tab, the two surfaces whose rows open it. Its bounds stop above the
+    // two-row footer, which is painted over everything.
+    let menu = chrome
+        .menu_anchor
+        .filter(|_| matches!(chrome.mode, Mode::ContextMenu { .. }))
+        .map(|anchor| {
+            let area = frame.area();
+            let bounds = Rect {
+                height: area.height.saturating_sub(2),
+                ..area
+            };
+            draw_context_menu(frame, bounds, view, &ctx, chrome, anchor)
+        });
+    // A click on the popup off its runnable items (a dim item, a separator,
+    // the border) lands on the popup itself.
+    if let Some(menu) = menu {
+        main.hits
+            .push(menu.area, ClickTarget::Surface(Surface::Menu));
+        main.hits.extend(
+            menu.items
+                .into_iter()
+                .map(|item| (item.rect, ClickTarget::MenuItem(item.index))),
+        );
     }
 
     // Status messages with several facts float over MAIN and any overlay,
@@ -754,7 +782,7 @@ fn draw_main(
                 .max(PANE_MIN_HEIGHT)
                 .min(accounts_full)
         });
-    let [banner_area, header_area, tabs_area, table_area, middle_area, strip_area, activity_area, groups_area, footer_area] =
+    let [banner_area, header_area, tabs_area, table_area, middle_area, strip_area, activity_area, groups_area, _footer_area] =
         Layout::vertical([
             Constraint::Length(banner_height),
             Constraint::Length(1),
@@ -841,26 +869,6 @@ fn draw_main(
         (row, ClickTarget::Separator(sep))
     }));
     map.extend(draw_group_settings(frame, groups_area, view));
-    // The context menu (UI-3 U11) draws last so it floats over every pane.
-    // Its bounds stop above the footer, which `draw` paints over everything.
-    let menu_bounds = Rect {
-        height: footer_area.y.saturating_sub(area.y),
-        ..area
-    };
-    let menu = chrome
-        .menu_anchor
-        .filter(|_| matches!(chrome.mode, Mode::ContextMenu { .. }))
-        .map(|anchor| draw_context_menu(frame, menu_bounds, view, ctx, chrome, anchor));
-    // The popup lies over every pane; a click on it off its runnable items
-    // (a dim item, a separator, the border) lands on the popup itself.
-    if let Some(menu) = menu {
-        map.push(menu.area, ClickTarget::Surface(Surface::Menu));
-        map.extend(
-            menu.items
-                .into_iter()
-                .map(|item| (item.rect, ClickTarget::MenuItem(item.index))),
-        );
-    }
     // Footer slot reserved in the layout; the real footer is drawn by `draw`
     // last (over any overlay). Keep MAIN's bottom row clear here. The rest
     // of the record is filled in by `draw` as overlays and modals render.
@@ -1214,7 +1222,7 @@ fn draw_daily_chart(
     theme: twolab_tui::Theme,
 ) {
     let chart_days = chart_days.clamp(2, 366);
-    let (start, today) = perf_window(ctx.now, chart_days);
+    let (start, today) = day_window(view, ctx.now, chart_days);
     // Bounded on BOTH ends: a future-dated replay row (clock skew) must not
     // index past the series (review R1 MUST-FIX 2).
     let in_span = |r: &&crate::dashboard::DailyUsageDoc| r.day >= start && r.day <= today;
@@ -2200,19 +2208,17 @@ fn perf_series_label(group: &str, model: &str, fast: Option<bool>) -> String {
     format!("{group} {model}{marker}")
 }
 
-/// The trailing-window day range `[start, today]` for a span of `days`.
-fn perf_window(now: SystemTime, days: u64) -> (u64, u64) {
-    let today = now
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() / 86_400)
-        .unwrap_or(0);
+/// The trailing-window day range `[start, today]` for a span of `days`, on the
+/// calendar the document's day rows are keyed by ([`DashboardView::today`]).
+fn day_window(view: &DashboardView, now: SystemTime, days: u64) -> (u64, u64) {
+    let today = view.today(now);
     (today.saturating_sub(days.saturating_sub(1)), today)
 }
 
 /// Aggregate the window's perf rows into per-(group, model, fast) series,
 /// sorted by output tokens desc (ties: key order, deterministic).
 fn perf_series(view: &DashboardView, days: u64, now: SystemTime) -> Vec<PerfAgg> {
-    let (start, today) = perf_window(now, days);
+    let (start, today) = day_window(view, now, days);
     let mut agg: std::collections::BTreeMap<(String, String, Option<bool>), PerfAgg> =
         Default::default();
     for r in view
@@ -2257,7 +2263,7 @@ pub(crate) fn perf_series_count(view: &DashboardView, days: u64, day_off: Option
 /// The per-(model, fast) series of ONE day, `off` days back from today —
 /// the contract C5 daily drill-down (`Σoutput/Σms` within that day).
 fn perf_series_for_day(view: &DashboardView, off: u64, now: SystemTime) -> Vec<PerfAgg> {
-    let (_, today) = perf_window(now, 1);
+    let (_, today) = day_window(view, now, 1);
     let day = today.saturating_sub(off);
     let mut rows: Vec<PerfAgg> = Vec::new();
     let mut agg: std::collections::BTreeMap<(String, String, Option<bool>), PerfAgg> =
@@ -2349,7 +2355,7 @@ fn draw_perf_overlay(
     let scope = match chrome.perf_day_off {
         None => format!("last {days}d"),
         Some(off) => {
-            let (_, today) = perf_window(ctx.now, 1);
+            let (_, today) = day_window(view, ctx.now, 1);
             format!(
                 "day {} · h/l walks days",
                 day_label(today.saturating_sub(off))
@@ -2359,8 +2365,9 @@ fn draw_perf_overlay(
     draw_perf_table(frame, table_area, &series, chrome.perf_cursor, &scope);
 }
 
-/// `MM-DD`-style label for an epoch day (UTC), reusing the month/day half of
-/// [`format::month_day_hm`].
+/// `M/D` label for a day number, reusing the month/day half of
+/// [`format::month_day_hm`]. The number is already on its calendar, so no
+/// offset applies.
 fn day_label(d: u64) -> String {
     let at = UNIX_EPOCH + Duration::from_secs(d * 86_400);
     let full = format::month_day_hm(at, 0);
@@ -2381,7 +2388,7 @@ fn draw_perf_chart(
     title: &str,
     theme: twolab_tui::Theme,
 ) {
-    let (start, today) = perf_window(ctx.now, days);
+    let (start, today) = day_window(view, ctx.now, days);
     let in_span = |r: &&crate::dashboard::DailyPerfDoc| r.day >= start && r.day <= today;
     // Rank series by window output; the chart draws the top four and counts
     // the rest in its legend.
@@ -2443,10 +2450,19 @@ fn draw_perf_chart(
     draw_trend_chart(frame, area, title, &chart);
 }
 
+/// The style of a statistic with `samples` behind it: dim under five — low
+/// confidence, still shown, because low traffic is itself a signal.
+fn confidence(samples: u64) -> Style {
+    if samples < 5 {
+        dim()
+    } else {
+        Style::new()
+    }
+}
+
 /// Date × provider health matrix: per day and backend group — sample count,
-/// error %, avg TTFB, e2e t/s. `—` = no data (never a fabricated 0); rows
-/// with n < 5 render dim (low confidence, still shown — low traffic is
-/// itself a signal).
+/// error %, avg TTFB, e2e t/s. `—` = no data (never a fabricated 0); a
+/// statistic with n < 5 renders dim ([`confidence`]).
 fn draw_perf_health(
     frame: &mut Frame,
     area: Rect,
@@ -2455,7 +2471,7 @@ fn draw_perf_health(
     days: u64,
     title: Option<&str>,
 ) {
-    let (start, today) = perf_window(ctx.now, days);
+    let (start, today) = day_window(view, ctx.now, days);
     let in_span = |r: &&crate::dashboard::DailyPerfDoc| r.day >= start && r.day <= today;
     // Providers present in the window, stable order.
     let mut groups: Vec<&str> = Vec::new();
@@ -2494,7 +2510,9 @@ fn draw_perf_health(
                         None => "—".into(),
                     };
                     let err = a.err_pct();
-                    let err_style = if err >= 10.0 {
+                    let err_style = if a.requests < 5 {
+                        dim()
+                    } else if err >= 10.0 {
                         Style::new().fg(THEME.crit)
                     } else if err > 0.0 {
                         Style::new().fg(THEME.warn)
@@ -2502,20 +2520,21 @@ fn draw_perf_health(
                         Style::new().fg(THEME.ok)
                     };
                     // Confidence is judged PER CELL on the stat's own sample
-                    // count (e2e → tps_n, est → measured_n) — never on the
-                    // day total across providers (review MUST-FIX 3/5).
-                    let e2e_style = if a.tps_n < 5 { dim() } else { Style::new() };
-                    let est_style = if a.measured_n < 5 {
-                        dim()
-                    } else {
-                        Style::new()
-                    };
+                    // count (err% → requests, ttfb → ttfb_n, e2e → tps_n,
+                    // est → measured_n) — never on the day total across
+                    // providers (review MUST-FIX 3/5).
                     row_cells.push(Cell::from(Line::from(vec![
                         Span::raw(format!("{:>4} ", format::human_count(a.requests))),
                         Span::styled(format!("{err:>4.0}% "), err_style),
-                        Span::raw(format!("{ttfb:>6} ")),
-                        Span::styled(format!("{:>8} ", tps_cell(a.e2e_tps())), e2e_style),
-                        Span::styled(format!("{:>8}", tps_cell(a.est_tps())), est_style),
+                        Span::styled(format!("{ttfb:>6} "), confidence(a.ttfb_n)),
+                        Span::styled(
+                            format!("{:>8} ", tps_cell(a.e2e_tps())),
+                            confidence(a.tps_n),
+                        ),
+                        Span::styled(
+                            format!("{:>8}", tps_cell(a.est_tps())),
+                            confidence(a.measured_n),
+                        ),
                     ])));
                 }
                 None => row_cells.push(Cell::from(Span::styled("—", dim()))),
@@ -2556,29 +2575,26 @@ fn draw_perf_table(frame: &mut Frame, area: Rect, series: &[PerfAgg], cursor: us
             None => "—".into(),
         };
         let coverage = format!("{}/{}", a.measured_n, a.tps_n);
-        // Per-cell confidence: e2e dims under its own tps_n, est under its
-        // measured_n — a busy series must not lend confidence to a sparse
-        // stat (review MUST-FIX 3/5). Rows are never hidden.
-        let e2e_style = if a.tps_n < 5 { dim() } else { Style::new() };
-        let est_style = if a.measured_n < 5 {
-            dim()
-        } else {
-            Style::new()
-        };
+        // Per-cell confidence: each statistic dims under its OWN sample
+        // count — a busy series must not lend confidence to a sparse stat
+        // (review MUST-FIX 3/5). Rows are never hidden.
         let row = Row::new(vec![
             Cell::from(perf_series_label(&a.group, &a.model, a.fast)),
             Cell::from(format!("{:>5}", format::human_count(a.requests))),
-            Cell::from(format!("{:>5.1}%", a.err_pct())),
+            Cell::from(Span::styled(
+                format!("{:>5.1}%", a.err_pct()),
+                confidence(a.requests),
+            )),
             Cell::from(format!("{:>7}", format::human_count(a.output_tokens))),
             Cell::from(Span::styled(
                 format!("{:>8}", tps_cell(a.e2e_tps())),
-                e2e_style,
+                confidence(a.tps_n),
             )),
             Cell::from(Span::styled(
                 format!("{:>8}", tps_cell(a.est_tps())),
-                est_style,
+                confidence(a.measured_n),
             )),
-            Cell::from(format!("{ttfb:>6}")),
+            Cell::from(Span::styled(format!("{ttfb:>6}"), confidence(a.ttfb_n))),
             Cell::from(format!("{coverage:>7}")),
         ]);
         if idx == cursor {
@@ -2841,7 +2857,7 @@ pub(crate) fn keys_rows(view: &DashboardView, chrome: &Chrome) -> Vec<KeysRow> {
         };
         rows.push(KeysRow {
             cells: vec![
-                name,
+                masked_text(&name, view.email_anonymous),
                 truncate_cells(&format!("{}·{}", key.id, key.key_prefix), KEY_CELL_WIDTH),
                 key.kind.clone(),
                 state.label().to_string(),
@@ -3665,6 +3681,22 @@ fn config_rows(view: &DashboardView, chrome: &Chrome) -> Vec<CfgRow> {
         },
         CfgRow {
             section: "daemon",
+            label: "client keys",
+            value: format!("{} issued", view.client_keys.len()),
+            state: CfgState::ReadOnly,
+            note: "keys tab (K) · llmux key",
+            action: None,
+        },
+        CfgRow {
+            section: "daemon",
+            label: "claude cli version",
+            value: "config file".into(),
+            state: CfgState::ReadOnly,
+            note: "claude_cli_version · sent when reading reset grants",
+            action: None,
+        },
+        CfgRow {
+            section: "daemon",
             label: "events",
             value: format!("{} banner(s)", view.events.len()),
             state: CfgState::ReadOnly,
@@ -4295,25 +4327,16 @@ fn account_modal_lines(
     let snapshot = &view.snapshot;
     let params = &view.select_params;
     let now = ctx.now;
-    // BOTH degraded-mode flags are decided PER GROUP by the selector
-    // (`headers_only_mode`/`heuristic_degraded_mode` with `Some(group)`), while
-    // `ctx.headers_only` is the frame-wide, group-less flag. In a mixed pool
-    // (every claude account usage-stale or heuristic-parked, one codex account
-    // eligible) the global flags are false while the claude group's are true —
-    // so this modal asks the account's OWN group and gates exactly as
-    // `pick_scoped` does for a NonFable request (`gate_scoped` with both flags),
-    // or it prints a blocked state the claude selector does not believe.
-    let headers_only = select::headers_only_mode(snapshot, params, Some(account.group), now);
-    let heuristic_degraded =
-        select::heuristic_degraded_mode(snapshot, params, Some(account.group), now);
-    let gate = select::gate_scoped(
-        account,
-        params,
-        now,
-        headers_only,
-        heuristic_degraded,
-        select::RequestScope::NonFable,
-    );
+    // The same gate the table and the detail pane show for this account, plus
+    // whether its lane is ignoring heuristic cooldowns: the cooldown rows
+    // below keep the park visible, so the modal says why it does not gate.
+    let lane = triage::account_lane(view, account);
+    let (_, heuristic_degraded) = triage::lane_degraded(snapshot, params, &lane, now);
+    let gate = snapshot
+        .accounts
+        .iter()
+        .position(|a| a.id == account.id)
+        .and_then(|idx| ctx.gates[idx]);
     let dash = "—".to_string();
     let abs = |at: SystemTime| format::absolute_label(at, now, ctx.tz_offset);
     // A future instant as "countdown (absolute)"; a past one says so rather
@@ -5218,7 +5241,9 @@ fn wrap_ascii(line: &Line<'static>, width: usize) -> Option<Vec<Line<'static>>> 
 /// General-metadata lines for the raw viewer's Request tab, built at OPEN time
 /// from the activity entry (the raw-io record repeats only a subset). Mirrors
 /// CDT's "General" block. `id == 0` marks a pre-UI-7 entry with no raw link.
-pub(crate) fn raw_general_lines(entry: &Completed) -> Vec<Line<'static>> {
+/// `mask` is the live `email_anonymous` setting: the account is named like on
+/// every other surface.
+pub(crate) fn raw_general_lines(entry: &Completed, mask: bool) -> Vec<Line<'static>> {
     let CompletedBody::Request {
         id,
         method,
@@ -5277,7 +5302,10 @@ pub(crate) fn raw_general_lines(entry: &Completed) -> Vec<Line<'static>> {
         field("time", format!("{} UTC", format::clock_hms_utc(entry.at))),
         field("id", format!("#{id}")),
         field("model", format!("{model_label}{effort_label}{fast_label}")),
-        field("account", account.as_deref().unwrap_or("?").to_string()),
+        field(
+            "account",
+            masked_name(account.as_deref().unwrap_or("?"), mask),
+        ),
     ];
     if let Some(kind) = kind.as_deref() {
         lines.push(field("kind", kind.to_string()));
@@ -6388,7 +6416,15 @@ fn draw_accounts_with(
         return Vec::new();
     }
     let selected = cursor_pos(chrome, ctx.order.len());
-    let rows = table.iter().map(|&pos| {
+    // The window: from the top, or moved just far enough to show the cursor.
+    // The switcher and the gates walk every account, also the ones a short
+    // pane cannot hold, and Enter acts on the row under the cursor.
+    let lines = usize::from(body.height.saturating_sub(1));
+    let first = selected
+        .and_then(|cursor| table.iter().position(|&pos| pos == cursor))
+        .filter(|&row| lines > 0 && row >= lines)
+        .map_or(0, |row| row + 1 - lines);
+    let rows = table[first..].iter().map(|&pos| {
         let account = &snapshot.accounts[ctx.order[pos]];
         let cursor = selected == Some(pos);
         let row = account_row(
@@ -6479,11 +6515,11 @@ fn draw_accounts_with(
         None => body,
     };
     frame.render_widget(table_widget, table_area);
-    // Row hit map (UI-3 U11): table row `i` renders at area.y + 2 + i (top
-    // border/title + header row), one line high, full table width, and maps
-    // to its account's display position. Rows clipped by the pane height are
-    // not clickable.
-    let mut hits: Vec<(Rect, ClickTarget)> = table
+    // Row hit map (UI-3 U11): the `i`th row of the window renders at
+    // area.y + 2 + i (top border/title + header row), one line high, full
+    // table width, and maps to its account's display position. Rows clipped
+    // by the pane height are not clickable.
+    let mut hits: Vec<(Rect, ClickTarget)> = table[first..]
         .iter()
         .enumerate()
         .filter(|(row, _)| area.y as usize + 2 + row < area.bottom() as usize)
@@ -6688,7 +6724,6 @@ fn draw_accounts_compact(
 ) -> Vec<(Rect, ClickTarget)> {
     use twolab_tui::agent_list::{AgentItem, AgentList, AgentListState, AgentState, Sort, Tally};
     let snapshot = &view.snapshot;
-    let params = &view.select_params;
     let selected = cursor_pos(chrome, ctx.order.len());
     let labels = compact_labels(
         ctx.order
@@ -6704,10 +6739,18 @@ fn draw_accounts_compact(
         .enumerate()
         .map(|(pos, (&idx, label))| {
             let account = &snapshot.accounts[idx];
-            let gate = select::eligibility(account, params, ctx.now, ctx.headers_only);
+            let gate = ctx.gates[idx];
             let kind = CompactKind::of(gate, snapshot.is_current(&account.id));
+            // The table's `pool` column, for the accounts it matters on: a
+            // subscription lent to a key or a named pool says whose it is.
+            let mut word = compact_word(account, gate, kind, ctx.now);
+            if !account.pool.is_shared() {
+                if let Some(pool) = pool_text(view, account, ctx, usize::from(POOL_COL_MAX)) {
+                    word = format!("{word} · {pool}");
+                }
+            }
             let item = AgentItem::new(kind.state(), label)
-                .word(compact_word(account, gate, kind, ctx.now))
+                .word(word)
                 .focused(selected == Some(pos));
             (kind, item)
         })
@@ -6893,7 +6936,7 @@ fn account_row_parts(
     let params = &view.select_params;
     let now = ctx.now;
     let is_current = snapshot.is_current(&account.id);
-    let gate = select::eligibility(account, params, now, ctx.headers_only);
+    let gate = ctx.gates[ctx.order[pos]];
 
     // Urgency marker (glance-triage atom 2): tiers 0–1 (exhausted /
     // auth-broken) ALWAYS carry a `!` — a text signal that survives
@@ -7300,9 +7343,7 @@ fn fold_plan(
     let params = &view.select_params;
     let spent = |pos: usize| {
         let account = &snapshot.accounts[ctx.order[pos]];
-        (select::eligibility(account, params, ctx.now, ctx.headers_only)
-            == Some(IneligibleReason::SevenDayOverThreshold))
-        .then(|| {
+        (ctx.gates[ctx.order[pos]] == Some(IneligibleReason::SevenDayOverThreshold)).then(|| {
             select::blocking_reason(
                 account,
                 IneligibleReason::SevenDayOverThreshold,
@@ -9058,10 +9099,11 @@ fn detail_parts(view: &DashboardView, ctx: &FrameCtx, chrome: &Chrome) -> Option
 /// the end of the order.
 fn detail_parts_at(view: &DashboardView, ctx: &FrameCtx, pos: usize) -> Option<DetailParts> {
     let snapshot = &view.snapshot;
-    let account = ctx.order.get(pos).map(|&i| &snapshot.accounts[i])?;
+    let &idx = ctx.order.get(pos)?;
+    let account = &snapshot.accounts[idx];
     let params = &view.select_params;
     let now = ctx.now;
-    let gate = select::eligibility(account, params, now, ctx.headers_only);
+    let gate = ctx.gates[idx];
     let is_current = snapshot.is_current(&account.id);
 
     let name = detail_name_spans(
@@ -11869,11 +11911,17 @@ fn draw_model_detail(
             Style::new().fg(THEME.accent),
         ),
     ]));
-    // The counts on a fact table: requests and cost on the left, the four
-    // token classes on the right (one column under the other when the pane
-    // is too narrow), each figure right-aligned on its last digit. A cache
-    // class the upstream never reported, or a cost no rate prices, is `—` —
-    // never a made-up 0 (req9).
+    // The counts on a fact table: requests, cost and the average request on
+    // the left, the four token classes and their sum on the right (one column
+    // under the other when the pane is too narrow), each figure right-aligned
+    // on its last digit. A cache class the upstream never reported, or a cost
+    // no rate prices, is `—` — never a made-up 0 (req9). The sum is what the
+    // table is sorted by.
+    let total_tokens = m
+        .tokens_in
+        .saturating_add(m.tokens_out)
+        .saturating_add(m.cache_read.unwrap_or(0))
+        .saturating_add(m.cache_creation.unwrap_or(0));
     let facts = FactTable::new(THEME).max_columns(2).facts([
         Fact::new("requests", format::human_count(m.requests)),
         Fact::new("ok", format::human_count(m.ok)).style(Style::new().fg(THEME.done)),
@@ -11883,10 +11931,17 @@ fn draw_model_detail(
             dim()
         }),
         Fact::maybe("cost", model_cost(m).map(twolab_tui::fact_table::money)),
+        Fact::maybe(
+            "tok/req",
+            total_tokens
+                .checked_div(m.requests)
+                .map(format::human_count),
+        ),
         Fact::new("tokens in", format::human_count(m.tokens_in)),
         Fact::new("tokens out", format::human_count(m.tokens_out)),
         Fact::maybe("cache read", m.cache_read.map(format::human_count)),
         Fact::maybe("cache write", m.cache_creation.map(format::human_count)),
+        Fact::new("tokens all", format::human_count(total_tokens)),
     ]);
     lines.extend(facts.lines(area.width));
     // The rest is text, its labels on the facts' indent.
@@ -12822,7 +12877,7 @@ fn status_row(msg: Option<&StatusMsg>, mask: bool, width: u16) -> Line<'static> 
 /// `area` (under the tab row, above the footer, and under any modal, gate
 /// or picker): the outcome's word in the border, its glyph and the summary, then one line per fact and `+N more`
 /// past four. Each stays for its kind's time (8 s for a failure) on the
-/// dashboard's clock, so a burst is read one card after another. Up to two
+/// dashboard's clock; a newer card replaces an older one. Up to two
 /// thirds of the width, so long errors are not cut early on a wide terminal;
 /// at 64 columns or fewer a card becomes a one-row banner. Account names
 /// are masked like the status row. Returns each drawn toast's rect as its
@@ -13203,8 +13258,14 @@ mod tests {
             version: "llmux 0.0 (test)".into(),
             grok: Default::default(),
             daily_usage: Vec::new(),
+            calendar_day: None,
             daily_perf: Vec::new(),
-            config_facts: Default::default(),
+            // Routing on, as in a default config: one lane per provider.
+            config_facts: crate::dashboard::ConfigFactsDoc {
+                routing_enabled: true,
+                routing_default_group: "claude".into(),
+                ..Default::default()
+            },
             usage_stats: Vec::new(),
             usage_controls: Default::default(),
             plans: Default::default(),
@@ -19738,8 +19799,7 @@ mod tests {
             now,
             tz_offset: 0,
             order: vec![0, 1],
-            // The frame-wide flag the modal used to gate with.
-            headers_only: false,
+            gates: triage::account_gates(&view, now),
             frame: 0,
             mask: false,
             quota_display: view.quota_display,
@@ -19861,7 +19921,7 @@ mod tests {
             now,
             tz_offset: 0,
             order: vec![0, 1, 2],
-            headers_only: false,
+            gates: triage::account_gates(&view, now),
             frame: 0,
             mask: false,
             quota_display: view.quota_display,
@@ -19907,6 +19967,232 @@ mod tests {
             body.contains("heuristic"),
             "the cooldown FACT stays visible in the cooldown section:\n{body}"
         );
+    }
+
+    /// Every screen that names an account's status reads the gate of that
+    /// account's own lane. Here a 429 burst parked both shared Claude accounts
+    /// (the Claude lane is degraded and still serves them), an account lent to
+    /// a key is parked in a lane of its own next to a free one (that lane is
+    /// NOT degraded), and a Codex account is free, so the pool-wide flags say
+    /// nothing is degraded.
+    #[test]
+    fn every_account_screen_reads_the_gate_of_the_accounts_own_lane() {
+        use crate::routing::BackendGroup;
+        use crate::scheduler::{AccountId, CooldownSource, PoolId};
+
+        let now = SystemTime::now();
+        let (mut view, _) = rich_account_view();
+        let base = view.snapshot.accounts[0].clone();
+        let acct = |name: &str, kind, group, pool: PoolId, parked: bool| AccountSnapshot {
+            id: AccountId(name.into()),
+            credential_kind: kind,
+            group,
+            pool,
+            seven_day: None,
+            scoped_limits: Vec::new(),
+            scoped_cooldowns: Vec::new(),
+            cooldown_until: parked.then(|| now + Duration::from_secs(120)),
+            cooldown_source: parked.then_some(CooldownSource::Heuristic),
+            paused: false,
+            healthy: true,
+            auth_failure: None,
+            auth_failure_status: None,
+            in_flight: 0,
+            ..base.clone()
+        };
+        let claude = BackendGroup::Claude;
+        let lent = PoolId("key:k1".into());
+        view.snapshot.accounts = vec![
+            acct("claude:a", "oauth", claude, PoolId::shared(), true),
+            acct("claude:b", "oauth", claude, PoolId::shared(), true),
+            acct("claude:lent-parked", "oauth", claude, lent.clone(), true),
+            acct("claude:lent-free", "oauth", claude, lent, false),
+            acct(
+                "codex:c",
+                "codex",
+                BackendGroup::Codex,
+                PoolId::shared(),
+                false,
+            ),
+        ];
+        assert_eq!(
+            triage::account_gates(&view, now),
+            [None, None, Some(IneligibleReason::CoolingDown), None, None],
+            "only the lent account parked beside a free one is really blocked"
+        );
+        // With routing off the scheduler has one group-less lane per pool:
+        // the free codex account keeps it out of the degraded mode, so the
+        // parked claude accounts wait.
+        view.config_facts.routing_enabled = false;
+        let parked = Some(IneligibleReason::CoolingDown);
+        assert_eq!(
+            triage::account_gates(&view, now),
+            [parked, parked, parked, None, None]
+        );
+        view.config_facts = Default::default();
+        assert_eq!(
+            triage::account_gates(&view, now),
+            [None, None, parked, None, None],
+            "an older daemon sends no facts and routes by group"
+        );
+        view.config_facts.routing_default_group = "claude".into();
+        for routing in [false, true] {
+            view.config_facts.routing_enabled = routing;
+            for account in &view.snapshot.accounts {
+                let lane = triage::account_lane(&view, account);
+                assert!(view.snapshot.lanes(routing).contains(&lane), "{lane:?}");
+            }
+        }
+
+        // A cooldown shows as its countdown, on every screen.
+        let parked = |text: &str| text.contains("1m") || text.contains("2m");
+        for (w, h) in [(200u16, 50u16), (80, 24)] {
+            let rows = render_rows(&view, &chrome_overlay(Overlay::None), w, h);
+            let frame = rows.join("\n");
+            let row = |name: &str| {
+                rows.iter()
+                    .find(|r| r.contains(name))
+                    .unwrap_or_else(|| panic!("no row for {name} at {w}x{h}:\n{frame}"))
+            };
+            assert!(parked(row("lent-parked")), "{w}x{h}:\n{frame}");
+            assert!(!parked(row("lent-free")), "{w}x{h}:\n{frame}");
+        }
+        let mut compact = chrome_overlay(Overlay::Accounts);
+        compact.compact_accounts = true;
+        let rows = render_rows(&view, &compact, 200, 24);
+        let blocked: Vec<&str> = ["a", "b", "lent-parked", "lent-free"]
+            .into_iter()
+            .filter(|name| {
+                rows.iter()
+                    .any(|r| r.contains(&format!(" {name} ")) && r.contains("cooling"))
+            })
+            .collect();
+        assert_eq!(blocked, ["lent-parked"], "{}", rows.join("\n"));
+        let chrome = chrome_overlay(Overlay::None);
+        let ctx = frame_ctx(&view, &chrome);
+        for (idx, blocked) in [(0, false), (2, true), (3, false)] {
+            let account = &view.snapshot.accounts[idx];
+            let body: Vec<String> = account_modal_lines(&view, &ctx, &chrome, account, 120)
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect();
+            assert_eq!(
+                body.iter().any(|l| l.trim_start().starts_with("blocked")),
+                blocked,
+                "{}:\n{}",
+                account.id.0,
+                body.join("\n")
+            );
+        }
+    }
+
+    /// The accounts tab keeps the cursor's row on screen when the pane is
+    /// shorter than the roster, and a click on a row means the account drawn
+    /// there. The cursor used to walk below the last visible row, so Enter
+    /// switched to an account nobody could see.
+    #[test]
+    fn the_accounts_table_scrolls_to_the_cursor() {
+        let (mut view, _) = rich_account_view();
+        let base = view.snapshot.accounts[0].clone();
+        view.snapshot.accounts = (0..30)
+            .map(|i| AccountSnapshot {
+                id: crate::scheduler::AccountId(format!("claude:row{i:02}")),
+                ..base.clone()
+            })
+            .collect();
+        for idx in [0, 12, 29] {
+            let mut chrome = chrome_overlay(Overlay::Accounts);
+            chrome.mode = Mode::Select { idx };
+            let (rows, hits) = render_with_hits(&view, &chrome, 120, 24);
+            let frame = rows.join("\n");
+            let name = format!("row{idx:02}");
+            let y = rows
+                .iter()
+                .position(|r| r.contains(&name) && r.contains('>'))
+                .unwrap_or_else(|| panic!("cursor row {name} is off screen:\n{frame}"));
+            assert!(
+                matches!(
+                    hits.hits.hit(5, y as u16),
+                    Some((_, ClickTarget::AccountRow(pos))) if *pos == idx
+                ),
+                "a click on {name} means {name}:\n{frame}"
+            );
+        }
+        let (rows, _) = render_with_hits(&view, &chrome_overlay(Overlay::Accounts), 120, 24);
+        assert!(
+            rows.iter().any(|r| r.contains("row00")),
+            "without a cursor the table starts at the top"
+        );
+    }
+
+    /// `.prd/28`: every subscription row says whose it is. The compact list
+    /// has no pool column, so a lent account carries it beside its state.
+    #[test]
+    fn the_compact_list_names_the_pool_of_a_lent_account() {
+        let (mut view, _) = rich_account_view();
+        let base = view.snapshot.accounts[0].clone();
+        view.snapshot.accounts = ["claude:lent", "claude:own"]
+            .into_iter()
+            .map(|name| AccountSnapshot {
+                id: crate::scheduler::AccountId(name.into()),
+                pool: if name == "claude:lent" {
+                    crate::scheduler::PoolId("key:k1".into())
+                } else {
+                    crate::scheduler::PoolId::shared()
+                },
+                lend_until: None,
+                ..base.clone()
+            })
+            .collect();
+        view.pool_labels = [("claude:lent", "Dana"), ("claude:own", "global")]
+            .into_iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect();
+        let mut chrome = chrome_overlay(Overlay::Accounts);
+        chrome.compact_accounts = true;
+        let rows = render_rows(&view, &chrome, 100, 24);
+        let row = |name: &str| {
+            rows.iter()
+                .find(|r| r.contains(name))
+                .unwrap_or_else(|| panic!("no {name}:\n{}", rows.join("\n")))
+        };
+        assert!(row(" lent").contains("· Dana"), "{}", row(" lent"));
+        assert!(!row(" own").contains("global"), "{}", row(" own"));
+    }
+
+    /// `.prd/10` US6 and US7: the drill-down shows a model's total tokens (the
+    /// figure the table is sorted by) and the average request.
+    #[test]
+    fn the_model_detail_shows_the_total_and_the_average_request() {
+        let mut m = model_row("claude", "claude-opus-5-6", 3_000, 1_000);
+        m.requests = 4;
+        m.cache_read = Some(36_000);
+        m.cache_creation = None;
+        let mut idle = model_row("codex", "gpt-6.3-astra", 0, 0);
+        idle.requests = 0;
+        let view = view_with(vec![m, idle]);
+        let mut chrome = chrome_overlay(Overlay::Stats);
+        let squeezed = |chrome: &Chrome| {
+            let text = render(&view, chrome, 200, 50);
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let text = squeezed(&chrome);
+        assert!(text.contains("tokens all 40.0k"), "{text}");
+        assert!(text.contains("tok/req 10.0k"), "{text}");
+        chrome.model_cursor = 1;
+        let text = squeezed(&chrome);
+        assert!(text.contains("tok/req —"), "no request, no average: {text}");
+    }
+
+    /// The day rows are read on the calendar the daemon keyed them by; a
+    /// document without one comes from a daemon that used UTC days.
+    #[test]
+    fn the_day_window_follows_the_documents_calendar() {
+        let mut view = view_with(Vec::new());
+        let now = UNIX_EPOCH + Duration::from_secs(20_000 * 86_400 + 23 * 3_600);
+        assert_eq!(day_window(&view, now, 7), (19_994, 20_000));
+        view.calendar_day = Some(20_001);
+        assert_eq!(day_window(&view, now, 7), (19_995, 20_001));
     }
 
     #[test]
@@ -20887,6 +21173,7 @@ mod tests {
         // events, pricing, limits…) appear as leaves and must be classified.
         let mut config = crate::config::Config::default();
         config.proxy.api_key = Some("lm-test".into());
+        config.claude_cli_version = Some("2.1.291".into());
         config.codex.client_model = Some("gpt-5.5".into());
         config.codex.reasoning_effort = Some("high".into());
         config.grok.reasoning_effort = Some("high".into());
@@ -21126,6 +21413,7 @@ mod tests {
             "proxy.idle_probe.sweep_secs",
             "proxy.idle_probe.per_account_cooldown_secs",
             "upstream",
+            "claude_cli_version",
             "codex.upstream",
             "codex.token_url",
             "codex.default_model",
@@ -22373,6 +22661,10 @@ mod tests {
             level: tracing::Level::INFO,
             text: format!("proxy: account {LEAK} refreshed"),
         }];
+        view.client_keys = vec![crate::dashboard::KeyRowDoc {
+            email: Some(LEAK.into()),
+            ..keys_view().client_keys[0].clone()
+        }];
         view.windowed = vec![crate::dashboard::WindowedStatsDoc {
             window: "24h".into(),
             window_secs: 86_400,
@@ -22426,6 +22718,7 @@ mod tests {
             Overlay::Stats,
             Overlay::Logs,
             Overlay::Sessions,
+            Overlay::Keys,
         ] {
             let mut view = email_everywhere_view();
             let chrome = email_everywhere_chrome(overlay);
@@ -22448,6 +22741,27 @@ mod tests {
                 "masked ({overlay:?}): alias not rendered"
             );
         }
+    }
+
+    /// The raw viewer's general block names the account like every other
+    /// surface. Its headers and bodies stay verbatim: they are the record.
+    #[test]
+    fn email_anonymous_masks_the_account_in_the_raw_viewer() {
+        let view = email_everywhere_view();
+        let entry = view
+            .completed
+            .iter()
+            .find(|c| matches!(c.body, CompletedBody::Request { .. }))
+            .expect("a request entry");
+        let text = |mask| -> String {
+            raw_general_lines(entry, mask)
+                .iter()
+                .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+                .collect()
+        };
+        assert!(text(false).contains(LEAK));
+        assert!(!text(true).contains("leak-domain"));
+        assert!(text(true).contains(&crate::demo::alias_always(LEAK)));
     }
 
     /// Both ON: demo mode aliases at config load (names arrive pre-aliased in
@@ -22950,7 +23264,7 @@ mod tests {
             now,
             tz_offset: format::local_offset_secs(now),
             order: view.display_order(chrome.account_sort, now),
-            headers_only: select::headers_only_mode(&view.snapshot, &view.select_params, None, now),
+            gates: triage::account_gates(view, now),
             frame: chrome.frame,
             mask: view.email_anonymous,
             quota_display: chrome.quota_display_override.unwrap_or(view.quota_display),
