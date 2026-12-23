@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 
 // The browser modules are shipped without a Node package.json.
 const source = readFileSync(new URL('../public/analytics-data.js', import.meta.url));
-const { usagePaths, keyOverview, hourlyBars, dailyUsage, ledger, performanceRows, dailyRates, cleanLogs, heatmap } =
+const { usagePaths, keyOverview, hourlyBars, dailyUsage, ledger, performanceRows, dailyRates, cleanLogs, heatmap, todayOf, calendarOf } =
   await import('data:text/javascript;base64,' + source.toString('base64'));
 
 test('rolling windows and exact model names reach both readers, refresh only warms the first', () => {
@@ -48,7 +48,16 @@ test('24h estimate aligns by hour and retains the users outside the top six', ()
 });
 
 const traffic = { group: 'team', model: 'm', requests: 2, tokens_in: 3, tokens_out: 2, cache_read: 10, cache_creation: 1 };
-test('daily chart uses UTC bounds and cache, distinguishes gaps from zero and keeps providers distinct', () => {
+test('day charts end on the day the daemon names, and on the UTC day for an older daemon', () => {
+  const at = Date.UTC(2026, 11, 22, 23, 30); // 08:30 on the 23rd at UTC+9
+  const utc = Math.floor(at / 86400000);
+  assert.equal(todayOf({ fetched_at_ms: at, calendar_day: utc + 1 }), utc + 1);
+  assert.equal(todayOf({ fetched_at_ms: at }), utc);
+  assert.notEqual(calendarOf({ calendar_day: utc }), calendarOf({}));
+  assert.match(calendarOf({}), /UTC/);
+});
+
+test('daily chart keeps its bounds and cache, distinguishes gaps from zero and keeps providers distinct', () => {
   const history = [{ ...traffic, day: 10 }, { ...traffic, day: 9, group: 'other' },
     { ...traffic, day: 7, model: 'n' }, { ...traffic, day: 11 }, { ...traffic, day: 3 }];
   const result = dailyUsage(history, 10, 7);

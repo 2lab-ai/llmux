@@ -1,5 +1,5 @@
 import { icon } from '/ui/icons.js';
-import { cleanLogs, costOf, dailyRates, dailyUsage, dates, heatmap, ledger, levels, modelKey, performanceRows, spans, tokens } from './analytics-data.js';
+import { calendarOf, cleanLogs, costOf, dailyRates, dailyUsage, dates, heatmap, ledger, levels, modelKey, performanceRows, spans, todayOf, tokens } from './analytics-data.js';
 import { X, E, counts, money, stamp, modelLabel, empty, rate, option, dayLabel } from './analytics-format.js';
 
 const heading = (title, note = '') => `<div class="an-line"><h2>${E(title)}</h2><span>${E(note)}</span></div>`;
@@ -49,7 +49,7 @@ function statistics(root, doc, state, today) {
   function trend() {
     const span = state.statsSpan;
     const { series, total } = dailyUsage(doc.daily_usage || [], today, span, state.model);
-    const summary = `최근 ${span}일 · UTC · 캐시 포함 ${counts(total)}개`;
+    const summary = `최근 ${span}일 · ${calendarOf(doc)} · 캐시 포함 ${counts(total)}개`;
     $('#an-trend').innerHTML = heading('일별 토큰', series.length ? summary : '') +
       (series.length ? `<ui-line-chart lang="ko"></ui-line-chart>` +
         (series.length > 4 ? note('상위 4개 모델을 표시합니다. 나머지 ' + (series.length - 4) + '개는 모델 필터로 볼 수 있습니다.') : '')
@@ -142,7 +142,7 @@ function perfTable(rows) {
 
 function performanceView(root, doc, state, today) {
   const history = doc.daily_perf || [];
-  root.innerHTML = `<div class="an-tools"><ui-segmented lang="ko"></ui-segmented><span class="an-muted">UTC 기준</span></div>
+  root.innerHTML = `<div class="an-tools"><ui-segmented lang="ko"></ui-segmented><span class="an-muted">${calendarOf(doc)}</span></div>
     <div id="an-perf"></div>`;
   const $ = s => root.querySelector(s);
   function render() {
@@ -224,10 +224,9 @@ function performanceView(root, doc, state, today) {
 }
 
 export function dashboard(root, tab, doc, state) {
-  const today = Math.floor((doc.fetched_at_ms || Date.now()) / 86400000);
-  if (tab === 'stats') statistics(root, doc, state, today);
+  if (tab === 'stats') statistics(root, doc, state, todayOf(doc));
   if (tab === 'ledger') usageLedger(root, doc, state);
-  if (tab === 'perf') performanceView(root, doc, state, today);
+  if (tab === 'perf') performanceView(root, doc, state, todayOf(doc));
 }
 
 export function drawLogs(root, lines, view, toggleFreeze) {

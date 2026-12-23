@@ -243,7 +243,7 @@ and the estimated 24-hour trend cover all models independently of the filter.
   including local consoles and automation.
 - **통계** shows the 24 or 72 hour heatmap and 7, 14, 30 or 90 days of daily
   history. **기간별** groups usage by hour, day or month. **성능** lets you
-  inspect daily samples in UTC. A missing sample is a gap. **로그** shows
+  inspect daily samples by the daemon's local day. A missing sample is a gap. **로그** shows
   recent filtered diagnostics and supports pausing the view.
 
 ## Numbers

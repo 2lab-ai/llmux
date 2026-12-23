@@ -2250,6 +2250,25 @@ impl App {
                 _ => {}
             }
         }
+        // The wheel moves the Stats and Perf tables' cursor like ↑/↓.
+        if self.mode == Mode::Normal {
+            let step = match mouse.kind {
+                MouseEventKind::ScrollUp => Some(KeyCode::Up),
+                MouseEventKind::ScrollDown => Some(KeyCode::Down),
+                _ => None,
+            };
+            match (self.overlay, step) {
+                (Overlay::Stats, Some(key)) => {
+                    self.on_key_stats(key, view);
+                    return true;
+                }
+                (Overlay::Perf, Some(key)) => {
+                    self.on_key_perf(key, view);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         // Config editor (config-editor v1): click a value cell to activate
         // that row (same path as Enter); wheel moves the cursor.
         if self.overlay == Overlay::Config && self.mode == Mode::Normal {
@@ -2313,8 +2332,9 @@ impl App {
             }
             return false;
         }
-        // Right-click on an accounts row opens its context menu (UI-3 U11).
-        if self.overlay == Overlay::None
+        // Right-click on an accounts row opens its context menu (UI-3 U11),
+        // on MAIN and on the accounts tab: they show the same rows.
+        if matches!(self.overlay, Overlay::None | Overlay::Accounts)
             && self.mode == Mode::Normal
             && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right))
         {
@@ -2668,7 +2688,7 @@ impl App {
                 id,
                 at_ms: key.at_ms,
                 general: ui::RawGeneral {
-                    lines: ui::raw_general_lines(&entry),
+                    lines: ui::raw_general_lines(&entry, view.is_some_and(|v| v.email_anonymous)),
                     method: key.method.clone(),
                     path: key.path.clone(),
                     base_url,
@@ -7935,6 +7955,46 @@ mod tests {
         assert_eq!(app.pane_heights.accounts, Some(ui::PANE_MIN_HEIGHT));
     }
 
+    /// The accounts tab shows MAIN's rows, so a right-click opens the same menu
+    /// there, and the wheel moves the cursor of the Stats and Perf tables.
+    #[test]
+    fn the_accounts_stats_and_perf_tabs_take_the_mouse_like_main() {
+        use crossterm::event::{MouseEvent, MouseEventKind};
+        let mut view = stats_view_with_account();
+        let ev = |kind| MouseEvent {
+            kind,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        let mut app = remote_app();
+        app.overlay = Overlay::Accounts;
+        app.hits.push(
+            ratatui::layout::Rect {
+                x: 0,
+                y: 5,
+                width: 80,
+                height: 1,
+            },
+            ui::ClickTarget::AccountRow(0),
+        );
+        assert!(app.on_mouse(ev(MouseEventKind::Down(MouseButton::Right)), Some(&view)));
+        assert_eq!(app.mode, Mode::ContextMenu { idx: 0, item: 0 });
+        app.on_key(press(KeyCode::Esc), Some(&view));
+        assert_eq!(app.overlay, Overlay::Accounts, "Esc closes the menu only");
+
+        let row = view.model_usage[0].clone();
+        view.model_usage = vec![row.clone(), row.clone(), row];
+        app.overlay = Overlay::Stats;
+        assert!(app.on_mouse(ev(MouseEventKind::ScrollDown), Some(&view)));
+        assert!(app.on_mouse(ev(MouseEventKind::ScrollDown), Some(&view)));
+        assert!(app.on_mouse(ev(MouseEventKind::ScrollUp), Some(&view)));
+        assert_eq!(app.model_cursor, 1);
+        app.overlay = Overlay::Perf;
+        assert!(app.on_mouse(ev(MouseEventKind::ScrollDown), Some(&view)));
+        assert_eq!(app.perf_cursor, 0, "clamped to an empty table");
+    }
+
     /// UI-3 U11: right-click on an accounts row opens the context menu; the
     /// items drive the SAME flows as the keys (pause queues the POST, set
     /// limit opens the editor, delete opens the y/N confirm); Esc closes.
@@ -11796,6 +11856,7 @@ mod tests {
             version: "llmux 0.0 (test)".into(),
             grok: Default::default(),
             daily_usage: Vec::new(),
+            calendar_day: None,
             daily_perf: Vec::new(),
             config_facts: Default::default(),
             usage_stats: Vec::new(),

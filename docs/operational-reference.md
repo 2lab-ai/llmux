@@ -256,7 +256,8 @@ rules: table rows, gauges and the popups' box borders draw as before.
   `◉ cooling 45m10s` (parked by a cooldown), `⠋ active` (the scheduler's
   current account; the glyph turns, and holds still under
   `LLMUX_REDUCED_MOTION`), `◦ ok` (eligible), `ǁ paused` and
-  `? stale` (usage too old to trust). The name is the table's short one
+  `? stale` (usage too old to trust). A subscription lent to a key or a
+  named pool adds whose it is (`◦ ok · Dana`). The name is the table's short one
   (no provider); two entries that would read the same — one email under
   two providers — show their provider (`codex:me@example.com`). Every glyph is one cell wide, CJK
   terminals included, so states differ by shape under `NO_COLOR` too. The
@@ -378,10 +379,10 @@ back. `Ctrl-C` still quits.
 
 ### Perf tab (observed performance)
 
-The `perf` tab (`p`, or click the tab bar) is the observed-performance surface: passive telemetry from real proxied requests — deliberately not an active healthcheck. Three panes over a selectable trailing span (`d` cycles 7/14/30/90 days):
+The `perf` tab (`p`, or click the tab bar) is the observed-performance surface: passive telemetry from real proxied requests — deliberately not an active healthcheck. Three panes over a selectable trailing span (`d` cycles 7/14/30/90 days). Days here and in the `stats` tab's tokens-per-day chart are the daemon's local days, the same as in the `usage` tab:
 
 - **Daily tokens/sec chart** — one braille line per top `(provider, model, fast)` series (the top four; the legend counts the rest as `+N more`), y = end-to-end output tokens/sec (`Σoutput / Σduration` per day). A day with fewer than 5 throughput samples is drawn dim and the legend says `(dim = n<5)`; a day without samples is a gap. The `stats` tab's tokens-per-day chart is the same chart over token totals, its legend giving each model's share of every token in the span; a day with no recorded request at all — before the history starts, for example — is a gap there too, while a recorded day on which a model served nothing reads 0.
-- **Provider health matrix** — one row per day, one column per provider: request count, error %, average TTFB (time to first upstream body byte), and e2e t/s. A day with no traffic renders `—`, never a fabricated `0`.
+- **Provider health matrix** — one row per day, one column per provider: request count, error %, average TTFB (time to first upstream body byte), and e2e t/s. A day with no traffic renders `—`, never a fabricated `0`. Here and in the series table a figure with fewer than 5 samples behind it is dim.
 - **Series table** — per `(provider, model, fast)` over the span (`j`/`k` scroll): requests, error %, output tokens, `e2e t/s`, `est t/s`, average TTFB, and measured coverage (`measured/throughput` samples).
 
 Metric semantics (v1, deliberately conservative):
@@ -995,7 +996,7 @@ Codex request-shaping is also settable live from the dashboard's Codex group: `d
 
 Accounts are `oauth` (Claude subscription), `apikey` (Anthropic API key), `codex` (ChatGPT/Codex subscription token), `grok` (xAI subscription token), `openrouter` (an `sk-or-v1-…` API key), or `gemini` (Google Antigravity subscription, named `gemini:<email>`). Claude accounts dedupe by `account_uuid`; Codex accounts dedupe by `account_id`; Gemini accounts dedupe by email; API keys and OpenRouter accounts dedupe by name. An `lm-...` proxy API key is generated on first run; keyless loopback data-plane access remains available. Explicit malformed, conflicting or invalid OpenAI credentials are rejected even on localhost; control endpoints still require admin authentication.
 
-`email_anonymous` (default `false`) masks account emails on every display surface. The TUI render layer uses the same stable fake-email mapping as demo mode, and llmux Islands pixelizes emails in its Usage panel. The value is served in `GET /llmux/status` and can be flipped live via `POST /llmux/settings {"email_anonymous": true}` or the Islands ☰ toggle.
+`email_anonymous` (default `false`) masks account emails on every display surface. The TUI render layer uses the same stable fake-email mapping as demo mode, and llmux Islands pixelizes emails in its Usage panel. The value is served in `GET /llmux/status` and can be flipped live via `POST /llmux/settings {"email_anonymous": true}` or the Islands ☰ toggle. In the raw request viewer the account name is masked; the recorded headers and bodies stay as they were sent.
 
 ## Activity feed
 
