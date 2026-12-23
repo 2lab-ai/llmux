@@ -358,13 +358,10 @@ pub fn activity_log_path() -> Option<PathBuf> {
     Some(state_dir()?.join("activity.jsonl"))
 }
 
-/// Raw input/output payload log: `$XDG_STATE_HOME/llmux/raw-io.jsonl`, resolved
-/// the same way as [`activity_log_path`] (state, not config). One JSON line per
-/// request — the raw request and response bodies (Feature B) — appended when
-/// `raw_io.enabled` is set, pruned to `raw_io.retention_days` on startup.
-/// DISTINCT from [`activity_log_path`], which holds per-request metadata only.
-/// `None` when no state directory can be determined — capture is best-effort
-/// and simply skipped.
+/// Legacy payload log path, also the anchor for the day-partitioned store
+/// (`store/raw-io/` in the same state directory). Unlike [`activity_log_path`],
+/// this is for request/response bodies, not just metadata. With no state
+/// directory, best-effort capture is skipped.
 pub fn raw_io_path() -> Option<PathBuf> {
     Some(state_dir()?.join("raw-io.jsonl"))
 }

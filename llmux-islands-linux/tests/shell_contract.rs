@@ -565,7 +565,9 @@ fn kde_tray_contract_wires_activation_refresh_and_quit() {
         "showMessage(",
         r#"routeDispatch("refresh_requested""#,
         "Qt.quit()",
-        "providerInFlightSummary(true)",
+        ".arg(providerInFlightSummary())",
+        ".arg(root.providerInFlightSummary())",
+        "No provider grouping available",
         "Total: %2 in flight",
         "trayStatusText()",
         "trayNeedsAttention",
@@ -579,6 +581,16 @@ fn kde_tray_contract_wires_activation_refresh_and_quit() {
     ] {
         assert!(main.contains(marker), "tray shell must contain {marker}");
     }
+    let summary = main
+        .split_once("function providerInFlightSummary()")
+        .unwrap()
+        .1
+        .split_once("\n    }")
+        .unwrap()
+        .0;
+    assert!(summary.contains("Object.keys(counts).sort()"));
+    assert!(summary.contains("if (isFinite(count) && count >= 0)"));
+    assert!(summary.contains("providerDisplayName(keys[index])"));
 }
 
 #[test]
