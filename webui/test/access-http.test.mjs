@@ -278,6 +278,26 @@ test('team summaries stay anonymous across both cache orders and never trigger r
   assert.equal((await f.get('member', '/api/sessions?limit=-1')).status, 400);
 });
 
+test('flags and the cost in them reach administrators only', async t => {
+  const f = await fixture(t);
+  const [row] = f.dashboard.activity.completed;
+  for (let id = 20; id < 23; id++) f.dashboard.activity.completed.push({ ...row, id, cost_usd: 12, tokens: { input: 165000, output: 10 } });
+  await f.start(); // a fresh index reads the new rows on its first poll
+  const read = async name => (await f.get(name, '/api/sessions')).json();
+  const hot = (await read('owner')).sessions.find(c => c.sid === sid);
+  assert.deepEqual(hot.flags.map(x => x.id), ['cost', 'errors', 'context']);
+  assert.match(hot.flags[0].text, /\$36/);
+  for (const name of ['member', 'manager']) {
+    const { sessions } = await read(name);
+    assert.equal(sessions.length, 2);
+    for (const c of sessions) {
+      assert.deepEqual(Object.keys(c).sort(),
+        ['client', 'errors', 'first_ms', 'inflight', 'last_ms', 'owner', 'requests', 'sid', 'status', 'title']);
+    }
+    assert.doesNotMatch(JSON.stringify(sessions), /\$|flags|cost|컨텍스트/);
+  }
+});
+
 test('an unavailable dashboard is never a successful empty list', async t => {
   const f = await fixture(t); f.down = true;
   const r = await f.get('member', '/api/sessions');

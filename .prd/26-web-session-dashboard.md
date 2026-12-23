@@ -1,5 +1,5 @@
 # 26 — Web session dashboard (`webui/`, llmux.internals.*)
-Status: in-progress
+Status: shipped 2026-11-09 (PR [#238](https://github.com/2lab-ai/llmux/pull/238)) · superseded in part by [30](30-web-console.md)
 Date: 2026-11-09
 
 **Superseded in part on 2026-12-16 by [30 · Web console](30-web-console.md).**
@@ -10,6 +10,20 @@ separate content-free task summary. Instructions, conversation titles,
 user breakdowns and raw exchanges remain administrator-only. It serves
 its own pinned UI build and maps permitted changes to the control API.
 
+**What the board shows now (2026-12-23).** The redesign of 2026-12-16 dropped the
+goal 6 flags from the board, the attention strip (A6) and the running count per
+user (A2). They are back in this form:
+
+- A board card shows its flags first, in red or with an amber icon. The list
+  shows the same flags. A stuck tool is the status 도구 대기 in both.
+- The kit's attention mark is on every flagged card that is running or waiting.
+- The status filter 주의 N replaces the strip. It counts and shows those cards in
+  both layouts, stays in the URL as `status=attention`, and is hidden at zero
+  unless selected.
+- The user chips are now the 담당자 list. A name carries its running count, such
+  as "dan · 실행 2".
+- Only administrators receive flags. The summary for members and account managers
+  has no flag or cost field.
 
 Original request and frozen scope: [web-session-dashboard/ssot.md](web-session-dashboard/ssot.md).
 Round plan and open gaps: [web-session-dashboard/loop.md](web-session-dashboard/loop.md).
@@ -71,7 +85,7 @@ links to the sessions or requests behind it.
 ## Goals
 
 1. Every session and every usage number is attributed to a user (issued key → `client_keys` name);
-   `local` is shown as "시스템(키 없음)".
+   `local` is shown as "키 없음 · 이 머신".
 2. Side-call sessions are folded: hidden from the board by default, counted per user, one toggle shows them.
 3. Remote Claude Code sessions get a real title (first real user prompt), origin "개인 PC" with device
    and Claude Code version, and a full detail reconstructed from raw-io.
@@ -89,13 +103,13 @@ links to the sessions or requests behind it.
   to do it (TUI / `llmux keys`). The daemon routes exist; wiring them needs its own review.
 - Showing key secrets, prefixes or digests.
 - A new daemon endpoint. Everything comes from the routes listed above.
-- Vendoring `@2lab.ai/ui` into this public repo (the package is UNLICENSED). It is loaded from the
-  host's soma-work install, falling back to the pinned jsDelivr copy.
+- Vendoring `@2lab.ai/ui` into this public repo (the package is UNLICENSED). It is built
+  from a pinned commit into `webui/ui-dist`, which git ignores.
 
 ## Acceptance (run → observe)
 
 A1. Team-host board, default filters → no card whose only requests are a known side-call template; the
-    header shows "부속 호출 N건 숨김"; toggling it shows them.
+    checkbox under the board reads "제목·요약 등 자동 호출 N건 포함"; checking it shows them.
 A2. Team-host board → every card shows a user name; filter chips list each user with their running count;
     choosing one leaves only that user's cards.
 A3. A remote personal Claude Code session (e.g. `fd268b59`) → card title is its first real user
@@ -129,8 +143,8 @@ A8. Both public URLs: admin login only, as in request 4; screenshots of each acc
   from `/llmux/keys/usage` (exact).
 - **Remote meta:** on detail open, the newest main raw-io record is parsed for headers, cwd, tools and
   real user turns; cached per session id with the record id.
-- **UI:** `@2lab.ai/ui` 0.39 served at `/ui/*` from `UI_DIST` (default
-  `/opt/soma-work/dev/node_modules/@2lab.ai/ui/dist`, else jsDelivr pinned). Board = `ui-agent-inbox`;
+- **UI:** `@2lab.ai/ui` 0.53.0, built into `webui/ui-dist` by `webui/prepare-ui.mjs` and served at
+  `/ui/*` (`UI_DIST` picks another build). Board = `ui-agent-inbox`;
   detail = `ui-drawer` + `ui-status-bar` + `ui-tabs`; 개요 = `ui-stat-strip` + `ui-context-window` +
   `.ui-dl` + instruction rows; 작업 로그 = `ui-work-log` with `ui-tool-call-card` slots; 대화 =
   `ui-conversation`; 요청 = `ui-task-runs` + `ui-tool-call-card` raw; 에이전트 = `ui-agent-tree`; 사용자 =

@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { recoverMessages } from '../lib/transcript.mjs';
 
 // The WebUI is shipped as browser ES modules even on Node versions that
 // default to CommonJS for .js in a tree without a package.json.
 const moduleURL = new URL('../public/shell.js', import.meta.url);
 const { destination, viewsFor, taskGroups, taskQuery, readFilters, pageOf, activityRows,
-  sessionIdOf, transport, sessionChanged, sourceOf, boardCard, requestOrigin, taskTime, recentActivity } =
+  sessionIdOf, transport, sessionChanged, sourceOf, boardCard, requestOrigin, taskTime, recentActivity,
+  statusGroups, ownerOptions } =
   await import('data:text/javascript;base64,' + readFileSync(moduleURL).toString('base64'));
 const sid = '10000000-0000-4000-b000-111122223333';
 const admin = { role: 'admin', isAdmin: true, user: { name: 'A' }, csrf: 'one' };
@@ -99,6 +101,70 @@ test('the board never repeats a prompt or carries raw links, device or private d
   assert.equal(card.title, '작업 123');
   assert.equal(JSON.stringify(card).includes('secret'), false);
   assert.equal(JSON.stringify(card).includes('javascript:'), false);
+});
+
+const flagged = [
+  { sid: 'cost', status: 'running', last_ms: 5, requests: 9, owner: { tenant: 'k2', short: 'dan' },
+    flags: [{ id: 'cost', text: '1시간 $31', tone: 'danger' }, { id: 'long', text: '지시 후 4시간째', tone: 'warn' }] },
+  { sid: 'calm', status: 'running', last_ms: 4, requests: 2, owner: { tenant: 'k2', short: 'dan' }, flags: [] },
+  { sid: 'stuck', status: 'stalled', last_ms: 3, requests: 2, owner: { tenant: 'k1', short: '지원' },
+    flags: [{ id: 'stuck', text: '도구 응답 대기', tone: 'warn' }] },
+  { sid: 'past', status: 'past', last_ms: 2, requests: 2, owner: { tenant: 'k1', short: '지원' },
+    flags: [{ id: 'context', text: '컨텍스트 93%', tone: 'danger' }] },
+];
+test('board cards show each flag first with its tone, and mark only active work', () => {
+  const [cost, calm, stuck, past] = flagged.map(boardCard);
+  assert.deepEqual(cost.metrics.slice(0, 2).map(({ text, tone }) => ({ text, tone })),
+    [{ text: '1시간 $31', tone: 'danger' }, { text: '지시 후 4시간째', tone: 'warn' }]);
+  // The kit tints only the glyph of a warn metric, so a flag without one would read as plain text.
+  assert.ok(cost.metrics.slice(0, 2).every(m => m.glyph));
+  assert.equal(cost.metrics.at(-1).text, '요청 9건');
+  assert.equal(calm.metrics.some(m => m.tone), false);
+  assert.deepEqual([cost, calm, stuck, past].map(c => c.attention), [true, false, true, false]);
+  // 도구 대기 is already the card's status.
+  assert.equal(stuck.statusText, '도구 대기');
+  assert.equal(stuck.metrics.some(m => m.tone), false);
+  assert.equal(past.metrics[0].text, '컨텍스트 93%');
+});
+
+test('주의 shows every flagged active task in its own group, and finished work never counts', () => {
+  const ids = groups => Object.entries(groups).map(([key, rows]) => [key, rows.map(c => c.sid)]);
+  const groups = taskGroups(flagged, {});
+  assert.deepEqual(ids(statusGroups(groups, 'attention')), [['running', ['cost']], ['waiting', ['stuck']]]);
+  assert.deepEqual(ids(statusGroups(groups, '')), [['running', ['cost', 'calm']], ['waiting', ['stuck']], ['done', ['past']]]);
+  assert.deepEqual(ids(statusGroups(groups, 'running')), [['running', ['cost', 'calm']]]);
+  // A group with nothing to look at is left out: its empty text would say that no task is running.
+  assert.deepEqual(ids(statusGroups(taskGroups(flagged, { user: 'k1' }), 'attention')), [['waiting', ['stuck']]]);
+  assert.deepEqual(ids(statusGroups(taskGroups([flagged[1], flagged[3]], {}), 'attention')), []);
+});
+
+test('주의 is kept in the URL for administrators and ignored for everyone else', () => {
+  const params = taskQuery(readFilters(new URLSearchParams('status=attention&layout=list'), true));
+  assert.equal(params.toString(), 'status=attention&layout=list');
+  assert.equal(readFilters(params, true).status, 'attention');
+  assert.equal(readFilters(params, false).status, '');
+  assert.equal(destination(admin, new URL('/?status=attention', 'https://example.org')).view, 'sessions');
+});
+
+test('the owner filter names who has work running, keeps key values and sorts by name', () => {
+  const rows = [...flagged, { sid: 'r', status: 'running', owner: { tenant: 'k2', short: 'dan' } }, { sid: 'n', status: 'running' },
+    { sid: 'f', status: 'running', owner: { tenant: 'k0', name: '가온' } }];
+  assert.deepEqual([...ownerOptions(rows)], [['k0', '가온 · 실행 1'], ['k1', '지원'], ['k2', 'dan · 실행 3']]);
+  assert.deepEqual([...ownerOptions([])], []);
+});
+
+test('a cut raw record loses its newest messages, and the detail says so', () => {
+  const body = JSON.stringify({ model: 'm', messages: ['첫 지시', '둘째 지시', '새 지시'].map(content => ({ role: 'user', content })) });
+  const cut = body.slice(0, body.indexOf('새')) + '…[truncated 20 bytes]'; // bounded_body() in src/proxy/raw_io.rs
+  const chat = recoverMessages(cut);
+  assert.equal(chat.truncated, true);
+  assert.deepEqual(chat.messages.map(m => m.content), ['첫 지시', '둘째 지시']);
+  const source = readFileSync(new URL('../public/detail.js', import.meta.url), 'utf8');
+  const context = { window: {} };
+  runInNewContext(readFileSync(new URL('../public/core.js', import.meta.url), 'utf8'), context);
+  const recordSource = runInNewContext(source.replace(/^export /gm, '') + '\nrecordSource', context);
+  assert.equal(recordSource({ source: 'raw-io', rawRef: { id: 7 }, truncated: chat.truncated }), 'llmux 원문 (가장 최근 요청 #7, 뒷부분 잘림)');
+  assert.equal(recordSource({ source: 'raw-io', rawRef: { id: 7 } }), 'llmux 원문 (가장 최근 요청 #7)');
 });
 
 test('request filters distinguish inflight, failures, empty results and each ingress', () => {

@@ -1,6 +1,6 @@
 import { icon } from '/ui/icons.js';
 import {
-  boardCard, bucketOf, isAdmin, pageOf, readFilters, sourceOf, statusName, taskGroups, taskQuery, tokenCount, validSid, taskTime, recentActivity,
+  boardCard, bucketOf, flagsOf, isAdmin, ownerOptions, pageOf, readFilters, sourceOf, statusGroups, statusName, taskGroups, taskQuery, tokenCount, validSid, taskTime, recentActivity,
 } from './shell.js';
 
 const X = window.X;
@@ -24,7 +24,7 @@ function taskRow(c, admin, now) {
   const owner = c.owner?.short || c.owner?.name || '미지정';
   const hue = Number(c.owner?.hue ?? 7);
   const sub = [c.project, c.branch !== 'HEAD' && c.branch].filter(Boolean).join(' / ');
-  const flags = (c.flags || []).filter(f => f.id !== 'stuck');
+  const flags = flagsOf(c);
   const start = c.first_ms ? X.when(c.first_ms) + ' 시작' : '';
   const source = sourceOf(c);
   const id = admin && validSid(c.sid) ? c.sid : null;
@@ -81,8 +81,8 @@ export function createTasks(ctx, onFilter) {
     </header>
     <div id="s-toolbar" class="list-toolbar">
       <div class="list-status" id="s-status" role="group" aria-label="작업 상태">
-        ${Object.entries({ all: '전체', ...kinds }).map(([key, name]) =>
-          `<button type="button" data-filter="${key}" aria-pressed="false">${key === 'all' ? '' : '<i aria-hidden="true"></i>'}${name}<span></span></button>`).join('')}
+        ${Object.entries({ all: '전체', ...kinds, ...(admin && { attention: '주의' }) }).map(([key, name]) =>
+          `<button type="button" data-filter="${key}" aria-pressed="false"${key === 'attention' ? ' hidden' : ''}>${key === 'all' ? '' : '<i aria-hidden="true"></i>'}${name}<span></span></button>`).join('')}
       </div>
       <div class="list-tools">
         <label class="list-find">${icon('search')}<input class="ui-input" id="s-q" type="search" autocomplete="off" aria-label="작업 검색" placeholder="${admin ? '제목, 폴더, 지시 검색' : '작업 번호, 담당자 검색'}"></label>
@@ -102,9 +102,11 @@ export function createTasks(ctx, onFilter) {
   const list = $('s-list');
   const select = (id, options, value, label) => {
     const element = $(id);
-    const extra = value && !options.has(value) ? `<option value="${E(value)}">목록에 없음</option>` : '';
-    X.setHTML(element, `<option value="">${label}</option>${extra}` +
-      Array.from(options, ([key, name]) => `<option value="${E(key)}">${E(name)}</option>`).join(''));
+    const entries = [['', label], ...(value && !options.has(value) ? [[value, '목록에 없음']] : []), ...options];
+    // Running counts change between polls. Relabel in place so an open menu keeps its choices.
+    const same = entries.length === element.length && entries.every(([key], i) => element.options[i].value === key);
+    if (!same) element.replaceChildren(...entries.map(([key]) => new Option('', key)));
+    entries.forEach(([, name], i) => { if (element.options[i].textContent !== name) element.options[i].textContent = name; });
     element.value = value;
   };
   function controls() {
@@ -114,17 +116,15 @@ export function createTasks(ctx, onFilter) {
       { value: 'board', icon: 'board', label: '칸반' }, { value: 'list', icon: 'list', label: '목록' },
     ] };
     if (!data) return;
-    const owners = new Map();
     const sources = new Map();
     for (const row of data.sessions) {
-      if (row.owner?.tenant) owners.set(row.owner.tenant, row.owner.short || row.owner.name);
       const source = sourceOf(row);
       sources.set(source, source);
       if (admin && row.place === 'remote') sources.set('remote', '개인 PC');
       if (admin && row.place === 'host') sources.set('host', '이 호스트');
     }
     const byName = (a, b) => String(a[1]).localeCompare(b[1], 'ko');
-    select('s-user', new Map([...owners].sort(byName)), filters.user, '담당자');
+    select('s-user', ownerOptions(data.sessions), filters.user, '담당자');
     select('s-origin', new Map([...sources].sort(byName)), filters.source, '출처');
     $('s-user').hidden = ctx.preview;
   }
@@ -134,16 +134,19 @@ export function createTasks(ctx, onFilter) {
     const grouped = taskGroups(data.sessions, filters);
     const now = data.at || Date.now();
     X.setHTML($('s-summary'), summary(Object.values(grouped).flat(), now));
-    const total = grouped.running.length + grouped.waiting.length + grouped.done.length;
+    const size = groups => Object.values(groups).reduce((n, rows) => n + rows.length, 0);
+    const total = size(grouped);
+    const flagged = size(statusGroups(grouped, 'attention'));
     const expanded = filters.status === 'done' || (archiveOpen ?? (!grouped.running.length && !grouped.waiting.length));
     const showBoard = filters.layout === 'board';
     for (const button of $('s-status').children) {
       const key = button.dataset.filter;
       button.setAttribute('aria-pressed', String(key === (filters.status || 'all')));
-      button.querySelector('span').textContent = counts(key === 'all' ? total : grouped[key].length);
+      button.querySelector('span').textContent = counts(key === 'all' ? total : key === 'attention' ? flagged : grouped[key].length);
+      if (key === 'attention') button.hidden = !flagged && filters.status !== key;
     }
-    const groups = Object.keys(kinds).filter(key => !filters.status || key === filters.status);
-    const visible = groups.reduce((n, key) => n + grouped[key].length, 0);
+    const shown = statusGroups(grouped, filters.status);
+    const visible = size(shown);
     const boardPages = $('s-board-pages');
     board.hidden = boardPages.hidden = !showBoard || !visible;
     list.hidden = !board.hidden;
@@ -158,8 +161,7 @@ export function createTasks(ctx, onFilter) {
         <span class="task-requests">요청</span><span class="task-recent">경과 / 최근 활동</span>
       </div>`;
     }
-    for (const key of groups) {
-      const rows = grouped[key];
+    for (const [key, rows] of Object.entries(shown)) {
       const section = pageOf(rows, positions[key], showBoard ? 8 : 12);
       positions[key] = section.page;
       const pagination = pageLinks(key, section.page, section.pages);

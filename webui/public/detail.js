@@ -14,6 +14,14 @@ const placeLong = (c, hostName) => {
 const KIND_LABEL = { user: '지시', other: '응답', sdk: 'SDK', subagent: '서브에이전트', title: '제목', status: '상태 판정', recap: '요약', suggest: '다음 입력 제안', count: '토큰 계산', compact: '압축', audit: '감사' };
 const relPath = (p, cwd) => (cwd && p && p.startsWith(cwd + '/') ? p.slice(cwd.length + 1) : p);
 const refOf = (u) => { const m = /github\.com\/([\w.-]+)\/([\w.-]+)\/(pull|issues)\/(\d+)/.exec(u); return m ? `${m[2]}#${m[4]}` : u.replace(/^https?:\/\//, '').slice(0, 30); };
+// llmux keeps the start of a body over raw_io.max_body_bytes and cuts its end. A conversation
+// rebuilt from it can miss its newest messages, never its first ones.
+function recordSource(chat) {
+  if (!chat) return '—';
+  if (chat.source === 'transcript') return 'Claude Code 기록 파일 (이 호스트)';
+  if (chat.source !== 'raw-io') return '없음';
+  return `llmux 원문 (가장 최근 요청 #${chat.rawRef ? chat.rawRef.id : ''}${chat.truncated ? ', 뒷부분 잘림' : ''})`;
+}
 
 
 export function createDetail(ctx, onClose, hostName) {
@@ -166,7 +174,7 @@ export function createDetail(ctx, onClose, hostName) {
       ['구독 계정', accounts.length ? accounts.slice(0, 4).map(([a, n]) => `${X.short(a)} ${n}`).join(' · ') + (accounts.length > 4 ? ` 외 ${accounts.length - 4}` : '') : '—'],
       m.mcp && m.mcp.length ? ['MCP', m.mcp.join(', ')] : null,
       m.claudeMd && m.claudeMd.length ? ['지침 파일', m.claudeMd.map(p => relPath(p, c.cwd)).join(' · ')] : null,
-      ['기록 출처', d.chat ? (d.chat.source === 'transcript' ? 'Claude Code 기록 파일 (이 호스트)' : d.chat.source === 'raw-io' ? `llmux 원문 (가장 최근 요청 #${d.chat.rawRef ? d.chat.rawRef.id : ''}${d.chat.truncated ? ', 앞부분 잘림' : ''})` : '없음') : '—'],
+      ['기록 출처', recordSource(d.chat)],
       ['세션 ID', c.sid],
     ].filter(Boolean);
     const instr = ov.instructions.slice().reverse().map(i => {

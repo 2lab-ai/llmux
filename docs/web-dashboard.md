@@ -62,7 +62,8 @@ The administrator key type is managed separately by the CLI.
 **작업** (`/tasks`) opens the kanban board grouped by 실행 중, 대기 중 and 지난 작업.
 Choose **목록** for the compact list (`/tasks?layout=list`). Existing task links
 at the root still open the board or the requested session. Filter by status, owner or source and sort by recency or request
-count. The 30-minute summary groups tasks by their last activity. Search terms
+count. A name under **담당자** shows how many of that person's tasks are running,
+such as `dan · 실행 2`. The 30-minute summary groups tasks by their last activity. Search terms
 stay in the tab. Back returns to your filters after inspecting a task.
 
 Administrators can search titles, folders and instructions, sort by tokens,
@@ -73,10 +74,15 @@ sent the request. Automatic side calls such as safety checks, titles,
 summaries and suggestions are folded by default. Use the checkbox under the
 list to include them.
 
-Administrator attention flags include at least $25 in an hour, 150 requests
-in ten minutes, three errors or aborts in 30 minutes, a tool waiting ten
-minutes, more than three hours since the last instruction on a running task,
-or a context window at least 80% full.
+Administrators see flags on board cards and list rows for at least $25 in an
+hour, 150 requests in ten minutes, three errors or aborts in 30 minutes, more
+than three hours since the last instruction on a running task, or a context
+window at least 80% full. A tool waiting ten minutes shows as the status
+**도구 대기**. The board marks the edge of a flagged card while its task is
+running or waiting. **주의** beside the status filters counts these tasks and
+shows only them, on the board and in the list (`/tasks?status=attention`). It
+is hidden at zero unless selected. A past task can keep a flag but is not counted.
+Members and account managers receive no flags, so no cost reaches them this way.
 
 ## Connect a subscription
 
@@ -225,6 +231,9 @@ when available or open a completed request's captured record.
 
 For sessions on another computer the host usually has no transcript.
 The console reconstructs details from the newest captured main request.
+A request longer than `raw_io.max_body_bytes` keeps its start and loses its
+end, so the newest messages before the last answer can be missing. **기록 출처**
+then says **뒷부분 잘림**.
 Without raw capture (`raw_io.enabled`), or if that record is unavailable,
 some details cannot be recovered.
 
