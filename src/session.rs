@@ -138,13 +138,25 @@ pub(crate) fn tokens_from_response_body(body: &str) -> (u64, u64) {
             .unwrap_or_default();
     }
     let mut totals = (0, 0);
-    // Captured Messages/Responses streams put one JSON object on each data
-    // line. Skip the (often very large) text and tool deltas without decoding.
-    for data in body.lines().filter_map(|l| l.strip_prefix("data:")) {
-        if !data.contains("\"usage\"") && !data.contains("\"message_stop\"") {
+    // Each data line is a fragment, not necessarily a JSON object. Borrow LF
+    // captures and skip large content deltas without decoding them.
+    let normalized;
+    let events = if body.contains('\r') {
+        normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        body
+    };
+    for event in events.split("\n\n") {
+        if !event.contains("\"usage\"")
+            && !event.contains("\"message_stop\"")
+            && !event.contains("\"response.completed\"")
+            && !event.contains("\"response.failed\"")
+            && !event.contains("\"response.incomplete\"")
+        {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(data) else {
+        let Some(v) = crate::proxy::sse::event_json(event) else {
             continue;
         };
         match v["type"].as_str() {
@@ -423,6 +435,29 @@ mod tests {
         let response = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":23,\"input_tokens_details\":{\"cached_tokens\":20},\"output_tokens\":8}}}\n\n";
         assert_eq!(tokens_from_response_body(&response.repeat(2)), (23, 8));
         assert_eq!(tokens_from_response_body("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9}}}\n\n"), (0, 0));
+    }
+
+    #[test]
+    fn history_matches_the_first_terminal_across_sse_data_lines() {
+        let data = concat!(
+            "event: response.completed\r\ndata: {\"type\":\"response.completed\",\r\n",
+            "data: \"response\":{\"usage\":{\"input_tokens\":23,\"output_tokens\":8}}}",
+        );
+        let duplicate =
+            "data: {\"type\":\"response.failed\",\"response\":{\"usage\":{\"input_tokens\":999}}}";
+        assert_eq!(tokens_from_response_body(data), (23, 8));
+        assert_eq!(
+            tokens_from_response_body(&format!("{data}\r\n\r\n{duplicate}")),
+            (23, 8)
+        );
+        assert_eq!(
+            tokens_from_response_body(&format!(
+                "data: {{\"type\":\"response.completed\",\"response\":{{}}}}\n\n{duplicate}"
+            )),
+            (0, 0)
+        );
+        let messages = "data: {\"type\":\"message_start\",\rdata: \"message\":{\"usage\":{\"input_tokens\":6}}}\r\rdata: {\"type\":\"message_stop\"}";
+        assert_eq!(tokens_from_response_body(messages), (6, 0));
     }
 
     #[test]

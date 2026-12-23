@@ -612,17 +612,26 @@ async function handler(req, res) {
         const f = sessions.files.get(sid);
         try { if (f) fsz = fs.statSync(f).size; } catch {}
       }
-      const v = `${s ? s.rows.size : 0}:${s ? s.last_ms : 0}:${s ? s.inflight.length : 0}:${fsz}:${sessions.modelRevision}`;
+      // A later poll can solve a rate even after the request left the daemon's ring.
+      let estimate = 0, incomplete = 0;
+      if (s) for (const row of s.rows.values()) {
+        if (row.cost_usd != null && row.priced !== false) continue;
+        const quote = sessions.quote(row);
+        estimate += quote.cost;
+        if (quote.costIncomplete) incomplete++;
+      }
+      const priceVersion = `${s?.quoteVersion || 0}:${estimate}:${incomplete}`;
+      const v = `${s ? s.rows.size : 0}:${s ? s.last_ms : 0}:${s ? s.inflight.length : 0}:${fsz}:${sessions.modelRevision}:${priceVersion}`;
       if (url.searchParams.get('v') === v) return sendJson({ same: true, v });
       const chat = await sessions.chat(sid, fetchRaw);
       const card = s ? sessions.card(s) : null;
-      const requests = sessions.rowsFor(sid).map(r => ({ ...r, cost: sessions.price(r) }));
+      const requests = sessions.rowsFor(sid).map(r => ({ ...r, ...sessions.quote(r) }));
       const overview = buildOverview(chat.entries, requests, r => r.cost);
       const tail = bounded(url.searchParams.get('tail'), 0, 5000);
       if (tail) { chat.entries = chat.entries.filter(e => e.kind !== 'meta').slice(-tail); chat.subagents = (chat.subagents || []).slice(-5); }
       const meta = sessions.meta.get(sid) || null;
       const kinds = {}; for (const r of requests) kinds[r.msg_kind || 'other'] = (kinds[r.msg_kind || 'other'] || 0) + 1;
-      return sendJson({ v, card, chat, overview, meta: meta && !meta.missing ? { ...meta, prompts: undefined } : null, requestCount: requests.length, requestKinds: kinds });
+      return sendJson({ v, priceVersion, card, chat, overview, meta: meta && !meta.missing ? { ...meta, prompts: undefined } : null, requestCount: requests.length, requestKinds: kinds });
     } catch (e) { return reject(e.status === 400 ? 400 : 500); }
   }
   // One page of a session's llmux requests, newest first. The 요청 tab loads the next older page with
@@ -630,7 +639,7 @@ async function handler(req, res) {
   if (resource === 'requests') {
     const q = Object.fromEntries(['kind', 'limit', 'before', 'after', 'offset'].map(k => [k, url.searchParams.get(k) || '']));
     const page = requestPage(sessions.rowsFor(sid), q);
-    return sendJson({ ...page, dropped: sessions.droppedFor(sid), rows: page.rows.map(r => ({ ...r, cost: sessions.price(r) })) });
+    return sendJson({ ...page, dropped: sessions.droppedFor(sid), rows: page.rows.map(r => ({ ...r, ...sessions.quote(r) })) });
   }
   if (agent) {
     const r = sessions.subagentChat(sid, agent);

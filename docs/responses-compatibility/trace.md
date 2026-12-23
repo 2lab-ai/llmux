@@ -163,9 +163,11 @@ unrecognized → error path (§5), never a synthesized success.
 
 complete(out, response, forced_stop)                    responses.rs:585 (signature widened)
   response.usage                     → self.raw_usage (verbatim, for the trace)
-  usage.input_tokens                 → total_input
-  usage.input_tokens_details.cached_tokens → cached (clamped to total_input)
-  total_input − cached               → StreamUsage.input_tokens
+  usage.input_tokens                 → optional total_input
+  usage.input_tokens_details.cached_tokens → reads (bounded by total_input if known)
+  usage.input_tokens_details.cache_write_tokens → writes (bounded by remaining prompt if known)
+  cache_write_tokens_details.ttl_12h_tokens → extended writes (requires and never exceeds writes)
+  total_input − reads − writes       → StreamUsage.input_tokens (unknown without total_input)
   usage.output_tokens                → StreamUsage.output_tokens
   forced_stop                        → stop_reason      ← takes precedence
     else saw_tool_use == true        → "tool_use"
@@ -608,6 +610,16 @@ full formatting, lint and regression gate with `just check`.
   `reasoning_tokens: 286`, `total_tokens: 422` — the live grok cap-16 receipt. Reason:
   the invented split hid the question the fixture exists to answer (whether
   `output_tokens` is the sum or the visible-only count). No contract change.
+- **MODIFIED** T2 §3/§6 (2026-12-16). `record_usage` uses the native path's
+  `responses_usage` split. Cache counters alone establish a partial measurement, not
+  a complete prompt. `message_start.usage` starts empty; terminal delta and aggregate
+  include only measured counters, including explicit zeros. Local regression:
+  `wire_accounting_sparse_cache_usage_survives_messages_translation`.
+- **MODIFIED** T2 §6 replay (2026-12-18). Pre-coverage writers substituted zero
+  independently for missing input and output. JSONL replay and the SQLite
+  query keep the positive side as a subtotal and flag each unconfirmed zero
+  before combining rows. A measured zero from the current writer survives
+  restart. Regression: `legacy_one_sided_usage_survives_grouping_repair_and_restart`.
 - **MODIFIED** §3b terminal tool-argument rule. *before*: unparseable arguments are
   always dropped with a `warn!`. *after*: dropping applies only to a CAPPED turn; on a
   normal `completed` turn, arguments that are not a JSON object are a protocol error

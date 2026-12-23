@@ -23,7 +23,7 @@ use crate::scheduler::select::{self, SelectParams};
 use crate::scheduler::{AccountSnapshot, CooldownSource, PoolSnapshot};
 use crate::tui::activity::{
     normalize_model, ActivityLog, ClientUsage, Completed, CompletedBody, InFlight, ModelUsage,
-    StatsWindow, Totals, WindowedRow,
+    StatsWindow, Totals, UsageCoverage, WindowedRow,
 };
 use crate::tui::logs::LogConsole;
 use crate::tui::{ActivityEvent, LastSwitch, PollHealth, TokenCounts};
@@ -48,6 +48,7 @@ pub const RPM_WINDOW: Duration = Duration::from_secs(5 * 60);
 pub struct DashboardHub {
     inner: Mutex<HubState>,
     pub account_history: crate::account_history::AccountHistory,
+    pricing_overrides: HashMap<String, crate::pricing::ModelPrice>,
 }
 
 struct HubState {
@@ -106,11 +107,21 @@ impl Default for DashboardHub {
                 last_served: HashMap::new(),
             }),
             account_history: crate::account_history::AccountHistory::default(),
+            pricing_overrides: HashMap::new(),
         }
     }
 }
 
 impl DashboardHub {
+    pub(crate) fn with_pricing_overrides(
+        prices: &HashMap<String, crate::pricing::ModelPrice>,
+    ) -> Self {
+        Self {
+            pricing_overrides: prices.clone(),
+            ..Self::default()
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HubState> {
         self.inner
             .lock()
@@ -165,7 +176,7 @@ impl DashboardHub {
             return; // nothing persisted before this boot
         }
         let mut history = ActivityLog::new(crate::tui::activity::LOG_CAPACITY);
-        let loaded = history.load_persisted_prefix(path, up_to);
+        let loaded = history.load_persisted_prefix(path, up_to, &self.pricing_overrides);
         let now = SystemTime::now();
         let mut state = self.lock();
         match loaded {
@@ -239,14 +250,18 @@ impl DashboardHub {
     /// Fold one proxy/scheduler event: last-switch + poller-health pane
     /// state, then the activity log itself. A finished request's price class
     /// is resolved here first ([`crate::pricing::classify_finished`]).
-    pub fn apply_event(&self, mut event: ActivityEvent, now: SystemTime) {
-        crate::pricing::classify_finished(&mut event, now);
-        self.apply_classified(event, now);
+    pub fn apply_event(&self, event: ActivityEvent, now: SystemTime) {
+        fold_event(self, event, now, false);
     }
 
     /// [`Self::apply_event`] for an event whose price class is already
     /// resolved at `now` (the fold resolves it once, before its trace line).
-    fn apply_classified(&self, event: ActivityEvent, now: SystemTime) {
+    fn apply_classified(
+        &self,
+        event: ActivityEvent,
+        now: SystemTime,
+        quote: crate::pricing::RequestPrice,
+    ) {
         let mut state = self.lock();
         match &event {
             ActivityEvent::AccountSwitched { from, to, reason } => {
@@ -313,13 +328,13 @@ impl DashboardHub {
         // recorded (#278): the trace line, the persisted line, the key-usage
         // rows and the fold below all carry the same classes.
         // Persist finished requests before folding (req-persist A/C). Borrow,
-        // not move: `apply` still consumes the event below. The append target
+        // not move: the activity log consumes the event below. The append target
         // is `None` until the daemon armed persistence in `load_from_state_dir`,
         // so this is a no-op in unit tests. Best-effort — a persistence failure
         // must never break the fold (and a non-finished event is a no-op inside
-        // `persist_request`).
-        if let Some(path) = state.persist_path.clone() {
-            crate::tui::activity::persist_request(Some(&path), &event, now);
+        // `persist_priced_request`).
+        if let Some(path) = state.persist_path.as_deref() {
+            crate::tui::activity::persist_priced_request(path, &event, now, Some(quote));
         }
         // Durable keys metering (keys-history K-3/K-4). `record` is a queue
         // push handled by the store's own writer thread — NO disk IO here, so
@@ -329,7 +344,7 @@ impl DashboardHub {
                 store.record(row);
             }
         }
-        state.log.apply(event, now);
+        state.log.apply_with_price(event, now, Some(quote), quote);
     }
 
     /// Append a raw tracing line to the log console ring.
@@ -461,10 +476,11 @@ pub async fn fold(
 /// logged cost is the cost the request is recorded and aggregated at.
 fn fold_event(hub: &DashboardHub, mut event: ActivityEvent, now: SystemTime, trace_events: bool) {
     crate::pricing::classify_finished(&mut event, now);
+    let quote = event_price(&event, &hub.pricing_overrides);
     if trace_events {
-        trace_event(&event);
+        trace_event(&event, quote);
     }
-    hub.apply_classified(event, now);
+    hub.apply_classified(event, now, quote);
 }
 
 /// Resolve a tenant attribution id to its display name: the key's name for
@@ -481,9 +497,50 @@ fn resolve_client_name(tenant: Option<&String>, keys: &[KeyRowDoc]) -> Option<St
     })
 }
 
+pub(crate) fn event_price(
+    event: &ActivityEvent,
+    prices: &HashMap<String, crate::pricing::ModelPrice>,
+) -> crate::pricing::RequestPrice {
+    match event {
+        ActivityEvent::RequestFinished {
+            group,
+            model,
+            tokens,
+            price_class,
+            sub_usage,
+            ..
+        } => activity_price(
+            group.as_deref(),
+            model.as_deref(),
+            tokens.as_ref(),
+            *price_class,
+            sub_usage,
+            prices,
+        ),
+        _ => Default::default(),
+    }
+}
+
+fn activity_price(
+    group: Option<&str>,
+    model: Option<&str>,
+    tokens: Option<&TokenCounts>,
+    class: crate::pricing::PriceClass,
+    sub_usage: &[crate::tui::SubUsage],
+    prices: &HashMap<String, crate::pricing::ModelPrice>,
+) -> crate::pricing::RequestPrice {
+    match group {
+        Some(g) => crate::pricing::request_price(g, model, class, tokens, sub_usage, prices),
+        None => crate::pricing::RequestPrice {
+            usd: 0.0,
+            priced: class.non_inference && sub_usage.is_empty(),
+        },
+    }
+}
+
 /// Render one activity event as a tracing log line (daemon mode parity with
 /// the old non-TTY event drain).
-fn trace_event(event: &ActivityEvent) {
+fn trace_event(event: &ActivityEvent, quote: crate::pricing::RequestPrice) {
     match event {
         ActivityEvent::RequestStarted {
             id,
@@ -546,24 +603,8 @@ fn trace_event(event: &ActivityEvent) {
             aborted: _,
             tenant,
             sub_usage,
-            price_class,
+            price_class: _,
         } => {
-            // API-equivalent USD cost for this request (Feature D), its
-            // sub-usages included at their own models' rates (#278). The fold
-            // task has no config handle, so the log line uses the built-in
-            // default rate table (empty overrides). 0.0 unless group, model,
-            // and token usage are all known.
-            let cost = match (group, model, tokens) {
-                (Some(g), Some(m), Some(t)) => crate::pricing::request_cost_usd(
-                    g,
-                    m,
-                    *price_class,
-                    t,
-                    sub_usage,
-                    &std::collections::HashMap::new(),
-                ),
-                _ => 0.0,
-            };
             tracing::info!(
                 id, %method, %path, ?endpoint,
                 account = account.as_deref().unwrap_or("-"),
@@ -574,7 +615,8 @@ fn trace_event(event: &ActivityEvent) {
                     .map(TokenCounts::total)
                     .unwrap_or(0)
                     .saturating_add(crate::tui::SubUsage::total(sub_usage)),
-                cost = format!("{cost:.4}"),
+                cost = format!("{:.4}", quote.usd),
+                priced = quote.priced,
                 group = group.as_deref().unwrap_or("-"),
                 model = model.as_deref().unwrap_or("-"),
                 effort = effort.as_deref().unwrap_or("-"),
@@ -1085,6 +1127,15 @@ pub struct DailyPerfDoc {
 /// absent in older docs → no usage rows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageStatDoc {
+    /// No inference to price, even on a model with no published rate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub non_inference_only: bool,
+    /// Whether the daemon could price the measured counters. Unlike `priced`,
+    /// this is independent of missing counters. Absent on older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_known: Option<bool>,
+    #[serde(default, skip_serializing_if = "crate::tui::MissingCounts::is_empty")]
+    pub missing: crate::tui::MissingCounts,
     pub gran: String,
     pub bucket: u64,
     pub label: String,
@@ -1111,10 +1162,8 @@ pub struct UsageStatDoc {
     pub price_classes: Vec<crate::pricing::ClassShare>,
     #[serde(default)]
     pub cost_usd: f64,
-    /// Whether a price was found for this row's `(group, model)` (config
-    /// override, built-in table, or group fallback). `false` means the `0.0`
-    /// in `cost_usd` is "no rate known", NOT "free" — the renderer shows `—`
-    /// instead of a fabricated `$0` (review R1 MUST-FIX 3).
+    /// A rate and complete measurements are both required. Otherwise
+    /// `cost_usd` holds only the known subtotal, which may be zero.
     #[serde(default = "default_true")]
     pub priced: bool,
 }
@@ -1410,6 +1459,11 @@ pub struct GlobalTotalsDoc {
 /// "unavailable" from an explicit zero.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelUsageDoc {
+    /// Included in `requests` but not in the denominator for inference costs.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub non_inference_requests: u64,
+    #[serde(default, skip_serializing_if = "crate::tui::MissingCounts::is_empty")]
+    pub missing: crate::tui::MissingCounts,
     pub group: String,
     pub model: String,
     pub requests: u64,
@@ -1453,10 +1507,14 @@ pub struct ModelUsageDoc {
     /// may recompute from the row's tokens as a fallback).
     #[serde(default)]
     pub cost_usd: f64,
+    /// None on older daemons. True includes explicit zero rates; false can
+    /// still carry a subtotal from the measurements we have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priced: Option<bool>,
     /// The part of `cost_usd` booked from SUB-USAGES (#278: advisor /
     /// compaction / billed fallback attempt that requests of any model ran
     /// on this one) — tokens with no request of this row, so a per-request
-    /// average is `(cost_usd - sub_cost_usd) / requests`. Additive: omitted
+    /// average excludes this amount and non-inference requests. Additive: omitted
     /// when 0, absent (→ 0) in docs from older daemons.
     #[serde(default, skip_serializing_if = "is_zero_usd")]
     pub sub_cost_usd: f64,
@@ -1496,14 +1554,12 @@ pub struct ClientUsageDoc {
     pub tokens_in: u64,
     pub tokens_out: u64,
     /// API-equivalent USD cost attributed to this client (issue #62 S1).
-    /// Wire-ready additive field: the hub's per-client tracking keeps only
-    /// request/token totals today (no per-model attribution to price
-    /// against), so the daemon emits `0.0` until that tracking exists.
     #[serde(default)]
     pub cost_usd: f64,
+    /// `false` means a known subtotal only. Older daemons omit coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priced: Option<bool>,
     /// Epoch ms of this client's most recent request (issue #62 S1).
-    /// Wire-ready additive field: the hub does not track per-client
-    /// last-seen today, so the daemon emits `0` until it does.
     #[serde(default)]
     pub last_seen_ms: u64,
 }
@@ -1524,9 +1580,15 @@ pub struct TenantUsageDoc {
     pub errors: u64,
     pub tokens_in: u64,
     pub tokens_out: u64,
+    /// Union over the selected rows. An unknown rate alone does not mark a count missing.
+    #[serde(default, skip_serializing_if = "crate::tui::MissingCounts::is_empty")]
+    pub missing: crate::tui::MissingCounts,
     /// API-equivalent USD cost, summed over the priced per-model cells.
     #[serde(default)]
     pub cost_usd: f64,
+    /// False if any selected inference lacks measurements or a rate.
+    #[serde(default = "default_true")]
+    pub priced: bool,
     /// First/last finished-request stamps (epoch ms; 0 = no data) — the
     /// "used from … to …" span the keys panel renders.
     #[serde(default)]
@@ -1558,8 +1620,46 @@ pub struct TenantModelDoc {
     /// own cost (#278; see [`UsageStatDoc::price_classes`]). Additive.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub price_classes: Vec<crate::pricing::ClassShare>,
-    /// API-equivalent USD cost for this cell (0.0 when nothing prices it).
+    /// Union over the selected rows. An unknown rate alone does not mark a count missing.
+    #[serde(default, skip_serializing_if = "crate::tui::MissingCounts::is_empty")]
+    pub missing: crate::tui::MissingCounts,
+    /// API-equivalent subtotal for the measured counters at known rates.
     pub cost_usd: f64,
+    #[serde(default = "default_true")]
+    pub priced: bool,
+}
+
+impl TenantModelDoc {
+    /// The same price and coverage rules apply to rolling SQLite queries
+    /// and the in-memory dashboard. A partial cell still contributes USD.
+    pub(crate) fn from_usage(
+        group: String,
+        model: String,
+        requests: u64,
+        tokens: TokenCounts,
+        coverage: UsageCoverage,
+        classes: &crate::pricing::ClassSplit,
+        overrides: &HashMap<String, crate::pricing::ModelPrice>,
+    ) -> Self {
+        let mut price_classes = classes.shares();
+        let cost =
+            crate::pricing::price_shares(&group, &model, &tokens, &mut price_classes, overrides);
+        Self {
+            group,
+            model,
+            requests,
+            tokens_in: tokens.input,
+            tokens_out: tokens.output,
+            cache_read: tokens.cache_read.unwrap_or_default(),
+            cache_creation: tokens.cache_creation.unwrap_or_default(),
+            cache_creation_extended: tokens.cache_creation_extended.unwrap_or_default(),
+            web_search_requests: tokens.web_search_requests.unwrap_or_default(),
+            price_classes,
+            cost_usd: cost.unwrap_or_default(),
+            missing: coverage.missing,
+            priced: coverage.priced(cost),
+        }
+    }
 }
 
 /// One issued client key's metadata for the dashboard (multi-tenant #22).
@@ -1699,12 +1799,14 @@ pub enum CompletedDoc {
         status: u16,
         duration_ms: u64,
         tokens: Option<TokensDoc>,
-        /// API-equivalent USD cost (Feature D) for this single request, from
-        /// its `(group, model)` + `tokens` via [`crate::pricing::cost_usd`].
-        /// `0.0` when group/model/tokens are not all known, or the model is
-        /// unknown/zero-rate. Additive: absent in pre-Feature-D docs → `0.0`.
+        /// API-equivalent USD for this request, including sub-usages. When
+        /// `priced` is false only the known subtotal is available. Older
+        /// documents may have neither field.
         #[serde(default)]
         cost_usd: f64,
+        /// Whether all components have rates. Absent from older documents.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priced: Option<bool>,
         /// Backend group / served model / reasoning effort (additive: absent
         /// in docs written before these fields existed).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1789,6 +1891,8 @@ pub enum CompletedDoc {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct TokensDoc {
+    #[serde(default, skip_serializing_if = "crate::tui::MissingCounts::is_empty")]
+    pub missing: crate::tui::MissingCounts,
     pub input: u64,
     pub output: u64,
     /// Cache-read / cache-write splits, when the upstream reported them.
@@ -1817,6 +1921,7 @@ impl From<&TokenCounts> for TokensDoc {
             cache_creation: t.cache_creation,
             cache_creation_extended: t.cache_creation_extended,
             web_search_requests: t.web_search_requests,
+            missing: t.missing,
         }
     }
 }
@@ -1830,6 +1935,7 @@ impl From<&TokensDoc> for TokenCounts {
             cache_creation: t.cache_creation,
             cache_creation_extended: t.cache_creation_extended,
             web_search_requests: t.web_search_requests,
+            missing: t.missing,
         }
     }
 }
@@ -1844,6 +1950,7 @@ impl ModelUsageDoc {
             cache_creation: self.cache_creation,
             cache_creation_extended: self.cache_creation_extended,
             web_search_requests: self.web_search_requests,
+            missing: self.missing,
         }
     }
 }
@@ -1858,6 +1965,7 @@ impl UsageStatDoc {
             cache_creation: Some(self.cache_creation),
             cache_creation_extended: Some(self.cache_creation_extended),
             web_search_requests: Some(self.web_search_requests),
+            missing: self.missing,
         }
     }
 }
@@ -2035,8 +2143,7 @@ fn model_usage_docs(
             &m.token_counts(),
             &mut price_classes,
             pricing_overrides,
-        )
-        .unwrap_or(0.0);
+        );
         ModelUsageDoc {
             group: m.group.clone(),
             model: m.model.clone(),
@@ -2052,7 +2159,10 @@ fn model_usage_docs(
             price_classes,
             last_used_ms: epoch_ms(m.last_used),
             in_flight: 0,
-            cost_usd,
+            missing: m.coverage.missing,
+            non_inference_requests: m.coverage.non_inference_requests,
+            priced: Some(m.coverage.priced(cost_usd)),
+            cost_usd: cost_usd.unwrap_or_default(),
             accounts: m
                 .accounts
                 .iter()
@@ -2130,6 +2240,9 @@ fn model_usage_docs(
             // No completed request yet → no accumulated tokens to price.
             // The per-request cost lands on the row once the request finishes.
             cost_usd: 0.0,
+            missing: Default::default(),
+            non_inference_requests: 0,
+            priced: Some(true),
             sub_cost_usd: 0.0,
         });
     }
@@ -2360,53 +2473,55 @@ pub(crate) fn dashboard_doc(
                     client_name: _,
                     sub_usage,
                     price_class,
-                } => CompletedDoc::Request {
-                    id: *id,
-                    at_ms: epoch_ms(entry.at),
-                    method: method.clone(),
-                    path: path.clone(),
-                    endpoint: *endpoint,
-                    account: account.clone(),
-                    status: *status,
-                    duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
-                    tokens: tokens.as_ref().map(TokensDoc::from),
-                    // Per-request API-equivalent cost: 0.0 unless group, model,
-                    // and the upstream token usage are ALL known (Feature D).
-                    // Includes the request's sub-usages at their own models'
-                    // rates (#278), so these add up to the model rows.
-                    cost_usd: match (group, model, tokens) {
-                        (Some(g), Some(m), Some(t)) => crate::pricing::request_cost_usd(
-                            g,
-                            m,
+                    price,
+                } => {
+                    // Preserve a replayed request's original quote. Legacy rows
+                    // without one still price from their recorded counters.
+                    let quote = price.unwrap_or_else(|| {
+                        activity_price(
+                            group.as_deref(),
+                            model.as_deref(),
+                            tokens.as_ref(),
                             *price_class,
-                            t,
                             sub_usage,
                             &meta.pricing_overrides,
-                        ),
-                        _ => 0.0,
-                    },
-                    group: group.clone(),
-                    model: model.clone(),
-                    context_model: context_model.clone(),
-                    codex_context_window: *codex_context_window,
-                    codex_session_id: codex_session_id.clone(),
-                    effort: effort.clone(),
-                    fast: *fast,
-                    ttfb_ms: *ttfb_ms,
-                    ttft_ms: *ttft_ms,
-                    gen_ms: *gen_ms,
-                    aborted: *aborted,
-                    user_id: user_id.clone(),
-                    msg_kind: kind.clone(),
-                    excerpt: excerpt.clone(),
-                    tenant: tenant.clone(),
-                    // Per-row client name (activity Name column) — the same
-                    // join as `tenant_usage` below and as the in-flight rows
-                    // above.
-                    client_name: resolve_client_name(tenant.as_ref(), &meta.client_keys),
-                    sub_usage: sub_usage.clone(),
-                    price_class: *price_class,
-                },
+                        )
+                    });
+                    CompletedDoc::Request {
+                        id: *id,
+                        at_ms: epoch_ms(entry.at),
+                        method: method.clone(),
+                        path: path.clone(),
+                        endpoint: *endpoint,
+                        account: account.clone(),
+                        status: *status,
+                        duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+                        tokens: tokens.as_ref().map(TokensDoc::from),
+                        cost_usd: quote.usd,
+                        priced: Some(quote.priced),
+                        group: group.clone(),
+                        model: model.clone(),
+                        context_model: context_model.clone(),
+                        codex_context_window: *codex_context_window,
+                        codex_session_id: codex_session_id.clone(),
+                        effort: effort.clone(),
+                        fast: *fast,
+                        ttfb_ms: *ttfb_ms,
+                        ttft_ms: *ttft_ms,
+                        gen_ms: *gen_ms,
+                        aborted: *aborted,
+                        user_id: user_id.clone(),
+                        msg_kind: kind.clone(),
+                        excerpt: excerpt.clone(),
+                        tenant: tenant.clone(),
+                        // Per-row client name (activity Name column) — the same
+                        // join as `tenant_usage` below and as the in-flight rows
+                        // above.
+                        client_name: resolve_client_name(tenant.as_ref(), &meta.client_keys),
+                        sub_usage: sub_usage.clone(),
+                        price_class: *price_class,
+                    }
+                }
                 CompletedBody::Note { text, error } => CompletedDoc::Note {
                     at_ms: epoch_ms(entry.at),
                     text: text.clone(),
@@ -2420,11 +2535,8 @@ pub(crate) fn dashboard_doc(
     // sum of each completed row's per-model cost (Feature D).
     let (model_usage, total_cost_usd) = model_usage_docs(hub, now, &meta.pricing_overrides);
 
-    // Usage-tab calendar rows (usage-stats): price each row server-side (T6)
-    // — the attach client has no pricing overrides to price with. ONE
-    // `priced_cost` lookup yields both the cost and the `priced` flag, so a
-    // rate-less row can never masquerade as free (review R1 MUST-FIX 3) and
-    // the two fields cannot diverge.
+    // The same lookup supplies the subtotal and evidence for estimating older
+    // history. A row with no inference needs no rate to be a complete zero.
     let usage_stats: Vec<UsageStatDoc> = hub
         .usage_stats
         .iter()
@@ -2438,7 +2550,8 @@ pub(crate) fn dashboard_doc(
                 &meta.pricing_overrides,
             );
             UsageStatDoc {
-                priced: cost.is_some(),
+                rate_known: Some(cost.is_some()),
+                priced: r.non_inference_only || (cost.is_some() && r.missing.is_empty()),
                 cost_usd: cost.unwrap_or(0.0),
                 price_classes,
                 ..r.clone()
@@ -2446,23 +2559,23 @@ pub(crate) fn dashboard_doc(
         })
         .collect();
 
-    // Per-client attribution rows (issue #32): already sorted (requests desc)
-    // by the activity log; a direct projection to the wire type.
-    let client_usage: Vec<ClientUsageDoc> = hub
+    // Client summaries are already priced, including requests outside the ring.
+    let client_usage = hub
         .client_usage
         .iter()
-        .map(|c| ClientUsageDoc {
-            client: c.client.clone(),
-            requests: c.requests,
-            ok: c.ok,
-            errors: c.errors,
-            tokens_in: c.tokens_in,
-            tokens_out: c.tokens_out,
-            // Wire-ready (issue #62 S1): the hub tracks per-client totals
-            // only — no per-model attribution to price, no last-seen stamp.
-            // Emit the serde defaults until that tracking exists.
-            cost_usd: 0.0,
-            last_seen_ms: 0,
+        .map(|c| {
+            let totals = &c.stats.totals;
+            ClientUsageDoc {
+                client: c.client.clone(),
+                requests: totals.requests,
+                ok: totals.ok,
+                errors: totals.errors,
+                tokens_in: totals.tokens_in,
+                tokens_out: totals.tokens_out,
+                cost_usd: c.stats.cost_usd,
+                priced: Some(!c.stats.incomplete),
+                last_seen_ms: c.stats.last_ms,
+            }
         })
         .collect();
 
@@ -2479,28 +2592,15 @@ pub(crate) fn dashboard_doc(
                 .models
                 .iter()
                 .map(|((group, model), cell)| {
-                    let mut price_classes = cell.classes.shares();
-                    let cost_usd = crate::pricing::price_shares(
-                        group,
-                        model,
-                        &cell.token_counts(),
-                        &mut price_classes,
+                    TenantModelDoc::from_usage(
+                        group.clone(),
+                        model.clone(),
+                        cell.requests,
+                        cell.token_counts(),
+                        cell.coverage,
+                        &cell.classes,
                         &meta.pricing_overrides,
                     )
-                    .unwrap_or(0.0);
-                    TenantModelDoc {
-                        group: group.clone(),
-                        model: model.clone(),
-                        requests: cell.requests,
-                        tokens_in: cell.input,
-                        tokens_out: cell.output,
-                        cache_read: cell.cache_read,
-                        cache_creation: cell.cache_creation,
-                        cache_creation_extended: cell.cache_creation_extended,
-                        web_search_requests: cell.web_search_requests,
-                        price_classes,
-                        cost_usd,
-                    }
                 })
                 .collect();
             models.sort_by(|a, b| {
@@ -2517,6 +2617,8 @@ pub(crate) fn dashboard_doc(
                 tokens_in: t.totals.tokens_in,
                 tokens_out: t.totals.tokens_out,
                 cost_usd: models.iter().map(|m| m.cost_usd).sum(),
+                missing: t.missing,
+                priced: !t.unattributed_inference && models.iter().all(|m| m.priced),
                 first_ms: t.first_ms,
                 last_ms: t.last_ms,
                 models,
@@ -2699,9 +2801,8 @@ pub(crate) fn build_doc(state: &AppState, now: SystemTime) -> DashboardDoc {
             model: grok_shape.model,
             effort: grok_shape.effort,
         },
-        // Pricing overrides from the live config's `[pricing]` section
-        // (Feature D); empty → built-in default rate table.
-        pricing_overrides: state.config.pricing.clone(),
+        // Always render with the same loaded rates as live and replayed folds.
+        pricing_overrides: state.hub.pricing_overrides.clone(),
         // Live atomic, not the config snapshot: a `POST /llmux/settings` flip
         // must reflect on the very next frame/poll without restart.
         email_anonymous: state
@@ -2889,7 +2990,10 @@ mod tests {
     /// Hub fed with a realistic event sequence: request lifecycle, a switch,
     /// a usage poll, and a tracing line.
     fn seeded_hub() -> DashboardHub {
-        let hub = DashboardHub::default();
+        seed(DashboardHub::default())
+    }
+
+    fn seed(hub: DashboardHub) -> DashboardHub {
         hub.apply_event(
             ActivityEvent::AccountSwitched {
                 from: None,
@@ -2923,6 +3027,7 @@ mod tests {
                 status: 200,
                 duration: Duration::from_millis(1_400),
                 tokens: Some(TokenCounts {
+                    missing: Default::default(),
                     input: 700,
                     output: 300,
                     cache_read: Some(120),
@@ -3609,6 +3714,7 @@ mod tests {
                     status: 200,
                     duration: Duration::from_millis(900),
                     tokens: Some(TokenCounts {
+                        missing: Default::default(),
                         input: 1_000_000,
                         output: 0,
                         cache_read: None,
@@ -4090,6 +4196,7 @@ mod tests {
         // Round-trip preserves the split; absent counters are omitted on the
         // wire (never serialized as null/0).
         let json = serde_json::to_string(&TokensDoc {
+            missing: Default::default(),
             input: 1,
             output: 2,
             cache_read: Some(3),
@@ -4216,7 +4323,9 @@ mod tests {
         pool.evaluate(None, &params(), now());
         let totals = UsageTotals::default();
         totals.record(&AccountId("a".into()), 1, 700, 300);
-        let hub = seeded_hub();
+        let hub = seed(DashboardHub::with_pricing_overrides(
+            &meta.pricing_overrides,
+        ));
         dashboard_doc(
             &pool.snapshot(),
             &hub.view(now()),
@@ -4275,6 +4384,7 @@ mod tests {
         // gpt-5.5 Fast rates {12.5, 75.0, 1.25} per 1e6 (2.5x Standard):
         // 0.00875 + 0.0225 + 0.00015 = 0.0314.
         let tokens = TokenCounts {
+            missing: Default::default(),
             input: 700,
             output: 300,
             cache_read: Some(120),
@@ -4316,6 +4426,7 @@ mod tests {
     fn per_request_costs_sum_to_the_model_rows_with_an_advisor() {
         let hub = seeded_hub();
         let executor = TokenCounts {
+            missing: Default::default(),
             input: 1_760,
             output: 531,
             cache_read: Some(412),
@@ -4326,6 +4437,7 @@ mod tests {
         let advisor = crate::tui::SubUsage {
             model: Some("claude-fable-5-1".into()),
             tokens: TokenCounts {
+                missing: Default::default(),
                 input: 823,
                 output: 1_612,
                 cache_read: Some(0),
@@ -4553,6 +4665,12 @@ mod tests {
             .iter()
             .find(|t| t.tenant == "k-split")
             .expect("tenant");
+        let client = doc
+            .client_usage
+            .iter()
+            .find(|c| c.client == UNKNOWN_CLIENT)
+            .unwrap();
+        close(client.cost_usd, want, "client including the advisor");
         close(tenant.cost_usd, want, "tenant");
         let cells: f64 = tenant.models.iter().map(|m| m.cost_usd).sum();
         close(cells, want, "tenant cells");
@@ -4877,11 +4995,28 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let subscriber = tracing_subscriber::registry().with(crate::logging::ChannelLayer::new(tx));
         tracing::subscriber::with_default(subscriber, || {
-            fold_event(&hub, event, now(), true);
+            fold_event(&hub, event.clone(), now(), true);
+            let custom = crate::pricing::ModelPrice {
+                input: 7.0,
+                ..crate::pricing::ModelPrice::zero()
+            };
+            let overrides = HashMap::from([("gpt-6.1-sol".to_owned(), custom)]);
+            let custom_hub = DashboardHub::with_pricing_overrides(&overrides);
+            let path = hydrate_tmp("overridden-price");
+            custom_hub.arm_persistence(Some(path.clone()));
+            fold_event(&custom_hub, event, now(), true);
+            let line = std::fs::read_to_string(&path).unwrap();
+            let stored: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(stored["priced"], true);
+            assert_eq!(stored["cost_usd"], 0.7);
+            assert!(serde_json::from_str::<crate::tui::activity::PersistedRequest>(&line).is_ok());
+            let _ = std::fs::remove_file(path);
         });
         let line = rx.try_recv().expect("request finished line");
         assert!(line.text.contains("request finished"), "{}", line.text);
         assert!(line.text.contains(" cost=0.4000"), "{}", line.text);
+        let custom = rx.try_recv().expect("overridden request");
+        assert!(custom.text.contains(" cost=0.7000"), "{}", custom.text);
         let doc = seeded_free_doc(&hub);
         let row = doc
             .model_usage
@@ -4987,6 +5122,95 @@ mod tests {
     }
 
     #[test]
+    fn explicit_zero_override_is_priced_on_model_and_request_rows() {
+        let mut m = meta();
+        m.pricing_overrides
+            .insert("gpt-5.5".into(), crate::pricing::ModelPrice::zero());
+        let value = serde_json::to_value(seeded_doc_with_meta(&m)).unwrap();
+        for row in [&value["model_usage"][0], &value["activity"]["completed"][0]] {
+            assert_eq!(row["cost_usd"], 0.0);
+            assert_eq!(row["priced"], true);
+        }
+    }
+
+    #[test]
+    fn a_named_sub_inference_stays_priced_without_a_parent_model() {
+        let hub = DashboardHub::default();
+        let mut e = finished_for(1, "a");
+        if let ActivityEvent::RequestFinished {
+            model, sub_usage, ..
+        } = &mut e
+        {
+            *model = None;
+            sub_usage.push(crate::tui::SubUsage {
+                model: Some("claude-opus-5-5".into()),
+                tokens: TokenCounts {
+                    input: 1_000_000,
+                    ..Default::default()
+                },
+                price_class: crate::pricing::PriceClass::STANDARD,
+            });
+        }
+        hub.apply_event(e, now());
+        let doc = seeded_free_doc(&hub);
+        assert_eq!(doc.client_usage[0].cost_usd, 4.0);
+        assert_eq!(doc.tenant_usage[0].cost_usd, 4.0);
+        assert_eq!(
+            serde_json::to_value(&doc.client_usage[0]).unwrap()["priced"],
+            false
+        );
+        let tenant = serde_json::to_value(&doc.tenant_usage[0]).unwrap();
+        assert_eq!(tenant["priced"], false);
+        assert_eq!(tenant["models"][0]["priced"], true);
+        assert!(matches!(
+            doc.activity.completed[0],
+            CompletedDoc::Request {
+                cost_usd: 4.0,
+                priced: Some(false),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn client_summary_does_not_store_model_history_or_lose_cost_after_rotation() {
+        let hub = DashboardHub::default();
+        hub.apply_event(finished_for(1, "a"), now());
+        for i in 0..=ACTIVITY_TAIL as u64 {
+            let mut e = finished_for(i + 2, "a");
+            if let ActivityEvent::RequestFinished {
+                model,
+                tokens,
+                status,
+                ..
+            } = &mut e
+            {
+                *model = Some(format!("unused-{i}"));
+                *tokens = None;
+                *status = 502;
+            }
+            hub.apply_event(e, now() + Duration::from_secs(i));
+        }
+        let doc = seeded_free_doc(&hub);
+        let c = &doc.client_usage[0];
+        assert_eq!(
+            (c.requests, c.errors),
+            (ACTIVITY_TAIL as u64 + 2, ACTIVITY_TAIL as u64 + 1)
+        );
+        assert_eq!(c.last_seen_ms, (NOW_SECS + ACTIVITY_TAIL as u64) * 1000);
+        assert!((c.cost_usd - 0.00007).abs() < 1e-12);
+        assert_eq!(doc.tenant_usage[0].models.len(), ACTIVITY_TAIL + 2);
+        assert_eq!(serde_json::to_value(c).unwrap()["priced"], false);
+        assert_eq!(
+            serde_json::to_value(&doc.tenant_usage[0]).unwrap()["priced"],
+            false
+        );
+        // The client summary must not own a map of client × model cells.
+        fn fixed_size<T: Copy>(_: T) {}
+        fixed_size(hub.view(now()).client_usage[0].stats);
+    }
+
+    #[test]
     fn doc_global_cost_reflects_config_pricing_override() {
         // Override gpt-5.5 input to 9.99/1e6, everything else 0 → cost is
         // purely 700 * 9.99 / 1e6 = 0.006993 for the one request.
@@ -5006,6 +5230,8 @@ mod tests {
 
         let doc = seeded_doc_with_meta(&m);
         let expected = 700.0 * 9.99 / 1_000_000.0;
+        assert!((doc.client_usage[0].cost_usd - expected).abs() < 1e-9);
+        assert!((doc.tenant_usage[0].cost_usd - expected).abs() < 1e-9);
         assert!(
             (doc.totals.cost_usd - expected).abs() < 1e-9,
             "override global cost {} != {expected}",
@@ -5160,9 +5386,11 @@ mod tests {
         let client = &value["client_usage"][0];
         assert!(client.get("cost_usd").is_some(), "on the wire");
         assert!(client.get("last_seen_ms").is_some(), "on the wire");
-        // Wire-ready defaults until the hub tracks per-client cost/last-seen.
-        assert!(parsed.client_usage[0].cost_usd.abs() < 1e-12);
-        assert_eq!(parsed.client_usage[0].last_seen_ms, 0);
+        assert!((parsed.client_usage[0].cost_usd - doc.totals.cost_usd).abs() < 1e-12);
+        assert_eq!(
+            parsed.client_usage[0].last_seen_ms,
+            epoch_ms(now() - Duration::from_secs(58))
+        );
     }
 
     #[test]
@@ -5343,6 +5571,7 @@ mod tests {
             status: 200,
             duration: Duration::from_millis(10),
             tokens: Some(TokenCounts {
+                missing: Default::default(),
                 input: 10,
                 output: 5,
                 cache_read: None,
@@ -5370,6 +5599,521 @@ mod tests {
         }
     }
 
+    #[test]
+    fn missing_usage_is_not_a_free_request_on_disk_or_replay() {
+        let path = hydrate_tmp("absent-usage");
+        let hub = DashboardHub::default();
+        hub.arm_persistence(Some(path.clone()));
+        for id in 1..=3 {
+            let mut event = finished_for(id, "a");
+            if let ActivityEvent::RequestFinished {
+                account,
+                group,
+                tokens,
+                status,
+                ..
+            } = &mut event
+            {
+                *tokens = (id == 3).then_some(TokenCounts::default());
+                if id == 1 {
+                    *group = None;
+                    *account = None;
+                    *status = 400;
+                }
+            }
+            hub.apply_event(event, now());
+        }
+        let replay = DashboardHub::default();
+        replay.hydrate_persisted(Some(&path), u64::MAX);
+        let stored = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(path);
+        let records: Vec<serde_json::Value> = stored
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 3);
+        for row in &records {
+            assert_eq!(row["priced"], row["id"] != 2, "{row}");
+        }
+        for h in [&hub, &replay] {
+            let doc = seeded_free_doc(h);
+            let mut rows = doc
+                .activity
+                .completed
+                .iter()
+                .filter_map(|r| match r {
+                    CompletedDoc::Request { id, priced, .. } => Some((*id, *priced)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            rows.sort();
+            assert_eq!(rows, [(1, Some(true)), (2, Some(false)), (3, Some(true))]);
+        }
+    }
+
+    #[test]
+    fn token_counts_in_legacy_history_do_not_hide_missing_inference_usage() {
+        let path = hydrate_tmp("count-history");
+        let mut rows = Vec::new();
+        for (id, method, route, tokens) in [
+            (1, "POST", "/v1/messages/count_tokens", None),
+            (
+                2,
+                "POST",
+                "/v1/messages/count_tokens?beta=true",
+                Some(TokenCounts::default()),
+            ),
+            (3, "GET", "/v1/messages/count_tokens", None),
+            (4, "POST", "/v1/messages?count_tokens", None),
+            (5, "POST", "/v1/messages/count_tokens/other", None),
+        ] {
+            let mut row = finished_for(id, "a");
+            if let ActivityEvent::RequestFinished {
+                method: m,
+                path: p,
+                tokens: t,
+                ..
+            } = &mut row
+            {
+                *m = method.into();
+                *p = route.into();
+                *t = tokens;
+            }
+            rows.push(row);
+        }
+        let reader = DashboardHub::default();
+        for row in &rows[..2] {
+            crate::tui::activity::persist_priced_request(&path, row, now(), None);
+        }
+        reader.hydrate_persisted(Some(&path), u64::MAX);
+        let _ = std::fs::remove_file(path);
+        let doc = seeded_free_doc(&reader);
+        assert_eq!(doc.model_usage[0].priced, Some(true));
+        assert_eq!(doc.model_usage[0].non_inference_requests, 2);
+        assert_eq!(
+            serde_json::to_value(&doc.client_usage[0]).unwrap()["priced"],
+            true
+        );
+        assert_eq!(
+            serde_json::to_value(&doc.tenant_usage[0]).unwrap()["priced"],
+            true
+        );
+        assert!(doc
+            .usage_stats
+            .iter()
+            .all(|s| s.priced && s.missing.is_empty()));
+        for event in rows.into_iter().skip(2) {
+            let hub = DashboardHub::default();
+            hub.apply_event(event, now());
+            assert_eq!(seeded_free_doc(&hub).model_usage[0].priced, Some(false));
+        }
+    }
+
+    #[test]
+    fn local_quotes_need_no_model_rate_and_never_mask_a_real_inference() {
+        let path = hydrate_tmp("local-only");
+        let writer = DashboardHub::default();
+        writer.arm_persistence(Some(path.clone()));
+        let finish = |id, local, counts| {
+            let mut event = finished_for(id, "a");
+            if let ActivityEvent::RequestFinished {
+                group,
+                model,
+                path,
+                tokens,
+                price_class,
+                ..
+            } = &mut event
+            {
+                *group = Some("openrouter".into());
+                *model = Some("vendor/unlisted".into());
+                *tokens = counts;
+                if local {
+                    *path = "/v1/messages/count_tokens".into();
+                    *price_class = crate::pricing::PriceClass::NON_INFERENCE;
+                }
+            }
+            event
+        };
+        writer.apply_event(finish(1, true, None), now());
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["priced"], true);
+        assert_eq!(stored["price_class"]["non_inference"], true);
+        assert!(stored["tokens"].is_null());
+        let check = |hub: &DashboardHub, requests, local, priced: bool, missing: bool| {
+            let doc = seeded_free_doc(hub);
+            let row = &doc.model_usage[0];
+            assert_eq!(
+                (row.requests, row.priced, row.cost_usd),
+                (requests, Some(priced), 0.0)
+            );
+            assert_eq!(row.non_inference_requests, local);
+            assert_eq!(
+                serde_json::to_value(&doc.client_usage[0]).unwrap()["priced"],
+                priced
+            );
+            assert_eq!(
+                serde_json::to_value(&doc.tenant_usage[0]).unwrap()["priced"],
+                priced
+            );
+            assert_eq!(!row.missing.is_empty(), missing);
+            assert_eq!(doc.usage_stats.len(), 3);
+            for bucket in doc.usage_stats {
+                assert_eq!(
+                    (bucket.requests, bucket.priced, bucket.missing),
+                    (requests, priced, row.missing)
+                );
+                assert_eq!(bucket.rate_known, Some(false));
+            }
+        };
+        check(&writer, 1, 1, true, false);
+        let replay = DashboardHub::default();
+        replay.apply_event(finish(2, true, None), now());
+        replay.hydrate_persisted(Some(&path), u64::MAX);
+        let _ = std::fs::remove_file(path);
+        check(&replay, 2, 2, true, false);
+        replay.apply_event(finish(3, false, Some(TokenCounts::default())), now());
+        check(&replay, 3, 2, false, false);
+        replay.apply_event(finish(4, false, None), now());
+        replay.apply_event(finish(5, true, None), now());
+        check(&replay, 5, 3, false, true);
+    }
+
+    #[test]
+    fn one_sided_quotes_keep_their_subtotals_and_gaps_across_hydration() {
+        let path = hydrate_tmp("partial-counters");
+        let writer = DashboardHub::default();
+        writer.arm_persistence(Some(path.clone()));
+        let event = |id, input, output| {
+            let mut e = finished_for(id, "a");
+            if let ActivityEvent::RequestFinished { model, tokens, .. } = &mut e {
+                *model = Some("claude-opus-5-5".into());
+                *tokens = Some(TokenCounts::measured(input, output));
+            }
+            e
+        };
+        writer.apply_event(event(1, Some(1_000_000), None), now());
+        writer.apply_event(event(2, None, Some(50_000)), now());
+        let stored = std::fs::read_to_string(&path).unwrap();
+        let records: Vec<serde_json::Value> = stored
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        for (r, side, usd) in [(&records[0], "output", 4.0), (&records[1], "input", 1.0)] {
+            assert_eq!(r["tokens"]["missing"][side], true);
+            assert_eq!(r["cost_usd"], usd);
+            assert_eq!(r["priced"], false);
+        }
+        let reader = DashboardHub::default();
+        reader.apply_event(event(3, Some(0), Some(0)), now());
+        reader.hydrate_persisted(Some(&path), u64::MAX);
+        // The previous converter defaulted each absent counter to zero without
+        // writing coverage or quotes. Replaying those bytes must agree with live.
+        let legacy = DashboardHub::default();
+        let mut lines = String::new();
+        for mut r in records {
+            let obj = r.as_object_mut().unwrap();
+            obj.remove("priced");
+            obj.remove("cost_usd");
+            obj.remove("explicit_zeros");
+            r["tokens"].as_object_mut().unwrap().remove("missing");
+            lines.push_str(&format!("{r}\n"));
+        }
+        std::fs::write(&path, lines).unwrap();
+        legacy.hydrate_persisted(Some(&path), u64::MAX);
+        legacy.apply_event(event(3, Some(0), Some(0)), now());
+        writer.apply_event(event(3, Some(0), Some(0)), now());
+        let _ = std::fs::remove_file(path);
+        for h in [&writer, &reader, &legacy] {
+            let doc = seeded_free_doc(h);
+            let mut rows: Vec<_> = doc
+                .activity
+                .completed
+                .iter()
+                .filter_map(|r| match r {
+                    CompletedDoc::Request {
+                        id,
+                        tokens: Some(t),
+                        cost_usd,
+                        priced,
+                        ..
+                    } => Some((*id, t.missing.input, t.missing.output, *cost_usd, *priced)),
+                    _ => None,
+                })
+                .collect();
+            rows.sort_by_key(|r| r.0);
+            assert_eq!(
+                rows,
+                [
+                    (1, false, true, 4.0, Some(false)),
+                    (2, true, false, 1.0, Some(false)),
+                    (3, false, false, 0.0, Some(true))
+                ]
+            );
+            let model = &doc.model_usage[0];
+            assert_eq!(
+                (model.requests, model.priced, model.cost_usd),
+                (3, Some(false), 5.0)
+            );
+            assert_eq!(doc.client_usage[0].cost_usd, 5.0);
+            for row in [
+                serde_json::to_value(&doc.client_usage[0]).unwrap(),
+                serde_json::to_value(&doc.tenant_usage[0]).unwrap(),
+                serde_json::to_value(&doc.tenant_usage[0].models[0]).unwrap(),
+            ] {
+                assert_eq!(row["cost_usd"], 5.0);
+                assert_eq!(row["priced"], false);
+            }
+            for row in [
+                serde_json::to_value(&doc.tenant_usage[0]).unwrap(),
+                serde_json::to_value(&doc.tenant_usage[0].models[0]).unwrap(),
+            ] {
+                assert_eq!(
+                    row["missing"],
+                    serde_json::json!({"input":true,"output":true})
+                );
+            }
+            assert!(model.missing.input && model.missing.output);
+            assert_eq!(doc.usage_stats.len(), 3);
+            for bucket in &doc.usage_stats {
+                assert_eq!(
+                    (bucket.requests, bucket.priced, bucket.cost_usd),
+                    (3, false, 5.0)
+                );
+                assert_eq!(bucket.missing, model.missing);
+                assert_eq!(bucket.rate_known, Some(true));
+            }
+        }
+    }
+
+    #[test]
+    fn request_finish_timestamp_is_identical_in_history_live_and_replay() {
+        let path = hydrate_tmp("finish-ms");
+        let hub = DashboardHub::default();
+        hub.arm_persistence(Some(path.clone()));
+        let at = now() - Duration::from_nanos(123_456);
+        hub.apply_event(finished_for(7, "a"), at);
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let replay = DashboardHub::default();
+        replay.hydrate_persisted(Some(&path), u64::MAX);
+        let _ = std::fs::remove_file(path);
+        assert_eq!(stored["ts_ms"], NOW_SECS * 1000 - 1);
+        for h in [&hub, &replay] {
+            let doc = seeded_free_doc(h);
+            let row = doc
+                .activity
+                .completed
+                .iter()
+                .find_map(|r| match r {
+                    CompletedDoc::Request { id: 7, at_ms, .. } => Some(*at_ms),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(row, stored["ts_ms"]);
+        }
+    }
+
+    #[test]
+    fn replay_preserves_request_quotes_when_overrides_change_or_disappear() {
+        use crate::pricing::ModelPrice;
+        let path = hydrate_tmp("request-quotes");
+        let custom = "vendor/override-only";
+        let rate = ModelPrice {
+            input: 4.0,
+            ..ModelPrice::zero()
+        };
+        let writer = DashboardHub::with_pricing_overrides(&HashMap::from([(custom.into(), rate)]));
+        writer.arm_persistence(Some(path.clone()));
+        let mut event = finished_for(1, "a");
+        if let ActivityEvent::RequestFinished {
+            group,
+            model,
+            tokens,
+            ..
+        } = &mut event
+        {
+            *group = Some("openrouter".into());
+            *model = Some(custom.into());
+            *tokens = Some(TokenCounts {
+                input: 1_000_000,
+                ..Default::default()
+            });
+        }
+        writer.apply_event(event, now());
+        let original = std::fs::read(&path).unwrap();
+        for free_override in [false, true] {
+            let mut m = meta();
+            if free_override {
+                m.pricing_overrides
+                    .insert(custom.into(), ModelPrice::zero());
+            }
+            let reader = DashboardHub::with_pricing_overrides(&m.pricing_overrides);
+            let cut = reader.arm_persistence(Some(path.clone()));
+            reader.hydrate_persisted(Some(&path), cut);
+            let doc = dashboard_doc(
+                &AccountPool::new(&[]).snapshot(),
+                &reader.view(now()),
+                &UsageTotals::default(),
+                &params(),
+                now(),
+                &m,
+            );
+            let row = &doc.activity.completed[1]; // hydration note first
+            assert!(
+                matches!(row, CompletedDoc::Request { cost_usd, priced: Some(true), .. } if *cost_usd == 4.0),
+                "{row:?}"
+            );
+            // Model reports still price the saved token counts at current rates.
+            assert_eq!(doc.client_usage[0].cost_usd, 0.0);
+            assert_eq!(doc.tenant_usage[0].cost_usd, 0.0);
+            assert_eq!(doc.model_usage[0].priced, Some(free_override));
+            assert_eq!(
+                serde_json::to_value(&doc.client_usage[0]).unwrap()["priced"],
+                free_override
+            );
+            assert_eq!(
+                serde_json::to_value(&doc.tenant_usage[0]).unwrap()["priced"],
+                free_override
+            );
+            assert_eq!(doc.model_usage[0].cost_usd, 0.0);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn replay_preserves_request_quotes_for_free_and_partial_but_prices_legacy_rows() {
+        use crate::pricing::RequestPrice;
+        use crate::tui::activity::persist_priced_request;
+        let path = hydrate_tmp("legacy-quotes");
+        let free = RequestPrice {
+            usd: 0.0,
+            priced: true,
+        };
+        let partial = RequestPrice {
+            usd: 2.0,
+            priced: false,
+        };
+        persist_priced_request(&path, &finished_for(1, "a"), now(), Some(free));
+        persist_priced_request(&path, &finished_for(2, "a"), now(), Some(partial));
+        persist_priced_request(&path, &finished_for(3, "a"), now(), None);
+        let reader = DashboardHub::default();
+        reader.hydrate_persisted(Some(&path), u64::MAX);
+        let doc = seeded_free_doc(&reader);
+        let _ = std::fs::remove_file(path);
+        let rows: Vec<_> = doc
+            .activity
+            .completed
+            .iter()
+            .filter_map(|row| match row {
+                CompletedDoc::Request {
+                    id,
+                    cost_usd,
+                    priced,
+                    ..
+                } => Some((*id, *cost_usd, *priced)),
+                _ => None,
+            })
+            .collect();
+        // Legacy Sonnet: ten fresh and five output tokens at $2/$10 per million.
+        assert_eq!((rows[0].0, rows[0].2), (3, Some(true)));
+        assert!((rows[0].1 - 0.00007).abs() < 1e-12);
+        assert_eq!(rows[1..], [(2, 2.0, Some(false)), (1, 0.0, Some(true))]);
+    }
+
+    #[test]
+    fn client_and_tenant_costs_merge_old_counters_behind_live_once() {
+        use crate::pricing::ModelPrice;
+        let path = hydrate_tmp("client-tenant-merge");
+        let event = |id| {
+            let mut e = finished_for(id, "account");
+            if let ActivityEvent::RequestFinished {
+                tenant,
+                user_id,
+                tokens,
+                model,
+                ..
+            } = &mut e
+            {
+                *tenant = Some("k-shared".into());
+                *user_id = Some("editor".into());
+                *model = Some("claude-opus-5-5".into());
+                *tokens = Some(TokenCounts {
+                    input: 1_000_000,
+                    ..Default::default()
+                });
+            }
+            e
+        };
+        let old = DashboardHub::default();
+        old.arm_persistence(Some(path.clone()));
+        let first = now() - Duration::from_secs(100);
+        old.apply_event(event(1), first);
+        let mut m = meta();
+        m.pricing_overrides.insert(
+            "claude-opus-5-5".into(),
+            ModelPrice {
+                input: 7.0,
+                ..ModelPrice::zero()
+            },
+        );
+        let hub = DashboardHub::with_pricing_overrides(&m.pricing_overrides);
+        let cut = hub.arm_persistence(Some(path.clone()));
+        hub.apply_event(event(2), now());
+        let before = hub.view(now());
+        hub.hydrate_persisted(Some(&path), cut);
+        let _ = std::fs::remove_file(path);
+        let doc = dashboard_doc(
+            &AccountPool::new(&[]).snapshot(),
+            &hub.view(now()),
+            &UsageTotals::default(),
+            &params(),
+            now(),
+            &m,
+        );
+        assert_eq!(before.client_usage[0].stats.totals.requests, 1);
+        assert_eq!(doc.client_usage.len(), 1);
+        let c = &doc.client_usage[0];
+        assert_eq!(
+            (
+                c.client.as_str(),
+                c.requests,
+                c.tokens_in,
+                c.cost_usd,
+                c.last_seen_ms
+            ),
+            ("editor", 2, 2_000_000, 14.0, epoch_ms(now()))
+        );
+        assert_eq!(doc.tenant_usage.len(), 1);
+        let t = &doc.tenant_usage[0];
+        assert_eq!(
+            (t.tenant.as_str(), t.requests, t.cost_usd),
+            ("k-shared", 2, 14.0)
+        );
+        assert_eq!((t.first_ms, t.last_ms), (epoch_ms(first), epoch_ms(now())));
+        assert_eq!(t.models.len(), 1);
+        assert_eq!(
+            (
+                t.models[0].requests,
+                t.models[0].tokens_in,
+                t.models[0].cost_usd
+            ),
+            (2, 2_000_000, 14.0)
+        );
+        assert!(doc.activity.completed.iter().any(|row| matches!(
+            row,
+            CompletedDoc::Request {
+                id: 1,
+                cost_usd: 4.0,
+                priced: Some(true),
+                ..
+            }
+        )));
+    }
+
     /// The full lazy-hydration sequence a real serve runs: arm (cut captured),
     /// live traffic folds AND appends past the cut, then background hydration
     /// merges history behind it — every request counted exactly once, live
@@ -5379,10 +6123,11 @@ mod tests {
         let path = hydrate_tmp("merge");
         // Two pre-boot historical records on disk.
         for (id, ts) in [(1, 100), (2, 200)] {
-            crate::tui::activity::persist_request(
-                Some(&path),
+            crate::tui::activity::persist_priced_request(
+                &path,
                 &finished_for(id, "hist"),
                 SystemTime::UNIX_EPOCH + Duration::from_secs(ts),
+                None,
             );
         }
 
@@ -5457,10 +6202,11 @@ mod tests {
             event
         };
         let path = hydrate_tmp("last-served");
-        crate::tui::activity::persist_request(
-            Some(&path),
+        crate::tui::activity::persist_priced_request(
+            &path,
             &finished(1, "k-old", Some("hist"), 200),
             SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+            None,
         );
         let hub = DashboardHub::default();
         let cut = hub.arm_persistence(Some(path.clone()));

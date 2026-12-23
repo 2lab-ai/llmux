@@ -341,10 +341,11 @@ struct SharedClientStatistics: Decodable, Equatable {
     let client: String
     let requests, ok, errors, tokensIn, tokensOut: UInt64
     let costUsd: Double
+    let priced: Bool?
     let lastSeenMs: UInt64
 
     enum CodingKeys: String, CodingKey {
-        case client, requests, ok, errors
+        case client, requests, ok, errors, priced
         case tokensIn = "tokens_in"
         case tokensOut = "tokens_out"
         case costUsd = "cost_usd"

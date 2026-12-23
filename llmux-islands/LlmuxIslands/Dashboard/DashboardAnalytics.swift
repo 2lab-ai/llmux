@@ -59,12 +59,18 @@ enum DashFormat {
         return "$" + count(UInt64(value.rounded()))
     }
 
-    /// Client-usage cost: S1 emits wire-ready ZEROS until per-client
-    /// attribution lands (#32) — 0 means "not attributed", not "free". Issue
-    /// #68: absent data is an OMITTED element (nil), never a `—` column.
-    static func clientCost(_ value: Double?) -> String? {
-        guard let value, value > 0 else { return nil }
-        return cost(value)
+    /// Only legacy clients omit a zero. An explicit incomplete price shows
+    /// either the known subtotal or a dash, never a free-looking zero.
+    static func clientCost(_ value: Double?, priced: Bool? = nil) -> String? {
+        guard let value, value >= 0, value < Double(UInt64.max) else {
+            return priced == nil ? nil : unavailable
+        }
+        if value == 0 {
+            guard let priced else { return nil }
+            return priced ? cost(0) : unavailable
+        }
+        let amount = value < 0.01 ? "<$0.01" : cost(value)
+        return priced == false ? amount + "+?" : amount
     }
 
     /// Client-usage last-seen: 0/absent → omitted (nil), never a 1970 date.

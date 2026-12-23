@@ -421,6 +421,10 @@
         "tokens_in": { "type": "integer", "minimum": 0 },
         "tokens_out": { "type": "integer", "minimum": 0 },
         "cost_usd": { "type": "number", "minimum": 0 },
+        "priced": {
+          "type": "boolean",
+          "description": "True for a complete cost, including zero. False for a known subtotal only. Absent on legacy rows."
+        },
         "last_seen_ms": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": true

@@ -44,7 +44,7 @@ Basic.Page {
     readonly property bool offline: uiState.lifecycle === "offline" || uiState.lifecycle === "fatal"
     // Core publishes a schema-valid all-zero overview before a first receipt.
     readonly property bool hasDashboard: online || (isNumber(connection.last_success_ms) && connection.last_success_ms > 0)
-    readonly property bool clientCosts: clients.some(row => row.cost_usd > 0)
+    readonly property bool clientCosts: clients.some(row => clientCost(row.cost_usd, row.priced) !== "")
     readonly property bool clientDates: clients.some(row => row.last_seen_ms > 0)
     readonly property string unavailableText: qsTr("Unavailable")
     readonly property bool compact: width < 400
@@ -164,6 +164,15 @@ Basic.Page {
             return unavailableText
         const n = Number(value)
         return "$" + (n >= 1000 ? optionalNumber(Math.round(n)) : n.toFixed(n < 10 ? 2 : 0))
+    }
+
+    // Legacy zero placeholders stay blank. An explicit false means the
+    // amount is only a subtotal, not that the client was free.
+    function clientCost(value, priced) {
+        if (!Number.isFinite(value) || value < 0 || (value === 0 && priced !== true))
+            return hasValue(priced) ? "—" : ""
+        const amount = value > 0 && value < 0.01 ? "<$0.01" : currency(value)
+        return priced === false ? amount + "+?" : amount
     }
 
     function tokenTotal(row) {
@@ -1236,6 +1245,7 @@ Basic.Page {
                             required property int index
                             readonly property var row: modelData
                             readonly property string key: String(row.client ?? "")
+                            readonly property string costText: statisticsPage.clientCost(clientCard.row.cost_usd, clientCard.row.priced)
                             label: statisticsPage.clientLabel(row.client)
                             triggerName: "statistics-client-" + index
                             expanded: key.length > 0 && statisticsPage.expandedClient === key
@@ -1264,9 +1274,10 @@ Basic.Page {
                                     color: clientCard.row.errors > 0 ? IslandTheme.red : IslandTheme.tertiaryText
                                 }
                                 Metric {
-                                    Layout.preferredWidth: 44
+                                    objectName: "statistics-client-cost-" + clientCard.index
+                                    Layout.preferredWidth: 54
                                     visible: !statisticsPage.compact && statisticsPage.clientCosts
-                                    text: clientCard.row.cost_usd > 0 ? statisticsPage.currency(clientCard.row.cost_usd) : ""
+                                    text: clientCard.costText
                                 }
                                 Metric {
                                     Layout.preferredWidth: 30
@@ -1286,8 +1297,9 @@ Basic.Page {
                                         .arg(statisticsPage.optionalNumber(clientCard.row.tokens_out))
                                 }
                                 DetailText {
-                                    text: [clientCard.row.cost_usd > 0 ? statisticsPage.currency(clientCard.row.cost_usd) : "",
-                                        statisticsPage.optionalTime(clientCard.row.last_seen_ms)].filter(Boolean).join("   ")
+                                    objectName: "statistics-client-cost-detail-" + clientCard.index
+                                    text: [clientCard.costText, statisticsPage.optionalTime(clientCard.row.last_seen_ms)]
+                                        .filter(Boolean).join("   ")
                                 }
                             }
                         }

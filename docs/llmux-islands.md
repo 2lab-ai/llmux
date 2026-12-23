@@ -54,6 +54,8 @@ On Linux preview, open **☰** and select **Usage** or **Statistics**. **×** re
 
 **Statistics** opens on **Overview**. Expand activity or verification rows for details. **Models**, **Clients** and **Health** group the data by model, client and account. Select the count beside Statistics to see additional metrics. **Advanced** in the menu contains desktop diagnostics, notification testing and operation results. Opening details changes only the view. Connection failures stay visible when collapsed.
 
+In **Statistics → Clients**, costs are API-equivalent estimates, not subscription charges. `$0.00` means the daemon confirmed zero cost. `—` means the price is unknown, and `$1.25+?` means the daemon could price only part of the usage. Positive amounts below one cent show as `<$0.01`. With older daemons that omit the `priced` flag, Islands shows positive costs as before and leaves zero or missing costs blank.
+
 See the [Linux guide](../llmux-islands-linux/README.md#desktop-behavior) for tray behavior and reduced motion.
 
 ## Requirements

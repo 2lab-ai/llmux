@@ -170,11 +170,12 @@ export function boardCard(c, admin = false) {
     id: c.sid, title: c.title, status: bucketOf(c), statusText: statusName(c), since: (c.status === 'running' ? c.first_ms : c.last_ms) || undefined,
     badge: owner ? { text: owner.short || owner.name, hue: owner.hue ?? 7, title: owner.name } : undefined,
     lead: glyph ? { glyph, title: c.kind } : undefined,
-    attention: needsLook(c),
+    attention: !!admin && needsLook(c),
     // The board tints only the glyph of a warning, so every one carries a glyph.
     // The context ring already shows its number and tone.
     metrics: [
-      ...flagsOf(c).filter(f => !context || f.id !== 'context')
+      ...(admin && c.costIncomplete ? [{ text: c.costEst > 0 ? '일부 비용 미포함' : '비용 — · 일부 비용 미포함', tone: 'warn', glyph: 'issue' }] : []),
+      ...(admin ? flagsOf(c) : []).filter(f => !context || f.id !== 'context')
         .map(f => ({ text: f.text, tone: f.tone === 'danger' ? 'danger' : 'warn', glyph: flagGlyphs[f.id] || 'issue' })),
       { text: sourceOf(c) }, { text: `요청 ${c.requests}건` },
     ],
@@ -186,7 +187,7 @@ export function boardCard(c, admin = false) {
     details: [c.first_ms && `시작  ${new Date(c.first_ms).toLocaleString('ko-KR')}`,
       c.last_ms && `최근 활동  ${new Date(c.last_ms).toLocaleString('ko-KR')}`,
       c.errors && `오류 ${c.errors}건`].filter(Boolean),
-    rows: ['usage'], costUsd: c.costEst,
+    rows: ['usage'], ...(admin && { costUsd: c.costIncomplete && !c.costEst ? undefined : c.costEst }),
   };
 }
 

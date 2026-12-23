@@ -217,7 +217,9 @@ test('no managed card, chat or subagent lookup ever consults a local transcript'
 
 test('a refusal or malformed usage does not replace the last measured turn', () => {
   const measured = row(1, 'grok', 300000, { endpoint: 'google' });
-  for (const extra of [{ price_class: { unbilled: true } }, { status: 302 }, { tokens: { input: 1, output: -1 } },
+  for (const extra of [{ price_class: { unbilled: true } }, { status: 302 }, { status: '200' }, { status: 200.5 },
+    { tokens: { input: 0, output: 1, missing: { input: true } } }, { tokens: { input: 1, output: 0, missing: { output: true } } },
+    { tokens: { input: 1, output: -1 } },
     { tokens: { input: 1, cache_creation: '2' } }, { tokens: { input: 0, output: 0 } }]) {
     const c = card(measured, row(2, 'astra', 500000, { endpoint: 'open_ai', ...extra }));
     assert.equal(c.context.pct, 0.6);

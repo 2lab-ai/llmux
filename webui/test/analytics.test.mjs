@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import { SessionIndex } from '../lib/sessions.mjs';
 
 // The browser modules are shipped without a Node package.json.
-const source = readFileSync(new URL('../public/analytics-data.js', import.meta.url));
-const { usagePaths, keyOverview, hourlyBars, dailyUsage, ledger, performanceRows, dailyRates, cleanLogs, heatmap, todayOf, calendarOf } =
-  await import('data:text/javascript;base64,' + source.toString('base64'));
+const source = name => readFileSync(new URL(`../public/${name}.js`, import.meta.url), 'utf8');
+const data = await import('data:text/javascript;base64,' + Buffer.from(source('analytics-data')).toString('base64'));
+const { usagePaths, keyOverview, hourlyBars, dailyUsage, ledger, performanceRows, dailyRates, cleanLogs, heatmap, todayOf, calendarOf } = data;
 
 test('rolling windows and exact model names reach both readers, refresh only warms the first', () => {
   for (const window of ['all', '1h', '24h', '7d', '14d', '30d', '90d']) {
@@ -83,6 +85,100 @@ test('ledger preserves daemon-local labels, separates granularities and excludes
   assert.equal(result.buckets[1].rows.length, 3);
 });
 
+test('partial ledger rows keep only supported subtotals; chart hours surface missing coverage', () => {
+  const row = { ...traffic, gran: 'hour', bucket: 1, label: '10:00' };
+  const partial = { ...row, priced: false, rate_known: true, cost_usd: 0.75, missing: { input: true } };
+  const complete = { ...row, priced: true, cost_usd: 2 };
+  const unknown = { ...row, priced: false, rate_known: false, cost_usd: 0 };
+  const result = ledger([partial, complete, unknown], 'hour');
+  assert.equal(result.cost, 2.75);
+  assert.equal(result.unpriced, 2);
+  assert.equal(result.buckets[0].cost, result.cost);
+  assert.equal(result.buckets[0].unpriced, result.unpriced);
+  assert.equal(ledger([unknown], 'hour').cost, null);
+  assert.equal(ledger([{ ...partial, cost_usd: 0 }], 'hour').cost, 0);
+  const { bars } = hourlyBars([{ tenant: 'k', hourly: [
+    { at: 0, req: 1, cost: 0.75, costIncomplete: true }, { at: 3600000, req: 1, cost: 2 },
+  ] }]);
+  assert.equal(bars[0].value, 0.75);
+  assert.match(bars[0].title, /일부 비용 미포함/);
+  assert.doesNotMatch(bars[1].title, /일부 비용 미포함/);
+});
+
+// Exercise the browser controllers and the data they hand to the UI kit, not
+// a duplicate formatter or a retired Keys renderer.
+function renderers() {
+  const element = () => {
+    const children = new Map();
+    return {
+      isConnected: true, show() { this.open = true; }, setAttribute() {}, addEventListener() {},
+      querySelectorAll: () => [], replaceWith(node) { this.replacement = node; },
+      querySelector(key) {
+        if (!children.has(key)) children.set(key, element());
+        return children.get(key);
+      },
+    };
+  };
+  const ctx = { window: {}, document: { createElement: element }, icon: () => '', ...data };
+  runInNewContext(source('core'), ctx);
+  const load = (name, exports) => runInNewContext(source(name).replace(/^import .*;$/gm, '').replace(/^export /gm, '') +
+    `\n({${exports}})`, { ...ctx });
+  Object.assign(ctx, load('analytics-format', 'X,E,counts,tokenCount,money,stamp,modelLabel,empty,rate,option,dayLabel'));
+  return { element, ...load('analytics-users', 'paintKeys,openUser'), ...load('analytics-dashboard', 'dashboard') };
+}
+
+const costMetric = node => node.querySelector('ui-stat-strip').data.metrics.find(m => m.key === 'cost');
+
+test('filtered key and user model tables keep positive partials distinct from free and unknown', async () => {
+  const { element, paintKeys, openUser } = renderers();
+  const rows = [['part', 0.75, false], ['free', 0, true], ['unknown', 0, false]].map(([model, cost_usd, priced]) =>
+    ({ ...traffic, errors: 0, model, cost_usd, priced }));
+  const keys = { window: '24h', models: [], tenants: rows.map(r => ({ ...r, tenant: r.model, models: [r] })) };
+  const users = new SessionIndex().usersView(keys, []);
+  for (const { usage } of users) {
+    assert.equal(usage.priced, usage.models[0].priced);
+    assert.equal(typeof usage.priced, 'boolean');
+  }
+  const root = element();
+  const people = paintKeys(root, keys, users);
+  assert.equal(costMetric(root).value, 0.75);
+  assert.match(costMetric(root).label, /일부/);
+  const shares = root.querySelector('ui-compact-breakdown').data;
+  assert.match(shares.title, /일부/);
+  assert.equal(shares.parts.find(p => p.key === 'part').value, 0.75);
+  for (const [model, expected, text] of [['part', 0.75, '$0.750+?'], ['free', 0, '$0.000'], ['unknown', null, '—']]) {
+    const person = people.find(p => p.tenant === model);
+    const table = element();
+    paintKeys(table, { ...keys, tenants: [person.usage] }, []);
+    assert.ok(table.innerHTML.includes(`<span class="an-cost">${text}</span>`));
+    const drawer = element();
+    await openUser(drawer, person, keys, { get: async () => ({ sessions: [], total: 0 }) });
+    assert.ok(drawer.innerHTML.includes(`<span>${text}<small>`));
+    for (const view of [table, drawer]) {
+      assert.equal(costMetric(view).value, expected);
+      assert.equal(costMetric(view).label.includes('일부'), !person.usage.priced);
+    }
+  }
+});
+
+test('model totals accept partial dollars, but only known-rate partials enter the ledger', () => {
+  const { element, dashboard } = renderers();
+  const partial = { ...traffic, gran: 'day', bucket: 1, label: '12-31', priced: false, cost_usd: 0.75,
+    tokens_out: 0, missing: { output: true } };
+  const stats = element();
+  dashboard(stats, 'stats', { model_usage: [partial] }, { statsSpan: 7 });
+  assert.match(stats.querySelector('#an-models').innerHTML, /\$0\.750\+\?/);
+  for (const [rate_known, cost_usd, expected] of [[true, 0.75, 0.75], [true, 0, null], [false, 0.75, null], [undefined, 0.75, null]]) {
+    const root = element();
+    dashboard(root, 'ledger', { usage_stats: [{ ...partial, rate_known, cost_usd }] }, { gran: 'day' });
+    const section = root.querySelector('#an-ledger');
+    assert.match(costMetric(section).label, /일부/);
+    assert.equal(costMetric(section).value, expected);
+    assert.equal(section.innerHTML.split(`<span>${expected ? '$0.750+?' : '—'}</span>`).length - 1, 2);
+    assert.match(section.innerHTML, /입력 3 · 출력 —/);
+  }
+});
+
 const perf = { group: 'alpha', model: 'm', fast: false, day: 8, requests: 4, errors: 1, tps_n: 3, output_tokens: 60,
   e2e_ms: 3000, measured_n: 1, measured_output: 30, post_ttft_ms: 40, ttfb_n: 2, ttfb_ms_sum: 80 };
 test('performance uses raw sums, separate unknown/normal/fast series and a 50 ms floor for measured output', () => {
@@ -148,4 +244,26 @@ test('builtin usage buckets are preserved, but do not count as client keys', () 
 test('blank or malformed store responses must not be reported as measured zero usage', () => {
   assert.throws(() => keyOverview({ tenants: [{ tenant: 'k-a', requests: 2 }] }, []));
   assert.throws(() => keyOverview({ tenants: [], rows: 7 }, []));
+});
+
+test('the filtered key drawer and totals distinguish absent, partial and complete counters', async () => {
+  const { element, paintKeys, openUser } = renderers();
+  for (const [output, missing, label] of [[0, true, '—'], [10, true, '10+?'], [0, false, '0']]) {
+    const cell = { ...traffic, tokens_in: 1000, tokens_out: output, missing: missing ? { output: true } : undefined,
+      cost_usd: 0.004, priced: false, errors: 0, ok: 1 };
+    const keys = { window: '24h', models: [], tenants: [{ ...cell, tenant: 'a', models: [cell] }] };
+    const users = new SessionIndex().usersView(keys, []);
+    assert.deepEqual(users[0].usage.missing, cell.missing);
+    assert.deepEqual(users[0].usage.models[0].missing, cell.missing);
+    const table = element();
+    const [person] = paintKeys(table, keys, users);
+    const drawer = element();
+    await openUser(drawer, person, keys, { get: async () => ({ sessions: [], total: 0 }) });
+    assert.equal(drawer.innerHTML.split('출력 ' + label).length - 1, 2);
+    for (const view of [drawer, table]) {
+      const metric = view.querySelector('ui-stat-strip').data.metrics.find(m => m.key === 'tokens');
+      assert.equal(metric.value, 1000 + output);
+      assert.equal(metric.label.includes('일부'), missing);
+    }
+  }
 });

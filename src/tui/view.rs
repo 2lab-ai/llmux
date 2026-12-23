@@ -421,10 +421,8 @@ impl DashboardView {
                     excerpt,
                     tenant,
                     client_name,
-                    // Per-request cost is carried in the doc for downstream
-                    // consumers (server.log, JSON); the in-process view-model
-                    // does not surface it — ui.rs reads the doc field directly.
-                    cost_usd: _,
+                    cost_usd,
+                    priced,
                     sub_usage,
                     price_class,
                 } => Completed {
@@ -463,6 +461,12 @@ impl DashboardView {
                         client_name: client_name.clone(),
                         sub_usage: sub_usage.clone(),
                         price_class: *price_class,
+                        price: priced
+                            .or_else(|| (*cost_usd > 0.0).then_some(true))
+                            .map(|known| crate::pricing::RequestPrice {
+                                usd: *cost_usd,
+                                priced: known,
+                            }),
                     },
                 },
                 CompletedDoc::Note { at_ms, text, error } => Completed {
@@ -1305,6 +1309,7 @@ mod tests {
                 assert_eq!(
                     *tokens,
                     Some(TokenCounts {
+                        missing: Default::default(),
                         input: 70,
                         output: 30,
                         cache_read: Some(12),

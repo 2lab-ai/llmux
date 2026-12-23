@@ -24,8 +24,9 @@ use crate::tui::{SubUsage, TokenCounts};
 /// field (rendered "—"), distinct from `Some(0)` (an explicit zero).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StreamUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+    /// Neither an absent counter nor a null counter is a measured zero.
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
     pub cache_read_input_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
     /// The extended-TTL subset of `cache_creation_input_tokens` (Anthropic
@@ -39,10 +40,8 @@ pub struct StreamUsage {
     /// include, each billed at its own model's rates
     /// ([`uncounted_iterations`]). Empty for every other upstream.
     pub sub_usage: Vec<SubUsage>,
-    /// The model that produced the returned message when a FALLBACK model
-    /// served the turn ([`fallback_served_model`]): the four counters above
-    /// are that model's, so it is priced and booked under it. `None` on every
-    /// turn the requested model served.
+    /// Book the top-level counters under this model instead of the request's
+    /// resolved id: an Anthropic fallback or a recognized Grok response id.
     pub served_model: Option<String>,
     /// The response is an Anthropic refusal Anthropic does not bill (#283):
     /// `stop_reason: "refusal"` before any output (no output tokens) with a
@@ -162,16 +161,69 @@ impl StreamUsage {
             };
         }
     }
-}
 
-impl StreamUsage {
+    /// Only a Messages client requires numeric totals. Intermediate Messages
+    /// frames feed another adapter, which would treat a placeholder as measured.
+    pub(crate) fn message_usage(&self, endpoint: crate::tui::Endpoint) -> serde_json::Value {
+        let placeholder = (endpoint == crate::tui::Endpoint::Anthropic).then_some(0);
+        let mut usage = serde_json::json!({});
+        for (field, count) in [
+            ("input_tokens", self.input_tokens.or(placeholder)),
+            ("cache_read_input_tokens", self.cache_read_input_tokens),
+            (
+                "cache_creation_input_tokens",
+                self.cache_creation_input_tokens,
+            ),
+            ("output_tokens", self.output_tokens.or(placeholder)),
+        ] {
+            if let Some(count) = count {
+                usage[field] = count.into();
+            }
+        }
+        usage
+    }
+
+    /// Cloud Code sends cumulative snapshots. Keep the last measured one;
+    /// proto3 can omit a zero cache counter, but an empty frame is not a quote.
+    pub(crate) fn update_gemini(&mut self, usage: &serde_json::Value) -> bool {
+        let count = |key: &str| usage[key].as_u64();
+        let prompt = count("promptTokenCount");
+        let candidates = count("candidatesTokenCount");
+        let thoughts = count("thoughtsTokenCount");
+        if prompt.is_none() && candidates.is_none() && thoughts.is_none() {
+            return false;
+        }
+        let prompt = prompt.unwrap_or(0);
+        let cached = count("cachedContentTokenCount").unwrap_or(0);
+        if cached > prompt {
+            tracing::warn!(
+                provider = "gemini",
+                cached_tokens = cached,
+                prompt_tokens = prompt,
+                "malformed upstream usage (cachedContentTokenCount > promptTokenCount); clamping"
+            );
+        }
+        let cached = cached.min(prompt);
+        *self = Self {
+            input_tokens: Some(prompt - cached),
+            output_tokens: Some(
+                candidates
+                    .unwrap_or(0)
+                    .saturating_add(thoughts.unwrap_or(0)),
+            ),
+            cache_read_input_tokens: Some(cached),
+            ..Default::default()
+        };
+        true
+    }
+
     /// Accumulate another observation (saturating). For the optional cache
     /// counters the result is present iff at least one side reported a value.
     /// `sub_usage` / `served_model` are not per-event observations (the
     /// [`UsageObserver`] derives them once, at the end) and are left alone.
     pub fn add(&mut self, other: StreamUsage) {
-        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.input_tokens = add_opt(self.input_tokens, other.input_tokens);
+        self.output_tokens = add_opt(self.output_tokens, other.output_tokens);
         self.cache_read_input_tokens =
             add_opt(self.cache_read_input_tokens, other.cache_read_input_tokens);
         self.cache_creation_input_tokens = add_opt(
@@ -230,11 +282,11 @@ pub const BILLED_REFUSAL_CATEGORIES: &[&str] = &["bio", "frontier_llm", "reasoni
 pub fn unbilled_refusal(
     stop_reason: Option<&str>,
     category: Option<&str>,
-    output_tokens: u64,
+    output_tokens: Option<u64>,
     streamed_output: bool,
 ) -> bool {
     stop_reason == Some("refusal")
-        && output_tokens == 0
+        && output_tokens == Some(0)
         && !streamed_output
         && !category.is_some_and(|c| BILLED_REFUSAL_CATEGORIES.contains(&c))
 }
@@ -337,7 +389,7 @@ pub fn fallback_served_model(
 ///   produced output. A `message` entry naming the served model is that
 ///   model's own work and stays covered.
 ///
-/// An entry with no `type` or with all-zero counters is skipped. The entry's
+/// An entry with no `type` or with confirmed all-zero counters is skipped. The entry's
 /// `model` is kept as reported; `None` means the request's own model.
 pub fn uncounted_iterations(
     usage: &serde_json::Value,
@@ -435,8 +487,6 @@ pub fn uncounted_iterations_with_speeds(
             let sub = SubUsage {
                 model: iteration_model(it).map(str::to_string),
                 tokens: TokenCounts {
-                    input: count("input_tokens").unwrap_or(0),
-                    output: count("output_tokens").unwrap_or(0),
                     cache_read: count("cache_read_input_tokens"),
                     cache_creation: count("cache_creation_input_tokens"),
                     // Each entry carries its own `cache_creation` split
@@ -447,12 +497,13 @@ pub fn uncounted_iterations_with_speeds(
                         count("cache_creation_input_tokens"),
                     ),
                     web_search_requests: None,
+                    ..TokenCounts::measured(count("input_tokens"), count("output_tokens"))
                 },
                 price_class: crate::pricing::PriceClass::STANDARD,
             };
             (sub, speed)
         })
-        .filter(|(sub, _)| sub.tokens.total() > 0)
+        .filter(|(sub, _)| sub.tokens.total() > 0 || !sub.tokens.missing.is_empty())
         .collect();
     Some(uncounted)
 }
@@ -591,105 +642,125 @@ impl EventBuffer {
     }
 }
 
-/// Extract usage from one complete SSE event, if it is a `message_start`
-/// (input tokens) or `message_delta` (output tokens) event. Malformed
-/// events yield `None` — usage stats are best-effort, never fatal.
-pub fn extract_usage(event: &str) -> Option<StreamUsage> {
-    let data = event.lines().find_map(|line| {
-        line.strip_prefix("data: ")
-            .or_else(|| line.strip_prefix("data:"))
-    })?;
-    let value: serde_json::Value = serde_json::from_str(data.trim()).ok()?;
-    match value.get("type")?.as_str()? {
-        "message_start" => {
-            let usage = value.get("message")?.get("usage")?;
-            let input = usage.get("input_tokens")?.as_u64()?;
-            // Anthropic prompt-caching counters, present only when the
-            // request used caching — captured opportunistically (req8/9).
-            let written = usage
-                .get("cache_creation_input_tokens")
-                .and_then(serde_json::Value::as_u64);
-            Some(StreamUsage {
-                input_tokens: input,
-                output_tokens: 0,
-                cache_read_input_tokens: usage
-                    .get("cache_read_input_tokens")
-                    .and_then(serde_json::Value::as_u64),
-                cache_creation_input_tokens: written,
-                cache_creation_extended: extended_cache_writes(usage, written),
-                web_search_requests: web_search_requests(usage),
-                sub_usage: Vec::new(),
-                served_model: None,
-                unbilled_refusal: false,
-                served_fast: served_speed(usage),
-                us_inference: us_inference(usage),
-                sub_speeds: Vec::new(),
-            })
+/// Responses includes both cache subsets in the prompt and reasoning in
+/// output. Without a numeric prompt, the subsets are still measurements,
+/// but neither a bound on them nor the fresh count is known.
+pub(crate) fn responses_usage(usage: &serde_json::Value, provider: &str) -> StreamUsage {
+    let input = usage["input_tokens"].as_u64();
+    let details = &usage["input_tokens_details"];
+    let subset = |field: &str, limit: Option<u64>| {
+        let count = details[field].as_u64()?;
+        if let Some(limit) = limit.filter(|&limit| count > limit) {
+            tracing::warn!(
+                provider,
+                field,
+                count,
+                limit,
+                "clamping malformed Responses usage"
+            );
+            return Some(limit);
         }
+        Some(count)
+    };
+    let read = subset("cached_tokens", input);
+    let remaining = input.map(|total| total - read.unwrap_or(0));
+    let write = subset("cache_write_tokens", remaining);
+    StreamUsage {
+        input_tokens: remaining.map(|n| n - write.unwrap_or(0)),
+        output_tokens: usage["output_tokens"].as_u64(),
+        cache_read_input_tokens: read,
+        cache_creation_input_tokens: write,
+        cache_creation_extended: extended_cache_writes(usage, write),
+        // The Codex gateway echoes "default" even on priority requests.
+        ..Default::default()
+    }
+}
+
+/// SSE joins data fields with LF; borrow the common single-line payload.
+pub(crate) fn event_data(event: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let mut lines = event.lines().filter_map(|line| line.strip_prefix("data:"));
+    let mut data = std::borrow::Cow::Borrowed(lines.next()?);
+    for line in lines {
+        data.to_mut().push('\n');
+        data.to_mut().push_str(line);
+    }
+    Some(data)
+}
+
+pub(crate) fn event_json(event: &str) -> Option<serde_json::Value> {
+    serde_json::from_str(event_data(event)?.trim()).ok()
+}
+
+/// The first terminal owns the usage, even if its response cannot be delivered.
+fn terminal_payload(event: &serde_json::Value) -> Option<&serde_json::Value> {
+    match event["type"].as_str()? {
         "response.completed" | "response.incomplete" | "response.failed" => {
-            // Native `run --codex` passthrough. OpenAI's `input_tokens` is
-            // cache-inclusive: the cache reads (`cached_tokens`) and the cache
-            // writes (`cache_write_tokens`) are disjoint parts of it
-            // (developers.openai.com/api/docs/guides/prompt-caching, read
-            // 2026-11-11), so fresh input is what is left after both and the
-            // writes are cache creation. Same rule as the translate path
-            // (`crate::provider::responses`).
-            let usage = value.get("response")?.get("usage")?;
-            let input = usage.get("input_tokens")?.as_u64()?;
-            let cache = usage
-                .pointer("/input_tokens_details/cached_tokens")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            let written = usage
-                .pointer("/input_tokens_details/cache_write_tokens")
-                .and_then(serde_json::Value::as_u64);
-            Some(StreamUsage {
-                input_tokens: input
-                    .saturating_sub(cache)
-                    .saturating_sub(written.unwrap_or(0)),
-                output_tokens: usage
-                    .get("output_tokens")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0),
-                cache_read_input_tokens: Some(cache),
-                cache_creation_input_tokens: written,
-                cache_creation_extended: extended_cache_writes(usage, written),
-                web_search_requests: None,
-                sub_usage: Vec::new(),
-                served_model: None,
-                unbilled_refusal: false,
-                // Not `response.service_tier`: the codex backend answers
-                // "default" even for a priority request (see
-                // `the_native_responses_passthrough_ignores_the_codex_service_tier`),
-                // so the requested tier stands.
-                served_fast: None,
-                us_inference: false,
-                sub_speeds: Vec::new(),
-            })
-        }
-        "message_delta" => {
-            let usage = value.get("usage")?;
-            let output = usage.get("output_tokens")?.as_u64()?;
-            Some(StreamUsage {
-                input_tokens: 0,
-                output_tokens: output,
-                cache_read_input_tokens: None,
-                cache_creation_input_tokens: None,
-                cache_creation_extended: None,
-                web_search_requests: None,
-                sub_usage: Vec::new(),
-                served_model: None,
-                unbilled_refusal: false,
-                served_fast: None,
-                us_inference: false,
-                sub_speeds: Vec::new(),
-            })
+            Some(&event["response"])
         }
         _ => None,
     }
 }
 
-/// Usage observer for one relayed Anthropic stream: folds every event, then
+/// A sparse gateway completion can omit the output array (use item.done) or
+/// return an explicit completed array without an ID. An empty object is neither.
+pub(super) fn native_terminal(
+    event: &serde_json::Value,
+) -> Option<Result<&serde_json::Value, &'static str>> {
+    let response = terminal_payload(event)?;
+    let valid = if !response.is_object() {
+        false
+    } else if event["type"] == "response.completed" && !response_failed(response) {
+        let identified = match response.get("id") {
+            Some(id) => id.as_str().is_some_and(|s| !s.trim().is_empty()),
+            None => response["status"] == "completed" && response["output"].is_array(),
+        };
+        identified
+            && response
+                .get("status")
+                .is_none_or(|s| s == "completed" || s == "incomplete")
+            && response.get("output").is_none_or(|v| v.is_array())
+    } else {
+        true
+    };
+    Some(valid.then_some(response).ok_or("invalid terminal response"))
+}
+
+/// Usage from one complete Messages or Responses event, best-effort.
+pub fn extract_usage(event: &str) -> Option<StreamUsage> {
+    usage_in_event(&event_json(event)?)
+}
+
+fn usage_in_event(value: &serde_json::Value) -> Option<StreamUsage> {
+    match value.get("type")?.as_str()? {
+        "message_start" => {
+            let usage = value.get("message")?.get("usage")?;
+            let written = usage["cache_creation_input_tokens"].as_u64();
+            // Output at start is provisional. Only cumulative message_delta usage
+            // can close that side of the measurement.
+            let start = StreamUsage {
+                input_tokens: usage["input_tokens"].as_u64(),
+                cache_read_input_tokens: usage["cache_read_input_tokens"].as_u64(),
+                cache_creation_input_tokens: written,
+                cache_creation_extended: extended_cache_writes(usage, written),
+                web_search_requests: web_search_requests(usage),
+                served_fast: served_speed(usage),
+                us_inference: us_inference(usage),
+                ..Default::default()
+            };
+            (start != StreamUsage::default()).then_some(start)
+        }
+        "message_delta" => Some(StreamUsage {
+            output_tokens: Some(value.get("usage")?.get("output_tokens")?.as_u64()?),
+            ..Default::default()
+        }),
+        _ => {
+            let usage = responses_usage(terminal_payload(value)?.get("usage")?, "codex");
+            (usage != StreamUsage::default()).then_some(usage)
+        }
+    }
+}
+
+/// Usage observer for one relayed Messages or Responses stream: folds every event, then
 /// [`Self::finish`] yields the request's [`StreamUsage`].
 ///
 /// Anthropic `message_delta` counters are cumulative when present (the SDK
@@ -701,6 +772,9 @@ pub fn extract_usage(event: &str) -> Option<StreamUsage> {
 #[derive(Debug, Default)]
 pub struct UsageObserver {
     usage: StreamUsage,
+    /// One native Responses request has one terminal, even on failure or
+    /// when the final envelope is repeated. Messages deltas stay cumulative.
+    responses_terminal: bool,
     /// The latest `usage` object that carried `iterations`.
     iterations: Option<serde_json::Value>,
     hops: Vec<FallbackHop>,
@@ -715,15 +789,24 @@ pub struct UsageObserver {
 }
 
 impl UsageObserver {
+    /// The first Responses terminal closes both observations. Later events
+    /// still travel to the client byte-for-byte, but cannot change the outcome.
+    fn observe_relay(&mut self, event: &str, timing: &mut StreamTiming) {
+        if !self.responses_terminal {
+            timing.on_payload(event.as_bytes());
+            self.observe(event);
+        }
+    }
+
     /// Fold one complete SSE event. Malformed events are ignored.
     pub fn observe(&mut self, event: &str) {
-        let data = event
-            .lines()
-            .find_map(|line| line.strip_prefix("data:").map(str::trim));
-        let value = data.and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok());
-        let Some(v) = value else {
+        if self.responses_terminal {
+            return;
+        }
+        let Some(v) = event_json(event) else {
             return;
         };
+        self.responses_terminal = terminal_payload(&v).is_some();
         match v["type"].as_str() {
             Some("message_delta") => {
                 if let Some(reason) = v
@@ -737,12 +820,8 @@ impl UsageObserver {
                         .map(str::to_string);
                 }
                 let u = &v["usage"];
-                if let Some(n) = u["input_tokens"].as_u64() {
-                    self.usage.input_tokens = n;
-                }
-                if let Some(n) = u["output_tokens"].as_u64() {
-                    self.usage.output_tokens = n;
-                }
+                self.usage.input_tokens = u["input_tokens"].as_u64().or(self.usage.input_tokens);
+                self.usage.output_tokens = u["output_tokens"].as_u64().or(self.usage.output_tokens);
                 if let Some(n) = u["cache_read_input_tokens"].as_u64() {
                     self.usage.cache_read_input_tokens = Some(n);
                 }
@@ -798,7 +877,7 @@ impl UsageObserver {
             }
             _ => {}
         }
-        if let Some(observed) = extract_usage(event) {
+        if let Some(observed) = usage_in_event(&v) {
             self.usage.add(observed);
         }
     }
@@ -830,8 +909,8 @@ impl UsageObserver {
             })
         {
             let count = |key: &str| served.get(key).and_then(serde_json::Value::as_u64);
-            usage.input_tokens = count("input_tokens").unwrap_or(0);
-            usage.output_tokens = count("output_tokens").unwrap_or(0);
+            usage.input_tokens = count("input_tokens");
+            usage.output_tokens = count("output_tokens");
             usage.cache_read_input_tokens = count("cache_read_input_tokens");
             usage.cache_creation_input_tokens = count("cache_creation_input_tokens");
             // Its TTL split too (#278): message_start's belongs to the
@@ -932,34 +1011,35 @@ pub fn contains_error_event(payload: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(payload) else {
         return false;
     };
+    // The relay normally supplies one normalized frame, but a transformed
+    // payload may contain several CRLF (or lone CR) separated events.
+    let normalized;
+    let text = if text.contains('\r') {
+        normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        text
+    };
     for chunk in text.split("\n\n") {
-        for line in chunk.lines() {
-            if let Some(name) = line.strip_prefix("event:") {
-                if matches!(
-                    name.trim(),
-                    "error" | "response.failed" | "response.incomplete"
-                ) {
-                    return true;
-                }
-            } else if let Some(d) = line
-                .strip_prefix("data: ")
-                .or_else(|| line.strip_prefix("data:"))
+        let failed =
+            |kind: &str| matches!(kind, "error" | "response.failed" | "response.incomplete");
+        if chunk.lines().any(|line| {
+            line.strip_prefix("event:")
+                .is_some_and(|name| failed(name.trim()))
+        }) {
+            return true;
+        }
+        if let Some(value) = event_json(chunk) {
+            // Gemini API errors are {"error":{code,message,status}}, without a type.
+            if value["type"].as_str().is_some_and(failed)
+                || native_terminal(&value).is_some_and(|terminal| {
+                    // A nested cap returns usable partial output but must not
+                    // replace a complete turn, just like response.incomplete.
+                    terminal.map_or(true, |r| response_failed(r) || r["status"] == "incomplete")
+                })
+                || (value.get("type").is_none() && value["error"].is_object())
             {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(d.trim()) {
-                    if matches!(
-                        value.get("type").and_then(serde_json::Value::as_str),
-                        Some("error" | "response.failed" | "response.incomplete")
-                    ) {
-                        return true;
-                    }
-                    // A Gemini API error frame (`{"error":{code,message,status}}`,
-                    // no `type`) — the genai ingress's native relay.
-                    if value.get("type").is_none()
-                        && value.get("error").is_some_and(serde_json::Value::is_object)
-                    {
-                        return true;
-                    }
-                }
+                return true;
             }
         }
     }
@@ -1283,7 +1363,6 @@ where
         let mut raw_captured = RawCapture::new(raw_capture_limit);
         let mut error: Option<String> = None;
         let mut timing = StreamTiming::default();
-        let mut terminal = false;
         let mut stream = Box::pin(upstream.bytes_stream());
         loop {
             let next = tokio::select! {
@@ -1310,28 +1389,7 @@ where
                 Ok(chunk) => {
                     timing.on_chunk();
                     for event in events.push(&chunk) {
-                        if native_responses
-                            && event
-                                .lines()
-                                .filter_map(|l| l.strip_prefix("data:"))
-                                .filter_map(|d| {
-                                    serde_json::from_str::<serde_json::Value>(d.trim()).ok()
-                                })
-                                .any(|v| {
-                                    matches!(
-                                        v["type"].as_str(),
-                                        Some(
-                                            "response.completed"
-                                                | "response.failed"
-                                                | "response.incomplete"
-                                        )
-                                    )
-                                })
-                        {
-                            terminal = true;
-                        }
-                        timing.on_payload(event.as_bytes());
-                        usage.observe(&event);
+                        usage.observe_relay(&event, &mut timing);
                     }
                     // Backpressure: bounded channel; client disconnect drops
                     // the receiver and we stop polling upstream. Send FIRST,
@@ -1352,10 +1410,9 @@ where
         }
         timing.on_stream_end();
         if let Some(rest) = events.take_remainder() {
-            timing.on_payload(rest.as_bytes());
-            usage.observe(&rest);
+            usage.observe_relay(&rest, &mut timing);
         }
-        if native_responses && !terminal && !timing.client_gone {
+        if native_responses && !usage.responses_terminal && !timing.client_gone {
             timing.saw_error_event = true;
             if error.is_none() {
                 error = Some("Responses stream ended without a terminal event".into());
@@ -1542,8 +1599,8 @@ mod tests {
         assert_eq!(
             extract_usage(MESSAGE_START),
             Some(StreamUsage {
-                input_tokens: 25,
-                output_tokens: 0,
+                input_tokens: Some(25),
+                output_tokens: None,
                 // No cache keys in the payload → unavailable, not zero.
                 cache_read_input_tokens: None,
                 cache_creation_input_tokens: None,
@@ -1565,8 +1622,8 @@ mod tests {
         assert_eq!(
             extract_usage(event),
             Some(StreamUsage {
-                input_tokens: 2679,
-                output_tokens: 0,
+                input_tokens: Some(2679),
+                output_tokens: None,
                 // Present in the payload → captured (explicit 0 stays Some(0)).
                 cache_read_input_tokens: Some(40000),
                 cache_creation_input_tokens: Some(0),
@@ -1587,8 +1644,8 @@ mod tests {
         assert_eq!(
             extract_usage(MESSAGE_DELTA),
             Some(StreamUsage {
-                input_tokens: 0,
-                output_tokens: 42,
+                input_tokens: None,
+                output_tokens: Some(42),
                 cache_read_input_tokens: None,
                 cache_creation_input_tokens: None,
                 cache_creation_extended: None,
@@ -1619,6 +1676,110 @@ mod tests {
     }
 
     #[test]
+    fn wire_accounting_conserves_prompt_on_both_responses_paths() {
+        use crate::provider::responses::ResponsesSseConverter;
+        use serde_json::json;
+        let split = json!({"cached_tokens":4000,"cache_write_tokens":7000,
+            "cache_write_tokens_details":{"ttl_12h_tokens":9000}});
+        for (prompt, details, fresh, read, write, extended) in [
+            (Some(100), json!({}), Some(100), None, None, None),
+            (
+                Some(100),
+                json!({"cached_tokens":0,"cache_write_tokens":0}),
+                Some(100),
+                Some(0),
+                Some(0),
+                None,
+            ),
+            (
+                Some(100),
+                json!({"cached_tokens":60,"cache_write_tokens":90,"cache_write_tokens_details":{"ttl_12h_tokens":80}}),
+                Some(0),
+                Some(60),
+                Some(40),
+                Some(40),
+            ),
+            (
+                Some(100),
+                json!({"cached_tokens":u64::MAX,"cache_write_tokens":1}),
+                Some(0),
+                Some(100),
+                Some(0),
+                None,
+            ),
+            // Zero bounds both cache counts. Null only leaves fresh input
+            // unknown; the TTL split is still bounded by the write count.
+            (Some(0), split.clone(), Some(0), Some(0), Some(0), Some(0)),
+            (None, split, None, Some(4000), Some(7000), Some(7000)),
+        ] {
+            let raw = json!({"input_tokens":prompt,"input_tokens_details":details,
+                "output_tokens":302,"output_tokens_details":{"reasoning_tokens":286}});
+            let event = format!(
+                "data: {}",
+                json!({"type":"response.completed","response":{"id":"r","status":"completed","output":[],"usage":raw}})
+            );
+            let expected = StreamUsage {
+                input_tokens: fresh,
+                output_tokens: Some(302),
+                cache_read_input_tokens: read,
+                cache_creation_input_tokens: write,
+                cache_creation_extended: extended,
+                ..Default::default()
+            };
+            let mut converter = ResponsesSseConverter::new();
+            converter.on_event(&event);
+            assert_eq!(converter.raw_usage(), Some(&raw));
+            assert_eq!(converter.usage(), expected, "translated: {raw}");
+            assert_eq!(extract_usage(&event), Some(expected), "native: {raw}");
+        }
+    }
+
+    #[test]
+    fn native_partial_completions_still_validate_id_output_and_status() {
+        use serde_json::json;
+        for response in [
+            json!({"status":"incomplete", "output":[]}),
+            json!({"id":" ", "status":"incomplete", "output":[]}),
+            json!({"id":"partial", "status":"incomplete", "output":{}}),
+            json!({"id":"partial", "status":"in_progress", "output":[]}),
+            json!({"id":"partial", "status":null, "output":[]}),
+        ] {
+            let event = json!({"type":"response.completed", "response":response});
+            assert!(matches!(native_terminal(&event), Some(Err(_))), "{event}");
+        }
+    }
+
+    #[test]
+    fn native_first_terminal_error_detection_frames_crlf_before_joining_data() {
+        for kind in ["error", "response.failed"] {
+            let payload = format!("data: {{\"type\":\"response.output_text.delta\"}}\r\n\r\ndata: {{\"type\":\r\ndata: \"{kind}\"}}\r\n\r\n");
+            assert!(contains_error_event(payload.as_bytes()), "{kind}");
+        }
+    }
+
+    #[test]
+    fn wire_accounting_first_terminal_wins_even_on_partial_or_multiline_usage() {
+        for kind in [
+            "response.completed",
+            "response.failed",
+            "response.incomplete",
+        ] {
+            let mut observer = UsageObserver::default();
+            let first = format!("data: {{\"type\":\"{kind}\",\ndata: \"response\":{{\"usage\":{{\"output_tokens\":7}}}}}}");
+            observer.observe(&first);
+            observer.observe(r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":99,"output_tokens":99}}}"#);
+            assert_eq!(
+                observer.finish(),
+                StreamUsage {
+                    output_tokens: Some(7),
+                    ..Default::default()
+                },
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
     fn native_responses_usage_treats_cache_writes_as_part_of_input() {
         // `run --codex` passthrough: OpenAI's `cached_tokens` and
         // `cache_write_tokens` are both subsets of `input_tokens`, so fresh
@@ -1628,8 +1789,8 @@ mod tests {
         assert_eq!(
             extract_usage(event),
             Some(StreamUsage {
-                input_tokens: 1_000,
-                output_tokens: 10,
+                input_tokens: Some(1_000),
+                output_tokens: Some(10),
                 cache_read_input_tokens: Some(4_000),
                 cache_creation_input_tokens: Some(7_000),
                 cache_creation_extended: None,
@@ -1647,8 +1808,8 @@ mod tests {
         assert_eq!(
             extract_usage(event),
             Some(StreamUsage {
-                input_tokens: 30,
-                output_tokens: 3,
+                input_tokens: Some(30),
+                output_tokens: Some(3),
                 cache_read_input_tokens: Some(20),
                 cache_creation_input_tokens: None,
                 cache_creation_extended: None,
@@ -1667,8 +1828,8 @@ mod tests {
     fn usage_accumulates() {
         let mut total = StreamUsage::default();
         total.add(StreamUsage {
-            input_tokens: 10,
-            output_tokens: 0,
+            input_tokens: Some(10),
+            output_tokens: None,
             cache_read_input_tokens: Some(5),
             cache_creation_input_tokens: None,
             cache_creation_extended: None,
@@ -1681,8 +1842,8 @@ mod tests {
             sub_speeds: Vec::new(),
         });
         total.add(StreamUsage {
-            input_tokens: 0,
-            output_tokens: 7,
+            input_tokens: None,
+            output_tokens: Some(7),
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
             cache_creation_extended: None,
@@ -1697,8 +1858,8 @@ mod tests {
         assert_eq!(
             total,
             StreamUsage {
-                input_tokens: 10,
-                output_tokens: 7,
+                input_tokens: Some(10),
+                output_tokens: Some(7),
                 // cache_read carried from the first observation; cache_creation
                 // never reported → stays unavailable.
                 cache_read_input_tokens: Some(5),
@@ -1724,6 +1885,7 @@ mod tests {
     }
     fn tokens(input: u64, output: u64, read: Option<u64>, write: Option<u64>) -> TokenCounts {
         TokenCounts {
+            missing: Default::default(),
             input,
             output,
             cache_read: read,
@@ -1746,8 +1908,8 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
         observer.observe(ADVISOR_DELTA);
         let usage = observer.finish();
         // Top-level executor counters exactly as before.
-        assert_eq!(usage.input_tokens, 1760);
-        assert_eq!(usage.output_tokens, 531);
+        assert_eq!(usage.input_tokens, Some(1760));
+        assert_eq!(usage.output_tokens, Some(531));
         assert_eq!(usage.cache_read_input_tokens, Some(412));
         assert_eq!(usage.cache_creation_input_tokens, Some(0));
         // The advisor is not in them: it rides along under its own model.
@@ -1882,7 +2044,10 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
             observer.observe(event);
         }
         let usage = observer.finish();
-        assert_eq!((usage.input_tokens, usage.output_tokens), (412, 264));
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(412), Some(264))
+        );
         assert_eq!(usage.served_model.as_deref(), Some("claude-opus-4-8"));
         assert_eq!(
             usage.sub_usage,
@@ -1979,7 +2144,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
                 usage.cache_read_input_tokens,
                 usage.cache_creation_input_tokens
             ),
-            (412, 264, Some(0), Some(0)),
+            (Some(412), Some(264), Some(0), Some(0)),
             "the serving attempt's counters, not message_start's"
         );
         assert_eq!(usage.served_model.as_deref(), Some("claude-opus-4-8"));
@@ -2041,7 +2206,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
             ],
             "the cumulative array replaces the earlier one, never doubles it"
         );
-        assert_eq!(usage.output_tokens, 21);
+        assert_eq!(usage.output_tokens, Some(21));
     }
 
     #[test]
@@ -2050,8 +2215,8 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
         observer.observe(MESSAGE_START);
         observer.observe("data: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":50,\"output_tokens\":12,\"cache_read_input_tokens\":20}}");
         let usage = observer.finish();
-        assert_eq!(usage.input_tokens, 50);
-        assert_eq!(usage.output_tokens, 12);
+        assert_eq!(usage.input_tokens, Some(50));
+        assert_eq!(usage.output_tokens, Some(12));
         assert_eq!(usage.cache_read_input_tokens, Some(20));
     }
 
@@ -2134,7 +2299,7 @@ data: {"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"inp
         // (`input_tokens_details.cache_write_tokens_details.ttl_12h_tokens`).
         let event = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":12000,\"input_tokens_details\":{\"cached_tokens\":4000,\"cache_write_tokens\":7000,\"cache_write_tokens_details\":{\"ttl_30m_tokens\":3000,\"ttl_12h_tokens\":4000}},\"output_tokens\":10}}}";
         let usage = extract_usage(event).expect("usage");
-        assert_eq!(usage.input_tokens, 1_000);
+        assert_eq!(usage.input_tokens, Some(1_000));
         assert_eq!(usage.cache_creation_input_tokens, Some(7_000));
         assert_eq!(usage.cache_creation_extended, Some(4_000));
     }
@@ -2207,7 +2372,7 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text
             assert!(usage.unbilled_refusal, "{category}");
             assert_eq!(
                 (usage.input_tokens, usage.cache_read_input_tokens),
-                (412, Some(100)),
+                (Some(412), Some(100)),
                 "the tokens stay visible"
             );
         }
@@ -2245,7 +2410,10 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
             observer.observe(event);
         }
         let usage = observer.finish();
-        assert_eq!((usage.input_tokens, usage.output_tokens), (950, 0));
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(950), Some(0))
+        );
         assert!(usage.unbilled_refusal, "{usage:?}");
         assert_eq!(usage.sub_usage.len(), 1, "the declined attempt is billed");
         // Text the FINAL attempt streamed still makes it billed.

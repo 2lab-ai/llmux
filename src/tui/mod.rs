@@ -40,7 +40,7 @@ pub(crate) mod triage;
 mod ui;
 pub(crate) mod view;
 
-pub use event::{ActivityEvent, Endpoint, SubUsage, TokenCounts};
+pub use event::{ActivityEvent, Endpoint, MissingCounts, SubUsage, TokenCounts};
 
 /// Bound for the proxy→dashboard activity channel (`try_send` +
 /// drop-on-full on the sender side, so a stalled dashboard never
@@ -7329,7 +7329,7 @@ fn load_history() -> Vec<activity::Completed> {
     // there is no concurrent-append double-count here — the ring is a
     // point-in-time snapshot and the strictly-older merge cut dedupes any
     // overlap with live rows.
-    let _ = log.load_persisted_prefix(&path, u64::MAX);
+    let _ = log.load_persisted_prefix(&path, u64::MAX, &Default::default());
     log.completed().cloned().collect()
 }
 
@@ -9623,6 +9623,9 @@ mod tests {
     #[test]
     fn usage_scroll_clamps_stored_offset_no_overscroll_debt() {
         let row = |bucket: u64| crate::dashboard::UsageStatDoc {
+            non_inference_only: false,
+            rate_known: None,
+            missing: Default::default(),
             gran: "day".into(),
             bucket,
             label: format!("day-{bucket}"),
@@ -9830,6 +9833,8 @@ mod tests {
                 errors: 0,
                 tokens_in: 1,
                 tokens_out: 1,
+                missing: Default::default(),
+                priced: true,
                 cost_usd: 0.0,
                 first_ms: 1,
                 last_ms: 2,
@@ -9843,6 +9848,8 @@ mod tests {
                     cache_creation: 0,
                     cache_creation_extended: 0,
                     web_search_requests: 0,
+                    missing: Default::default(),
+                    priced: true,
                     cost_usd: 0.0,
                     price_classes: Vec::new(),
                 }],
@@ -10305,6 +10312,9 @@ mod tests {
     #[test]
     fn usage_table_scrollbar_reaches_the_last_rows() {
         let row = |bucket: u64, model: &str| crate::dashboard::UsageStatDoc {
+            non_inference_only: false,
+            rate_known: None,
+            missing: Default::default(),
             gran: "day".into(),
             bucket,
             label: format!("day-{bucket:02}"),
@@ -10384,6 +10394,9 @@ mod tests {
     #[test]
     fn usage_one_tall_bucket_scrolls_to_every_model() {
         let row = |i: usize| crate::dashboard::UsageStatDoc {
+            non_inference_only: false,
+            rate_known: None,
+            missing: Default::default(),
             gran: "day".into(),
             bucket: 7,
             label: "day-07".into(),
@@ -11397,6 +11410,7 @@ mod tests {
                 user_id: None,
                 kind: Some("user".into()),
                 excerpt: None,
+                price: None,
                 sub_usage: Vec::new(),
                 price_class: crate::pricing::PriceClass::STANDARD,
             },
@@ -11628,6 +11642,7 @@ mod tests {
                 excerpt: None,
                 tenant: None,
                 client_name: None,
+                price: None,
                 sub_usage: Vec::new(),
                 price_class: crate::pricing::PriceClass::STANDARD,
             },
@@ -11747,6 +11762,7 @@ mod tests {
                 excerpt: None,
                 tenant: None,
                 client_name: None,
+                price: None,
                 sub_usage: Vec::new(),
                 price_class: crate::pricing::PriceClass::STANDARD,
             },
@@ -11855,6 +11871,7 @@ mod tests {
                 excerpt: None,
                 tenant: None,
                 client_name: None,
+                price: None,
                 sub_usage: Vec::new(),
                 price_class: crate::pricing::PriceClass::STANDARD,
             },
@@ -11903,6 +11920,8 @@ mod tests {
     fn stats_view() -> DashboardView {
         let mut v = empty_view();
         v.model_usage = vec![crate::dashboard::ModelUsageDoc {
+            non_inference_requests: 0,
+            missing: Default::default(),
             group: "codex".into(),
             model: "gpt-5.5".into(),
             requests: 1,
@@ -11920,6 +11939,7 @@ mod tests {
             efforts: Vec::new(),
             endpoints: Vec::new(),
             cost_usd: 0.0,
+            priced: None,
             sub_cost_usd: 0.0,
             price_classes: Vec::new(),
         }];

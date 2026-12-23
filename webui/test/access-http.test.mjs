@@ -486,7 +486,8 @@ test('managed Responses activity, detail and pagination share only a trusted adm
   const at = Date.now() - 500;
   const common = { endpoint: 'open_ai', tenant: canary, codex_session_id: uuid, group: 'codex', model: 'gpt-6.3-astra' };
   const turn = { ...common, kind: 'request', msg_kind: 'other', id: 20, at_ms: at, status: 200,
-    context_model: 'gpt-6.3-astra[1m]', codex_context_window: 600000, tokens: { input: 499000, output: 1000 } };
+    context_model: 'gpt-6.3-astra[1m]', codex_context_window: 600000, tokens: { input: 499000, output: 1000 },
+    priced: false, cost_usd: 0.75 };
   const forged = { ...turn, id: 22, user_id: JSON.stringify({ session_id: key }), sid: key };
   f.dashboard.session_labels[forged.user_id] = 'UNTRUSTED';
   f.dashboard.activity = {
@@ -511,6 +512,10 @@ test('managed Responses activity, detail and pagination share only a trusted adm
   assert.equal(detail.card.resume, null);
   assert.equal(detail.card.inflight, 1);
   assert.equal(detail.card.context.pct, 500000 / 600000);
+  assert.equal(detail.card.costEst, 1.5);
+  assert.equal(detail.card.costIncomplete, true);
+  assert.equal(detail.overview.instructions[0].cost, 1.5);
+  assert.equal(detail.overview.instructions[0].costIncomplete, true);
   assert.equal(detail.chat.source, 'raw-io');
   assert.equal(detail.chat.entries[0].text, canary);
   assert.equal(detail.chat.rawRef.id, turn.id);
@@ -527,6 +532,9 @@ test('managed Responses activity, detail and pagination share only a trusted adm
   const page = await get(pathOf(key) + '/requests?limit=1');
   assert.equal(page.total, 2);
   assert.equal(page.rows[0].id, 21);
+  assert.equal(page.rows[0].cost, 0.75);
+  assert.equal(page.rows[0].costIncomplete, true);
+  assert.doesNotMatch(JSON.stringify(page.rows), /user_id|codex_session_id|"sid"|client_name|excerpt/);
   assert.equal((await get(`${pathOf(key)}/requests?before=${at + 1}:21`)).rows[0].id, 20);
   assert.equal((await f.get('owner', pathOf(key) + '/agent/test')).status, 404);
   for (const bad of [uuid.toUpperCase(), '-'.repeat(36), 'c-' + 'a'.repeat(36), 'c-' + key, 'c-' + sid2]) {
@@ -535,7 +543,7 @@ test('managed Responses activity, detail and pagination share only a trusted adm
   for (const role of ['manager', 'member']) {
     const summary = await (await f.get(role, '/api/sessions')).json();
     assert.deepEqual(summary.sessions.map(c => c.client).sort(), ['Antigravity', 'Codex']);
-    assert.doesNotMatch(JSON.stringify(summary), /PRIVATE_MARKER|LOCAL_ONLY|a1234567-|context|flags|model|tokens|label|transcript/i);
+    assert.doesNotMatch(JSON.stringify(summary), /PRIVATE_MARKER|LOCAL_ONLY|a1234567-|context|flags|model|tokens|label|transcript|cost|priced|links/i);
     for (const suffix of ['', '/requests', '/agent/test']) {
       assert.equal((await f.get(role, pathOf(key) + suffix + '?anon')).status, 403);
     }
