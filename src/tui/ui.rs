@@ -25374,7 +25374,12 @@ mod tests {
     /// polled` (was 17, the fixture's auth-broken #4 included); every other
     /// row, text and style, unchanged (previous digest
     /// 4_993_104_869_699_455_335).
-    const FOLD_OFF_179X43_DIGEST: u64 = 14_970_205_558_617_183_116;
+    /// Re-pinned 2026-12-23 (family rates are estimates): no rate card lists
+    /// the fixture's `claude-haiku-5`, so its cost reads `~$0.6045`. That row
+    /// is below this frame, but it widens the activity `$` column by one cell:
+    /// the three visible rows end one cell further right, every other cell is
+    /// unchanged (previous digest 14_970_205_558_617_183_116).
+    const FOLD_OFF_179X43_DIGEST: u64 = 16_507_279_043_634_599_024;
 
     /// Fold OFF (the default) renders exactly as the dashboard did before
     /// the fold existed — every cell's text and style.
