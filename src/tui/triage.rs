@@ -128,8 +128,11 @@ pub(crate) fn account_gates(
 }
 
 /// The lane that selects `account`: [`PoolSnapshot::lanes`], for one account.
+/// A daemon too old to send its config facts (it names no default group) has
+/// routing on, the default.
 pub(crate) fn account_lane(view: &DashboardView, account: &AccountSnapshot) -> Lane {
-    let grouped = view.config_facts.routing_enabled;
+    let facts = &view.config_facts;
+    let grouped = facts.routing_enabled || facts.routing_default_group.is_empty();
     Lane::new(grouped.then_some(account.group), account.pool.clone())
 }
 

@@ -13263,6 +13263,7 @@ mod tests {
             // Routing on, as in a default config: one lane per provider.
             config_facts: crate::dashboard::ConfigFactsDoc {
                 routing_enabled: true,
+                routing_default_group: "claude".into(),
                 ..Default::default()
             },
             usage_stats: Vec::new(),
@@ -20028,6 +20029,13 @@ mod tests {
             triage::account_gates(&view, now),
             [parked, parked, parked, None, None]
         );
+        view.config_facts = Default::default();
+        assert_eq!(
+            triage::account_gates(&view, now),
+            [None, None, parked, None, None],
+            "an older daemon sends no facts and routes by group"
+        );
+        view.config_facts.routing_default_group = "claude".into();
         for routing in [false, true] {
             view.config_facts.routing_enabled = routing;
             for account in &view.snapshot.accounts {
