@@ -166,6 +166,9 @@ async fn messages_replays_results_in_order_but_never_crosses_reasoning_between_p
             let wire: Value = serde_json::from_slice(&mock.seen().last().unwrap().body).unwrap();
             assert_controls(&wire);
             assert_eq!(wire["model"], target);
+            // Same default as the native client. Grok documents no such control.
+            let verbosity = (target == MODELS[0]).then_some("low");
+            assert_eq!(wire["text"]["verbosity"].as_str(), verbosity);
             assert_eq!(wire.to_string().contains("fixture-only"), same);
             if same {
                 assert_eq!(wire["input"][2]["encrypted_content"], "fixture-only");

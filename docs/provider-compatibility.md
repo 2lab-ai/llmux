@@ -294,6 +294,7 @@ Gemini API, not the Antigravity backend llmux talks to.
 | tools / `tool_choice` / `disable_parallel_tool_use` | forwarded | forwarded | converted; unnamed or undeclared tool → **400** | same | converted to `functionDeclarations`, `tool_choice` → `AUTO` / `ANY` / `NONE`; a tool without `input_schema` is **dropped** (`server_tools`); `disable_parallel_tool_use: true` is **dropped** when tools are sent (Gemini cannot forbid parallel calls) |
 | `/v1/messages/count_tokens` | upstream count | **local chars/4 estimate** (upstream 404s) | local estimate; images → **400** | local estimate; images → **400** | local chars/4 estimate (no upstream count); Claude Code → the local **400** ([below](#gemini-no-cap-sent-thought-signatures-replayed)) |
 | usage booked for activity and cost | the upstream `usage` counters (fresh input, output, cache read, cache write), the 1-hour part of the cache writes (`usage.cache_creation.ephemeral_1h_input_tokens`, clamped to the total) and the web-search count (`usage.server_tool_use.web_search_requests`), streamed (`message_start`, replaced by a cumulative `message_delta`) or not (`src/proxy/sse.rs` `extended_cache_writes` / `web_search_requests`, 2026-11-11), plus each `usage.iterations` entry the top level leaves out — advisor, compaction, a declined fallback attempt Anthropic bills (it streamed output, or its refusal category is in `BILLED_REFUSAL_CATEGORIES`) — under its own model and never as a request; a fallback-served turn is booked under the serving model (`src/proxy/sse.rs` `uncounted_iterations` / `fallback_served_model`, 2026-11-11) | same as Claude | `input_tokens − cached_tokens − cache_write_tokens` as input, `cached_tokens` as cache read, `cache_write_tokens` as cache write (both are parts of `input_tokens`), and its `cache_write_tokens_details.ttl_12h_tokens` as the 12-hour part of the writes; a `response.failed` / `response.incomplete` terminal keeps the usage it reports, streamed or not (`src/provider/responses.rs` `record_usage`, 2026-11-11) | same | output includes thoughts; cached prompt tokens as cache read ([below](#gemini-no-cap-sent-thought-signatures-replayed)) |
+| answer length (`text.verbosity`; Messages has no such field) | n/a | n/a | `low`, as the native Codex client sends for every model in its picker ([below](#compared-with-the-native-codex-client)) | not sent | n/a |
 | `prompt_cache_key` / `session-id` | n/a | n/a | one key **per shared prefix** (hash of the translated tools, else the instructions) | not sent | n/a |
 | top-level `system` | forwarded | forwarded | `instructions`, identical on every turn; a leading `x-anthropic-billing-header:` line is left out | same | `systemInstruction`, same rule |
 | mid-conversation `role:"system"` message (Claude Code operator text: environment, skills, nested CLAUDE.md, task notifications, reminders) | forwarded | forwarded | a `developer` input item **at its own position** (never folded into `instructions`) — [spec §R8](responses-compatibility/spec.md#r8--operator-text-system) | same | user text `<system-reminder>…</system-reminder>` at its own position (held until a pending function call is answered); warning `system_message_as_user` — Gemini `contents` have no operator role |
@@ -582,6 +583,27 @@ matches and conflicting or duplicate IDs fail the turn (SSE `error` or HTTP 502)
 before calls recovered from that batch are released. A later usage record
 still counts once. See the local `ownership_*`, `sparse_text_*` and `sparse_tool_*`
 converter tests (2026-12-16).
+
+### Compared with the native Codex client
+
+What a `gpt-*` model receives from Claude Code through llmux, next to what the
+Codex CLI sends for the same model. Native values are from a recorded Codex CLI
+request (2026-12-15) and openai/codex `models.json` @ 219674a (read 2026-12-23).
+
+| Part of the request | Codex CLI | Claude Code through llmux |
+| --- | --- | --- |
+| Reasoning effort, fast tier | the client's choice | the same values, resolved by llmux |
+| Earlier private reasoning | sent back every turn | sent back when Claude Code asks for thinking |
+| Answer length (`text.verbosity`) | `low` | `low` since 2026-12-23. Before, nothing was sent and the backend chose. |
+| Notes added mid-conversation | `developer` items, in place | the same |
+| `store`, `stream`, encrypted reasoning | off, on, requested | the same |
+| Instructions | Codex's own prompt for that model | Claude Code's system prompt |
+| Tools | `functions.exec`, which runs JavaScript that calls the client's tools, plus `clock` and `collaboration` | Claude Code's tools, one function each |
+| Parallel tool calls | off; one `exec` script can take several steps | on |
+
+The last three rows are the client itself, not the translation. llmux does not
+rewrite another client's prompt or tools, so an answer can still differ from
+the Codex CLI's. No measurement here says by how much.
 
 **Claude Code runs its own tools.** For `claude-cli/` Messages requests,
 including routed coding helpers, llmux waits to announce a tool until the

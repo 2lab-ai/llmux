@@ -720,6 +720,11 @@ pub fn translate_request_with(
     translate_request_at(body, session_id, shape, now)
 }
 
+/// The Codex client sends each model's default, which is `low` for every model
+/// in its picker (openai/codex `models.json` @ 219674a and `client.rs` @
+/// 2200e59, read 2026-12-23). An omitted value leaves the backend's own default.
+const NATIVE_VERBOSITY: &str = "low";
+
 /// [`translate_request_with`] at a given time (UNIX seconds): a persistent turn
 /// ends its input with [`persistent_turn_message`] for that time.
 fn translate_request_at(
@@ -765,6 +770,7 @@ fn translate_request_at(
             input.push(persistent_turn_message(now_secs));
         }
     }
+    upstream["text"]["verbosity"] = Value::String(NATIVE_VERBOSITY.into());
     Ok((upstream, client_stream))
 }
 
@@ -1802,6 +1808,27 @@ mod tests {
             translate_request(&broken, "s"),
             Err(ProviderError::InvalidRequest(_))
         ));
+    }
+
+    #[test]
+    fn translated_turns_use_the_native_client_verbosity() {
+        let schema = json!({"type":"json_schema","schema":{"type":"object","properties":{}}});
+        for model in [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna",
+        ] {
+            for format in [None, Some(&schema)] {
+                let mut body = json!({"model":model,"messages":[{"role":"user","content":"hi"}]});
+                if let Some(format) = format {
+                    body["output_config"] = json!({"format":format});
+                }
+                let (upstream, _) = translate_request(&body, "s").unwrap();
+                assert_eq!(upstream["text"]["verbosity"], "low", "{model}");
+                assert_eq!(upstream["text"].get("format").is_some(), format.is_some());
+            }
+        }
     }
 
     #[test]
