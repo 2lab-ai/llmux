@@ -231,6 +231,8 @@ fn tool_args_executable(args: &str) -> bool {
 enum PhaseDelivery {
     Buffered,
     Client(Option<PhaseSession>),
+    /// Internal return adapter: parked text blocks can close by index.
+    IndexedReturn,
 }
 
 /// One emitted fragment of an upstream text part. The same part can resume
@@ -269,8 +271,8 @@ struct AggBlock {
     tool_args: String,
     /// The original announcement is a prefix of the accumulated payload.
     announced_bytes: Option<usize>,
-    /// Anthropic index of the wire block currently carrying this item.
-    /// `None` while the item is buffered or already closed.
+    /// Index from start until stop. Only the internal Responses adapter can
+    /// have indexed text blocks outside the single Messages `open_pos`.
     wire_index: Option<usize>,
     /// Whether this block has EVER held the wire. Set in `start_wire` and
     /// never reset — `wire_index` is cleared on close, so it cannot tell "not
@@ -678,6 +680,13 @@ impl ResponsesSseConverter {
     /// Opt in only for clients that carry text block metadata across turns.
     pub fn with_phase_replay(mut self, flavor: Option<ResponsesFlavor>) -> Self {
         self.phase_flavor = flavor;
+        self
+    }
+
+    /// The internal Messages → Responses adapter can match overlapping text
+    /// by block index. Delay only the stop when the phase isn't known yet.
+    pub(crate) fn with_indexed_return(mut self) -> Self {
+        self.phase_delivery = PhaseDelivery::IndexedReturn;
         self
     }
 
@@ -1102,13 +1111,21 @@ impl ResponsesSseConverter {
         Ok(())
     }
 
-    /// Give block `pos` the single open wire slot. Caller guarantees it is free.
+    /// Only the internal Responses adapter accepts overlapping text. It can
+    /// route every delta and late stop by index without occupying the slot.
     fn start_wire(&mut self, out: &mut Vec<u8>, pos: usize) {
+        if self.blocks[pos].wire_index.is_some() {
+            return; // Resume the same item, not a second public start.
+        }
+        if !matches!(self.phase_delivery, PhaseDelivery::IndexedReturn)
+            || self.blocks[pos].kind != BlockKind::Text
+        {
+            self.open_pos = Some(pos);
+        }
         let index = self.next_index;
         self.next_index += 1;
         self.blocks[pos].wire_index = Some(index);
         self.blocks[pos].wired = true;
-        self.open_pos = Some(pos);
         if self.blocks[pos].kind == BlockKind::ToolUse {
             self.announced_tool_ids
                 .push(self.blocks[pos].tool_id.clone());
@@ -1149,13 +1166,9 @@ impl ResponsesSseConverter {
         );
     }
 
-    /// Emit block `pos`'s un-emitted payload tail — but only while it holds the
-    /// wire. Anything else stays buffered until [`Self::flush_pending`] gives
-    /// it the wire; it is never dropped and never merged into another block.
+    /// Emit only to the block's own live index. A block without one stays
+    /// buffered until `flush_pending` gives it the wire.
     fn pump(&mut self, out: &mut Vec<u8>, pos: usize) {
-        if self.open_pos != Some(pos) {
-            return;
-        }
         let Some(index) = self.blocks[pos].wire_index else {
             return;
         };
@@ -1172,11 +1185,14 @@ impl ResponsesSseConverter {
         self.delta(out, index, delta);
     }
 
-    /// Flush and close whatever holds the wire.
+    /// Flush and close whatever holds the single Messages wire slot.
     fn close_wire(&mut self, out: &mut Vec<u8>) {
-        let Some(pos) = self.open_pos else {
-            return;
-        };
+        if let Some(pos) = self.open_pos {
+            self.close_block(out, pos);
+        }
+    }
+
+    fn close_block(&mut self, out: &mut Vec<u8>, pos: usize) {
         self.pump(out, pos);
         if let Some(index) = self.blocks[pos].wire_index.take() {
             // A confirmed no-argument call has no deltas. Spell its empty
@@ -1207,13 +1223,17 @@ impl ResponsesSseConverter {
                     json!({"type": "signature_delta", "signature": signature}),
                 );
             }
-            Self::emit(
-                out,
-                "content_block_stop",
-                &json!({"type": "content_block_stop", "index": index}),
-            );
+            let mut stop = json!({"type": "content_block_stop", "index": index});
+            if matches!(self.phase_delivery, PhaseDelivery::IndexedReturn) {
+                if let Some(phase) = &self.blocks[pos].phase {
+                    stop[super::responses_request::PHASE_FIELD] = json!(phase);
+                }
+            }
+            Self::emit(out, "content_block_stop", &stop);
         }
-        self.open_pos = None;
+        if self.open_pos == Some(pos) {
+            self.open_pos = None;
+        }
     }
 
     // A block start cannot be retracted or amended. Keep later blocks behind
@@ -1281,8 +1301,17 @@ impl ResponsesSseConverter {
         self.start_wire(out, pos);
     }
 
-    /// Position of the first block still owed to the client: one that has
-    /// never reached the wire, or one holding un-emitted bytes.
+    fn ready_to_close(&self, block: &AggBlock) -> bool {
+        // An ID-only close can still owe a text suffix, even when the phase
+        // is known. Keep its index until the snapshot or the terminal drain.
+        block.state == BlockState::Done
+            && (block.kind != BlockKind::Text
+                || (block.snapshot
+                    && (!matches!(self.phase_delivery, PhaseDelivery::IndexedReturn)
+                        || block.phase.is_some())))
+    }
+
+    /// The first block owed a start, more bytes or a deferred text stop.
     ///
     /// "Never wired" is load-bearing. A block whose whole payload is empty —
     /// an argument-less `function_call` buffered behind another live tool —
@@ -1291,13 +1320,15 @@ impl ResponsesSseConverter {
     /// telling a non-streaming client about a tool call a streaming client
     /// never saw.
     fn next_pending(&self) -> Option<usize> {
-        (0..self.blocks.len())
-            .find(|&i| !self.blocks[i].wired || !self.blocks[i].unemitted().is_empty())
+        self.blocks.iter().position(|b| {
+            !b.wired
+                || !b.unemitted().is_empty()
+                || (b.wire_index.is_some() && self.ready_to_close(b))
+        })
     }
 
-    /// Drain buffered items onto the wire in upstream item order, for as long
-    /// as the slot is free. An item that upstream has already finished is
-    /// closed immediately; one still receiving deltas is left open for them.
+    /// Drain ready blocks in item order until the wire is occupied. Indexed
+    /// text can stay open for more deltas or a phase without taking the slot.
     fn flush_pending(&mut self, out: &mut Vec<u8>) {
         if self.open_pos.is_some_and(|pos| {
             let block = &self.blocks[pos];
@@ -1317,11 +1348,10 @@ impl ResponsesSseConverter {
                 return;
             }
             self.start_wire(out, pos);
-            self.pump(out, pos);
-            if self.blocks[pos].state == BlockState::Done {
-                self.close_wire(out);
+            if self.ready_to_close(&self.blocks[pos]) {
+                self.close_block(out, pos);
             } else {
-                return;
+                self.pump(out, pos);
             }
         }
     }
@@ -1330,10 +1360,14 @@ impl ResponsesSseConverter {
     /// every opened block closes, before the `message_delta` tail.
     fn flush_all(&mut self, out: &mut Vec<u8>) {
         self.close_wire(out);
-        while let Some(pos) = self.next_pending() {
-            self.start_wire(out, pos);
-            self.pump(out, pos);
-            self.close_wire(out);
+        // Terminal validation is complete. Closing a block cannot make an
+        // earlier one pending, so visit each parked index exactly once.
+        for pos in 0..self.blocks.len() {
+            let b = &self.blocks[pos];
+            if !b.wired || !b.unemitted().is_empty() || b.wire_index.is_some() {
+                self.start_wire(out, pos);
+                self.close_block(out, pos);
+            }
         }
     }
 
@@ -3376,6 +3410,96 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn responses_return_path_streams_text_before_the_phase_arrives() {
+        let mut c = ResponsesSseConverter::new()
+            .with_phase_replay(Some(ResponsesFlavor::Grok))
+            .with_indexed_return();
+        let mut turn = text_only_turn();
+        for f in &turn[..2] {
+            c.on_event(&event(f));
+        }
+        let first = String::from_utf8(c.on_event(&event(&turn[2]))).unwrap();
+        assert!(first.contains("hello"));
+        let part = json!({"type":"response.content_part.done", "item_id":"msg_1",
+                          "part":{"type":"output_text", "text":"hello"}});
+        assert!(c.on_event(&event(&part)).is_empty());
+        assert!(c.on_event(&event(&turn[3])).is_empty());
+        turn[3]["item"]["phase"] = json!("partial_answer");
+        turn[4]["response"]["output"] = json!([turn[3]["item"]]);
+        let (_, events) = run_with(c, &turn[4..]);
+        assert_eq!(
+            types(&events),
+            ["content_block_stop", "message_delta", "message_stop"]
+        );
+        assert_eq!(events[0].1["llmux_phase"], "grok:partial_answer");
+    }
+
+    #[test]
+    fn indexed_text_with_a_phase_still_waits_for_a_missing_snapshot() {
+        let mut frames = text_only_turn();
+        frames[1]["item"]["phase"] = json!("final_answer");
+        frames[2]["delta"] = json!("한");
+        frames[4]["response"]["output"] = json!([{"type":"message","id":"msg_1",
+            "content":[{"type":"output_text","text":"한글"}]}]);
+        let (c, events) = run_with(
+            ResponsesSseConverter::new()
+                .with_phase_replay(Some(ResponsesFlavor::Grok))
+                .with_indexed_return(),
+            &frames,
+        );
+        assert_eq!(c.error_message(), None);
+        assert_eq!(streamed_text(&events), "한글");
+        assert_eq!(
+            types(&events),
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        assert_eq!(
+            find(&events, "content_block_stop")["llmux_phase"],
+            "grok:final_answer"
+        );
+    }
+
+    #[test]
+    fn responses_return_path_late_phases_do_not_block_the_next_delta() {
+        let mut c = ResponsesSseConverter::new()
+            .with_phase_replay(Some(ResponsesFlavor::Grok))
+            .with_indexed_return();
+        for frame in &text_only_turn()[..4] {
+            c.on_event(&event(frame));
+        }
+        // No announcement: the next item's first delta must itself open the block.
+        let delta = json!({"type":"response.output_text.delta","item_id":"next","output_index":1,"delta":"world"});
+        let live = String::from_utf8(c.on_event(&event(&delta))).unwrap();
+        assert!(live.contains("world"), "second delta stalled: {live}");
+        let mut next = json!({"id":"next","type":"message"});
+        c.on_event(&event(
+            &json!({"type":"response.output_item.done","item":next}),
+        ));
+        next["phase"] = json!("final_answer");
+        let (_, events) = run_with(
+            c,
+            &[json!({"type":"response.completed","response":{"output":[
+            next, {"id":"msg_1","type":"message","phase":"commentary"}]}})],
+        );
+        let stops: std::collections::BTreeMap<_, _> = events
+            .iter()
+            .filter(|(kind, _)| kind == "content_block_stop")
+            .map(|(_, v)| (v["index"].as_u64().unwrap(), &v["llmux_phase"]))
+            .collect();
+        assert_eq!(stops.len(), 2);
+        assert_eq!(stops[&0], "grok:commentary");
+        assert_eq!(stops[&1], "grok:final_answer");
     }
 
     #[test]

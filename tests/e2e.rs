@@ -6543,6 +6543,9 @@ async fn compatibility_grok_strict_mode_rejects_thinking_config() {
     compat_strict_rejects_thinking_config(CompatFlavor::Grok).await;
 }
 
+#[path = "e2e/translated_controls.rs"]
+mod translated_controls;
+
 // .prd/codex-frontend/trace.md T1: full native protocol survives the real HTTP boundary.
 #[tokio::test]
 async fn responses_native_preserves_custom_tools_reasoning_and_usage() {
@@ -6684,6 +6687,39 @@ async fn responses_native_cap_is_reported_or_rejected_under_strict() {
     let sent: serde_json::Value = serde_json::from_slice(&mock.seen()[0].body).unwrap();
     assert!(sent.get("max_output_tokens").is_none());
     assert_eq!(sent["input"][0]["content"][0]["text"], "hi");
+}
+
+#[tokio::test]
+async fn responses_native_null_cap_is_unset_in_both_modes() {
+    let mock = MockUpstream::spawn().await;
+    let proxy =
+        Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
+    for (cap, status) in [
+        (serde_json::json!(0), 400),
+        (serde_json::json!("1"), 400),
+        (serde_json::Value::Null, 200),
+    ] {
+        for mode in ["strict", "compat"] {
+            let before = mock.seen().len();
+            if status == 200 {
+                mock.push(ScriptedResponse::sse_codex(CODEX_RESPONSES_SSE, 7, &[]));
+            }
+            let body = serde_json::json!({"model":"sol","input":"hi","max_output_tokens":cap});
+            let response = translated_controls::post(&proxy, &body, mode).await;
+            assert_eq!(response.status(), status, "{mode}, cap={cap}");
+            assert!(!response.headers().contains_key("x-llmux-omitted-fields"));
+            assert!(!response
+                .headers()
+                .contains_key("x-llmux-compatibility-warnings"));
+            let _ = response.bytes().await.unwrap();
+            assert_eq!(mock.seen().len(), before + usize::from(status == 200));
+            if status == 200 {
+                let wire: serde_json::Value =
+                    serde_json::from_slice(&mock.seen()[before].body).unwrap();
+                assert!(wire.get("max_output_tokens").is_none());
+            }
+        }
+    }
 }
 
 #[tokio::test]
