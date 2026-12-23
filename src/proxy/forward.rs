@@ -6133,6 +6133,12 @@ mod tests {
     #[test]
     fn picker_windows_require_matching_served_rows_and_respect_alternate_caps() {
         use BackendGroup::*;
+        // The alias moves with every model sweep; the picker names its owner.
+        let (opus, ..) = crate::catalog::CLAUDE_MODELS
+            .iter()
+            .find(|(_, aliases, ..)| aliases.contains(&"opus"))
+            .unwrap();
+        let windows = format!("gpt-6.3-astra=272000,gpt-6.3-astra[1m]=600000,gpt-6.2-sol[1m]=400000,grok-4.7=200000,grok-4.6=500001,{opus}=200000,gemini-4-neon-high=200000,or-free=100000");
         for (group, requested, served, expected) in [
             (Codex, "gpt-6.3[1m]", "gpt-6.3-astra", Some(600000)),
             (Codex, "gpt-unknown[1m]", "gpt-6.3-astra", None),
@@ -6146,8 +6152,10 @@ mod tests {
         ] {
             let mut ctx = ctx_for_group(requested, group);
             ctx.served_by = Some(group);
-            ctx.headers.insert(crate::catalog::CODEX_WINDOWS_HEADER, HeaderValue::from_static(
-                "gpt-6.3-astra=272000,gpt-6.3-astra[1m]=600000,gpt-6.2-sol[1m]=400000,grok-4.7=200000,grok-4.6=500001,claude-opus-5-5[1m]=200000,gemini-4-neon-high=200000,or-free=100000"));
+            ctx.headers.insert(
+                crate::catalog::CODEX_WINDOWS_HEADER,
+                HeaderValue::from_str(&windows).unwrap(),
+            );
             let variant = ctx.context_model(Some(served));
             assert_eq!(ctx.picker_window(Some(served), variant.as_deref()), None);
             ctx.native = Some(ingress::NativeInput::Responses(serde_json::json!({})));
