@@ -760,6 +760,12 @@ pub struct DashboardDoc {
     /// the client defaults effects ON.
     #[serde(default = "default_true")]
     pub tui_effects: bool,
+    /// Live `tui_theme`: the colours both TUI backends draw this daemon's
+    /// dashboard with. This daemon always sends it. Absent means an older
+    /// daemon, which has no themes: the client draws classic, never the
+    /// config default, and its Config row is read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tui_theme: Option<crate::config::TuiTheme>,
     /// Config `tui_gradient` (UI-8): gradient drift speed + base colors,
     /// carried like `tui_effects` so both TUI backends honor it. Additive:
     /// absent in docs from an older daemon → the built-in defaults.
@@ -1870,6 +1876,8 @@ pub struct DocMeta {
     /// Config `tui_effects`: whether the TUI plays cosmetic animations. See
     /// [`DashboardDoc::tui_effects`].
     pub tui_effects: bool,
+    /// Live `tui_theme`. See [`DashboardDoc::tui_theme`].
+    pub tui_theme: crate::config::TuiTheme,
     /// Config `tui_gradient` (UI-8). See [`DashboardDoc::tui_gradient`].
     pub tui_gradient: crate::config::TuiGradient,
     /// Config `show_fable_weekly` (fable-usage U9a): whether the TUI renders
@@ -2572,6 +2580,7 @@ pub(crate) fn dashboard_doc(
         usage_stats,
         email_anonymous: meta.email_anonymous,
         tui_effects: meta.tui_effects,
+        tui_theme: Some(meta.tui_theme),
         tui_gradient: meta.tui_gradient.clone(),
         show_fable_weekly: meta.show_fable_weekly,
         domain_abbrev: meta.domain_abbrev.clone(),
@@ -2685,6 +2694,7 @@ pub(crate) fn build_doc(state: &AppState, now: SystemTime) -> DashboardDoc {
             .settings_live
             .tui_effects
             .load(std::sync::atomic::Ordering::Relaxed),
+        tui_theme: state.settings_live.tui_theme(),
         tui_gradient: state.config.tui_gradient.clone(),
         // Config-file gate (fable-usage U9a). No runtime toggle / endpoint by
         // design — a default-ON config field is the whole TUI-side ask — so
@@ -2820,6 +2830,7 @@ mod tests {
             pricing_overrides: HashMap::new(),
             email_anonymous: false,
             tui_effects: true,
+            tui_theme: crate::config::TuiTheme::New,
             tui_gradient: crate::config::TuiGradient::default(),
             show_fable_weekly: true,
             domain_abbrev: crate::config::default_domain_abbrev(),

@@ -238,6 +238,8 @@ impl UsageTotals {
 #[derive(Debug)]
 pub struct SettingsLive {
     pub tui_effects: AtomicBool,
+    /// `true` = the dark violet theme (config `tui_theme`).
+    pub tui_theme_new: AtomicBool,
     pub show_fable_weekly: AtomicBool,
     /// `true` = quota gauges fill with REMAINING (config `quota_display`).
     pub quota_remaining: AtomicBool,
@@ -259,6 +261,9 @@ impl SettingsLive {
     fn from_config(config: &Config) -> Self {
         Self {
             tui_effects: AtomicBool::new(config.tui_effects),
+            tui_theme_new: AtomicBool::new(
+                config.tui_theme.unwrap_or_default() == crate::config::TuiTheme::New,
+            ),
             show_fable_weekly: AtomicBool::new(config.show_fable_weekly),
             quota_remaining: AtomicBool::new(
                 config.quota_display == crate::config::QuotaDisplay::Remaining,
@@ -269,6 +274,14 @@ impl SettingsLive {
             fable_weekly_max: AtomicU64::new(config.scheduler.fable_weekly_max.to_bits()),
             usage_max_age_secs: AtomicU64::new(config.scheduler.usage_max_age_secs),
             save_until: Arc::new(AtomicU64::new(config.scheduler.save_until.unwrap_or(0))),
+        }
+    }
+
+    pub fn tui_theme(&self) -> crate::config::TuiTheme {
+        if self.tui_theme_new.load(Ordering::Relaxed) {
+            crate::config::TuiTheme::New
+        } else {
+            crate::config::TuiTheme::Classic
         }
     }
 
@@ -4221,6 +4234,14 @@ pub struct SettingsRequest {
     /// mirrors it into its pixelization). See `Config::email_anonymous`.
     pub email_anonymous: Option<bool>,
     pub tui_effects: Option<bool>,
+    /// `"classic"` | `"new"`. An explicit `null` is refused, so the client
+    /// leaves the key out when it has no theme to set.
+    #[serde(
+        default,
+        deserialize_with = "not_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tui_theme: Option<String>,
     pub show_fable_weekly: Option<bool>,
     /// `"used"` | `"remaining"`.
     pub quota_display: Option<String>,
@@ -4245,6 +4266,15 @@ pub struct SettingsRequest {
     pub codex_upstream: Option<String>,
     pub proxy_port: Option<u16>,
     pub proxy_max_request_bytes: Option<u64>,
+}
+
+/// A field that may be left out of a request, but not sent as `null`.
+fn not_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 /// The `POST /llmux/settings` acknowledgment. TYPED on both sides: the TUI
@@ -4276,6 +4306,17 @@ pub fn apply_settings(
     state: &AppState,
     req: &SettingsRequest,
 ) -> Result<(Vec<&'static str>, Vec<&'static str>), String> {
+    apply_settings_in(state, req, crate::demo::enabled())
+}
+
+/// [`apply_settings`] with demo mode as an argument. Demo mode suppresses
+/// config writes, so a theme change there could only pretend to be saved: it
+/// is refused, whatever else the request carries.
+fn apply_settings_in(
+    state: &AppState,
+    req: &SettingsRequest,
+    demo: bool,
+) -> Result<(Vec<&'static str>, Vec<&'static str>), String> {
     use std::sync::atomic::Ordering;
     // ---- validate everything BEFORE writing anything (atomic apply). ----
     let quota = match req.quota_display.as_deref() {
@@ -4283,6 +4324,13 @@ pub fn apply_settings(
         Some("used") => Some(crate::config::QuotaDisplay::Used),
         Some("remaining") => Some(crate::config::QuotaDisplay::Remaining),
         Some(other) => return Err(format!("quota_display: unknown value {other:?}")),
+    };
+    let theme = match req.tui_theme.as_deref() {
+        None => None,
+        Some(_) if demo => return Err("tui_theme: read-only in demo mode".into()),
+        Some("classic") => Some(crate::config::TuiTheme::Classic),
+        Some("new") => Some(crate::config::TuiTheme::New),
+        Some(other) => return Err(format!("tui_theme: unknown value {other:?}")),
     };
     for (name, v) in [
         ("seven_day_max", req.seven_day_max),
@@ -4369,6 +4417,7 @@ pub fn apply_settings(
         let req_clone = SettingsRequest {
             email_anonymous: req.email_anonymous,
             tui_effects: req.tui_effects,
+            tui_theme: req.tui_theme.clone(),
             show_fable_weekly: req.show_fable_weekly,
             quota_display: req.quota_display.clone(),
             routing_enabled: req.routing_enabled,
@@ -4394,6 +4443,9 @@ pub fn apply_settings(
             }
             if let Some(v) = r.tui_effects {
                 c.tui_effects = v;
+            }
+            if theme.is_some() {
+                c.tui_theme = theme;
             }
             if let Some(v) = r.show_fable_weekly {
                 c.show_fable_weekly = v;
@@ -4458,6 +4510,11 @@ pub fn apply_settings(
     if let Some(v) = req.tui_effects {
         live.tui_effects.store(v, Ordering::Relaxed);
         applied.push("tui_effects");
+    }
+    if let Some(theme) = theme {
+        live.tui_theme_new
+            .store(theme == crate::config::TuiTheme::New, Ordering::Relaxed);
+        applied.push("tui_theme");
     }
     if let Some(v) = req.show_fable_weekly {
         live.show_fable_weekly.store(v, Ordering::Relaxed);
@@ -8373,6 +8430,101 @@ mod tests {
         assert_eq!(on_disk.scheduler.seven_day_max, 0.5);
         assert_eq!(on_disk.raw_io.max_body_bytes, 1_048_576);
         assert_eq!(on_disk.accounts.len(), 1, "accounts survive the merge");
+    }
+
+    /// `POST /llmux/settings` `{"tui_theme":…}`: persisted, live on the next
+    /// dashboard document, reported as applied (never as restart-required),
+    /// with the Islands echo untouched. The daemon always sends the theme,
+    /// also when its config names none.
+    #[tokio::test]
+    async fn tui_theme_setting_persists_applies_live_and_reaches_the_document() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let state = endpoint_state(&path, vec![oauth_account("a")]);
+        let shown = || {
+            let doc = crate::dashboard::build_doc(&state, SystemTime::now());
+            serde_json::to_value(&doc).expect("json")["tui_theme"].clone()
+        };
+        assert_eq!(shown(), "new", "a config that names no theme");
+        assert_eq!(
+            crate::config::load_path(&path).expect("reload").tui_theme,
+            None
+        );
+
+        for name in ["classic", "new"] {
+            let req: SettingsRequest =
+                serde_json::from_value(serde_json::json!({ "tui_theme": name })).expect("request");
+            let response = settings_endpoint(State(state.clone()), axum::extract::Json(req)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response_json(response).await,
+                serde_json::json!({
+                    "ok": true,
+                    "applied": ["tui_theme"],
+                    "restart_required": [],
+                    "email_anonymous": false
+                })
+            );
+            assert_eq!(shown(), name);
+            let on_disk = crate::config::load_path(&path).expect("reload");
+            assert_eq!(on_disk.tui_theme.map(|t| t.as_str()), Some(name));
+            assert_eq!(on_disk.accounts.len(), 1, "accounts survive the merge");
+        }
+    }
+
+    /// A refused theme changes nothing, on disk or live: an unknown name is a
+    /// 400 that names the field and takes a valid setting in the same request
+    /// down with it; `null` is not "leave it"; and demo mode, whose config
+    /// writes never reach the disk, refuses every request that carries one
+    /// while it still takes the other settings.
+    #[tokio::test]
+    async fn tui_theme_setting_refusals_change_nothing() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let state = endpoint_state(&path, vec![oauth_account("a")]);
+        let before = std::fs::read_to_string(&path).expect("seeded config");
+        let unchanged = |what: &str| {
+            let live = &state.settings_live;
+            assert_eq!(live.tui_theme(), crate::config::TuiTheme::New, "{what}");
+            assert!(live.tui_effects.load(Ordering::Relaxed), "{what}");
+            let now = std::fs::read_to_string(&path).expect("config");
+            assert_eq!(now, before, "{what}");
+        };
+        let mixed = |theme: &str| SettingsRequest {
+            tui_theme: Some(theme.into()),
+            tui_effects: Some(false),
+            ..Default::default()
+        };
+
+        for bad in ["", "New", "dark"] {
+            let response =
+                settings_endpoint(State(state.clone()), axum::extract::Json(mixed(bad))).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad:?}");
+            let body = response_json(response).await.to_string();
+            assert!(body.contains("tui_theme"), "{body}");
+            unchanged(bad);
+        }
+
+        assert!(serde_json::from_str::<SettingsRequest>(r#"{"tui_theme":null}"#).is_err());
+        // The TUI writes its unset fields out; the theme must not be one of
+        // them, or every other setting it sends would be refused.
+        let other = serde_json::to_string(&SettingsRequest {
+            tui_effects: Some(false),
+            ..Default::default()
+        })
+        .expect("json");
+        assert!(!other.contains("tui_theme"), "{other}");
+        serde_json::from_str::<SettingsRequest>(&other).expect("round trip");
+
+        let refused = apply_settings_in(&state, &mixed("classic"), true).expect_err("demo mode");
+        assert_eq!(refused, "tui_theme: read-only in demo mode");
+        unchanged("demo mode");
+        let effects = SettingsRequest {
+            tui_effects: Some(false),
+            ..Default::default()
+        };
+        let (applied, _) = apply_settings_in(&state, &effects, true).expect("other settings");
+        assert_eq!(applied, vec!["tui_effects"]);
     }
 
     #[tokio::test]

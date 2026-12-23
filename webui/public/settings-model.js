@@ -81,6 +81,9 @@ export function rows(doc, reset = 'countdown') {
     '터미널과 Islands의 화면 표시만 바뀝니다. 저장된 주소는 유지됩니다.', doc.email_anonymous);
   add('display', 'TuiEffects', 'tui_effects', '터미널 효과',
     '터미널 대시보드의 시각 효과를 사용합니다.', doc.tui_effects);
+  add('display', 'TuiTheme', 'tui_theme', '터미널 색상 테마',
+    '새 테마는 어두운 보라색 바탕을 쓰고, 기존은 터미널 색상을 그대로 씁니다.', doc.tui_theme,
+    segment({ new:'새 테마', classic:'기존' }));
   add('display', 'FableWeekly', 'show_fable_weekly', 'Fable 주간 막대',
     '터미널에서 Fable 주간 한도를 따로 표시합니다.', doc.show_fable_weekly);
   add('display', 'GradientSpeed', 'tui_gradient_speed', '그라데이션 속도',

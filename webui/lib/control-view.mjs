@@ -171,7 +171,7 @@ export async function readControl(request, admin, configPath, key) {
   view.account_management = keyData.account_management === true;
   if (saved) view.saved_settings = saved;
   view.codex_models = models;
-  Object.assign(view, pick(doc,'version current quota_display','port refresh_ahead_secs evaluate_tick_secs',
+  Object.assign(view, pick(doc,'version current quota_display tui_theme','port refresh_ahead_secs evaluate_tick_secs',
     'email_anonymous tui_effects show_fable_weekly'));
   const lane = /^(?:claude|codex|grok|gemini|openrouter)(?:\/[a-zA-Z0-9_:.\-]+)?$/;
   for (const key of ['current_by_group','current_by_lane']) {

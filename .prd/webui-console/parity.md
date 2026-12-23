@@ -26,6 +26,7 @@ against the same isolated Rust router.
 | ResetDisplay | 한도 초기화 시각 | tab | `sessionStorage["llmux-reset-format"]` |
 | EmailMask | 이메일 가리기 | live | `settings.email_anonymous` |
 | TuiEffects | 터미널 효과 | live | `settings.tui_effects` |
+| TuiTheme | 터미널 색상 테마 | live | `settings.tui_theme` |
 | FableWeekly | Fable 주간 막대 | live | `settings.show_fable_weekly` |
 | GradientSpeed | 그라데이션 속도 | restart | `settings.tui_gradient_speed` |
 | RawIoEnabled | 요청·응답 원문 기록 | live | `settings.raw_io_enabled` |

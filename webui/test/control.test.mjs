@@ -38,7 +38,7 @@ async function setup(t) {
     activity: { prompt: 'PRIVATE' }, port: 6789, upstream: 'https://api.example.test',
     select_params: { seven_day_max: 0.6, mode: 'default', raw: 'PRIVATE' },
     config_facts: { routing_enabled: false, routing_default_group: 'claude', credential: 'PRIVATE' },
-    tui_effects: true, quota_display: 'remaining', email_anonymous: false,
+    tui_effects: true, tui_theme: 'classic', quota_display: 'remaining', email_anonymous: false,
     codex: { available: true, fast: false, model: 'gpt-6.3-astra', token: 'PRIVATE' },
     grok: { available: true, model: 'grok' }
   };
@@ -129,6 +129,7 @@ test('role changes cannot reveal hidden subscriptions, private history or arbitr
       assert.equal(view.saved_settings.codex_upstream, undefined);
       assert.equal(view.config_facts.routing_enabled, false);
       assert.equal(view.tui_effects, true);
+      assert.equal(view.tui_theme, 'classic');
       assert.ok(view.codex_models.includes('gpt-6.3-astra'));
     }
   }
@@ -219,9 +220,9 @@ test('daemon outages, malformed success and redirects cannot masquerade as an em
   await refused(post('settings',{tui_effects:false}), 500);
 });
 
-test('all seventeen editable fields require the matching live or restart receipt', async t => {
+test('all eighteen editable fields require the matching live or restart receipt', async t => {
   const { post, routes, writes } = await setup(t);
-  const live = { email_anonymous: true, tui_effects: true, show_fable_weekly: false,
+  const live = { email_anonymous: true, tui_effects: true, tui_theme: 'new', show_fable_weekly: false,
     quota_display:'remaining', routing_enabled: true, raw_io_enabled: false,
     seven_day_max:0, fable_weekly_max:1, usage_max_age_secs:5 };
   const restart = { raw_io_max_body_bytes:1024, routing_default_group:'gemini', routing_on_empty_group:'fallback',
@@ -245,7 +246,7 @@ test('all seventeen editable fields require the matching live or restart receipt
 
 test('rejects inert fields, coercion, secret URLs and out-of-range values before a write', async t => {
   const { post, writes } = await setup(t);
-  for (const body of [{}, {quota_display:null}, {raw_io_retention_days:7}, {proxy_port:0}, {proxy_port:65536},
+  for (const body of [{}, {quota_display:null}, {tui_theme:'dark'}, {tui_theme:null}, {raw_io_retention_days:7}, {proxy_port:0}, {proxy_port:65536},
     {proxy_port:'80'}, {proxy_port:88.4}, {raw_io_enabled:1}, {usage_max_age_secs:4}, {usage_max_age_secs:3601},
     {seven_day_max:1.01}, {fable_weekly_max:-0.01}, {raw_io_max_body_bytes:1023}, {proxy_max_request_bytes:65535},
     {tui_gradient_speed:10.1}, {routing_on_empty_group:'fail'}, {routing_default_group:'test'},
