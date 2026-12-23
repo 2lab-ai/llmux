@@ -7462,6 +7462,44 @@ async fn responses_disconnect_releases_lease_without_waiting_for_idle_timeout() 
     .expect("disconnect releases the account before the 120s idle timer");
 }
 
+/// The codex client hangs up on an error code it knows, before the provider's
+/// own ending arrives. The turn still failed.
+#[tokio::test]
+async fn a_native_error_counts_as_a_failure_when_the_client_hangs_up() {
+    for (event, aborted) in [
+        (
+            r#"{"type":"error","error":{"code":"server_is_overloaded","message":"busy"}}"#,
+            true,
+        ),
+        (
+            r#"{"type":"response.in_progress","response":{"id":"r1"}}"#,
+            false,
+        ),
+    ] {
+        let mock = MockUpstream::spawn().await;
+        mock.push(ScriptedResponse::SseThenStall { prefix: format!(
+            "data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"r1\"}}}}\n\ndata: {event}\n\n"
+        ) });
+        let proxy =
+            Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
+        let mut reply = reqwest::Client::new()
+            .post(proxy.url("/v1/responses"))
+            .bearer_auth(E2E_ADMIN_KEY)
+            .json(&serde_json::json!({"model":"sol","input":"hi","stream":true}))
+            .send()
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains(event) {
+            seen.extend_from_slice(&reply.chunk().await.unwrap().expect("relayed as sent"));
+        }
+        drop(reply);
+        let doc = accounting_doc(&proxy).await;
+        let row = finished_row(&doc);
+        assert_eq!(row["aborted"].as_bool().unwrap_or(false), aborted, "{row}");
+    }
+}
+
 #[tokio::test]
 async fn responses_native_cap_is_reported_or_rejected_under_strict() {
     let mock = MockUpstream::spawn().await;

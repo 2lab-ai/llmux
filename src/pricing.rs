@@ -803,8 +803,8 @@ const SONNET_5_6: ModelPrice = ModelPrice::new(2.0, 10.0, 0.10, 2.5)
 /// these ids must NOT fall to the `claude-opus-` prefix fallback.
 const OPUS_4_1: ModelPrice = ModelPrice::new(15.0, 75.0, 1.50, 18.75).with_extended(30.0);
 /// Sonnet-tier rates {3.0, 15.0, 0.3, 3.75, 1h 6.0} — the 4.x generation
-/// (`claude-sonnet-4-6` / `-4-5`) and the `claude-sonnet-` prefix fallback.
-/// 1h writes $6 (pricing page, read 2026-11-11).
+/// (`claude-sonnet-4-6` / `-4-5` / `-4`) and the `claude-sonnet-` prefix
+/// fallback. 1h writes $6 (pricing page, read 2026-12-23).
 const SONNET_TIER: ModelPrice = ModelPrice::new(3.0, 15.0, 0.3, 3.75)
     .with_extended(6.0)
     .with_us_inference(CLAUDE_US_ONLY);
@@ -1242,7 +1242,9 @@ pub(crate) fn exact_price(model_norm_lower: &str) -> Option<ModelPrice> {
         "claude-sonnet-5-6" => Some(SONNET_5_6),
         "claude-sonnet-5-5" => Some(SONNET_5_5),
         "claude-sonnet-5" => Some(SONNET_5),
-        "claude-sonnet-4-6" | "claude-sonnet-4-5" => Some(SONNET_TIER),
+        "claude-sonnet-4-6" | "claude-sonnet-4-5" | "claude-sonnet-4" | "claude-sonnet-4-0" => {
+            Some(SONNET_TIER)
+        }
         "claude-haiku-5-5" => Some(HAIKU_5_5),
         // Records from before the 2026-10-23 float (accounting never floats).
         "claude-haiku-4-5" => Some(HAIKU_TIER),
@@ -2142,6 +2144,7 @@ mod tests {
         for (group, model, per_m, group_rate) in [
             ("claude", "opus", Some(4.0), false),
             ("claude", "claude-opus-5-5-20261007", Some(4.0), false),
+            ("claude", "claude-sonnet-4-20250514", Some(3.0), false),
             ("claude", "claude-opus-6", Some(5.0), true),
             ("claude", "claude-future-9", Some(5.0), true),
             ("codex", "gpt-6.2-sol", Some(2.0), false),

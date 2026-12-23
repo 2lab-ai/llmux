@@ -221,7 +221,9 @@ export async function run(input, runtime, output = process.stdout) {
         // delta. Preserve that partial response and its honest stop reason.
         if (item.error === 'max_output_tokens' && started) continue;
         const code = sdkErrorCode(item) ?? 'unknown';
-        await failure(errorStatus(code), 'Claude Agent SDK request failed (' + code + ').', code); break;
+        // The one SDK text a client acts on: codex compacts when it reads this.
+        const tooLong = code === 'invalid_request' && /^prompt is too long\b/i.test(item.message?.content?.[0]?.text ?? '');
+        await failure(errorStatus(code), tooLong ? 'Prompt is too long.' : 'Claude Agent SDK request failed (' + code + ').', code); break;
       }
       if (item.type === 'rate_limit_event' && item.rate_limit_info?.status === 'rejected') { await failure(429,'Claude account rate limit exceeded.','rate_limit'); break; }
       if (item.type === 'system' && item.subtype === 'api_retry') { await failure(sdkErrorCode(item) ? errorStatus(item) : item.error_status ?? 502,'Claude Agent SDK upstream request failed.',sdkErrorCode(item)); break; }

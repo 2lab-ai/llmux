@@ -132,12 +132,13 @@ Besides a normal completion:
   Claude Code 2.1.357 then sent the same prompt 11 times in 140 seconds and
   gave up, on every later turn too. Now it compacts and answers in the same
   turn (both measured through llmux against a local mock provider).
-- **Another refusal by Codex.** `invalid_prompt` and the policy codes are
-  `invalid_request_error` too. Claude Code shows the reason at once instead of
-  resending the request.
+- **Another refusal by Codex.** `invalid_prompt`, the policy codes and the
+  audio codes are `invalid_request_error` too. Claude Code shows the reason at
+  once instead of resending the request.
 - **An `error` event from Codex.** Responses clients receive it as sent, and
   the provider's own ending decides the outcome. If the stream stops without
-  one, llmux adds `response.failed` with the code and message of that event.
+  one, or sends a bare `[DONE]`, llmux adds `response.failed` with the code and
+  message of that event.
   Messages has no such event, so there it ends the turn.
 - **A refusal.** Codex and Grok send refusal text in its own field. Messages
   clients receive it as assistant text with `stop_reason: refusal`. When a
@@ -159,10 +160,13 @@ guarantees. See
 `native_partial_output_survives_a_completion_envelope`,
 `an_oversized_prompt_tells_each_client_to_compact`,
 `a_refused_request_is_not_reported_as_a_server_error`,
+`a_refused_request_keeps_its_code`,
+`a_native_error_counts_as_a_failure_when_the_client_hangs_up`,
 `native_error_events_leave_the_outcome_to_the_provider`,
 `refusal_content_is_not_dropped_as_an_empty_message`,
 `a_refusal_ends_the_turn_without_its_calls`,
 `blank_arguments_run_only_when_the_turn_ends_for_a_tool`,
+`a_failed_blank_call_ends_the_turn_once`,
 `blank_and_refused_calls_follow_the_stop_reason`,
 `messages_context_exhaustion_keeps_partial_output_and_counts`,
 `native_gemini_late_usage_survives_without_reopening_content`,
@@ -623,6 +627,7 @@ request (2026-12-15) and openai/codex `models.json` @ 219674a (read 2026-12-23).
 | --- | --- | --- |
 | Reasoning effort, fast tier | the client's choice | the same values, resolved by llmux |
 | Earlier private reasoning | sent back every turn | the same when Claude Code asks for thinking. 2.1.357 does so by default: a local mock got it back at every step of a tool loop and in the next turn. |
+| Progress and final-answer marks (`phase`) on earlier text | sent back | the same since 2026-12-23. Before, they were dropped. OpenAI: "[Dropping the phase can degrade performance](https://developers.openai.com/api/reference/resources/responses/methods/create)." |
 | Answer length (`text.verbosity`) | `low` | `low` since 2026-12-23. Before, nothing was sent and the backend chose. |
 | Notes added mid-conversation | `developer` items, in place | the same |
 | `store`, `stream`, encrypted reasoning | off, on, requested | the same |

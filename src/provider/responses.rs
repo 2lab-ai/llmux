@@ -79,18 +79,32 @@ impl Failure {
             .get("error")
             .filter(|e| !e.is_null())
             .unwrap_or(holder);
-        let message = error_message_any_shape(error)?;
+        let code = error["code"].as_str().unwrap_or_default();
+        let message = error_message_any_shape(error).or_else(|| match code {
+            "" => None,
+            // Claude Code compacts on these words.
+            "context_length_exceeded" => {
+                Some("The input exceeds the context window of this model.".into())
+            }
+            code => Some(code.into()),
+        })?;
         // The codex client ends the turn on these instead of resending it
         // (openai/codex `parse_terminal_provider_error` @ 2200e59). Its quota
         // and access codes are left out: another account can still pass.
         let rejected = matches!(
-            error["code"].as_str().unwrap_or_default(),
+            code,
             "context_length_exceeded"
                 | "invalid_prompt"
                 | "content_policy_violation"
                 | "misalignment_policy_violation"
                 | "cyber_policy"
                 | "bio_policy"
+                | "audio_too_large"
+                | "audio_too_short"
+                | "invalid_audio"
+                | "invalid_audio_data"
+                | "invalid_audio_format"
+                | "missing_audio_sample_rate"
         );
         Some(Self { message, rejected })
     }
@@ -2276,6 +2290,7 @@ mod tests {
         for (code, kind) in [
             ("context_length_exceeded", "invalid_request_error"),
             ("cyber_policy", "invalid_request_error"),
+            ("audio_too_large", "invalid_request_error"),
             ("insufficient_quota", "api_error"),
             ("server_is_overloaded", "api_error"),
         ] {
@@ -2292,6 +2307,25 @@ mod tests {
                 );
                 assert_eq!(converter.rejected(), kind == "invalid_request_error");
             }
+        }
+    }
+
+    #[test]
+    fn a_refusal_code_without_a_message_is_still_a_refusal() {
+        for (code, message) in [
+            (
+                "context_length_exceeded",
+                "The input exceeds the context window of this model.",
+            ),
+            ("bio_policy", "bio_policy"),
+        ] {
+            let failed = json!({"type": "response.failed", "response": {"error": {"code": code}}});
+            let (converter, events) = run(&[failed]);
+            assert_eq!(
+                events[0].1["error"],
+                json!({"type": "invalid_request_error", "message": message})
+            );
+            assert!(converter.rejected());
         }
     }
 

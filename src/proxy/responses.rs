@@ -172,12 +172,18 @@ fn error_code(message: &str) -> Option<&'static str> {
         .then_some("context_length_exceeded")
 }
 
-fn error_body(message: &str) -> String {
-    json!({"error":{"type":"invalid_request_error","message":message,"code":error_code(message),"param":null}}).to_string()
+fn error_body(message: &str, code: Option<&str>) -> String {
+    let code = code.or_else(|| error_code(message));
+    json!({"error":{"type":"invalid_request_error","message":message,"code":code,"param":null}})
+        .to_string()
 }
 
 pub fn error(status: StatusCode, message: &str) -> Response {
-    let mut r = Response::new(Body::from(error_body(message)));
+    error_reply(status, error_body(message, None))
+}
+
+fn error_reply(status: StatusCode, body: String) -> Response {
+    let mut r = Response::new(Body::from(body));
     *r.status_mut() = status;
     r.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -883,6 +889,9 @@ impl Converter {
 
     /// Give a stopped call its final input under the client's own tool type.
     fn finish_call(&mut self, out: &mut Vec<u8>, index: usize, args: Value) {
+        if self.done {
+            return; // An earlier call failed the turn and dropped this one.
+        }
         let item = &mut self.output[index];
         let mut snapshot = None;
         if self.tool_search && item["name"] == "tool_search" {
@@ -956,12 +965,12 @@ impl Converter {
         self.fail_with(out, json!({"code":"server_error","message":message}));
     }
 
-    /// The stream ended without a terminal. An error event on the way
-    /// explains it better than its absence.
-    fn cut_off(&mut self, out: &mut Vec<u8>) {
+    /// The stream has no usable ending. An error event on the way explains
+    /// it better than `message`.
+    fn cut_off(&mut self, out: &mut Vec<u8>, message: &str) {
         match self.cause.take() {
             Some(cause) => self.fail_with(out, cause),
-            None => self.fail(out, CUT_OFF),
+            None => self.fail(out, message),
         }
     }
 
@@ -1009,7 +1018,7 @@ impl Converter {
                 return;
             }
             Err(message) => {
-                self.fail(out, message);
+                self.cut_off(out, message);
                 return;
             }
         };
@@ -1286,12 +1295,13 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
             .or_else(|| v["message"].as_str())
             .unwrap_or("llmux upstream failure");
         let detail = super::logging::mask_credentials(detail);
-        let mut out = error(status, &detail);
+        let body = error_body(&detail, v.pointer("/error/code").and_then(Value::as_str));
+        let mut out = error_reply(status, body.clone());
         if let Some(capture) = capture {
             let mut raw = super::sse::RawCapture::new(capture.max_body);
             raw.push(&bytes);
             let mut output = super::sse::RawCapture::new(capture.max_body);
-            output.push(error_body(&detail).as_bytes());
+            output.push(body.as_bytes());
             capture.finish(status, &raw, &output, out.headers());
         }
         if let Some(retry) = headers.get(header::RETRY_AFTER) {
@@ -1356,7 +1366,7 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
                     Ok(Some(v)) => v,
                     Ok(None) => continue,
                     Err(message) => {
-                        converter.fail(&mut out, message);
+                        converter.cut_off(&mut out, message);
                         terminal = converter.terminal.take();
                         break;
                     }
@@ -1416,8 +1426,11 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
         }
         // A native stream relays provider terminals directly, without a
         // buffered terminal. Only a locally generated failure sets its slot.
+        // The codex client hangs up on an error it knows, so a closed channel
+        // excuses the missing terminal only if no error event came first.
         let failed = if native && streaming {
-            converter.terminal.is_some() || (!converter.done && !tx.is_closed())
+            converter.terminal.is_some()
+                || (!converter.done && (converter.cause.is_some() || !tx.is_closed()))
         } else {
             terminal
                 .as_ref()
@@ -1433,7 +1446,7 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
         if streaming {
             if !converter.done && !tx.is_closed() {
                 let mut out = Vec::new();
-                converter.cut_off(&mut out);
+                converter.cut_off(&mut out, CUT_OFF);
                 output_capture.push(&out);
                 let _ = tx.send(Ok(Bytes::from(out))).await;
             }
@@ -1809,8 +1822,9 @@ mod tests {
             let mut events = vec![created.clone(), notice];
             events.extend(last.cloned());
             let wire: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
-            for stream in [true, false] {
-                let mut res = Response::new(Body::from(wire.clone()));
+            for (stream, done) in [(true, false), (false, false), (true, true), (false, true)] {
+                let sent = format!("{wire}{}", if done { "data: [DONE]\n\n" } else { "" });
+                let mut res = Response::new(Body::from(sent.clone()));
                 res.extensions_mut().insert(BackendGroup::Codex);
                 let out = adapt(res, json!({"model":"m","stream":stream}), None).await;
                 let status = out.status();
@@ -1818,7 +1832,7 @@ mod tests {
                 let body = std::str::from_utf8(&bytes).unwrap();
                 if let Some(last) = last {
                     if stream {
-                        assert_eq!(body, wire);
+                        assert_eq!(body, sent);
                     } else {
                         let reply: Value = serde_json::from_str(body).unwrap();
                         assert_eq!(reply, last["response"]);
@@ -1837,6 +1851,10 @@ mod tests {
                     assert_eq!(status, StatusCode::BAD_GATEWAY);
                     serde_json::from_str::<Value>(body).unwrap()["error"].clone()
                 };
+                assert_eq!(
+                    body.matches("response.failed").count(),
+                    usize::from(stream) * 2
+                );
                 assert_eq!(cause["code"], "context_length_exceeded");
                 assert_eq!(cause["message"], "too long");
             }
@@ -1898,6 +1916,58 @@ mod tests {
                     assert_eq!(done[0]["arguments"], "{}");
                 }
             }
+        }
+    }
+
+    /// The first of two waiting calls can fail the turn, which drops the second.
+    #[tokio::test]
+    async fn a_failed_blank_call_ends_the_turn_once() {
+        let mut events = vec![json!({"type":"message_start","message":{"usage":{}}})];
+        for (i, name) in ["apply_patch", "list_tasks"].iter().enumerate() {
+            events.extend([
+                json!({"type":"content_block_start","index":i,"content_block":{"type":"tool_use","id":name,"name":name,"input":{}}}),
+                json!({"type":"content_block_stop","index":i}),
+            ]);
+        }
+        events.extend([
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}),
+            json!({"type":"message_stop"}),
+        ]);
+        let tools = json!([{"type":"custom","name":"apply_patch"},
+            {"type":"function","name":"list_tasks","parameters":{"type":"object"}}]);
+        for stream in [true, false] {
+            let request = json!({"model":"m","stream":stream,"tools":tools});
+            let out = adapt(messages_sse(&events), request, None).await;
+            assert_eq!(out.status().is_success(), stream);
+            let bytes = axum::body::to_bytes(out.into_body(), 16384).await.unwrap();
+            let body = std::str::from_utf8(&bytes).unwrap();
+            assert!(body.contains("malformed custom tool input"), "{body}");
+            let endings = body.matches("event: response.failed").count();
+            assert_eq!(endings, usize::from(stream), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_keeps_its_code() {
+        for (error, code) in [
+            (
+                json!({"code":"context_length_exceeded","message":"Too big."}),
+                json!("context_length_exceeded"),
+            ),
+            (
+                json!({"message":"Prompt is too long."}),
+                json!("context_length_exceeded"),
+            ),
+            (json!({"message":"Bad tool."}), Value::Null),
+        ] {
+            let mut refusal = Response::new(Body::from(json!({"error":error}).to_string()));
+            *refusal.status_mut() = StatusCode::BAD_REQUEST;
+            let out = adapt(refusal, json!({"model":"m"}), None).await;
+            assert_eq!(out.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(out.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["message"], error["message"]);
+            assert_eq!(body["error"]["code"], code);
         }
     }
 

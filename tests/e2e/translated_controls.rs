@@ -1023,19 +1023,23 @@ async fn an_oversized_prompt_tells_each_client_to_compact() {
     );
     let grok = json!({"code":"Client specified an invalid argument",
         "error":"This model's maximum prompt length is 500000 but the request contains 512345 tokens."});
-    for (flavor, model) in [
-        (CompatFlavor::Codex, "gpt-6.3-astra"),
-        (CompatFlavor::Grok, "grok-4.7"),
+    // Codex can also refuse before it streams.
+    let early = json!({"error":{"type":"invalid_request_error","param":"input",
+        "code":"context_length_exceeded",
+        "message":"Your input exceeds the context window of this model."}});
+    for (flavor, model, refusal) in [
+        (CompatFlavor::Codex, "gpt-6.3-astra", None),
+        (CompatFlavor::Codex, "gpt-6.3-astra", Some(&early)),
+        (CompatFlavor::Grok, "grok-4.7", Some(&grok)),
     ] {
         for stream in [false, true] {
             for messages in [true, false] {
-                let native = matches!(flavor, CompatFlavor::Codex) && !messages;
                 let mock = MockUpstream::spawn().await;
-                mock.push(match flavor {
-                    CompatFlavor::Codex => ScriptedResponse::sse_plain(&codex, 17),
-                    CompatFlavor::Grok => ScriptedResponse::ClientError {
+                mock.push(match refusal {
+                    None => ScriptedResponse::sse_plain(&codex, 17),
+                    Some(body) => ScriptedResponse::ClientError {
                         status: 400,
-                        body: grok.to_string(),
+                        body: body.to_string(),
                     },
                 });
                 let mut config = flavor.config(&mock);
@@ -1055,14 +1059,14 @@ async fn an_oversized_prompt_tells_each_client_to_compact() {
                         .await
                         .unwrap()
                 };
-                // A codex stream has already answered 200 when it fails. The
-                // native JSON reply keeps its status: the code is in the body.
-                let status = match flavor {
-                    CompatFlavor::Codex if stream => 200,
-                    CompatFlavor::Codex if native => 502,
+                // A stream has already answered 200 when it fails. The native
+                // JSON reply keeps its status: the code is in the body.
+                let status = match refusal {
+                    None if stream => 200,
+                    None if !messages => 502,
                     _ => 400,
                 };
-                let desc = format!("{model} stream={stream} messages={messages}");
+                let desc = format!("{model} stream={stream} messages={messages} {refusal:?}");
                 assert_eq!(reply.status(), status, "{desc}");
                 let body = reply.text().await.unwrap();
                 if messages {
