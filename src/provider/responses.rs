@@ -1702,7 +1702,7 @@ impl ResponsesSseConverter {
     }
 
     /// Claude Code compacts a full conversation on a refused request, but
-    /// resends a server error: 2.1.357 sent the same prompt 11 times in 138
+    /// resends a server error: 2.1.357 sent the same prompt 11 times in 140
     /// seconds, on every later turn too (local mock, 2026-12-23).
     pub(crate) fn rejected(&self) -> bool {
         self.error.as_ref().is_some_and(|f| f.rejected)

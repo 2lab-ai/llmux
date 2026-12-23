@@ -127,9 +127,9 @@ Besides a normal completion:
   `invalid_request_error` with the provider's words, and Claude Code compacts
   the conversation and carries on. Responses clients receive
   `context_length_exceeded`. Long conversations depend on this: Claude Code
-  assumes 1,000,000 tokens for these models, so it meets the provider's limit
+  assumes 1,000,000 tokens for these models, so it can meet the provider's limit
   before its own. Until 2026-12-23 llmux called it a server error on Codex.
-  Claude Code 2.1.357 then sent the same prompt 11 times in 138 seconds and
+  Claude Code 2.1.357 then sent the same prompt 11 times in 140 seconds and
   gave up, on every later turn too. Now it compacts and answers in the same
   turn (both measured through llmux against a local mock provider).
 - **Another refusal by Codex.** `invalid_prompt` and the policy codes are
@@ -622,7 +622,7 @@ request (2026-12-15) and openai/codex `models.json` @ 219674a (read 2026-12-23).
 | Part of the request | Codex CLI | Claude Code through llmux |
 | --- | --- | --- |
 | Reasoning effort, fast tier | the client's choice | the same values, resolved by llmux |
-| Earlier private reasoning | sent back every turn | sent back when Claude Code asks for thinking |
+| Earlier private reasoning | sent back every turn | the same when Claude Code asks for thinking. 2.1.357 does so by default: a local mock got it back at every step of a tool loop and in the next turn. |
 | Answer length (`text.verbosity`) | `low` | `low` since 2026-12-23. Before, nothing was sent and the backend chose. |
 | Notes added mid-conversation | `developer` items, in place | the same |
 | `store`, `stream`, encrypted reasoning | off, on, requested | the same |
