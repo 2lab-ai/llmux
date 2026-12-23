@@ -39,7 +39,7 @@ function dashboard() {
       ],
       in_flight: [{ user_id: uid(sid2), started_at_ms: now, tenant: 'another-private-tenant', excerpt: canary }],
     },
-    daily_usage: [{ day: day - 80 }, { day: day - 91 }], daily_perf: [{ day: day - 80 }, { day: day - 91 }],
+    calendar_day: day + 1, daily_usage: [{ day: day - 80 }, { day: day - 91 }], daily_perf: [{ day: day - 80 }, { day: day - 91 }],
     usage_stats: [{ gran: 'hour', bucket: hour - 60 }, { gran: 'day', bucket: day - 80 }, { gran: 'hour', bucket: hour - 75 }],
     windowed: [{ requests: 4 }], logs: [
       ...Array.from({ length: 111 }, () => ({ level: 'INFO', text: 'healthy' })),
@@ -324,6 +324,7 @@ test('usage filters stay distinct, admin logs are bounded and credentials masked
   const doc = await (await f.get('owner', '/api/dashboard')).json();
   assert.equal(doc.usage_stats.length, 2);
   assert.equal(doc.daily_usage.length, 1); assert.equal(doc.daily_perf.length, 1);
+  assert.equal(doc.calendar_day, Math.floor(doc.fetched_at_ms / 86400000) + 1, 'the browser gets the day the daemon calls today');
   assert.equal(doc.windowed[0].requests, 4);
   assert.equal(doc.logs.length, 100); assert.equal(doc.logs[0].text, 'healthy');
   assert.doesNotMatch(JSON.stringify(doc.logs), /raw-secret|proxy-key-for-tests|<script>|PRIVATE_MARKER/);

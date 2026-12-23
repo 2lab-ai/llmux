@@ -100,19 +100,20 @@ impl Verdict {
 /// Both degraded modes belong to a LANE (provider group + pool), never to the
 /// whole frame. With every Claude account parked by a 429 burst and one Codex
 /// account free, a pool-wide flag reads "not degraded" and shows accounts as
-/// cooling down that the Claude lane is in fact serving from.
+/// cooling down that the Claude lane is in fact serving from. With routing off
+/// the scheduler has one group-less lane per pool, and so does this list.
 pub(crate) fn account_gates(
-    snapshot: &PoolSnapshot,
-    params: &SelectParams,
+    view: &DashboardView,
     now: SystemTime,
 ) -> Vec<Option<IneligibleReason>> {
+    let (snapshot, params) = (&view.snapshot, &view.select_params);
     let mut degraded: HashMap<Lane, (bool, bool)> = HashMap::new();
     snapshot
         .accounts
         .iter()
         .map(|account| {
             let (headers_only, heuristic) = *degraded
-                .entry(Lane::new(Some(account.group), account.pool.clone()))
+                .entry(account_lane(view, account))
                 .or_insert_with_key(|lane| lane_degraded(snapshot, params, lane, now));
             select::gate_scoped(
                 account,
@@ -124,6 +125,12 @@ pub(crate) fn account_gates(
             )
         })
         .collect()
+}
+
+/// The lane that selects `account`: [`PoolSnapshot::lanes`], for one account.
+pub(crate) fn account_lane(view: &DashboardView, account: &AccountSnapshot) -> Lane {
+    let grouped = view.config_facts.routing_enabled;
+    Lane::new(grouped.then_some(account.group), account.pool.clone())
 }
 
 /// `(headers-only, heuristic-degraded)` of one lane.

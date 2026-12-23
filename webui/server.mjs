@@ -73,7 +73,7 @@ function slimLogs(logs, key) {
 }
 
 function slim(d, key) {
-  const today = Math.floor(Date.now() / 86400000);
+  const today = d.calendar_day ?? Math.floor(Date.now() / 86400000);
   const hourNow = Math.floor(Date.now() / 3600000);
   return {
     v: 1, host: HOST, fetched_at_ms: Date.now(),
@@ -93,6 +93,7 @@ function slim(d, key) {
     usage_stats: (d.usage_stats || []).filter(u => u.gran === 'month' || (u.gran === 'day' && u.bucket > today - KEEP_DAYS) || (u.gran === 'hour' && u.bucket > hourNow - 72)),
     daily_perf: (d.daily_perf || []).filter(p => p.day > today - KEEP_DAYS),
     daily_usage: (d.daily_usage || []).filter(p => p.day > today - KEEP_DAYS),
+    calendar_day: d.calendar_day,
     config_facts: d.config_facts, data_quality: d.data_quality,
     email_anonymous: d.email_anonymous, quota_display: d.quota_display, domain_abbrev: d.domain_abbrev,
     show_fable_weekly: d.show_fable_weekly, events: d.events,

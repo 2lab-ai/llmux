@@ -47,7 +47,7 @@ against the same isolated Rust router.
   hourly/daily/monthly ledger grouping, day and series performance filters,
   and a pausable log. **작업** sorts by recency, tokens or requests for
   administrators. **요청** can freeze, filter, copy and open an exchange.
-- The 22 inactive Config rows are informational. In particular, the
+- The read-only Config rows are informational. In particular, the
   daemon rejects the retired retention setting. The local terminal's
   in-process reload key reads a local file and is unavailable in attach
   mode. Web refresh fetches current state. It never imports files from a

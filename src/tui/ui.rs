@@ -28,7 +28,7 @@ use crate::scheduler::usage::is_polled_kind;
 use crate::scheduler::window::{
     classify_window_display, QuotaWindow, ScopedQuotaWindow, WindowDisplayState,
 };
-use crate::scheduler::{select, AccountSnapshot, Lane};
+use crate::scheduler::{select, AccountSnapshot};
 
 use super::activity::{ActivityKey, Completed, CompletedBody, InFlight};
 use super::event::TokenCounts;
@@ -499,7 +499,7 @@ pub(crate) fn draw(
         now,
         tz_offset: format::local_offset_secs(now),
         order: view.display_order(chrome.account_sort, now),
-        gates: triage::account_gates(&view.snapshot, &view.select_params, now),
+        gates: triage::account_gates(view, now),
         frame: chrome.frame,
         mask: view.email_anonymous,
         quota_display: chrome.quota_display_override.unwrap_or(view.quota_display),
@@ -4330,7 +4330,7 @@ fn account_modal_lines(
     // The same gate the table and the detail pane show for this account, plus
     // whether its lane is ignoring heuristic cooldowns: the cooldown rows
     // below keep the park visible, so the modal says why it does not gate.
-    let lane = Lane::new(Some(account.group), account.pool.clone());
+    let lane = triage::account_lane(view, account);
     let (_, heuristic_degraded) = triage::lane_degraded(snapshot, params, &lane, now);
     let gate = snapshot
         .accounts
@@ -13260,7 +13260,11 @@ mod tests {
             daily_usage: Vec::new(),
             calendar_day: None,
             daily_perf: Vec::new(),
-            config_facts: Default::default(),
+            // Routing on, as in a default config: one lane per provider.
+            config_facts: crate::dashboard::ConfigFactsDoc {
+                routing_enabled: true,
+                ..Default::default()
+            },
             usage_stats: Vec::new(),
             usage_controls: Default::default(),
             plans: Default::default(),
@@ -19794,7 +19798,7 @@ mod tests {
             now,
             tz_offset: 0,
             order: vec![0, 1],
-            gates: triage::account_gates(&view.snapshot, &view.select_params, now),
+            gates: triage::account_gates(&view, now),
             frame: 0,
             mask: false,
             quota_display: view.quota_display,
@@ -19916,7 +19920,7 @@ mod tests {
             now,
             tz_offset: 0,
             order: vec![0, 1, 2],
-            gates: triage::account_gates(&view.snapshot, &view.select_params, now),
+            gates: triage::account_gates(&view, now),
             frame: 0,
             mask: false,
             quota_display: view.quota_display,
@@ -20011,10 +20015,26 @@ mod tests {
             ),
         ];
         assert_eq!(
-            triage::account_gates(&view.snapshot, &view.select_params, now),
+            triage::account_gates(&view, now),
             [None, None, Some(IneligibleReason::CoolingDown), None, None],
             "only the lent account parked beside a free one is really blocked"
         );
+        // With routing off the scheduler has one group-less lane per pool:
+        // the free codex account keeps it out of the degraded mode, so the
+        // parked claude accounts wait.
+        view.config_facts.routing_enabled = false;
+        let parked = Some(IneligibleReason::CoolingDown);
+        assert_eq!(
+            triage::account_gates(&view, now),
+            [parked, parked, parked, None, None]
+        );
+        for routing in [false, true] {
+            view.config_facts.routing_enabled = routing;
+            for account in &view.snapshot.accounts {
+                let lane = triage::account_lane(&view, account);
+                assert!(view.snapshot.lanes(routing).contains(&lane), "{lane:?}");
+            }
+        }
 
         // A cooldown shows as its countdown, on every screen.
         let parked = |text: &str| text.contains("1m") || text.contains("2m");
@@ -23225,7 +23245,7 @@ mod tests {
             now,
             tz_offset: format::local_offset_secs(now),
             order: view.display_order(chrome.account_sort, now),
-            gates: triage::account_gates(&view.snapshot, &view.select_params, now),
+            gates: triage::account_gates(view, now),
             frame: chrome.frame,
             mask: view.email_anonymous,
             quota_display: chrome.quota_display_override.unwrap_or(view.quota_display),
