@@ -109,6 +109,7 @@ button:disabled { cursor: default; }
 .list-status i { width: 7px; height: 7px; border-radius: 50%; background: var(--ui-text-tertiary); }
 .list-status [data-filter="running"] i { background: var(--ui-st-run); }
 .list-status [data-filter="waiting"] i { background: var(--ui-st-wait); }
+.list-status [data-filter="attention"] i { background: var(--ui-st-fail); }
 #a-status [data-filter="done"] i { background: var(--ui-st-done); }
 #a-status [data-filter="failed"] i { background: var(--ui-st-fail); }
 .list-tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }

@@ -15,27 +15,28 @@ user-facing contract) and the [responses compatibility spec](responses-compatibi
 
 The shared [account dashboard](web-dashboard.md#connect-a-subscription)
 uses HTTPS returns for a configured Google web client and OpenRouter;
-Codex and Grok use device authorization. **Claude hosted WebUI login is unavailable.**
-On 2026-12-18 the provider rejected the configured hosted callback for the
-existing subscription client with “is not supported by client.” Reusing the
+Codex and Grok use device authorization. **Claude is connected by hand with a one-time code.**
+Automatic return is not available for Claude. On 2026-12-18 the provider rejected the
+configured hosted callback for the existing subscription client with “is not supported by client.” Reusing the
 CLI/TUI/Islands client, scopes, PKCE and exchange does not register a new return URI.
 This finding concerns that client and hosted flow, not all possible Claude OAuth clients.
 
-The picker leaves Claude visible and disabled. Remote
+The picker lists Claude as a manual connection. The operator approves in Claude's own
+window and pastes the code it shows into the console. Remote
 `provider=claude,flow=browser` returns HTTP 422 (`unsupported`) before helper
-launch or job replacement, with no manual-code, native-app or server-browser
-fallback. Local/native Claude login and explicit legacy code APIs remain unchanged.
+launch or job replacement. There is no native-app or server-browser route.
+Local and native Claude login are unchanged.
 Model transport, output/context limits, tools, images, reasoning, streaming, errors,
 usage and billing remain unchanged.
 
-Containment evidence on 2026-12-18: `Claude browser start is unsupported before
+Test evidence on 2026-12-23: `Claude browser start is unsupported before
 helper launch or job creation` and the pending Gemini/Codex/Grok preservation cases
 in [WebUI helper tests](../webui/test/remote-login.test.mjs), the authenticated 422
-[HTTP test](../webui/test/access-http.test.mjs), and the disabled Claude picker in the
+[HTTP test](../webui/test/access-http.test.mjs), the manual code tests in
+[subscriptions.test.mjs](../webui/test/subscriptions.test.mjs), and the manual Claude login in the
 [actual-server browser fixture](../webui/test/claude-login.browser.mjs).
 Shared successful callback tests use a Gemini fixture. They prove WebUI control
 behavior with simulated grants, not provider redirect support or real enrollment.
-Claude automatic enrollment remains unresolved.
 
 ## Frontend transport matrix
 
