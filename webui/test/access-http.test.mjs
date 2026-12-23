@@ -844,6 +844,15 @@ test('automatic web returns never carry through SSO and require the original ses
   const claude=await (await post('start',{provider:'claude',flow:'code'})).json();
   const body={state:claude.state,code:'PRIVATE_MARKER#'+new URL(claude.authorize_url).searchParams.get('state')};
   assert.equal((await post('code',body,{'x-llmux-csrf':'wrong'})).status,403);
+  // The compatibility route still accepts codes, even though the browser uses redirects.
+  const expected=body.code.split('#')[1];
+  const otherState=(expected[0]==='X'?'Y':'X')+expected.slice(1);
+  for (const code of ['private note','https://localhost/callback?code=abc#'+expected,
+      'X#'+expected,'code#state',body.code+'#extra','ONE_TIME-CODE#'+otherState,
+      'a'.repeat(4097)+'#'+expected,'sk-ant-PRIVATE#'+expected,'ONE_TIME-CODE#undefined']) {
+    assert.equal((await post('code',{...body,code})).status,400);
+    assert.equal(fs.readFileSync(f.config+'.committed','utf8'),'gemini');
+  }
   assert.equal((await (await post('code',body)).json()).phase,'done');
   assert.equal(fs.readFileSync(f.config+'.committed','utf8'),'claude');
 });

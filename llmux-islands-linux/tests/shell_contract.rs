@@ -432,20 +432,23 @@ fn offscreen_snapshot_controls_keep_labels_explicit_and_account_actions_discover
 
 #[test]
 fn qml_pages_normalize_qt_variant_lists_before_using_array_methods() {
+    let shared = read("qml/IslandValues.qml");
+    assert!(read("build.rs").contains(r#"QmlFile::from("qml/IslandValues.qml").singleton(true)"#));
+    assert!(read("tests/qml/production/qmldir").contains("singleton IslandValues 1.0"));
+    for marker in [
+        "function arrayLikeLength(value)",
+        "Number(value.length)",
+        "Math.floor(length) === length",
+        "result.push(value[index])",
+        "arrayLikeLength(value) < 0",
+    ] {
+        assert!(shared.contains(marker), "missing list handling: {marker}");
+    }
     for page in ["qml/Usage.qml", "qml/Statistics.qml", "qml/Menu.qml"] {
         let source = read(page);
-        for marker in [
-            "function arrayLikeLength(value)",
-            "var length = Number(value.length)",
-            "Math.floor(length) === length",
-            "result.push(value[index])",
-            "arrayLikeLength(value) < 0",
-        ] {
-            assert!(
-                source.contains(marker),
-                "{page} must normalize Qt QVariantList values through {marker}"
-            );
-        }
+        assert!(source.contains("IslandValues.arrayOrEmpty("), "{page}");
+        assert!(source.contains("IslandValues.objectOrEmpty("), "{page}");
+        assert!(!source.contains("function arrayLikeLength("), "{page}");
     }
 }
 

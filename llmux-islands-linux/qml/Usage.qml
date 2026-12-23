@@ -35,14 +35,14 @@ Basic.Page {
     readonly property bool blocksIslandClose: choosingFolder || adding || loginActive
         || removeDialog.visible || accountMenu.visible || poolMenu.visible || untilResetMenu.visible
     readonly property bool reducedMotion: snapshotMode || IslandTheme.motion(usagePage, 1) === 0
-    readonly property var usage: objectOrEmpty(uiState.usage)
-    readonly property var settings: objectOrEmpty(uiState.settings)
-    readonly property var connection: objectOrEmpty(uiState.connection)
-    readonly property var accounts: arrayOrEmpty(usage.accounts)
-    readonly property var currentByGroup: objectOrEmpty(usage.current_by_group)
-    readonly property var providerInFlight: objectOrEmpty(usage.provider_in_flight)
-    readonly property var login: objectOrEmpty(usage.login)
-    readonly property var poolKeys: arrayOrEmpty(usage.keys)
+    readonly property var usage: IslandValues.objectOrEmpty(uiState.usage)
+    readonly property var settings: IslandValues.objectOrEmpty(uiState.settings)
+    readonly property var connection: IslandValues.objectOrEmpty(uiState.connection)
+    readonly property var accounts: IslandValues.arrayOrEmpty(usage.accounts)
+    readonly property var currentByGroup: IslandValues.objectOrEmpty(usage.current_by_group)
+    readonly property var providerInFlight: IslandValues.objectOrEmpty(usage.provider_in_flight)
+    readonly property var login: IslandValues.objectOrEmpty(usage.login)
+    readonly property var poolKeys: IslandValues.arrayOrEmpty(usage.keys)
     readonly property var verificationReceipts: usageReceipts(uiState.verification_receipts)
     readonly property string unavailableText: qsTr("Unavailable")
     readonly property bool isOffline: uiState.lifecycle === "offline" || uiState.lifecycle === "fatal"
@@ -137,7 +137,7 @@ Basic.Page {
             const weekly = namedGauge(account, "seven_day")
             const fraction = weekly.remaining_fraction
             let rank = 0, kind = "", reason = "", detail = ""
-            if (status === "auth_failed" || objectOrEmpty(account.token_expiry).state === "expired") {
+            if (status === "auth_failed" || IslandValues.objectOrEmpty(account.token_expiry).state === "expired") {
                 kind = "auth"
                 reason = qsTr("authentication required — re-login")
             } else if (["active", "ok", "ready"].includes(status) && !account.paused
@@ -395,41 +395,8 @@ Basic.Page {
         }
     }
 
-    function arrayLikeLength(value) {
-        if (Array.isArray(value))
-            return value.length
-        if (value === null || value === undefined || typeof value !== "object")
-            return -1
-        var length = Number(value.length)
-        return isFinite(length) && length >= 0 && Math.floor(length) === length
-                ? length : -1
-    }
-
-    function arrayOrEmpty(value) {
-        var length = arrayLikeLength(value)
-        if (length < 0)
-            return []
-        if (Array.isArray(value))
-            return value
-        var result = []
-        for (var index = 0; index < length; index += 1)
-            result.push(value[index])
-        return result
-    }
-
-    function objectOrEmpty(value) {
-        return value !== null && value !== undefined
-                && typeof value === "object" && arrayLikeLength(value) < 0 ? value : ({})
-    }
-
     function hasValue(value) {
         return value !== null && value !== undefined && value !== ""
-    }
-
-    function hasOwn(value, key) {
-        return value !== null && value !== undefined
-                && typeof value === "object"
-                && Object.prototype.hasOwnProperty.call(value, key)
     }
 
     function clampFraction(value) {
@@ -468,14 +435,14 @@ Basic.Page {
     }
 
     function accountDisplay(account) {
-        account = objectOrEmpty(account)
+        account = IslandValues.objectOrEmpty(account)
         return optionalText(account.display_name)
     }
 
     // Subscription pools (.prd/28): the pool id is posted back verbatim; a
     // tile without `pool` (older daemon) is global.
     function accountPool(account) {
-        account = objectOrEmpty(account)
+        account = IslandValues.objectOrEmpty(account)
         return hasValue(account.pool) ? String(account.pool) : "shared"
     }
 
@@ -483,7 +450,7 @@ Basic.Page {
     // the menu cannot offer (a named pool, or a key no longer live) is listed
     // checked and disabled so the current choice stays visible.
     function poolChoices(account) {
-        account = objectOrEmpty(account)
+        account = IslandValues.objectOrEmpty(account)
         var current = accountPool(account)
         var rows = [{
             "pool": "shared",
@@ -509,11 +476,11 @@ Basic.Page {
     // One row per live key. With `untilReset`, the key the subscription is
     // lent to with an end time is checked; without it, the current key is.
     function untilResetChoices(account, untilReset) {
-        account = objectOrEmpty(account)
+        account = IslandValues.objectOrEmpty(account)
         var current = accountPool(account)
         var lentWithEnd = hasValue(account.pool_until_ms)
         return poolKeys.map(function(keyValue) {
-            var key = objectOrEmpty(keyValue)
+            var key = IslandValues.objectOrEmpty(keyValue)
             var pool = "key:" + String(key.id)
             return {
                 "pool": pool,
@@ -527,7 +494,7 @@ Basic.Page {
     // The card's pool line: empty while global, else the key or pool name and
     // the loan's local end time (dated when more than a day away).
     function poolSummary(account) {
-        account = objectOrEmpty(account)
+        account = IslandValues.objectOrEmpty(account)
         var pool = accountPool(account)
         if (pool === "shared")
             return ""
@@ -542,7 +509,7 @@ Basic.Page {
     }
 
     function assignPool(account, pool, untilReset) {
-        account = objectOrEmpty(account)
+        account = IslandValues.objectOrEmpty(account)
         if (!actionEnabled || account.id !== actionAccountId)
             return
         var payload = { "account": account.id, "pool": pool }
@@ -552,8 +519,8 @@ Basic.Page {
     }
 
     function accountIsCurrent(account) {
-        account = objectOrEmpty(account)
-        if (hasOwn(account, "current"))
+        account = IslandValues.objectOrEmpty(account)
+        if (IslandValues.hasOwn(account, "current"))
             return account.current === true
         if (!hasValue(account.id))
             return false
@@ -581,10 +548,10 @@ Basic.Page {
     }
 
     function visibleGauges(account) {
-        account = objectOrEmpty(account)
-        var gauges = arrayOrEmpty(account.gauges)
+        account = IslandValues.objectOrEmpty(account)
+        var gauges = IslandValues.arrayOrEmpty(account.gauges)
         return gauges.filter(function(gaugeValue) {
-            var gauge = objectOrEmpty(gaugeValue)
+            var gauge = IslandValues.objectOrEmpty(gaugeValue)
             return gauge.kind !== "fable_weekly"
                     || settings.show_fable_weekly !== false
         })
@@ -600,7 +567,7 @@ Basic.Page {
     }
 
     function gaugeLabel(gauge) {
-        gauge = objectOrEmpty(gauge)
+        gauge = IslandValues.objectOrEmpty(gauge)
         switch (gauge.kind) {
         case "seven_day": return qsTr("7 day")
         case "fable_weekly": return qsTr("Fable weekly")
@@ -609,14 +576,14 @@ Basic.Page {
     }
 
     function gaugeUsed(gauge) {
-        gauge = objectOrEmpty(gauge)
+        gauge = IslandValues.objectOrEmpty(gauge)
         if (gauge.available !== true || !hasValue(gauge.used_fraction))
             return unavailableText
         return qsTr("%1% used").arg(Math.round(clampFraction(gauge.used_fraction) * 100))
     }
 
     function gaugeReset(gauge) {
-        gauge = objectOrEmpty(gauge)
+        gauge = IslandValues.objectOrEmpty(gauge)
         if (hasValue(gauge.reset_text))
             return String(gauge.reset_text)
         if (hasValue(gauge.resets_at))
@@ -625,7 +592,7 @@ Basic.Page {
     }
 
     function tokenExpirySummary(account) {
-        var tokenExpiry = objectOrEmpty(objectOrEmpty(account).token_expiry)
+        var tokenExpiry = IslandValues.objectOrEmpty(IslandValues.objectOrEmpty(account).token_expiry)
         if (!hasValue(tokenExpiry.countdown_text))
             return unavailableText
         return hasValue(tokenExpiry.state)
@@ -634,17 +601,17 @@ Basic.Page {
     }
 
     function tokenExpiryDetails(account) {
-        var tokenExpiry = objectOrEmpty(objectOrEmpty(account).token_expiry)
+        var tokenExpiry = IslandValues.objectOrEmpty(IslandValues.objectOrEmpty(account).token_expiry)
         return hasValue(tokenExpiry.expires_at_ms)
                 ? qsTr("Expires %1").arg(optionalTime(tokenExpiry.expires_at_ms))
                 : unavailableText
     }
 
     function warningMessage(account) {
-        account = objectOrEmpty(account)
+        account = IslandValues.objectOrEmpty(account)
         if (hasValue(account.blocked_reason))
             return String(account.blocked_reason)
-        var tokenExpiry = objectOrEmpty(account.token_expiry)
+        var tokenExpiry = IslandValues.objectOrEmpty(account.token_expiry)
         if (tokenExpiry.state === "expired")
             return qsTr("Authentication required: this credential has expired")
         if (account.status === "auth_failed")
@@ -694,8 +661,8 @@ Basic.Page {
             "assign_pool": true,
             "remove_account": true
         }
-        return arrayOrEmpty(value).filter(function(receiptValue) {
-            var receipt = objectOrEmpty(receiptValue)
+        return IslandValues.arrayOrEmpty(value).filter(function(receiptValue) {
+            var receipt = IslandValues.objectOrEmpty(receiptValue)
             return supported[receipt.operation] === true
         }).slice(-6).reverse()
     }
@@ -704,12 +671,12 @@ Basic.Page {
         if (advancedVisible)
             return verificationReceipts
         return verificationReceipts.filter(function(receiptValue) {
-            return objectOrEmpty(receiptValue).outcome === "failed"
+            return IslandValues.objectOrEmpty(receiptValue).outcome === "failed"
         })
     }
 
     function receiptOperation(receipt) {
-        receipt = objectOrEmpty(receipt)
+        receipt = IslandValues.objectOrEmpty(receipt)
         switch (receipt.operation) {
         case "login": return qsTr("Login")
         case "add_account": return qsTr("Add account")
@@ -721,7 +688,7 @@ Basic.Page {
     }
 
     function receiptSummary(receipt) {
-        receipt = objectOrEmpty(receipt)
+        receipt = IslandValues.objectOrEmpty(receipt)
         var parts = [receiptOperation(receipt), optionalText(receipt.outcome)]
         if (hasValue(receipt.target_display))
             parts.push(String(receipt.target_display))
@@ -729,7 +696,7 @@ Basic.Page {
     }
 
     function receiptTiming(receipt) {
-        receipt = objectOrEmpty(receipt)
+        receipt = IslandValues.objectOrEmpty(receipt)
         var started = optionalTime(receipt.started_at_ms)
         var finished = optionalTime(receipt.finished_at_ms)
         return started === unavailableText && finished === unavailableText
@@ -1248,8 +1215,8 @@ Basic.Page {
                     delegate: Rectangle {
                         id: accountCard
                         required property int index
-                        readonly property var account: usagePage.objectOrEmpty(usagePage.accounts[index])
-                        readonly property var tokenExpiry: usagePage.objectOrEmpty(account.token_expiry)
+                        readonly property var account: IslandValues.objectOrEmpty(usagePage.accounts[index])
+                        readonly property var tokenExpiry: IslandValues.objectOrEmpty(account.token_expiry)
                         readonly property var weekly: usagePage.namedGauge(account, "seven_day")
                         readonly property var fable: usagePage.namedGauge(account, "fable_weekly")
                         readonly property string plan: usagePage.planName(account)

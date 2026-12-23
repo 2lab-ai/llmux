@@ -12,6 +12,7 @@ fn main() {
             .qml_file("qml/Main.qml")
             .qml_file("qml/IslandMotion.qml")
             .qml_file(QmlFile::from("qml/IslandTheme.qml").singleton(true))
+            .qml_file(QmlFile::from("qml/IslandValues.qml").singleton(true))
             .qml_file("qml/IslandCard.qml")
             .qml_file("qml/IslandButton.qml")
             .qml_file("qml/IslandIcon.qml")

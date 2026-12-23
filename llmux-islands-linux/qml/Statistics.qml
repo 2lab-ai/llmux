@@ -24,18 +24,18 @@ Basic.Page {
     property alias snapshotReceiptTarget: receiptEvidenceSection
     signal dispatchRequested(string action, string payloadJson)
 
-    readonly property var statistics: objectOrEmpty(uiState.statistics)
-    readonly property var overview: objectOrEmpty(statistics.overview)
-    readonly property var models: arrayOrEmpty(statistics.models)
-    readonly property var clients: arrayOrEmpty(statistics.clients)
-    readonly property var health: arrayOrEmpty(statistics.health)
-    readonly property var heatmaps: arrayOrEmpty(statistics.heatmaps)
-    readonly property var activityReceipts: arrayOrEmpty(statistics.activity_receipts)
-    readonly property var verificationReceipts: arrayOrEmpty(uiState.verification_receipts)
-    readonly property var dataQuality: objectOrEmpty(statistics.data_quality)
-    readonly property var connection: objectOrEmpty(uiState.connection)
-    readonly property var accounts: arrayOrEmpty(objectOrEmpty(uiState.usage).accounts)
-    readonly property var settings: objectOrEmpty(uiState.settings)
+    readonly property var statistics: IslandValues.objectOrEmpty(uiState.statistics)
+    readonly property var overview: IslandValues.objectOrEmpty(statistics.overview)
+    readonly property var models: IslandValues.arrayOrEmpty(statistics.models)
+    readonly property var clients: IslandValues.arrayOrEmpty(statistics.clients)
+    readonly property var health: IslandValues.arrayOrEmpty(statistics.health)
+    readonly property var heatmaps: IslandValues.arrayOrEmpty(statistics.heatmaps)
+    readonly property var activityReceipts: IslandValues.arrayOrEmpty(statistics.activity_receipts)
+    readonly property var verificationReceipts: IslandValues.arrayOrEmpty(uiState.verification_receipts)
+    readonly property var dataQuality: IslandValues.objectOrEmpty(statistics.data_quality)
+    readonly property var connection: IslandValues.objectOrEmpty(uiState.connection)
+    readonly property var accounts: IslandValues.arrayOrEmpty(IslandValues.objectOrEmpty(uiState.usage).accounts)
+    readonly property var settings: IslandValues.objectOrEmpty(uiState.settings)
     readonly property var accountRows: joinAccounts(health, accounts)
     readonly property string warningText: summarizeHealth(accountRows)
     readonly property var topModels: models.slice().sort(compareModels).slice(0, 3)
@@ -44,7 +44,7 @@ Basic.Page {
     readonly property bool offline: uiState.lifecycle === "offline" || uiState.lifecycle === "fatal"
     // Core publishes a schema-valid all-zero overview before a first receipt.
     readonly property bool hasDashboard: online || (isNumber(connection.last_success_ms) && connection.last_success_ms > 0)
-    readonly property bool clientCosts: clients.some(row => clientCost(row.cost_usd, row.priced) !== "")
+    readonly property bool clientCosts: clients.some(row => clientCost(row.cost_usd, row.priced, row.group_rate) !== "")
     readonly property bool clientDates: clients.some(row => row.last_seen_ms > 0)
     readonly property string unavailableText: qsTr("Unavailable")
     readonly property bool compact: width < 400
@@ -94,45 +94,12 @@ Basic.Page {
         running: statisticsPage.visible && statisticsPage.enabled && !statisticsPage.snapshotMode && statisticsPage.online
         onTriggered: statisticsPage.liveNow = Date.now()
     }
-    function arrayLikeLength(value) {
-        if (Array.isArray(value))
-            return value.length
-        if (value === null || value === undefined || typeof value !== "object")
-            return -1
-        var length = Number(value.length)
-        return isFinite(length) && length >= 0 && Math.floor(length) === length
-                ? length : -1
-    }
-
-    function arrayOrEmpty(value) {
-        var length = arrayLikeLength(value)
-        if (length < 0)
-            return []
-        if (Array.isArray(value))
-            return value
-        var result = []
-        for (var index = 0; index < length; index += 1)
-            result.push(value[index])
-        return result
-    }
-
-    function objectOrEmpty(value) {
-        return value !== null && value !== undefined
-                && typeof value === "object" && arrayLikeLength(value) < 0 ? value : ({})
-    }
-
     function hasValue(value) {
         return value !== null && value !== undefined && value !== ""
     }
 
-    function hasOwn(value, key) {
-        return value !== null && value !== undefined
-                && typeof value === "object"
-                && Object.prototype.hasOwnProperty.call(value, key)
-    }
-
     function firstAvailable(value, keys) {
-        var source = objectOrEmpty(value)
+        var source = IslandValues.objectOrEmpty(value)
         for (var index = 0; index < keys.length; index += 1) {
             if (hasValue(source[keys[index]]))
                 return source[keys[index]]
@@ -168,11 +135,16 @@ Basic.Page {
 
     // Legacy zero placeholders stay blank. An explicit false means the
     // amount is only a subtotal, not that the client was free.
-    function clientCost(value, priced) {
+    function clientCost(value, priced, groupRate) {
         if (!Number.isFinite(value) || value < 0 || (value === 0 && priced !== true))
             return hasValue(priced) ? "—" : ""
         const amount = value > 0 && value < 0.01 ? "<$0.01" : currency(value)
-        return priced === false ? amount + "+?" : amount
+        return (groupRate ? "≈" : "") + amount + (priced === false ? "+?" : "")
+    }
+
+    function quotedCost(value, row) {
+        return hasValue(row.priced) || row.group_rate
+            ? clientCost(value, row.priced, row.group_rate) : currency(value)
     }
 
     function tokenTotal(row) {
@@ -265,7 +237,7 @@ Basic.Page {
         const keyed = new Map(tiles.map(tile => [tile.id, tile]))
         return (rows.length ? rows : tiles).map(row => {
             const tile = keyed.get(row.id)
-            const gauges = arrayOrEmpty(tile?.gauges).filter(gauge => gauge.available === true)
+            const gauges = IslandValues.arrayOrEmpty(tile?.gauges).filter(gauge => gauge.available === true)
             return { row: row, tile: tile, gauges: gauges }
         })
     }
@@ -278,7 +250,7 @@ Basic.Page {
     function summarizeHealth(rows) {
         let auth = 0
         let quota = 0
-        for (const item of arrayOrEmpty(rows)) {
+        for (const item of IslandValues.arrayOrEmpty(rows)) {
             if (item.row.status === "auth_failed")
                 auth += 1
             else if (item.gauges.some(overQuota))
@@ -327,11 +299,11 @@ Basic.Page {
         if (receipt.kind === "in_flight")
             return duration(receipt.elapsed_ms) || qsTr("in flight")
         const values = []
-        const tokens = objectOrEmpty(receipt.tokens)
+        const tokens = IslandValues.objectOrEmpty(receipt.tokens)
         if (isNumber(tokens.input) && isNumber(tokens.output))
             values.push(optionalNumber(tokens.input) + "→" + optionalNumber(tokens.output))
         if (isNumber(receipt.cost_usd))
-            values.push(currency(receipt.cost_usd))
+            values.push(quotedCost(receipt.cost_usd, receipt))
         if (isNumber(receipt.duration_ms))
             values.push(duration(receipt.duration_ms))
         return values.join("  ")
@@ -350,6 +322,7 @@ Basic.Page {
 
     function receiptColor(receipt) {
         if (receipt.kind === "in_flight") return IslandTheme.amber
+        if (receipt.error && receipt.status < 400) return IslandTheme.red
         if (hasValue(receipt.status))
             return receipt.status < 400 ? IslandTheme.green : receipt.status < 500 ? IslandTheme.amber : IslandTheme.red
         return receipt.error ? IslandTheme.red : IslandTheme.tertiaryText
@@ -919,7 +892,7 @@ Basic.Page {
                 }
                 SummaryCard {
                     label: qsTr("Cost")
-                    value: statisticsPage.currency(statisticsPage.overview.cost_usd)
+                    value: statisticsPage.quotedCost(statisticsPage.overview.cost_usd, statisticsPage.overview)
                     caption: statisticsPage.quality("cost")
                 }
                 SummaryCard {
@@ -1126,7 +1099,7 @@ Basic.Page {
                             required property int index
                             readonly property var row: modelData
                             readonly property string key: statisticsPage.modelIdentity(row)
-                            readonly property var serving: statisticsPage.arrayOrEmpty(row.accounts)
+                            readonly property var serving: IslandValues.arrayOrEmpty(row.accounts)
                             readonly property int servingCount: detailItem?.renderedAccounts ?? 0
                             label: statisticsPage.optionalText(row.model)
                             triggerName: "statistics-model-" + index
@@ -1152,9 +1125,9 @@ Basic.Page {
                                     text: statisticsPage.compact ? "" : statisticsPage.optionalNumber(modelCard.row.requests, " req")
                                 }
                                 Metric {
-                                    Layout.preferredWidth: 44
+                                    Layout.preferredWidth: Math.max(44, implicitWidth)
                                     text: !statisticsPage.narrow && statisticsPage.isNumber(modelCard.row.cost_usd)
-                                        ? statisticsPage.currency(modelCard.row.cost_usd) : ""
+                                        ? statisticsPage.quotedCost(modelCard.row.cost_usd, modelCard.row) : ""
                                 }
                                 Arrow { expanded: modelCard.expanded }
                             }
@@ -1178,7 +1151,7 @@ Basic.Page {
                                         .arg(statisticsPage.optionalNumber(modelCard.row.tokens_in))
                                         .arg(statisticsPage.optionalNumber(modelCard.row.tokens_out))
                                         + (statisticsPage.isNumber(modelCard.row.cost_usd)
-                                            ? "   " + statisticsPage.currency(modelCard.row.cost_usd) : "")
+                                            ? "   " + statisticsPage.quotedCost(modelCard.row.cost_usd, modelCard.row) : "")
                                 }
                                 DetailText {
                                     text: [statisticsPage.hasValue(modelCard.row.cache_read)
@@ -1188,8 +1161,8 @@ Basic.Page {
                                         .filter(Boolean).join("   ")
                                 }
                                 DetailText {
-                                    text: statisticsPage.arrayOrEmpty(modelCard.row.efforts)
-                                        .concat(statisticsPage.arrayOrEmpty(modelCard.row.endpoints))
+                                    text: IslandValues.arrayOrEmpty(modelCard.row.efforts)
+                                        .concat(IslandValues.arrayOrEmpty(modelCard.row.endpoints))
                                         .map(item => item.label + " " + statisticsPage.optionalNumber(item.requests, " req"))
                                         .join("   ")
                                 }
@@ -1245,7 +1218,7 @@ Basic.Page {
                             required property int index
                             readonly property var row: modelData
                             readonly property string key: String(row.client ?? "")
-                            readonly property string costText: statisticsPage.clientCost(clientCard.row.cost_usd, clientCard.row.priced)
+                            readonly property string costText: statisticsPage.clientCost(clientCard.row.cost_usd, clientCard.row.priced, clientCard.row.group_rate)
                             label: statisticsPage.clientLabel(row.client)
                             triggerName: "statistics-client-" + index
                             expanded: key.length > 0 && statisticsPage.expandedClient === key
@@ -1275,7 +1248,7 @@ Basic.Page {
                                 }
                                 Metric {
                                     objectName: "statistics-client-cost-" + clientCard.index
-                                    Layout.preferredWidth: 54
+                                    Layout.preferredWidth: Math.max(54, implicitWidth)
                                     visible: !statisticsPage.compact && statisticsPage.clientCosts
                                     text: clientCard.costText
                                 }
@@ -1338,7 +1311,7 @@ Basic.Page {
                                 id: heatRow
                                 required property var modelData
                                 readonly property var heatmap: modelData
-                                readonly property var cells: statisticsPage.arrayOrEmpty(heatmap.cells).slice()
+                                readonly property var cells: IslandValues.arrayOrEmpty(heatmap.cells).slice()
                                     .sort((a, b) => (statisticsPage.tokenTotal(b) ?? -1) - (statisticsPage.tokenTotal(a) ?? -1))
                                     .slice(0, 24)
                                 readonly property int cellCount: cellRepeater.count
@@ -1437,8 +1410,8 @@ Basic.Page {
                                     readonly property var receipt: modelData
                                     readonly property string key: String(receipt.receipt_id ?? "")
                                     readonly property bool expanded: key.length > 0 && statisticsPage.expandedReceipt === key
-                                    readonly property var tokens: statisticsPage.objectOrEmpty(receipt.tokens)
-                                    readonly property var cache: statisticsPage.objectOrEmpty(receipt.cache)
+                                    readonly property var tokens: IslandValues.objectOrEmpty(receipt.tokens)
+                                    readonly property var cache: IslandValues.objectOrEmpty(receipt.cache)
                                     readonly property bool note: receipt.kind === "note"
                                     width: parent.width
                                     spacing: 5
@@ -1510,7 +1483,7 @@ Basic.Page {
                                                     statisticsPage.isNumber(request.cache.creation)
                                                         ? qsTr("Cache create %1").arg(statisticsPage.optionalNumber(request.cache.creation)) : "",
                                                     statisticsPage.isNumber(request.receipt.cost_usd)
-                                                        ? statisticsPage.currency(request.receipt.cost_usd) : "",
+                                                        ? statisticsPage.quotedCost(request.receipt.cost_usd, request.receipt) : "",
                                                     statisticsPage.duration(request.receipt.elapsed_ms ?? request.receipt.duration_ms)]
                                                     .filter(Boolean).join("   ")
                                             }

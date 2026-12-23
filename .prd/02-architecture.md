@@ -179,9 +179,11 @@ has no usage poller, so staleness does not gate it; quota thresholds still gate 
    - Incoming Messages / Claude: byte-identity SSE/body relay; usage observed from emitted Anthropic SSE.
    - Incoming Messages / Codex: Responses SSE transform relay; converter emits Anthropic SSE and usage accounting sees
      the emitted events.
-   - OpenAI ingress: preserve native Responses SSE or convert SDK/adapter Messages output
-     back to Responses, including terminal errors and JSON aggregation. Partial tool arguments
-     never become executable calls. Disconnect cancels SDK and releases the account lease.
+   - OpenAI ingress: preserve native Responses SSE at complete record boundaries or convert
+     SDK/adapter Messages output back to Responses. The metering relay observes the original
+     bytes. At the client boundary, a generated failure uses the announced ID or starts one
+     lifecycle if none exists. A partially received tool record cannot confirm a call.
+     Disconnect cancels SDK and releases the account lease.
 7. Finish activity, record totals, update DashboardHub; persist `endpoint` through TUI/native
    projections. SDK raw upstream legs are labeled bridge transport, not private vendor HTTP.
 
@@ -284,8 +286,10 @@ The HTTP boundary consumes `CompatibilityReport { omitted_fields, warnings }`: a
 400 before refresh/network. Other policy values also fail. Successful responses carry relevant
 `X-Llmux-Omitted-Fields` / `X-Llmux-Compatibility-Warnings` lists and structured WARN diagnostics
 (provider/field list/request id). Headers are machine-readable; client UI display is not promised.
-Local validated text/tool counts include serialized tools/property keys, retain a chars/4
-heuristic (floor one), and set `X-Llmux-Token-Count: estimate`; image or malformed counts return
+The count path retains the validated `Prompt` from the same conversion, drops the lease,
+then counts translated text and compact schemas on a bounded blocking worker. Only
+Codex adds estimated framing; Grok counts the fields directly. The local
+`o200k_base` estimate (floor one) sets `X-Llmux-Token-Count: estimate`. Media or malformed counts return
 400 without refresh/network. The internal Codex idle probe explicitly builds a **no-cap** body,
 not a one-token-budget promise or a client strict-policy request.
 
