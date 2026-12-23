@@ -32,6 +32,7 @@ mod event;
 // `llmux status` output and the dashboard agree on the display.
 pub(crate) mod format;
 pub(crate) mod logs;
+mod theme;
 // pub(crate): `Chrome` (and `DashboardView::display_order`) carry
 // `triage::AccountSort` across the crate-visible TUI surface, so the enum must
 // be at least as visible as they are.
@@ -60,6 +61,23 @@ pub const ACTIVITY_CHANNEL_CAP: usize = 4096;
 fn no_color() -> bool {
     static NO_COLOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *NO_COLOR.get_or_init(|| twolab_tui::Theme::from_env().is_mono())
+}
+
+/// How many colours the `new` theme draws with in this terminal
+/// ([`color_level_from`]). Read once, like `NO_COLOR`.
+fn color_level() -> twolab_tui::color::ColorLevel {
+    static LEVEL: std::sync::OnceLock<twolab_tui::color::ColorLevel> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| color_level_from(std::env::var_os("COLORTERM").as_deref()))
+}
+
+/// True colour when `COLORTERM` says `truecolor` or `24bit`, else the xterm
+/// 256-colour palette.
+fn color_level_from(value: Option<&std::ffi::OsStr>) -> twolab_tui::color::ColorLevel {
+    if value.is_some_and(|v| v == "truecolor" || v == "24bit") {
+        twolab_tui::color::ColorLevel::TrueColor
+    } else {
+        twolab_tui::color::ColorLevel::Ansi256
+    }
 }
 
 /// Whether the dashboard's twolab-tui animations hold still:
@@ -801,6 +819,8 @@ pub(crate) struct Chrome {
     /// `LLMUX_AMBIGUOUS_WIDE=1` at startup: the terminal draws East-Asian
     /// Ambiguous glyphs two cells wide, so section rules draw in ASCII.
     pub ambiguous_wide: bool,
+    /// How many colours the `new` theme may use here ([`color_level`]).
+    pub color_level: twolab_tui::color::ColorLevel,
 }
 
 /// The click-opened full-input modal (UI-6 item 3). Holds only the clicked
@@ -1768,6 +1788,7 @@ impl App {
             }),
             account_modal: self.account_modal.clone(),
             ambiguous_wide: ambiguous_wide(),
+            color_level: color_level(),
             status_line: self
                 .status
                 .as_ref()
@@ -3835,6 +3856,14 @@ impl App {
                 });
             }
             A::TuiEffects => req.tui_effects = Some(!view.tui_effects),
+            A::TuiTheme => {
+                // `None`: an older daemon, which has no theme to set.
+                let next = match view.tui_theme? {
+                    crate::config::TuiTheme::Classic => crate::config::TuiTheme::New,
+                    crate::config::TuiTheme::New => crate::config::TuiTheme::Classic,
+                };
+                req.tui_theme = Some(next.as_str().into());
+            }
             A::FableWeekly => req.show_fable_weekly = Some(!view.show_fable_weekly),
             A::RoutingEnabled => req.routing_enabled = Some(!view.config_facts.routing_enabled),
             A::RawIoEnabled => req.raw_io_enabled = Some(!view.config_facts.raw_io_enabled),
@@ -4041,7 +4070,14 @@ impl App {
                     ),
                 }
             }
-            Ok(response) => StatusMsg::fail(format!("config change failed: {}", response.status())),
+            Ok(response) => {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                StatusMsg::fail(format!(
+                    "config change failed: {}",
+                    http_error_text(status, &body)
+                ))
+            }
             Err(err) => StatusMsg::fail(format!("config change failed: {err}")),
         };
         self.set_status(message);
@@ -11931,6 +11967,7 @@ mod tests {
             codex: crate::dashboard::CodexSettingsDoc::default(),
             email_anonymous: false,
             tui_effects: true,
+            tui_theme: None,
             gradient: ui::GradientCfg::default(),
             show_fable_weekly: true,
             domain_abbrev: crate::config::default_domain_abbrev(),
@@ -13581,5 +13618,94 @@ mod tests {
             Some("key:k-1".into()),
             "nothing written"
         );
+    }
+
+    /// `COLORTERM` `truecolor` or `24bit` is true colour; anything else is
+    /// the 256-colour table, which every terminal llmux runs in can show.
+    #[test]
+    fn tui_theme_colour_level_follows_colorterm() {
+        use std::ffi::OsStr;
+        use twolab_tui::color::ColorLevel;
+        let level = super::color_level_from;
+        for name in ["truecolor", "24bit"] {
+            assert_eq!(level(Some(OsStr::new(name))), ColorLevel::TrueColor);
+        }
+        for name in ["", "256color", "yes"] {
+            assert_eq!(level(Some(OsStr::new(name))), ColorLevel::Ansi256);
+        }
+        assert_eq!(level(None), ColorLevel::Ansi256);
+    }
+
+    /// The Config row cycles the theme the daemon reports, by name, without a
+    /// confirm step, and changes no colour itself: the frame stays as it is
+    /// until a document says otherwise. An older daemon's row does nothing.
+    #[test]
+    fn tui_theme_row_sends_the_other_theme_and_waits_for_the_document() {
+        use crate::config::TuiTheme;
+        let mut view = control_view();
+        for (theme, next) in [(TuiTheme::New, "classic"), (TuiTheme::Classic, "new")] {
+            view.tui_theme = Some(theme);
+            let mut app = remote_app();
+            app.overlay = Overlay::Config;
+            app.activate_config_action(ui::ConfigAction::TuiTheme, Some(&view));
+            assert_eq!(app.mode, Mode::Normal, "no confirm step");
+            let (req, _) = app.take_pending_settings().expect("a queued request");
+            assert_eq!(req.tui_theme.as_deref(), Some(next));
+            assert_eq!(view.theme(), theme);
+        }
+        view.tui_theme = None;
+        let mut app = remote_app();
+        app.activate_config_action(ui::ConfigAction::TuiTheme, Some(&view));
+        assert!(app.take_pending_settings().is_none());
+    }
+
+    /// The foreground TUI applies the theme through the daemon's own path:
+    /// the next view carries it and the config on disk names it.
+    #[test]
+    fn tui_theme_row_applies_locally_on_the_next_view() {
+        use crate::config::TuiTheme;
+        let dir = std::env::temp_dir().join(format!("llmux-tui-theme-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join("llmux.json");
+        let config = crate::config::Config::default();
+        crate::config::save_path(&path, &config).expect("seed config");
+        let pool = crate::scheduler::AccountPool::new(&config.accounts);
+        let mut state =
+            crate::proxy::server::AppState::new(config, pool, None, None).expect("state");
+        state.config_path = Some(path.clone());
+        let mut app = App::new(Backend::Local(Box::new(state)));
+        let view = app.view(SystemTime::now()).expect("view");
+        assert_eq!(view.tui_theme, Some(TuiTheme::New));
+        app.activate_config_action(ui::ConfigAction::TuiTheme, Some(&view));
+        let (msg, _) = app.status.clone().expect("status");
+        assert_eq!(msg.text, "config: applied live — tui_theme");
+        let view = app.view(SystemTime::now()).expect("view");
+        assert_eq!(view.tui_theme, Some(TuiTheme::Classic));
+        let on_disk = crate::config::load_path(&path).expect("reload");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(on_disk.tui_theme, Some(TuiTheme::Classic));
+    }
+
+    /// Attached to a demo daemon, the footer says why the theme did not
+    /// change, not only that the daemon answered 400.
+    #[tokio::test]
+    async fn tui_theme_refusal_reaches_the_attached_footer() {
+        let mut app = remote_app();
+        let base = one_shot_settings_daemon(
+            "400 Bad Request",
+            r#"{"type":"error","error":{"type":"proxy_error","message":"tui_theme: read-only in demo mode"}}"#,
+        )
+        .await;
+        if let Backend::Remote(remote) = &mut app.backend {
+            remote.base_url = base;
+        }
+        let req = crate::proxy::server::SettingsRequest {
+            tui_theme: Some("classic".into()),
+            ..Default::default()
+        };
+        app.perform_remote_settings(req, None).await;
+        let (msg, _) = app.status.clone().expect("status");
+        assert_eq!(msg.outcome, twolab_tui::banner::Outcome::Fail);
+        assert!(msg.text.contains("read-only in demo mode"), "{msg:?}");
     }
 }

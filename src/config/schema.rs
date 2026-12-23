@@ -108,6 +108,18 @@ pub struct Config {
     /// field loads with effects ON.
     #[serde(default = "default_true")]
     pub tui_effects: bool,
+    /// Colours of the terminal dashboard (`.prd/32-tui-themes.md`):
+    /// `"classic"` draws with the terminal's own palette, `"new"` in dark
+    /// violet. Absent means `new`, and stays absent through every
+    /// read-merge-write, so an upgrade never adds the key to a config that
+    /// does not name it. Any other value fails the load. Display-only,
+    /// carried on the dashboard document like `tui_effects`; settable live.
+    #[serde(
+        default,
+        deserialize_with = "tui_theme_by_name",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tui_theme: Option<TuiTheme>,
     /// Claude Code version llmux identifies as (`User-Agent:
     /// claude-cli/<v> (external, cli)`) when it reads or redeems Claude
     /// usage-limit reset grants — the Anthropic endpoint gates those on the
@@ -528,6 +540,40 @@ pub enum QuotaDisplay {
     Remaining,
 }
 
+/// Colours of the terminal dashboard (config `tui_theme`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TuiTheme {
+    /// The terminal's own palette, as llmux drew before themes.
+    Classic,
+    /// Dark violet: what a config that names no theme gets.
+    #[default]
+    New,
+}
+
+/// A `tui_theme` that is in the file must be one of the two names: `null` is
+/// not "absent", and serde's own message would not say which field is wrong.
+fn tui_theme_by_name<'de, D>(deserializer: D) -> Result<Option<TuiTheme>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    TuiTheme::deserialize(deserializer)
+        .map(Some)
+        .map_err(|err| {
+            serde::de::Error::custom(format!("tui_theme must be \"classic\" or \"new\": {err}"))
+        })
+}
+
+impl TuiTheme {
+    /// The config, wire and Config tab spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TuiTheme::Classic => "classic",
+            TuiTheme::New => "new",
+        }
+    }
+}
+
 /// Built-in domain abbreviations for the accounts table (`domain_abbrev`).
 /// Empty: the binary ships no deployment's domain; each operator lists their
 /// own in the config file.
@@ -573,6 +619,7 @@ impl Default for Config {
             raw_io: RawIoConfig::default(),
             email_anonymous: false,
             tui_effects: true,
+            tui_theme: None,
             claude_cli_version: None,
             tui_gradient: TuiGradient::default(),
             show_fable_weekly: true,
