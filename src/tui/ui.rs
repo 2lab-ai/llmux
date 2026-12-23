@@ -64,6 +64,10 @@ const WIDE_TABLE_AT: u16 = 150;
 /// leftover-space allocation made it too wide). Longer names are clipped by the
 /// cell.
 const NAME_COL_MAX: u16 = 20;
+/// Floor of the Stats models-ledger `model` column. Below it a model name
+/// stops identifying its row, so [`Ledger::for_width`] gives up `last` first
+/// (the detail pane still shows it at ≥ [`SIDE_BY_SIDE_AT`] cols).
+const MODEL_COL_MIN: u16 = 20;
 /// Floor of the accounts-table name column (.prd/18): the header word
 /// `account`. The name column is the LAST column to give way — after `status`
 /// has shrunk to [`STATUS_COL_MIN`] — because a clipped name still identifies
@@ -11788,9 +11792,101 @@ fn draw_models_full(
     }
 }
 
+/// One column of the Stats models ledger. Header label, width and row cell all
+/// derive from the same value, so a header cannot drift from its cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LedgerCol {
+    Marker,
+    Group,
+    Model,
+    Req,
+    OkErr,
+    In,
+    Out,
+    Cost,
+    Cache,
+    Last,
+    InFlight,
+}
+
+impl LedgerCol {
+    fn label(self) -> &'static str {
+        match self {
+            LedgerCol::Marker => "",
+            LedgerCol::Group => "group",
+            LedgerCol::Model => "model",
+            LedgerCol::Req => "req",
+            LedgerCol::OkErr => "ok/err",
+            LedgerCol::In => "in",
+            LedgerCol::Out => "out",
+            LedgerCol::Cost => "$",
+            LedgerCol::Cache => "cache",
+            LedgerCol::Last => "last",
+            LedgerCol::InFlight => "if",
+        }
+    }
+
+    /// Fixed cell width; `None` for the model column, which fills the rest.
+    /// `ok/err` holds the widest sub-million pair `999.9k/999.9k` (13), or 9
+    /// cells in a `tight` table, where the names need the room more.
+    fn width(self, tight: bool) -> Option<u16> {
+        match self {
+            LedgerCol::Marker => Some(2),
+            LedgerCol::Group => Some(7),
+            LedgerCol::Model => None,
+            LedgerCol::Req => Some(7),
+            LedgerCol::OkErr => Some(if tight { 9 } else { 13 }),
+            LedgerCol::In | LedgerCol::Out | LedgerCol::Cache | LedgerCol::Last => Some(8),
+            LedgerCol::Cost => Some(COST_COL_WIDTH),
+            LedgerCol::InFlight => Some(3),
+        }
+    }
+}
+
+/// The models ledger's columns for one table width.
+struct Ledger {
+    cols: Vec<LedgerCol>,
+    tight: bool,
+}
+
+impl Ledger {
+    /// The wide set adds `cache`. Below it the model column keeps
+    /// [`MODEL_COL_MIN`] cells for as long as it can: `last` gives way first,
+    /// then the spare cells of `ok/err`.
+    fn for_width(width: u16) -> Self {
+        use LedgerCol::*;
+        let wide = width >= WIDE_TABLE_AT;
+        let cols = |last: bool| -> Vec<LedgerCol> {
+            [
+                Marker, Group, Model, Req, OkErr, In, Out, Cost, Cache, Last, InFlight,
+            ]
+            .into_iter()
+            .filter(|c| (wide || *c != Cache) && (last || *c != Last))
+            .collect()
+        };
+        let sets = [(true, false), (false, false), (false, true)];
+        let set = |(last, tight)| Ledger {
+            cols: cols(last),
+            tight,
+        };
+        sets.into_iter()
+            .map(set)
+            .find(|l| l.model_width(width) >= MODEL_COL_MIN)
+            .unwrap_or_else(|| set(sets[2]))
+    }
+
+    /// Cells the model column gets in a `width`-cell table once the fixed
+    /// columns and the table's 1-cell column gaps are paid.
+    fn model_width(&self, width: u16) -> u16 {
+        let fixed: u16 = self.cols.iter().filter_map(|c| c.width(self.tight)).sum();
+        let gaps = self.cols.len().saturating_sub(1) as u16;
+        width.saturating_sub(fixed + gaps)
+    }
+}
+
 /// The full model table (all rows reachable via the cursor, req13). Columns
-/// drop on narrow widths. The title shows the cursor position and total so it
-/// is obvious more rows exist off-screen.
+/// drop on narrow widths ([`Ledger::for_width`]). The title shows the cursor
+/// position and total so it is obvious more rows exist off-screen.
 fn draw_models_table(
     frame: &mut Frame,
     area: Rect,
@@ -11808,7 +11904,7 @@ fn draw_models_table(
         0
     };
     let end = (start + capacity).min(total);
-    let wide = area.width >= WIDE_TABLE_AT;
+    let ledger = Ledger::for_width(area.width);
 
     let rows = view.model_usage[start..end]
         .iter()
@@ -11818,38 +11914,36 @@ fn draw_models_table(
             let active = m.in_flight > 0 || model_is_recent(m.last_used_ms, now);
             let (group_cell, name_cell) =
                 model_name_cells(m, active, ctx.frame, view.tui_effects, view.gradient);
-            let ok_err = Line::from(vec![
-                Span::styled(format::human_count(m.ok), Style::new().fg(THEME.done)),
-                Span::raw("/"),
-                Span::styled(
-                    format::human_count(m.errors),
-                    if m.errors > 0 {
-                        Style::new().fg(THEME.fail)
-                    } else {
-                        dim()
-                    },
-                ),
-            ]);
-            let mut cells = vec![
-                Cell::from(model_active_marker(m, now, ctx.frame)),
-                group_cell,
-                name_cell,
-                Cell::from(format::human_count(m.requests)),
-                Cell::from(ok_err),
-                Cell::from(format::human_count(m.tokens_in)),
-                Cell::from(format::human_count(m.tokens_out)),
+            let cells = ledger.cols.iter().map(|col| match col {
+                LedgerCol::Marker => Cell::from(model_active_marker(m, now, ctx.frame)),
+                LedgerCol::Group => group_cell.clone(),
+                LedgerCol::Model => name_cell.clone(),
+                LedgerCol::Req => Cell::from(format::human_count(m.requests)),
+                LedgerCol::OkErr => Cell::from(Line::from(vec![
+                    Span::styled(format::human_count(m.ok), Style::new().fg(THEME.done)),
+                    Span::raw("/"),
+                    Span::styled(
+                        format::human_count(m.errors),
+                        if m.errors > 0 {
+                            Style::new().fg(THEME.fail)
+                        } else {
+                            dim()
+                        },
+                    ),
+                ])),
+                LedgerCol::In => Cell::from(format::human_count(m.tokens_in)),
+                LedgerCol::Out => Cell::from(format::human_count(m.tokens_out)),
                 // API-equivalent cost ($) column, after out (item #4), on
                 // the ledger.
-                Cell::from(cost_amount(model_cost(m), twolab_tui::ledger::Tier::Total).line()),
-            ];
-            if wide {
-                cells.push(Cell::from(Span::styled(opt_count(m.cache_read), dim())));
-            }
-            cells.push(Cell::from(Span::styled(
-                model_age_compact(m.last_used_ms, now),
-                dim(),
-            )));
-            cells.push(Cell::from(in_flight_span(m.in_flight)));
+                LedgerCol::Cost => {
+                    Cell::from(cost_amount(model_cost(m), twolab_tui::ledger::Tier::Total).line())
+                }
+                LedgerCol::Cache => Cell::from(Span::styled(opt_count(m.cache_read), dim())),
+                LedgerCol::Last => {
+                    Cell::from(Span::styled(model_age_compact(m.last_used_ms, now), dim()))
+                }
+                LedgerCol::InFlight => Cell::from(in_flight_span(m.in_flight)),
+            });
             let row = Row::new(cells);
             if idx == cursor {
                 row.style(selected_style())
@@ -11858,43 +11952,15 @@ fn draw_models_table(
             }
         });
 
-    let (header, constraints): (Vec<&'static str>, Vec<Constraint>) = if wide {
-        (
-            vec![
-                "", "group", "model", "req", "ok/err", "in", "out", "$", "cache", "last", "if",
-            ],
-            vec![
-                Constraint::Length(2),
-                Constraint::Length(7),
-                Constraint::Fill(1),
-                Constraint::Length(7),
-                Constraint::Length(9),
-                Constraint::Length(8),
-                Constraint::Length(8),
-                Constraint::Length(COST_COL_WIDTH),
-                Constraint::Length(8),
-                Constraint::Length(8),
-                Constraint::Length(3),
-            ],
-        )
-    } else {
-        (
-            vec![
-                "", "group", "model", "req", "ok/err", "in", "out", "$", "if",
-            ],
-            vec![
-                Constraint::Length(2),
-                Constraint::Length(7),
-                Constraint::Fill(1),
-                Constraint::Length(7),
-                Constraint::Length(9),
-                Constraint::Length(8),
-                Constraint::Length(8),
-                Constraint::Length(COST_COL_WIDTH),
-                Constraint::Length(3),
-            ],
-        )
-    };
+    let header: Vec<&'static str> = ledger.cols.iter().map(|c| c.label()).collect();
+    let constraints: Vec<Constraint> = ledger
+        .cols
+        .iter()
+        .map(|c| {
+            c.width(ledger.tight)
+                .map_or(Constraint::Fill(1), Constraint::Length)
+        })
+        .collect();
     // Data-quality qualifiers (issue #62 S2) on the panel that owns the full
     // `$` column: the model-usage scope label (U22) and the cost qualifier
     // `$ ≈ …` (U20), both worded by the document's `data_quality` field
@@ -20276,6 +20342,121 @@ mod tests {
             stats.contains("$5.00"),
             "full models table shows the $ cost"
         );
+    }
+
+    /// A Stats-ledger model row whose cells are each at their widest realistic
+    /// sub-million value: ok/err `403.1k/3.4k`, last-used `21d1h`, 4 in flight.
+    fn ledger_model(name: &str) -> ModelUsageDoc {
+        let mut m = model_row("claude", name, 1_000, 2_000);
+        m.requests = 406_500;
+        m.ok = 403_100;
+        m.errors = 3_400;
+        m.in_flight = 4;
+        let age = Duration::from_secs(21 * 86_400 + 3_600 + 30);
+        m.last_used_ms = (SystemTime::now() - age)
+            .duration_since(UNIX_EPOCH)
+            .expect("after epoch")
+            .as_millis() as u64;
+        m
+    }
+
+    /// The Stats overlay's models-ledger header row and first model row at
+    /// `w`×50, as chars (every glyph in these rows is one cell wide, so a char
+    /// index is the cell x), plus the whole frame for failure messages.
+    fn stats_ledger(view: &DashboardView, w: u16) -> (Vec<char>, Vec<char>, String) {
+        let rows = render_rows(view, &chrome_overlay(Overlay::Stats), w, 50);
+        let frame = rows.join("\n");
+        let idx = rows
+            .iter()
+            .position(|row| row.contains("group") && row.contains("ok/err"))
+            .unwrap_or_else(|| panic!("models ledger header missing at {w}:\n{frame}"));
+        (
+            rows[idx].chars().collect(),
+            rows[idx + 1].chars().collect(),
+            frame,
+        )
+    }
+
+    /// Cell x where the header `label` starts as a whole word.
+    fn ledger_col(header: &[char], label: &str) -> Option<usize> {
+        let label: Vec<char> = label.chars().collect();
+        (0..=header.len().saturating_sub(label.len())).find(|&x| {
+            header[x..x + label.len()] == label[..]
+                && (x == 0 || header[x - 1] == ' ')
+                && header.get(x + label.len()).is_none_or(|c| *c == ' ')
+        })
+    }
+
+    /// Trimmed text of `width` cells starting at `x`.
+    fn ledger_cell(row: &[char], x: usize, width: usize) -> String {
+        row.iter()
+            .skip(x)
+            .take(width)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    }
+
+    /// Every header label sits over its own cell, at every width. Below the
+    /// wide set the header once had 9 labels for 10 cells: the last-used age
+    /// was printed under `if` and the in-flight count was never drawn.
+    #[test]
+    fn stats_ledger_header_sits_over_its_own_cells_at_every_width() {
+        let name = "claude-haiku-4-5-20251001";
+        let view = view_with(vec![ledger_model(name)]);
+        for w in 80..=220u16 {
+            let (header, row, frame) = stats_ledger(&view, w);
+            let table = if w >= SIDE_BY_SIDE_AT { w - 46 } else { w };
+            let ledger = Ledger::for_width(table);
+            let cell = |label: &str, width: usize| {
+                ledger_col(&header, label).map(|x| ledger_cell(&row, x, width))
+            };
+            let some = |text: &str| Some(text.to_string());
+            assert_eq!(cell("req", 7), some("406.5k"), "{w}:\n{frame}");
+            assert_eq!(cell("in", 8), some("1.0k"), "{w}:\n{frame}");
+            assert_eq!(cell("out", 8), some("2.0k"), "{w}:\n{frame}");
+            assert_eq!(cell("if", 3), some("4"), "{w}:\n{frame}");
+            if !ledger.tight {
+                assert_eq!(cell("ok/err", 13), some("403.1k/3.4k"), "{w}:\n{frame}");
+            }
+            let last = ledger.cols.contains(&LedgerCol::Last);
+            assert_eq!(
+                cell("last", 8),
+                last.then(|| "21d1h".into()),
+                "{w}:\n{frame}"
+            );
+            assert_eq!(
+                ledger_col(&header, "cache").is_some(),
+                table >= WIDE_TABLE_AT,
+                "{w}:\n{frame}"
+            );
+            if ledger.model_width(table) as usize >= name.len() {
+                let text: String = row.iter().collect();
+                assert!(text.contains(name), "model name clipped at {w}:\n{frame}");
+            }
+        }
+    }
+
+    /// The give-way rule at every table width: the model column holds its
+    /// floor while `last`, then the spare cells of ok/err, can pay for it.
+    #[test]
+    fn stats_ledger_gives_up_last_then_ok_err_before_the_model_name() {
+        let mut was = (false, true);
+        for width in 0..=300u16 {
+            let ledger = Ledger::for_width(width);
+            let last = ledger.cols.contains(&LedgerCol::Last);
+            assert!(ledger.cols.contains(&LedgerCol::InFlight), "{width}");
+            assert!(!(last && ledger.tight), "{width}: `last` goes first");
+            if last || !ledger.tight {
+                assert!(ledger.model_width(width) >= MODEL_COL_MIN, "{width}");
+            }
+            assert!(
+                last >= was.0 && ledger.tight <= was.1,
+                "{width}: no flapping"
+            );
+            was = (last, ledger.tight);
+        }
+        assert_eq!(was, (true, false), "a wide table shows everything");
     }
 
     // --- Feature B: hit-testing + expand -----------------------------------
