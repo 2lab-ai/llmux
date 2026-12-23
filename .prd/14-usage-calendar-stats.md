@@ -34,8 +34,8 @@ the live fold and the file.
 3. **Timezone: day/month buckets follow the daemon's local calendar**, keyed
    with the offset in force at each event's timestamp (`local_offset_secs`,
    DST-correct per event). Hour buckets stay UTC-keyed and are labeled in
-   local wall clock. Known tension: the older tokens-per-day chart (UI-3 U14)
-   still buckets days in UTC — unification queued in #110.
+   local wall clock. Since 2026-12-23 the tokens-per-day chart (UI-3
+   U14) and the perf tab use the same local days; the document names today (`calendar_day`).
 4. **Retention is watermark-anchored, serving is read-anchored.** Fold-time
    pruning follows monotonic high-water marks CLAMPED to the wall clock
    (an out-of-order replayed event can't resurrect an expired bucket; a
@@ -80,6 +80,6 @@ the live fold and the file.
 ## Deferred (tracked in #110)
 
 Per-frame rebuild cost + wire gating (usage rows ride every doc build/poll),
-U14 chart UTC/local unification, single-bucket-taller-than-terminal scroll,
 past-garbage month rows, hour-label idiom home (#98 family), Islands panel
-(doc rows already served).
+(doc rows already served). Done since: a bucket taller than the terminal
+scrolls (cfb03994), and the U14 chart uses local days (2026-12-23).

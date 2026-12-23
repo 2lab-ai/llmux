@@ -91,7 +91,8 @@ and `status`: `plan` (as wide as the widest label on screen, 4–10 cells) and `
 `personal`, `team`, `?`, `-`). They appear only when the daemon reports a plan for some account
 (`type` only when some plan says personal or team), so an older daemon's table is unchanged.
 They count toward the wide-set fit — the operator asked for them, so they outrank `req` / `tok`.
-Give-way order becomes: status 20→8 → `type` drops → `plan` drops → `account` 20→7 → clip.
+Give-way order becomes: status 20→8 → `type` drops → `plan` drops → `account` 20→7 → clip
+(since `.prd/28` the `pool` column drops between `plan` and `account`).
 The `z` fold block does not carry them (the detail pane names the selected account's plan).
 
 ## Amendment 2026-11-17 — `type` names team seats only

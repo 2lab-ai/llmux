@@ -34,7 +34,7 @@ The console uses @2lab.ai/ui 0.53.0 built from [2lab-ai/ui#115](https://github.c
 - [UI] Default kit light and dark themes. Surface, raised surface, text, secondary, accent and border resolve to #fff, #f1f1f1, #18181a, #57575d, #1f6dc2 and #e4e4e4 in light mode. Use the matching dark tokens. System sans for Korean, tabular numerals, mono for identifiers. 4/8 spacing rhythm. Colour accompanies status text. Respect keyboard, zoom, reduced motion and touch input.
 
 ```
-llmux     작업    사용량    요청    구독    설정        상태   내 역할
+llmux     계정    작업    사용량    요청    설정        상태   내 역할
 작업             상태 · 담당자 · 출처                 검색
 실행 중    담당자   작업 또는 공개 번호   모델/종류   시간
            └─ 관리자 상세 → 요청 → 원문 → 같은 작업으로
@@ -43,6 +43,9 @@ llmux     작업    사용량    요청    구독    설정        상태   내 
 설정       검색     목록과 현재값 → 변경 검토 → 적용 시점
            └─ 접근 권한 → 이메일 → 역할 → 적용 / 회수
 ```
+
+The subscriptions page is labelled **계정** and comes first for administrators and account managers
+since 2026-12-17 (8f503add). Older text in this folder that says 구독 means that page.
 
 ## Acceptance
 

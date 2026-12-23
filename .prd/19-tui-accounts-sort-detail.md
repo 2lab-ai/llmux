@@ -41,3 +41,13 @@ SSOT: `.prd/tui-accounts-sort-detail/ssot.md` · loop: `.prd/tui-accounts-sort-d
 
 Preview only (owner: "프리릴리즈까지 배포"): merge to main → preview.yml →
 tap `llmux-preview` → `brew upgrade` + daemon restart on owner-mac.
+
+## Amendment 2026-12-23
+
+- Rule 8's follow-up is done. The table, the compact list, the fold, the detail pane and the modal
+  read one gate per account (`triage::account_gates`), decided for the account's own lane: provider
+  group and pool. Before, the table used one pool-wide flag and the modal the shared pool's, so an
+  account the scheduler was serving could read as cooling down, and a lent account could differ.
+- The table scrolls to the cursor when the pane is shorter than the roster.
+- Rule 2's group order now ends with Gemini. Rule 7's ceilings row is `7d · fbl` (.prd/18,
+  2026-11-10). Rule 6 has one exception: `v` works over the modal, to select text from it.

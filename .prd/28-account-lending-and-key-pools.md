@@ -75,11 +75,11 @@ extra pools on a key. A grant of web access never changes that order.
 
 | Surface | See | Set |
 |---|---|---|
-| TUI first dashboard | A `pool` column on every subscription row: `global`, the key's name or a pool name, plus `until 09:00` while lent with an end time | — |
+| TUI first dashboard | A `pool` column on every subscription row: `global`, the key's name or a pool name, plus `until 09:00` while lent with an end time. The compact list, used on short terminals, names the pool of lent accounts only | — |
 | TUI switcher (`s`) and right-click account menu | The same column | `d` in the switcher, or `Pool…` in the right-click menu, opens a picker of `Global`, every live key by name, and the named pools. `Enter` assigns; `u` assigns until the next reset. |
 | llmux Islands (macOS, Linux) | A check mark on the current choice | Right-click a subscription → **Pool** → `Global` or a key name; **Until next reset** → a key name |
 | CLI | `llmux status` shows the pool | `llmux pool assign <account> global|key:<key>|<pool> [--until reset|<time>]`, `llmux key pools <id> <pool>…`, `llmux pool new|rm|mode|default` |
-| HTTP (admin key) | `GET /llmux/status`: per account `pool`, `pool_label`, `pool_until`; `current_by_lane`, `pools[]` (`current` / `current_by_group` stay the `shared` lane); `GET /llmux/keys`: `pools` per key | `POST /llmux/pools/assign`, `/llmux/pools`, `/llmux/pools/mode`, `/llmux/pools/remove`, `/llmux/pools/default`, `/llmux/keys/pools` |
+| HTTP (admin key; an account-manager key may assign and order, [31](31-islands-key-access.md)) | `GET /llmux/status`: per account `pool`, `pool_label`, `pool_until`; `current_by_lane`, `pools[]` (`current` / `current_by_group` stay the `shared` lane); `GET /llmux/keys`: `pools` per key | `POST /llmux/pools/assign`, `/llmux/pools`, `/llmux/pools/mode`, `/llmux/pools/remove`, `/llmux/pools/default`, `/llmux/keys/pools` |
 
 Screens lead with global and the keys, as the owner described; named pools also appear in the TUI picker, and an Islands tile in a named pool shows it as a checked, disabled row.
 

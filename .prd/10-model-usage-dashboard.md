@@ -1,7 +1,7 @@
 # PRD — model usage dashboard (2026-06-14)
 
-Status: **designed → implementing**. The Problem/Solution/User-Stories sections below state the
-target behavior; the **Finalized Design** and **Implementation Plan** sections at the end pin the
+Status: **shipped** 2026-06-14 (061b3e6a); see "What changed since" at the end. The
+Problem/Solution/User-Stories sections below state the target behavior; the **Finalized Design** and **Implementation Plan** sections at the end pin the
 concrete data model, document fields, keybinding, and layout that the implementation follows.
 
 ## Problem Statement
@@ -313,3 +313,16 @@ rows are runtime-only and reset on daemon restart (req26). No raw prompt/respons
    renderer assertions for the keybar label and the strip's top-model label only.
 5. **Verify.** `just check` green; build + hot-deploy; confirm rows appear in the live dashboard and
    in attach mode.
+
+## What changed since (checked against the code 2026-12-23)
+
+- Groups now include Grok, OpenRouter and Gemini. The table is sorted by all tokens, cache included.
+- A `$` column shows the API-equivalent estimate. History survives a restart (`activity.jsonl`), so
+  rows are no longer runtime-only, and that file keeps an excerpt of the user's input.
+- US6 and US7 (total tokens, average tokens per request) are in the detail pane since 2026-12-23.
+  Average latency is on the Perf tab ([15](15-perf-telemetry-config-editor.md)), as time to first
+  byte and tokens per second.
+- **Open.** Below 196 terminal columns the Stats table has ten cells under nine headers: the
+  last-used age sits under `if` and the in-flight count is not drawn. The owner closed that work item
+  on 2026-10-22 ("stop here"), so it waits for the owner's word. A tested fix is on the branch
+  `fix/tui-stats-ledger-columns`.

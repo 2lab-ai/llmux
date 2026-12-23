@@ -104,3 +104,12 @@ Both PRs: `just check` green (fmt + clippy -D warnings + full tests), 5/5 CI,
 segments, deterministic client-disconnect (channel-overflow) case, schema
 reconciliation compile+leaf gates, attach settings round-trips against a real
 loopback responder (success / ok=false / malformed 2xx / 4xx / 5xx).
+
+## Amendments
+
+- 2026-10 (#222): llmux no longer deletes raw-io, so the retention row is read-only and the
+  "retention decrease" confirm in config decision 4 has nothing to confirm.
+- Aborted (perf decision 5) also counts `response.incomplete` (#188).
+- 2026-12-23: `routing enabled` was labelled live, but the background lane evaluation still read the
+  boot value. It follows the live switch now. The n < 5 dimming of perf decision 3 covers err% and
+  TTFB too. The config tab gained the two missing read-only rows, client keys and claude cli version.
