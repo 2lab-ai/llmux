@@ -1004,14 +1004,19 @@ impl UsageObserver {
             timing.saw_error_event = true;
             frame.observation()
         });
-        timing.on_payload(text.as_bytes());
         let Some(boundary) = native else {
+            timing.on_payload(text.as_bytes());
             self.observe(&text);
             return;
         };
         match decode_event(&text) {
             Ok(Some(v)) => {
-                if !boundary.accepts(&v, frame.complete) || native_error(&v) {
+                // The terminal decides the outcome. The codex client reads on
+                // past an error event whose code it does not know.
+                if !native_error(&v) {
+                    timing.on_payload(text.as_bytes());
+                }
+                if !boundary.accepts(&v, frame.complete) {
                     timing.saw_error_event = true;
                 }
                 if v["type"] == "response.created" || terminal_payload(&v).is_some() {

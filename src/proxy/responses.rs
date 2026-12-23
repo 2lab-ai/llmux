@@ -559,6 +559,8 @@ enum ArgumentDelivery {
     Streaming(usize),
 }
 
+const CUT_OFF: &str = "upstream stream ended before a terminal response";
+
 struct Converter {
     id: String,
     model: Value,
@@ -584,6 +586,25 @@ struct Converter {
     tokens: crate::proxy::ingress::MessageUsage,
     done: bool,
     truncated: Option<Truncation>,
+    refused: bool,
+    /// Calls that stopped without arguments and wait for the stop reason.
+    blank: Vec<usize>,
+    streaming: bool,
+    /// The last native error event, for a stream that ends without a terminal.
+    cause: Option<Value>,
+}
+
+/// The code and message of a provider `error` event, nested or flat.
+fn provider_error(event: &Value) -> Value {
+    let error = event
+        .get("error")
+        .filter(|e| e.is_object())
+        .unwrap_or(event);
+    let message = error["message"].as_str().unwrap_or("upstream error");
+    json!({
+        "code": error["code"].as_str().unwrap_or("server_error"),
+        "message": super::logging::mask_credentials(message),
+    })
 }
 
 /// Both stop reasons leave a usable partial answer. The Responses schema has
@@ -651,6 +672,10 @@ impl Converter {
             tokens: Default::default(),
             done: false,
             truncated: None,
+            refused: false,
+            blank: Vec::new(),
+            streaming: request["stream"] == true,
+            cause: None,
         }
     }
     fn restore_name(&self, item: &mut Value) {
@@ -842,6 +867,49 @@ impl Converter {
         }
     }
 
+    /// Give a stopped call its final input under the client's own tool type.
+    fn finish_call(&mut self, out: &mut Vec<u8>, index: usize, args: Value) {
+        let item = &mut self.output[index];
+        let mut snapshot = None;
+        if self.tool_search && item["name"] == "tool_search" {
+            item["type"] = json!("tool_search_call");
+            item["arguments"] = args;
+            item["execution"] = json!("client");
+        } else if item["name"]
+            .as_str()
+            .is_some_and(|n| self.custom.contains(n))
+        {
+            let Some(input) = args["input"].as_str() else {
+                self.fail(out, "malformed custom tool input from Claude SDK");
+                return;
+            };
+            item["type"] = json!("custom_tool_call");
+            item["input"] = json!(input);
+            if let Some(fields) = item.as_object_mut() {
+                fields.remove("arguments");
+            }
+        } else if item["arguments"] == "" {
+            let text = args.to_string();
+            item["arguments"] = json!(text);
+            snapshot = Some(text);
+        }
+        self.finish_item(out, index, snapshot);
+    }
+
+    fn finish_item(&mut self, out: &mut Vec<u8>, index: usize, snapshot: Option<String>) {
+        self.output[index]["status"] = json!("completed");
+        if self.arguments == ArgumentDelivery::Streaming(index) {
+            self.arguments = ArgumentDelivery::Ready;
+        }
+        if index < self.published {
+            if let Some(text) = snapshot {
+                self.delta(out, index, "response.function_call_arguments.delta", &text);
+            }
+            self.close_item(out, index);
+        }
+        self.publish_ready(out);
+    }
+
     fn finish_pending(&mut self, out: &mut Vec<u8>, capped: bool) {
         self.done = true;
         if let ArgumentDelivery::Streaming(index) = self.arguments {
@@ -871,13 +939,26 @@ impl Converter {
     }
 
     fn fail(&mut self, out: &mut Vec<u8>, message: &str) {
+        self.fail_with(out, json!({"code":"server_error","message":message}));
+    }
+
+    /// The stream ended without a terminal. An error event on the way
+    /// explains it better than its absence.
+    fn cut_off(&mut self, out: &mut Vec<u8>) {
+        match self.cause.take() {
+            Some(cause) => self.fail_with(out, cause),
+            None => self.fail(out, CUT_OFF),
+        }
+    }
+
+    fn fail_with(&mut self, out: &mut Vec<u8>, error: Value) {
         if self.done {
             return;
         }
         self.announce(out);
         self.finish_pending(out, false);
         let mut response = self.response("failed");
-        response["error"] = json!({"code":"server_error","message":message});
+        response["error"] = error;
         self.terminal = Some(response.clone());
         self.emit(out, "response.failed", json!({"response":response}));
     }
@@ -918,27 +999,12 @@ impl Converter {
                 return;
             }
         };
-        if !boundary.accepts(&v, frame.complete) {
-            return;
-        }
         if super::sse::native_error(&v) {
-            // Preserve a sequenced error event in an open lifecycle, but
-            // never let a later completion turn that error into a tool call.
-            if self.announced && v["type"] == "error" && !v["error"].is_object() {
-                if let Some(n) = v["sequence_number"]
-                    .as_u64()
-                    .filter(|n| *n >= self.sequence)
-                {
-                    out.extend_from_slice(&frame.wire);
-                    self.sequence = n.saturating_add(1);
-                }
-            }
-            let message = v
-                .pointer("/error/message")
-                .or_else(|| v.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("upstream error");
-            self.fail(out, &super::logging::mask_credentials(message));
+            // Relayed like any other event: the client knows which codes are
+            // fatal, and the provider's own terminal usually follows.
+            self.cause = Some(provider_error(&v));
+        }
+        if !boundary.accepts(&v, frame.complete) {
             return;
         }
         if !self.announced && v["type"] == "response.created" {
@@ -1066,52 +1132,26 @@ impl Converter {
                 if item["status"] != "in_progress" {
                     return;
                 }
-                let mut snapshot = None;
                 if let ToolUpdate::Stop(input) = update {
                     let bytes = item["arguments"].as_str().unwrap_or("");
+                    if input.is_blank(bytes) {
+                        self.blank.push(index);
+                        return;
+                    }
                     let Some(args) = input.finish(bytes) else {
                         // Wait for message_stop: a confirmed cap can still release later calls.
                         item["status"] = json!("incomplete");
                         return;
                     };
-                    if self.tool_search && item["name"] == "tool_search" {
-                        item["type"] = json!("tool_search_call");
-                        item["arguments"] = args;
-                        item["execution"] = json!("client");
-                    } else if item["name"]
-                        .as_str()
-                        .is_some_and(|n| self.custom.contains(n))
-                    {
-                        let Some(input) = args["input"].as_str() else {
-                            self.fail(out, "malformed custom tool input from Claude SDK");
-                            return;
-                        };
-                        item["type"] = json!("custom_tool_call");
-                        item["input"] = json!(input);
-                        if let Some(fields) = item.as_object_mut() {
-                            fields.remove("arguments");
-                        }
-                    } else if bytes.is_empty() {
-                        let text = args.to_string();
-                        item["arguments"] = json!(text);
-                        snapshot = Some(text);
-                    }
-                } else if item["type"] == "message" {
+                    self.finish_call(out, index, args);
+                    return;
+                }
+                if item["type"] == "message" {
                     if let Some(phase) = replay_phase(v, ResponsesFlavor::Grok) {
                         item["phase"] = json!(phase);
                     }
                 }
-                item["status"] = json!("completed");
-                if self.arguments == ArgumentDelivery::Streaming(index) {
-                    self.arguments = ArgumentDelivery::Ready;
-                }
-                if index < self.published {
-                    if let Some(text) = snapshot {
-                        self.delta(out, index, "response.function_call_arguments.delta", &text);
-                    }
-                    self.close_item(out, index);
-                }
-                self.publish_ready(out);
+                self.finish_item(out, index, None);
             }
             "message_delta" => {
                 let usage = &v["usage"];
@@ -1124,11 +1164,23 @@ impl Converter {
                         "model_context_window_exceeded" => Some(Truncation::ContextWindow),
                         _ => None,
                     };
+                    self.refused = reason == "refusal";
+                    if reason == "tool_use" {
+                        for index in std::mem::take(&mut self.blank) {
+                            self.finish_call(out, index, json!({}));
+                        }
+                    }
                 }
             }
             "message_stop" => {
                 let truncated = self.truncated.is_some();
-                if self.closed < self.output.len() && !truncated {
+                if self.refused && !self.streaming {
+                    // Nothing was sent yet, so even a finished call can go.
+                    self.output.retain(|item| item.get("call_id").is_none());
+                    (self.published, self.closed) = (0, 0);
+                    self.arguments = ArgumentDelivery::Buffered;
+                }
+                if self.closed < self.output.len() && !truncated && !self.refused {
                     self.fail(out, "unfinished content block in completed response");
                     return;
                 }
@@ -1298,13 +1350,8 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
                 };
                 if native {
                     if super::sse::native_error(&v) {
-                        // A bare error is not a terminal Response. Preserve
-                        // the JSON error envelope, not a synthetic response
-                        // with a new ID, empty usage and the request tools.
-                        terminal = Some(json!({"error":{
-                            "type":"server_error", "message":"upstream response failed"
-                        }}));
-                        break;
+                        converter.cause = Some(provider_error(&v));
+                        continue;
                     }
                     if !boundary.accepts(&v, frame.complete) {
                         break;
@@ -1373,12 +1420,21 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
         if streaming {
             if !converter.done && !tx.is_closed() {
                 let mut out = Vec::new();
-                converter.fail(&mut out, "upstream stream ended before a terminal response");
+                converter.cut_off(&mut out);
                 output_capture.push(&out);
                 let _ = tx.send(Ok(Bytes::from(out))).await;
             }
         } else {
-            let result=terminal.unwrap_or_else(||json!({"error":{"type":"server_error","message":"upstream stream ended before a terminal response"}}));
+            // Without a terminal this is an error envelope, not a synthetic
+            // response with a new ID, empty usage and the request tools.
+            let result = terminal.unwrap_or_else(|| {
+                let mut error = converter
+                    .cause
+                    .take()
+                    .unwrap_or_else(|| json!({"message":CUT_OFF}));
+                error["type"] = json!("server_error");
+                json!({"error":error})
+            });
             let data = result.to_string();
             output_capture.push(data.as_bytes());
             let _ = tx.send(Ok(Bytes::from(data))).await;
@@ -1571,7 +1627,10 @@ mod tests {
                 "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"down\"}}\n\n",
             ] {
                 let output = stream_bytes(native, input.as_bytes(), 3, false).await;
-                let frames = assert_failed_stream(&output);
+                // A native error event arrives as sent, before the lifecycle.
+                let relayed = native && input.starts_with("event: error");
+                let output = &output[if relayed { input.len() } else { 0 }..];
+                let frames = assert_failed_stream(output);
                 assert_eq!(frames[0]["sequence_number"], 0);
             }
         }
@@ -1716,6 +1775,148 @@ mod tests {
         }
     }
 
+    /// The codex client stops only on error codes it knows and reads on past
+    /// the others, so an error event must not end the turn here.
+    #[tokio::test]
+    async fn native_error_events_leave_the_outcome_to_the_provider() {
+        let created = json!({"type":"response.created","sequence_number":0,"response":{"id":"r"}});
+        let error = |code: &str| {
+            json!({"type":"error","sequence_number":1,
+                "error":{"type":"invalid_request_error","code":code,"message":"too long"}})
+        };
+        let failed = json!({"type":"response.failed","sequence_number":2,"response":{"id":"r",
+            "status":"failed","error":{"code":"context_length_exceeded","message":"too long"}}});
+        let completed = json!({"type":"response.completed","sequence_number":2,"response":{"id":"r",
+            "status":"completed","output":[]}});
+        for (notice, last) in [
+            (error("context_length_exceeded"), Some(&failed)),
+            (error("new_notice"), Some(&completed)),
+            (error("context_length_exceeded"), None),
+        ] {
+            let mut events = vec![created.clone(), notice];
+            events.extend(last.cloned());
+            let wire: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+            for stream in [true, false] {
+                let mut res = Response::new(Body::from(wire.clone()));
+                res.extensions_mut().insert(BackendGroup::Codex);
+                let out = adapt(res, json!({"model":"m","stream":stream}), None).await;
+                let status = out.status();
+                let bytes = axum::body::to_bytes(out.into_body(), 8192).await.unwrap();
+                let body = std::str::from_utf8(&bytes).unwrap();
+                if let Some(last) = last {
+                    if stream {
+                        assert_eq!(body, wire);
+                    } else {
+                        let reply: Value = serde_json::from_str(body).unwrap();
+                        assert_eq!(reply, last["response"]);
+                        assert_eq!(status.is_success(), last == &completed);
+                    }
+                    continue;
+                }
+                // Without a terminal the notice is the best explanation left.
+                let cause = if stream {
+                    let rest = body.strip_prefix(wire.as_str()).expect("relayed as sent");
+                    let end = super::super::sse::event_json(rest).unwrap();
+                    assert_eq!(end["type"], "response.failed");
+                    assert_eq!(end["sequence_number"], 2);
+                    end["response"]["error"].clone()
+                } else {
+                    assert_eq!(status, StatusCode::BAD_GATEWAY);
+                    serde_json::from_str::<Value>(body).unwrap()["error"].clone()
+                };
+                assert_eq!(cause["code"], "context_length_exceeded");
+                assert_eq!(cause["message"], "too long");
+            }
+        }
+    }
+
+    /// Claude opens every call with `{}` and an empty fragment. A call without
+    /// arguments and one cut before its first argument differ only in the
+    /// stop reason.
+    #[tokio::test]
+    async fn blank_arguments_run_only_when_the_turn_ends_for_a_tool() {
+        for (reason, runs) in [
+            ("tool_use", true),
+            ("max_tokens", false),
+            ("refusal", false),
+        ] {
+            let events = [
+                json!({"type":"message_start","message":{"usage":{"input_tokens":3}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Checking."}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t","name":"list_tasks","input":{}}}),
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":""}}),
+                json!({"type":"content_block_stop","index":1}),
+                json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":4}}),
+                json!({"type":"message_stop"}),
+            ];
+            for stream in [true, false] {
+                let out = adapt(
+                    messages_sse(&events),
+                    json!({"model":"m","stream":stream}),
+                    None,
+                )
+                .await;
+                assert_eq!(out.status(), StatusCode::OK, "{reason}");
+                let bytes = axum::body::to_bytes(out.into_body(), 16384).await.unwrap();
+                let body = std::str::from_utf8(&bytes).unwrap();
+                let response = if stream {
+                    assert_eq!(
+                        body.contains("function_call_arguments.done"),
+                        runs,
+                        "{body}"
+                    );
+                    let last = body.trim_end().rsplit("\n\n").next().unwrap();
+                    super::super::sse::event_json(last).unwrap()["response"].clone()
+                } else {
+                    serde_json::from_str(body).unwrap()
+                };
+                assert_ne!(response["status"], "failed", "{reason}: {response}");
+                assert_eq!(response["output"][0]["content"][0]["text"], "Checking.");
+                assert_eq!(response["usage"]["total_tokens"], 7);
+                let done: Vec<_> = response["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|i| i["type"] == "function_call" && i["status"] == "completed")
+                    .collect();
+                assert_eq!(done.len(), usize::from(runs), "{reason}: {response}");
+                if runs {
+                    assert_eq!(done[0]["arguments"], "{}");
+                }
+            }
+        }
+    }
+
+    /// A refusal can follow a finished call or cut one short. Neither may run.
+    #[tokio::test]
+    async fn a_refusal_ends_the_turn_without_its_calls() {
+        for arguments in ["{\"path\":\"a\"}", "{\"path\":"] {
+            let events = [
+                json!({"type":"message_start","message":{"usage":{"input_tokens":3}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"I can't."}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t","name":"read","input":{}}}),
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":arguments}}),
+                json!({"type":"content_block_stop","index":1}),
+                json!({"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":4}}),
+                json!({"type":"message_stop"}),
+            ];
+            let out = adapt(messages_sse(&events), json!({"model":"m"}), None).await;
+            assert_eq!(out.status(), StatusCode::OK, "{arguments}");
+            let bytes = axum::body::to_bytes(out.into_body(), 16384).await.unwrap();
+            let response: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(response["status"], "completed");
+            assert_eq!(
+                response["output"].as_array().unwrap().len(),
+                1,
+                "{response}"
+            );
+            assert_eq!(response["output"][0]["content"][0]["text"], "I can't.");
+            assert_eq!(response["usage"]["total_tokens"], 7);
+        }
+    }
+
     #[tokio::test]
     async fn native_json_distinguishes_a_bare_error_from_a_failed_response() {
         let failure = json!({
@@ -1726,7 +1927,7 @@ mod tests {
         for (event, expected) in [
             (
                 json!({"type":"error","message":"not a Response"}),
-                json!({"error":{"type":"server_error","message":"upstream response failed"}}),
+                json!({"error":{"type":"server_error","code":"server_error","message":"not a Response"}}),
             ),
             (
                 json!({"type":"response.failed","response":failure}),
@@ -1801,12 +2002,7 @@ mod tests {
             assert_failed_stream(&bytes);
         }
         let last = r#"data: {"type":"response.completed","sequence_number":2,"response":{"id":"r","status":"completed","output":[{"type":"function_call","call_id":"late","arguments":"{}"}]}}"#;
-        for bad in [
-            "data: [DONE]",
-            "data: {",
-            r#"data: {"type":"error","message":"stopped"}"#,
-            r#"data: {"type":"error","sequence_number":1,"message":"stopped"}"#,
-        ] {
+        for bad in ["data: [DONE]", "data: {"] {
             let wire = format!("{first}\n\n{bad}\n\n{last}\n\n");
             let bytes = stream_bytes(true, wire.as_bytes(), 5, false).await;
             let text = std::str::from_utf8(&bytes).unwrap();

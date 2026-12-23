@@ -67,6 +67,13 @@ impl std::fmt::Write for HeldBudget {
     }
 }
 
+#[derive(Debug)]
+struct Held {
+    part: Value,
+    /// A call that stopped without arguments. Only `tool_use` confirms it.
+    blank: bool,
+}
+
 /// Anthropic Messages SSE → genai frames. One per response.
 #[derive(Debug)]
 pub(crate) struct FromMessages {
@@ -78,7 +85,7 @@ pub(crate) struct FromMessages {
     stop_reason: Option<String>,
     malformed_tool: Option<String>,
     // Once a call is held, later parts must not overtake it.
-    held_parts: Vec<Value>,
+    held_parts: Vec<Held>,
     held_budget: HeldBudget,
     overflowed: bool,
     done: bool,
@@ -134,31 +141,40 @@ impl FromMessages {
         if !self.held_parts.is_empty()
             || (self.malformed_tool.is_some() && part.get("functionCall").is_some())
         {
-            use std::fmt::Write;
-            if self.held_parts.len() >= MAX_HELD_PARTS
-                || write!(self.held_budget, "{part}").is_err()
-            {
-                self.overflowed = true;
-                self.fail(out, None, "Gemini held part buffer limit exceeded");
-                return;
-            }
-            self.held_parts.push(part);
+            self.hold(out, Held { part, blank: false });
         } else {
             out.push(self.content(part));
         }
     }
 
-    fn flush_held(&mut self, out: &mut Vec<Value>, capped: bool) {
-        for part in std::mem::take(&mut self.held_parts) {
-            if capped || part.get("functionCall").is_none() {
-                out.push(self.content(part));
+    fn hold(&mut self, out: &mut Vec<Value>, held: Held) {
+        use std::fmt::Write;
+        if self.held_parts.len() >= MAX_HELD_PARTS
+            || write!(self.held_budget, "{}", held.part).is_err()
+        {
+            self.overflowed = true;
+            self.fail(out, None, "Gemini held part buffer limit exceeded");
+            return;
+        }
+        self.held_parts.push(held);
+    }
+
+    /// Text always survives. `runs` decides which held calls do.
+    fn flush_held(&mut self, out: &mut Vec<Value>, runs: impl Fn(&Held) -> bool) {
+        for held in std::mem::take(&mut self.held_parts) {
+            if held.part.get("functionCall").is_none() || runs(&held) {
+                out.push(self.content(held.part));
             }
         }
     }
 
+    fn refused(&self) -> bool {
+        self.stop_reason.as_deref() == Some("refusal")
+    }
+
     fn fail(&mut self, out: &mut Vec<Value>, kind: Option<&str>, message: &str) {
         if !self.done {
-            self.flush_held(out, false);
+            self.flush_held(out, |_| false);
             self.done = true;
             out.push(stream_error(kind, message));
         }
@@ -241,7 +257,10 @@ impl FromMessages {
                 if let (ToolUpdate::Stop(input), Some(Call { id, name, args })) =
                     (update, self.calls.remove(&index))
                 {
-                    if let Some(args) = input.finish(&args) {
+                    if input.is_blank(&args) {
+                        let part = json!({"functionCall":{"name": name, "id":id, "args":{}}});
+                        self.hold(out, Held { part, blank: true });
+                    } else if let Some(args) = input.finish(&args) {
                         self.part(
                             out,
                             json!({"functionCall":{"name": name, "id":id, "args":args}}),
@@ -264,14 +283,14 @@ impl FromMessages {
                     Some("refusal") => "SAFETY",
                     _ => "STOP",
                 };
-                if finish != "MAX_TOKENS" && self.message_tools.unfinished() {
+                // A cap or a refusal explains an unfinished call. A normal end
+                // does not, and only `tool_use` ends a turn for a blank one.
+                let unconfirmed = self.stop_reason.as_deref() != Some("tool_use")
+                    && self.held_parts.iter().any(|held| held.blank);
+                if finish == "STOP" && (unconfirmed || self.message_tools.unfinished()) {
                     return self.fail(out, None, "unfinished tool block in completed response");
                 }
-                if let Some(name) = self
-                    .malformed_tool
-                    .take()
-                    .filter(|_| finish != "MAX_TOKENS")
-                {
+                if let Some(name) = self.malformed_tool.take().filter(|_| finish == "STOP") {
                     self.fail(
                         out,
                         None,
@@ -279,7 +298,11 @@ impl FromMessages {
                     );
                     return;
                 }
-                self.flush_held(out, finish == "MAX_TOKENS");
+                self.flush_held(out, |held| match finish {
+                    "STOP" => true,
+                    "MAX_TOKENS" => !held.blank,
+                    _ => false,
+                });
                 let mut last = self.content(json!({"text": ""}));
                 last["candidates"][0]["finishReason"] = json!(finish);
                 last["usageMetadata"] = self.usage();
@@ -512,7 +535,7 @@ pub(crate) async fn adapt(
             )});
             if streaming {
                 let mut remaining = Vec::new();
-                converter.flush_held(&mut remaining, false);
+                converter.flush_held(&mut remaining, |_| false);
                 remaining.push(failure);
                 let out: Vec<_> = remaining.iter().flat_map(frame).collect();
                 output_capture.push(&out);
@@ -523,6 +546,10 @@ pub(crate) async fn adapt(
         }
         let mut status = StatusCode::OK;
         if !streaming {
+            if converter.refused() {
+                // Nothing was sent yet, so even a finished call can go.
+                aggregate.parts.retain(|p| p.get("functionCall").is_none());
+            }
             let body = match aggregate.finish() {
                 Ok(response) => response,
                 Err((failed, error)) => {
@@ -1003,6 +1030,40 @@ mod tests {
         assert_eq!(out.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body: Value = serde_json::from_str(&body_of(out).await).unwrap();
         assert!(body["error"].is_object());
+    }
+
+    #[tokio::test]
+    async fn blank_and_refused_calls_follow_the_stop_reason() {
+        for (arguments, reason, runs, finish) in [
+            ("", "tool_use", true, "STOP"),
+            ("", "max_tokens", false, "MAX_TOKENS"),
+            ("", "refusal", false, "SAFETY"),
+            ("{\"path\":", "refusal", false, "SAFETY"),
+        ] {
+            let events = [
+                json!({"type":"message_start","message":{"usage":{"input_tokens":3}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"list_tasks","input":{}}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":arguments}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"after"}}),
+                json!({"type":"content_block_stop","index":1}),
+                json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":4}}),
+                json!({"type":"message_stop"}),
+            ];
+            for method in [Method::GenerateContent, Method::StreamGenerateContent] {
+                let body =
+                    body_of(adapt(messages_sse(&events), "m".into(), method, None).await).await;
+                let desc = format!("{arguments:?} {reason}: {body}");
+                assert!(!body.contains("\"error\""), "{desc}");
+                assert_eq!(body.contains("functionCall"), runs, "{desc}");
+                assert!(body.contains("after") && body.contains(finish), "{desc}");
+                assert!(body.contains("\"totalTokenCount\":7"), "{desc}");
+                if runs {
+                    assert!(body.contains("\"args\":{}"), "{desc}");
+                    assert!(body.find("functionCall") < body.find("after"), "{desc}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

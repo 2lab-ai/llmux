@@ -439,7 +439,7 @@ async fn check_messages_call(responses: bool, stream: bool, case: &str) {
         }
         "empty-fragment" => {
             middle.push(part(json!("")));
-            None
+            Some(json!({}))
         }
         "wrong-stop" | "missing-stop" => {
             middle.push(part(json!("{}")));
@@ -569,7 +569,7 @@ async fn messages_calls_cannot_switch_to_native_frames_on_a_leased_messages_rout
 
 #[tokio::test]
 async fn messages_calls_preserve_confirmed_snapshots() {
-    for case in ["snapshot", "empty", "matching"] {
+    for case in ["snapshot", "empty", "empty-fragment", "matching"] {
         for responses in [false, true] {
             for stream in [false, true] {
                 check_messages_call(responses, stream, case).await;
@@ -590,7 +590,6 @@ async fn messages_calls_refuse_damaged_arguments_and_keep_usage() {
         "repeated",
         "same-id",
         "null-input",
-        "empty-fragment",
         "missing-stop",
         "wrong-stop",
         "missing-name",

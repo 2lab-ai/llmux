@@ -64,6 +64,17 @@ pub(super) struct ToolInput {
 }
 
 impl ToolInput {
+    /// Claude opens every call with `{}` and an empty fragment. Until the stop
+    /// reason arrives, a call without arguments looks like one cut short.
+    pub fn is_blank(&self, bytes: &str) -> bool {
+        bytes.is_empty()
+            && self
+                .snapshot
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(serde_json::Map::is_empty)
+    }
+
     /// An empty object at start is a placeholder until the block stops. A
     /// nonempty snapshot and streamed arguments must describe the same call.
     pub fn finish(self, bytes: &str) -> Option<Value> {

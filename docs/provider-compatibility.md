@@ -121,8 +121,16 @@ How an answer can end, besides a normal completion:
   whose ID or output is malformed, becomes `response.failed`. Its tool calls
   never reach the client. A completion with status `incomplete` stays a
   partial answer.
+- **An `error` event from Codex.** Responses clients receive it as sent, and
+  the provider's own ending decides the outcome. If the stream stops without
+  one, llmux adds `response.failed` with the code and message of that event.
 - **A refusal.** Codex and Grok send refusal text in its own field. Messages
-  clients receive it as assistant text with `stop_reason: refusal`.
+  clients receive it as assistant text with `stop_reason: refusal`. When a
+  Claude refusal follows a tool call, JSON replies leave the call out. A
+  stream cannot take back a call it has sent, but drops any still waiting.
+- **A call without arguments.** Claude opens every call with an empty input,
+  so this looks the same as a call cut short. Responses and Gemini clients
+  receive it as `{}` only when the turn ends with `tool_use`.
 - **A full context window.** The Responses reply is `incomplete` with its
   partial text and counts. The public schema has no reason for this case, so
   `incomplete_details` stays null and `llmux_stop_reason` is
@@ -134,7 +142,11 @@ These are local contract tests, not gateway availability or latency
 guarantees. See
 `framed_nonterminal_status_cannot_complete_an_announced_stream`,
 `native_partial_output_survives_a_completion_envelope`,
+`native_error_events_leave_the_outcome_to_the_provider`,
 `refusal_content_is_not_dropped_as_an_empty_message`,
+`a_refusal_ends_the_turn_without_its_calls`,
+`blank_arguments_run_only_when_the_turn_ends_for_a_tool`,
+`blank_and_refused_calls_follow_the_stop_reason`,
 `messages_context_exhaustion_keeps_partial_output_and_counts`,
 `native_gemini_late_usage_survives_without_reopening_content`,
 `translated_envelopes_keep_tool_controls_and_distinguish_partial_counts`,
