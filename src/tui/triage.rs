@@ -952,6 +952,7 @@ mod tests {
             codex: Default::default(),
             email_anonymous: false,
             tui_effects: true,
+            tui_theme: None,
             gradient: crate::tui::ui::GradientCfg::default(),
             show_fable_weekly: false,
             domain_abbrev: BTreeMap::new(),

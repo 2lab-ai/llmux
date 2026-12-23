@@ -14,7 +14,7 @@ const doc = {
     routing_default_group: 'claude', routing_on_empty_group: 'error', codex_upstream: 'https://one.example.com/v1',
     gradient_speed: 1, proxy_max_request_bytes: 16777216 },
   upstream: 'https://two.example.com', port: 3456, email_anonymous: false, quota_display: 'remaining',
-  tui_effects: true, show_fable_weekly: true, codex_models: ['gpt-a', 'gpt-b'],
+  tui_effects: true, tui_theme: 'new', show_fable_weekly: true, codex_models: ['gpt-a', 'gpt-b'],
   codex: { available: true, fast: true, model: 'gpt-a', effort: 'high' }, grok: { available: true },
   saved_settings: { proxy_port: 3457, routing_default_group: 'claude' }
 };
@@ -27,7 +27,7 @@ test('every active Rust Config action maps to one web control with the same appl
   const source = rust('ui.rs').split('fn config_rows(')[1].split('\n}')[0];
   const tui = [...source.matchAll(/state:\s*CfgState::(\w+),\s*note:[^\n]*\n\s*action:\s*Some\(ConfigAction::(\w+)\)/g)];
   assert.equal(tui.length, [...source.matchAll(/action:\s*Some\(/g)].length);
-  assert.equal(tui.length, 23);
+  assert.equal(tui.length, 24);
   assert.deepEqual(fields.map(f => [f.id, f.timing]).sort(), tui.map(([, timing, id]) => [id, timing]).sort());
   assert.deepEqual(fields.filter(f => f.action === 'settings').map(f => f.name).sort(), Object.keys(settings).sort());
   for (const f of fields) {
@@ -66,6 +66,19 @@ test('missing provider, custom model, bypass and all TUI efforts have distinct s
   assert.equal(change('CodexEffort', '').value, '');
   assert.equal(field('GrokEffort').input, '');
   assert.equal(change('GrokEffort', 'none').value, 'none');
+});
+
+test('the terminal theme offers the two names, and an older daemon leaves it locked', () => {
+  const theme = field('TuiTheme');
+  assert.equal(theme.label, '터미널 색상 테마');
+  assert.deepEqual(theme.options, [{ value:'new', label:'새 테마' }, { value:'classic', label:'기존' }]);
+  assert.equal(change('TuiTheme', 'classic').value, 'classic');
+  assert.ok(change('TuiTheme', 'dark').error);
+  assert.deepEqual(['new','classic','New','',null].map(settings.tui_theme[1]), [true, true, false, false, false]);
+  const { tui_theme, ...older } = doc;
+  const locked = rows(older).find(f => f.id === 'TuiTheme');
+  assert.ok(locked.locked);
+  assert.equal(edit(locked, 'classic'), null);
 });
 
 test('percentages, bytes, ports and upstream addresses validate before confirmation', () => {

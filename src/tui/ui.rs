@@ -33,6 +33,7 @@ use crate::scheduler::{select, AccountSnapshot};
 use super::activity::{ActivityKey, Completed, CompletedBody, InFlight};
 use super::event::TokenCounts;
 use super::format::{self, GaugeLevel};
+use super::theme;
 use super::triage::{self, ActivityRow, VerdictLevel};
 use super::view::DashboardView;
 use super::{AccountModal, Chrome, InputModal, Mode, Overlay, RawModal, RawModalState, StatusMsg};
@@ -121,7 +122,8 @@ const HEATMAP_BAR_WIDTH: usize = 12;
 /// parts — or, when a hue tells one thing from its peers rather than how it
 /// is doing (a provider, a chart series, a kind of message), one of the
 /// categorical consts below. No `Color::` literal lives outside this module
-/// (`colour_literals_live_only_in_the_palette` fails on one). Under
+/// (`colour_literals_live_only_in_the_palette` fails on one). These are the
+/// `classic` theme; for `new`, `theme.rs` repaints the finished frame. Under
 /// `NO_COLOR` the frame loop's `decolor` pass strips all of them; meaning
 /// that must survive it is carried by weight and glyphs.
 mod palette {
@@ -201,7 +203,7 @@ mod palette {
     /// reads apart from both the Anthropic rows (no tint) and the OpenAI rows
     /// (dark gray). Same rule as the OpenAI tint: the endpoint origin, never
     /// the backend that served it.
-    pub(super) const GOOGLE_ACTIVITY_BG: Color = Color::Rgb(28, 36, 52);
+    pub(in crate::tui) const GOOGLE_ACTIVITY_BG: Color = Color::Rgb(28, 36, 52);
     /// Text without a colour of its own on a Google row: light, for the same
     /// reason as [`OPENAI_ACTIVITY_FG`].
     pub(super) const GOOGLE_ACTIVITY_FG: Color = Color::White;
@@ -218,6 +220,7 @@ mod palette {
     /// daemon — a fact about the session, not a status.
     pub(super) const ATTACHED: Color = Color::Magenta;
 }
+pub(super) use palette::GOOGLE_ACTIVITY_BG;
 use palette::{CHART_THEME, THEME};
 
 fn dim() -> Style {
@@ -425,6 +428,9 @@ struct FrameCtx {
     /// `t`-key session toggle: quota bars show the reset as an absolute UTC
     /// stamp (`07/07 13:50`) instead of the countdown.
     reset_absolute: bool,
+    /// Whether [`theme::paint`] repaints this frame: the daemon's theme is
+    /// `new` and `NO_COLOR` is not set.
+    new_theme: bool,
 }
 
 /// Display form of an account name under the `email_anonymous` setting:
@@ -504,6 +510,7 @@ pub(crate) fn draw(
         mask: view.email_anonymous,
         quota_display: chrome.quota_display_override.unwrap_or(view.quota_display),
         reset_absolute: chrome.reset_absolute,
+        new_theme: view.theme() == crate::config::TuiTheme::New && !super::no_color(),
     };
 
     // MAIN is the wall-clock view: ALWAYS drawn first, every frame, so it keeps
@@ -670,6 +677,11 @@ pub(crate) fn draw(
                 },
             );
         }
+    }
+    // Last, over everything drawn: the frame is in the terminal's palette
+    // until here.
+    if ctx.new_theme {
+        theme::paint(frame.buffer_mut(), Some(main), chrome.color_level);
     }
 }
 
@@ -3244,6 +3256,7 @@ pub(crate) enum ConfigAction {
     QuotaFill,
     ResetDisplay,
     TuiEffects,
+    TuiTheme,
     FableWeekly,
     GradientSpeed,
     RoutingEnabled,
@@ -3518,6 +3531,24 @@ fn config_rows(view: &DashboardView, chrome: &Chrome) -> Vec<CfgRow> {
             state: CfgState::Live,
             note: "",
             action: Some(ConfigAction::TuiEffects),
+        },
+        match view.tui_theme {
+            Some(theme) => CfgRow {
+                section: "display",
+                label: "theme",
+                value: theme.as_str().into(),
+                state: CfgState::Live,
+                note: "",
+                action: Some(ConfigAction::TuiTheme),
+            },
+            None => CfgRow {
+                section: "display",
+                label: "theme",
+                value: view.theme().as_str().into(),
+                state: CfgState::ReadOnly,
+                note: "daemon has no theme support",
+                action: None,
+            },
         },
         CfgRow {
             section: "display",
@@ -5528,7 +5559,10 @@ fn draw_raw_modal(
         .title_bottom(hint);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let mut chrome = RawModalChrome::default();
+    let mut chrome = RawModalChrome {
+        area,
+        ..RawModalChrome::default()
+    };
     if inner.height < 2 || inner.width == 0 {
         return chrome;
     }
@@ -6430,6 +6464,7 @@ fn draw_accounts_with(
         let row = account_row(
             account_row_parts(account, view, ctx, pos, cursor, layout),
             layout.bar_width,
+            ctx.new_theme,
         );
         if cursor {
             row.style(selected_style())
@@ -7092,8 +7127,8 @@ fn account_row_parts(
 }
 
 /// One accounts-table row from its [`RowParts`], cells in column order;
-/// the gauges are drawn as `bar_width`-column bars.
-fn account_row(parts: RowParts, bar_width: usize) -> Row<'static> {
+/// the gauges are drawn as `bar_width`-column bars ([`GaugeParts::cell`]).
+fn account_row(parts: RowParts, bar_width: usize, new_theme: bool) -> Row<'static> {
     let mut cells = vec![
         Cell::from(parts.marker),
         Cell::from(parts.group),
@@ -7104,8 +7139,8 @@ fn account_row(parts: RowParts, bar_width: usize) -> Row<'static> {
     cells.extend(parts.kind.map(Cell::from));
     cells.extend(parts.pool.map(Cell::from));
     cells.push(Cell::from(parts.status));
-    cells.push(parts.seven.cell(bar_width));
-    cells.extend(parts.fable.map(|fable| fable.cell(bar_width)));
+    cells.push(parts.seven.cell(bar_width, new_theme));
+    cells.extend(parts.fable.map(|fable| fable.cell(bar_width, new_theme)));
     cells.extend(parts.resets.map(Cell::from));
     cells.push(Cell::from(parts.in_flight));
     if let Some((requests, tokens)) = parts.totals {
@@ -7682,11 +7717,19 @@ enum GaugeParts {
 }
 
 impl GaugeParts {
-    /// The accounts-table cell: the in-bar gauge ([`quota_cell_line`]).
-    fn cell(self, bar_width: usize) -> Cell<'static> {
+    /// The accounts-table cell: the in-bar gauge ([`quota_cell_line`]), its
+    /// fill readied for [`theme::paint`] under the `new` theme.
+    fn cell(self, bar_width: usize, new_theme: bool) -> Cell<'static> {
         match self {
             GaugeParts::Bare(span) => Cell::from(span),
-            GaugeParts::Bar { meter, .. } => Cell::from(quota_cell_line(&meter, bar_width)),
+            GaugeParts::Bar { meter, .. } => {
+                let line = quota_cell_line(&meter, bar_width);
+                Cell::from(if new_theme {
+                    theme::solid_fill(line)
+                } else {
+                    line
+                })
+            }
         }
     }
 
@@ -9642,6 +9685,8 @@ impl MainChrome {
 /// scrollbar track are click targets in the frame's [`Hits`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RawModalChrome {
+    /// The viewer's popup, border included.
+    pub area: Rect,
     /// Largest valid scroll (in wrapped rows) for the ACTIVE tab.
     pub max_scroll: usize,
     /// Rows a PgUp/PgDn moves: the view's height less one.
@@ -13309,6 +13354,7 @@ mod tests {
             codex: crate::dashboard::CodexSettingsDoc::default(),
             email_anonymous: false,
             tui_effects: true,
+            tui_theme: None,
             gradient: GradientCfg::default(),
             show_fable_weekly: true,
             domain_abbrev: crate::config::default_domain_abbrev(),
@@ -15368,6 +15414,7 @@ mod tests {
             raw_modal: None,
             account_modal: None,
             ambiguous_wide: false,
+            color_level: Default::default(),
             frame: 0,
             mode: Mode::Normal,
             overlay,
@@ -19803,6 +19850,7 @@ mod tests {
             mask: false,
             quota_display: view.quota_display,
             reset_absolute: false,
+            new_theme: false,
         };
         let chrome = chrome_overlay(Overlay::None);
         let lines = account_modal_lines(&view, &ctx, &chrome, &view.snapshot.accounts[0], 120);
@@ -19925,6 +19973,7 @@ mod tests {
             mask: false,
             quota_display: view.quota_display,
             reset_absolute: false,
+            new_theme: false,
         };
         let chrome = chrome_overlay(Overlay::None);
         // Index 1 = the account the selector just picked.
@@ -21178,6 +21227,7 @@ mod tests {
             },
         );
         config.scheduler.save_until = Some(1_800_000_000);
+        config.tui_theme = Some(crate::config::TuiTheme::Classic);
         // The built-in abbreviation map is empty, so fill it here.
         config
             .domain_abbrev
@@ -21254,6 +21304,7 @@ mod tests {
                 raw_io,
                 email_anonymous: _,
                 tui_effects: _,
+                tui_theme: _,
                 claude_cli_version: _,
                 tui_gradient,
                 show_fable_weekly: _,
@@ -21444,6 +21495,7 @@ mod tests {
             "raw_io.max_body_bytes",
             "email_anonymous",
             "tui_effects",
+            "tui_theme",
             "tui_gradient.speed",
             "tui_gradient.claude",
             "tui_gradient.codex",
@@ -23250,6 +23302,7 @@ mod tests {
             mask: view.email_anonymous,
             quota_display: chrome.quota_display_override.unwrap_or(view.quota_display),
             reset_absolute: chrome.reset_absolute,
+            new_theme: view.theme() == crate::config::TuiTheme::New,
         }
     }
 
@@ -27205,5 +27258,483 @@ mod tests {
         );
         assert!(body.contains("re-login required"), "{body}");
         println!("{body}");
+    }
+
+    /// A frame's buffer and its record, drawn as the daemon's `theme` in true
+    /// colour or in 256 colours.
+    fn themed(
+        view: &mut DashboardView,
+        chrome: &mut Chrome,
+        theme: crate::config::TuiTheme,
+        level: twolab_tui::color::ColorLevel,
+        (w, h): (u16, u16),
+    ) -> (ratatui::buffer::Buffer, MainChrome) {
+        view.tui_theme = Some(theme);
+        chrome.color_level = level;
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+        let mut hits = None;
+        let buffer = terminal
+            .draw(|f| draw(f, Some(view), chrome, &mut hits))
+            .expect("draw")
+            .buffer
+            .clone();
+        (buffer, hits.expect("the frame's record"))
+    }
+
+    /// Every surface the dashboard draws over one view, named: MAIN, each
+    /// tab, each mode's prompt, card or menu, each modal, a toast and the
+    /// copy-mode banner.
+    fn every_surface() -> (DashboardView, Vec<(String, Chrome)>) {
+        use twolab_tui::toast::{Toast, ToastKind};
+        let (mut view, main) = fold_view();
+        let asked = completed_with_excerpt(Some("user"), "draw the dashboard in violet");
+        let key = key_of(&asked);
+        view.completed.insert(0, asked);
+        let account = view.snapshot.accounts[0].id.0.clone();
+        let mut all = vec![("MAIN".to_string(), main)];
+        for overlay in [
+            Overlay::Accounts,
+            Overlay::Stats,
+            Overlay::Usage,
+            Overlay::Keys,
+            Overlay::Perf,
+            Overlay::Logs,
+            Overlay::Sessions,
+            Overlay::Misc,
+            Overlay::Config,
+        ] {
+            all.push((format!("{overlay:?}"), chrome_overlay(overlay)));
+        }
+        for (overlay, mode) in [
+            (Overlay::Accounts, Mode::Select { idx: 1 }),
+            (Overlay::Accounts, Mode::AddKey),
+            (Overlay::Accounts, Mode::ConfirmRemove { idx: 0 }),
+            (Overlay::Accounts, Mode::ConfirmReset { idx: 0 }),
+            (Overlay::Accounts, Mode::NewLogin { idx: 1 }),
+            (Overlay::Accounts, Mode::EditLimits { idx: 0 }),
+            (Overlay::Accounts, Mode::PoolPicker { idx: 0, item: 0 }),
+            (Overlay::None, Mode::ContextMenu { idx: 0, item: 0 }),
+            (
+                Overlay::Config,
+                Mode::ConfigEdit {
+                    action: ConfigAction::Ceiling7d,
+                },
+            ),
+            (
+                Overlay::Config,
+                Mode::ConfigConfirm {
+                    action: ConfigAction::RoutingEnabled,
+                },
+            ),
+        ] {
+            let chrome = Chrome {
+                mode,
+                menu_anchor: Some((10, 6)),
+                field: ComposerState::with_text("80").single_line(),
+                ..chrome_overlay(overlay)
+            };
+            all.push((format!("{mode:?}"), chrome));
+        }
+        let over_main = |name: &str, set: &dyn Fn(&mut Chrome)| {
+            let (_, mut chrome) = fold_view();
+            set(&mut chrome);
+            (name.to_string(), chrome)
+        };
+        all.push(over_main("input modal", &|c| {
+            c.input_modal = Some(InputModal::new(key.clone()));
+        }));
+        all.push(over_main("account modal", &|c| {
+            c.account_modal = Some(AccountModal::new(account.clone()));
+        }));
+        all.push(over_main("raw viewer", &|c| {
+            c.raw_modal = Some(raw_modal_over(4_000));
+        }));
+        all.push(over_main("raw viewer, loading", &|c| {
+            let mut modal = raw_modal_over(40);
+            modal.state = super::super::RawModalState::Loading;
+            c.raw_modal = Some(modal);
+        }));
+        all.push(over_main("toast", &|c| {
+            let toast = Toast::new(ToastKind::Fail, "refresh: 1 ok, 5 FAILED").lines(["a: 502"]);
+            c.toasts.push(toast, Duration::ZERO);
+            c.status_line = Some(StatusMsg::fail("refresh failed"));
+        }));
+        all.push(over_main("copy mode", &|c| c.copy_mode = true));
+        (view, all)
+    }
+
+    /// Classic is the frame llmux always drew, cell for cell: named as the
+    /// daemon's theme it renders the pinned digest, as a document without
+    /// the field does (`fold_off_frame_is_identical_to_the_pre_fold_renderer`),
+    /// whatever the terminal's colour depth. `new` draws the same text in
+    /// other colours.
+    #[test]
+    fn tui_theme_classic_is_the_pinned_frame() {
+        use crate::config::TuiTheme;
+        use twolab_tui::color::ColorLevel;
+        let (mut view, chrome) = fold_view();
+        view.tui_theme = Some(TuiTheme::Classic);
+        for level in [ColorLevel::TrueColor, ColorLevel::Ansi256] {
+            let chrome = Chrome {
+                fold_exhausted: false,
+                color_level: level,
+                ..fold_view().1
+            };
+            let (frame, hash) = frame_digest(&view, &chrome, 179, 43);
+            assert_eq!(hash, FOLD_OFF_179X43_DIGEST, "{frame}");
+        }
+        view.tui_theme = Some(TuiTheme::New);
+        let chrome = Chrome {
+            fold_exhausted: false,
+            ..chrome
+        };
+        assert_ne!(
+            frame_digest(&view, &chrome, 179, 43).1,
+            FOLD_OFF_179X43_DIGEST
+        );
+    }
+
+    /// Under `new` no cell of any surface is left to the terminal's palette:
+    /// no default or named colour, no DIM, no reverse video, at a wide and a
+    /// narrow size, in true colour and in 256 colours. The text is the text
+    /// classic draws.
+    #[test]
+    fn tui_theme_new_leaves_no_cell_of_any_surface_unpainted() {
+        use crate::config::TuiTheme;
+        use twolab_tui::color::ColorLevel;
+        let (mut view, surfaces) = every_surface();
+        for (name, mut chrome) in surfaces {
+            for size in [(179u16, 43u16), (80, 24)] {
+                for level in [ColorLevel::TrueColor, ColorLevel::Ansi256] {
+                    let (buf, _) = themed(&mut view, &mut chrome, TuiTheme::New, level, size);
+                    let painted = |color: Color| match level {
+                        ColorLevel::TrueColor => matches!(color, Color::Rgb(..)),
+                        _ => matches!(color, Color::Indexed(_)),
+                    };
+                    for y in 0..size.1 {
+                        for x in 0..size.0 {
+                            let cell = &buf[(x, y)];
+                            assert!(
+                                painted(cell.fg)
+                                    && painted(cell.bg)
+                                    && !cell
+                                        .modifier
+                                        .intersects(Modifier::DIM | Modifier::REVERSED),
+                                "{name} {size:?} {level:?} ({x},{y}): {cell:?}"
+                            );
+                        }
+                    }
+                    // The Config tab names the theme it is drawn in. And two
+                    // frames are two instants: an age may tick between them,
+                    // so digits are not compared and a pair that still
+                    // differs (`9.9s`, `10.0s`) is drawn again.
+                    let mut text = |theme| -> Vec<String> {
+                        let digits = |c: char| if c.is_ascii_digit() { '0' } else { c };
+                        let (buf, _) = themed(&mut view, &mut chrome, theme, level, size);
+                        let rows = buffer_rows(&buf);
+                        rows.iter()
+                            .map(|r| {
+                                r.replace("classic", "new    ")
+                                    .chars()
+                                    .map(digits)
+                                    .collect()
+                            })
+                            .collect()
+                    };
+                    let same = (0..3).any(|_| text(TuiTheme::New) == text(TuiTheme::Classic));
+                    assert!(same, "{name} {size:?}: the text is not classic's");
+                }
+            }
+        }
+    }
+
+    /// The attach screen before the first document has no theme to follow and
+    /// draws classic; the pass covers it all the same.
+    #[test]
+    fn tui_theme_paints_the_connecting_screen() {
+        let chrome = Chrome {
+            attach: Some(super::super::Attach {
+                pid: Some(42),
+                connected: false,
+            }),
+            ..chrome_overlay(Overlay::None)
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        let mut hits = None;
+        let mut buf = terminal
+            .draw(|f| draw(f, None, &chrome, &mut hits))
+            .expect("draw")
+            .buffer
+            .clone();
+        assert!(buf.content().iter().any(|c| c.bg == Color::Reset));
+        theme::paint(&mut buf, None, Default::default());
+        let bg = theme::BG.color(Default::default());
+        for cell in buf.content() {
+            assert_eq!(cell.bg, bg, "{cell:?}");
+            assert!(matches!(cell.fg, Color::Rgb(..)), "{cell:?}");
+        }
+    }
+
+    /// Each surface has its own ground: MAIN and the footer the darkest, a
+    /// tab over MAIN the panel, and a modal, a card, a menu and a toast the
+    /// raised one, edge to edge.
+    #[test]
+    fn tui_theme_surfaces_have_their_own_ground() {
+        use crate::config::TuiTheme;
+        let level = Default::default();
+        let (bg, panel, raised) = (
+            theme::BG.color(level),
+            theme::PANEL.color(level),
+            theme::RAISED.color(level),
+        );
+        let (mut view, surfaces) = every_surface();
+        for (name, mut chrome) in surfaces {
+            let (buf, main) = themed(&mut view, &mut chrome, TuiTheme::New, level, (179, 43));
+            // The corners of a surface are its frame or its padding.
+            let corners = |r: Rect| {
+                [
+                    buf[(r.x, r.y)].bg,
+                    buf[(r.right() - 1, r.y)].bg,
+                    buf[(r.x, r.bottom() - 1)].bg,
+                    buf[(r.right() - 1, r.bottom() - 1)].bg,
+                ]
+            };
+            assert_eq!(buf[(178, 0)].bg, bg, "{name}: the header");
+            assert_eq!(buf[(178, 41)].bg, bg, "{name}: the footer's status row");
+            let over_main = main.hits.iter().find_map(|(rect, t)| {
+                matches!(t, ClickTarget::Surface(Surface::Overlay)).then_some(rect)
+            });
+            assert_eq!(over_main.is_some(), chrome.overlay != Overlay::None);
+            match over_main {
+                Some(rect) => assert_eq!(buf[(rect.right() - 1, rect.y)].bg, panel, "{name}"),
+                None => assert_eq!(buf[(178, 1)].bg, bg, "{name}: the tab row's end"),
+            }
+            let mut popups: Vec<Rect> = main
+                .hits
+                .iter()
+                .filter(|(_, t)| {
+                    matches!(
+                        t,
+                        ClickTarget::Surface(Surface::Menu | Surface::Card) | ClickTarget::Toast(_)
+                    )
+                })
+                .map(|(rect, _)| rect)
+                .collect();
+            popups.extend(main.input_modal.iter().map(|m| m.outer));
+            popups.extend(main.account_modal.iter().map(|m| m.outer));
+            popups.extend(main.raw_modal.iter().map(|m| m.area));
+            let expects_one = name.contains("modal")
+                || name.contains("viewer")
+                || name == "toast"
+                || matches!(
+                    chrome.mode,
+                    Mode::ConfirmRemove { .. }
+                        | Mode::ConfirmReset { .. }
+                        | Mode::NewLogin { .. }
+                        | Mode::PoolPicker { .. }
+                        | Mode::ContextMenu { .. }
+                        | Mode::ConfigConfirm { .. }
+                );
+            assert_eq!(!popups.is_empty(), expects_one, "{name}: {popups:?}");
+            for rect in popups {
+                assert_eq!(corners(rect), [raised; 4], "{name}: {rect:?}");
+            }
+        }
+    }
+
+    /// The cursor row under `new`: the selection's ground, the `>` marker
+    /// still there, each word in its own colour, and the quota bar still a
+    /// bar: its fill a block of its level's colour, its empty part not. The
+    /// open tab is a solid block too.
+    #[test]
+    fn tui_theme_selection_is_visible_and_a_filled_bar_stays_a_bar() {
+        use crate::config::TuiTheme;
+        for level in [
+            twolab_tui::color::ColorLevel::TrueColor,
+            twolab_tui::color::ColorLevel::Ansi256,
+        ] {
+            let (mut view, chrome) = fold_view();
+            let first = view.snapshot.accounts[frame_ctx(&view, &chrome).order[0]]
+                .id
+                .0
+                .clone();
+            let mut chrome = cursor_on(&view, &chrome, &first);
+            let mut frame = |theme| themed(&mut view, &mut chrome, theme, level, (179, 43));
+            let (classic, _) = frame(TuiTheme::Classic);
+            let (buf, main) = frame(TuiTheme::New);
+            let rows = buffer_rows(&buf);
+            let text = rows.join("\n");
+            let at = |row: &str, needle: &str| {
+                cells::width(&row[..row.find(needle).expect(needle)]) as u16
+            };
+            let y = rows
+                .iter()
+                .position(|r| r.starts_with('>'))
+                .unwrap_or_else(|| panic!("the marker:\n{text}")) as u16;
+            let selection = theme::SELECTION.color(level);
+            let header = row_of(&rows, "7d RESET");
+            let x0 = at(&rows[header], "7d RESET");
+            let bar = at(&rows[header], "LEFT") + 4 - x0 - 6;
+            for x in 0..x0 {
+                assert_eq!(buf[(x, y)].bg, selection, "cell {x}:\n{text}");
+                assert!(buf[(x, y)].modifier.contains(Modifier::BOLD), "cell {x}");
+            }
+            assert_ne!(buf[(0, y + 1)].bg, selection, "the next row is not");
+            let hues: std::collections::HashSet<Color> = (0..x0).map(|x| buf[(x, y)].fg).collect();
+            assert!(hues.len() >= 3, "words keep their colours: {hues:?}");
+            // Every account row's bar, the cursor row's included.
+            let mut fills = 0;
+            for row in header as u16 + 1..header as u16 + 10 {
+                for x in x0..x0 + bar {
+                    let (was, is) = (&classic[(x, row)], &buf[(x, row)]);
+                    if !was.modifier.contains(Modifier::REVERSED) {
+                        assert_ne!(is.bg, selection, "an empty cell ({x},{row})");
+                        continue;
+                    }
+                    let block = match was.fg {
+                        Color::Green => theme::SUCCESS,
+                        Color::Yellow => theme::WARNING,
+                        Color::Red => theme::ERROR,
+                        other => panic!("a gauge level: {other:?}"),
+                    };
+                    assert_eq!(is.bg, block.color(level), "a filled cell ({x},{row})");
+                    assert_eq!(is.fg, theme::BG.color(level));
+                    fills += u32::from(row == y);
+                }
+            }
+            assert!(fills > 0, "the cursor row's bar has a fill:\n{text}");
+
+            let (tab, _) = main
+                .hits
+                .iter()
+                .find(|(_, t)| matches!(t, ClickTarget::Tab(Overlay::None)))
+                .expect("the open tab");
+            for x in tab.left()..tab.right() {
+                assert_eq!(buf[(x, tab.y)].bg, theme::MAGENTA.color(level));
+                assert_eq!(buf[(x, tab.y)].fg, theme::BG.color(level));
+            }
+        }
+    }
+
+    /// The caret of an open text field stays a block one can see.
+    #[test]
+    fn tui_theme_caret_is_a_solid_cell() {
+        use crate::config::TuiTheme;
+        let mut chrome = chrome_overlay(Overlay::Accounts);
+        chrome.mode = Mode::AddKey;
+        chrome.field = ComposerState::with_text("abc").masked(Mask::default());
+        let mut view = usage_control_view();
+        let level = Default::default();
+        let mut frame = |theme| themed(&mut view, &mut chrome, theme, level, (100, 24)).0;
+        let classic = frame(TuiTheme::Classic);
+        let buf = frame(TuiTheme::New);
+        let caret: Vec<u16> = (0..100)
+            .filter(|&x| classic[(x, 23)].modifier.contains(Modifier::REVERSED))
+            .collect();
+        assert_eq!(caret.len(), 1, "{caret:?}");
+        assert_eq!(buf[(caret[0], 23)].bg, theme::TEXT.color(level));
+    }
+
+    /// OpenAI rows keep `#282828` in both themes, in flight, finished, failed
+    /// and expanded: the endpoint origin, over any ground.
+    #[test]
+    fn tui_theme_openai_rows_keep_their_tint() {
+        use crate::config::TuiTheme;
+        let mut view = view_with(Vec::new());
+        let mut openai = completed_request(2000, Some("claude"), Some("sonnet"), 10, 5, 502);
+        if let CompletedBody::Request { endpoint, .. } = &mut openai.body {
+            *endpoint = crate::tui::Endpoint::OpenAi;
+        }
+        let anthropic = completed_request(1000, Some("codex"), Some("gpt-5.5"), 10, 5, 200);
+        view.completed = vec![openai.clone(), anthropic];
+        let mut chrome = chrome_overlay(Overlay::None);
+        chrome.expanded_activity = openai.activity_key();
+        let level = Default::default();
+        let mut tinted = |theme| {
+            let (buf, main) = themed(&mut view, &mut chrome, theme, level, (160, 40));
+            let (entry, _) = main
+                .hits
+                .iter()
+                .find(|(_, t)| {
+                    matches!(t, ClickTarget::Activity { key, kind: ActivityHitKind::Entry }
+                        if Some(key) == openai.activity_key().as_ref())
+                })
+                .expect("the OpenAI entry");
+            assert!(entry.height > 1, "expanded: {entry:?}");
+            for y in entry.top()..entry.bottom() {
+                for x in 0..160 {
+                    assert_eq!(
+                        buf[(x, y)].bg,
+                        Color::Rgb(40, 40, 40),
+                        "{theme:?} ({x},{y})"
+                    );
+                }
+            }
+            (buf, entry.bottom())
+        };
+        tinted(TuiTheme::Classic);
+        let (buf, below) = tinted(TuiTheme::New);
+        assert_eq!(buf[(159, below)].bg, theme::BG.color(level));
+        assert!(
+            buf.content()
+                .iter()
+                .any(|c| c.bg == Color::Rgb(40, 40, 40) && c.fg == theme::ERROR.color(level)),
+            "the failure stays red on it"
+        );
+    }
+
+    /// The Config row beside the effects: the daemon's theme, `live`, one
+    /// click target on its value; with an older daemon classic, read-only and
+    /// saying why, with nothing to click.
+    #[test]
+    fn tui_theme_config_row_is_read_only_without_daemon_support() {
+        use crate::config::TuiTheme;
+        let chrome = chrome_overlay(Overlay::Config);
+        let mut view = view_with(Vec::new());
+        let row = |view: &DashboardView| {
+            let rows = config_rows(view, &chrome);
+            let i = rows
+                .iter()
+                .position(|r| r.section == "display" && r.label == "theme")
+                .expect("a theme row");
+            assert_eq!(rows[i - 1].label, "tui effects");
+            (
+                rows[i].value.clone(),
+                rows[i].state,
+                rows[i].note,
+                rows[i].action,
+            )
+        };
+        for theme in [TuiTheme::Classic, TuiTheme::New] {
+            view.tui_theme = Some(theme);
+            let live = (
+                theme.as_str().to_string(),
+                CfgState::Live,
+                "",
+                Some(ConfigAction::TuiTheme),
+            );
+            assert_eq!(row(&view), live);
+            let (_, main) = render_with_hits(&view, &chrome, 179, 60);
+            let cells = config_cells(&main);
+            let theme_cells: Vec<Rect> = cells
+                .iter()
+                .filter(|c| c.action == ConfigAction::TuiTheme)
+                .map(|c| c.area)
+                .collect();
+            assert_eq!(theme_cells.len(), 1);
+            assert_eq!(theme_cells[0].height, 1);
+        }
+        view.tui_theme = None;
+        let old = (
+            "classic".to_string(),
+            CfgState::ReadOnly,
+            "daemon has no theme support",
+            None,
+        );
+        assert_eq!(row(&view), old);
+        let (_, main) = render_with_hits(&view, &chrome, 179, 60);
+        assert!(config_cells(&main)
+            .iter()
+            .all(|c| c.action != ConfigAction::TuiTheme));
     }
 }

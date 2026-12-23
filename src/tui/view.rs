@@ -93,6 +93,10 @@ pub(crate) struct DashboardView {
     /// off those tokens keep a distinct STATIC color+bold; working spinners
     /// animate regardless (they predate this knob). Render-only gate.
     pub tui_effects: bool,
+    /// The daemon's theme (config `tui_theme`, carried on the document).
+    /// `None` = an older daemon that has none: [`Self::theme`] draws classic
+    /// and the Config row is read-only.
+    pub tui_theme: Option<crate::config::TuiTheme>,
     /// Gradient drift speed + base colors (config `tui_gradient`, UI-8),
     /// pre-resolved at view-build time into render-ready values: unparseable
     /// hex falls back to the built-in bases, non-finite/non-positive speed to
@@ -198,6 +202,13 @@ fn window_from_doc(doc: &Option<WindowDoc>) -> Option<QuotaWindow> {
 }
 
 impl DashboardView {
+    /// The colours this frame is drawn in: the daemon's theme, or classic for
+    /// a daemon that has none. Never the config default, which would recolour
+    /// the dashboard of a daemon that never chose it.
+    pub(crate) fn theme(&self) -> crate::config::TuiTheme {
+        self.tui_theme.unwrap_or(crate::config::TuiTheme::Classic)
+    }
+
     pub(crate) fn from_doc(doc: &DashboardDoc) -> Self {
         // Reconstruction timestamp for scoped windows: the document's scoped
         // shape ([`crate::dashboard::ScopedWindowDoc`]) deliberately omits
@@ -509,6 +520,7 @@ impl DashboardView {
             codex: doc.codex.clone(),
             email_anonymous: doc.email_anonymous,
             tui_effects: doc.tui_effects,
+            tui_theme: doc.tui_theme,
             gradient: crate::tui::ui::GradientCfg::from_config(&doc.tui_gradient),
             show_fable_weekly: doc.show_fable_weekly,
             domain_abbrev: doc.domain_abbrev.clone(),
@@ -1878,5 +1890,32 @@ mod tests {
             plan.account_type,
             Some(crate::auth::plan::AccountType::Team)
         );
+    }
+
+    /// The theme's two defaults stay apart: a document without the field is
+    /// an older daemon's and draws classic (not the config default), and the
+    /// view remembers that it was absent; a present value is the daemon's;
+    /// an unknown one is refused, never read as absent.
+    #[test]
+    fn tui_theme_absent_from_the_document_is_classic_and_unsupported() {
+        use crate::config::TuiTheme;
+        let view = |json| {
+            serde_json::from_value::<DashboardDoc>(json).map(|doc| DashboardView::from_doc(&doc))
+        };
+        let old = view(doc_json()).expect("an older daemon's document");
+        assert_eq!(old.tui_theme, None);
+        assert_eq!(old.theme(), TuiTheme::Classic);
+
+        for (name, theme) in [("classic", TuiTheme::Classic), ("new", TuiTheme::New)] {
+            let mut json = doc_json();
+            json["tui_theme"] = serde_json::json!(name);
+            let view = view(json).expect(name);
+            assert_eq!(view.tui_theme, Some(theme));
+            assert_eq!(view.theme(), theme);
+        }
+
+        let mut json = doc_json();
+        json["tui_theme"] = serde_json::json!("sepia");
+        assert!(view(json).is_err());
     }
 }

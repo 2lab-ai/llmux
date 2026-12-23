@@ -393,6 +393,25 @@ The setting is included in `GET /llmux/status` and can be changed live through `
 
 This differs from demo mode: demo mode uses stable fake identities and suppresses config writes for recording; email anonymous mode preserves the real daemon state and only masks rendered identities.
 
+## TUI theme
+
+`tui_theme` picks the colours of the terminal dashboard:
+
+```json
+"tui_theme": "classic"
+```
+
+- `"new"`: dark violet with pink, cyan and lime accents. This is the default. A config without the key, including one written before this version, uses it, and llmux does not add the key for you.
+- `"classic"`: your terminal's own colours, exactly as the dashboard looked before themes. Set this to keep the old look.
+
+Any other value stops the config from loading, with an error that names `tui_theme`. That includes the wrong case and `null`.
+
+Change it live in the dashboard's config tab (`display` · `theme`), in the web console, or with `POST /llmux/settings {"tui_theme": "classic"}`. It is saved and applied without a restart. An edit to the file itself takes effect at the next daemon start; `R` in the dashboard does not pick it up. With `LLMUX_DEMO_MODE` on the theme cannot be changed.
+
+The theme belongs to the daemon: `llmux dashboard` attached to it draws the daemon's theme, not the one in the viewer's own config. A daemon older than this setting is drawn in classic.
+
+`new` uses true colour when `COLORTERM` is `truecolor` or `24bit`, and a 256-colour version otherwise, whose background is near black because that palette has no dark violet. Over SSH `COLORTERM` is usually not passed on, so set it in the remote shell if your terminal supports true colour. With `NO_COLOR` set, both themes draw without colour.
+
 ## TUI cosmetic effects
 
 `tui_effects` (default `true`) gates the dashboard's cosmetic animations: the `max` effort token's rainbow marquee and the headline-model name gradient (`fable-5*`, `gpt-5.6-sol*`). Set it to `false` for a calmer board — those tokens keep a distinct static color and bold instead of cycling. Working spinners animate regardless of this setting. Like `email_anonymous`, the flag is carried on the dashboard document so both the local TUI and `llmux attach` honor it.

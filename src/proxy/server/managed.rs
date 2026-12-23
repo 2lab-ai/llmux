@@ -178,7 +178,7 @@ fn projection(d: &dashboard::DashboardDoc) -> Value {
         "current":d.current.as_deref().filter(|s|visible(s)),"current_by_group":current,
         "accounts":rows,"client_keys":keys,"pools":pools,
         "email_anonymous":d.email_anonymous,"show_fable_weekly":d.show_fable_weekly,
-        "quota_display":d.quota_display,
+        "quota_display":d.quota_display,"tui_theme":d.tui_theme,
         "pid":0,"uptime_secs":0,"upstream":"","refresh_ahead_secs":0,"evaluate_tick_secs":0,
         "select_params":{"seven_day_max":d.select_params.seven_day_max,"usage_max_age_secs":0},
         "scheduler":{"next_eval_in_secs":0},"poller":[],"logs":[],

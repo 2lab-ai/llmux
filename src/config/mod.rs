@@ -13,7 +13,7 @@ pub use schema::{
     AccountCredential, AccountLimits, AccountPool, AgyConfig, ClientKey, ClientKeyKind,
     CodexConfig, Config, EventBanner, GeminiConfig, GrokConfig, IdleProbeConfig, OpenRouterConfig,
     PoolConfig, ProxyConfig, QuotaDisplay, RawIoConfig, RemoteConfig, RetiredDigest, RoutingConfig,
-    SchedulerConfig, SchedulerMode, TuiGradient, Upsert, DEFAULT_CODEX_TOKEN_URL,
+    SchedulerConfig, SchedulerMode, TuiGradient, TuiTheme, Upsert, DEFAULT_CODEX_TOKEN_URL,
     DEFAULT_MAX_REQUEST_BYTES, DEFAULT_PORT, DEFAULT_UPSTREAM,
 };
 
@@ -1958,5 +1958,56 @@ mod tests {
         let path = config_path().expect("path");
         std::env::remove_var(CONFIG_ENV);
         assert_eq!(path, PathBuf::from("/tmp/llmux-override.json"));
+    }
+
+    /// `tui_theme`: a config that does not name it means `new`, and no
+    /// unrelated write adds the key to it; the two names load as themselves
+    /// and survive a write; anything else, `null` included, fails the load
+    /// with a message that names the field.
+    #[test]
+    fn tui_theme_loads_by_name_and_is_never_added_to_a_config() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let load = |body: &str| {
+            fs::write(&path, body).expect("write");
+            load_path(&path)
+        };
+        let after_a_write = || {
+            update_path(&path, |c| c.tui_effects = false).expect("unrelated write");
+            fs::read_to_string(&path).expect("read")
+        };
+
+        let config = load(r#"{ "version": 1 }"#).expect("a config from before themes");
+        assert_eq!(config.tui_theme, None);
+        assert_eq!(config.tui_theme.unwrap_or_default(), TuiTheme::New);
+        assert_eq!(config.version, 1);
+        let raw = after_a_write();
+        assert!(!raw.contains("tui_theme"), "{raw}");
+
+        for (name, theme) in [("classic", TuiTheme::Classic), ("new", TuiTheme::New)] {
+            let config = load(&format!(r#"{{ "tui_theme": "{name}" }}"#)).expect(name);
+            assert_eq!(config.tui_theme, Some(theme));
+            assert_eq!(theme.as_str(), name);
+            let raw = after_a_write();
+            assert!(raw.contains(&format!(r#""tui_theme": "{name}""#)), "{raw}");
+        }
+
+        for bad in [
+            r#""dark""#,
+            r#""New""#,
+            r#"" new""#,
+            r#""""#,
+            "null",
+            "1",
+            "true",
+        ] {
+            let err = load(&format!(r#"{{ "tui_theme": {bad} }}"#))
+                .expect_err(bad)
+                .to_string();
+            assert!(
+                err.contains("tui_theme") && err.contains("classic") && err.contains("new"),
+                "{bad}: {err}"
+            );
+        }
     }
 }

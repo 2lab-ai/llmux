@@ -79,6 +79,7 @@ export function upstream(v) {
 export const settings = {
   email_anonymous: ['email_anonymous', bool],
   tui_effects: ['tui_effects', bool],
+  tui_theme: ['tui_theme', oneOf('classic', 'new')],
   show_fable_weekly: ['show_fable_weekly', bool],
   quota_display: ['quota_display', oneOf('remaining', 'used')],
   routing_enabled: ['routing.enabled', bool],
