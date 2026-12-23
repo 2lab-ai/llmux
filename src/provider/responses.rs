@@ -64,6 +64,38 @@ fn error_message_any_shape(error: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Why the provider gave up on a turn.
+#[derive(Debug)]
+struct Failure {
+    message: String,
+    /// The request itself is at fault, so sending it again cannot help.
+    rejected: bool,
+}
+
+impl Failure {
+    /// Read a failed response or an `error` event, which can also be flat.
+    fn read(holder: &Value) -> Option<Self> {
+        let error = holder
+            .get("error")
+            .filter(|e| !e.is_null())
+            .unwrap_or(holder);
+        let message = error_message_any_shape(error)?;
+        // The codex client ends the turn on these instead of resending it
+        // (openai/codex `parse_terminal_provider_error` @ 2200e59). Its quota
+        // and access codes are left out: another account can still pass.
+        let rejected = matches!(
+            error["code"].as_str().unwrap_or_default(),
+            "context_length_exceeded"
+                | "invalid_prompt"
+                | "content_policy_violation"
+                | "misalignment_policy_violation"
+                | "cyber_policy"
+                | "bio_policy"
+        );
+        Some(Self { message, rejected })
+    }
+}
+
 /// Adapter-resolved knobs for one upstream Responses body. The adapter owns
 /// model + effort RESOLUTION (per-request pass-through, clamping); this module
 /// owns the translation.
@@ -562,7 +594,7 @@ pub struct ResponsesSseConverter {
     usage: StreamUsage,
     blocks: Vec<AggBlock>,
     stop_reason: Option<String>,
-    error: Option<String>,
+    error: Option<Failure>,
     /// Verbatim upstream `usage` object from the terminal event, kept for the
     /// codex trace (input_tokens / input_tokens_details.cached_tokens /
     /// output_tokens / output_tokens_details.reasoning_tokens / total_tokens) —
@@ -1368,23 +1400,38 @@ impl ResponsesSseConverter {
     }
 
     fn fail(&mut self, out: &mut Vec<u8>, message: &str) {
+        self.fail_with(
+            out,
+            Failure {
+                message: message.to_string(),
+                rejected: false,
+            },
+        );
+    }
+
+    fn fail_with(&mut self, out: &mut Vec<u8>, failure: Failure) {
         if self.finished || self.error.is_some() {
             return;
         }
-        // Stop delivery now, but the upstream may still report billable usage.
-        self.error = Some(message.to_string());
         // `out` belongs to one upstream event. A terminal may have staged
         // several recovered calls before a later item failed validation. Never
         // publish their block stops alongside the error.
         out.clear();
+        let kind = if failure.rejected {
+            "invalid_request_error"
+        } else {
+            "api_error"
+        };
         Self::emit(
             out,
             "error",
             &json!({
                 "type": "error",
-                "error": {"type": "api_error", "message": message},
+                "error": {"type": kind, "message": failure.message},
             }),
         );
+        // Stop delivery now, but the upstream may still report billable usage.
+        self.error = Some(failure);
     }
 
     /// Fold the `usage` of one terminal upstream response (`completed`,
@@ -1651,7 +1698,14 @@ impl ResponsesSseConverter {
     /// Upstream error message, when the stream ended in `response.failed` /
     /// `error`.
     pub fn error_message(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.error.as_ref().map(|f| f.message.as_str())
+    }
+
+    /// Claude Code compacts a full conversation on a refused request, but
+    /// resends a server error: 2.1.357 sent the same prompt 11 times in 147
+    /// seconds, on every later turn too (local mock, 2026-12-23).
+    pub(crate) fn rejected(&self) -> bool {
+        self.error.as_ref().is_some_and(|f| f.rejected)
     }
 
     /// Verbatim upstream `usage` object captured at the terminal event
@@ -1804,27 +1858,14 @@ impl SseTransform for ResponsesSseConverter {
                 }
             }
             "response.incomplete" => self.incomplete(&mut out, value.get("response")),
-            "response.failed" => {
-                // `error` may be the OpenAI object shape ({message}) or the
-                // xAI string shape (external review N4; same class as the
-                // HTTP-error condense fix — never flatten a string error to
-                // a generic message).
-                let message = value
-                    .get("response")
-                    .and_then(|r| r.get("error"))
-                    .and_then(error_message_any_shape)
-                    .unwrap_or_else(|| "upstream response failed".to_string());
-                self.fail(&mut out, &message);
-            }
-            "error" => {
-                let message = value
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| value.get("error").and_then(error_message_any_shape))
-                    .unwrap_or_else(|| "upstream error".to_string());
-                self.fail(&mut out, &message);
-            }
+            "response.failed" => match Failure::read(&value["response"]) {
+                Some(failure) => self.fail_with(&mut out, failure),
+                None => self.fail(&mut out, "upstream response failed"),
+            },
+            "error" => match Failure::read(&value) {
+                Some(failure) => self.fail_with(&mut out, failure),
+                None => self.fail(&mut out, "upstream error"),
+            },
             _ => {
                 let had_pending = self.items.has_pending();
                 if let Err(message) = self.output_event(&mut out, event_type, &value) {
@@ -2226,6 +2267,31 @@ mod tests {
                 event,
             ]);
             assert_eq!(converter.usage().served_fast, None, "{tier}");
+        }
+    }
+
+    #[test]
+    fn a_refused_request_is_not_reported_as_a_server_error() {
+        let created = json!({"type": "response.created", "response": {"id": "r"}});
+        for (code, kind) in [
+            ("context_length_exceeded", "invalid_request_error"),
+            ("cyber_policy", "invalid_request_error"),
+            ("insufficient_quota", "api_error"),
+            ("server_is_overloaded", "api_error"),
+        ] {
+            let error = json!({"code": code, "message": "why"});
+            for terminal in [
+                json!({"type": "response.failed", "response": {"id": "r", "error": error}}),
+                json!({"type": "error", "error": error}),
+            ] {
+                let (converter, events) = run(&[created.clone(), terminal]);
+                assert_eq!(types(&events), ["message_start", "error"], "{error}");
+                assert_eq!(
+                    events[1].1["error"],
+                    json!({"type": kind, "message": "why"})
+                );
+                assert_eq!(converter.rejected(), kind == "invalid_request_error");
+            }
         }
     }
 

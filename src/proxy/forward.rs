@@ -4836,6 +4836,11 @@ impl TranslateConverter {
         }
     }
 
+    /// The provider refused the request itself, so a resend cannot help.
+    fn rejected(&self) -> bool {
+        matches!(self, Self::Responses(c) if c.rejected())
+    }
+
     /// Verbatim upstream usage object, for the trace.
     fn raw_usage(&self) -> Option<&serde_json::Value> {
         match self {
@@ -5383,6 +5388,7 @@ async fn relay_translate(
     let trace_events_seen = converter.events_seen();
     let trace_duration_ms = ctx.started.elapsed().as_millis();
     let error_message = converter.error_message().map(str::to_string);
+    let rejected = converter.rejected();
     let result = match converter.into_message_json() {
         Some(mut message) => {
             if let Some(route) = &ctx.auto_classifier {
@@ -5453,7 +5459,12 @@ async fn relay_translate(
             // A failed or cut-short turn still bills the usage it reported.
             // on_end can also detect a failure after the final upstream chunk.
             timing.saw_error_event = true;
-            error_response(StatusCode::BAD_GATEWAY, "api_error", &message)
+            let (status, kind) = if rejected {
+                (StatusCode::BAD_REQUEST, "invalid_request_error")
+            } else {
+                (StatusCode::BAD_GATEWAY, "api_error")
+            };
+            error_response(status, kind, &message)
         }
     };
     let class = served_class(usage.unbilled_refusal, usage.us_inference);

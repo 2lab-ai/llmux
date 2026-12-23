@@ -91,7 +91,7 @@ No. llmux is for one human using their own accounts. It is not for credential po
 
 For Grok 4.7, 300,000 tokens fill 60% of the 500,000-token [catalog window](models.md#the-grok-1m-twin). The [web dashboard](web-dashboard.md#numbers) estimates fill from the latest successful main response with usage, not the whole session. Neither a `[1m]` suffix nor a large prompt raises Grok's catalog limit.
 
-In a local mock test (2026-12-15), Claude Code **2.1.347** reported `modelUsage.contextWindow = 1000000` for `grok`, `grok-4.7`, `grok-4.7[1m]`, `astra` and `gpt-6.3-astra[1m]`, even with `--autocompact 450000`. That verifies the reported window, **not** the compaction threshold or what the provider accepts. Claude Code controls compaction; llmux does not force a global threshold because `/model` can change mid-session.
+In a local mock test (2026-12-15), Claude Code **2.1.347** reported `modelUsage.contextWindow = 1000000` for `grok`, `grok-4.7`, `grok-4.7[1m]`, `astra` and `gpt-6.3-astra[1m]`, even with `--autocompact 450000`. That verifies the reported window, **not** the compaction threshold or what the provider accepts. Claude Code controls compaction; llmux does not force a global threshold because `/model` can change mid-session. When a prompt passes the provider's own limit, llmux passes on the refusal and Claude Code [compacts and carries on](provider-compatibility.md#how-an-answer-can-end).
 
 ## Does a bare Claude Opus 4.6 request get a 1M meter?
 

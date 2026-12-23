@@ -1009,3 +1009,73 @@ async fn sdk_still_refuses_unsupported_controls_and_owns_search_and_schema() {
     assert!(!r.headers().contains_key(OMIT));
     assert_eq!(fixture.calls(), "healthy\n");
 }
+
+/// Claude Code compacts when the request is refused in the provider's words,
+/// the codex client when the code says so. A server error is only resent.
+#[tokio::test]
+async fn an_oversized_prompt_tells_each_client_to_compact() {
+    let codex = json!({"type":"response.failed","sequence_number":1,"response":{"id":"r",
+        "status":"failed","error":{"code":"context_length_exceeded",
+        "message":"Your input exceeds the context window of this model."}}});
+    let codex = format!(
+        "data: {}\n\ndata: {codex}\n\n",
+        json!({"type":"response.created","sequence_number":0,"response":{"id":"r"}})
+    );
+    let grok = json!({"code":"Client specified an invalid argument",
+        "error":"This model's maximum prompt length is 500000 but the request contains 512345 tokens."});
+    for (flavor, model) in [
+        (CompatFlavor::Codex, "gpt-6.3-astra"),
+        (CompatFlavor::Grok, "grok-4.7"),
+    ] {
+        for stream in [false, true] {
+            for messages in [true, false] {
+                let native = matches!(flavor, CompatFlavor::Codex) && !messages;
+                let mock = MockUpstream::spawn().await;
+                mock.push(match flavor {
+                    CompatFlavor::Codex => ScriptedResponse::sse_plain(&codex, 17),
+                    CompatFlavor::Grok => ScriptedResponse::ClientError {
+                        status: 400,
+                        body: grok.to_string(),
+                    },
+                });
+                let mut config = flavor.config(&mock);
+                config.routing.enabled = true;
+                let proxy = Proxy::spawn_config(config).await;
+                let client = reqwest::Client::new();
+                let reply = if messages {
+                    let body = json!({"model":model,"stream":stream,"max_tokens":64,
+                        "messages":[{"role":"user","content":"hi"}]});
+                    post_claude_code(&client, &proxy, &body.to_string()).await
+                } else {
+                    client
+                        .post(proxy.url("/v1/responses"))
+                        .bearer_auth(E2E_ADMIN_KEY)
+                        .json(&json!({"model":model,"input":"hi","stream":stream}))
+                        .send()
+                        .await
+                        .unwrap()
+                };
+                // A codex stream has already answered 200 when it fails. The
+                // native JSON reply keeps its status: the code is in the body.
+                let status = match flavor {
+                    CompatFlavor::Codex if stream => 200,
+                    CompatFlavor::Codex if native => 502,
+                    _ => 400,
+                };
+                let desc = format!("{model} stream={stream} messages={messages}");
+                assert_eq!(reply.status(), status, "{desc}");
+                let body = reply.text().await.unwrap();
+                if messages {
+                    assert!(body.contains("invalid_request_error"), "{desc}: {body}");
+                    assert!(
+                        body.contains("exceeds the context window")
+                            || body.contains("maximum prompt length is"),
+                        "{desc}: {body}"
+                    );
+                } else {
+                    assert!(body.contains("context_length_exceeded"), "{desc}: {body}");
+                }
+            }
+        }
+    }
+}

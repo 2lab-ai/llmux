@@ -162,8 +162,22 @@ pub fn validate(body: &[u8]) -> Result<Value, String> {
     Ok(v)
 }
 
+/// On this code the codex client marks its window full and compacts next. xAI
+/// and Claude have no code for it, just these words.
+fn error_code(message: &str) -> Option<&'static str> {
+    let message = message.to_ascii_lowercase();
+    ["maximum prompt length is", "prompt is too long"]
+        .iter()
+        .any(|words| message.contains(words))
+        .then_some("context_length_exceeded")
+}
+
+fn error_body(message: &str) -> String {
+    json!({"error":{"type":"invalid_request_error","message":message,"code":error_code(message),"param":null}}).to_string()
+}
+
 pub fn error(status: StatusCode, message: &str) -> Response {
-    let mut r = Response::new(Body::from(json!({"error":{"type":"invalid_request_error","message":message,"code":null,"param":null}}).to_string()));
+    let mut r = Response::new(Body::from(error_body(message)));
     *r.status_mut() = status;
     r.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -1194,10 +1208,11 @@ impl Converter {
                 self.terminal = Some(response.clone());
                 self.emit(out, kind, json!({"response":response}));
             }
-            "error" => self.fail(
-                out,
-                v["error"]["message"].as_str().unwrap_or("upstream error"),
-            ),
+            "error" => {
+                let message = v["error"]["message"].as_str().unwrap_or("upstream error");
+                let code = error_code(message).unwrap_or("server_error");
+                self.fail_with(out, json!({"code":code,"message":message}));
+            }
             _ => {}
         }
     }
@@ -1275,10 +1290,8 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
         if let Some(capture) = capture {
             let mut raw = super::sse::RawCapture::new(capture.max_body);
             raw.push(&bytes);
-            // Error envelope remains structured; content differs only in wrapper shape.
-            let rendered=json!({"error":{"type":"invalid_request_error","message":detail,"code":null,"param":null}}).to_string();
             let mut output = super::sse::RawCapture::new(capture.max_body);
-            output.push(rendered.as_bytes());
+            output.push(error_body(&detail).as_bytes());
             capture.finish(status, &raw, &output, out.headers());
         }
         if let Some(retry) = headers.get(header::RETRY_AFTER) {

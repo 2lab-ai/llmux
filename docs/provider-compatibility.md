@@ -114,16 +114,30 @@ gets one `response.created` before `response.failed`, on both native and
 translated paths. A client must not execute incomplete tool calls or treat a
 failed response as completed.
 
-How an answer can end, besides a normal completion:
+### How an answer can end
+
+Besides a normal completion:
 
 - **A completion that is not one.** After `response.created`, a
   `response.completed` whose status is still `queued` or `in_progress`, or
   whose ID or output is malformed, becomes `response.failed`. Its tool calls
   never reach the client. A completion with status `incomplete` stays a
   partial answer.
+- **A prompt that is too long.** Messages clients receive
+  `invalid_request_error` with the provider's words, and Claude Code compacts
+  the conversation and carries on. Responses clients receive
+  `context_length_exceeded`. Long conversations depend on this: Claude Code
+  assumes 1,000,000 tokens for these models, so it meets the provider's limit
+  before its own. Until 2026-12-23 llmux called it a server error on Codex.
+  Claude Code 2.1.357 then sent the same prompt 11 times in 147 seconds and
+  gave up, on every later turn too (measured against a local mock).
+- **Another refusal by Codex.** `invalid_prompt` and the policy codes are
+  `invalid_request_error` too. Claude Code shows the reason at once instead of
+  resending the request.
 - **An `error` event from Codex.** Responses clients receive it as sent, and
   the provider's own ending decides the outcome. If the stream stops without
   one, llmux adds `response.failed` with the code and message of that event.
+  Messages has no such event, so there it ends the turn.
 - **A refusal.** Codex and Grok send refusal text in its own field. Messages
   clients receive it as assistant text with `stop_reason: refusal`. When a
   Claude refusal follows a tool call, JSON replies leave the call out. A
@@ -142,6 +156,8 @@ These are local contract tests, not gateway availability or latency
 guarantees. See
 `framed_nonterminal_status_cannot_complete_an_announced_stream`,
 `native_partial_output_survives_a_completion_envelope`,
+`an_oversized_prompt_tells_each_client_to_compact`,
+`a_refused_request_is_not_reported_as_a_server_error`,
 `native_error_events_leave_the_outcome_to_the_provider`,
 `refusal_content_is_not_dropped_as_an_empty_message`,
 `a_refusal_ends_the_turn_without_its_calls`,
