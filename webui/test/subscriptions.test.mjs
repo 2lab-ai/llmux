@@ -254,9 +254,9 @@ test('a blocked shared desktop never starts a provider job, including Grok', asy
   }
   assert.equal(model.loginMethod({},true,'codex'),'desktop');
   for(const type of ['gemini','openrouter']) assert.equal(model.loginMethod({remote_login:true,browser_login:false},true,type),'blocked');
-  assert.equal(model.loginMethod({remote_login:true,browser_login:false},false,'oauth'),'blocked');
+  assert.equal(model.loginMethod({remote_login:true,browser_login:false},false,'oauth'),'code');
   assert.equal(model.loginMethod({remote_login:true,browser_login:false},false,'codex'),'device');
-  assert.equal(model.loginMethod({remote_login:true},false,'oauth'),'blocked');
+  assert.equal(model.loginMethod({remote_login:true},false,'oauth'),'code');
   assert.equal(model.loginMethod({remote_login:true},false,'codex'),'device');
   assert.equal(model.loginMethod({remote_login:true},false,'gemini'),'browser');
   assert.equal(model.loginMethod({remote_login:true,gemini_login:false},false,'gemini'),'blocked');
@@ -264,12 +264,15 @@ test('a blocked shared desktop never starts a provider job, including Grok', asy
   assert.equal(model.loginMethod({remote_login:true},false,'grok'),'device');
 });
 
-test('remote Claude stays unavailable without posting or asking to replace a login', async () => {
-  const forbidden=()=>assert.fail('unavailable Claude must not start or offer a fallback');
+test('remote Claude always uses the manual code method, never the hosted return', async () => {
   for(const admin of [false,true]) for(const browser_login of [false,true]) {
     const doc={remote_login:true,browser_login};
-    assert.equal(model.loginMethod(doc,admin,'oauth'),'blocked');
-    assert.equal(await model.startLogin(doc,admin,'oauth',()=>true,forbidden,forbidden),null);
+    assert.equal(model.loginMethod(doc,admin,'oauth'),'code');
+    const sent=[];
+    const started=await model.startLogin(doc,admin,'oauth',()=>true,async body=>{sent.push(body);return {state:'new'};},
+      ()=>assert.fail('nothing to replace'));
+    assert.deepEqual(started,{state:'new'});
+    assert.deepEqual(sent,[{provider:'claude'}]);
   }
   assert.equal(model.loginMethod({},true,'oauth'),'desktop','local Claude login is preserved');
 });
@@ -511,7 +514,7 @@ test('a rejected c1 can be replaced by c2 after a fresh read and explicit confir
 function loginDrawer({admin=false,readText,provider='gemini',afterStart,blocked=false,holdStart,focusDenied=false}={}) {
   const source=readFileSync(new URL('../public/subscription-login.js',import.meta.url),'utf8')
     .replace(/^import [^;]+;/gm,'').replace(/^export /gm,'');
-  const listeners=new Map(), calls=[], fields=new Map(), timers=[];
+  const listeners=new Map(), calls=[], sent=[], fields=new Map(), timers=[];
   const state='S'.repeat(43);
   const opened=[],revealed=[],frames=[],handoffs=[],focused=[];
   const popup={closed:false,document:{documentElement:{},body:{style:{}}},location:{replace(link){opened.push(link);}},close(){this.closed=true;},focus(){focused.push('focus');if(focusDenied)throw new Error('Focus denied');}};
@@ -542,34 +545,155 @@ function loginDrawer({admin=false,readText,provider='gemini',afterStart,blocked=
   createLogin({admin,edit,doc,revealAccount:account=>revealed.push(account.name),reload:async()=>{calls.push('reload');return true;},
     post:async (path,body)=>{
       calls.push(path);
+      sent.push({path,...body});
       if(path==='login/start' && holdStart) await holdStart;
       if(path==='login/start' && body.flow==='device') return {provider,ok:true,state:'private-handle',flow:'device',
         verification_uri:'https://auth.openai.com/codex/device',user_code:'TEST-1234'};
       if(path==='login/start') return {provider:body.provider,ok:true,state:'private-handle',flow:body.flow,
-        authorize_url:provider==='gemini'?'https://accounts.google.com/o/oauth2/v2/auth?state='+state:'https://openrouter.ai/auth'};
+        authorize_url:{claude:'https://claude.ai/oauth/authorize?state='+state,
+          gemini:'https://accounts.google.com/o/oauth2/v2/auth?state='+state}[body.provider] || 'https://openrouter.ai/auth'};
       if(afterStart) return afterStart(path,body);
+      if(path==='login/code'){
+        assert.equal(body.code,'ONE_TIME-CODE#'+state);
+        return {phase:'done',account:'connected'};
+      }
       if(path==='login/status') return {phase:'pending',authorize_url:'https://accounts.google.com/o/oauth2/v2/auth?state='+state};
       throw new Error('Unexpected operation');
     }
   })();
-  return {calls,drawer,listeners,elem,timers,opened,popup,frames,revealed,handoffs,focused};
+  return {calls,sent,drawer,listeners,elem,timers,opened,popup,frames,revealed,handoffs,focused};
 }
 
-test('unavailable Claude leaves the picker unchanged with no popup, request or success state',async()=>{
+const settle=()=>new Promise(resolve=>setImmediate(resolve));
+const claudeCode='ONE_TIME-CODE#'+'S'.repeat(43);
+function paste(f,value) {
+  const input=f.elem('paste-code');
+  input.value=value;
+  input.oninput();
+  assert.equal(input.value,'','the field never keeps what was pasted');
+  return input;
+}
+
+test('the picker offers Claude as a manual connection, apart from the providers that return by themselves',()=>{
   for(const admin of [false,true]) {
-    const f=loginDrawer({admin,readText:()=>assert.fail('clipboard must not be read')});
-    const picker=f.drawer.body;
-    await f.drawer.events['login-oauth']();
-    assert.equal(f.drawer.body,picker);
-    assert.match(picker,/data-su="login-oauth" disabled/);
-    assert.match(picker,/웹 로그인 미지원/);
-    assert.deepEqual(f.opened,[]);
-    assert.deepEqual(f.calls,[]);
-    assert.deepEqual(f.revealed,[]);
-    assert.deepEqual(f.handoffs,[]);
-    assert.deepEqual(f.timers,[]);
-    assert.doesNotMatch(picker,/name="paste-code"|data-islands-link|서버 브라우저/);
+    const picker=loginDrawer({admin}).drawer.body;
+    const button=/<button[^>]+data-su="login-oauth"[^>]*>.*?<\/button>/.exec(picker)[0];
+    assert.doesNotMatch(button,/ disabled/);
+    assert.match(button,/Claude 로그인/);
+    assert.match(button,/수동 코드 입력 · 자동 복귀 미지원/);
+    const section=label=>picker.split('<div class="su-login-section">').find(part=>part.startsWith('<h3>'+label+'</h3>'));
+    assert.ok(section('수동 연결').includes(button));
+    assert.ok(!section('구독 로그인').includes('login-oauth'));
+    for(const name of ['codex','grok','gemini']) assert.ok(section('구독 로그인').includes('login-'+name));
+    assert.doesNotMatch(picker,/웹 로그인 미지원|Islands|클립보드|서버 브라우저/);
   }
+});
+
+test('Claude opens its own window and starts one code login with the field in the drawer',async()=>{
+  for(const focusDenied of [false,true]) {
+    const f=loginDrawer({focusDenied});
+    await f.drawer.events['login-oauth']();
+    assert.deepEqual(f.sent,[{path:'login/start',provider:'claude',flow:'code'}]);
+    assert.equal(f.opened[0],'popup');
+    assert.equal(new URL(f.opened[1]).origin,'https://claude.ai');
+    assert.equal(f.focused.length,2);
+    assert.equal(f.popup.closed,false);
+    assert.match(f.drawer.body,/Claude 코드 연결/);
+    assert.match(f.drawer.body,/name="paste-code"/);
+    assert.match(f.elem('.su-auto-message').textContent,/일회용 코드를 아래에 붙여넣으세요/);
+    assert.deepEqual(f.handoffs,[]);
+    assert.doesNotMatch(f.drawer.body,/data-islands-link|name="callback"|localhost|llmux-islands:/);
+  }
+});
+
+test('manual Claude login never reads the clipboard or captures paste outside its own input',async()=>{
+  let reads=0;
+  const f=loginDrawer({readText:async()=>{reads++;return claudeCode;}});
+  await f.drawer.events['login-oauth']();
+  await settle();
+  assert.equal(f.listeners.size,0,'no page-wide paste or focus listener');
+  assert.deepEqual(f.calls,['login/start'],'nothing is sent or polled before a paste');
+  paste(f,claudeCode);
+  await settle();
+  assert.deepEqual(f.revealed,['connected']);
+  assert.equal(reads,0);
+});
+
+test('a Claude code is accepted only when its state matches this attempt',async()=>{
+  const f=loginDrawer();
+  await f.drawer.events['login-oauth']();
+  for(const other of ['sensitive unrelated text','ONE_TIME-CODE','ONE_TIME-CODE#'+'Q'.repeat(43),claudeCode+'x',
+      'https://platform.claude.com/oauth/code/callback?code=ONE_TIME-CODE&state='+'S'.repeat(43)]) {
+    f.drawer.error='';
+    paste(f,other);
+    assert.match(f.drawer.error,/이번 로그인에서 받은 일회용 코드/);
+  }
+  await settle();
+  assert.deepEqual(f.calls,['login/start'],'no other text leaves the browser');
+  paste(f,' '+claudeCode+'\n');
+  f.elem('paste-code').oninput();
+  await settle();
+  assert.deepEqual(f.sent.filter(row=>row.path==='login/code'),[{path:'login/code',state:'private-handle',code:claudeCode}]);
+  assert.deepEqual(f.calls,['login/start','login/code','reload']);
+  assert.deepEqual(f.revealed,['connected']);
+});
+
+test('a lost Claude response reads the receipt and never submits the code twice',async()=>{
+  for(const lost of [new Error('disconnected'),Object.assign(new Error('gateway'),{status:504})]) {
+    const f=loginDrawer({afterStart:async path=>{
+      if(path==='login/code') throw lost;
+      return {phase:'done',account:'connected'};
+    }});
+    await f.drawer.events['login-oauth']();
+    const input=paste(f,claudeCode);
+    await settle();
+    assert.equal(input.disabled,true);
+    const retry=f.timers.at(-1);
+    assert.equal(retry.ms,1000);
+    await retry();
+    await settle();
+    assert.deepEqual(f.calls,['login/start','login/code','login/status','reload']);
+    assert.equal(f.sent[2].wait,undefined,'the code flow cannot hold a status request');
+    assert.equal(f.sent[2].state,f.sent[1].state);
+    assert.deepEqual(f.revealed,['connected']);
+  }
+});
+
+test('an undelivered or expired Claude code is left to the operator, never sent again by the page',async()=>{
+  const receipt=[{phase:'pending'},Object.assign(new Error('expired'),{status:410})];
+  for(const reply of receipt) {
+    const f=loginDrawer({afterStart:async path=>{
+      if(path==='login/code') throw new Error('disconnected');
+      if(reply instanceof Error) throw reply;
+      return reply;
+    }});
+    await f.drawer.events['login-oauth']();
+    const input=paste(f,claudeCode);
+    await settle();
+    const before=f.timers.length;
+    await f.timers.at(-1)();
+    await settle();
+    assert.equal(f.timers.length,before,'no further request is scheduled');
+    assert.equal(f.calls.filter(path=>path==='login/code').length,1);
+    assert.deepEqual(f.revealed,[]);
+    if(reply instanceof Error) {
+      assert.match(f.drawer.body,/등록 결과가 불확실합니다/);
+      assert.equal(f.drawer.events.new,undefined,'an uncertain result offers the roster, not a restart');
+    } else {
+      assert.equal(input.disabled,false);
+      assert.match(f.drawer.error,/인증 코드가 전달되지 않았습니다/);
+    }
+  }
+});
+
+test('cancelling a Claude login ends the attempt and ignores a late code',async()=>{
+  const f=loginDrawer({afterStart:async()=>({ok:true,cancelled:true})});
+  await f.drawer.events['login-oauth']();
+  f.drawer.events.cancel();
+  paste(f,claudeCode);
+  await settle();
+  assert.deepEqual(f.calls,['login/start','login/cancel','reload']);
+  assert.deepEqual(f.revealed,[]);
 });
 
 test('subscription actions are role specific and input never exposes a redirect URL',async()=>{
@@ -577,8 +701,11 @@ test('subscription actions are role specific and input never exposes a redirect 
     const {drawer}=loginDrawer({admin});
     for(const name of ['oauth','codex','grok','gemini']) assert.equal(typeof drawer.events['login-'+name],'function');
     for(const name of ['openrouter','apikey']) assert.equal(!!drawer.events['login-'+name],admin);
-    await drawer.events['login-gemini']();
-    assert.doesNotMatch(drawer.body,/input[^>]+name="callback"|localhost|llmux-islands:/);
+    for(const name of ['gemini','oauth']) {
+      const f=loginDrawer({admin});
+      await f.drawer.events['login-'+name]();
+      assert.doesNotMatch(f.drawer.body,/input[^>]+name="callback"|localhost|llmux-islands:/);
+    }
   }
 });
 
@@ -586,7 +713,7 @@ test('a supported hosted provider opens a standard popup and reveals the account
   let reads=0,accept;
   const approval=new Promise(resolve=>{accept=resolve;});
   const f=loginDrawer({readText:async()=>{reads++;return 'never read';},afterStart:()=>approval});
-  assert.doesNotMatch(f.drawer.body,/Islands|수동 연결/);
+  assert.doesNotMatch(f.drawer.body,/Islands/);
   await f.drawer.events['login-gemini']();
   assert.equal(f.listeners.has('paste'),false);
   assert.equal(f.listeners.has('focus'),true);

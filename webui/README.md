@@ -168,22 +168,29 @@ redirect URI for the web OAuth client that the helper and daemon both use.
 A client registered only for a desktop loopback URI cannot receive this
 web return. Do not replace a client used by existing accounts without
 planning reauthorization. Standalone desktop login still uses loopback.
-Claude hosted WebUI login is unavailable. On 2026-12-18 the provider rejected
-the configured hosted callback for the existing subscription client with
+
+Claude is connected by hand with a one-time code. The console starts
+`provider=claude,flow=code` and asks for Claude's own code page,
+`https://platform.claude.com/oauth/code/callback`, as the return address. After
+approval that page shows `code#state`. The operator pastes it into the console.
+The browser sends it to `login/code` only if the state matches the login it
+started, and the server checks the state again. The console never reads the
+clipboard and does not listen for a paste outside the code field. If the reply is
+lost, the browser asks for the receipt. It does not send the code again by itself.
+
+Automatic return is not available for Claude. On 2026-12-18 the provider rejected
+the hosted return address for the existing subscription client with
 “is not supported by client.” Sharing CLI/TUI/Islands OAuth code does not register
-a new redirect URI. The picker keeps Claude visible with an unavailable explanation;
-`provider=claude,flow=browser` returns HTTP 422 (`unsupported`) before helper launch
-or existing-job replacement. It opens no approval window and offers no manual-code,
-native-app or server-browser fallback. Local/native login and explicit legacy code
-APIs remain unchanged. This contains the failed hosted flow; it does not complete
-automatic Claude enrollment.
+a new redirect URI. `provider=claude,flow=browser` returns HTTP 422 (`unsupported`)
+before a helper starts or an existing job is replaced. There is no native-app,
+server-side browser or proxied-page route. Local and native login are unchanged.
 
 The previous WebUI-to-Islands bridge is retired. `/api/islands-login/*` returns
 410 so already-open native attempts stop. The WebUI emits no native launch URI
 and no longer accepts `flow=islands`. Ordinary remote Islands management through
 `/llmux/*` and its role-bearing keys is unchanged.
 
-Approval is bounded by five minutes; a matched final-second callback gets up
+Approval is bounded by five minutes; a matched final-second callback or code gets up
 to 25 seconds for exchange, then the existing 15-second commit timeout and
 30-second receipt retention. The initiating browser must still pass current
 role, revision, CSRF and daemon checks before saving. Cancellation invalidates
@@ -280,19 +287,22 @@ to run with Chrome's normal popup blocking enabled. The browser uses fixture
 origins and no real provider grants. For Codex and Grok it presses the
 provider's approval button once, then observes the window count, original
 tab, row focus and dismissal of the editor without any further input.
-The `claude-login.browser.mjs` test checks that Claude stays visible and disabled,
-with no popup, login request, polling or registration, while other subscription
-providers remain selectable. Its successful hosted callbacks use a **Gemini fixture**.
+The `claude-login.browser.mjs` test first checks the manual Claude login. The picker
+offers Claude under its manual label. One click opens one window and sends one
+`login/start` with `flow=code`. The code field is visible. A code from another login
+is refused in the page and never sent. Cancel ends the login with nothing registered.
+This test does not submit a valid code. The unit and helper tests cover that step.
+Its automatic hosted returns use a **Gemini fixture**.
 It runs the actual `server.mjs` HTTP, SSO middleware, control handler, subscription UI
 and callback response behind a temporary local HTTPS proxy, preserving browser
 cookies and Origin headers. External SSO, the daemon and provider/helper exchange
-are synthetic. It covers approval, COOP isolation, blocked-popup retry and cancellation,
+are synthetic. The Gemini runs cover approval, COOP isolation, blocked-popup retry and cancellation,
 including exactly one persisted receipt and no input after approval. The HTTP tests cover cross-session access, role
 revocation and replay separately. Set `SHOT_DIR` to an existing directory to
-capture the provider picker and the verified account.
+capture the provider picker, the Claude code field and the verified account.
 
 **Verification scope, 2026-12-18:** the observed Claude hosted callback was
 rejected by the provider. Earlier simulated success did not establish redirect
-support. Automated tests now prove containment and shared callback behavior with
+support. Automated tests cover the manual Claude login and the shared callback with
 simulated grants; they do not prove a real provider exchange or account enrollment.
-Claude automatic enrollment remains unavailable in this WebUI.
+Claude is connected by hand in this WebUI. Automatic return is not available for it.

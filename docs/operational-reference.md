@@ -498,7 +498,7 @@ See the [latest stable release](https://github.com/2lab-ai/llmux/releases/latest
 
 **Linux Islands** first shipped on Homebrew with v0.2.28. That stable build retains the earlier layout. The [compact workspace](llmux-islands.md#native-presentation-boundaries), local **Start coding** launcher, attention controls and four Statistics tabs are in preview. Install the preview cask with its CLI or [switch channels](llmux-islands.md#install).
 
-[Claude WebUI sign-in](web-dashboard.md#connect-a-subscription) uses a direct browser return in the current source WebUI. The earlier preview Islands handoff is superseded; stable v0.2.28 does not include either WebUI flow. See the [verification scope](../webui/README.md#approval-and-automatic-return) before treating a synthetic browser result as a live provider receipt.
+[Claude WebUI sign-in](web-dashboard.md#connect-a-subscription) uses a one-time code that the operator pastes in the current source WebUI. Automatic return is not available for Claude. The earlier preview Islands handoff is superseded; stable v0.2.28 does not include either WebUI flow. See the [verification scope](../webui/README.md#approval-and-automatic-return) before treating a synthetic browser result as a live provider receipt.
 
 The table below compares earlier stable releases through v0.2.27 with preview.
 
@@ -511,7 +511,7 @@ The table below compares earlier stable releases through v0.2.27 with preview.
 | `llmux run` / `llmux run --codex`, the four backend groups, schedulers, raw request viewer, remote mode, issued client keys, `/model` picker lineup | yes | yes | yes | yes |
 | macOS Islands first-run setup screens (connecting / needs attention / no accounts / ready) and the Start coding launcher (Claude Code or Codex, project folder, Open in Terminal) | yes (source `7fe64d1`) | yes | yes | yes |
 | Authenticated local control between macOS Islands and the daemon (`llmux islands-connection --port N` handoff; `LocalControlAuth`) | yes | yes | yes | yes |
-| [Claude WebUI browser sign-in](web-dashboard.md#connect-a-subscription): fixed HTTPS return, popup close and account registration; real grant verification pending | no | no | no | source WebUI |
+| [Claude WebUI browser sign-in](web-dashboard.md#connect-a-subscription): manual one-time code and account registration; automatic return not available | no | no | no | source WebUI |
 | `llmux env --codex` | yes | yes | yes | yes |
 | Haiku 5.5 catalog row (`haiku` → `claude-haiku-5-5[1m]`) | yes | yes | yes | yes |
 | Numeric combined auth states in `status` / Islands | yes | yes | yes | yes |
