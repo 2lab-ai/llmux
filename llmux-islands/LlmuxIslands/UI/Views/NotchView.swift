@@ -185,7 +185,7 @@ struct NotchView: View {
                 openedHeaderContent
             } else if !showClosedActivity {
                 // Closed island: render the info label instead of a black box
-                // (todo.md items 1–2). minWidth keeps the pill at least as wide
+                // (.prd/islands-todo/ssot.md items 1–2). minWidth keeps the pill at least as wide
                 // as the notch; wider content grows the pill to fit.
                 NotchClosedLabelView(
                     claudeCount: usageModel.claudeInFlight,
