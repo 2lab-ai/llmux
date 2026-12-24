@@ -1440,6 +1440,7 @@ fn compatibility_gate(
         // warning (never a user-visible error).
         tracing::warn!(
             provider = %group,
+            id = ctx.activity_id,
             request_id = ctx.request_id,
             omitted = %report.omitted_fields.join(","),
             warnings = %report.warnings.join(","),
@@ -2211,6 +2212,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         }
         // One-line routing trace: model → group → pool → account.
         tracing::info!(
+            id = ctx.activity_id,
             model = ctx.model.as_deref().unwrap_or("<none>"),
             group = group.map(|g| g.as_str()).unwrap_or("legacy"),
             pool = %lane.pool,

@@ -37,10 +37,10 @@ pub(crate) const HEALTH_WINDOW: Duration = Duration::from_secs(300);
 const HEALTH_BUCKET_CAP: usize = HEALTH_WINDOW.as_secs() as usize + 1;
 /// Age after which an in-flight row is presumed finished and swept, even if no
 /// `RequestFinished` event ever arrived (the event was dropped on a full
-/// activity channel). Real requests finish in well under 90s per the daemon
-/// logs, so 300s is a wide safety margin that never retires a live request but
-/// still bounds a leaked row's lifetime — instead of growing to 25,000s+.
-const STALE_IN_FLIGHT: Duration = Duration::from_secs(300);
+/// activity channel). A long answer at high effort streams for ten minutes
+/// and more, and a row swept under it was reported as an error, so the bound
+/// is well past that; a leaked row still goes instead of growing for hours.
+const STALE_IN_FLIGHT: Duration = Duration::from_secs(1_800);
 
 /// A request that has started but not finished — rendered with a spinner.
 /// `group`/`model`/`effort`/`fast` are filled at routing time so the dashboard
@@ -162,46 +162,6 @@ pub(crate) struct Completed {
     pub body: CompletedBody,
 }
 
-/// A STABLE identity for a completed *request* entry, used by the TUI to track
-/// which activity row is click-expanded across redraws (Feature B). The
-/// completed-entry body carries no request `id` (it is dropped at finish), so
-/// the key is the tuple that survives new rows prepending: completion time
-/// (epoch ms) + method + path + status. A list index would NOT survive (new
-/// rows shift everything down), so we never key on position. `Note` entries are
-/// not expandable and have no key.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct ActivityKey {
-    pub at_ms: u64,
-    pub method: String,
-    pub path: String,
-    pub status: u16,
-}
-
-impl Completed {
-    /// Stable expand-identity for this entry, or `None` when it is a `Note`
-    /// (notes are never expandable — they carry no request detail).
-    pub(crate) fn activity_key(&self) -> Option<ActivityKey> {
-        match &self.body {
-            CompletedBody::Request {
-                method,
-                path,
-                status,
-                ..
-            } => Some(ActivityKey {
-                at_ms: self
-                    .at
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-                    .unwrap_or(0),
-                method: method.clone(),
-                path: path.clone(),
-                status: *status,
-            }),
-            CompletedBody::Note { .. } => None,
-        }
-    }
-}
-
 /// Days of per-day/per-model token history retained for the Tokens-per-Day
 /// chart (UI-3 U14).
 const DAILY_RETAIN_DAYS: u64 = 90;
@@ -244,15 +204,6 @@ impl UsageGran {
             UsageGran::Hour => "hour",
             UsageGran::Day => "day",
             UsageGran::Month => "month",
-        }
-    }
-
-    /// UI label for the Usage tab header.
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            UsageGran::Hour => "hourly",
-            UsageGran::Day => "daily",
-            UsageGran::Month => "monthly",
         }
     }
 }
@@ -1369,6 +1320,30 @@ pub(crate) struct ClientUsage {
     pub tokens_out: u64,
 }
 
+/// What to call a conversation, from its first words. Claude Code opens some
+/// with words of its own, the same every time: what follows them tells one
+/// conversation from another.
+fn session_title(text: &str) -> String {
+    let mut text = text.trim_start();
+    if let Some((_, goal)) = text
+        .strip_prefix("A session-scoped Stop hook is now active")
+        .and_then(|rest| rest.split_once("condition:"))
+    {
+        text = goal.trim_start().trim_start_matches('"');
+    } else if let Some(rest) = text.strip_prefix("Base directory for this skill:") {
+        let line = rest.trim_start().lines().next().unwrap_or("");
+        let path = line.split_whitespace().next().unwrap_or("");
+        return format!("Skill {}", path.rsplit('/').next().unwrap_or(path));
+    }
+    // `<task> Build …`: the tag is not the title.
+    if let Some((tag, rest)) = text.strip_prefix('<').and_then(|t| t.split_once('>')) {
+        if !tag.contains(char::is_whitespace) && !rest.trim().is_empty() {
+            text = rest.trim_start();
+        }
+    }
+    text.chars().take(80).collect()
+}
+
 impl ActivityLog {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
@@ -1427,7 +1402,13 @@ impl ActivityLog {
         };
         let mut contents = String::new();
         file.take(up_to).read_to_string(&mut contents)?;
-        for line in contents.lines() {
+        self.replay(&contents);
+        Ok(())
+    }
+
+    /// Fold persisted lines, oldest first. A line that is not one is skipped.
+    pub(crate) fn replay(&mut self, lines: &str) {
+        for line in lines.lines() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
@@ -1441,7 +1422,6 @@ impl ActivityLog {
             let (event, ts) = record.into_event();
             self.apply(event, ts);
         }
-        Ok(())
     }
 
     /// Merge a replayed HISTORY log behind this LIVE log (background hydration).
@@ -1579,8 +1559,8 @@ impl ActivityLog {
         for entry in swept {
             self.push_note(
                 format!(
-                    "{} {} presumed finished (activity event dropped)",
-                    entry.method, entry.path
+                    "Lost track of a request to {}: its end was never reported",
+                    entry.path
                 ),
                 true,
                 now,
@@ -2004,7 +1984,7 @@ impl ActivityLog {
         };
         if !self.session_labels.contains_key(uid) && self.session_labels.len() < MAX_CLIENTS {
             self.session_labels
-                .insert(uid.to_string(), text.chars().take(48).collect());
+                .insert(uid.to_string(), session_title(text));
         }
     }
 
@@ -2498,9 +2478,9 @@ impl ActivityLog {
                 });
             }
             ActivityEvent::AccountSwitched { from, to, reason } => {
-                let from = from.unwrap_or_else(|| "(none)".into());
-                let why = reason.map(|r| format!(" ({r})")).unwrap_or_default();
-                self.push_note(format!("switch {from} → {to}{why}"), false, now);
+                let from = from.map(|f| format!(" from {f}")).unwrap_or_default();
+                let why = reason.map(|r| format!(": {r}")).unwrap_or_default();
+                self.push_note(format!("switched{from} to {to}{why}"), false, now);
             }
             ActivityEvent::TokenRefreshed {
                 account,
@@ -3039,7 +3019,7 @@ mod tests {
             CompletedBody::Note { text, error } => {
                 assert!(error, "sweep note is an error note");
                 assert!(
-                    text.contains("presumed finished"),
+                    text.contains("never reported"),
                     "note names the cause, got {text:?}"
                 );
             }

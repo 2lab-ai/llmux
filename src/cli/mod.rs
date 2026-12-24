@@ -650,15 +650,14 @@ async fn server(args: ServerArgs, remote: Option<String>) -> Result<(), CliError
     // (status/dashboard/islands) already tolerates zero accounts.
 
     // Tracing routing is decided before anything can log. TUI mode: the ONLY
-    // output is the channel bridge into the log console pane — nothing may
-    // write to the terminal except ratatui. Lines emitted before the first
-    // draw just wait in the channel.
-    let logs_rx = if use_tui {
-        Some(crate::logging::init_tui_bridge())
+    // output is the channel bridge into the hub — nothing may write to the
+    // terminal except ratatui. Without a TUI the lines go to stderr as well,
+    // and the hub still gets them: an attached dashboard reads them there.
+    let logs_rx = Some(if use_tui {
+        crate::logging::init_tui_bridge()
     } else {
-        crate::logging::init_plain();
-        None
-    };
+        crate::logging::init_server()
+    });
 
     let pool = crate::scheduler::AccountPool::new(&config.accounts);
     let logger = match &args.log_to {

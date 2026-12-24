@@ -21,7 +21,6 @@
 //!    reorder history).
 //!
 //! No persistence, no config surface: thresholds are the named constants below.
-
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
@@ -29,22 +28,22 @@ use crate::routing::BackendGroup;
 use crate::scheduler::select::{self, IneligibleReason, SelectParams};
 use crate::scheduler::{AccountSnapshot, Lane, PoolSnapshot};
 
-use super::activity::{Completed, CompletedBody};
 use super::view::DashboardView;
 
 /// A storm needs a SUSTAINED count in the 5m window — a single 429 is normal
 /// backoff and must never flip the verdict (MUST-FIX 3).
 pub(crate) const STORM_MIN_EVENTS: u64 = 10;
+
 /// Generic error storm: at least this many errors AND at least half of the
 /// window's requests failing.
 pub(crate) const ERROR_STORM_MIN: u64 = 10;
-/// An oauth poller whose last success is older than this is stale — the proxy
-/// is flying blind on that account's quota.
+
+/// An account whose quota should have been read this long ago is not being
+/// read.
 pub(crate) const POLLER_STALE_AFTER: Duration = Duration::from_secs(300);
+
 /// Or: this many consecutive poll failures, whichever trips first.
 pub(crate) const POLLER_FAILS_MIN: u32 = 3;
-/// Fold runs only from this length: 1–2 repeats read fine as-is.
-pub(crate) const FOLD_MIN: usize = 3;
 
 // ---------------------------------------------------------------------------
 // Header verdict
@@ -52,7 +51,6 @@ pub(crate) const FOLD_MIN: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VerdictLevel {
-    Ok,
     Warn,
     Fail,
 }
@@ -62,40 +60,15 @@ pub(crate) enum VerdictLevel {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Condition {
     pub level: VerdictLevel,
-    /// Condition name + numbers, without the account id ("429 STORM ×186/5m").
+    /// In words, without the account.
     pub text: String,
     /// Raw account id to append (masked at render), when account-scoped.
     pub account: Option<String>,
 }
 
-/// The header verdict: the single worst live condition plus how many more are
-/// active. `conditions` is the full dominance-ordered list (first = headline).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Verdict {
-    pub conditions: Vec<Condition>,
-}
-
-impl Verdict {
-    pub(crate) fn level(&self) -> VerdictLevel {
-        self.conditions
-            .first()
-            .map_or(VerdictLevel::Ok, |c| c.level)
-    }
-
-    pub(crate) fn headline(&self) -> Option<&Condition> {
-        self.conditions.first()
-    }
-
-    /// Additional active conditions beyond the headline (the `+N` marker).
-    pub(crate) fn more(&self) -> usize {
-        self.conditions.len().saturating_sub(1)
-    }
-}
-
 /// The gate every account's own lane selects it with, by index into
 /// `snapshot.accounts`: what the scheduler decides for a non-Fable request.
-/// The table, the compact list, the fold, the detail pane and the account
-/// modal all read this one list, so they cannot disagree about an account.
+/// Every screen reads this one list, so they cannot disagree about an account.
 ///
 /// Both degraded modes belong to a LANE (provider group + pool), never to the
 /// whole frame. With every Claude account parked by a 429 burst and one Codex
@@ -149,170 +122,94 @@ pub(crate) fn lane_degraded(
     )
 }
 
-/// Compute the dominance-ordered condition list for one frame. Pure: reads
-/// only the view + `now`, so a deterministic clock tests every threshold.
-pub(crate) fn health_verdict(view: &DashboardView, now: SystemTime) -> Verdict {
+/// What is wrong, worst first, in words. An account the operator paused is
+/// never on the list: that it does not serve, or that its login ended, is
+/// known and wanted. What the quota leads to is the caller's to add
+/// ([`super::screens::home::status`]).
+pub(crate) fn health_verdict(view: &DashboardView, now: SystemTime) -> Vec<Condition> {
     let mut conditions: Vec<Condition> = Vec::new();
-    let snapshot = &view.snapshot;
-    let params = &view.select_params;
-    let headers_only = select::headers_only_mode(snapshot, params, None, now);
-
-    // 1. Auth broken / poller stale — the proxy is BLIND, worse than a storm.
-    //    Auth comes first and names its cause: a benched login also fails
-    //    every usage poll, and on 2026-11-13 the header read "POLLER STALE
-    //    ai30" for four dead logins — the symptom, not the fix. A benched
-    //    account's poll staleness is therefore never its own condition.
-    let broken: Vec<&AccountSnapshot> = snapshot.accounts.iter().filter(|a| !a.healthy).collect();
-    if let Some(first) = broken.first() {
+    let mut found = |level, text: String, account: Option<&AccountSnapshot>| {
         conditions.push(Condition {
-            level: VerdictLevel::Fail,
-            text: auth_broken_text(&broken),
-            account: Some(first.id.0.clone()),
+            level,
+            text,
+            account: account.map(|a| a.id.0.clone()),
         });
+    };
+    let minutes = |n: u64, what: &str| format!("{n} requests {what} in 5 minutes");
+    if let Some(h) = view.health {
+        if h.s429 >= STORM_MIN_EVENTS {
+            found(
+                VerdictLevel::Fail,
+                minutes(h.s429, "refused for a limit"),
+                None,
+            );
+        } else if h.s5xx >= STORM_MIN_EVENTS {
+            found(
+                VerdictLevel::Fail,
+                minutes(h.s5xx, "failed at the provider"),
+                None,
+            );
+        } else if h.errors >= ERROR_STORM_MIN && h.errors * 2 >= h.requests {
+            let text = format!(
+                "{} of {} requests failed in 5 minutes",
+                h.errors, h.requests
+            );
+            found(VerdictLevel::Fail, text, None);
+        }
     }
-    let mut stale_poll: Option<(String, Duration)> = None;
-    for account in snapshot.accounts.iter().filter(|a| a.healthy) {
-        if let Some(health) = view.poll_health(&account.id.0) {
-            let aged = health
+    let in_use = || view.snapshot.accounts.iter().filter(|a| !a.paused);
+
+    // A login that does not work also fails every reading of its quota: the
+    // cause is named, not that symptom.
+    let broken: Vec<&AccountSnapshot> = in_use().filter(|a| !a.healthy).collect();
+    if let Some(first) = broken.first() {
+        let cause = first
+            .auth_failure
+            .map_or("login does not work", |f| f.cause.label());
+        let text = match broken.len() {
+            1 => format!("Sign in again, {cause}"),
+            n => format!("{n} accounts need a new sign-in, first"),
+        };
+        found(VerdictLevel::Fail, text, Some(first));
+    }
+    let unread = in_use()
+        .filter(|a| a.healthy)
+        .filter_map(|a| {
+            let health = view.poll_health(&a.id.0)?;
+            let age = health
                 .last_ok
                 .and_then(|ok| now.duration_since(ok).ok())
-                .filter(|&age| age > POLLER_STALE_AFTER);
-            if health.consecutive_failures >= POLLER_FAILS_MIN || aged.is_some() {
-                let age = aged.unwrap_or_default();
-                // Keep the WORST (oldest) stale account as the representative.
-                if stale_poll.as_ref().is_none_or(|(_, worst)| age > *worst) {
-                    stale_poll = Some((account.id.0.clone(), age));
-                }
-            }
-        }
-    }
-    if let Some((account, age)) = stale_poll {
-        let since = if age > Duration::ZERO {
-            format!(" last ok {}", select::compact_duration(age))
-        } else {
-            String::new()
-        };
-        conditions.push(Condition {
-            level: VerdictLevel::Fail,
-            text: format!("POLLER STALE{since}"),
-            account: Some(account),
-        });
-    }
-
-    // 2. Storms over the rolling 5m window (dedicated per-second buckets,
-    //    never the capacity-bounded ring — MUST-FIX 3). An old daemon sends
-    //    no health telemetry (`None`): storm detection is UNAVAILABLE then,
-    //    not "0 errors" — the header renders the err surface as `—`.
-    if let Some(health) = view.health {
-        if health.s429 >= STORM_MIN_EVENTS {
-            conditions.push(Condition {
-                level: VerdictLevel::Fail,
-                text: format!("429 STORM ×{}/5m", health.s429),
-                account: None,
-            });
-        } else if health.s5xx >= STORM_MIN_EVENTS {
-            conditions.push(Condition {
-                level: VerdictLevel::Fail,
-                text: format!("5xx STORM ×{}/5m", health.s5xx),
-                account: None,
-            });
-        } else if health.errors >= ERROR_STORM_MIN && health.errors * 2 >= health.requests {
-            conditions.push(Condition {
-                level: VerdictLevel::Fail,
-                text: format!("ERROR STORM ×{}/5m", health.errors),
-                account: None,
-            });
-        }
-    }
-
-    // 3. Exhausted / quota-critical accounts (worst utilization first).
-    let mut exhausted: Vec<(&AccountSnapshot, &'static str, f64)> = snapshot
-        .accounts
-        .iter()
-        .filter_map(|account| {
-            let gate = select::eligibility(account, params, now, headers_only);
-            let window = match gate {
-                Some(IneligibleReason::SevenDayOverThreshold) => {
-                    ("7d", account.seven_day.as_ref().map(|w| w.utilization))
-                }
-                Some(IneligibleReason::FableWeeklyExhausted) => ("fable", None),
-                _ => return None,
-            };
-            Some((account, window.0, window.1.unwrap_or(1.0)))
+                .unwrap_or_default();
+            // Overdue, not merely old: how often it is read is a setting.
+            let overdue = now
+                .duration_since(health.next_at)
+                .is_ok_and(|late| late > POLLER_STALE_AFTER);
+            let stale = overdue || health.consecutive_failures >= POLLER_FAILS_MIN;
+            stale.then_some((a, age))
         })
-        .collect();
-    exhausted.sort_by(|a, b| b.2.total_cmp(&a.2));
-    if let Some(&(account, window, util)) = exhausted.first() {
-        let extra = exhausted.len() - 1;
-        let suffix = if extra > 0 {
-            format!(" +{extra}")
-        } else {
+        .max_by_key(|(_, age)| *age);
+    if let Some((account, age)) = unread {
+        let since = if age.is_zero() {
             String::new()
+        } else {
+            format!(" for {}", super::screens::pace::span(age))
         };
-        conditions.push(Condition {
-            level: VerdictLevel::Warn,
-            text: format!("QUOTA CRITICAL {window} {:.0}%{suffix}", util * 100.0),
-            account: Some(account.id.0.clone()),
-        });
+        let text = format!("Quota not read{since}");
+        found(VerdictLevel::Warn, text, Some(account));
     }
-
-    // 3b. Logins that end soon: a refresh cannot extend a sign-in, so the
-    //     operator re-signs these before they die (soonest first).
-    let expiring: Vec<(&AccountSnapshot, Duration)> = snapshot
-        .accounts
-        .iter()
+    let ending = in_use()
         .filter_map(|a| select::login_expiring(a, now).map(|left| (a, left)))
-        .collect();
-    if let Some(&(first, left)) = expiring.iter().min_by_key(|(_, left)| *left) {
-        conditions.push(Condition {
-            level: VerdictLevel::Warn,
-            text: format!(
-                "LOGIN EXPIRING ×{} in {}",
-                expiring.len(),
-                select::compact_duration(left)
-            ),
-            account: Some(first.id.0.clone()),
-        });
+        .min_by_key(|(_, left)| *left);
+    if let Some((account, left)) = ending {
+        let text = format!("A login ends in {}", super::screens::pace::span(left));
+        found(VerdictLevel::Warn, text, Some(account));
     }
-
-    // 4. No health telemetry (attach to an old daemon): the verdict CANNOT
-    //    say healthy — absence of data is never evidence of health. Lowest
-    //    dominance: any real condition above still headlines, but a
-    //    condition-free old daemon renders [WARN], not a false [OK].
+    // No telemetry is no evidence of health.
     if view.health.is_none() {
-        conditions.push(Condition {
-            level: VerdictLevel::Warn,
-            text: "ERR TELEMETRY UNAVAILABLE (old daemon)".to_string(),
-            account: None,
-        });
+        let text = "This daemon is older than the dashboard: run `llmux restart`".to_string();
+        found(VerdictLevel::Warn, text, None);
     }
-
-    Verdict { conditions }
-}
-
-/// "AUTH BROKEN: login expired ×4 · re-login": the first benched account's
-/// classified cause, how many share it, how many carry another cause, and
-/// "re-login" when signing in again fixes every one of them. When the first
-/// account's cause is unknown (an older daemon) the text stays the plain
-/// "AUTH BROKEN" / "AUTH BROKEN +N" — no guessed cause.
-fn auth_broken_text(broken: &[&AccountSnapshot]) -> String {
-    let mut causes = broken.iter().map(|a| a.auth_failure.map(|f| f.cause));
-    let Some(Some(cause)) = causes.clone().next() else {
-        return match broken.len().saturating_sub(1) {
-            0 => "AUTH BROKEN".to_string(),
-            extra => format!("AUTH BROKEN +{extra}"),
-        };
-    };
-    let same = causes.clone().filter(|c| *c == Some(cause)).count();
-    let mut text = format!("AUTH BROKEN: {} ×{same}", cause.label());
-    let other = broken.len() - same;
-    if other > 0 {
-        text.push_str(&format!(" +{other} other"));
-    }
-    if causes.all(|c| c.is_some_and(crate::auth_cause::AuthCause::needs_relogin)) {
-        text.push_str(" · re-login");
-    }
-    text
+    conditions
 }
 
 // ---------------------------------------------------------------------------
@@ -491,116 +388,22 @@ pub(crate) fn display_order(
 // Activity run folding
 // ---------------------------------------------------------------------------
 
-/// One renderable activity row after folding: either a single entry or a run
-/// of ≥[`FOLD_MIN`] consecutive same-key completed-2xx entries. Indices point
-/// into the newest-first `completed` slice; a run's `start` is its NEWEST
-/// entry. The run's stable CLICK identity is its OLDEST member — the newest
-/// end grows with fresh traffic, the oldest survives until the ring drops it,
-/// so an expanded run stays expanded across refreshes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ActivityRow {
-    Single(usize),
-    Run { start: usize, len: usize },
-}
-
-/// The fold identity — (method, path, account, group, model): consecutive
-/// completed entries with 2xx status and this exact key collapse into one
-/// counted row.
-type FoldKey<'a> = (
-    crate::tui::Endpoint,
-    &'a str,
-    &'a str,
-    Option<&'a str>,
-    Option<&'a str>,
-    Option<&'a str>,
-);
-
-/// `None` = never foldable. Only `count` probes group (Z 2026-07-15 "그루핑
-/// count빼고 하지마"): count_tokens is the one traffic class Claude Code fires
-/// in walls; every other kind — user turns, security passes, upstream errors —
-/// renders 1:1 so nothing meaningful hides inside a fold. Notes, non-2xx and
-/// keyless entries stay unfoldable as before.
-fn fold_key(entry: &Completed) -> Option<FoldKey<'_>> {
-    match &entry.body {
-        CompletedBody::Request {
-            endpoint,
-            method,
-            path,
-            account,
-            status,
-            group,
-            model,
-            kind,
-            ..
-        } if (200..300).contains(status) && kind.as_deref() == Some("count") => Some((
-            *endpoint,
-            method.as_str(),
-            path.as_str(),
-            account.as_deref(),
-            group.as_deref(),
-            model.as_deref(),
-        )),
-        _ => None,
-    }
-}
-
-/// Whether a folded run is the one the operator expanded, and the key a
-/// click should toggle. The expansion key is matched against EVERY member —
-/// not just the oldest — so a long-lived run at the FULL ring's tail (whose
-/// oldest member is evicted on each append) stays expanded until the clicked
-/// member itself ages out of the ring. Returns the toggle key: the matched
-/// member's key while expanded (so the next click collapses), else the
-/// oldest member's key (the stable expand target).
-pub(crate) fn run_toggle_key(
-    run: &[Completed],
-    expanded: Option<&super::activity::ActivityKey>,
-) -> (bool, Option<super::activity::ActivityKey>) {
-    if let Some(expanded) = expanded {
-        for entry in run {
-            if entry.activity_key().as_ref() == Some(expanded) {
-                return (true, Some(expanded.clone()));
-            }
-        }
-    }
-    (false, run.last().and_then(|entry| entry.activity_key()))
-}
-
-/// Fold the newest-first completed list into render rows. Order-preserving:
-/// only CONSECUTIVE entries group, so history is never rearranged.
-pub(crate) fn collapse_completed(completed: &[Completed]) -> Vec<ActivityRow> {
-    let mut rows: Vec<ActivityRow> = Vec::with_capacity(completed.len());
-    let mut i = 0;
-    while i < completed.len() {
-        let Some(key) = fold_key(&completed[i]) else {
-            rows.push(ActivityRow::Single(i));
-            i += 1;
-            continue;
-        };
-        let mut len = 1;
-        while i + len < completed.len() && fold_key(&completed[i + len]) == Some(key) {
-            len += 1;
-        }
-        if len >= FOLD_MIN {
-            rows.push(ActivityRow::Run { start: i, len });
-        } else {
-            for offset in 0..len {
-                rows.push(ActivityRow::Single(i + offset));
-            }
-        }
-        i += len;
-    }
-    rows
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::config::AccountLimits;
+
     use crate::routing::BackendGroup;
+
     use crate::scheduler::window::{QuotaWindow, WindowSource};
+
     use crate::scheduler::AccountId;
+
     use crate::tui::activity::HealthCounts;
+
     use std::collections::BTreeMap;
+
     use std::time::UNIX_EPOCH;
 
     fn now() -> SystemTime {
@@ -682,8 +485,6 @@ mod tests {
         a
     }
 
-    // ---- natural name key ----
-
     #[test]
     fn natural_key_orders_like_a_human() {
         let mut names = vec![
@@ -736,8 +537,6 @@ mod tests {
             vec![NatChunk::Alpha('a'), NatChunk::Num(u128::MAX)]
         );
     }
-
-    // ---- display order ----
 
     #[test]
     fn display_order_groups_claude_codex_grok_openrouter_gemini() {
@@ -899,453 +698,131 @@ mod tests {
         }
     }
 
-    // ---- verdict ----
-
-    #[test]
-    fn old_daemon_without_health_never_claims_a_storm_verdict() {
-        // `None` health = no telemetry (old daemon): storm detection is
-        // unavailable, and account/poller conditions still work.
-        let mut exhausted = account("exhausted");
-        exhausted.seven_day = Some(window(0.995));
-        let verdict = health_verdict(&view_without_health(pool(vec![exhausted])), now());
-        assert_eq!(verdict.level(), VerdictLevel::Warn);
-        assert!(verdict
-            .headline()
-            .expect("condition")
-            .text
-            .contains("QUOTA CRITICAL"));
-    }
-
     fn view_with(snapshot: PoolSnapshot, health: HealthCounts) -> DashboardView {
-        DashboardView {
-            session_labels: Default::default(),
-            grok: Default::default(),
-            daily_usage: Vec::new(),
-            calendar_day: None,
-            daily_perf: Vec::new(),
-            config_facts: Default::default(),
-            usage_stats: Vec::new(),
-            usage_controls: Default::default(),
-            plans: Default::default(),
-            pool_labels: Default::default(),
-            named_pools: Vec::new(),
-            auth_history: Default::default(),
-            version: "llmux test".into(),
-            pid: 1,
-            uptime: Duration::from_secs(1),
-            port: 3456,
-            upstream: None,
-            config_path: None,
-            select_params: params(),
-            refresh_ahead: Duration::from_secs(0),
-            evaluate_tick: Duration::from_secs(60),
-            snapshot,
-            last_switch: None,
-            poll_health: std::collections::HashMap::new(),
-            session_totals: std::collections::HashMap::new(),
-            global_totals: Default::default(),
-            rpm_5m: 0.0,
-            in_flight: Vec::new(),
-            completed: Vec::new(),
-            logs: Vec::new(),
-            model_usage: Vec::new(),
-            client_usage: Vec::new(),
-            client_keys: Vec::new(),
-            windowed: Vec::new(),
-            codex: Default::default(),
-            email_anonymous: false,
-            tui_effects: true,
-            tui_theme: None,
-            gradient: crate::tui::ui::GradientCfg::default(),
-            show_fable_weekly: false,
-            domain_abbrev: BTreeMap::new(),
-            quota_display: Default::default(),
-            data_quality: Default::default(),
-            events: Vec::new(),
-            health: Some(health),
-        }
-    }
-
-    fn view_without_health(snapshot: PoolSnapshot) -> DashboardView {
-        let mut view = view_with(snapshot, HealthCounts::default());
-        view.health = None;
+        let mut view = crate::tui::ui::tests_support::view();
+        view.select_params = params();
+        view.snapshot = snapshot;
+        view.health = Some(health);
         view
     }
 
-    #[test]
-    fn healthy_is_quiet_and_single_429_never_storms() {
-        let health = HealthCounts {
-            requests: 40,
-            errors: 1,
-            s429: 1,
-            ..Default::default()
-        };
-        let verdict = health_verdict(&view_with(pool(vec![account("a")]), health), now());
-        assert_eq!(verdict.level(), VerdictLevel::Ok);
-        assert!(verdict.conditions.is_empty());
+    fn found(view: &DashboardView) -> Vec<(VerdictLevel, String)> {
+        health_verdict(view, now())
+            .into_iter()
+            .map(|c| (c.level, c.text))
+            .collect()
+    }
+
+    fn signed_out(id: &str) -> AccountSnapshot {
+        let mut account = account(id);
+        account.healthy = false;
+        account
     }
 
     #[test]
-    fn sustained_429s_trip_the_storm_threshold() {
-        let health = HealthCounts {
-            requests: 40,
-            errors: STORM_MIN_EVENTS,
-            s429: STORM_MIN_EVENTS,
+    fn a_failure_now_and_then_is_no_news_and_a_storm_is() {
+        let counts = |requests, errors, s429| HealthCounts {
+            requests,
+            errors,
+            s429,
             ..Default::default()
         };
-        let verdict = health_verdict(&view_with(pool(vec![account("a")]), health), now());
-        assert_eq!(verdict.level(), VerdictLevel::Fail);
-        let head = verdict.headline().expect("condition");
-        assert!(head.text.contains("429 STORM"), "got {}", head.text);
+        let quiet = view_with(pool(vec![account("a")]), counts(40, 1, 1));
+        assert_eq!(found(&quiet), vec![]);
+        let refused = view_with(pool(vec![account("a")]), counts(100, 12, 12));
+        assert_eq!(
+            found(&refused),
+            vec![(
+                VerdictLevel::Fail,
+                "12 requests refused for a limit in 5 minutes".into()
+            )]
+        );
+        let failing = view_with(pool(vec![account("a")]), counts(20, 10, 0));
+        assert_eq!(
+            found(&failing)[0].1,
+            "10 of 20 requests failed in 5 minutes"
+        );
+    }
+
+    /// Four dead logins the owner had paused filled the header for days.
+    #[test]
+    fn a_dead_login_is_news_unless_its_account_is_paused() {
+        let mut paused = signed_out("paused");
+        paused.paused = true;
+        let mut view = view_with(pool(vec![account("a"), paused]), HealthCounts::default());
+        assert_eq!(found(&view), vec![]);
+        view.snapshot.accounts.push(signed_out("b"));
+        // Its readings fail as well: the symptom is not a second finding.
+        view.poll_health.insert(
+            "b".into(),
+            crate::tui::PollHealth {
+                last_ok: None,
+                consecutive_failures: 9,
+                next_at: now(),
+            },
+        );
+        assert_eq!(
+            found(&view),
+            vec![(
+                VerdictLevel::Fail,
+                "Sign in again, login does not work".into()
+            )]
+        );
+        view.snapshot.accounts.push(signed_out("c"));
+        assert_eq!(found(&view)[0].1, "2 accounts need a new sign-in, first");
+    }
+
+    /// Read every five minutes, a reading is five minutes old right before
+    /// the next one: that is no trouble. Overdue or failing is.
+    #[test]
+    fn a_reading_that_is_due_is_not_late() {
+        let mut view = view_with(pool(vec![account("a")]), HealthCounts::default());
+        let mut read = |age: u64, next_in: i64, failures| {
+            let next = now().checked_add(Duration::from_secs(next_in.max(0) as u64));
+            view.poll_health.insert(
+                "a".into(),
+                crate::tui::PollHealth {
+                    last_ok: Some(now() - Duration::from_secs(age)),
+                    consecutive_failures: failures,
+                    next_at: match next_in {
+                        0.. => next.expect("time"),
+                        late => now() - Duration::from_secs(late.unsigned_abs()),
+                    },
+                },
+            );
+            found(&view)
+        };
+        assert_eq!(read(330, 1, 0), vec![]);
+        let late = vec![(VerdictLevel::Warn, "Quota not read for 16m".to_string())];
+        assert_eq!(read(960, -660, 0), late);
+        assert_eq!(read(960, 600, 3), late);
     }
 
     #[test]
-    fn auth_broken_dominates_a_storm() {
-        let mut broken = account("broken");
-        broken.healthy = false;
-        let health = HealthCounts {
-            requests: 100,
-            errors: 50,
-            s429: 50,
-            ..Default::default()
-        };
-        let verdict = health_verdict(&view_with(pool(vec![broken]), health), now());
-        let head = verdict.headline().expect("condition");
-        assert!(head.text.contains("AUTH BROKEN"), "got {}", head.text);
-        assert_eq!(verdict.more(), 1, "storm stays visible as +1");
-    }
-
-    /// 2026-11-13: four logins expired and the header headlined "POLLER
-    /// STALE" on one of them. The auth condition now leads, names the cause
-    /// and the fix, and a benched account's failing poll is not a second
-    /// condition.
-    #[test]
-    fn auth_broken_names_the_cause_and_hides_its_poll_symptom() {
-        use crate::auth_cause::{AuthCause, AuthFailure};
-        let dead = |name: &str, cause: AuthCause| {
-            let mut a = account(name);
-            a.healthy = false;
-            a.auth_failure_status = Some(400);
-            a.auth_failure = Some(AuthFailure { cause, at_ms: 1 });
+    fn a_login_about_to_end_names_the_soonest() {
+        let ends_in = |id: &str, hours: u64| {
+            let mut a = account(id);
+            let at = now() + Duration::from_secs(hours * 3_600);
+            a.login_expires_at_ms = at
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_millis() as u64);
             a
         };
-        let mut view = view_with(
-            pool(vec![
-                dead("ai30", AuthCause::LoginExpired),
-                dead("ai41", AuthCause::LoginExpired),
-                account("ok"),
-            ]),
-            HealthCounts {
-                requests: 10,
-                ..Default::default()
-            },
-        );
-        view.poll_health.insert(
-            "ai30".to_string(),
-            crate::tui::PollHealth {
-                last_ok: Some(now() - Duration::from_secs(3 * 86_400)),
-                consecutive_failures: 250,
-                next_at: now(),
-            },
+        let view = view_with(
+            pool(vec![ends_in("later", 40), ends_in("soon", 20)]),
+            HealthCounts::default(),
         );
         let verdict = health_verdict(&view, now());
-        let head = verdict.headline().expect("condition");
-        assert_eq!(head.text, "AUTH BROKEN: login expired ×2 · re-login");
-        assert_eq!(head.account.as_deref(), Some("ai30"));
-        assert!(
-            verdict
-                .conditions
-                .iter()
-                .all(|c| !c.text.contains("POLLER STALE")),
-            "a dead login's failing poll is a symptom: {:?}",
-            verdict.conditions
-        );
-
-        // A HEALTHY account's stale poll is still its own condition — and the
-        // auth cause keeps the headline over it.
-        view.poll_health.insert(
-            "ok".to_string(),
-            crate::tui::PollHealth {
-                last_ok: Some(now() - Duration::from_secs(3_600)),
-                consecutive_failures: 4,
-                next_at: now(),
-            },
-        );
-        let verdict = health_verdict(&view, now());
-        assert_eq!(
-            verdict.headline().expect("condition").text,
-            "AUTH BROKEN: login expired ×2 · re-login"
-        );
-        let stale: Vec<&Condition> = verdict
-            .conditions
-            .iter()
-            .filter(|c| c.text.starts_with("POLLER STALE"))
-            .collect();
-        assert_eq!(stale.len(), 1, "{:?}", verdict.conditions);
-        assert_eq!(stale[0].account.as_deref(), Some("ok"));
-
-        let mixed = [
-            &dead("a", AuthCause::LoginExpired),
-            &dead("b", AuthCause::ClientRejected),
-        ];
-        assert_eq!(
-            auth_broken_text(&mixed),
-            "AUTH BROKEN: login expired ×1 +1 other"
-        );
-        let mut unknown = account("u");
-        unknown.healthy = false;
-        assert_eq!(auth_broken_text(&[&unknown]), "AUTH BROKEN");
-        assert_eq!(auth_broken_text(&[&unknown, &unknown]), "AUTH BROKEN +1");
-    }
-
-    /// A healthy login ending within the window is a WARN naming the
-    /// soonest account; a benched one is left to the auth condition.
-    #[test]
-    fn login_expiring_is_a_warning_with_the_soonest_account() {
-        let ms = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
-        let mut soon = account("soon");
-        soon.login_expires_at_ms = Some(ms(now() + Duration::from_secs(36 * 3_600)));
-        let mut later = account("later");
-        later.login_expires_at_ms = Some(ms(now() + Duration::from_secs(4 * 86_400)));
-        let mut far = account("far");
-        far.login_expires_at_ms = Some(ms(now() + Duration::from_secs(20 * 86_400)));
-        let verdict = health_verdict(
-            &view_with(
-                pool(vec![later, far, soon]),
-                HealthCounts {
-                    requests: 10,
-                    ..Default::default()
-                },
-            ),
-            now(),
-        );
-        assert_eq!(verdict.level(), VerdictLevel::Warn);
-        let head = verdict.headline().expect("condition");
-        assert_eq!(head.text, "LOGIN EXPIRING ×2 in 1d12h");
-        assert_eq!(head.account.as_deref(), Some("soon"));
+        assert_eq!(verdict.len(), 1);
+        assert_eq!(verdict[0].text, "A login ends in 20h");
+        assert_eq!(verdict[0].account.as_deref(), Some("soon"));
     }
 
     #[test]
-    fn exhausted_account_is_a_warning_not_a_failure() {
-        let mut exhausted = account("exhausted");
-        exhausted.seven_day = Some(window(0.995));
-        let verdict = health_verdict(
-            &view_with(pool(vec![exhausted]), HealthCounts::default()),
-            now(),
-        );
-        assert_eq!(verdict.level(), VerdictLevel::Warn);
-        let head = verdict.headline().expect("condition");
-        assert!(head.text.contains("QUOTA CRITICAL"), "got {}", head.text);
-        assert_eq!(head.account.as_deref(), Some("exhausted"));
-    }
-
-    #[test]
-    fn old_daemon_with_no_conditions_never_says_healthy() {
-        // No account/poller condition AND no telemetry: the dangerous case —
-        // the verdict must be a named WARN, not a false [OK] healthy.
-        let verdict = health_verdict(&view_without_health(pool(vec![account("a")])), now());
-        assert_eq!(verdict.level(), VerdictLevel::Warn);
-        assert!(verdict
-            .headline()
-            .expect("condition")
-            .text
-            .contains("TELEMETRY UNAVAILABLE"));
-    }
-
-    // ---- activity folding ----
-
-    fn request_kind(status: u16, path: &str, at_secs: u64, kind: Option<&str>) -> Completed {
-        Completed {
-            at: UNIX_EPOCH + Duration::from_secs(at_secs),
-            body: CompletedBody::Request {
-                id: 1,
-                method: "POST".into(),
-                path: path.into(),
-                endpoint: crate::tui::Endpoint::Anthropic,
-                account: Some("a@x".into()),
-                status,
-                duration: Duration::from_secs(1),
-                tokens: None,
-                group: Some("claude".into()),
-                model: Some("opus".into()),
-                effort: None,
-                fast: Some(false),
-                ttfb_ms: None,
-                ttft_ms: None,
-                gen_ms: None,
-                aborted: false,
-                user_id: None,
-                kind: kind.map(str::to_string),
-                excerpt: None,
-                tenant: None,
-                client_name: None,
-                sub_usage: Vec::new(),
-                price_class: crate::pricing::PriceClass::STANDARD,
-            },
-        }
-    }
-
-    /// A foldable `count` probe — the only kind that groups (Z 2026-07-15).
-    fn request(status: u16, path: &str, at_secs: u64) -> Completed {
-        request_kind(status, path, at_secs, Some("count"))
-    }
-
-    fn note(at_secs: u64) -> Completed {
-        Completed {
-            at: UNIX_EPOCH + Duration::from_secs(at_secs),
-            body: CompletedBody::Note {
-                text: "switch a → b".into(),
-                error: false,
-            },
-        }
-    }
-
-    #[test]
-    fn consecutive_2xx_runs_fold_from_fold_min() {
-        let entries = vec![
-            request(200, "/v1/messages", 30),
-            request(200, "/v1/messages", 20),
-            request(200, "/v1/messages", 10),
-        ];
-        assert_eq!(
-            collapse_completed(&entries),
-            vec![ActivityRow::Run { start: 0, len: 3 }]
-        );
-    }
-
-    #[test]
-    fn only_count_kind_folds(/* Z 2026-07-15 "그루핑 count빼고 하지마" */) {
-        // Identical consecutive 2xx entries that are NOT count probes (user
-        // turns, security passes, untagged rows) render 1:1 — never folded.
-        for kind in [Some("user"), Some("security"), None] {
-            let entries = vec![
-                request_kind(200, "/v1/messages", 30, kind),
-                request_kind(200, "/v1/messages", 20, kind),
-                request_kind(200, "/v1/messages", 10, kind),
-            ];
-            assert_eq!(
-                collapse_completed(&entries),
-                vec![
-                    ActivityRow::Single(0),
-                    ActivityRow::Single(1),
-                    ActivityRow::Single(2),
-                ],
-                "kind {kind:?} must not fold"
-            );
-        }
-    }
-
-    #[test]
-    fn short_runs_stay_single() {
-        let entries = vec![
-            request(200, "/v1/messages", 20),
-            request(200, "/v1/messages", 10),
-        ];
-        assert_eq!(
-            collapse_completed(&entries),
-            vec![ActivityRow::Single(0), ActivityRow::Single(1)]
-        );
-    }
-
-    #[test]
-    fn non_2xx_and_notes_never_fold_and_break_runs() {
-        let entries = vec![
-            request(200, "/v1/messages", 60),
-            request(200, "/v1/messages", 50),
-            request(429, "/v1/messages", 40),
-            request(429, "/v1/messages", 35),
-            request(429, "/v1/messages", 33),
-            request(200, "/v1/messages", 30),
-            note(25),
-            request(200, "/v1/messages", 20),
-            request(200, "/v1/messages", 15),
-            request(200, "/v1/messages", 10),
-        ];
-        let rows = collapse_completed(&entries);
-        // 2×200 stay single; 3×429 stay single (errors NEVER fold); one 200
-        // then a note then a foldable 3-run.
-        assert_eq!(
-            rows,
-            vec![
-                ActivityRow::Single(0),
-                ActivityRow::Single(1),
-                ActivityRow::Single(2),
-                ActivityRow::Single(3),
-                ActivityRow::Single(4),
-                ActivityRow::Single(5),
-                ActivityRow::Single(6),
-                ActivityRow::Run { start: 7, len: 3 },
-            ]
-        );
-    }
-
-    #[test]
-    fn run_expansion_survives_oldest_member_eviction() {
-        // A full ring evicts its overall-oldest entry on every append. The
-        // expansion must match ANY member, so the run the operator expanded
-        // stays open when its (previous) oldest member is evicted — and the
-        // toggle key echoes the matched member so the next click collapses.
-        let run = vec![
-            request(200, "/v1/messages", 40),
-            request(200, "/v1/messages", 30),
-            request(200, "/v1/messages", 20),
-        ];
-        let clicked = run[1].activity_key().expect("key");
-        let (expanded, toggle) = run_toggle_key(&run, Some(&clicked));
-        assert!(expanded);
-        assert_eq!(toggle.as_ref(), Some(&clicked));
-        // Once the clicked member itself ages out, the run collapses
-        // gracefully and re-arms on the new oldest member.
-        let evicted = vec![run[0].clone(), run[1].clone()];
-        let old_oldest = request(200, "/v1/messages", 10)
-            .activity_key()
-            .expect("key");
-        let (expanded, toggle) = run_toggle_key(&evicted, Some(&old_oldest));
-        assert!(!expanded);
-        assert_eq!(toggle, evicted[1].activity_key());
-    }
-
-    #[test]
-    fn key_change_breaks_a_run() {
-        let entries = vec![
-            request(200, "/v1/messages", 40),
-            request(200, "/v1/messages", 30),
-            request(200, "/other", 20),
-            request(200, "/v1/messages", 10),
-        ];
-        let rows = collapse_completed(&entries);
-        assert!(rows.iter().all(|r| matches!(r, ActivityRow::Single(_))));
-    }
-
-    #[test]
-    fn count_runs_never_mix_endpoint_origins() {
-        let mut entries = vec![
-            request(200, "/same", 30),
-            request(200, "/same", 20),
-            request(200, "/same", 10),
-        ];
-        if let CompletedBody::Request { endpoint, .. } = &mut entries[1].body {
-            *endpoint = crate::tui::Endpoint::OpenAi;
-        }
-        assert_eq!(
-            collapse_completed(&entries),
-            vec![
-                ActivityRow::Single(0),
-                ActivityRow::Single(1),
-                ActivityRow::Single(2)
-            ]
-        );
-        // A Google-origin row never folds into its Anthropic neighbours either.
-        if let CompletedBody::Request { endpoint, .. } = &mut entries[1].body {
-            *endpoint = crate::tui::Endpoint::Google;
-        }
-        assert_eq!(
-            collapse_completed(&entries),
-            vec![
-                ActivityRow::Single(0),
-                ActivityRow::Single(1),
-                ActivityRow::Single(2)
-            ]
-        );
+    fn a_daemon_without_telemetry_is_never_called_healthy() {
+        let mut view = view_with(pool(vec![account("a")]), HealthCounts::default());
+        view.health = None;
+        assert!(found(&view)[0].1.contains("older than the dashboard"));
     }
 }
