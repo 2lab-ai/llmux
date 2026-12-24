@@ -601,39 +601,15 @@ pub fn pick_in_avoiding(
         eligible.retain(|a| !avoid.contains(&a.id));
     }
 
-    // Manual operator pin (issue #122) outranks every automatic policy: a
-    // manual switch is an informed decision, so while the pin is alive both
-    // scopes stay on the chosen account. Deliberately NOT the full gate —
-    // thresholds, staleness and the preemptive Fable-weekly exclusion do
-    // not break a pin ("send it until it actually errors"); only a REAL
-    // failure does: auth failure, operator pause, save mode, an ended loan,
-    // an account-wide cooldown (a recorded 429 also clears the pin
-    // outright), or — for the Fable lane — a Fable-scoped cooldown. A
-    // hard-blocked or lapsed pin falls through to normal selection.
-    if let Some(pin) = snapshot.manual_pin_in(lane) {
-        if pin.until > now {
-            if let Some(acct) = snapshot
-                .accounts
-                .iter()
-                .find(|a| a.id == pin.account && in_lane(a, lane))
-            {
-                let hard_blocked = !acct.healthy
-                    || acct.paused
-                    || save_held(acct, params, now)
-                    || lend_ended(acct, now)
-                    || acct.cooldown_until.is_some_and(|until| until > now)
-                    || (scope == RequestScope::Fable && acct.fable_cooldown_active(now));
-                if !hard_blocked {
-                    return if snapshot.current_in(lane, scope) == Some(&pin.account) {
-                        Decision::Stay
-                    } else {
-                        Decision::Switch {
-                            to: pin.account.clone(),
-                        }
-                    };
-                }
-            }
-        }
+    // Manual operator pin (issue #122) outranks every automatic policy
+    // ([`usable_pin`]). A hard-blocked or lapsed pin falls through to normal
+    // selection.
+    if let Some(pinned) = usable_pin(snapshot, params, lane, now, scope) {
+        return if snapshot.current_in(lane, scope) == Some(pinned) {
+            Decision::Stay
+        } else {
+            Decision::Switch { to: pinned.clone() }
+        };
     }
 
     // The Fable lane schedules like the main lane, but on the FABLE weekly
@@ -780,6 +756,64 @@ fn round_robin_next<'a>(
     (0..n)
         .map(|offset| &snapshot.accounts[(start + offset) % n])
         .find(|a| is_eligible(&a.id))
+}
+
+/// The account `lane`'s live manual pin (issue #122) holds it to, while that
+/// account can serve. A manual switch is an informed operator decision, so
+/// while the pin is alive both scopes stay on the chosen account.
+/// Deliberately NOT the full gate — thresholds, staleness and the preemptive
+/// Fable-weekly exclusion do not break a pin ("send it until it actually
+/// errors"); only a REAL failure does: auth failure, operator pause, save
+/// mode, an ended loan, an account-wide cooldown (a recorded 429 also clears
+/// the pin outright), or — for the Fable lane — a Fable-scoped cooldown.
+fn usable_pin<'a>(
+    snapshot: &'a PoolSnapshot,
+    params: &SelectParams,
+    lane: &Lane,
+    now: SystemTime,
+    scope: RequestScope,
+) -> Option<&'a AccountId> {
+    let pin = snapshot.manual_pin_in(lane).filter(|p| p.until > now)?;
+    let acct = snapshot
+        .accounts
+        .iter()
+        .find(|a| a.id == pin.account && in_lane(a, lane))?;
+    let hard_blocked = !acct.healthy
+        || acct.paused
+        || save_held(acct, params, now)
+        || lend_ended(acct, now)
+        || acct.cooldown_until.is_some_and(|until| until > now)
+        || (scope == RequestScope::Fable && acct.fable_cooldown_active(now));
+    (!hard_blocked).then_some(&pin.account)
+}
+
+/// The account that keeps, in `lane`, a request whose reasoning only its
+/// producing accounts can read ([`super::affinity`]): the first of `accounts`
+/// (best first) that is in the lane and can serve. `None` leaves the request
+/// to the lane's own selection.
+///
+/// "Can serve" is the full [`gate_scoped`] minus staleness: the request
+/// leaves on a dead login, a pause, save mode, an ended loan, a 429 park or
+/// the weekly ceiling. It does not leave because another account scores
+/// higher, nor because a usage poll is late. The lane's usable manual pin
+/// wins over it.
+pub fn kept_account<'a>(
+    snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    lane: &Lane,
+    accounts: &'a [AccountId],
+    now: SystemTime,
+    scope: RequestScope,
+) -> Option<&'a AccountId> {
+    let pinned = usable_pin(snapshot, params, lane, now, scope);
+    accounts.iter().find(|id| {
+        pinned.is_none_or(|pinned| pinned == *id)
+            && snapshot.accounts.iter().any(|a| {
+                &a.id == *id
+                    && in_lane(a, lane)
+                    && gate_scoped(a, params, now, true, false, scope).is_none()
+            })
+    })
 }
 
 /// THE next-in-line account for a scope: the one `pick` would switch to if the
@@ -1942,6 +1976,113 @@ mod tests {
 
     fn id(s: &str) -> AccountId {
         AccountId(s.to_string())
+    }
+
+    // ---- requests kept with their reasoning (issue #392) ----
+
+    fn kept(snapshot: &PoolSnapshot, lane: &Lane, accounts: &[&str]) -> Option<String> {
+        let accounts: Vec<_> = accounts.iter().map(|a| id(a)).collect();
+        let scope = RequestScope::NonFable;
+        kept_account(snapshot, &params(), lane, &accounts, now(), scope).map(|a| a.0.clone())
+    }
+
+    /// The case the scheduler used to lose: `b` scores far higher, ordinary
+    /// traffic moves there, and the kept request still goes to `a`.
+    #[test]
+    fn a_kept_request_stays_while_another_account_scores_higher() {
+        let mut a = account("a");
+        a.seven_day = Some(window(0.90, 600_000));
+        let mut b = account("b");
+        b.seven_day = Some(window(0.10, 3_600));
+        let snapshot = pool(vec![a, b], Some("a"));
+        assert_eq!(
+            pick(&snapshot, &params(), None, now()),
+            Decision::Switch { to: id("b") }
+        );
+        let lane = Lane::shared(None);
+        assert_eq!(kept(&snapshot, &lane, &["a"]).as_deref(), Some("a"));
+        assert_eq!(kept(&snapshot, &lane, &[]), None);
+        assert_eq!(kept(&snapshot, &lane, &["removed"]), None);
+    }
+
+    #[test]
+    fn a_kept_request_leaves_an_account_that_cannot_serve() {
+        type Break = fn(&mut AccountSnapshot);
+        let cases: [(&str, Break); 5] = [
+            ("dead login", |a| a.healthy = false),
+            ("pause", |a| a.paused = true),
+            ("429 park", |a| {
+                a.cooldown_until = Some(at(NOW_SECS + 30));
+                a.cooldown_source = Some(CooldownSource::RetryAfter);
+            }),
+            ("weekly ceiling", |a| {
+                a.seven_day = Some(window(0.995, 600_000))
+            }),
+            ("ended loan", |a| a.lend_until = Some(at(NOW_SECS - 1))),
+        ];
+        let lane = Lane::shared(None);
+        for (why, break_it) in cases {
+            let mut a = account("a");
+            break_it(&mut a);
+            let snapshot = pool(vec![a, account("b"), account("c")], Some("c"));
+            assert_eq!(kept(&snapshot, &lane, &["a"]), None, "{why}");
+            assert_eq!(
+                kept(&snapshot, &lane, &["a", "b"]).as_deref(),
+                Some("b"),
+                "{why}: the next account holding reasoning comes first"
+            );
+        }
+        // Save mode holds an account whose week resets after the cutoff.
+        let mut saved = account("a");
+        saved.seven_day = Some(window(0.10, 600_000));
+        let snapshot = pool(vec![saved], None);
+        let mut saving = params();
+        saving.save_until = Some(at(NOW_SECS + 3_600));
+        let scope = RequestScope::NonFable;
+        let accounts = [id("a")];
+        let held = kept_account(&snapshot, &saving, &lane, &accounts, now(), scope);
+        assert_eq!(held, None, "save mode");
+        // A late usage poll is no reason to lose the reasoning.
+        let mut stale = account("a");
+        stale.seven_day = Some(window_fetched(0.10, 600_000, NOW_SECS - 100_000));
+        let mut fresh = account("b");
+        fresh.seven_day = Some(window(0.10, 600_000));
+        let snapshot = pool(vec![stale, fresh], Some("b"));
+        assert_eq!(kept(&snapshot, &lane, &["a"]).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_manual_switch_moves_a_kept_request() {
+        let mut snapshot = pool(vec![account("a"), account("b")], Some("a"));
+        let lane = Lane::shared(None);
+        snapshot.manual_pin.insert(
+            lane.slot(),
+            crate::scheduler::ManualPin {
+                account: id("b"),
+                until: at(NOW_SECS + 60),
+            },
+        );
+        assert_eq!(kept(&snapshot, &lane, &["a"]), None);
+        assert_eq!(kept(&snapshot, &lane, &["a", "b"]).as_deref(), Some("b"));
+        // A pin whose account cannot serve holds nothing.
+        snapshot.accounts[1].paused = true;
+        assert_eq!(kept(&snapshot, &lane, &["a"]).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_request_is_kept_only_inside_its_lane() {
+        let key = PoolId::for_key("k-1");
+        let mut lent = account("lent");
+        lent.pool = key.clone();
+        let snapshot = pool(vec![lent, account("a")], Some("a"));
+        let claude = Some(BackendGroup::Claude);
+        let own = Lane::new(claude, key);
+        let both = ["a", "lent"];
+        assert_eq!(kept(&snapshot, &own, &both).as_deref(), Some("lent"));
+        let shared = Lane::shared(claude);
+        assert_eq!(kept(&snapshot, &shared, &both).as_deref(), Some("a"));
+        let codex = Lane::shared(Some(BackendGroup::Codex));
+        assert_eq!(kept(&snapshot, &codex, &both), None);
     }
 
     // ---- eligibility gates ----

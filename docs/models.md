@@ -900,7 +900,8 @@ Not changed, recorded:
   - API behaviour llmux does not model yet, from the what's-new pages:
     - Opus 5.6 thinking blocks work only in the account that produced them. Elsewhere the API
       drops them silently, so a conversation the scheduler moves to another account loses its
-      earlier reasoning.
+      earlier reasoning. Handled since [#392](https://github.com/2lab-ai/llmux/issues/392):
+      [conversations kept on their account](schedulers.md#conversations-kept-on-their-account).
     - Editing turns before a replayed thinking block returns 400 "bound to a different
       conversation".
     - New stop reason `schema_enforcement_failed`.
