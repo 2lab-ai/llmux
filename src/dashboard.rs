@@ -633,7 +633,8 @@ fn trace_event(event: &ActivityEvent) {
             );
         }
         ActivityEvent::Error { context, message } => {
-            tracing::warn!(context = context.as_deref().unwrap_or("-"), %message, "proxy error");
+            // Not a field named `message`: that is the line's own text.
+            tracing::warn!(context = context.as_deref().unwrap_or("-"), error = %message, "proxy error");
         }
     }
 }

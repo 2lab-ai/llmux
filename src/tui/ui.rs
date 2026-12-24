@@ -247,6 +247,7 @@ pub(crate) fn draw(
         Mode::Setting => screens::settings::draw_edit(frame, &look, main),
         Mode::Palette => screens::palette::draw(frame, &look, main),
         Mode::Help => draw_help(frame, &look, main),
+        Mode::Wrong => screens::home::draw_wrong(frame, &look, main),
         Mode::AddKey => {
             draw_field_card(
                 frame,
@@ -314,7 +315,11 @@ fn draw_top(frame: &mut Frame, look: &Look, main: &mut MainChrome) -> Rect {
             ),
             Style::new().fg(THEME.fail).add_modifier(Modifier::BOLD),
         )),
-        _ => spans.extend(screens::home::status(look).spans),
+        _ => {
+            let room = usize::from(status.width).saturating_sub(8);
+            spans.extend(screens::home::status(look, room));
+            main.hits.push(status, ClickTarget::Wrong);
+        }
     }
     kit::put(frame.buffer_mut(), status, Line::from(spans));
     y += 1;
@@ -468,6 +473,8 @@ fn draw_help(frame: &mut Frame, look: &Look, main: &mut MainChrome) {
     right.extend(help::EVERYWHERE);
     right.extend([("", ""), ("", "From Home")]);
     right.extend(help::LETTERS);
+    right.extend([("", ""), ("", "Marks")]);
+    right.extend(help::MARKS);
     let area = frame.area();
     let width = area.width.min(92);
     let two = width >= 76;
@@ -545,7 +552,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, look: &Look) {
         }
         Mode::Filter => bar(&[("Enter", "keep it"), ("Esc", "drop it"), ("↑↓", "move")]),
         Mode::Palette => bar(&[("type", "narrow"), ("Enter", "do it"), ("Esc", "close")]),
-        Mode::Help => bar(&[("any key", "close")]),
+        Mode::Help | Mode::Wrong => bar(&[("any key", "close")]),
         Mode::Setting | Mode::AddKey | Mode::EditLimits { .. } => bar(FIELD),
         Mode::PoolPicker { .. } => bar(&POOL_PICKER_KEYS),
         Mode::ContextMenu { .. } => bar(&[("Enter", "do it"), ("↑↓", "move"), ("Esc", "close")]),
@@ -566,6 +573,8 @@ pub(crate) enum ClickTarget {
     Surface(Surface),
     /// Opens a screen.
     Go(Screen),
+    /// The top row: lists all that is wrong.
+    Wrong,
     /// An account, by its place in display order.
     AccountRow(usize),
     /// A request on Home, by its number in the feed.
@@ -5578,6 +5587,7 @@ mod tests {
             Mode::Filter,
             Mode::Palette,
             Mode::Help,
+            Mode::Wrong,
             Mode::AddKey,
             Mode::EditLimits { idx: 0 },
             Mode::PoolPicker { idx: 0, item: 0 },
@@ -5624,6 +5634,37 @@ mod tests {
                 render(&view, &attached, 160, 40),
                 "{screen:?}"
             );
+        }
+    }
+
+    /// The top row shows the worst, then what else fits, and says how much
+    /// does not; `!` lists it all.
+    #[test]
+    fn the_top_row_shows_the_worst_and_counts_what_does_not_fit() {
+        let (view, _) = rich_account_view();
+        let chrome = chrome(Screen::Home);
+        let wide = render(&view, &chrome, 220, 40);
+        let top = wide.lines().next().expect("a row").to_string();
+        let narrow = render(&view, &chrome, 80, 24);
+        let short = narrow.lines().next().expect("a row").to_string();
+        let worst = |row: &str| row.chars().take(30).collect::<String>();
+        assert_eq!(worst(&top), worst(&short), "the same thing leads");
+        assert!(!top.contains("All good"), "{top}");
+
+        let mut listed = super::tests_support::chrome(Screen::Home);
+        listed.mode = Mode::Wrong;
+        let card = render(&view, &listed, 80, 24);
+        assert!(card.contains("Wrong now"), "{card}");
+        if let Some((_, rest)) = short.split_once("    and ") {
+            let more: usize = rest
+                .split(' ')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .expect("a number");
+            let at = |row: &str| row.contains("Wrong now");
+            let rows: Vec<&str> = card.lines().skip_while(|r| !at(r)).skip(1).collect();
+            let listed = rows.iter().take_while(|r| !r.contains('└')).count();
+            assert_eq!(listed, more + 1, "{card}");
         }
     }
 

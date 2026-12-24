@@ -166,7 +166,7 @@ pub(crate) fn draw_filter(
         spans.extend(ui::field_line(&look.chrome.field, examples, width).spans);
         main.field_width = Some(width);
     } else if query.is_empty() {
-        spans.push(muted(examples.to_string()));
+        spans.push(muted(format!("filter, for example  {examples}")));
     } else {
         spans.push(kit::bold(query.to_string()));
         spans.push(muted("  Esc clears it"));

@@ -16,6 +16,7 @@ use super::{provider_name, requests, Look, Screen};
 use crate::tui::activity::UsageGran;
 use crate::tui::ui::{self, ClickTarget, MainChrome, REST, THEME};
 use crate::tui::{format, triage};
+use twolab_tui::text as cells;
 
 /// From this width today stands beside the quota.
 const BESIDE: u16 = 150;
@@ -162,7 +163,7 @@ fn draw_quota(
     let mut cols = vec![Col::left("", 0, 0); 8];
     cols[MARK] = Col::left("", 1, 0);
     cols[NAME] = Col::left("", names, 0);
-    cols[BAR] = Col::left("week", 26, 2);
+    cols[BAR] = Col::left("", 26, 2);
     cols[LEFT] = Col::right(if used { "used" } else { "left" }, 4, 0);
     cols[RESETS] = Col::right("resets", 11, 1);
     cols[DRY] = Col::right("runs out", 9, 0);
@@ -239,7 +240,7 @@ fn serving(look: &Look, p: &Provider) -> Vec<Span<'static>> {
     let mut parts = Vec::new();
     match p.group.as_str() {
         "codex" if look.view.codex.available => {
-            parts.push(format!("model {}", look.view.codex.model));
+            parts.push(format!("default model {}", look.view.codex.model));
             if let Some(effort) = &look.view.codex.effort {
                 parts.push(format!("effort always {effort}"));
             }
@@ -511,9 +512,8 @@ fn with_provider(look: &Look, id: &str) -> String {
     }
 }
 
-/// The one line at the top: the worst thing that is true, or that all is
-/// well.
-pub(crate) fn status(look: &Look) -> Line<'static> {
+/// Everything that is wrong now, worst first.
+pub(crate) fn wrong(look: &Look) -> Vec<Span<'static>> {
     let mut found: Vec<(u8, Span<'static>)> = triage::health_verdict(look.view, look.ctx.now)
         .iter()
         .map(|c| {
@@ -555,17 +555,59 @@ pub(crate) fn status(look: &Look) -> Line<'static> {
         }
     }
     found.sort_by_key(|(rank, _)| *rank);
-    let more = found.len().saturating_sub(1);
-    let mut spans = Vec::new();
-    match found.into_iter().next() {
-        None => spans.push(colored("All good", THEME.ok)),
-        Some((_, mut span)) => {
-            span.style = span.style.add_modifier(Modifier::BOLD);
-            spans.push(span);
+    found.into_iter().map(|(_, span)| span).collect()
+}
+
+/// The top row: what is wrong, as much of it as fits in `room` cells and
+/// how much more there is, or that all is well.
+pub(crate) fn status(look: &Look, room: usize) -> Vec<Span<'static>> {
+    let mut wrong = wrong(look);
+    let Some(worst) = wrong.first_mut() else {
+        return vec![colored("All good", THEME.ok)];
+    };
+    worst.style = worst.style.add_modifier(Modifier::BOLD);
+    // The last word, with the key that lists them all.
+    let more = |n: usize| format!("    and {n} more, ! lists them");
+    let total = wrong.len();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0;
+    for (i, span) in wrong.into_iter().enumerate() {
+        let after = match total - i - 1 {
+            0 => 0,
+            n => cells::width(&more(n)),
+        };
+        let gap = if i == 0 { 0 } else { 4 };
+        if i > 0 && used + gap + cells::width(&span.content) + after > room {
+            spans.push(muted(more(total - i)));
+            break;
         }
+        used += gap + cells::width(&span.content);
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(span);
     }
-    if more > 0 {
-        spans.push(muted(format!("  and {more} more")));
+    spans
+}
+
+/// `!`: all of it, one under the other.
+pub(crate) fn draw_wrong(frame: &mut Frame, look: &Look, main: &mut MainChrome) {
+    let wrong = wrong(look);
+    let rows = wrong.len().max(1) as u16;
+    let Some(inner) = ui::footer_card(frame, &mut main.hits, rows, "Wrong now", THEME.accent)
+    else {
+        return;
+    };
+    if wrong.is_empty() {
+        kit::put(
+            frame.buffer_mut(),
+            kit::row(inner, 0),
+            Line::from(vec![Span::raw(" "), colored("Nothing. All good", THEME.ok)]),
+        );
     }
-    Line::from(spans)
+    for (y, span) in wrong.into_iter().enumerate().take(inner.height.into()) {
+        kit::put(
+            frame.buffer_mut(),
+            kit::row(inner, y as u16),
+            Line::from(vec![Span::raw(" "), span]),
+        );
+    }
 }

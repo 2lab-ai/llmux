@@ -11,6 +11,7 @@ pub(crate) fn keys(screen: Screen, screens: &Screens) -> Keys {
     match screen {
         Screen::Home => vec![
             ("Enter", "requests"),
+            ("e", "failed requests"),
             ("a", "accounts"),
             ("u", "left or used"),
             ("t", "resets: how long or when"),
@@ -82,6 +83,7 @@ pub(crate) const EVERYWHERE: &[(&str, &str)] = &[
     ("1-7 Tab", "screens"),
     ("Esc", "back, then Home"),
     (":", "do anything by name"),
+    ("!", "what is wrong now"),
     ("?", "keys"),
     ("v", "select text with the mouse"),
     ("q", "quit"),
@@ -97,6 +99,13 @@ pub(crate) const LETTERS: &[(&str, &str)] = &[
     ("p", "speed"),
     ("l", "logs"),
     ("c", "settings"),
+];
+
+/// What the signs beside and inside the rows mean.
+pub(crate) const MARKS: &[(&str, &str)] = &[
+    ("▸", "serves the next request"),
+    ("│ in a bar", "where an even pace would be"),
+    ("orange bar", "empty before its reset"),
 ];
 
 pub(crate) const LISTS: &[(&str, &str)] = &[

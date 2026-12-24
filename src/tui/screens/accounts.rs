@@ -381,7 +381,7 @@ fn draw_list(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainChrome) 
     cols[PLAN] = Col::left("plan", on(plans, 11), 5);
     cols[POOL] = Col::left("only for", on(pools, 14), 6);
     cols[STATE] = Col::left("now", 0, 0);
-    cols[BAR] = Col::left("week", 20, 3);
+    cols[BAR] = Col::left("quota", 20, 3);
     cols[LEFT] = Col::right(if used { "used" } else { "left" }, 4, 0);
     cols[RESETS] = Col::right("resets", 11, 1);
     cols[DRY] = Col::right("runs out", 9, 2);

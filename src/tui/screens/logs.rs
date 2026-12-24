@@ -109,7 +109,9 @@ pub(crate) enum Ask {
 fn kind_of(line: &LogLine) -> LogKind {
     let mut words = String::new();
     for word in line.message.split_whitespace().take(6) {
-        if word.contains('=') || word.contains(|c: char| c.is_ascii_digit()) {
+        // `upstream 5xx; closing …`: one word names nothing yet.
+        let value = word.contains(|c: char| c.is_ascii_digit()) && words.contains(' ');
+        if word.contains('=') || value {
             break;
         }
         if !words.is_empty() {
@@ -331,6 +333,33 @@ impl Logs {
         self.get(self.rows.get(self.cursor.at)?.number)
     }
 
+    /// The request the selected line is about: its own `id`, or for a warning
+    /// without one, that of the same account's line written beside it.
+    fn request(&self) -> Option<u64> {
+        let number = self.rows.get(self.cursor.at)?.number;
+        let line = self.get(number)?;
+        let id = |line: &LogLine| line.field("id")?.parse().ok();
+        if let Some(own) = id(line) {
+            return Some(own);
+        }
+        if line.level > Level::WARN {
+            return None;
+        }
+        let near = |n: Option<u64>| {
+            let other = self.get(n?)?;
+            let apart = line
+                .at
+                .duration_since(other.at)
+                .or_else(|_| other.at.duration_since(line.at))
+                .ok()?;
+            let account = other.field("account")?;
+            let same = apart.as_secs() == 0
+                && line.fields.iter().any(|(_, value)| value.contains(account));
+            same.then(|| id(other)).flatten()
+        };
+        (1..=4).find_map(|n| near(number.checked_sub(n)).or_else(|| near(Some(number + n))))
+    }
+
     pub(crate) fn key(&mut self, code: KeyCode) -> Option<Ask> {
         if self.cursor.key(code, self.rows.len()) {
             self.moved();
@@ -361,9 +390,7 @@ impl Logs {
             }
             KeyCode::Char('y') => return Some(Ask::Copy(self.selected()?.text())),
             KeyCode::Enter => {
-                let line = self.selected()?;
-                let id = line.field("id")?.parse().ok()?;
-                return Some(Ask::Request(id, line.at));
+                return Some(Ask::Request(self.request()?, self.selected()?.at));
             }
             KeyCode::Esc if !self.query.is_empty() => self.set_query(""),
             KeyCode::Esc => return Some(Ask::Home),
@@ -554,14 +581,31 @@ fn draw_kinds(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainChrome)
     let row = kit::row(area, 0);
     let mut spans = vec![Span::raw(" ")];
     let mut x = row.x + 1;
-    for (i, (kind, lines, folded)) in look.screens.logs.busiest().into_iter().enumerate() {
+    let mut kinds: Vec<_> = look
+        .screens
+        .logs
+        .busiest()
+        .into_iter()
+        .enumerate()
+        .collect();
+    kinds.sort_by_key(|(_, (_, _, folded))| !*folded);
+    let mut group = None;
+    for (i, (kind, lines, folded)) in kinds {
+        if group != Some(folded) {
+            let name = if folded { "hidden  " } else { "shown  " };
+            if x + name.len() as u16 > row.right() {
+                break;
+            }
+            group = Some(folded);
+            spans.push(muted(name));
+            x += name.len() as u16;
+        }
         let name = if kind.1.is_empty() {
             source(&kind.0).to_string()
         } else {
             kind.1.trim_end_matches(':').to_string()
         };
-        let mark = if folded { "+" } else { "−" };
-        let text = look.text(&format!("{mark} {name} {}", kit::count(lines as u64)));
+        let text = look.text(&format!("{name} {}", kit::count(lines as u64)));
         let width = twolab_tui::text::width(&text) as u16;
         if x + width > row.right() {
             break;
@@ -600,7 +644,7 @@ fn draw_line(
             format::clock_hms(first, look.ctx.tz_offset)
         )));
     }
-    if line.field("id").is_some() {
+    if look.screens.logs.request().is_some() {
         head.push(muted("  Enter opens the request"));
     }
     let mut values = Vec::new();
@@ -677,6 +721,18 @@ mod tests {
             ],
         ));
         logs
+    }
+
+    /// A kind is the words before the first value, at least two of them.
+    #[test]
+    fn a_kind_is_named_by_more_than_one_word() {
+        let kind = |message| kind_of(&line(1, Level::WARN, message, None)).1;
+        assert_eq!(
+            kind("upstream 5xx; closing client connection"),
+            "upstream 5xx; closing client connection"
+        );
+        assert_eq!(kind("routing: model=opus -> account=a"), "routing:");
+        assert_eq!(kind("swept in 12 ms"), "swept in");
     }
 
     #[test]
@@ -770,6 +826,28 @@ mod tests {
             logs.key(KeyCode::Enter),
             Some(Ask::Request(1, UNIX_EPOCH + Duration::from_secs(3)))
         );
+    }
+
+    /// The error's own words come on a line without the request's number:
+    /// the line beside it has it, when it is about the same account.
+    #[test]
+    fn an_error_without_a_number_opens_the_request_beside_it() {
+        let mut logs = Logs::default();
+        let mut failed = line(5, Level::WARN, "upstream failed; closing", Some(7));
+        failed.fields.push(("account".into(), "claude:a".into()));
+        let mut words = line(5, Level::WARN, "proxy error", None);
+        words
+            .fields
+            .push(("error".into(), "529 from claude:a: Overloaded".into()));
+        let mut other = line(5, Level::WARN, "proxy error", None);
+        other
+            .fields
+            .push(("error".into(), "529 from claude:b: Overloaded".into()));
+        logs.page(page(1, 0, &[failed, words, other]));
+        logs.cursor.at = 1;
+        assert_eq!(logs.request(), Some(7));
+        logs.cursor.at = 2;
+        assert_eq!(logs.request(), None, "another account's");
     }
 
     #[test]

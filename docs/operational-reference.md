@@ -47,17 +47,17 @@ This is the detailed, operational half of the docs: every command, the daemon/da
 
 Three keys work everywhere. `:` finds a screen, an account, a setting or a command by name and runs it. `?` lists the keys of the open screen. `q` quits. The bottom row shows the keys of the open screen, as many as fit; `… +N more` counts the rest.
 
-The top row says what is wrong now, worst first, and how many more things are (`35 requests failed at the provider in 5 minutes  and 1 more`). With nothing wrong it says `All good`. An account you paused is never on that list. If the daemon stops answering, the row says how old the screen is and the dashboard keeps trying.
+The top row says what is wrong now, worst first: as much as fits, and how much more there is. `!` lists it all. With nothing wrong it says `All good`. An account you paused is never on that list. If the daemon stops answering, the row says how old the screen is and the dashboard keeps trying.
 
 ### Home
 
 One line per provider: how much of its accounts' weekly quota is left together, and whether it lasts until the next reset if the week goes on as it began (`runs out in 1d 5h, 1d 4h before the next reset`). Under it one row per account that can serve, and one row that names the paused and signed-out ones. Under the quota or beside it, today's cost with the last 24 hours and the most expensive models. Below, the running requests first and then the newest ones.
 
-`Enter` opens Requests, `a` Accounts. `u` switches the bars between left and used, `t` between how long until a reset and when it is; both keep for this session.
+`Enter` opens Requests, `e` the failed ones, `a` Accounts. `u` switches the bars between left and used, `t` between how long until a reset and when it is; both keep for this session.
 
 ### Reading account quota columns
 
-- **week**: the bar is what is left (or used, after `u`). The line in it is the even pace: where the bar would end if the week were used evenly. A bar that ends before the line is being used faster than that.
+- **The bar** is what is left of the week's quota (or used, after `u`). The line in it is the even pace: where the bar would end if the week were used evenly. A bar that ends before the line is being used faster than that.
 - **left**: the percentage, or `not read yet`, `cannot be read` (the login ended), `pays by use` (an API key has no weekly quota).
 - **resets**: when the week starts again.
 - **runs out**: when the account is empty if the week goes on as it began, `no` when it lasts until its reset. Orange when it does not last.
@@ -87,7 +87,7 @@ A row shows the account's plan, its state, its quota, its reset credits and the 
 
 ### Requests
 
-One row per request, running ones on top. The number at the left edge is the status of a failed one. The selected request is explained beside the list, with why it failed, its timing and what each kind of token cost; `Enter` opens the recorded request and answer ([viewer](#raw-requestresponse-viewer)).
+One row per request, running ones on top. The number at the left edge is the status of a failed one. The selected request is explained beside the list, with why it failed, its timing and what each kind of token cost; `Enter` opens the recorded request and answer ([viewer](#raw-requestresponse-viewer)); nothing is recorded for a request that failed before the provider answered.
 
 `/` filters. Words match the model, the account, the client, the conversation and the text of the request. Fields narrow it:
 
@@ -125,11 +125,11 @@ The numbers come back from the request log after a restart and are kept for 90 d
 
 ### Logs
 
-The daemon's log, following new lines. The row under the filter names the kinds of lines that come most often. The two that llmux writes for every request, `routing` and `request finished`, start folded (`+`); a click or `x` folds or shows a kind. A line that repeats within a minute is one row with a count (`×6`).
+The daemon's log, following new lines. The row under the filter names the kinds of lines that come most often. The two that llmux writes for every request, `routing` and `request finished`, start hidden; a click on a name hides or shows its lines, `x` hides those like the selected one. A line that repeats within a minute is one row with a count (`×6`).
 
 - `/` filters: words, `level:warn` (and worse), `from:auth` (which part of llmux), `account:`, `id:` (a request number), `model:`, `status:`, `-word`.
 - `w` keeps warnings and errors, `n` and `N` jump to the next and the previous one, `a` shows every line again.
-- `Enter` on a line about a request opens that request.
+- `Enter` on a line about a request opens that request, also on an error line that does not carry the request's number itself.
 - Moving up holds the list still while new lines arrive; `End` follows again.
 - `y` copies the line.
 

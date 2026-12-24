@@ -31,6 +31,7 @@ pub(crate) enum Do {
     CopyMode,
     Reload,
     Help,
+    Wrong,
     Quit,
 }
 
@@ -53,6 +54,7 @@ fn all(attached: bool) -> Vec<(String, &'static str, Do)> {
         ("Quota bars: left or used".into(), "u", Do::Used),
         ("Resets: how long or when".into(), "t", Do::Reset),
         ("Select text with the mouse".into(), "v", Do::CopyMode),
+        ("What is wrong now".into(), "!", Do::Wrong),
         ("Keys".into(), "?", Do::Help),
         ("Quit".into(), "q", Do::Quit),
     ]);

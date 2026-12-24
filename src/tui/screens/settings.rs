@@ -589,6 +589,8 @@ fn value_spans(this: &Settings, setting: &Setting, now: u64) -> Vec<Span<'static
             .iter()
             .find(|(word, _)| *word == value)
             .map_or("", |(_, note)| *note),
+        // The ceilings: shares of the week used, whatever the bars show.
+        Kind::Percent => "used",
         _ => "",
     };
     if this.waits(setting) {
@@ -598,6 +600,9 @@ fn value_spans(this: &Settings, setting: &Setting, now: u64) -> Vec<Span<'static
     } else if this.changed(setting) {
         spans.push(Span::raw(value));
         spans.push(colored(" •", THEME.accent));
+        if note.is_empty() {
+            spans.push(muted(" changed"));
+        }
     } else {
         spans.push(Span::raw(value));
     }
@@ -672,7 +677,7 @@ fn draw_daemon(frame: &mut Frame, area: Rect, look: &Look) {
         ("requests", {
             let t = view.global_totals;
             format!(
-                "{}, {} failed; {} in, {} out",
+                "{}, {} failed; {} in without cache, {} out",
                 kit::count(t.requests),
                 kit::count(t.errors),
                 format::human_count(t.tokens_in),

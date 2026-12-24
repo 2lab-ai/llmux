@@ -301,6 +301,8 @@ pub(crate) enum Mode {
     Palette,
     /// `?` — the keys.
     Help,
+    /// All that is wrong now (`!`).
+    Wrong,
     /// Changing a setting ([`screens::settings::Settings::edit`]).
     Setting,
     /// Typing an API key to add. Masked: never drawn, never logged.
@@ -1342,7 +1344,7 @@ impl App {
             Mode::Normal => {}
             Mode::Filter => return self.on_key_filter(key, view),
             Mode::Palette => return self.on_key_palette(key, view),
-            Mode::Help => {
+            Mode::Help | Mode::Wrong => {
                 self.mode = Mode::Normal;
                 return;
             }
@@ -1369,6 +1371,7 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('!') => self.mode = Mode::Wrong,
             KeyCode::Char(':') => {
                 self.field = ComposerState::new().single_line();
                 self.screens.palette.at = 0;
@@ -1436,6 +1439,7 @@ impl App {
                 self.edit_filter();
             }
             KeyCode::Char('s') => self.open_conversations(view),
+            KeyCode::Char('e') => self.run(screens::palette::Do::Failed, view),
             KeyCode::Char('a') => self.open(Screen::Accounts, view),
             KeyCode::Char('g' | 'U') => {
                 if self.screens.usage.by == By::Key {
@@ -1730,6 +1734,7 @@ impl App {
             Do::CopyMode => self.set_copy_mode(true, Instant::now()),
             Do::Reload => self.reload(),
             Do::Help => self.mode = Mode::Help,
+            Do::Wrong => self.mode = Mode::Wrong,
             Do::Quit => self.should_quit = true,
         }
     }
@@ -1992,7 +1997,7 @@ impl App {
                 }
                 return true;
             }
-            Mode::Help => {
+            Mode::Help | Mode::Wrong => {
                 if left || right {
                     self.mode = Mode::Normal;
                 }
@@ -2058,6 +2063,7 @@ impl App {
                 self.open(Screen::Requests, view);
             }
             Some(ClickTarget::FilterLine) if self.mode == Mode::Normal => self.edit_filter(),
+            Some(ClickTarget::Wrong) if self.mode == Mode::Normal => self.mode = Mode::Wrong,
             Some(ClickTarget::ListRow(at)) => self.click_row(at, view),
             Some(ClickTarget::UsageBy(by)) => {
                 self.screens.usage.set_by(by);
@@ -2668,8 +2674,8 @@ impl App {
         };
         tokio::spawn(async move {
             let not_found = || {
-                "no raw-io record for this request (capture disabled, pruned, or the daemon \
-                 restarted since)"
+                "Nothing was recorded for this request: it failed before the provider answered, \
+                 or recording was off."
                     .to_string()
             };
             let record = match source {
