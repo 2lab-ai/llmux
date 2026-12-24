@@ -57,7 +57,6 @@ const MAX_STRIKES: u8 = 2;
 type Hash = [u8; 32];
 
 /// What llmux knows about the conversation that ends with one answer.
-#[derive(Debug, Clone)]
 struct Entry {
     account: AccountId,
     /// The answer to continue from; `None` when this conversation is sent
@@ -235,7 +234,7 @@ impl Turn {
 }
 
 impl Threads {
-    /// An answered request: what the client sent and what went upstream.
+    /// A request the API took: what the client sent and what went upstream.
     pub fn count_answered(&self, plan: &Plan, client_bytes: usize, sent_bytes: usize) {
         let kind = match plan {
             Plan::Continue { .. } => &self.continued,
@@ -248,9 +247,11 @@ impl Threads {
             .fetch_add(sent_bytes as u64, Ordering::Relaxed);
     }
 
-    /// The API refused a request llmux had changed.
-    pub fn count_refused(&self) {
+    /// The API refused a request llmux had changed. Its bytes went up too.
+    pub fn count_refused(&self, sent_bytes: usize) {
         self.refused.fetch_add(1, Ordering::Relaxed);
+        self.sent_bytes
+            .fetch_add(sent_bytes as u64, Ordering::Relaxed);
     }
 
     /// The counters since the daemon started, for `/llmux/status`. Without them

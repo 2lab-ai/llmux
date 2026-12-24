@@ -4382,6 +4382,10 @@ async fn send_upstream(
     builder.send().await
 }
 
+/// How long a refusal of a thread may take to arrive. They are a few hundred
+/// bytes, and the client's own request waits for this.
+const REFUSAL_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A Claude request that goes out on a message thread ([`threads`]).
 struct Threaded {
     known: Arc<threads::Threads>,
@@ -4465,14 +4469,15 @@ impl Threaded {
             if self.plan == threads::Plan::Whole || !matches!(status.as_u16(), 400 | 404) {
                 return Ok((response, req));
             }
-            // An error that breaks off is still a refusal.
-            let body = response.bytes().await.unwrap_or_default();
+            // An error that breaks off or never ends is still a refusal.
+            let body = tokio::time::timeout(REFUSAL_READ_TIMEOUT, response.bytes()).await;
+            let body = body.ok().and_then(Result::ok).unwrap_or_default();
             let next = threads::after_refusal(&self.plan, &body);
             ctx.log(format!(
                 "=== THREAD REFUSED {status} ===\n{}",
                 condense_error_body(&body)
             ));
-            self.known.count_refused();
+            self.known.count_refused(req.body.len());
             tracing::debug!(%account, sent = ?self.plan, ?next, "message thread refused");
             self.plan = next;
             req = self.request();

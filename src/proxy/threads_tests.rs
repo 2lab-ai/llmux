@@ -550,10 +550,10 @@ fn the_counters_say_what_threads_save() {
     let threads = Threads::default();
     threads.count_answered(&Plan::Create { strikes: 0 }, 1000, 1027);
     threads.count_answered(&continues(), 1100, 40);
-    threads.count_refused();
+    threads.count_refused(33);
     assert_eq!(
         threads.counts(),
         json!({ "continued": 1, "sent_whole": 1, "refused": 1,
-                "client_bytes": 2100, "sent_bytes": 1067 })
+                "client_bytes": 2100, "sent_bytes": 1100 })
     );
 }

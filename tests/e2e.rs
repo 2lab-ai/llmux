@@ -10365,6 +10365,55 @@ async fn a_refused_request_is_tried_as_the_client_sent_it() {
     }
 }
 
+/// The first turn already asks for a thread. When that is refused, the client's
+/// bytes go out as they came, whatever their spacing and order of keys.
+#[tokio::test]
+async fn a_refused_first_turn_goes_out_byte_for_byte() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::ClientError {
+        status: 404,
+        body: r#"{"type":"error","error":{"type":"not_found_error","message":"other"}}"#.into(),
+    });
+    mock.push(claude_answer("msg_1", "one"));
+    let proxy = threaded_proxy(&mock).await;
+    let client = reqwest::Client::new();
+    let rest = format!(
+        r#"  "stream":true, "model" : "claude-opus-5-6",
+        "max_tokens":100,"tools":[ {{"name":"Read","input_schema":{{"type":"object","properties":{{"b":{{}},"a":{{}}}}}}}} ],
+        "system":"{}", "messages":[{{"role":"user","content":"first"}}] }}"#,
+        "x".repeat(40_000)
+    );
+    let raw = format!("{{{rest}");
+    let response = post_messages(&client, &proxy, &raw).await;
+    assert_eq!(response.status(), 200);
+    assert!(response.text().await.expect("stream").contains("one"));
+
+    let sent: Vec<_> = mock.seen();
+    let sent: Vec<_> = sent.iter().filter(|r| r.path == "/v1/messages").collect();
+    assert_eq!(sent.len(), 2);
+    let on_a_thread = format!(r#"{{"thread":{{"type":"create"}},{rest}"#);
+    assert_eq!(sent[0].body, on_a_thread.as_bytes());
+    assert_eq!(sent[1].body, raw.as_bytes());
+    assert_eq!(sent[1].anthropic_beta, None);
+
+    let status: serde_json::Value = client
+        .get(proxy.url("/llmux/status"))
+        .header("x-api-key", E2E_ADMIN_KEY)
+        .send()
+        .await
+        .expect("status")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        status["claude_threads"],
+        serde_json::json!({
+            "continued": 0, "sent_whole": 1, "refused": 1,
+            "client_bytes": raw.len(), "sent_bytes": raw.len() + on_a_thread.len(),
+        })
+    );
+}
+
 /// Any other error is not about the thread and goes to the client as it is.
 #[tokio::test]
 async fn an_error_that_is_not_a_refusal_is_not_sent_again() {
