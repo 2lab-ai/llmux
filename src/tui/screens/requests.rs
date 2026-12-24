@@ -838,7 +838,7 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainCh
         return draw_sessions(frame, body, look, main);
     }
     let (list, detail) = if body.width >= BESIDE {
-        let detail = (body.width * 2 / 5).min(70);
+        let detail = (body.width / 3).clamp(56, 70);
         kit::columns(body, body.width - detail - 2, 2)
     } else if body.height >= UNDER {
         let rows = body.height - 15;

@@ -495,11 +495,17 @@ fn draw_hours(frame: &mut Frame, area: Rect, look: &Look) {
         Line::from(muted(format!("{} hours ago", hours.len() - 1))),
     );
     kit::put_right(frame.buffer_mut(), labels, Line::from(muted("now")));
-    kit::put_right(
-        frame.buffer_mut(),
-        area,
-        Line::from(muted(format!("most {}/h", kit::money(max)))),
-    );
+    // Under the columns, not beside them: a narrow screen has no room there.
+    let most = format!("most {} an hour", kit::money(max));
+    let width = cells::width(&most) as u16;
+    if labels.width >= width + 24 {
+        let middle = Rect {
+            x: labels.x + (labels.width - width) / 2,
+            width,
+            ..labels
+        };
+        kit::put(frame.buffer_mut(), middle, Line::from(muted(most)));
+    }
 }
 
 /// `Grok ai@iq.io`: one person can have the same name at several providers.

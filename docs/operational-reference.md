@@ -45,6 +45,10 @@ This is the detailed, operational half of the docs: every command, the daemon/da
 | `6` Logs | The daemon's log, live, with a filter and repeated lines folded |
 | `7` Settings | Every setting in one list, with what it does, its default and when a change applies |
 
+![Home: quota per account with the pace it is used at, today's cost, running and latest requests](../screenshots/llmux-dashboard-home.png)
+
+The pictures here are drawn with invented accounts and amounts.
+
 Three keys work everywhere. `:` finds a screen, an action or a setting by name: `:` `codex effort` `Enter` opens the list of efforts. `?` lists the keys of the open screen. `q` quits. The bottom row shows the keys of the open screen, as many as fit; `… +N more` counts the rest.
 
 The top row says what is wrong now, worst first: as much as fits, and how much more there is. `!` lists it all. With nothing wrong it says `All good`. An account you paused is never on that list. If the daemon stops answering, the row says how old the screen is and the dashboard keeps trying.
@@ -89,6 +93,8 @@ A row shows the account's plan, its state, its quota, its reset credits and the 
 
 One row per request, running ones on top. The number at the left edge is the status of a failed one. The selected request is explained beside the list, with why it failed, its timing and what each kind of token cost; `Enter` opens the recorded request and answer ([viewer](#raw-requestresponse-viewer)); nothing is recorded for a request that failed before the provider answered.
 
+![Requests: the list, and the selected request with its timing and what its tokens cost](../screenshots/llmux-dashboard-requests.png)
+
 `/` filters. Words match the model, the account, the client, the conversation and the text of the request. Fields narrow it:
 
 | Field | Examples |
@@ -127,6 +133,8 @@ The numbers come back from the request log after a restart and are kept for 90 d
 
 The daemon's log, following new lines. The row under the filter names the kinds of lines that come most often. The two that llmux writes for every request, `routing` and `request finished`, start hidden; a click on a name hides or shows its lines, `x` hides those like the selected one. A line that repeats within a minute is one row with a count (`×6`).
 
+![Logs: warnings with their request number, repeats counted, routine lines hidden](../screenshots/llmux-dashboard-logs.png)
+
 - `/` filters: words, `level:warn` (and worse), `from:auth` (which part of llmux), `account:`, `id:` (a request number), `model:`, `status:`, `-word`.
 - `w` keeps warnings and errors, `n` and `N` jump to the next and the previous one, `a` shows every line again.
 - `Enter` on a line about a request opens that request, also on an error line that does not carry the request's number itself.
@@ -138,6 +146,8 @@ The daemon keeps its last 5,000 lines in memory for this, and 1,000 warnings and
 ### Settings
 
 Every setting in one list, searchable with `/` (`changed` lists the ones that differ from their default, marked with a dot). The selected one is explained beside the list: what it does, its value now, its default, what it takes, when a change applies and its name in the config file.
+
+![Settings: the efforts Codex can be set to](../screenshots/llmux-dashboard-settings.png)
 
 `Enter` changes it. A switch flips at once, a setting with a few values opens the list of them, everything else a text field that says what it takes. `d` puts the default back. A change that can cut off traffic is asked about first.
 
