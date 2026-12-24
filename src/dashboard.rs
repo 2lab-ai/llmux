@@ -1930,7 +1930,9 @@ impl From<&LogLineDoc> for LogLine {
         };
         Self {
             level: doc.level.parse().unwrap_or(tracing::Level::INFO),
-            at: std::time::UNIX_EPOCH + std::time::Duration::from_millis(doc.at_ms),
+            at: std::time::UNIX_EPOCH
+                .checked_add(std::time::Duration::from_millis(doc.at_ms))
+                .unwrap_or(std::time::UNIX_EPOCH),
             target: doc.target.clone(),
             message,
             fields: doc.fields.clone(),

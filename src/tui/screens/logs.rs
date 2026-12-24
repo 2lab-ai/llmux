@@ -294,8 +294,11 @@ impl Logs {
     pub(crate) fn page(&mut self, page: LogPageDoc) {
         self.loading = false;
         self.trouble = None;
-        if self.pid.is_some_and(|pid| pid != page.pid) {
-            // Another process counts from zero: ask it for everything.
+        let another = self.pid.is_some_and(|pid| pid != page.pid)
+            || self.after.is_some_and(|after| page.next < after);
+        if another {
+            // Another process counts from zero: ask it for everything. One
+            // that got the same pid is told by its lower numbers.
             self.pid = Some(page.pid);
             self.after = None;
             return;
@@ -853,6 +856,23 @@ mod tests {
         assert_eq!(logs.request(), Some(7));
         logs.cursor.at = 2;
         assert_eq!(logs.request(), None, "another account's");
+    }
+
+    /// A daemon that was restarted is asked from its first line on, also
+    /// when it got the old one's pid.
+    #[test]
+    fn a_restarted_daemon_is_read_from_its_start() {
+        for pid in [1, 2] {
+            let mut logs = Logs::default();
+            let old = [
+                line(1, Level::WARN, "a", None),
+                line(2, Level::WARN, "b", None),
+            ];
+            logs.page(page(1, 0, &old));
+            assert_eq!(logs.after, Some(2));
+            logs.page(page(pid, 0, &old[..1]));
+            assert_eq!(logs.after, None, "pid {pid}");
+        }
     }
 
     /// Lines written in one millisecond are all kept, also when a page ends

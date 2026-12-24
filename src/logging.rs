@@ -41,7 +41,11 @@ pub struct LogLine {
 impl LogLine {
     /// `target: message field=value …` — one line, no ANSI escapes.
     pub fn text(&self) -> String {
-        let mut text = format!("{}: {}", self.target, self.message);
+        // An older daemon sends the whole line as its message.
+        let mut text = match self.target.as_str() {
+            "" => self.message.clone(),
+            target => format!("{target}: {}", self.message),
+        };
         for (name, value) in &self.fields {
             let _ = write!(text, " {name}={value}");
         }

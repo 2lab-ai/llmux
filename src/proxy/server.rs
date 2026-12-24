@@ -7186,6 +7186,27 @@ mod tests {
         assert_eq!(page["lines"][0]["fields"][0][1], "7");
     }
 
+    /// The dashboard document is for older readers: it leaves out the two
+    /// lines of every request, `/llmux/logs` has them.
+    #[tokio::test]
+    async fn the_document_leaves_out_the_lines_of_every_request() {
+        let dir = TempDir::new();
+        let state = endpoint_state(&dir.path().join("llmux.json"), vec![]);
+        for message in ["routing: model=a", "login refused", "request finished"] {
+            state.hub.push_log(crate::logging::LogLine {
+                level: tracing::Level::INFO,
+                at: SystemTime::now(),
+                target: "llmux::test".into(),
+                message: message.into(),
+                fields: Vec::new(),
+            });
+        }
+        let told = state.hub.view(SystemTime::now()).logs;
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].message, "login refused");
+        assert_eq!(state.hub.logs_since(0, 10).lines.len(), 3);
+    }
+
     /// The daemon's log pages by number, so a reader asks only for what is new.
     #[tokio::test]
     async fn the_log_endpoint_answers_from_a_line_on() {
@@ -7206,6 +7227,11 @@ mod tests {
         assert_eq!(page["next"], 3);
         assert_eq!(page["lines"].as_array().map(Vec::len), Some(3));
         assert_eq!(page["lines"][2]["fields"][0][1], "2");
+        let first = response_json(ask(0, Some(2)).await).await;
+        assert_eq!(first["next"], 2, "goes on where the page ended");
+        let rest = response_json(ask(2, Some(2)).await).await;
+        assert_eq!(rest["next"], 3);
+        assert_eq!(rest["lines"][0]["message"], "line 2");
         let page = response_json(ask(2, None).await).await;
         assert_eq!(page["lines"].as_array().map(Vec::len), Some(1));
         assert_eq!(page["lines"][0]["message"], "line 2");
