@@ -127,6 +127,7 @@ use twolab_tui::scrollbar::ScrollPos;
 
 use crate::config::AccountConfig;
 use crate::dashboard::{CodexSettingsDoc, DashboardDoc};
+use crate::dashboard_wire;
 use view::DashboardView;
 
 /// Codex models the dashboard cycles through with `m` (req8.1), newest
@@ -6858,27 +6859,54 @@ async fn fetch_loop(
     tx: mpsc::Sender<FetchMsg>,
 ) {
     let url = format!("{base_url}/llmux/dashboard");
+    let mut held = dashboard_wire::Held::default();
     let mut interval = tokio::time::interval(FETCH_TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
-        let mut request = client.get(&url);
-        if let Some(key) = &api_key {
-            request = request.header("x-api-key", key);
-        }
-        let msg = match request.send().await {
-            Ok(response) if response.status().is_success() => {
-                match response.json::<DashboardDoc>().await {
-                    Ok(doc) => FetchMsg::Doc(Box::new(doc)),
-                    Err(_) => FetchMsg::Lost,
-                }
-            }
-            _ => FetchMsg::Lost,
+        let msg = match fetch_doc(&client, &url, api_key.as_deref(), &mut held).await {
+            Some(doc) => FetchMsg::Doc(Box::new(doc)),
+            None => FetchMsg::Lost,
         };
         if tx.send(msg).await.is_err() {
             return; // dashboard quit
         }
     }
+}
+
+/// One poll. `held` is the document of the last poll: the daemon sends only
+/// what changed since ([`dashboard_wire`]). A daemon from before that answers
+/// the whole document as JSON.
+async fn fetch_doc(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: Option<&str>,
+    held: &mut dashboard_wire::Held,
+) -> Option<DashboardDoc> {
+    let mut request = client
+        .get(url)
+        .header(dashboard_wire::BASE_HEADER, held.ask());
+    if let Some(key) = api_key {
+        request = request.header("x-api-key", key);
+    }
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let packed = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .is_some_and(|v| {
+            v.as_bytes()
+                .starts_with(dashboard_wire::CONTENT_TYPE.as_bytes())
+        });
+    if !packed {
+        held.clear();
+        return response.json().await.ok();
+    }
+    let body = response.bytes().await.ok()?;
+    let doc = held.unpack(&body).ok()?;
+    serde_json::from_slice(doc).ok()
 }
 
 async fn event_loop(
@@ -14237,5 +14265,74 @@ mod tests {
         let (msg, _) = app.status.clone().expect("status");
         assert_eq!(msg.outcome, twolab_tui::banner::Outcome::Fail);
         assert!(msg.text.contains("read-only in demo mode"), "{msg:?}");
+    }
+
+    /// The poll reads a daemon that sends what changed, one from before that
+    /// (plain JSON), and comes back after an answer it cannot use.
+    #[tokio::test]
+    async fn a_poll_reads_both_daemon_generations() {
+        use axum::response::IntoResponse as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let state = crate::proxy::server::AppState::new(
+            crate::config::Config::default(),
+            crate::scheduler::AccountPool::new(&[]),
+            None,
+            None,
+        )
+        .expect("state");
+        let doc = crate::dashboard::build_doc(&state, SystemTime::now());
+        let json = serde_json::to_vec(&doc).expect("json");
+        let polls = std::sync::Arc::new(AtomicUsize::new(0));
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sent = std::sync::Arc::new(dashboard_wire::Sent::default());
+        let app = axum::Router::new().fallback({
+            let (polls, asked) = (polls.clone(), asked.clone());
+            move |headers: axum::http::HeaderMap| async move {
+                let ask = headers[dashboard_wire::BASE_HEADER]
+                    .to_str()
+                    .expect("ascii")
+                    .to_string();
+                asked.lock().expect("lock").push(ask.clone());
+                // Polls 0 and 1: a current daemon. 2: a broken body. 3: a
+                // current daemon again. 4: an older one.
+                let poll = polls.fetch_add(1, Ordering::SeqCst);
+                if poll == 4 {
+                    return ([("content-type", "application/json")], json).into_response();
+                }
+                let mut body = sent.pack(json, &ask, Instant::now()).expect("pack");
+                if poll == 2 {
+                    body = b"broken".to_vec();
+                }
+                ([("content-type", dashboard_wire::CONTENT_TYPE)], body).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let client = reqwest::Client::new();
+        let mut held = dashboard_wire::Held::default();
+        let mut read = Vec::new();
+        for _ in 0..5 {
+            let got = fetch_doc(&client, &url, None, &mut held).await;
+            read.push(got.map(|d| d.version == doc.version));
+        }
+        server.abort();
+        assert_eq!(
+            read,
+            [Some(true), Some(true), None, Some(true), Some(true)],
+            "only the broken answer is lost"
+        );
+        let asked = asked.lock().expect("lock").clone();
+        let whole: Vec<bool> = asked.iter().map(|a| a == dashboard_wire::NO_BASE).collect();
+        assert_eq!(
+            whole,
+            [true, false, false, true, false],
+            "after a broken answer the poll asks for a whole document"
+        );
+        assert_eq!(held.ask(), dashboard_wire::NO_BASE);
     }
 }
