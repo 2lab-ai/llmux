@@ -12,13 +12,15 @@
 //! gets plain JSON too and reads it as before.
 //!
 //! ```text
-//! client                                   daemon
-//!   x-llmux-dashboard-base: none        ->  whole document, zstd
-//!                                       <-  x-llmux-dashboard-id: 7
-//!   x-llmux-dashboard-base: 7           ->  zstd with document 7 as prefix
-//!                                       <-  x-llmux-dashboard-id: 8
-//!                                           x-llmux-dashboard-base: 7
+//! client                                 daemon
+//!   x-llmux-dashboard-base: none     ->
+//!                                    <-  [id 7][no base][whole document, zstd]
+//!   x-llmux-dashboard-base: 7        ->
+//!                                    <-  [id 8][base 7][zstd against document 7]
 //! ```
+//!
+//! Both ids travel in the body, so a proxy that drops headers it does not know
+//! cannot separate them from the document.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -26,11 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Request: the id of the document the client holds, or [`NO_BASE`].
-/// Response: the id of the document the body was compressed against; absent
-/// when the body stands alone.
 pub const BASE_HEADER: &str = "x-llmux-dashboard-base";
-/// Response: the id of the document in the body.
-pub const ID_HEADER: &str = "x-llmux-dashboard-id";
 /// Marks a compressed body. An older daemon answers `application/json`.
 pub const CONTENT_TYPE: &str = "application/vnd.llmux.dashboard+zstd";
 /// [`BASE_HEADER`] of a client that holds no document yet.
@@ -50,7 +48,7 @@ const MAX_WINDOW_LOG: u32 = 27;
 const MAX_DOCUMENT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Compress `doc`, against `base` when the reader holds it.
-pub fn encode(doc: &[u8], base: Option<&[u8]>) -> io::Result<Vec<u8>> {
+fn encode(doc: &[u8], base: Option<&[u8]>) -> io::Result<Vec<u8>> {
     let out = Vec::with_capacity(4096);
     match base {
         Some(base) => {
@@ -71,7 +69,7 @@ fn finish(mut enc: zstd::stream::write::Encoder<'_, Vec<u8>>, doc: &[u8]) -> io:
 }
 
 /// Unpack a body made by [`encode`] with the same `base`.
-pub fn decode(body: &[u8], base: Option<&[u8]>) -> io::Result<Vec<u8>> {
+fn decode(body: &[u8], base: Option<&[u8]>) -> io::Result<Vec<u8>> {
     match base {
         Some(base) => read_all(zstd::stream::read::Decoder::with_ref_prefix(body, base)?),
         None => read_all(zstd::stream::read::Decoder::with_buffer(body)?),
@@ -94,15 +92,6 @@ fn window_log(len: usize) -> u32 {
     (usize::BITS - len.leading_zeros()).clamp(20, MAX_WINDOW_LOG)
 }
 
-/// One compressed answer.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Packed {
-    pub id: u64,
-    /// The document `body` builds on.
-    pub base: Option<u64>,
-    pub body: Vec<u8>,
-}
-
 /// Daemon side: the documents sent lately, so the next answer can build on one.
 #[derive(Default)]
 pub struct Sent {
@@ -118,7 +107,7 @@ struct SentState {
 impl Sent {
     /// Pack `doc` for a client that says it holds `asked`
     /// ([`BASE_HEADER`] as received).
-    pub fn pack(&self, doc: Vec<u8>, asked: &str, now: Instant) -> io::Result<Packed> {
+    pub fn pack(&self, doc: Vec<u8>, asked: &str, now: Instant) -> io::Result<Vec<u8>> {
         let doc = Arc::new(doc);
         let (id, base) = {
             let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -143,12 +132,13 @@ impl Sent {
             state.docs.push_back((id, now, Arc::clone(&doc)));
             (id, base)
         };
-        let body = encode(&doc, base.as_ref().map(|(_, bytes)| bytes.as_slice()))?;
-        Ok(Packed {
-            id,
-            base: base.map(|(id, _)| id),
-            body,
-        })
+        let packed = encode(&doc, base.as_ref().map(|(_, bytes)| bytes.as_slice()))?;
+        let mut body = Vec::with_capacity(16 + packed.len());
+        body.extend_from_slice(&id.to_le_bytes());
+        // Ids start at 1, so 0 says the body stands alone.
+        body.extend_from_slice(&base.map_or(0, |(id, _)| id).to_le_bytes());
+        body.extend_from_slice(&packed);
+        Ok(body)
     }
 }
 
@@ -181,18 +171,21 @@ impl Held {
 
     /// Unpack one answer and hold it. On any error the held document is
     /// dropped, so the next request asks for a whole one.
-    pub fn unpack(&mut self, id: u64, base: Option<u64>, body: &[u8]) -> io::Result<&[u8]> {
+    pub fn unpack(&mut self, body: &[u8]) -> io::Result<&[u8]> {
         let held = self.doc.take();
-        let doc = match (base, &held) {
-            (None, _) => decode(body, None)?,
-            (Some(base), Some((id, bytes))) if *id == base => decode(body, Some(bytes))?,
-            (Some(_), _) => {
+        let short = || io::Error::other("the dashboard answer is cut short");
+        let (id, rest) = body.split_first_chunk().ok_or_else(short)?;
+        let (base, packed) = rest.split_first_chunk().ok_or_else(short)?;
+        let doc = match (u64::from_le_bytes(*base), &held) {
+            (0, _) => decode(packed, None)?,
+            (base, Some((id, bytes))) if *id == base => decode(packed, Some(bytes))?,
+            _ => {
                 return Err(io::Error::other(
                     "the daemon built on a dashboard document this client does not hold",
                 ))
             }
         };
-        Ok(&self.doc.insert((id, doc)).1)
+        Ok(&self.doc.insert((u64::from_le_bytes(*id), doc)).1)
     }
 
     /// Forget the held document (the daemon answered in plain JSON, or not at
@@ -208,7 +201,7 @@ mod tests {
 
     /// A document shaped like the real one: many similar rows, most of them
     /// the same from one second to the next.
-    fn document(tick: u64) -> Vec<u8> {
+    fn document(client: usize, tick: u64) -> Vec<u8> {
         let rows: Vec<serde_json::Value> = (0..4000)
             .map(|i| {
                 serde_json::json!({
@@ -221,11 +214,16 @@ mod tests {
             })
             .collect();
         serde_json::to_vec(&serde_json::json!({
+            "client": client,
             "uptime_secs": tick,
             "activity": rows,
             "totals": { "requests": 1000 + tick },
         }))
         .expect("json")
+    }
+
+    fn base_of(body: &[u8]) -> u64 {
+        u64::from_le_bytes(body[8..16].try_into().expect("8 bytes"))
     }
 
     #[test]
@@ -234,29 +232,26 @@ mod tests {
         let mut held = Held::default();
         let now = Instant::now();
         for tick in 0..5 {
-            let doc = document(tick);
-            let packed = sent
-                .pack(doc.clone(), &held.ask(), now + Duration::from_secs(tick))
-                .expect("pack");
-            assert_eq!(packed.base.is_some(), tick > 0);
+            let doc = document(0, tick);
+            let at = now + Duration::from_secs(tick);
+            let body = sent.pack(doc.clone(), &held.ask(), at).expect("pack");
+            assert_eq!(base_of(&body) != 0, tick > 0);
             if tick > 0 {
                 assert!(
-                    packed.body.len() * 100 < doc.len(),
+                    body.len() * 100 < doc.len(),
                     "{} of {} bytes",
-                    packed.body.len(),
+                    body.len(),
                     doc.len()
                 );
             }
-            let got = held
-                .unpack(packed.id, packed.base, &packed.body)
-                .expect("unpack");
+            let got = held.unpack(&body).expect("unpack");
             assert!(got == doc.as_slice(), "the document must arrive unchanged");
         }
     }
 
     #[test]
     fn a_document_larger_than_the_smallest_window_still_builds_on_its_base() {
-        let big = document(1).repeat(12);
+        let big = document(0, 1).repeat(12);
         assert!(big.len() > 3 << 20, "{}", big.len());
         let mut next = big.clone();
         next.extend_from_slice(b"tail");
@@ -266,16 +261,16 @@ mod tests {
     }
 
     #[test]
-    fn clients_polling_side_by_side_each_build_on_their_own_document() {
+    fn clients_polling_side_by_side_each_get_their_own_document() {
         let sent = Sent::default();
         let mut clients: Vec<Held> = (0..KEPT).map(|_| Held::default()).collect();
         let now = Instant::now();
         for tick in 0..3 {
-            for held in &mut clients {
-                let packed = sent.pack(document(tick), &held.ask(), now).expect("pack");
-                assert_eq!(packed.base.is_some(), tick > 0);
-                held.unpack(packed.id, packed.base, &packed.body)
-                    .expect("unpack");
+            for (client, held) in clients.iter_mut().enumerate() {
+                let doc = document(client, tick);
+                let body = sent.pack(doc.clone(), &held.ask(), now).expect("pack");
+                assert_eq!(base_of(&body) != 0, tick > 0);
+                assert!(held.unpack(&body).expect("unpack") == doc.as_slice());
             }
         }
     }
@@ -284,52 +279,61 @@ mod tests {
     fn an_unknown_or_expired_base_gets_a_whole_document() {
         let sent = Sent::default();
         let now = Instant::now();
-        let first = sent.pack(document(0), NO_BASE, now).expect("pack");
-        for asked in ["", "12", "not a number", "-1"] {
-            assert_eq!(sent.pack(document(1), asked, now).expect("pack").base, None);
+        let mut held = Held::default();
+        let first = sent.pack(document(0, 0), NO_BASE, now).expect("pack");
+        held.unpack(&first).expect("unpack");
+        for asked in ["", "0", "12", "not a number", "-1"] {
+            let body = sent.pack(document(0, 1), asked, now).expect("pack");
+            assert_eq!(base_of(&body), 0, "{asked:?}");
         }
-        let later = now + KEPT_FOR;
-        let packed = sent
-            .pack(document(1), &first.id.to_string(), later)
+        let body = sent
+            .pack(document(0, 1), &held.ask(), now + KEPT_FOR)
             .expect("pack");
-        assert_eq!(packed.base, None);
-        assert!(decode(&packed.body, None).expect("decode") == document(1));
+        assert_eq!(base_of(&body), 0);
+        assert!(held.unpack(&body).expect("unpack") == document(0, 1).as_slice());
     }
 
     #[test]
     fn two_daemon_runs_do_not_share_ids() {
         let now = Instant::now();
-        let a = Sent::default().pack(document(0), NO_BASE, now).expect("a");
-        let b = Sent::default().pack(document(0), NO_BASE, now).expect("b");
-        assert_ne!(a.id, b.id);
+        let id = || {
+            let body = Sent::default().pack(document(0, 0), NO_BASE, now);
+            body.expect("pack")[..8].to_vec()
+        };
+        assert_ne!(id(), id());
     }
 
     #[test]
     fn a_wrong_or_broken_answer_is_an_error_and_the_client_starts_over() {
         let sent = Sent::default();
         let now = Instant::now();
-        let first = sent.pack(document(0), NO_BASE, now).expect("pack");
-        let next = sent
-            .pack(document(1), &first.id.to_string(), now)
-            .expect("pack");
-
-        // Never held the base.
-        let mut held = Held::default();
-        assert!(held.unpack(next.id, next.base, &next.body).is_err());
-        assert_eq!(held.ask(), NO_BASE);
-
-        // Holds another document under that id: the checksum refuses it.
-        let mut held = Held {
-            doc: Some((first.id, vec![b'x'; document(0).len()])),
+        let first = sent.pack(document(0, 0), NO_BASE, now).expect("pack");
+        let holding = || {
+            let mut held = Held::default();
+            held.unpack(&first).expect("unpack");
+            held
         };
-        assert!(held.unpack(next.id, next.base, &next.body).is_err());
-        assert_eq!(held.ask(), NO_BASE);
+        let next = sent
+            .pack(document(0, 1), &holding().ask(), now)
+            .expect("pack");
+        assert_ne!(base_of(&next), 0);
 
-        // Cut short on the way.
-        let mut held = Held::default();
-        held.unpack(first.id, None, &first.body).expect("unpack");
-        let half = &next.body[..next.body.len() / 2];
-        assert!(held.unpack(next.id, next.base, half).is_err());
-        assert_eq!(held.ask(), NO_BASE);
+        // Another document under the id the daemon built on.
+        let mut wrong = holding();
+        if let Some((_, doc)) = &mut wrong.doc {
+            doc.fill(b'x');
+        }
+        let cut = &next[..next.len() / 2];
+        for (what, mut held, body) in [
+            ("never held the base", Held::default(), &next[..]),
+            ("holds another document", wrong, &next[..]),
+            ("cut in the document", holding(), cut),
+            ("cut in the ids", holding(), &next[..9]),
+            ("empty", holding(), &[][..]),
+        ] {
+            assert!(held.unpack(body).is_err(), "{what}");
+            assert_eq!(held.ask(), NO_BASE, "{what}");
+        }
+        assert!(holding().unpack(&next).is_ok());
     }
 }

@@ -3880,20 +3880,12 @@ async fn dashboard_endpoint(
             .into_response();
     };
     match state.dashboard_sent.pack(body, asked, Instant::now()) {
-        Ok(packed) => {
-            let mut response = (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, dashboard_wire::CONTENT_TYPE)],
-                packed.body,
-            )
-                .into_response();
-            let out = response.headers_mut();
-            out.insert(dashboard_wire::ID_HEADER, packed.id.into());
-            if let Some(base) = packed.base {
-                out.insert(dashboard_wire::BASE_HEADER, base.into());
-            }
-            response
-        }
+        Ok(body) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, dashboard_wire::CONTENT_TYPE)],
+            body,
+        )
+            .into_response(),
         Err(err) => relay_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("dashboard compress failed: {err}"),

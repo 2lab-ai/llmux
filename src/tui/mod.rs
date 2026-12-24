@@ -6893,10 +6893,6 @@ async fn fetch_doc(
     if !response.status().is_success() {
         return None;
     }
-    let number = |name: &str| {
-        let value = response.headers().get(name)?.to_str().ok()?;
-        value.parse::<u64>().ok()
-    };
     let packed = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -6905,10 +6901,8 @@ async fn fetch_doc(
         held.clear();
         return response.json().await.ok();
     }
-    let id = number(dashboard_wire::ID_HEADER)?;
-    let base = number(dashboard_wire::BASE_HEADER);
     let body = response.bytes().await.ok()?;
-    let doc = held.unpack(id, base, &body).ok()?;
+    let doc = held.unpack(&body).ok()?;
     serde_json::from_slice(doc).ok()
 }
 
@@ -14303,20 +14297,11 @@ mod tests {
                 if poll == 4 {
                     return ([("content-type", "application/json")], json).into_response();
                 }
-                let packed = sent.pack(json, &ask, Instant::now()).expect("pack");
-                let body = if poll == 2 {
-                    b"broken".to_vec()
-                } else {
-                    packed.body
-                };
-                let mut response =
-                    ([("content-type", dashboard_wire::CONTENT_TYPE)], body).into_response();
-                let headers = response.headers_mut();
-                headers.insert(dashboard_wire::ID_HEADER, packed.id.into());
-                if let Some(base) = packed.base {
-                    headers.insert(dashboard_wire::BASE_HEADER, base.into());
+                let mut body = sent.pack(json, &ask, Instant::now()).expect("pack");
+                if poll == 2 {
+                    body = b"broken".to_vec();
                 }
-                response
+                ([("content-type", dashboard_wire::CONTENT_TYPE)], body).into_response()
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

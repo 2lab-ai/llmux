@@ -1964,7 +1964,7 @@ async fn get_dashboard(proxy: &Proxy, api_key: Option<&str>) -> reqwest::Respons
 /// anyone else keeps getting the whole document as JSON.
 #[tokio::test]
 async fn an_attached_tui_gets_only_what_changed() {
-    use llmux::dashboard_wire::{Held, BASE_HEADER, CONTENT_TYPE, ID_HEADER};
+    use llmux::dashboard_wire::{Held, BASE_HEADER, CONTENT_TYPE};
     let mock = MockUpstream::spawn().await;
     let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
     let client = reqwest::Client::new();
@@ -1979,18 +1979,17 @@ async fn an_attached_tui_gets_only_what_changed() {
             .expect("dashboard reachable");
         assert_eq!(response.status(), 200);
         assert_eq!(response.headers()["content-type"], CONTENT_TYPE);
-        let number = |name: &str| -> Option<u64> {
-            response.headers().get(name)?.to_str().ok()?.parse().ok()
-        };
-        let (id, base) = (number(ID_HEADER).expect("id"), number(BASE_HEADER));
-        assert_eq!(
-            base.is_some(),
-            poll > 0,
-            "every later poll builds on the last"
-        );
         let body = response.bytes().await.expect("body");
-        let doc: serde_json::Value =
-            serde_json::from_slice(held.unpack(id, base, &body).expect("unpack")).expect("json");
+        let doc = held.unpack(&body).expect("unpack");
+        if poll > 0 {
+            assert!(
+                body.len() * 4 < doc.len(),
+                "{} of {}",
+                body.len(),
+                doc.len()
+            );
+        }
+        let doc: serde_json::Value = serde_json::from_slice(doc).expect("json");
         assert_eq!(doc["upstream"], mock.base_url());
         assert_eq!(doc["accounts"][0]["name"], "a");
     }
@@ -2006,7 +2005,6 @@ async fn an_attached_tui_gets_only_what_changed() {
 
     let plain = get_dashboard(&proxy, Some(E2E_ADMIN_KEY)).await;
     assert_eq!(plain.headers()["content-type"], "application/json");
-    assert!(!plain.headers().contains_key(ID_HEADER));
 }
 
 /// A client that still presents a key's pre-rotation secret from loopback
