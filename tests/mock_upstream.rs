@@ -125,6 +125,8 @@ pub struct SeenRequest {
     pub query: Option<String>,
     /// `anthropic-version` (Messages-header assertions on translated legs).
     pub anthropic_version: Option<String>,
+    /// `anthropic-beta` (message threads).
+    pub anthropic_beta: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -297,6 +299,7 @@ async fn catch_all(
         user_agent: header("user-agent"),
         query: parts.uri.query().map(str::to_string),
         anthropic_version: header("anthropic-version"),
+        anthropic_beta: header("anthropic-beta"),
         body: body.to_vec(),
     });
 
@@ -428,6 +431,7 @@ async fn token_endpoint(
             user_agent: header("user-agent"),
             query: parts.uri.query().map(str::to_string),
             anthropic_version: header("anthropic-version"),
+            anthropic_beta: header("anthropic-beta"),
             body: body.to_vec(),
         });
     shared.token_hits.fetch_add(1, Ordering::SeqCst);

@@ -1141,6 +1141,11 @@ pub struct ProxyConfig {
     /// DISABLED (`enabled = false`).
     #[serde(default)]
     pub idle_probe: IdleProbeConfig,
+    /// Send only the new messages of a Claude conversation, with the rest kept
+    /// by the API as a message thread ([`crate::proxy::threads`]). `false`
+    /// sends every conversation whole. Default `true`.
+    #[serde(default = "default_true")]
+    pub claude_threads: bool,
 }
 
 impl Default for ProxyConfig {
@@ -1151,6 +1156,7 @@ impl Default for ProxyConfig {
             forward_idle_timeout_secs: default_forward_idle_timeout_secs(),
             max_request_bytes: default_max_request_bytes(),
             idle_probe: IdleProbeConfig::default(),
+            claude_threads: true,
         }
     }
 }

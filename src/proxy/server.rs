@@ -523,6 +523,9 @@ pub struct AppState {
     /// poller health, log console). The local TUI renders it directly; the
     /// `GET /llmux/dashboard` endpoint serializes it.
     pub hub: Arc<DashboardHub>,
+    /// Claude conversations the API holds, so the next turn sends only what is
+    /// new ([`super::threads`]).
+    pub threads: Arc<super::threads::Threads>,
     /// Activity-event receiver, taken by `serve` to spawn the fold task.
     /// `Mutex<Option<_>>` so `AppState` stays `Clone` (the receiver is a
     /// single-consumer resource — only the first `serve` takes it).
@@ -719,6 +722,7 @@ impl AppState {
             config,
             events: Some(events_tx),
             hub: Arc::new(DashboardHub::default()),
+            threads: Arc::default(),
             pending_events: Arc::new(Mutex::new(Some(events_rx))),
             pending_logs: Arc::new(Mutex::new(logs_rx)),
             request_counter: Arc::new(AtomicU64::new(0)),

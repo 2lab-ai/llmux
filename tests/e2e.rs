@@ -10015,3 +10015,216 @@ async fn bridged_responses_audio_history_is_placeholder_and_new_audio_refused() 
     );
     assert!(wire.contains(llmux::audio::PLACEHOLDER), "{wire}");
 }
+
+// ---------------------------------------------------------------------------
+// Claude message threads: only the new messages go upstream
+// ---------------------------------------------------------------------------
+
+/// A streamed answer with this id and text.
+fn claude_answer(id: &str, text: &str) -> ScriptedResponse {
+    let event = |name: &str, data: serde_json::Value| format!("event: {name}\ndata: {data}\n\n");
+    let body = [
+        event(
+            "message_start",
+            serde_json::json!({"type": "message_start", "message": {"id": id, "usage": {"input_tokens": 5}}}),
+        ),
+        event(
+            "content_block_start",
+            serde_json::json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ),
+        event(
+            "content_block_delta",
+            serde_json::json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        ),
+        event(
+            "content_block_stop",
+            serde_json::json!({"type": "content_block_stop", "index": 0}),
+        ),
+        event(
+            "message_delta",
+            serde_json::json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}),
+        ),
+        event("message_stop", serde_json::json!({"type": "message_stop"})),
+    ]
+    .concat();
+    ScriptedResponse::Sse {
+        body,
+        chunk_size: 64,
+        chunk_delay: Duration::from_millis(1),
+        seven_day: Some((0.10, 86_400)),
+        content_type: true,
+        extra_headers: Vec::new(),
+    }
+}
+
+/// The conversation as a client holds it: every turn sends all of it.
+struct ClaudeChat {
+    messages: Vec<serde_json::Value>,
+}
+
+impl ClaudeChat {
+    fn body(&self) -> serde_json::Value {
+        serde_json::json!({
+            "model": "claude-opus-5-6",
+            "max_tokens": 100,
+            "stream": true,
+            "system": "x".repeat(40_000),
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": self.messages,
+        })
+    }
+
+    async fn say(&mut self, client: &reqwest::Client, proxy: &Proxy, text: &str) -> String {
+        self.messages
+            .push(serde_json::json!({"role": "user", "content": text}));
+        let response = post_messages(client, proxy, &self.body().to_string()).await;
+        assert_eq!(response.status(), 200);
+        let stream = response.text().await.expect("stream");
+        let answer: String = stream
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+            .filter_map(|e| e["delta"]["text"].as_str().map(str::to_string))
+            .collect();
+        self.messages.push(serde_json::json!({
+            "role": "assistant", "content": [{"type": "text", "text": answer}]
+        }));
+        answer
+    }
+}
+
+fn sent_bodies(mock: &MockUpstream) -> Vec<serde_json::Value> {
+    let seen = mock.seen();
+    let messages = seen.iter().filter(|r| r.path == "/v1/messages");
+    messages
+        .map(|r| serde_json::from_slice(&r.body).expect("json"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_claude_conversation_sends_only_its_new_messages() {
+    let mock = MockUpstream::spawn().await;
+    for (id, text) in [("msg_1", "one"), ("msg_2", "two"), ("msg_3", "three")] {
+        mock.push(claude_answer(id, text));
+    }
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let client = reqwest::Client::new();
+    let mut chat = ClaudeChat { messages: vec![] };
+    for (say, hear) in [("first", "one"), ("second", "two"), ("third", "three")] {
+        assert_eq!(chat.say(&client, &proxy, say).await, hear);
+    }
+
+    let sent = sent_bodies(&mock);
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0]["thread"], serde_json::json!({"type": "create"}));
+    assert_eq!(sent[0]["system"].as_str().expect("system").len(), 40_000);
+    for (turn, after, say) in [(1, "msg_1", "second"), (2, "msg_2", "third")] {
+        assert_eq!(
+            sent[turn],
+            serde_json::json!({
+                "model": "claude-opus-5-6",
+                "max_tokens": 100,
+                "stream": true,
+                "messages": [{"role": "user", "content": say}],
+                "thread": {"type": "continue", "previous_message_id": after},
+            })
+        );
+    }
+    for request in mock.seen().iter().filter(|r| r.path == "/v1/messages") {
+        let beta = request.anthropic_beta.as_deref().unwrap_or_default();
+        assert!(beta.contains("message-threads-2026-08-12"), "{beta}");
+    }
+
+    // The raw viewer keeps both: what the client sent and what went upstream.
+    let path = proxy._tmp.path().join("raw-io.jsonl");
+    let mut last = None;
+    for _ in 0..100 {
+        last = llmux::proxy::raw_io::load_all(&path).into_iter().last();
+        if last
+            .as_ref()
+            .is_some_and(|r| r.request_body.contains("third"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let last = last.expect("raw record");
+    assert!(last.request_body.len() > 40_000);
+    let upstream = last.upstream.expect("upstream half");
+    assert!(upstream.request_body.expect("body").len() < 400);
+}
+
+/// The API may drop a thread at any time. The client must not notice.
+#[tokio::test]
+async fn a_lost_claude_thread_is_sent_again_whole_and_goes_on() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(claude_answer("msg_1", "one"));
+    mock.push(ScriptedResponse::ClientError {
+        status: 404,
+        body: r#"{"type":"error","error":{"type":"not_found_error","message":"No thread state was found","details":{"error_code":"thread_not_found"}}}"#.into(),
+    });
+    mock.push(claude_answer("msg_2", "two"));
+    mock.push(claude_answer("msg_3", "three"));
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let client = reqwest::Client::new();
+    let mut chat = ClaudeChat { messages: vec![] };
+    for (say, hear) in [("first", "one"), ("second", "two"), ("third", "three")] {
+        assert_eq!(chat.say(&client, &proxy, say).await, hear);
+    }
+    let kinds: Vec<String> = sent_bodies(&mock)
+        .iter()
+        .map(|b| b["thread"]["type"].as_str().unwrap_or("none").to_string())
+        .collect();
+    assert_eq!(kinds, ["create", "continue", "create", "continue"]);
+    let sent = sent_bodies(&mock);
+    assert_eq!(sent[2]["messages"].as_array().expect("messages").len(), 3);
+    assert_eq!(sent[3]["thread"]["previous_message_id"], "msg_2");
+}
+
+/// An ordinary error of a request on a thread reaches the client as it is.
+#[tokio::test]
+async fn an_error_that_is_not_about_the_thread_reaches_the_client() {
+    const ERROR: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}"#;
+    let mock = MockUpstream::spawn().await;
+    mock.push(claude_answer("msg_1", "one"));
+    mock.push(ScriptedResponse::ClientError {
+        status: 400,
+        body: ERROR.into(),
+    });
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let client = reqwest::Client::new();
+    let mut chat = ClaudeChat { messages: vec![] };
+    chat.say(&client, &proxy, "first").await;
+    chat.messages
+        .push(serde_json::json!({"role": "user", "content": "second"}));
+    let response = post_messages(&client, &proxy, &chat.body().to_string()).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(response.text().await.expect("body"), ERROR);
+    assert_eq!(sent_bodies(&mock).len(), 2, "not sent again");
+}
+
+/// `proxy.claude_threads: false` sends what the client sent, byte for byte.
+#[tokio::test]
+async fn claude_threads_can_be_turned_off() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(claude_answer("msg_1", "one"));
+    mock.push(claude_answer("msg_2", "two"));
+    let proxy = Proxy::spawn_config(Config {
+        upstream: mock.base_url(),
+        accounts: vec![oauth_account("a", "at-a")],
+        proxy: llmux::config::ProxyConfig {
+            claude_threads: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let client = reqwest::Client::new();
+    let mut chat = ClaudeChat { messages: vec![] };
+    chat.say(&client, &proxy, "first").await;
+    chat.say(&client, &proxy, "second").await;
+    let last = mock.seen().pop().expect("request");
+    chat.messages.pop();
+    assert_eq!(last.body, chat.body().to_string().into_bytes());
+    assert_eq!(last.anthropic_beta, None);
+}

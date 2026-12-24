@@ -5,7 +5,7 @@ const X = window.X;
 const E = X.esc;
 const $ = id => document.getElementById(id);
 const kinds = { user: '지시', sdk: 'SDK', subagent: '에이전트', count: '토큰 계산', title: '제목', status: '상태',
-  other: '응답', suggest: '입력 제안', compact: '압축', security: '안전 검토', summary: '요약', quota: '한도', recap: '요약', audit: '감사' };
+  other: '응답', suggest: '입력 제안', progress: '진행 요약', compact: '압축', security: '안전 검토', summary: '요약', quota: '한도', recap: '요약', audit: '감사' };
 const statusOf = row => row.live ? '실행 중' : row.aborted ? '중단' : row.status ?? '—';
 const kindOf = row => kinds[row.msg_kind] || row.msg_kind || row.kind_detail || '요청';
 const rawAvailable = r => !r.live && Number.isSafeInteger(r.id) && Number.isSafeInteger(r.at_ms);

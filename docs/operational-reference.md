@@ -585,6 +585,23 @@ claude
 
 Per-agent models: a `.claude/agents/<name>.md` file with `model: gpt-6-astra[1m]` or `model: grok-4.7` runs as a native Claude Code subagent and is routed by llmux like any request; see [multi-model agents](multi-model-agents.md).
 
+### Claude conversations send only what is new
+
+Claude Code sends the whole conversation on every turn, often several megabytes. llmux passes on only the new messages and
+lets the API keep the rest for the next turn ([message threads](https://platform.claude.com/docs/en/build-with-claude/message-threads)).
+You do not have to do anything, and Claude Code notices nothing. Price, limits and prompt caching stay the same.
+
+- **What you gain:** the first words come sooner, the more so the longer the conversation and the slower your upload. On a
+  300 Mbit/s line a 4.8 MB conversation started answering after 1.0 s instead of 2.5 s, a 1.2 MB one after 0.9 s instead of
+  1.0 s. The model's own time does not change.
+- **When everything is sent again:** the first turn, after a pause of more than five minutes, after `/compact`, a change of
+  model, effort or tools, an edited history, a switch to another account, and after a daemon restart.
+- **What the API keeps:** the conversation, in memory and encrypted, for at most an hour after its last use.
+- **Turn it off:** `proxy.claude_threads: false` ([configuration](configuration.md#claude-message-threads)).
+
+The raw viewer shows both: the client's request, and as the upstream request what llmux sent. Only Claude subscriptions and
+API keys on `/v1/messages` use threads; Codex, Grok, Gemini and OpenRouter requests do not.
+
 ### Running Codex through llmux
 
 `llmux run --codex` launches the installed Codex CLI with a session-only Responses
@@ -1029,7 +1046,9 @@ pinned on top, then completed ones newest first
   expanded detail's `name` line keeps the full name plus the tenant id.
 - **kind** — what the request was, classified once at forward entry from the
   buffered body: `user`, `count` (count_tokens), `security`, `compact`,
-  `summary`, `title`, `suggest`, `audit`, `subagent`, `sdk`, plus two
+  `summary`, `title`, `suggest`, `audit`, `subagent`, `sdk`, `progress`
+  (the 3-5 word line Claude Code asks for every half minute per background
+  agent, with a copy of that agent's conversation), plus two
   harness control pings — `quota` (Claude Code's per-session rate-limit
   probe: a bare `"quota"` turn with `max_tokens: 1`) and `recap` ("The user
   stepped away…"). See
@@ -1100,7 +1119,8 @@ store; see `raw_io` in [configuration.md](configuration.md)). A request
 from a day that is already archived answers "in the DAY archive — run
 `llmux raw-io restore DAY`".
 
-- **Tabs follow the wire.** A translated (codex/grok/gemini) exchange shows all
+- **Tabs follow the wire.** A translated (codex/grok/gemini) exchange, or a
+  Claude conversation sent as a message thread, shows all
   four HTTP legs — `Request` (client → llmux) → `Upstream Req` (the rewritten
   request llmux sent: Responses API for codex/grok, the Cloud Code envelope
   for gemini) → `Upstream Resp` (the provider's

@@ -21,6 +21,7 @@
 //!   lease.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::response::Response;
@@ -33,6 +34,7 @@ use super::ingress;
 use super::logging::BODY_LOG_LIMIT;
 use super::server::AppState;
 use super::sse::{self, SseTransform as _};
+use super::threads;
 use crate::config::AccountCredential;
 use crate::provider::{
     anthropic, gemini, responses, responses_request, AnthropicRequest, Provider as _,
@@ -1121,6 +1123,14 @@ struct UpstreamMeta {
 }
 
 impl UpstreamMeta {
+    fn of(endpoint: &str, req: &ProviderRequest) -> Self {
+        Self {
+            url: format!("{}{}", endpoint.trim_end_matches('/'), req.path),
+            headers: redacted_header_pairs(&req.headers),
+            body: req.body.clone(),
+        }
+    }
+
     /// Join this request half with the upstream RESPONSE half observed at the
     /// terminal capture point. `response_body` must already be bounded
     /// (`raw_io::bounded_body` / `bounded_body_streamed`).
@@ -2641,6 +2651,8 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // ([`ingress::native_group`]); every other backend is handed its
         // Messages translation and takes the same arm a Messages client would.
         let serves_native = ctx.native.as_ref().and_then(ingress::native_group) == Some(served);
+        // `Some` when a Claude conversation goes out as a message thread.
+        let mut threaded: Option<Threaded> = None;
         let (upstream_req, endpoint) = if let Some(native) = &ctx.native {
             if serves_native {
                 match native_request(state, native, &credential) {
@@ -2809,7 +2821,10 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             }
         } else {
             match build_upstream_request(state, ctx, &credential).await {
-                Ok(req) => (req, state.provider.endpoint().to_string()),
+                Ok(mut req) => {
+                    threaded = Threaded::plan(state, ctx, &account, &mut req);
+                    (req, state.provider.endpoint().to_string())
+                }
                 Err(err) => {
                     ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
                     return rewrite_error(state, ctx, err.to_string());
@@ -2826,17 +2841,12 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // 2-payload byte-identity view and hide what actually went on the
         // wire, which is exactly the evidence a model-routing incident needs.
         // The anthropic passthrough stays 2-payload (its `normalize_body` is a
-        // client-annotation strip, not a routing decision).
-        let rewrites_payload = is_translate || served == BackendGroup::OpenRouter;
-        let upstream_meta = if rewrites_payload && ctx.raw_io_path(state).is_some() {
-            Some(UpstreamMeta {
-                url: format!("{}{}", endpoint.trim_end_matches('/'), upstream_req.path),
-                headers: redacted_header_pairs(&upstream_req.headers),
-                body: upstream_req.body.clone(),
-            })
-        } else {
-            None
-        };
+        // client-annotation strip, not a routing decision), except on a
+        // message thread, where most of the conversation stays behind.
+        let rewrites_payload =
+            is_translate || served == BackendGroup::OpenRouter || threaded.is_some();
+        let keep_upstream = rewrites_payload && ctx.raw_io_path(state).is_some();
+        let mut upstream_meta = keep_upstream.then(|| UpstreamMeta::of(&endpoint, &upstream_req));
         if ctx.log_enabled {
             ctx.log(format!(
                 "=== REQUEST (account: {account}, switches: {switches}) ===\n{} {}{}\n{}",
@@ -2881,6 +2891,16 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     return error_response(StatusCode::BAD_GATEWAY, "proxy_error", &detail);
                 }
             }
+        } else if let Some(threaded) = &mut threaded {
+            let sent = threaded
+                .send(state, ctx, &endpoint, upstream_req, &account)
+                .await;
+            sent.map(|(response, req)| {
+                if keep_upstream {
+                    upstream_meta = Some(UpstreamMeta::of(&endpoint, &req));
+                }
+                response
+            })
         } else {
             send_upstream(state, &endpoint, &upstream_req).await
         };
@@ -2970,7 +2990,18 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                         )
                         .await
                     }
-                    None => relay(state, ctx, lease, account, response, upstream_meta).await,
+                    None => {
+                        relay(
+                            state,
+                            ctx,
+                            lease,
+                            account,
+                            response,
+                            upstream_meta,
+                            threaded,
+                        )
+                        .await
+                    }
                 };
             }
             UpstreamSignal::RateLimited { retry_after } => {
@@ -4351,6 +4382,115 @@ async fn send_upstream(
     builder.send().await
 }
 
+/// A Claude request that goes out on a message thread ([`threads`]).
+struct Threaded {
+    known: Arc<threads::Threads>,
+    turn: threads::Turn,
+    send: threads::Send,
+    /// The request as it would go out without a thread.
+    whole: ProviderRequest,
+}
+
+impl Threaded {
+    /// Put `req` on a thread when it can go on one. `None` leaves it as it is.
+    fn plan(
+        state: &AppState,
+        ctx: &ForwardContext,
+        account: &AccountId,
+        req: &mut ProviderRequest,
+    ) -> Option<Self> {
+        let path = ctx.path_query.split('?').next();
+        if !state.config.proxy.claude_threads || path != Some("/v1/messages") {
+            return None;
+        }
+        let turn = threads::Turn::read(
+            &req.body,
+            &req.headers,
+            ctx.kind.as_deref(),
+            ctx.tenant.as_deref(),
+        )?;
+        let known = Arc::clone(&state.threads);
+        let send = known.plan(&turn, account, std::time::Instant::now());
+        let planned = Self {
+            known,
+            turn,
+            send,
+            whole: req.clone(),
+        };
+        *req = planned.request();
+        Some(planned)
+    }
+
+    /// The request for the current [`Self::send`].
+    fn request(&self) -> ProviderRequest {
+        let mut req = self.whole.clone();
+        if let Some(body) = self.turn.body(&self.send, &self.whole.body) {
+            req.body = body;
+            threads::add_beta(&mut req.headers);
+        }
+        req
+    }
+
+    /// Send, and send again as a whole conversation when the API refuses the
+    /// thread. The refusal comes before the model runs, so all it costs is a
+    /// round trip. Returns the answer and the request that got it.
+    async fn send(
+        &mut self,
+        state: &AppState,
+        ctx: &mut ForwardContext,
+        endpoint: &str,
+        mut req: ProviderRequest,
+        account: &AccountId,
+    ) -> Result<(reqwest::Response, ProviderRequest), reqwest::Error> {
+        loop {
+            let response = send_upstream(state, endpoint, &req).await?;
+            let status = response.status();
+            if status.is_success() {
+                // The answer can stream for minutes; the conversation is not
+                // needed for that.
+                self.turn.release();
+                self.whole.body = Bytes::new();
+                return Ok((response, req));
+            }
+            let now = std::time::Instant::now();
+            if !matches!(status.as_u16(), 400 | 404) {
+                self.known.put_back(&self.turn, account, &self.send, now);
+                return Ok((response, req));
+            }
+            let headers = response.headers().clone();
+            let body = response.bytes().await?;
+            let Some(next) = threads::after_refusal(&self.send, status, &body) else {
+                self.known.put_back(&self.turn, account, &self.send, now);
+                return Ok((rebuilt_response(status, headers, body), req));
+            };
+            ctx.log(format!(
+                "=== THREAD REFUSED {status} ===\n{}",
+                condense_error_body(&body)
+            ));
+            tracing::debug!(%account, sent = ?self.send, ?next, "message thread refused");
+            self.send = next;
+            req = self.request();
+        }
+    }
+
+    /// Remember a finished answer, so the next turn can go on from it.
+    fn record(self, account: &AccountId, body: &[u8], streamed: bool) {
+        if let Some(answer) = threads::Answer::read(body, streamed) {
+            let now = std::time::Instant::now();
+            self.known
+                .record(&self.turn, account, &self.send, answer, now);
+        }
+    }
+}
+
+/// A response whose body was read to look at it, whole again.
+fn rebuilt_response(status: StatusCode, headers: HeaderMap, body: Bytes) -> reqwest::Response {
+    let mut response = http::Response::new(body);
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    reqwest::Response::from(response)
+}
+
 /// Headers stripped from the upstream response before relaying. We never
 /// decompress (accept-encoding was dropped on the way up), so
 /// `content-encoding` passes through untouched; `content-length` is
@@ -4395,6 +4535,7 @@ async fn relay(
     account: AccountId,
     response: reqwest::Response,
     upstream_meta: Option<UpstreamMeta>,
+    threaded: Option<Threaded>,
 ) -> Response {
     let status = response.status();
     // Two header sets, deliberately: `headers` is what the CLIENT receives
@@ -4476,6 +4617,13 @@ async fn relay(
             raw_io_max_body,
             std::time::Duration::from_secs(state.config.proxy.forward_idle_timeout_secs),
             move |mut usage, captured, raw_captured, error, timing: sse::StreamTiming| {
+                // First: the client may already be sending its next turn.
+                if let Some(threaded) = threaded {
+                    let whole = raw_captured.total() == raw_captured.bytes().len();
+                    if status.is_success() && error.is_none() && whole {
+                        threaded.record(&account, raw_captured.bytes(), true);
+                    }
+                }
                 usage.mark_sub_speeds(&requested_speed);
                 // Provider failure = transport break OR a protocol-level SSE
                 // `error` event (arrives under a clean HTTP 200).
@@ -4577,6 +4725,9 @@ async fn relay(
                 return transient_response(&format!("upstream body read failed: {err}"));
             }
         };
+        if let Some(threaded) = threaded.filter(|_| status.is_success()) {
+            threaded.record(&account, &bytes, false);
+        }
         let usage = usage_from_json_body(&bytes);
         state.totals.record_usage(&account, &usage);
         ctx.log(format!(
