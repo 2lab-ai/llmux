@@ -955,6 +955,8 @@ struct App {
     keys_tx: Option<mpsc::Sender<KeysLoad>>,
     load_tx: Option<mpsc::Sender<Load>>,
     logs_asked: Option<Instant>,
+    /// When the client keys' numbers were last asked for.
+    keys_asked: Option<Instant>,
     /// The last change sent to the daemon, for a test without an event loop.
     #[cfg(test)]
     sent: Option<(String, serde_json::Value)>,
@@ -1015,6 +1017,7 @@ impl App {
             keys_tx: None,
             load_tx: None,
             logs_asked: None,
+            keys_asked: None,
             #[cfg(test)]
             sent: None,
         }
@@ -2860,11 +2863,23 @@ impl App {
         }
         self.keys.loading = true;
         self.keys.error = None;
+        self.keys_asked = Some(Instant::now());
         self.pending_keys = Some(KeysQuery {
             generation: self.keys.generation,
             window: self.keys.window,
             models,
         });
+    }
+
+    /// Ask again while the table is on screen: its numbers come from a
+    /// query, not with the view.
+    fn poll_keys(&mut self) {
+        const EVERY: Duration = Duration::from_secs(30);
+        let shown = self.screen == Screen::Usage && self.screens.usage.by == By::Key;
+        let due = self.keys_asked.is_none_or(|at| at.elapsed() >= EVERY);
+        if shown && due && !self.keys.loading {
+            self.request_keys_usage();
+        }
     }
 
     fn take_pending_keys(&mut self) -> Option<KeysQuery> {
@@ -2944,7 +2959,6 @@ impl App {
                 return self.request_keys_usage();
             }
             KeyCode::Char('f') => return self.open_keys_picker(),
-            KeyCode::Char('r') => return self.request_keys_usage(),
             _ => return,
         }
         .min(max);
@@ -3054,8 +3068,8 @@ impl App {
         }
     }
 
-    /// The redemption's question: `1` / `y` spends ONE reset, `2`, `n` and
-    /// Esc close it, and so does Enter — the mark stands on "keep it".
+    /// The redemption's question: `y` spends one reset, every other key
+    /// closes it.
     ///
     /// Closing is not abandoning: a redemption whose outcome is unknown stays
     /// held, and asking again offers the same id instead of a new one.
@@ -3697,7 +3711,7 @@ impl App {
         }
     }
 
-    /// The delete's question: `1` / `y` removes, everything else leaves it.
+    /// The delete's question: `y` removes, everything else leaves it.
     fn on_key_confirm_remove(&mut self, code: KeyCode, idx: usize, view: Option<&DashboardView>) {
         self.mode = Mode::Normal;
         if says_yes(code) {
@@ -4956,6 +4970,7 @@ async fn event_loop(
             _ = render.tick() => {
                 app.frame = app.frame.wrapping_add(1);
                 app.poll_logs();
+                app.poll_keys();
                 true
             }
             // Wakes only when the terminal actually has an event. Handle the one
@@ -5150,6 +5165,19 @@ fn frame_due(redraw: bool, copy_mode_before: bool, copy_mode_now: bool, input: b
 /// non-blocking readiness check), so a multi-byte paste is one redraw rather
 /// than one per byte. Returns whether anything warrants a redraw.
 fn drain_input(app: &mut App, first: Event) -> std::io::Result<bool> {
+    drain(app, first, || {
+        crossterm::event::poll(Duration::ZERO)?
+            .then(crossterm::event::read)
+            .transpose()
+    })
+}
+
+/// [`drain_input`] with the events that are ready handed out by `next`.
+fn drain(
+    app: &mut App,
+    first: Event,
+    mut next: impl FnMut() -> std::io::Result<Option<Event>>,
+) -> std::io::Result<bool> {
     let mut dirty = false;
     // Built once per drain: key handlers read the same frame the user saw.
     let mut view: Option<Option<DashboardView>> = None;
@@ -5157,9 +5185,10 @@ fn drain_input(app: &mut App, first: Event) -> std::io::Result<bool> {
     apply_event(app, first, &mut view, &mut dirty);
     // A key typed ahead must not answer a question that was never on
     // screen: what is left waits for the frame that shows it.
-    while (asks || !app.asks()) && crossterm::event::poll(Duration::ZERO)? {
+    while asks || !app.asks() {
+        let Some(event) = next()? else { break };
         asks = app.asks();
-        apply_event(app, crossterm::event::read()?, &mut view, &mut dirty);
+        apply_event(app, event, &mut view, &mut dirty);
     }
     Ok(dirty)
 }
@@ -5608,6 +5637,28 @@ mod tests {
         std::thread::sleep(Duration::from_millis(450));
         app.on_key_confirm_remove(KeyCode::Char('y'), idx, Some(&view));
         assert_eq!(app.take_pending_remove(), Some("claude:b@x.com".into()));
+    }
+
+    /// `d` on a risky setting and the `y` typed right behind it: the `y`
+    /// stays in the queue until the question has been drawn, and answers it
+    /// then.
+    #[test]
+    fn a_key_typed_ahead_waits_for_the_question_to_be_drawn() {
+        let mut app = remote_app();
+        with_settings(&mut app);
+        app.screen = Screen::Settings;
+        app.screens.settings.select("proxy.port");
+        let key = |c| Event::Key(press(KeyCode::Char(c)));
+        let mut queue = std::collections::VecDeque::from([key('y'), key('x')]);
+        drain(&mut app, key('d'), || Ok(queue.pop_front())).expect("drained");
+        assert!(app.asks(), "the question is open");
+        assert_eq!(app.sent, None, "and not answered");
+        assert_eq!(queue.len(), 2, "what was typed ahead waits");
+        // The next turn of the loop, after a frame.
+        let first = queue.pop_front().expect("the y");
+        drain(&mut app, first, || Ok(queue.pop_front())).expect("drained");
+        assert_eq!(app.sent.as_ref().map(|s| s.0.as_str()), Some("proxy.port"));
+        assert!(queue.is_empty());
     }
 
     /// Typed-ahead keys stop at a question: it is drawn before it is
@@ -7593,11 +7644,11 @@ mod tests {
         );
     }
 
-    /// Only `1` / `y` spend a reset: Enter (the marked "Cancel"), `2`, Tab
-    /// and any other key close the gate with nothing queued (review of #233
+    /// Only `y` spends a reset: Enter, every digit, Tab and any other key
+    /// close the gate with nothing queued (review of #233
     /// — the remove gate had this pinned by key, the reset gate only by text).
     #[test]
-    fn reset_gate_spends_only_on_1_or_y() {
+    fn reset_gate_spends_only_on_y() {
         let mut view = control_view();
         view.usage_controls
             .insert("codex:c@x.com".into(), control_doc(Some(3), None));

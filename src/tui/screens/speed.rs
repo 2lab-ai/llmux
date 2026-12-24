@@ -64,23 +64,23 @@ impl Sums {
     /// that had both.
     pub(crate) fn rate(&self) -> Option<f64> {
         (self.timed > 0 && self.took_ms > 0)
-            .then(|| self.output as f64 * 1_000.0 / self.took_ms as f64)
+            .then_some(self.output as f64 * 1_000.0 / self.took_ms as f64)
     }
 
     /// The same from the first output on. Under 50 ms of it the ratio means
     /// nothing.
     fn writing_rate(&self) -> Option<f64> {
         (self.measured > 0 && self.writing_ms >= 50)
-            .then(|| self.measured_output as f64 * 1_000.0 / self.writing_ms as f64)
+            .then_some(self.measured_output as f64 * 1_000.0 / self.writing_ms as f64)
     }
 
     /// Seconds to the first byte, on average.
     pub(crate) fn first(&self) -> Option<f64> {
-        (self.first_n > 0).then(|| self.first_ms as f64 / self.first_n as f64 / 1_000.0)
+        (self.first_n > 0).then_some(self.first_ms as f64 / self.first_n as f64 / 1_000.0)
     }
 
     pub(crate) fn failed(&self) -> Option<f64> {
-        (self.requests > 0).then(|| self.errors as f64 / self.requests as f64)
+        (self.requests > 0).then_some(self.errors as f64 / self.requests as f64)
     }
 }
 

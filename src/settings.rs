@@ -629,7 +629,8 @@ pub const FILE_ONLY: &[(&str, &str)] = &[
 ];
 
 /// A share of a quota as a person types it, everywhere the same: `98`,
-/// `98%` and `0.98` are one value. Never 0: that would stop everything.
+/// `98%` and `0.98` are one value, and `1` is 1 %. Never 0: that would stop
+/// everything.
 pub fn parse_share(typed: &str) -> Result<f64, String> {
     let (number, percent) = match typed.trim().strip_suffix('%') {
         Some(number) => (number.trim_end(), true),
@@ -638,7 +639,7 @@ pub fn parse_share(typed: &str) -> Result<f64, String> {
     let n: f64 = number
         .parse()
         .map_err(|_| format!("{typed:?} is not a percentage, like 98"))?;
-    let percent = if percent || n > 1.0 { n } else { n * 100.0 };
+    let percent = if percent || n >= 1.0 { n } else { n * 100.0 };
     if !(percent > 0.0 && percent <= 100.0) {
         return Err("must be above 0%, up to 100%".into());
     }
@@ -1337,6 +1338,7 @@ mod tests {
             assert_eq!(parse_share(typed), Ok(0.98), "{typed}");
         }
         assert_eq!(parse_share("1%"), Ok(0.01));
+        assert_eq!(parse_share("1"), Ok(0.01), "as 2 is 2 %");
         for typed in ["0", "0%", "101", "-5", "", "x", "NaN"] {
             assert!(parse_share(typed).is_err(), "{typed}");
         }

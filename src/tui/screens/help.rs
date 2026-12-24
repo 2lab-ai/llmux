@@ -45,12 +45,9 @@ pub(crate) fn keys(screen: Screen, screens: &Screens) -> Keys {
             ("g", "by conversation"),
             ("b", "read further back"),
         ],
-        Screen::Usage if screens.usage.by == By::Key => vec![
-            ("s", "split by"),
-            ("w", "how far back"),
-            ("f", "models"),
-            ("r", "ask again"),
-        ],
+        Screen::Usage if screens.usage.by == By::Key => {
+            vec![("s", "split by"), ("w", "how far back"), ("f", "models")]
+        }
         Screen::Usage if screens.usage.by == By::Account => vec![
             ("s", "split by"),
             ("w", "24 or 72 hours"),
