@@ -612,15 +612,6 @@ fn draw_kinds(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainChrome)
     kinds.sort_by_key(|(_, (_, _, folded))| !*folded);
     let mut group = None;
     for (i, (kind, lines, folded)) in kinds {
-        if group != Some(folded) {
-            let name = if folded { "hidden  " } else { "shown  " };
-            if x + name.len() as u16 > row.right() {
-                break;
-            }
-            group = Some(folded);
-            spans.push(muted(name));
-            x += name.len() as u16;
-        }
         let name = if kind.1.is_empty() {
             source(&kind.0).to_string()
         } else {
@@ -628,9 +619,18 @@ fn draw_kinds(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainChrome)
         };
         let text = look.text(&format!("{name} {}", kit::count(lines as u64)));
         let width = twolab_tui::text::width(&text) as u16;
-        if x + width > row.right() {
+        // The name of the group comes with its first kind, or not at all.
+        let label = match (group == Some(folded), folded) {
+            (true, _) => "",
+            (false, true) => "hidden  ",
+            (false, false) => "shown  ",
+        };
+        if x + label.len() as u16 + width > row.right() {
             break;
         }
+        group = Some(folded);
+        x += label.len() as u16;
+        spans.push(muted(label));
         spans.push(if folded { muted(text) } else { Span::raw(text) });
         spans.push(Span::raw("   "));
         main.hits
