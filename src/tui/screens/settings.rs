@@ -480,7 +480,7 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainCh
     if about.width > 0 {
         let lines = this
             .selected()
-            .map(|s| explain(look, s))
+            .map(|s| explain(look, s, about.width.saturating_sub(2)))
             .unwrap_or_default();
         let inner = Rect {
             x: about.x + 1,
@@ -607,33 +607,31 @@ fn value_spans(this: &Settings, setting: &Setting, now: u64) -> Vec<Span<'static
     spans
 }
 
-fn explain(look: &Look, setting: &'static Setting) -> Vec<Line<'static>> {
+fn explain(look: &Look, setting: &'static Setting, width: u16) -> Vec<Line<'static>> {
     let this = &look.screens.settings;
     let now = now_secs(look);
-    let fact = |label: &str, value: String| {
-        Line::from(vec![muted(format!("{label:<9}")), Span::raw(value)])
-    };
+    let fact = |label: &str, value: String| kit::fact(label, vec![Span::raw(value)], 9, width);
     let mut lines = vec![
         Line::from(bold(setting.name)),
         Line::from(setting.about),
         Line::default(),
     ];
     if let Some(v) = this.value(setting.key) {
-        lines.push(fact("now", setting.show(&v.running, now)));
+        lines.extend(fact("now", setting.show(&v.running, now)));
         if this.waits(setting) {
-            lines.push(fact("stored", setting.show(&v.value, now)));
+            lines.extend(fact("stored", setting.show(&v.value, now)));
         }
-        lines.push(fact("default", setting.show(&v.default, now)));
+        lines.extend(fact("default", setting.show(&v.default, now)));
     }
-    lines.push(fact("takes", takes(setting.kind)));
-    lines.push(fact(
+    lines.extend(fact("takes", takes(setting.kind)));
+    lines.extend(fact(
         "applies",
         match setting.applies {
             Applies::Now => "at once".into(),
             Applies::Restart => "after `llmux restart`".into(),
         },
     ));
-    lines.push(fact("in file", setting.key.to_string()));
+    lines.extend(fact("in file", setting.key.to_string()));
     lines
 }
 
@@ -840,7 +838,7 @@ mod tests {
         let effort = settings::find("codex.reasoning_effort").expect("setting");
         assert_eq!(
             s.edit_key(KeyCode::Enter, ""),
-            Some(Ask::Set(effort, json!("minimal")))
+            Some(Ask::Set(effort, json!("none")))
         );
 
         s.select("scheduler.seven_day_max");

@@ -515,10 +515,10 @@ fn table(width: u16, clients: bool) -> Columns {
     cols[IN] = Col::right("in", 6, 6);
     cols[OUT] = Col::right("out", 6, 7);
     cols[COST] = Col::right("cost", 7, 3);
-    cols[ACCOUNT] = Col::left("account", 12, 5);
+    cols[ACCOUNT] = Col::left("account", if width >= 170 { 18 } else { 12 }, 5);
     cols[CLIENT] = Col::left("client", client, 8);
     cols[KIND] = Col::left("kind", 8, 4);
-    cols[SESSION] = Col::left("conversation", 20, 2);
+    cols[SESSION] = Col::left("conversation", if width >= 170 { 30 } else { 20 }, 2);
     cols[TEXT] = Col::left("request", 0, 0);
     Columns::fit(cols, width, 18)
 }
@@ -851,7 +851,7 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainCh
     draw_list(frame, list, look, main);
     if detail.width > 0 {
         if let Some(item) = this.selected(feed) {
-            let lines = facts(look, item);
+            let lines = facts(look, this.rows[this.cursor.at].number, item, detail.width);
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), detail);
         }
     }
@@ -1024,7 +1024,7 @@ fn draw_sessions(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainChro
 
 /// Everything known about one request, grouped by question: what was it, how
 /// fast, what did it cost, what was asked.
-pub(crate) fn facts(look: &Look, item: &Item) -> Vec<Line<'static>> {
+fn facts(look: &Look, number: i64, item: &Item, width: u16) -> Vec<Line<'static>> {
     let stamp = format!(
         "{} {}",
         format::month_day(item.entry.at, look.ctx.tz_offset),
@@ -1064,11 +1064,7 @@ pub(crate) fn facts(look: &Look, item: &Item) -> Vec<Line<'static>> {
             Line::from(look.text(text)),
         ];
     };
-    let fact = |label: &str, value: Vec<Span<'static>>| {
-        let mut spans = vec![muted(format!("{label:<13}"))];
-        spans.extend(value);
-        Line::from(spans)
-    };
+    let fact = |label: &str, value: Vec<Span<'static>>| kit::fact(label, value, 13, width);
     let plain = |label: &str, value: String| fact(label, vec![Span::raw(value)]);
     let state = if *status >= 400 {
         colored(format!("failed with {status}"), THEME.fail)
@@ -1084,6 +1080,9 @@ pub(crate) fn facts(look: &Look, item: &Item) -> Vec<Line<'static>> {
         Span::raw("  "),
         state,
     ])];
+    if let Some(why) = why(look, number, item) {
+        lines.extend(fact("why", vec![colored(why, THEME.fail)]));
+    }
 
     let mut served = look
         .model(group.as_deref(), model.as_deref(), effort.as_deref())
@@ -1091,8 +1090,8 @@ pub(crate) fn facts(look: &Look, item: &Item) -> Vec<Line<'static>> {
     if *fast == Some(true) {
         served.push(Span::raw(" fast"));
     }
-    lines.push(fact("model", served));
-    lines.push(plain(
+    lines.extend(fact("model", served));
+    lines.extend(plain(
         "account",
         account.as_deref().map_or_else(
             || "none chosen".into(),
@@ -1102,44 +1101,46 @@ pub(crate) fn facts(look: &Look, item: &Item) -> Vec<Line<'static>> {
     if let Some(session) = item.session.as_deref() {
         let title = look.screens.feed.title(session);
         if let Some(title) = title {
-            lines.push(plain("conversation", one_line(&look.text(title))));
+            lines.extend(plain("conversation", one_line(&look.text(title))));
         }
-        lines.push(fact("", vec![muted(session.to_string())]));
+        lines.extend(fact("", vec![muted(session.to_string())]));
     }
     if let Some(client) = client_name.as_deref().or(tenant.as_deref()) {
-        lines.push(plain("client", look.text(client)));
+        lines.extend(plain("client", look.text(client)));
     }
-    lines.push(plain(
+    lines.extend(plain(
         "came in by",
         format!("{}, {method} {path}", via(*endpoint)),
     ));
     if let Some(kind) = kind.as_deref() {
-        lines.push(fact(
+        lines.extend(fact(
             "kind",
             vec![Span::styled(kind.to_string(), ui::kind_style(kind))],
         ));
     }
 
     lines.push(Line::default());
-    lines.push(plain("took", took(*duration)));
+    lines.extend(plain("took", took(*duration)));
     let ms = |ms: u64| took(Duration::from_millis(ms));
     if let Some(first) = ttfb_ms {
-        lines.push(plain("first byte", ms(*first)));
+        lines.extend(plain("first byte", ms(*first)));
     }
     if let Some(first) = ttft_ms {
-        lines.push(plain("first output", ms(*first)));
+        lines.extend(plain("first output", ms(*first)));
     }
     if let Some(rate) = ui::e2e_tps(tokens.as_ref(), *duration) {
         let mut value = format!("{rate:.0} tokens a second");
         // Counted from the first output on: thinking that was not shown may
-        // lie before it, so it is not the model's own speed.
-        if let (Some(ms), Some(t)) = (gen_ms.filter(|ms| *ms > 0), tokens) {
+        // lie before it, so it is not the model's own speed, and says
+        // nothing when most of the time went by before it.
+        let most = duration.as_millis() as u64 / 2;
+        if let (Some(ms), Some(t)) = (gen_ms.filter(|ms| *ms > most), tokens) {
             if t.output > 0 {
                 let rate = t.output as f64 * 1_000.0 / ms as f64;
                 value.push_str(&format!(", {rate:.0} once output began"));
             }
         }
-        lines.push(plain("speed", value));
+        lines.extend(plain("speed", value));
     }
 
     if let Some(t) = tokens {
@@ -1164,6 +1165,39 @@ pub(crate) fn facts(look: &Look, item: &Item) -> Vec<Line<'static>> {
         );
     }
     lines
+}
+
+/// What llmux noted when a request failed: the note stands beside it.
+fn why(look: &Look, number: i64, item: &Item) -> Option<String> {
+    let CompletedBody::Request {
+        account: Some(account),
+        ..
+    } = &item.entry.body
+    else {
+        return None;
+    };
+    if !item.failed() {
+        return None;
+    }
+    (1..=6)
+        .flat_map(|n| [number + n, number - n])
+        .find_map(|n| {
+            let note = look.screens.feed.get(n)?;
+            let apart = item
+                .entry
+                .at
+                .duration_since(note.entry.at)
+                .or_else(|_| note.entry.at.duration_since(item.entry.at))
+                .ok()?;
+            match &note.entry.body {
+                CompletedBody::Note { text, error: true }
+                    if apart < Duration::from_secs(1) && text.contains(account.as_str()) =>
+                {
+                    Some(look.text(text))
+                }
+                _ => None,
+            }
+        })
 }
 
 /// The tokens of a request and what each part costs at API prices.

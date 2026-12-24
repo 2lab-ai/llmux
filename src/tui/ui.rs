@@ -274,6 +274,8 @@ pub(crate) fn draw(
     // until here.
     if view.theme() == crate::config::TuiTheme::New && !super::no_color() {
         theme::paint(frame.buffer_mut(), Some(main), chrome.color_level);
+    } else {
+        screens::kit::plain_selection(frame.buffer_mut());
     }
 }
 

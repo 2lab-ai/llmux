@@ -239,9 +239,9 @@ fn serving(look: &Look, p: &Provider) -> Vec<Span<'static>> {
     let mut parts = Vec::new();
     match p.group.as_str() {
         "codex" if look.view.codex.available => {
-            parts.push(look.view.codex.model.clone());
+            parts.push(format!("model {}", look.view.codex.model));
             if let Some(effort) = &look.view.codex.effort {
-                parts.push(format!("always {effort}"));
+                parts.push(format!("effort always {effort}"));
             }
             if look.view.codex.fast {
                 parts.push("fast".into());
@@ -249,7 +249,7 @@ fn serving(look: &Look, p: &Provider) -> Vec<Span<'static>> {
         }
         "grok" if look.view.grok.available => {
             if let Some(effort) = &look.view.grok.effort {
-                parts.push(format!("always {effort}"));
+                parts.push(format!("effort always {effort}"));
             }
         }
         _ => {}

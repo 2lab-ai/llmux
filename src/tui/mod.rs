@@ -1756,8 +1756,11 @@ impl App {
         self.screens.requests.reading = true;
         let end = self.screens.requests.from;
         tokio::task::spawn_blocking(move || {
-            let stretch = screens::feed::read_back(&path, end)
-                .map_err(|e| format!("older requests cannot be read: {e}"));
+            let stretch = match screens::feed::read_back(&path, end) {
+                // No request was ever written down: that is all there is.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+                read => read.map_err(|e| format!("older requests cannot be read: {e}")),
+            };
             let _ = tx.blocking_send(Load::Requests(stretch));
         });
     }

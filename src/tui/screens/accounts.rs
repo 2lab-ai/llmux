@@ -322,12 +322,12 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainCh
     if about.width > 0 {
         let at = look.screens.accounts.cursor.at.min(accounts.len() - 1);
         if let Some(&i) = look.ctx.order.get(at) {
-            let lines = explain(look, i);
             let inner = Rect {
                 x: about.x + 1,
                 width: about.width.saturating_sub(2),
                 ..about
             };
+            let lines = explain(look, i, inner.width);
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         }
     }
@@ -504,16 +504,12 @@ fn account_cells(look: &Look, i: usize) -> Vec<Line<'static>> {
 
 /// The selected account, question by question: can it serve, will its quota
 /// last, what can be done.
-fn explain(look: &Look, i: usize) -> Vec<Line<'static>> {
+fn explain(look: &Look, i: usize, width: u16) -> Vec<Line<'static>> {
     let view = look.view;
     let now = look.ctx.now;
     let account = &view.snapshot.accounts[i];
     let gate = look.ctx.gates.get(i).copied().flatten();
-    let fact = |label: &str, value: Vec<Span<'static>>| {
-        let mut spans = vec![muted(format!("{label:<11}"))];
-        spans.extend(value);
-        Line::from(spans)
-    };
+    let fact = |label: &str, value: Vec<Span<'static>>| kit::fact(label, value, 12, width);
     let plain = |label: &str, value: String| fact(label, vec![Span::raw(value)]);
     let ago = |ms: u64| {
         let at = UNIX_EPOCH + Duration::from_millis(ms);
@@ -532,13 +528,13 @@ fn explain(look: &Look, i: usize) -> Vec<Line<'static>> {
                 .unwrap_or_default(),
         ),
     ])];
-    lines.push(fact("now", state(look.view, look.ctx, i)));
+    lines.extend(fact("now", state(look.view, look.ctx, i)));
     if let Some(failure) = account.auth_failure.filter(|_| !account.healthy) {
-        lines.push(plain(
+        lines.extend(plain(
             "why",
             format!("{}, {}", failure.cause.why(), ago(failure.at_ms)),
         ));
-        lines.push(plain(
+        lines.extend(plain(
             "to fix it",
             if failure.cause.needs_relogin() {
                 "press n and sign in as this account".into()
@@ -547,7 +543,7 @@ fn explain(look: &Look, i: usize) -> Vec<Line<'static>> {
             },
         ));
     } else if let Some(reason) = gate {
-        lines.push(plain(
+        lines.extend(plain(
             "because",
             select::blocking_reason(account, reason, &view.select_params, now),
         ));
@@ -562,7 +558,7 @@ fn explain(look: &Look, i: usize) -> Vec<Line<'static>> {
         if let Some(trouble) = reading(look, account, &account.seven_day) {
             value.push(muted(format!(", {trouble}")));
         }
-        lines.push(fact("week", value));
+        lines.extend(fact("week", value));
         let text = match week.outlook {
             Outlook::Dry { dry, short } => colored(
                 format!(
@@ -576,7 +572,7 @@ fn explain(look: &Look, i: usize) -> Vec<Line<'static>> {
             Outlook::Unknown => muted("too early in the week to tell"),
         };
         if week.even.is_some() {
-            lines.push(fact("this pace", vec![text]));
+            lines.extend(fact("this pace", vec![text]));
         }
     }
     let limits = select::effective_limits(account, &view.select_params);
@@ -585,7 +581,7 @@ fn explain(look: &Look, i: usize) -> Vec<Line<'static>> {
         own.push_str(&format!(", Fable at {}", format::percent(limits.1)));
     }
     let set = account.limits.seven_day_max.is_some() || account.limits.fable_weekly_max.is_some();
-    lines.push(fact(
+    lines.extend(fact(
         "limits",
         vec![Span::raw(own), muted(if set { "  its own" } else { "" })],
     ));
@@ -599,15 +595,15 @@ fn explain(look: &Look, i: usize) -> Vec<Line<'static>> {
             .and_then(|t| t.duration_since(now).ok())
             .map(|d| format!(" for {} more", pace::span(d)))
             .unwrap_or_default();
-        lines.push(plain("only for", format!("{}{until}", look.text(label))));
+        lines.extend(plain("only for", format!("{}{until}", look.text(label))));
     }
     if view::has_usage_controls(account.credential_kind) {
         let text = view::reset_detail(view.usage_control(&account.id.0), now);
-        lines.push(plain("credits", text));
+        lines.extend(plain("credits", text));
     }
     if let Some(ms) = account.login_expires_at_ms {
         let at = UNIX_EPOCH + Duration::from_millis(ms);
-        lines.push(plain(
+        lines.extend(plain(
             "login",
             match at.duration_since(now) {
                 Ok(left) => format!("valid for {}", pace::span(left)),
@@ -616,7 +612,7 @@ fn explain(look: &Look, i: usize) -> Vec<Line<'static>> {
         ));
     }
     if let Some(ms) = account.last_refresh_ms {
-        lines.push(plain("renewed", ago(ms)));
+        lines.extend(plain("renewed", ago(ms)));
     }
     if let Some(health) = view.poll_health(&account.id.0) {
         let last = health
@@ -630,10 +626,10 @@ fn explain(look: &Look, i: usize) -> Vec<Line<'static>> {
                 THEME.warn,
             ));
         }
-        lines.push(fact("quota read", value));
+        lines.extend(fact("quota read", value));
     }
     let totals = view.totals_for(&account.id.0);
-    lines.push(plain(
+    lines.extend(plain(
         "served",
         format!(
             "{} requests, {} failed",

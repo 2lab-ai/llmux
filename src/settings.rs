@@ -123,12 +123,14 @@ impl Setting {
 }
 
 const CODEX_EFFORT: Kind = Kind::Choice(&[
+    ("none", ""),
     ("minimal", ""),
     ("low", ""),
     ("medium", ""),
     ("high", ""),
     ("xhigh", ""),
     ("max", ""),
+    ("ultra", "the newest models; others use their strongest"),
     ("persistent", "gpt-6.3 only; others use their strongest"),
 ]);
 const GROK_EFFORT: Kind = Kind::Choice(&[
@@ -1034,6 +1036,288 @@ mod tests {
                 serde_json::to_value(&config).expect("json"),
                 "{} went back to its default and touched nothing else",
                 s.key
+            );
+        }
+    }
+
+    /// A field of the config that is neither a setting nor named here fails
+    /// this test, and a new field does not compile until it is listed.
+    #[test]
+    fn every_field_of_the_config_is_a_setting_or_is_left_out_on_purpose() {
+        use crate::config::schema::{
+            AgyConfig, ClaudeCodeConfig, CodexConfig, GeminiConfig, GptModelMapping, GrokConfig,
+            IdleProbeConfig, OpenRouterConfig, ProxyConfig, RawIoConfig, RemoteConfig,
+            RoutingConfig, SchedulerConfig, TuiGradient,
+        };
+        /// The names of all fields of a struct: no `..`, so none is missed.
+        macro_rules! fields {
+            ($found:ident, $prefix:literal, $of:ident, $ty:ident { $($field:ident),* $(,)? }) => {
+                let $ty { $($field: _),* } = $of;
+                $found.extend([$(concat!($prefix, stringify!($field))),*]);
+            };
+        }
+        // Lists, tables and structs of their own.
+        const TABLES: &[&str] = &[
+            "proxy",
+            "codex",
+            "claude_code",
+            "grok",
+            "openrouter",
+            "gemini",
+            "agy",
+            "scheduler",
+            "routing",
+            "raw_io",
+            "tui_gradient",
+            "remote",
+            "proxy.idle_probe",
+            "claude_code.gpt_model_mapping",
+        ];
+        const LEFT_OUT: &[(&str, &str)] = &[
+            ("version", "llmux writes it"),
+            ("pricing", "FILE_ONLY"),
+            ("paused_accounts", "`p` on Accounts"),
+            ("account_limits", "`L` on Accounts"),
+            ("events", "FILE_ONLY"),
+            ("client_keys", "FILE_ONLY"),
+            ("pools", "FILE_ONLY"),
+            ("account_pools", "`d` on Accounts"),
+            ("key_pools", "FILE_ONLY"),
+            ("default_pools", "FILE_ONLY"),
+            ("accounts", "Accounts"),
+            ("proxy.api_key", "secret"),
+            ("remote.host", "FILE_ONLY"),
+            ("remote.port", "FILE_ONLY"),
+            ("remote.api_key", "secret"),
+            ("codex.token_url", "for tests"),
+            ("gemini.token_url", "for tests"),
+            ("gemini.client_id", "the login's identity"),
+            ("gemini.client_secret", "secret"),
+            ("routing.claude_models", "FILE_ONLY"),
+            ("routing.codex_models", "FILE_ONLY"),
+            ("routing.grok_models", "FILE_ONLY"),
+            ("routing.openrouter_models", "FILE_ONLY"),
+            ("routing.gemini_models", "FILE_ONLY"),
+            ("raw_io.retention_days", "llmux never deletes"),
+            ("raw_io.legacy_import", "set by the import itself"),
+        ];
+        let config = Config::default();
+        let (proxy, codex, code, grok) = (
+            &config.proxy,
+            &config.codex,
+            &config.claude_code,
+            &config.grok,
+        );
+        let (openrouter, gemini, agy) = (&config.openrouter, &config.gemini, &config.agy);
+        let (scheduler, routing, raw_io) = (&config.scheduler, &config.routing, &config.raw_io);
+        let (gradient, remote) = (&config.tui_gradient, &config.remote);
+        let (probe, mapping) = (&proxy.idle_probe, &code.gpt_model_mapping);
+        let mut found: Vec<&str> = Vec::new();
+        let whole = &config;
+        fields!(
+            found,
+            "",
+            whole,
+            Config {
+                version,
+                proxy,
+                upstream,
+                codex,
+                claude_code,
+                grok,
+                openrouter,
+                gemini,
+                agy,
+                scheduler,
+                routing,
+                pricing,
+                raw_io,
+                email_anonymous,
+                tui_effects,
+                tui_theme,
+                claude_cli_version,
+                tui_gradient,
+                show_fable_weekly,
+                domain_abbrev,
+                quota_display,
+                paused_accounts,
+                account_limits,
+                events,
+                remote,
+                client_keys,
+                pools,
+                account_pools,
+                key_pools,
+                default_pools,
+                accounts
+            }
+        );
+        fields!(
+            found,
+            "proxy.",
+            proxy,
+            ProxyConfig {
+                port,
+                api_key,
+                forward_idle_timeout_secs,
+                max_request_bytes,
+                idle_probe,
+                claude_threads
+            }
+        );
+        fields!(
+            found,
+            "codex.",
+            codex,
+            CodexConfig {
+                upstream,
+                token_url,
+                default_model,
+                client_model,
+                fast,
+                reasoning_effort,
+                trace
+            }
+        );
+        fields!(
+            found,
+            "claude_code.",
+            code,
+            ClaudeCodeConfig {
+                gpt_model_mapping,
+                auto_classifier_model
+            }
+        );
+        fields!(
+            found,
+            "grok.",
+            grok,
+            GrokConfig {
+                upstream,
+                default_model,
+                client_model,
+                reasoning_effort,
+                trace
+            }
+        );
+        fields!(
+            found,
+            "openrouter.",
+            openrouter,
+            OpenRouterConfig {
+                upstream,
+                default_model
+            }
+        );
+        fields!(
+            found,
+            "gemini.",
+            gemini,
+            GeminiConfig {
+                upstream,
+                default_model,
+                client_model,
+                user_agent,
+                token_url,
+                client_id,
+                client_secret,
+                trace
+            }
+        );
+        fields!(found, "agy.", agy, AgyConfig { default_model });
+        fields!(
+            found,
+            "scheduler.",
+            scheduler,
+            SchedulerConfig {
+                seven_day_max,
+                usage_poll_secs,
+                usage_max_age_secs,
+                refresh_ahead_secs,
+                fable_weekly_max,
+                mode,
+                save_until
+            }
+        );
+        fields!(
+            found,
+            "routing.",
+            routing,
+            RoutingConfig {
+                enabled,
+                claude_models,
+                codex_models,
+                grok_models,
+                openrouter_models,
+                gemini_models,
+                default_group,
+                on_empty_group
+            }
+        );
+        fields!(
+            found,
+            "raw_io.",
+            raw_io,
+            RawIoConfig {
+                enabled,
+                retention_days,
+                hot_days,
+                legacy_import,
+                max_body_bytes
+            }
+        );
+        fields!(
+            found,
+            "tui_gradient.",
+            gradient,
+            TuiGradient {
+                speed,
+                claude,
+                codex,
+                max_effort
+            }
+        );
+        fields!(
+            found,
+            "remote.",
+            remote,
+            RemoteConfig {
+                host,
+                port,
+                api_key
+            }
+        );
+        fields!(
+            found,
+            "proxy.idle_probe.",
+            probe,
+            IdleProbeConfig {
+                enabled,
+                per_account_cooldown_secs,
+                sweep_secs,
+                stale_after_secs
+            }
+        );
+        fields!(
+            found,
+            "claude_code.gpt_model_mapping.",
+            mapping,
+            GptModelMapping {
+                opus,
+                sonnet,
+                haiku
+            }
+        );
+        for field in &found {
+            let ways = [
+                find(field).is_some(),
+                TABLES.contains(field),
+                LEFT_OUT.iter().any(|(key, _)| key == field),
+            ];
+            assert_eq!(
+                ways.iter().filter(|w| **w).count(),
+                1,
+                "{field}: a setting, a table or left out with a reason"
             );
         }
     }

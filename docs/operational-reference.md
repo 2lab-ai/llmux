@@ -12,7 +12,7 @@ This is the detailed, operational half of the docs: every command, the daemon/da
 | `restart` | Cooperatively drain a running daemon, then respawn it from this binary after an upgrade. |
 | `login [--api \| --codex \| --grok \| --openrouter [--paste] \| --gemini]` | Add a Claude account via browser OAuth; `--api` pastes an Anthropic API key; `--codex` runs the ChatGPT OAuth flow, falling back to importing `~/.codex/auth.json`, to add a Codex account; `--grok` runs the xAI device-code flow; `--openrouter` runs the OpenRouter OAuth PKCE flow in the browser and mints a long-lived `sk-or-v1-…` key. `--paste` (only with `--openrouter`) prompts for an existing key instead of opening a browser — and is also the automatic fallback when the browser flow cannot complete locally. `--gemini` prints a Google terms-of-service warning, then runs the Google (Antigravity) OAuth flow in the browser (callback on `localhost:51121`), falling back to importing the Antigravity CLI login ([Gemini backend](#gemini-backend)). |
 | `import [--from PATH \| --json JSON]` | Import credentials from a teamclaude config, `~/.claude/.credentials.json`, a Codex `~/.codex/auth.json`, an Antigravity CLI login (`~/.gemini/antigravity-cli/antigravity-oauth-token`), or inline JSON. |
-| `dashboard` | Attach to a running daemon and render its dashboard over HTTP. Read-only except manual account switch. |
+| `dashboard` | Open [the dashboard](#the-dashboard) of a running daemon, over HTTP. |
 | `env [--codex]` | Print shell exports for Claude Code, or OpenAI-compatible exports plus a Codex provider command. |
 | `status [--json]` | Show client/server/update sections plus per-account quota; exits 1 when no server is running. |
 | `accounts [-v]` | List configured accounts; `-v` adds quota/cooldown detail. |
@@ -31,395 +31,149 @@ This is the detailed, operational half of the docs: every command, the daemon/da
 | `me` | Show the pools your key walks on the target daemon, in walk order, with each pool's subscriptions (state, weekly use, time to reset, loan end) and which one served you last. Uses the key the CLI already sends: `remote.api_key` in remote mode, `proxy.api_key` locally; a default issued key is enough (see [Your own pools](#your-own-pools-llmux-me)). |
 | `api <path>` | Debug: GET an upstream path with the current account's credentials. |
 
-In the TUI: `s` switches account, `a` adds, `n` starts a new browser login, `r` removes (after a confirmation card above the footer that names the account under the cursor — `↑↓` moves it, `1`/`y` removes, any other key cancels, `Enter` included), `R` reloads config, `l` opens the logs tab, `p` opens the perf tab, `K` opens the keys tab (multi-tenant client keys + per-tenant usage; read-only — mutations go through `llmux key …`), `v` releases the mouse for the terminal's own selection ([Copy mode](#copy-mode)), `q` quits, and `j`/`k` or arrows navigate. For Codex accounts, `f` toggles fast (priority) mode, `m` cycles the model, and `e` cycles reasoning effort. The Grok group's `effort:` value on the same settings bar is click-cycled (or activated from the config tab's `grok.reasoning_effort` row): `bypass → none → low → medium → high → xhigh`, with the per-model clamp still applied at request time — `xhigh` rides through on `grok-4.6` and lands as `high` on `grok-4.5`. In the accounts overlay, `f` refreshes usage and `R` redeems one rate-limit reset (see [Usage controls](#usage-controls-refresh--resets)) — on MAIN those keys keep their old meanings (`f` codex fast, `R` reload config). Accounts rows are grouped Claude → Codex → Grok → OpenRouter → Gemini, and `V` (accounts overlay) switches between the table and the compact account list (see **Compact account list** under [Dashboard layout](#dashboard-layout-main)), and `o` (MAIN or the accounts overlay) toggles the order WITHIN each group between account name (the default; a natural, numeric-aware order — digit runs compare as numbers, so a block reads `ai`, `ai1`, `ai2`, … `ai10`, not `ai10`, `ai1`, `ai`) and the scheduler's next-pick order — the pane title reports which is active. Left-clicking an accounts row (dashboard or accounts tab) opens a scrollable modal with every detail recorded for that account — Esc closes it, and right-click still opens the row's context menu. The context menu (right-click an accounts row on the dashboard) is titled with that account and opens on the row below the click — above it when there is no room below, so it never covers the row — with each item's switcher key: `switch now` (`⏎`), `pause`/`resume` (`p`), `set limit` (`L`), `Pool…` (`d`, the switcher's pool picker for that account; it closes back to the dashboard) and `delete` (`r`, drawn destructive, behind the same confirmation card). `↑↓` move, `Enter` or a click runs the highlighted item, typing an item's key runs it, and any other key closes the menu. Items that cannot run are dim and skipped: `switch now` on a paused account (the scheduler refuses a paused target — resume it first), and every item once the account has left the pool. In the account switcher (`s`), `Enter` switches, `p` pauses or resumes, `L` edits the ceilings, `f` refreshes usage and `d` picks the highlighted subscription's pool ([Subscription pools](#subscription-pools)). In attach mode (`llmux dashboard`, or `server` attaching to a daemon), config-mutation keys `a`/`r`/`R` (reload) are disabled because they would act on the server host's config; `s` still works through `POST /llmux/switch`, and the usage controls work because they act on the daemon. Activity-panel mouse semantics are described under [Activity feed](#activity-feed).
+## The dashboard
 
-**Text fields.** The add-account key prompt (`a`), the per-account limits prompt (`L` in the switcher) and a config value edit are one-line text fields after a `❯`: `←`/`→` and `Home`/`End` (`Ctrl+A`/`Ctrl+E`) move the caret, `Ctrl+←`/`Ctrl+→` by word; typing, `Backspace` and `Delete` edit at the caret; `Ctrl+U`, `Ctrl+K` and `Ctrl+W` cut to the start, to the end and the word before the caret, and `Ctrl+Y` puts the cut back. A paste lands whole at the caret (bracketed paste — a line break in it never submits; outside a text field a paste types nothing — a pasted `y` never confirms a removal and a pasted `q` never quits — except into the keys picker's open filter, where its characters land as typed). A value wider than the field scrolls with the caret, `‹` or `›` marking the side with more. The key field draws one `∙` per character and never the key itself, in any frame; the limits field takes only digits, `,`, `.` and spaces, keeps its text when Enter finds an error, and Enter on an empty field returns the account to the global ceilings. The keys are listed in the `?` help under *text fields*.
+`llmux dashboard` opens the dashboard of the running daemon; `llmux server` starts a daemon with the dashboard in the same terminal. It has seven screens. `1`–`7`, `Tab` or a click opens one, `Esc` goes back and then Home.
 
-### Tab shortcut hints
+| Screen | What it answers |
+|---|---|
+| `1` Home | Is something wrong, how much quota is left and will it last, what today cost, what is running |
+| `2` Accounts | Every account: state, quota, reset credits, and everything you can do to it |
+| `3` Requests | Every request, live and past, with a filter, by request or by conversation |
+| `4` Usage | Cost, tokens and requests per hour, day or month, by model, provider, account or client key |
+| `5` Speed | Tokens a second, time to the first byte and failures per model, day by day |
+| `6` Logs | The daemon's log, live, with a filter and repeated lines folded |
+| `7` Settings | Every setting in one list, with what it does, its default and when a change applies |
 
-On MAIN (the dashboard), at terminal widths of **140 columns or more**, the
-single-row tab strip shows `[Esc] dashboard`, `[a] accounts`, `[g] stats`,
-`[U] usage`, `[K] keys`, `[p] perf`, `[l] logs`, `[s] sessions`, `[?] misc`,
-and `[c] config`, in that order. Inside an overlay, only `[Esc] dashboard`
-keeps a hint; the other tabs show their names because overlay keys have their
-own meanings (`g` changes granularity in Usage, for example). Return to MAIN
-with `Esc` before using a letter shortcut to open another surface. Below 140
-columns, all ten tabs keep their name-only labels on every surface. When
-even the names do not fit (below about 86 columns), the strip keeps the
-active tab in view and says how many tabs are hidden at each end — for
-example `misc 1›` at 80 columns — instead of cutting the last name off.
-Each tab's displayed hint and name share one clickable target; separators are
-not targets. These are existing keys, not new bindings or Tab/Enter navigation.
+Three keys work everywhere. `:` finds a screen, an account, a setting or a command by name and runs it. `?` lists the keys of the open screen. `q` quits. The bottom row shows the keys of the open screen, as many as fit; `… +N more` counts the rest.
 
-### Dashboard layout (MAIN)
+The top row says what is wrong now, worst first, and how many more things are (`35 requests failed at the provider in 5 minutes  and 1 more`). With nothing wrong it says `All good`. An account you paused is never on that list. If the daemon stops answering, the row says how old the screen is and the dashboard keeps trying.
 
-Top to bottom, the dashboard is always: header, tab row, accounts, scheduler
-and detail, models, activity, the group settings line, the status line and
-the key bar. Numbers keep their usual format everywhere.
+### Home
 
-The key bar at the bottom fits the terminal width: when it is too narrow for
-every hint, whole hints drop out (the least important first; `quit` and
-`back` stay longest) and the bar ends with `… +N more`, instead of the
-terminal cutting a hint in half.
+One line per provider: how much of its accounts' weekly quota is left together, and whether it lasts until the next reset if the week goes on as it began (`runs out in 1d 5h, 1d 4h before the next reset`). Under it one row per account that can serve, and one row that names the paused and signed-out ones. Under the quota or beside it, today's cost with the last 24 hours and the most expensive models. Below, the running requests first and then the newest ones.
 
-The dashboard draws in the daemon's theme: `new`, dark violet and the
-default, or `classic`, your terminal's own colours
-([TUI theme](configuration.md#tui-theme)). The layout, the text and the keys
-are the same in both. Attached to a daemon from before themes, the dashboard
-draws classic and the config tab's `theme` row is read-only.
-
-With `NO_COLOR` set to any non-empty value (<https://no-color.org>), the
-dashboard draws no colour at all, in either theme: every cell keeps your terminal's default
-colours, bold, dim, reversed and underline stay, and text that would be red
-(errors, failures, a nearly spent window) is bold instead. The two trend
-charts (tokens per day in `stats`, tokens/sec in `perf`) then mark every
-sample with its series' glyph — `*`, `+`, `x`, `o`, the same glyph in the
-legend — so four lines stay apart without colour.
-
-The status line (the row above the key bar) shows the last message for
-5 seconds, led by how it went: `✓ ok` (it worked, or it was accepted and is
-under way — `switching to …`), `! warn` (nothing happened or only part of it:
-cancelled, refused before trying, saved but live only after a restart, a
-stale read riding on a success) or `✗ fail`. The glyph and the word say it
-without colour too; under `NO_COLOR` a failure is also bold. A message wider
-than the terminal ends in `…`. A refresh of several accounts with failures
-(`f` in the accounts tab) is not squeezed into that row: it opens a card in
-the top-right corner, under the tab row — `fail` in its border,
-`✗ refresh: 1 ok, 5 FAILED`, then one line per failed account with its error
-and `+N more` past four lines. The card stays for 8 seconds (5 for a
-warning); a newer card replaces it, and at 64 columns or fewer it is a
-one-row banner instead. A left click on the card takes it down, and the row
-under it never gets that click; the card sits under modals, confirmation
-cards, the login picker and the footer, so it never hides a live prompt.
-
-A label that waits on a load — `loading sessions…` and then the title's
-`loading… N%` in the sessions tab, `· loading…` in the keys title,
-`loading raw record…` in the raw viewer — is still for 0.6 seconds after the
-load starts (a quicker load never moves), then a band of light passes across
-it every 4 seconds. The band is weight only — dim at rest, bold at its crest —
-so it also shows under `NO_COLOR`; the words never change. With
-`LLMUX_REDUCED_MOTION` set to any non-empty value the label is plain bold and
-its spinner holds still.
-
-Each pane and overlay section opens with a rule: two cells of `─`, its
-title, then `─` to the right edge (`── accounts · sort name · … ────`). A
-title too long for its row ends in `…`. The scheduler and detail band's top
-border opens the same way. Some terminals draw East-Asian Ambiguous glyphs
-two cells wide (a common setting with Korean, Japanese and Chinese locales).
-There `─` takes two cells, so a rule would run past the right edge. Start
-the dashboard with `LLMUX_AMBIGUOUS_WIDE=1` and the rules draw ASCII `-`
-instead (`-- accounts · sort name · … ----`). Each rule also stops a few
-cells short, by the extra cells its own `·` and `—` take there, so it ends
-at the right edge. Any other value, or none, keeps `─`. The dashboard reads
-the variable once when it starts, like `NO_COLOR`. It changes only the
-rules: table rows, gauges and the popups' box borders draw as before.
-
-- **Heights.** The header, the tab row, the settings line and the two bottom
-  rows take one row each. Accounts take one row per account plus two (title
-  and column header). Activity takes every row that is left, and at least 4
-  (its title and three entries). When the terminal is too short for all of
-  that, the accounts pane gives up rows first (it never goes below 3 rows),
-  and its title says how many accounts it cannot show — for example
-  `accounts · sort name · 21 (claude 14 · codex 4 · grok 2 · gemini 1) · +12 more`.
-  The title always lists the number of accounts per group, in table order —
-  on the accounts tab too, which also adds `+N more` when its table is cut.
-  A pane height you set by dragging a border still wins over these rules.
-- **Scheduler and detail band.** When it fits, the scheduler summary and the
-  selected account's details share one 7-row band. Its top border reads
-  `scheduler · poller … · totals …` and, further right, `detail`; when the
-  border has no room for `totals …`, the totals move to the end of the
-  `mode` row. Below it, the left column shows each group's `current` row,
-  then `next` and `mode` (then `load` and the Codex settings while rows are
-  left). The last switch gets a row of its own directly under the `current`
-  row of the group that switched — `{previous} → {reason}, {age} ago`,
-  starting under the account name — and that row is blank before any
-  switch, so the band never changes height on a switch. After a `│` the
-  detail column shows five lines: name · credential type · order · status,
-  the token line, the 7d window, the lifetime totals and the poll line
-  (`poll  ok 4s ago · next ~5m18s`) — the same text as before, uncut. The
-  sixth row (with both scheduler groups, `mode`) has no detail line: it
-  keeps only its `│`, so the bar runs unbroken down the band. Each band row
-  pairs one left line with one detail line. The detail lines start in one
-  column, set so the widest of
-  lines 2–5 ends at the right edge; a row whose left text is longer than
-  that starts its detail line just after its own text, with its own `│`.
-  Whether the band is used, and where every column sits, changes only on
-  a terminal width change, a
-  change to the set of accounts, a scheduler event (a switch, a failing
-  usage poll) or a count gaining a digit (for example `err` going from 999
-  to 1.0k). Moving the cursor does not change it, and neither does a clock
-  ticking, because the band keeps room for the widest form of everything
-  the cursor or the clock changes: the detail lines of every account the
-  cursor can select, and every countdown, age and time stamp at its widest
-  below 100 days (`99d23h`, a `MM-DD HH:MM` stamp). A value that grows past
-  that form — an age of 100 days or more — is never cut: the layout makes
-  room for it once. Event text — the current and previous account, the
-  switch reason, which group switched, the poll back-off list, the counts —
-  is measured as shown.
-  Below the needed width the dashboard keeps the previous 8-row scheduler
-  pane, with the 48-column detail pane beside it at 110 columns or more.
-  The same pane is used when the middle row gets fewer than 7 rows — dragged
-  shorter, or squeezed on a short terminal — so the band never loses a row.
-  With 27-character account ids the band fits 179 columns for every switch
-  reason: an automatic switch (`SevenDayOverThreshold`) needs 172 columns
-  on the Claude side and 160 on the Codex side. The detail `reset`
-  line and an account's `last failure …` lines never take a band row of the
-  automatic height; they appear in the rows you add by dragging the band
-  taller, when they fit (failure lines first). The 8-row pane shows the
-  `reset` line in its seventh row when the account has no recorded
-  failure, and the accounts tab's detail pane always shows it.
-- **Models.** When two or more models fit side by side, the models strip packs
-  them several to a line (for example, the top 5 on 3 lines): each entry
-  is the group, the model, the 10-cell share bar (the model's share of the
-  biggest model's tokens; `—` while no model has any), requests, tokens,
-  cost and last use, aligned in columns, and the title row adds a dim
-  `group · model · share · req · tok · $ · last` legend when there is room.
-  Counts take at most six cells and keep their unit: `999`, `1.2k`, `3.4M`,
-  then `154.6G`, `T` and up, and a count that would read `1000.0k` reads
-  `1.0M` (they used to stay in `M`, so the one-model-per-row table cut
-  243.6 billion tokens to `243578.5`). A percentage that cannot be computed
-  reads `—`. Costs in the strip and in the `stats` table are ledger-style:
-  grouped (`$112,293.04`; the old 9-cell column cut it to `$112293.0`), the
-  decimal point in one column, cents dimmer, and `—` for a model no rate
-  prices (it read `$0.0000`). Narrower terminals keep the one-model-per-row
-  table. In the `stats` tab, the model detail beside the table (110 columns
-  and wider) gives the cursored model's counts as a fact table: requests,
-  ok, errors and cost on the left, tokens in, tokens out, cache read and
-  cache write on the right, every figure right-aligned on its last digit,
-  and `—` for a cache class the upstream never reported or a cost no rate
-  prices. Every
-  packed entry reserves room for the widest `last` value (`N in-flight`),
-  so a model starting or finishing a request changes neither the strip's
-  height nor where its columns start (the second column used to slide
-  sideways with the first column's `last` text). Clicking a model in the
-  strip, packed or as a table row, opens the `stats` tab with that model
-  under the cursor.
-- **Header tail.** When the header does not fit its row, its last part —
-  `cfg <config path>` and the attach marker — moves to the right end of the
-  tab row. There your home directory is shown as `~`, and the marker reads
-  just `attached` when it names the same pid the header already shows
-  (`attached → pid N` for another pid; `pid ?` and `reconnecting` are shown
-  as before). If the tab row has no room either, the tail stays in the
-  header and competes for the row like everything else (next item). When
-  the whole header fits, nothing moves.
-- **Narrow header.** The header starts with the health verdict
-  (`[OK]`/`[WARN]`/`[FAIL]` and what it is about) and always keeps it
-  whole. On a row too narrow for the rest, whole items drop, least
-  important first: `cfg <path>`, the account count `·N`, the build tag
-  (`(preview …)`), the upstream, `pid`, the uptime, the port, the version;
-  the attach marker is kept longest. An item that does not fit whole gives
-  way to the next one that does, so nothing is cut in the middle — at 80
-  columns the header reads `[FAIL] … +2  llmux 0.2.26` and ends there,
-  where the terminal used to cut it off mid-item.
-- **Settings line.** One group per backend:
-  `sched <mode>  │  claude N acc  │  codex <model> effort:<e> fast:<f>  │  grok effort:<e>  │  gemini N acc`.
-  On a row too narrow for all of them, whole groups drop — the account
-  counts first, then grok, then codex; the scheduler mode stays — and `+N`
-  at the end says how many groups are not shown. A click on an underlined
-  value rotates the value drawn under the pointer (positions are measured
-  in terminal cells, so a wide model name does not shift them).
-- **Folding spent accounts (`z`).** Off by default. `z` on the dashboard
-  turns it on or off for this session, the same way `u` works, and while
-  it is on the key bar ends with `z fold`. It folds only the accounts the
-  scheduler holds back because their 7d usage is over the ceiling — the
-  ones whose status reads `7d 100.0% > 99%`. A `!` for any other reason (a
-  Fable limit, an auth failure) keeps the account in the table. The table keeps every other account in its usual order and
-  format, and each keeps its own `#`, so the numbers skip the folded ones.
-  The folded accounts are listed directly under the table, from its left
-  edge: one dim line of column names, then the accounts several to a line,
-  in table order, aligned in columns. The accounts title says how many were
-  folded, after the group counts. When all folded accounts have the same
-  status and the whole title fits the width (measured with the widest
-  `+N more` it could carry, so its shape does not change as rows get
-  hidden), it reads `· 7d spent 9 folded: 7d 100.0% > 99%` and the status
-  is shown only there. Otherwise it reads `· 7d spent 9 folded` and each
-  account shows its own status; that title must fit the same way. When
-  neither fits, the dashboard shows the full table. Each folded account
-  shows the same values as its table row, as text — the gauges lose only
-  their fill bar, so the reset time,
-  the `○`/`◑` marks, the percentage and its `!` stay. An account goes back
-  into the table as soon as its 7d usage drops under the ceiling. The
-  cursor still moves through every account in table order, a folded
-  account under the cursor is highlighted like a table row, and clicking
-  a folded account works like clicking its row. When the terminal is too
-  short, the block's last line reads `+N more` for the folded accounts it
-  cannot show (the lines used to stop at the pane's edge), and the title's
-  `+N more` counts the table rows that do not fit plus those accounts. The columns keep room for the
-  widest form of every value the clock changes (a reset countdown with
-  its `◑` mark, a Fable window resetting), so the block does not move as
-  time passes. The fold never makes the accounts pane taller.
-  When it is on but cannot help, the dashboard shows the full table and
-  the title says why: `· fold: nothing to fold` when no account is
-  7d-spent, `· fold: too narrow` when neither title nor even one folded
-  account per line fits the width, and `· fold: saves no row` when the
-  folded lines would not take fewer rows than the accounts they fold
-  (always the case with one or two spent accounts). Pressing `z` only says
-  `fold on` or `fold off`.
-- **Compact account list (`V`).** One row per account: a focus mark, a
-  glyph for what the account is doing, its name and, when the column has
-  room for every name, the state's word — `✗ error 401` (auth failed),
-  `◌ 7d spent` (over a ceiling until the window resets),
-  `◉ cooling 45m10s` (parked by a cooldown), `⠋ active` (the scheduler's
-  current account; the glyph turns, and holds still under
-  `LLMUX_REDUCED_MOTION`), `◦ ok` (eligible), `ǁ paused` and
-  `? stale` (usage too old to trust). A subscription lent to a key or a
-  named pool adds whose it is (`◦ ok · Dana`). The name is the table's short one
-  (no provider); two entries that would read the same — one email under
-  two providers — show their provider (`codex:me@example.com`). Every glyph is one cell wide, CJK
-  terminals included, so states differ by shape under `NO_COLOR` too. The
-  rows keep the table's order and run down, then across in as many
-  columns as fit (at least 14 cells each). The title keeps the sort and
-  the account count (and the group counts when they fit), adds a one-line
-  tally of the states with their glyphs (`✗ 1 error · ◌ 10 spent · ⠋ 2
-  active …`; a slot two states share reads `spent+cooling` or
-  `paused+stale`, and the tally drops whole counts with `…` when the width
-  runs out) and ends with `+N more` for the accounts that do not fit. The
-  account under the cursor (the switcher, a remove/reset card, the
-  context menu) is marked `›` and reversed, and the list moves to keep it
-  in view. A left click on an entry opens that account's detail modal and
-  a right click (dashboard) its context menu, exactly like its table row.
-  `V` on the accounts tab switches between the table and the list for this
-  session (the footer says `V compact` or `V table`); the dashboard uses the
-  list by itself whenever its table would show fewer than 5 account rows
-  and still hide some (at 80×24 the table showed 2 rows and `+19 more` of
-  21 accounts; the list shows 10). `z` folding does not apply while the
-  list is shown.
+`Enter` opens Requests, `a` Accounts. `u` switches the bars between left and used, `t` between how long until a reset and when it is; both keep for this session.
 
 ### Reading account quota columns
 
-`LEFT` means quota remaining; `USED` means quota consumed. The `7d` and
-optional `7d Fbl` gauges put `RESET` on the left of the header and the
-active meaning above the percentage on the right. These labels follow both
-the configured `quota_display` mode and the session-local `u` toggle. There
-is no `5h` column: no provider reports a 5h window any more, and since
-2026-11-10 llmux neither reads, stores nor gates on one.
+- **week**: the bar is what is left (or used, after `u`). The line in it is the even pace: where the bar would end if the week were used evenly. A bar that ends before the line is being used faster than that.
+- **left**: the percentage, or `not read yet`, `cannot be read` (the login ended), `pays by use` (an API key has no weekly quota).
+- **resets**: when the week starts again.
+- **runs out**: when the account is empty if the week goes on as it began, `no` when it lasts until its reset. Orange when it does not last.
+- **Fable**: what is left of the separate weekly Fable quota (Claude accounts).
+- **now**: `N running`, `next request` (the next one goes here), `ready`, or why it cannot serve.
 
-The time inside a weekly gauge is its reset countdown, shown bare and
-centered (`7d 10h`, or the absolute stamp under `t`); the header's `RESET`
-names it. A value that is not fresh carries its state glyph (`○` cold, `◑`
-stale, `!` poll-degraded) in the bar's last cell; in the narrowest bar the
-absolute stamp then shows its date only (`07/07`) rather than a time with
-its last digit cut. On the cursor row the bar's empty part is drawn
-without the row highlight, so the fill stays visible. Cold or unavailable
-cells show no reset time. The `rst` column
-described below counts **reset credits/grants owned**; it is not a
-countdown.
+There is no 5-hour column: no provider reports a 5-hour window any more, and since 2026-11-10 llmux neither reads, stores nor gates on one.
+
+### Accounts
+
+A row shows the account's plan, its state, its quota, its reset credits and the tokens it served; what does not fit drops from the right. The selected account is explained beside or under the table: why it cannot serve, what fixes it, its limits, its login and when its quota was read.
+
+`Enter` or a right-click opens the list of what can be done to it:
+
+| Key | What it does |
+|---|---|
+| `Enter` in the menu | Use this account next. A paused account has to be resumed first |
+| `p` | Pause or resume |
+| `L` | Its own limits: the share of the week, and of Fable, at which llmux stops using it |
+| `d` | Who it serves: everybody, one client key, or a named pool ([Subscription pools](#subscription-pools)) |
+| `f` | Read the quotas again, now |
+| `R` | Use one reset credit ([below](#usage-controls-refresh--resets)) |
+| `r` | Remove it, after a question that names it |
+| `i` | Everything the daemon knows about it, including its past sign-in failures |
+
+`n` signs in to a new account and `a` adds an Anthropic API key. All of this works the same on an attached daemon. `o` orders the accounts of a provider by name (`ai2` before `ai10`) or by which one is used next.
+
+### Requests
+
+One row per request, running ones on top. The number at the left edge is the status of a failed one. The selected request is explained beside the list, with why it failed, its timing and what each kind of token cost; `Enter` opens the recorded request and answer ([viewer](#raw-requestresponse-viewer)).
+
+`/` filters. Words match the model, the account, the client, the conversation and the text of the request. Fields narrow it:
+
+| Field | Examples |
+|---|---|
+| `status:` | `status:429`, `status:5xx`, `status:err` |
+| `took:`, `cost:`, `tokens:` | `took:>30s`, `cost:>1`, `tokens:>100k` |
+| `model:`, `effort:`, `provider:`, `account:`, `client:`, `kind:`, `session:`, `via:` | `kind:user`, `provider:codex`, `via:openai` |
+
+Terms on different fields all have to hold; two values of one field are alternatives (`status:429 status:5xx`); a leading `-` turns a term around (`-kind:subagent`); quotes keep words together. `e` shows only failures and `u` only what people typed; both are the same filter, typed for you.
+
+`g` groups the requests by conversation: when it ran, how many requests it took, on which models and accounts, what it cost. `Enter` on a conversation shows its requests.
+
+The list starts with what the daemon keeps in memory and reads further back from `activity.jsonl` as you scroll (`b` reads on at once). A dashboard attached to a daemon on another machine cannot read that file and says so.
+
+### Usage
+
+A chart of the last days with a table of the same numbers under it. `m` switches between cost, tokens and requests, `g` between hours, days and months, `s` between model, provider, account and client key. `←` `→` pick one bar, and the table then shows that hour, day or month.
+
+Costs are what the tokens would cost at the providers' API prices, sub-inferences and web searches included. They are an estimate, not your bill; a model without a known price shows no cost, never `$0`. Hours and days are the daemon machine's local time. The daemon keeps 72 hours, 180 days and all months.
+
+The client-key table has its own windows and model filter ([Keys usage](#keys-usage-windows-model-filter-durable-history)).
+
+### Speed
+
+One row per provider and model that answered at least ten requests: output tokens a second, time to the first byte, the share that failed, and the number of requests on the latest day with traffic. Beside each number is its trend over the last 7, 14, 30 or 90 days (`d`). Nothing here comes from test requests.
+
+- **tok/s** is output tokens over the whole duration of the requests, waiting included. The request's own page on the Requests screen also gives the speed once output began, when enough of the time lies after the first output to say so.
+- **first byte** is measured from when the serving attempt was sent to the provider: the time llmux spent choosing an account, renewing a login or waiting out a limit is not in it.
+- **failed** counts an answer that broke off in the middle as failed, although the client already had a `200`.
+- A day without requests is a dot, never a zero.
+- Codex fast mode is measured apart from the normal speed of the same model.
+
+The numbers come back from the request log after a restart and are kept for 90 days.
+
+### Logs
+
+The daemon's log, following new lines. The row under the filter names the kinds of lines that come most often. The two that llmux writes for every request, `routing` and `request finished`, start folded (`+`); a click or `x` folds or shows a kind. A line that repeats within a minute is one row with a count (`×6`).
+
+- `/` filters: words, `level:warn` (and worse), `from:auth` (which part of llmux), `account:`, `id:` (a request number), `model:`, `status:`, `-word`.
+- `w` keeps warnings and errors, `n` and `N` jump to the next and the previous one, `a` shows every line again.
+- `Enter` on a line about a request opens that request.
+- Moving up holds the list still while new lines arrive; `End` follows again.
+- `y` copies the line.
+
+The daemon keeps its last 5,000 lines in memory for this, and 1,000 warnings and errors beyond them (`GET /llmux/logs?after=N`). Attached to a daemon from before 2026-12-25, the screen reads the log file when the daemon is on this machine.
+
+### Settings
+
+Every setting in one list, searchable with `/` (`changed` lists the ones that differ from their default, marked with a dot). The selected one is explained beside the list: what it does, its value now, its default, what it takes, when a change applies and its name in the config file.
+
+`Enter` changes it. A switch flips at once, a setting with a few values opens the list of them, everything else a text field that says what it takes. `d` puts the default back. A change that can cut off traffic is asked about first.
+
+A change is checked by the daemon, stored in its config file, and either used at once or after the next `llmux restart`; the row says so (`3456 → 4000  after a restart`) until the restart has happened. The daemon checks with the same table the screen is drawn from (`src/settings.rs`, served by `GET /llmux/settings`), so a value the screen takes is a value the daemon takes. What is only in the file or behind another command (prices, model lists, client keys) is named at the end of the list.
+
+### Selecting text, copying, narrow terminals
+
+- `v` gives the mouse back to the terminal so you can select text with it. The screen holds still until `v` or `Esc`.
+- Below 170 columns the panes beside a list move under it or drop their least important columns. 80×24 is the smallest size every screen is laid out for.
+- Text fields move with `←` `→` `Home` `End` (`Ctrl+A` `Ctrl+E`) and by word with `Ctrl`; `Ctrl+U` `Ctrl+K` `Ctrl+W` cut and `Ctrl+Y` puts it back. A pasted line break never submits, and outside a text field a paste does nothing. An API key is drawn as dots, in every frame.
+- Colours follow the daemon's theme ([TUI theme](configuration.md#tui-theme)). With `NO_COLOR` set to anything (<https://no-color.org>), nothing depends on colour. `LLMUX_REDUCED_MOTION` stops the spinners. `LLMUX_AMBIGUOUS_WIDE=1` is for terminals that draw line glyphs two cells wide, as some do with Korean, Japanese and Chinese locales.
 
 ### Usage controls (refresh · resets)
 
-An external reset does not invalidate llmux's observed quota window, so a freshly reset account can keep reading as exhausted. The accounts surface owns the two explicit controls that fix that, and both act on the DAEMON — identically in local and attach mode. Two providers carry reset entitlements: **Codex** (ChatGPT rate-limit reset credits, read from WHAM) and **Claude** (usage-limit reset grants — the "Limit resets" card under claude.ai Settings → Usage — read from the same `/api/oauth/usage` document the poller uses, with `cedar_ember=1`). Grok, Gemini, API-key and OpenRouter accounts have none and answer 422.
+An external reset does not invalidate llmux's observed quota window, so a freshly reset account can keep reading as exhausted. Two controls fix that, and both act on the daemon. Two providers carry reset entitlements: **Codex** (ChatGPT rate-limit reset credits, read from WHAM) and **Claude** (usage-limit reset grants — the "Limit resets" card under claude.ai Settings → Usage — read from the same `/api/oauth/usage` document the poller uses, with `cedar_ember=1`). Grok, Gemini, API-key and OpenRouter accounts have none and answer 422.
 
-Claude grants are gated upstream on the client **surface and version**: the endpoint answers `ineligible_reason: surface` to an unidentified client and `cli_version` to a Claude Code identity below its floor, so llmux reads and redeems them as `claude-cli/<version> (external, cli)`. The version defaults to the one probed at ship time and is overridable with the `claude_cli_version` config key (see [configuration.md](configuration.md)) — if every Claude account starts reading `n/e (cli_version)`, raise it; no rebuild needed. No Claude redemption has been executed live as of 2026-10-06; the read path and the consume request/response shapes come from the claude.ai web bundle and a live read.
+Claude grants are gated upstream on the client **surface and version**: the endpoint answers `ineligible_reason: surface` to an unidentified client and `cli_version` to a Claude Code identity below its floor, so llmux reads and redeems them as `claude-cli/<version> (external, cli)`. The version defaults to the one probed at ship time and is overridable with the `claude_cli_version` config key (see [configuration.md](configuration.md)) — if every Claude account's credits start reading `not for this account (cli_version)`, raise it; no rebuild needed. No Claude redemption has been executed live as of 2026-10-06; the read path and the consume request/response shapes come from the claude.ai web bundle and a live read.
 
 
-- **Refresh.** `f` in the accounts overlay refreshes every supported account; `f` inside the `s` switcher refreshes the highlighted one; `llmux accounts refresh [ACCOUNT]` does the same from a shell. A refresh performs a real upstream usage read (no inference request is sent), bypasses scheduler eligibility and the idle-probe cooldown, and changes no pause/health/operator state. A failed read keeps the previous observation and reports the error — it never blanks the gauges. Entering the accounts surface requests ONE refresh when the reset inventory is missing or older than 60 s; `f` has no such floor. The daemon reads accounts one by one (up to 15 s each), so the CLI and an attached TUI wait up to 10 minutes for a refresh of every account and up to 4 minutes for any other control call. The TUI keeps drawing and taking keys meanwhile, but runs one control operation at a time.
-- **Subscription plan.** The daemon learns each account's plan by itself — no configuration. A Claude account's plan comes from `organization.rate_limit_tier` of Anthropic's `/api/oauth/profile` (read at daemon start, every 10 minutes while some account's plan is still unknown — an expired token is never used for the read — and every 6 h once all are known), a Codex account's from the `chatgpt_plan_type` claim of its access token. `GET /llmux/status` reports it per account as `plan` (a short label: `max20`, `max5`, `pro`, `promax`, …) plus the upstream value verbatim — `rate_limit_tier` for Claude, `plan_type` for Codex — and null when not known. `llmux status` prints it beside the remaining weekly quota (`max20 · 7d 66% left`), and the TUI detail pane names it on its first line (` <name> · <kind> · max20`). The plan is display data only: scheduling never reads it, and a bare `max` from an old credential is never read as x5 or x20.
+- **Refresh.** `f` on the Accounts screen reads every supported account again; `Read quota again` in an account's menu, or `llmux accounts refresh ACCOUNT`, reads one. A refresh performs a real upstream usage read (no inference request is sent), bypasses scheduler eligibility and the idle-probe cooldown, and changes no pause/health/operator state. A failed read keeps the previous observation and reports the error — it never blanks the bars. Opening the Accounts screen requests ONE refresh when the reset inventory is missing or older than 60 s; `f` has no such floor. The daemon reads accounts one by one (up to 15 s each), so the CLI and an attached TUI wait up to 10 minutes for a refresh of every account and up to 4 minutes for any other control call. The TUI keeps drawing and taking keys meanwhile, but runs one control operation at a time.
+- **Subscription plan.** The daemon learns each account's plan by itself — no configuration. A Claude account's plan comes from `organization.rate_limit_tier` of Anthropic's `/api/oauth/profile` (read at daemon start, every 10 minutes while some account's plan is still unknown — an expired token is never used for the read — and every 6 h once all are known), a Codex account's from the `chatgpt_plan_type` claim of its access token. `GET /llmux/status` reports it per account as `plan` (a short label: `max20`, `max5`, `pro`, `promax`, …) plus the upstream value verbatim — `rate_limit_tier` for Claude, `plan_type` for Codex — and null when not known. `llmux status` prints it beside the remaining weekly quota (`max20 · 7d 66% left`), and the Accounts screen has a `plan` column. The plan is display data only: scheduling never reads it, and a bare `max` from an old credential is never read as x5 or x20.
 - **Personal or team.** Each plan also says whether the account is a personal subscription or a seat in a team. A Claude account's answer comes from `organization.organization_type` of the same profile read — `claude_max` / `claude_pro` are personal, `claude_team` / `claude_enterprise` are team (the mapping Claude Code itself uses); a Codex account's from its plan word — `team`, `business`, `enterprise`, `edu` are team, `free`, `go`, `plus`, `pro`, `promax` personal. This matters because the label alone cannot tell them apart: a Claude Team seat can carry the `default_claude_max_5x` tier and so reads `max5`, like a personal Max x5. The label keeps that capacity meaning (consumers weigh it); a Claude tier that names no plan now falls back to the organization's plan word (`team`, `enterprise`, `pro`, `max`) instead of no label. `GET /llmux/status` adds `account_type` (`personal` / `team`, null when not known) and the Claude values behind it — `organization_type`, `plan_name` (Anthropic's own name for the plan, e.g. `Ultra` for Max x20) and `seat_tier`. Where it shows:
   - `llmux status`: `max5 team · 7d 66% left`, `max20 personal · 7d 66% left`; a plan word that already says team is not repeated (`team`).
-  - TUI accounts table (dashboard and accounts tab): a `plan` column (`max20`, `max5`, `pro`, `team`, `promax`, …; `?` = not read yet, `-` = a provider without plans — Grok, Gemini, OpenRouter, API keys) and a `type` column right after `account`. `type` names team seats only — `team` in the accent color — and stays blank for a personal subscription, the default; with no team seat in the pool there is no `type` column at all. `plan` appears only when the daemon reports a plan for some account. When the row does not fit, `status` shrinks first (20 → 8), then `type` drops, then `plan`, then the [`pool`](#subscription-pools) column, and only then does the `account` column clip; the `z` fold block leaves `plan` and `type` out and keeps `pool`.
-  - TUI detail pane first line: ` <name> · <kind> · max5 team` for a team seat, ` <name> · <kind> · max20` for a personal one; the account modal's `plan` row adds the upstream values (`max5 team · org claude_team · tier default_claude_max_5x · seat … · named "…"`). `llmux status` and the web console both identify personal seats explicitly.
+  - The Accounts screen: a team seat reads `max5 team`; `i` in an account's menu shows the upstream values too.
   - [Web console](web-dashboard.md) administrators see the plan and type (팀 or 개인) below the account name in 구독 when known. Hover that line for upstream values.
   - The same email address cannot yet hold a personal login and a team login side by side: Claude accounts dedupe by `account_uuid`, which the two logins share, so the second login replaces the first (the row then shows the new plan and type).
-- **Reset inventory.** The accounts table gains an `rst` column and the detail pane a `reset` line: `3` resets owned, `3*` owned but upstream currently reports none applicable, `?` not observed yet, `n/e` a Claude account the server declared ineligible on this surface (the detail pane names the reason), `—` a provider with no resets at all. Unknown is never rendered as `0`. The detail line also carries the **expiry** of the soonest live credit/grant — absolute local time plus countdown — and, for Claude, when the weekly window resets. `llmux accounts resets ACCOUNT` prints the same inventory with per-credit detail: every credit's `expires` line shows the local time, the countdown and the raw upstream timestamp (Codex credits and Claude grants alike; a Claude grant also says which windows it clears and how many uses remain).
-- **Redeem one reset.** `R` in the accounts overlay opens a confirmation on the first row whose provider has resets — in a roster that lists Claude accounts before Codex that is a Claude row, so read the account name in the prompt and move with `↑↓`/`j k` before pressing `1` or `y`; a held (unresolved) redemption pins the gate to its own account. The confirmation is a card above the footer that names the account, its reset inventory and the single reset it spends for as long as it is open (the status line repeats it for five seconds), followed by two numbered choices: `1) Redeem one reset` and `2) Cancel`, with the keys each takes (`r` still removes an account — the redemption is deliberately the shifted key). When the server reports 0 applicable resets, the card (and `llmux accounts reset`, before its prompt or its send) warns that upstream may answer `nothing_to_reset` or `no_credit`. `1` or `y` redeems the credit that expires first; any other key — `2`, `n`, `Esc`, and `Enter`, because the mark rests on Cancel — closes the dialog. A held redemption is named on the card with its request id, and `1`/`y` retries that id. This includes one only the daemon still holds, for example after a TUI restart. `llmux accounts reset ACCOUNT` is the shell equivalent and refuses on a non-TTY without `--yes`. A new redemption requires a fresh entitlement read showing a redeemable credit; unknown or zero inventory refuses before any redemption is attempted. Codex redeems through WHAM's `consume`; Claude posts `{program, grant_id, request_id}` to the account organization's `reset_rate_limits` route (the organization id is read from the profile endpoint first — a failure there spends nothing). A Claude grant is redeemable only while the server reports it `usable_now` (the projected credit status `available`); `blocked` means a grant that only applies once a limit is hit.
+- **Reset inventory.** The `credits` column and the selected account's `credits` line say how many resets it owns, how many are usable now, when the first one ends, and why one cannot be used. What was not read is never shown as 0. `llmux accounts resets ACCOUNT` prints the same inventory with per-credit detail: every credit's `expires` line shows the local time, the countdown and the raw upstream timestamp (Codex credits and Claude grants alike; a Claude grant also says which windows it clears and how many uses remain).
+- **Redeem one reset.** `R` on the Accounts screen asks about the selected account: the question names it, its credits and what one spends. `1` or `y` uses the credit that ends first; `2`, `n`, `Esc` and `Enter` keep it, because the mark rests on keeping. When the server reports none usable now, the question (and `llmux accounts reset`) says that the provider may answer `nothing_to_reset` or `no_credit`. A redemption whose outcome is unknown is named with its request id, and `1`/`y` then asks about that same one, also when only the daemon still holds it, for example after the dashboard was restarted. `llmux accounts reset ACCOUNT` is the shell equivalent and refuses on a non-TTY without `--yes`. A new redemption requires a fresh entitlement read showing a redeemable credit; unknown or zero inventory refuses before any redemption is attempted. Codex redeems through WHAM's `consume`; Claude posts `{program, grant_id, request_id}` to the account organization's `reset_rate_limits` route (the organization id is read from the profile endpoint first — a failure there spends nothing). A Claude grant is redeemable only while the server reports it `usable_now` (the projected credit status `available`); `blocked` means a grant that only applies once a limit is hit.
 - **Idempotency.** The client mints the redemption's request id, prints it before sending, and holds it until a terminal outcome (`reset`, `already_redeemed`, `nothing_to_reset`, `no_credit`, and for Claude `cooldown` — a post-reset cooling period, nothing spent). Claude's `unavailable` answer is treated as uncertain, exactly as the web client does: retry with the same id. Closing the TUI dialog does not abandon a pending redemption, and a retry reuses the SAME id — a fresh key could spend a second reset. On an uncertain outcome the CLI prints the exact `--request-id` invocation to repeat. Only the daemon's own typed refusal (busy, no redeemable credit, unsupported, unknown or replaced account, invalid request, receipt not saved) means that nothing was sent: it is reported as `refused` (the CLI adds the request id), and the TUI drops the request it had just created. A refused retry never drops the earlier request, which may have been spent. Every other error answer, such as a proxy's 502 page, is an unknown outcome: the id is kept and named for the retry. `already_redeemed` means the replay spent nothing extra. If the follow-up usage read fails after a successful redemption, that is a success with a stale-read warning, not a retryable failure. If the account was replaced while its redemption was in flight, the outcome is still reported and the new account's reset data stays untouched.
-- **Forced switch.** Selecting an account with `s` (or `POST /llmux/switch`) refreshes that account's usage BEFORE committing, including when it is already the active account — re-selecting is how you force a fresh read. The client no longer pre-judges eligibility from cached windows (a stale 100% could otherwise block the very switch that refreshes it); the pool remains the authority on pause, auth and cooldown, and a failed pre-switch refresh is shown as a separate warning rather than as a failed switch.
+- **Forced switch.** `Use next` in an account's menu (or `POST /llmux/switch`) refreshes that account's usage BEFORE committing, including when it is already the active account — re-selecting is how you force a fresh read. The client no longer pre-judges eligibility from cached windows (a stale 100% could otherwise block the very switch that refreshes it); the pool remains the authority on pause, auth and cooldown, and a failed pre-switch refresh is shown as a separate warning rather than as a failed switch.
 
-`n` (from the accounts overlay or the account switcher) opens a provider picker — Claude (Anthropic OAuth), Codex (ChatGPT OAuth), Grok (xAI device code — it prints the verification URL and user code, best-effort opens the browser, then polls), OpenRouter (PKCE minting an `sk-or-v1-…` key), Gemini (Google OAuth — it prints the same terms-of-service note as `llmux login --gemini` first, see [Gemini backend](#gemini-backend)). The picker is a card above the footer with one numbered row per provider and how its sign-in runs: `1`–`5` runs that provider's flow at once, `↑↓`/`j k` move (stopping at the ends), `Enter` runs the marked one, and any other key cancels. The OAuth flow runs in the client that owns the keyboard, and the minted credential is injected into the daemon — in-process locally, over `POST /llmux/inject-account` when attached — so the account serves traffic without a restart and `n` is live in attach mode too. On a client with no browser (a headless SSH session), `n` refuses with the `llmux login` fallback hint instead of starting a flow that would hang.
+### Signing in from the dashboard
+
+`n` on the Accounts screen asks which provider: Claude (Anthropic OAuth), Codex (ChatGPT OAuth), Grok (xAI device code: it prints the address and the code, opens the browser when it can, then waits), OpenRouter (a browser login that makes an `sk-or-v1-…` key) or Gemini (Google OAuth, after the same terms-of-service note as `llmux login --gemini`, see [Gemini backend](#gemini-backend)). `1`–`5` starts one at once. The OAuth flow runs in the client that owns the keyboard, and the minted credential is injected into the daemon — in-process locally, over `POST /llmux/inject-account` when attached — so the account serves traffic without a restart and `n` is live in attach mode too. On a client with no browser (a headless SSH session), `n` refuses with the `llmux login` fallback hint instead of starting a flow that would hang.
 
 **Login identity and re-login.** A Claude OAuth login identifies the account by the `accountUuid` on its profile. If the profile fetch fails, or the profile carries no stable `accountUuid`, the login now **errors and saves nothing** — the freshly minted tokens are discarded with it — instead of storing an unidentified placeholder account that the next login would duplicate rather than update; re-running the login is the remedy. An identified profile with no email is named after its uuid. **Logging in again with an account you already have replaces the credentials in place and keeps the established local account name**, even if the profile email has since changed: operator pause, per-account limits, quota windows, cooldowns, in-flight leases and the sticky current selection are all keyed by that name, so a rename would silently resume a paused account and drop its ceilings. The account name is a stable local label, not a mirror of the current profile email. On a running daemon the re-login takes effect without a restart, and a credential that ACTUALLY changed also clears an authentication-failure bench back to healthy — re-applying byte-identical credentials (a pause toggle, an `import`, a re-inject of the same bytes) never resurrects a failed account. Work that started before the re-login and carries the retired credential — an in-flight request's 401, a dead refresh token, a background refresh or usage poll — is discarded rather than applied, so it can no longer re-bench the account or overwrite the fresh credential in memory or in the config file; a genuine 401 from the CURRENT credential still benches the account. Design detail and the races behind these guards: [re-login trace](keys-history/relogin-trace.md).
-
-### Stats tab (models ledger)
-
-The `stats` tab (`g`) lists every model with `group`, `model`, `req`, `ok/err` (completed and failed requests), `in`/`out` tokens, the API-equivalent `$`, `last` (time since the model's last completed request) and `if` (requests in flight now). From 110 terminal columns a detail pane for the highlighted model sits beside the table, and from 196 columns a `cache` (cache-read tokens) column joins before `last`. When the table is too narrow to give a model name 20 cells, `last` goes first (the detail pane still shows it), then `ok/err` shrinks from 13 cells to 9. `if` is always shown.
-
-### Usage tab (calendar usage + cost)
-
-The `usage` tab (`U`, or click the tab bar) shows calendar-bucketed usage over the persisted request history: hourly, daily, or monthly buckets (`g` cycles), each bucket broken down per model with request count, the four token classes (input / output / cache read / cache write), and the API-equivalent USD cost per model and per bucket. The table scrolls by row (a bucket row plus one per model): `j`/`k` (or arrows, the mouse wheel) step to the next or previous bucket, at most a page at a time, so a bucket taller than the screen is read a page at a time; `PgUp`/`PgDn` move a page and `Home`/`End` jump to the top and to the last model. When the rows overflow, a scrollbar in the table's last column shows where you are (it counts the same rows) — click the track to jump, drag the thumb to scroll, and the table lands on that row; the title's **ALL** count and sums include every bucket returned by the daemon for the current granularity, including buckets outside the viewport — not just the first displayed date. Scrolling changes the top/displayed bucket, not the ALL totals, and is not a date filter or date selection. The existing spare footer status row identifies that top bucket when no flash status or modal owns it; real status messages take precedence. The title keeps `≈ API-equivalent estimate · NOT ACTUAL BILL` visible independently of the footer (`≈ API est. · NOT BILL` below 160 columns, shortened further to `≈API est/NOT BILL` when needed to keep the ALL count, token/cost totals, and `(+unpriced)` qualifier together; the narrowest form, `≈API est/NOT BILL · ALL <n> <granularity> · <tok> tok <cost>`, is exactly as wide as the title before these labels, so it fits wherever that title fit). Retention: hourly buckets cover the trailing 72 h, daily buckets 180 days, monthly buckets are unbounded (all replayed history from `activity.jsonl`). Day/month boundaries follow the daemon's local calendar; costs are API-equivalent estimates priced with the daemon's `pricing` overrides — not a bill. Amounts render ledger-style — decimal points aligned to one column (up to $999,999 per bucket), thousands separators, integer digits emphasized over the dimmer fraction digits, per-model rows a tier darker than bucket totals. A model with no known rate shows `—` instead of a cost, its bucket total is marked `+?`, and the title gains `(+unpriced)` — a missing rate is never rendered as a free `$0`. The same rows are served to attach clients on `GET /llmux/dashboard` (`usage_stats`), so local and remote render identically.
-
-**Sub-inferences under their own model.** A Claude response can report work that ran outside its top-level `usage` in `usage.iterations`: an advisor call (`advisor_message`, on the advisor's model), a context compaction (`compaction`, on the request's model) or, when a fallback model served the turn, each declined attempt (on the model that declined). Anthropic bills each at its own model's rates and leaves it out of the top-level counters — a declined attempt only when it streamed output or its refusal category is `bio`, `frontier_llm` or `reasoning_extraction` (named on the response's `fallback` block; an attempt whose block cannot be matched counts only if it streamed output) — so llmux books it the same way: its tokens and cost land under that model's row in every aggregate — the per-model rows, the `usage` tab, tokens per day, the windowed heatmap, account, client and tenant totals, and the keys usage store — and it never counts as a request (such a row can show `0` requests with tokens). A request's activity line keeps its own model and top-level token columns, while its token total and `$` include its sub-inferences (the expanded detail lists each with its model, tokens and cost), so the per-request costs add up to the per-model rows; the same goes for the `request finished` log line, the per-request `cost_usd` (and additive `sub_usage`) on `GET /llmux/dashboard`, and the per-account lifetime tokens in `/llmux/status`. Each model row on `GET /llmux/dashboard` also reports `sub_cost_usd`, the part of its cost booked from sub-inferences, so `(cost_usd − sub_cost_usd) / requests` is its average request cost. A turn a fallback model served is recorded under the model that served it (the response's `model`), since its top-level usage is that model's. Since 2026-11-11 (#278); older history has no sub-inferences recorded.
-
-**Cache-write TTLs and web searches.** A response that reports its cache writes by TTL — Claude `usage.cache_creation.ephemeral_1h_input_tokens`, OpenAI `input_tokens_details.cache_write_tokens_details.ttl_12h_tokens` — has the extended part (1 hour / 12 hours) priced at that TTL's rate and the rest at the default (5-minute / 30-minute) rate; a Claude response's server web searches (`usage.server_tool_use.web_search_requests`) add $10 per 1,000 ([models.md](models.md#current-claude-reference-prices)). The cache-write column still shows every write; the expanded activity detail adds `(extended N)` and `web_search N` when the response reported them, and its cost line a `web_search` part. Every priced aggregate — the per-model rows, the `usage` tab, the tenant totals and the keys usage store — keeps the extended-write count and the search count, so it prices as the sum of its requests (a model row's `sub_cost_usd` prices its sub-inferences' extended writes the same way). On a fallback-served turn the split is the serving attempt's, like the other top-level counters. Known under-count: when a stream's final `message_delta` reports a larger cumulative `cache_creation_input_tokens` but no `cache_creation` split object, the increment over the last reported split is priced at the 5-minute rate. On `GET /llmux/dashboard` they are the additive `cache_creation_extended` and `web_search_requests` fields of a request's `tokens` (and of each `sub_usage`), of `model_usage`, `usage_stats` and the tenant model cells, absent when not reported (or 0). `activity.jsonl` carries them in `tokens`, absent when not reported, so older lines load unchanged and price as before. Since 2026-11-11 (#278); earlier history has no split and keeps the default-TTL price.
-
-**Price classes.** Each request is priced with the rates the provider applies to that one request ([models.md](models.md#per-request-price-classes)): a long-context prompt (OpenAI over 272,000 tokens, xAI 200,000 or more, Claude Haiku 5.5 over 100,000 — input plus cache reads plus cache writes) bills the whole request at the long rates, a codex Fast request at the Fast rates, and a request on a model with a dated price change at the rates of its own UTC day (Gemini 4 Argon and Carbon and `gpt-5.6-sol` from 2026-12-01, Gemini 3.8 Flash from 2027-01-01, Gemini 4 cache writes from 2027-01-12). Claude fast mode (2× on Fable 5.2, Mythos 5.2, Opus 5.5, Opus 5 and Opus 4.8) and US-only inference (1.1× on Claude 4.6 and later, on top of everything else) are priced from what the response reports, `usage.speed` and `usage.inference_geo`; a codex request's Fast tier is the requested `codex.fast` (`service_tier: "priority"`), because the codex backend does not report the tier that served it: on 3,272 priority requests captured on 2026-09-08 and 2026-09-10 every `response.completed` said `"default"` (and `response.created` `"auto"`). The recorded `fast` flag (activity rows, the perf tab's fast series, `activity.jsonl`) is that served tier, so Claude fast-mode requests now count as fast there too. The daemon resolves the request's class once, when it records the request, before its `request finished` line, and each sub-inference's class from its own prompt, model and speed — its iteration's reported `speed`, else the speed the request asked for that fallback attempt (the `fallbacks[]` entry's override, else the request's `speed`), standard for an advisor call, the request's served speed for a compaction — with the request's geography ([models.md](models.md#per-request-price-classes)). `activity.jsonl` keeps it as `price_class` on the line and on each `sub_usage` entry (absent for the standard class, so older lines load unchanged and price as before). Every priced aggregate — the per-model rows, the `usage` tab, the tenant totals and the keys usage store — keeps the tokens of each non-standard class apart, so it prices as the sum of its requests; a model row's `sub_cost_usd` does the same for its sub-inferences. The expanded activity detail shows a `rates` line (`long context`, `fast`, `rates from 2026-12-01`) when the request was not standard. On `GET /llmux/dashboard` a request carries the additive `price_class` (absent when standard) and `model_usage`, `usage_stats` and the tenant model cells carry the additive `price_classes` list: each non-standard class with its tokens and its own `cost_usd`; the rest of the row is the standard class. Since 2026-11-12 (#278); older history is the standard class.
-
-**Unbilled refusals.** Anthropic does not bill a refusal that arrives before any output unless its `stop_details.category` is `bio`, `frontier_llm` or `reasoning_extraction` ([refusals and fallback](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback), "How refusals are billed"). A Claude response with `stop_reason: "refusal"`, no output tokens and (on a stream) no content delta relayed, in any other category or a `null` one, is recorded with the `unbilled` price class: its tokens stay in every count, and it costs 0 on its activity row and in every aggregate, the keys usage store included. A billed category, or a refusal after streamed output, is priced like any request. Declined attempts inside a fallback turn already followed the same rule. Not covered: the Agent SDK bridge (Claude through `llmux run --codex`) reports every turn as `end_turn`, so a refusal there is still priced. Since 2026-11-12 (#283).
-
-### Logs tab
-
-The `logs` tab (`l`, or click the tab bar) pages through the daemon's
-recent log lines — the newest 500 — in a pager: long lines wrap instead of
-being cut, `~` marks the rows past the last line, and the bottom rule says how
-far down you are (`NN%`). It opens on the newest line and follows new ones
-(the title says `following`); `↑`/`↓`/`j`/`k`, `PgUp`/`PgDn`, `Home` and the
-mouse wheel scroll back and hold the view still (`scrolled back — End
-follows`), and `End`, or scrolling down to the last line, follows again.
-Lines that leave the 500-line ring while you read move the text up by as
-much. Before the first line arrives it says `no log lines yet` — locally and
-attached — instead of showing an empty pane. `l`/`Esc` goes back, `q` quits.
-
-Drag across the lines with the left button to select them (drawn reversed;
-dragging past the top or bottom edge scrolls). Releasing copies the
-selection — exactly the cells shown, one line per row — through the same
-clipboard path as the raw viewer's copy buttons (`pbcopy`/`wl-copy`/`xclip`/
-`xsel`, else OSC 52, wrapped for tmux or GNU screen), and the status line
-confirms it (`copied 2 lines → pbcopy`). From the press until the
-selection is gone the pager keeps the lines it showed at the press — new
-lines, or the ring dropping its oldest, change nothing under the pointer,
-so the copy is the text you saw. While a selection is shown the pager holds
-still instead of following (`held for the selection — End follows`); a
-plain click clears it, and `End` (or scrolling to the last line) drops it
-and follows the live lines again.
-
-### Copy mode
-
-The dashboard captures the mouse for its clicks, drags and wheel, so the
-terminal's own text selection does not work over it. `v` — on the dashboard,
-in any tab, or over a modal, whenever no prompt is open and nothing is being
-typed — releases the mouse to the terminal: select and copy with it as you
-would anywhere else (an account email, an error on the status line, an
-activity row). The footer's key bar becomes the banner `copy mode — mouse
-released for selecting; press v/Esc to return`; the status line above it
-keeps its message. While copy mode is on the screen holds still (it redraws
-only on a resize) and every key but `v`/`Esc` is ignored, so nothing moves
-under the selection; `v` or `Esc` takes the mouse back and the dashboard
-carries on where it was. Its clock stands still meanwhile, so a message card
-that was up (or arrived) during copy mode is still there to read on the way
-back. `Ctrl-C` still quits.
-
-### Perf tab (observed performance)
-
-The `perf` tab (`p`, or click the tab bar) is the observed-performance surface: passive telemetry from real proxied requests — deliberately not an active healthcheck. Three panes over a selectable trailing span (`d` cycles 7/14/30/90 days). Days here and in the `stats` tab's tokens-per-day chart are the daemon's local days, the same as in the `usage` tab:
-
-- **Daily tokens/sec chart** — one braille line per top `(provider, model, fast)` series (the top four; the legend counts the rest as `+N more`), y = end-to-end output tokens/sec (`Σoutput / Σduration` per day). A day with fewer than 5 throughput samples is drawn dim and the legend says `(dim = n<5)`; a day without samples is a gap. The `stats` tab's tokens-per-day chart is the same chart over token totals, its legend giving each model's share of every token in the span; a day with no recorded request at all — before the history starts, for example — is a gap there too, while a recorded day on which a model served nothing reads 0.
-- **Provider health matrix** — one row per day, one column per provider: request count, error %, average TTFB (time to first upstream body byte), and e2e t/s. A day with no traffic renders `—`, never a fabricated `0`. Here and in the series table a figure with fewer than 5 samples behind it is dim.
-- **Series table** — per `(provider, model, fast)` over the span (`j`/`k` scroll): requests, error %, output tokens, `e2e t/s`, `est t/s`, average TTFB, and measured coverage (`measured/throughput` samples).
-
-Metric semantics (v1, deliberately conservative):
-
-- `e2e t/s` = output tokens / total request duration — always available, includes queueing and time-to-first-token.
-- TTFB and the first-delta offset are measured from the **served attempt's upstream dispatch** (the moment the winning upstream request was sent) — request-body buffering, scheduling, token refreshes, and 429 parks never contaminate them.
-- `est t/s` = output tokens / the **stream-side span from the first streamed output delta to the end of the upstream stream** (fixed inside the relay pump at upstream EOF — file IO and post-processing never inflate it) (the first `content_block_delta`, thinking deltas included; empty deltas never count). Labeled *estimated* because hidden reasoning (e.g. Codex reasoning that streams only as summaries) may precede the first delta — this is **not** a model decode-speed claim. Derived only from requests whose UPSTREAM stream produced a first delta (a client asking for `stream=false` still counts — llmux streams from the provider either way); legacy history and upstream JSON/non-SSE responses never mix into it.
-- Codex **fast mode** splits every series: `⚡` = fast on, no marker = off, `?` = history recorded before the field existed (unknown — kept separate, never counted as off).
-- Confidence is judged per statistic: `e2e` dims under its own throughput-sample count, `est` under its measured-sample count (fewer than 5 → dim; still shown — low traffic is itself a signal); aggregates whose summed span can't support a stable ratio show `—`. Quiet days are chart GAPS and `—` health rows, never a fabricated `0`. A mid-stream upstream abort — transport break, converter-level `response.failed`, or an SSE `error` event — counts as an error even though the client already held a 200. In the perf tab, `h`/`l` (←/→) drill the series table into a single day (the user-facing per-day provider/model stats); `Esc`-ward `l` past today returns to the span aggregate.
-- Data is rebuilt from the persisted request log on restart and retained 90 days; the tab title carries `timing since <date>` — the first day that actually observed v1 timing, not the oldest replayed legacy row.
-
-The activity feed gains the same per-request view: a `t/s` column (e2e) on every completed row, and the click-expanded detail shows `e2e` / `est … post-delta` / `ttfb` / `first output` when recorded. Attach clients receive the same rows on `GET /llmux/dashboard` (`daily_perf`).
-
-In the `sessions` tab, `o` cycles the sort (recent → tokens → requests), the mouse wheel moves the cursor, and a left-click selects the row under the pointer. When the sessions overflow, a scrollbar in the list's last column shows where you are; clicking its track or dragging its thumb scrolls the list by moving the cursor, as the wheel does. The `t/s` column is the honest per-session output rate — Σ output tokens over Σ recorded request durations (raw-io records now carry `duration_ms`; pre-field history shows `—`, never a wall-clock-span fake).
-
-### Config tab (the config editor)
-
-The `config` tab (`c`, or click the tab bar) is a mouse-driven config editor covering the **entire** config schema — every field appears with an honest apply-state label:
-
-- `live` — applies immediately (holder-backed; persisted read-merge-write first, then flipped in the running daemon). Covers scheduler mode + ceilings + usage max age, codex model/effort/fast, grok effort, routing on/off, raw-io capture on/off, email mask, quota fill, TUI effects, the theme, the Fable weekly gauge.
-- `restart` — persisted now, effective on the next daemon start (routing default/on-empty group, raw-io body cap, gradient speed, upstreams, port, max request bytes). The status line always says which — a saved-but-not-yet-live change never reads as applied.
-- `session` — this TUI only (reset display).
-- `ro` — managed elsewhere, with the note saying where (accounts → Accounts tab, per-account limits → `L`, events → `POST /llmux/events`, pricing/gradient colors/domain abbreviations (`domain_abbrev`, empty by default — for example `{"example.com": "ex"}`) → config file, `remote.api_key` → secret).
-
-Rows show a section column, the label, then the value in a column measured on the widest label (so a label never runs into its value), the apply state and a note cut with `…` where the screen ends. Read-only rows are dim and marked `(disabled: <where it is managed>)`. When the rows do not all fit, `▾`/`▴` and `N of M` say so. `j`/`k`, the arrows, `PgUp`/`PgDn`, `Home`/`End` (or the wheel) move the cursor over the editable rows — read-only rows are skipped — and stop at the ends; **Enter or a left-click on the value cell** activates the row — toggles flip in place, `theme` switches between `new` and `classic` ([TUI theme](configuration.md#tui-theme)), value rows open a prefilled edit prompt, a text field (see **Text fields** above) with the caret at the end of the current value (`Enter` applies, `Esc` cancels). Blast-radius changes — scheduler mode, `routing.enabled`, raw-io capture, upstream endpoints, a ceiling set to 0, a retention decrease — open a confirmation card above the footer that states the setting and its current → new value (`Set routing.enabled: off → on?`) and what applying it does, with two numbered choices: `1`/`y` applies, `2`/`n`/`Esc` cancels, `↑↓` move the mark and `Enter` answers the marked choice (Apply until you move it). The raw-io `retention` row is read-only ("never deletes"); the settings API rejects `raw_io_retention_days`. Everything goes through `POST /llmux/settings` semantics (identical validation locally and in attach mode); invalid values are rejected before anything is written.
-
-The `misc` tab (`?`) carries the keybinding reference plus daemon facts. The reference is built from the same key tables the footers use — one group per surface (dashboard, accounts, stats, usage, keys, perf, sessions, logs, config), the account switcher, the raw viewer, the surface keys and the mouse — in up to three columns; in attach mode it shows `R disabled (attached)` exactly as the footer does, and when the groups do not fit it ends in `… +N more` instead of dropping rows silently. Every footer bar, the limits and add-key prompts and the raw viewer's legend drop whole hints and count them (`… +N more`) when the terminal is too narrow. The facts, under the key grid: the build (version, daemon pid, port, uptime) on the left and the daemon (account count, raw-io capture state and store size — partitions, archives, spool, legacy — and the activity-log size) on the right, figures right-aligned on their last digit and `—` for a size not measured yet (sizes refresh at most every 30s); one column under the other on a narrow pane; the config path on its own row below.
 
 ## Install and launch details
 
@@ -457,24 +211,18 @@ llmux channel stable
 
 ### Account authentication and usage history (preview)
 
-The account detail modal now keeps a scrollable **authentication / usage history**.
-Click an account row, or press `h` on MAIN / the accounts tab (in the switcher,
-`h` targets the highlighted account). Each receipt shows an absolute local time,
-request source, HTTP status when observed, safe OAuth reason, resulting auth
-state, and usage retry deadline / consecutive failures. The expanded detail pane (including MAIN)
-prioritizes the last permanent auth reason over a later usage-poll error.
+`i` in an account's menu on the Accounts screen opens everything the daemon
+knows about it, with a scrollable **authentication / usage history** at the
+end. Each entry shows when it happened, the source of the request, the HTTP
+status when one was seen, the safe OAuth reason, the login state that followed,
+and when the quota is read next. The `why` line of the selected account puts
+the reason its login ended before a later failed quota read.
 
-The account modal and the request-input modal size themselves to what they show (capped at
-80% of the screen) instead of always taking 80%. When the body is taller than the modal it
-scrolls with `↑↓`/`j k`, `PgUp`/`PgDn` and `Home`/`End` (or the mouse wheel), a scrollbar on the
-right shows where you are, and the bottom border says which rows are in view (`1-14 of 53`).
-Quota windows read as a bar with what is left and when it resets.
-
-`! 400 login expired` means the scheduler recorded HTTP 400 when it excluded
+`400 login expired` means the scheduler recorded HTTP 400 when it excluded
 that account and classified why (see
 [Account authentication failure status](#account-authentication-failure-status));
-the history keeps the safe OAuth reason behind it. `! 400 auth X` is a failure
-whose cause was not classified, and `! auth X` means no HTTP status was
+the history keeps the safe OAuth reason behind it. `400 auth X` is a failure
+whose cause was not classified, and `auth X` means no HTTP status was
 available — it does not prove credentials were deleted. Usage HTTP 429 means a rate-limited gauge read and does not revoke
 authentication. A Claude usage 403 is recorded as an exclusion only when the
 credential guard applied it; Grok and Gemini usage reads remain informational.
@@ -530,19 +278,18 @@ The table below compares earlier stable releases through v0.2.27 with preview.
 | Gemini 4 Neon, Carbon and Hydrogen with `neon` / `carbon` / `hydrogen` aliases; every Gemini 4 thinking level as its own model id, as in Antigravity's picker (`gemini-4-neon-high` / `-xhigh` / `-medium` / `-low`); Antigravity client identity 2.34.0 with the persisted 2.23.1 default migrated at load ([models](models.md#model-sweep-2026-11-21)) | no | no | yes | yes |
 | Claude Agent SDK bridge for Claude on the Codex and agy frontends (Node.js 18.14 or later): 0.3.321 (Claude Code 2.1.321, the Fable 5.2 floor) on stable 0.2.27; 0.3.354 (Claude Code 2.1.354, the Opus 5.6 / Sonnet 5.6 floor) in preview | no | no | yes | yes |
 | Claude Opus 5.6 and Sonnet 5.6 rows (`opus` → `claude-opus-5-6[1m]`, `sonnet` → `claude-sonnet-5-6[1m]`, new `opus-5-6` / `sonnet-5-6`; `opus-5-5` / `sonnet-5-5` stay on 5.5), Gemini Helium level rows (`helium` → `gemini-helium-high`), their prices, and adaptive thinking at `low` instead of thinking off on Sonnet 5.6 and Opus 5.6, on the native Messages path and on the Codex / agy routes ([models](models.md#model-sweep-2026-12-22)) | no | no | no | yes |
-| Recomposed dashboard layout ([Dashboard layout](#dashboard-layout-main): scheduler + detail band, packed models strip, `+N more` accounts title, header tail on the tab row) | no | yes | yes | yes |
-| `z` fold of 7d-spent accounts on the dashboard ([Dashboard layout](#dashboard-layout-main), off by default) | no | yes | yes | yes |
-| Compact account list (`V` on the accounts tab; automatic on a dashboard whose table would show fewer than 5 rows) ([Dashboard layout](#dashboard-layout-main)) | no | no | yes | yes |
+| The dashboard's seven screens ([The dashboard](#the-dashboard)); before them, one overview with ten tabs, a `z` fold and a compact list (`V`) | no | no | no | yes |
+| `GET /llmux/logs`, `GET /llmux/settings`, `POST /llmux/settings/set` | no | no | no | yes |
 | Explicit Haiku 4.5 ids served by Haiku 5.5 on Claude Code / Agent SDK–shaped requests with default sampling and the bare `quota` probe (bare, custom-system or non-default-sampling requests still reach Haiku 4.5; row retired), Claude Code system block on the bare `quota` probe ([models](models.md#alias-semantics)) | no | yes | yes | yes |
-| Subscription plan per account: `plan` / `rate_limit_tier` / `plan_type` in `/llmux/status`, `llmux status` lines (`max20 · 7d 66% left`), TUI detail pane ([Usage controls](#usage-controls-refresh--resets)) | no | yes | yes | yes |
-| Personal vs team per account: `account_type` / `organization_type` / `plan_name` / `seat_tier` in `/llmux/status`, `max5 team` in `llmux status`, TUI `plan` + `type` columns, detail line and modal row, web plan and seat labels ([Usage controls](#usage-controls-refresh--resets)) | no | no | yes | yes |
+| Subscription plan per account: `plan` / `rate_limit_tier` / `plan_type` in `/llmux/status`, `llmux status` lines (`max20 · 7d 66% left`), the Accounts screen ([Usage controls](#usage-controls-refresh--resets)) | no | yes | yes | yes |
+| Personal vs team per account: `account_type` / `organization_type` / `plan_name` / `seat_tier` in `/llmux/status`, `max5 team` in `llmux status`, the Accounts screen's `plan` column, web plan and seat labels ([Usage controls](#usage-controls-refresh--resets)) | no | no | yes | yes |
 | `llmux run --agy` / `llmux env --agy` and the Gemini API ingress (`/v1beta/models/…`), `agy.default_model`, Google-origin activity tint ([Running the Antigravity CLI](#running-the-antigravity-cli-through-llmux)) | no | no | yes | yes |
 | Save mode: hold accounts whose weekly reset is after a cutoff (`POST /llmux/save-mode`, `scheduler.save_until`, `save_mode` in `/llmux/status`) ([schedulers](schedulers.md#save-mode)) | no | no | yes | yes |
 | A `retry-after` 429 park lifts when the quota comes back (weekly reading falls 10+ points, or a reset is redeemed through llmux) ([Scheduling model](#scheduling-model)) | no | no | no | yes |
 | A rotated key's old secret stays metered to the key for 7 days when a client on the daemon's machine sends it to `/v1/messages`, and gets a "rotated" 401 everywhere else; `retired_secret` on key rows, `이전 키 사용 중` on the web 사용자별 tab ([Multi-tenant client keys](#multi-tenant-client-keys)) | no | no | no | yes |
-| Subscription pools: a subscription lent to one key or a named pool, each key's pool order, `llmux pool …` / `llmux key pools`, `/llmux/pools*`, `pool` / `pool_label` / `pool_until` / `current_by_lane` in `/llmux/status` and `/llmux/dashboard`, the TUI `pool` column and the switcher's `d` pool picker, `GET /llmux/keys`, `activity.jsonl` and raw-io ([Subscription pools](#subscription-pools)) | no | no | no | yes |
+| Subscription pools: a subscription lent to one key or a named pool, each key's pool order, `llmux pool …` / `llmux key pools`, `/llmux/pools*`, `pool` / `pool_label` / `pool_until` / `current_by_lane` in `/llmux/status` and `/llmux/dashboard`, the Accounts screen's `only for` column and pool picker (`d`), `GET /llmux/keys`, `activity.jsonl` and raw-io ([Subscription pools](#subscription-pools)) | no | no | no | yes |
 | A key holder's own view: `GET /llmux/me` for any live client key, `llmux me` ([Your own pools](#your-own-pools-llmux-me)) | no | no | no | yes |
-| Dashboard themes: `tui_theme` `new` (dark violet, the default) and `classic` (the terminal's own colours), in the config, the config tab and the web console ([TUI theme](configuration.md#tui-theme)) | no | no | no | yes |
+| Dashboard themes: `tui_theme` `new` (dark violet, the default) and `classic` (the terminal's own colours), in the config, on the Settings screen and in the web console ([TUI theme](configuration.md#tui-theme)) | no | no | no | yes |
 
 macOS Islands v0.2.24 predates authenticated loopback control. Upgrade the app and CLI together with `llmux update`.
 
@@ -731,20 +478,18 @@ usage is recorded per tenant (name + email) instead of one anonymous pool.
   `POST /llmux/keys/suspend` `{id, suspended}`, `POST /llmux/keys/remove`
   `{id}`, `POST /llmux/keys/rotate` `{id}`, and the key's pool order
   `POST /llmux/keys/pools` `{id, pools}` ([Subscription pools](#subscription-pools)).
-- The dashboard's `keys` tab (`K`) is the admin view: every issued key with
-  its name (first column) and a ≤16-cell key cell (`<id>·<prefix>`, never a
-  secret), kind, state, requests, ok/err, tokens, API-equivalent cost, the
-  used-from → used-to span, and a per-model breakdown — the builtin
-  `local`/`legacy` buckets included, so every request is accounted for.
-  Costs are ledger-style like the `usage` tab: decimal points in one
-  column, thousands grouped, cents dimmer, model rows a tier darker, and
-  `—` for a key with no usage in the window.
+- The dashboard's Usage screen, split by client key (`K` from Home), is the
+  admin view: every issued key by name with its state, requests, failures,
+  tokens and cost at API prices, and under each key its models. The secret is
+  never shown. Requests without a key count under `local`, so every request
+  is accounted for.
   History persisted before multi-tenant keys shows as the `unknown` tenant —
   it is never folded into a live bucket.
 
 ### Keys usage: windows, model filter, durable history
 
-The numbers on the `keys` tab come from a durable per-tenant store, not from
+The client-key table on the Usage screen (`K` from Home, or `s` until `by client
+key`) comes from a durable per-tenant store, not from
 the in-memory activity fold, so they survive restarts and can be narrowed:
 
 | Key | Effect |
@@ -752,7 +497,7 @@ the in-memory activity fold, so they survive restarts and can be narrowed:
 | `w` | Cycle the window: `all` → `1h` → `24h` → `7d` → `14d` → `30d` → `90d` → `all`. Each window is the exact closed interval `[now − duration, now]`; future-stamped rows are never counted. |
 | `f` | Multi-select the models observed in the current window — `↑/↓` (or `j`/`k`) move, `Space` toggles, `a` selects all, `c` clears, `/` starts a type-to-filter (fuzzy, matched letters highlighted; letters are picker keys until then — while it is open they type, `Esc` or `Backspace` on an empty filter closes it), `Enter` applies, `Esc` cancels. `k of n selected` counts every model and says how many the filter hides. No selection = every model. The offered list is the window's models, never narrowed by the filter already applied, so a selection can be changed and not just narrowed; opened while the query is still loading, it fills in when the answer lands (checks and the cursor row kept). The popup is sized to its rows, and the footer bar lists the picker's keys while it is open. |
 | `↑/↓`, `PgUp/PgDn`, `Home/End` | Scroll every row, key rows and their model rows alike; `End` stops on the last full page. The mouse wheel scrolls too, and when the rows overflow a scrollbar on the panel's right border shows where you are: click the track to jump, drag the thumb to scroll. |
-| `r` | Re-run the query. |
+| `r` | Ask again. |
 
 On a narrow terminal the table sheds its widest, lowest-value columns (the
 `used` span first, then `kind`/`state`/`ok/err`) so the name column and the
@@ -777,8 +522,8 @@ accounts for every observed completion.
   `activity.jsonl` prefix once (transactional byte offset + per-request
   identity), so a restart neither re-imports nor double-counts, and requests
   that land while the import runs are recorded exactly once. The JSONL log is
-  NOT deleted or replaced — the activity feed, sessions, perf, and stats
-  surfaces keep using it. Rotation is detected by the source's file id AND its
+  NOT deleted or replaced — the Requests, Speed and Usage screens keep
+  using it. Rotation is detected by the source's file id AND its
   head bytes, so a replaced or truncated-and-refilled log is re-read instead of
   silently resumed at a stale offset.
 - **Migrating a large history.** The import runs in chunks and releases the
@@ -870,7 +615,7 @@ llmux pool rm lent
 
 `key:<name>` must match exactly one live key (an id always wins); `pool new` on an existing pool replaces its mode, and without `--mode` the pool follows the scheduler's mode again (`mode: follows scheduler`). `pool mode` does the same for a named pool or a key's own pool; `shared` always follows `scheduler.mode` and is refused.
 
-TUI (local and `llmux dashboard` alike): in the account switcher (`s`), `d` on a row — or **Pool…** in a row's right-click menu — opens a card titled with that subscription — `Global`, every live (not revoked) key by name with its id beside it, then the named pools — its current pool marked `(current)` and under the cursor. `↑↓`/`j k`, `PgUp`/`PgDn` and `Home`/`End` move; `Enter` assigns the marked pool, `u` assigns it until the next reset (`until: "reset"`), `Esc` closes with no change, and other keys do nothing. It writes through the same assign as `POST /llmux/pools/assign` (in-process locally, over HTTP when attached); taken, the card closes and the row's `pool` column changes on the next refresh; refused, the daemon's reason shows on the status line and the card stays open. The subscription is pinned when the card opens, so rows reordering underneath cannot move another one.
+In the dashboard, `d` on the Accounts screen (or **Only for** in an account's menu) opens the list of who it can serve: everybody, every live key by name, then the named pools, with the current one marked. `Enter` assigns it, `u` assigns it until its next weekly reset (`until: "reset"`), `Esc` changes nothing. A refusal by the daemon is shown and the list stays open.
 
 HTTP (admin):
 
@@ -892,8 +637,8 @@ Reads:
 
 Where you see it:
 
-- **TUI dashboard and accounts tab:** a `pool` column after `account` (and `plan` / `type`) on every subscription row — `global` (dim), the key's name, or the pool's name (accent), plus ` · until HH:MM` in local time while the loan has an end time. A long name is clipped with `…` and the end time kept; the column is at most 22 cells. An older daemon reports no pools, and then there is no column. A subscription serving its key's own lane is marked current (`►`, `active`) like the global current; the summary's `current` / `next` lines stay the global (`shared`) ones. The detail pane's first line adds `pool Z until 12/11 09:00` (dated: a loan can run up to 30 days), and the account modal a `pool` row with the pool it names (`Z · key:k-1a2b3c4d`). With `o` set to the next-pick order, each group lists its `shared` lane, then each pool's members, in that lane's own order.
-- **Activity feed:** a running request served from a key's or a named pool shows `pool Z` after its cost column; one served from `shared` shows nothing extra. A loan that ends adds the note `loan ended: <account> left Z; paused, back in global`, and the daemon log the line `pool lend ended`.
+- **Accounts screen:** the `only for` column names the key or the pool a subscription is set aside for, with the end time while the loan has one. The column is there while some subscription is set aside.
+- **Requests screen:** a loan that ends leaves the note `loan ended: <account> left Z; paused, back in global`, and the daemon log the line `pool lend ended`.
 - **`llmux status`:** each account line ends its state with `pool global`, `pool Z`, or `pool Z until 12/11 09:00` (local time).
 - **`R` reload (local TUI):** re-reads the config and applies pool membership, the pause set and the ceilings along with the roster, as a daemon-side change does.
 - Each change logs one info line, e.g. `pool assigned account=… pool=key:k-1a2b3c4d until=1797033600`.
@@ -949,17 +694,17 @@ The [web console](web-dashboard.md) is a separate Node service installed
 [from source](../webui/README.md) alongside the daemon. It is not started by
 `llmux dashboard`. Members see the team task list. Account managers can also
 connect and assign subscriptions. Administrators can inspect requests, usage
-and logs, change the [Config settings](#config-tab-the-config-editor) and
+and logs, change the [settings](#settings) and
 manage web grants. A web role never issues a client key. After a proxy port
 change, restart the daemon separately and update the service's `LLMUX_URL`.
 
 Only one process can own port 3456 — normally the background daemon created by `llmux run`. To inspect it:
 
-- `llmux dashboard` polls `GET /llmux/dashboard` once a second and renders the same view model the in-process TUI uses. Each poll transfers only what changed since the last one, compressed: about 1 KB instead of the whole document (2 MB on a busy daemon). The first poll, and any poll after the daemon restarted, transfers the whole document compressed. An older daemon, or an older client, exchanges the whole document as before. Dropped connections show a reconnecting banner and keep retrying. Until the first document arrives the screen shows a spinner and how long it has been trying — `⠋ connecting to daemon — retrying… (42s) - q quit`; `q` quits. With `LLMUX_REDUCED_MOTION` set to any non-empty value that spinner holds still and its label is plain bold (the count still runs).
+- `llmux dashboard` polls `GET /llmux/dashboard` once a second and draws the same screens as `llmux server` does in its own terminal. Each poll transfers only what changed since the last one, compressed: about 1 KB instead of the whole document (2 MB on a busy daemon). The first poll, and any poll after the daemon restarted, transfers the whole document compressed. An older daemon, or an older client, exchanges the whole document as before. When the connection drops, the top row says so and how old the screen is, and the dashboard keeps trying. Until the first document arrives the screen shows a spinner and how long it has been trying — `⠋ connecting to daemon — retrying… (42s) - q quit`; `q` quits. With `LLMUX_REDUCED_MOTION` set to any non-empty value that spinner holds still and its label is plain bold (the count still runs).
 - `llmux server`, when a llmux daemon already owns the port, prints `daemon already running (pid N) — attaching…` and enters attach mode instead of failing with `Address already in use`.
 - A foreign process on the port remains a clean error and is never overwritten.
 
-Both full attach paths read `GET /llmux/dashboard`. Full dashboard data needs an admin credential. The account manager projection has only subscriptions and pool targets. For full access, the local CLI presents `proxy.api_key` automatically, and a remote client needs an admin-scope issued key or the daemon's `proxy.api_key`. Attach mode's mutations (manual account switch, usage refresh, scheduler mode, config-tab edits) go through the same `/llmux/*` control plane with that credential; attach mode never binds the port or starts a daemon.
+Both full attach paths read `GET /llmux/dashboard`. Full dashboard data needs an admin credential. The account manager projection has only subscriptions and pool targets. For full access, the local CLI presents `proxy.api_key` automatically, and a remote client needs an admin-scope issued key or the daemon's `proxy.api_key`. What an attached dashboard changes (accounts, pools, settings, quota readings) go through the same `/llmux/*` control plane with that credential; attach mode never binds the port or starts a daemon.
 
 ## Demo, recording, and privacy modes
 
@@ -1036,53 +781,11 @@ Accounts are `oauth` (Claude subscription), `apikey` (Anthropic API key), `codex
 
 Requests received on the OpenAI Responses endpoint have a dark gray activity-row background. Anthropic endpoint requests keep the normal background, including when a Codex model serves them. This follows the incoming endpoint, not the model or account; running, failed, expanded, attached-dashboard, and replayed historical rows keep the same distinction. Older records without endpoint metadata retain the normal background.
 
-The dashboard's activity panel shows one row per request — running requests
-pinned on top, then completed ones newest first
-(2026-07-15 layout):
+The dashboard shows requests on its [Requests screen](#requests).
 
-```text
-▸ HH:MM:SS  kind  name  [model effort]  email…(10) → 200 3.1s 269tok $0.0079 «session» "input text to the screen edge"
-```
-
-- **name** — who sent it: the client-key name for keyed requests, the
-  builtin bucket id for keyless traffic, shortened to the first
-  whitespace-separated token's first 4 chars (`Z (U09…)` → `Z`,
-  `angelo (U0…)` → `ange`, `local` → `loca`). Blank for history persisted
-  before tenant attribution existed — never coerced to `local`. The
-  expanded detail's `name` line keeps the full name plus the tenant id.
-- **kind** — what the request was, classified once at forward entry from the
-  buffered body: `user`, `count` (count_tokens), `security`, `compact`,
-  `summary`, `title`, `suggest`, `audit`, `subagent`, `sdk`, `progress`
-  (the 3-5 word line Claude Code asks for every half minute per background
-  agent, with a copy of that agent's conversation), plus two
-  harness control pings — `quota` (Claude Code's per-session rate-limit
-  probe: a bare `"quota"` turn with `max_tokens: 1`) and `recap` ("The user
-  stepped away…"). See
-  [system-prompts/families.md](system-prompts/families.md) for the wire
-  fingerprints.
-- **badge** — `[model effort]`, group conveyed by color; the vendor prefix
-  is stripped (`claude-opus-4-8[1m]` → `opus-4-8[1m]`). Columns are padded
-  to the widest visible value per frame, and the input excerpt takes the
-  remaining terminal width.
-- **in flight** — a RUNNING request renders the same columns, so nothing
-  shifts when it finishes: a group-colored spinner in place of `▸`, `…` in
-  the status slot, the live elapsed time in the duration slot, and `—` for
-  tokens/throughput/cost. Name, badge and email therefore line up with the
-  completed rows, and the «session» label plus the "input" excerpt are already
-  there while the request runs — both are known at forward entry, not at the
-  finish.
-- **Clicking a row** expands its detail lines (full method+path, client id,
-  account, token/cost breakdown). Clicking again collapses.
-- **Grouping** — only consecutive `count` probes fold, into
-  `▸ HH:MM:SS count N× …` (start time). The leading `▸` marker toggles the
-  fold; clicking the header body only ever expands; clicking a member row
-  inside an open fold expands that member's own detail instead of closing
-  the group.
-- **Infinite scroll** — wheel/arrow scrolling past the in-memory window
-  hydrates the persisted `activity.jsonl` in the background and pages older
-  rows in on demand. Works for the in-process TUI and loopback attach; a
-  cross-host attach deliberately refuses local-file history (the file
-  belongs to a different daemon) until a remote paging endpoint exists.
+- **client**: who sent it, by the name of its client key; `local` without one. Blank for history written before keys existed.
+- **kind**: what the request was, read once from its body: `user`, `count` (count_tokens), `security`, `compact`, `summary`, `title`, `suggest`, `audit`, `subagent`, `sdk`, `progress` (the 3-5 word line Claude Code asks for every half minute per background agent), and two pings of the harness, `quota` (Claude Code's rate-limit probe, a bare `"quota"` turn with `max_tokens: 1`) and `recap` ("The user stepped away…"). See [system-prompts/families.md](system-prompts/families.md) for the wire fingerprints. A run of `count` requests is one row.
+- **conversation**: the title Claude Code gave it, or the first thing the user typed.
 
 A request served from a [pool](#subscription-pools) records it as `pool` on its `activity.jsonl` line and raw-io record.
 
@@ -1119,8 +822,7 @@ that receives rows after it was sealed gets a further generation
 
 ### Raw request/response viewer
 
-An expanded entry's `🔍 request` detail line opens a DevTools-style modal
-over the dashboard with the request's captured payloads (from the raw-io
+`Enter` on a request opens a window with its captured payloads (from the raw-io
 store; see `raw_io` in [configuration.md](configuration.md)). A request
 from a day that is already archived answers "in the DAY archive — run
 `llmux raw-io restore DAY`".
@@ -1132,9 +834,9 @@ from a day that is already archived answers "in the DAY archive — run
   for gemini) → `Upstream Resp` (the provider's
   verbatim reply before conversion) → `Response` (what the client
   received). A byte-identity Anthropic passthrough shows the classic 2 tabs
-  (client and upstream exchange are the same bytes). The tabs sit on the
-  same strip as the dashboard's tab row (`Request │ Response`, the active
-  one bold); click a tab or walk with `←`/`→`/`Tab`/`h`/`l`.
+  (client and upstream exchange are the same bytes). Click a
+  tab or walk with `←`/`→`/`Tab`/`h`/`l`.
+
 For Claude-through-Codex, the `claude-agent-sdk` upstream legs record the Messages
 bridge transport, not the SDK’s private HTTP bytes; only the original client
 request is a replayable HTTP request. Raw capture is enabled by default and follows
@@ -1160,8 +862,7 @@ the configured size/redaction limits.
   `save all` (`S`) write the body / the whole record JSON to `~/Downloads`
   (timestamped). Clipboard uses `pbcopy`/`wl-copy`/`xclip`/`xsel` when
   available, falling back to the OSC 52 terminal escape; the outcome
-  flashes on the modal's hint line for 5 seconds (it was 3), led by
-  `✓ ok`, `! warn` or `✗ fail` like the status line. Inside tmux or GNU screen the OSC 52
+  is shown on the viewer's last line for 5 seconds. Inside tmux or GNU screen the OSC 52
   escape is wrapped in the multiplexer's passthrough so it reaches your
   terminal (tmux 3.3 or later also needs `set -g allow-passthrough on`).
 - `Esc`/`q`/`Enter` closes. Records written by a daemon predating a field
@@ -1372,7 +1073,7 @@ Unlike the Codex and Grok backends, the OpenRouter provider is a **passthrough, 
 
 Model selection is the `or-` prefix — `/model or-nemotron-3-ultra` routes to the openrouter group and reaches OpenRouter as `nvidia/nemotron-3-ultra-550b-a55b:free`. A bare `or` (or a model-less request) uses `openrouter.default_model` (default `nvidia/nemotron-3-ultra-550b-a55b:free` since 2026-11-18), `or-<vendor>/<slug>` passes through verbatim for the models llmux does not curate, and an unrecognized bare name is forwarded as typed so OpenRouter's own 404 reaches you. The curated rows, their wire slugs, and their context windows are in [models.md](models.md#alias-semantics).
 
-Cost: the four curated models are free (`$0` in and out). An uncurated openrouter model has **no known rate** — the usage tab shows `—` and marks the bucket `+?` rather than pricing it as free, because the same group also fronts OpenRouter's paid catalog.
+Cost: the four curated models are free (`$0` in and out). An uncurated openrouter model has **no known rate** — the Usage screen shows no cost for it rather than `$0`, because the same group also fronts OpenRouter's paid catalog.
 
 ## Gemini backend
 
@@ -1392,7 +1093,7 @@ Model selection is from Codex or agy ([Running the Antigravity CLI](#running-the
 
 Quota and errors: the usage poller reads one 7-day window from Cloud Code `fetchAvailableModels` (`quotaInfo`). There is no 5-hour window, the idle probe skips gemini accounts, and resets are refused (422). The TUI header shows `gemini N acc`. A 429 `RESOURCE_EXHAUSTED` parks the account for the `RetryInfo` delay (`QUOTA_EXHAUSTED` without a delay: until the known reset, else for an estimated hour). A 403 that names the Terms of Service or a suspension benches the account with an explicit message.
 
-Cost: the usage tab prices gemini requests with the public Gemini API list prices, for display only ([models.md](models.md#model-sweep-2026-10-15)); subscription traffic is not billed per token.
+Cost: the Usage screen prices gemini requests with the public Gemini API list prices, for display only ([models.md](models.md#model-sweep-2026-10-15)); subscription traffic is not billed per token.
 
 ## Development
 

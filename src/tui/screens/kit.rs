@@ -248,14 +248,26 @@ impl Columns {
 }
 
 /// Mark a row as selected: reverse video on every cell but blocks and those
-/// with a ground of their own, so a bar stays a bar.
+/// with a ground of their own, so a bar stays a bar. Quiet text turns plain:
+/// reversed, it would be a grey patch in the row.
 pub(crate) fn select(buf: &mut Buffer, area: Rect) {
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
             let cell = &mut buf[(x, y)];
             if cell.bg == Color::Reset && !is_block(cell.symbol()) {
                 cell.modifier.insert(Modifier::REVERSED);
+                cell.modifier.remove(Modifier::DIM);
             }
+        }
+    }
+}
+
+/// Reversed text without its own colour, for the terminal's own colours: a
+/// coloured word would be a coloured patch in the row.
+pub(crate) fn plain_selection(buf: &mut Buffer) {
+    for cell in &mut buf.content {
+        if cell.modifier.contains(Modifier::REVERSED) && cell.bg == Color::Reset {
+            cell.fg = Color::Reset;
         }
     }
 }
@@ -472,6 +484,45 @@ pub(crate) fn spark(values: &[Option<f64>], max: f64, color: Color) -> Vec<Span<
                 let i = ((v / max * 7.0).ceil() as usize).clamp(1, 7);
                 colored(EIGHTHS[i], color)
             }
+        })
+        .collect()
+}
+
+/// `label  value`, a long plain value wrapped under itself.
+pub(crate) fn fact(
+    label: &str,
+    value: Vec<Span<'static>>,
+    label_width: usize,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let mut head = vec![muted(cells::pad(label, label_width, cells::Align::Left))];
+    let room = usize::from(width).saturating_sub(label_width).max(10);
+    let [only] = &value[..] else {
+        head.extend(value);
+        return vec![Line::from(head)];
+    };
+    let mut rows = vec![String::new()];
+    for word in only.content.split(' ') {
+        let row = rows.len() - 1;
+        if !rows[row].is_empty() && cells::width(&rows[row]) + 1 + cells::width(word) > room {
+            rows.push(word.to_string());
+            continue;
+        }
+        if !rows[row].is_empty() {
+            rows[row].push(' ');
+        }
+        rows[row].push_str(word);
+    }
+    let style = only.style;
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let lead = if i == 0 {
+                std::mem::take(&mut head)
+            } else {
+                vec![Span::raw(" ".repeat(label_width))]
+            };
+            Line::from([lead, vec![Span::styled(text, style)]].concat())
         })
         .collect()
 }

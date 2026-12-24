@@ -1,26 +1,15 @@
-//! glance-triage: the render-only triage layer over already-in-memory state.
+//! What the dashboard makes of the state it is given: pure functions, no
+//! drawing.
 //!
-//! Three pure pieces, all consumed by `ui.rs`:
-//!
-//! 1. [`health_verdict`] — the always-present header verdict: an
-//!    `[OK]/[WARN]/[FAIL]` tag plus ONE named dominant condition and a `+N`
-//!    overflow marker, computed from a rolling 5-minute window
-//!    ([`HealthCounts`]), poller staleness, and account states. Dominance:
-//!    poller-stale / auth-broken, then 429·5xx storm, then exhausted, then
-//!    healthy.
-//! 2. [`display_order`] — the accounts table in backend-group blocks (Claude,
-//!    Codex, Grok, OpenRouter, Gemini), ordered within a block by [`AccountSort`]:
-//!    account name in natural order ([`natural_key`], the default) or the
-//!    scheduler's own next-pick order. in-flight
-//!    is deliberately NOT a sort key anywhere (it toggles per request and
-//!    would destroy the row-position memory a glance table exists for).
-//! 3. [`collapse_completed`] — folds runs of at least [`FOLD_MIN`] CONSECUTIVE
-//!    completed-2xx entries with an identical (method, path, account, group,
-//!    model) key into one counted row. Non-2xx, in-flight, notes and control
-//!    events never fold; non-consecutive entries are never grouped (that would
-//!    reorder history).
-//!
-//! No persistence, no config surface: thresholds are the named constants below.
+//! 1. [`health_verdict`]: what is wrong now, worst first, in words, for the
+//!    status line. From the last five minutes of requests ([`HealthCounts`]),
+//!    the accounts' logins and how old the quota readings are.
+//! 2. [`display_order`]: the accounts in provider blocks (Claude, Codex,
+//!    Grok, OpenRouter, Gemini), within a block by [`AccountSort`]: name in
+//!    natural order ([`natural_key`], the default) or the order the scheduler
+//!    would pick them. Requests in flight are never a sort key: rows would
+//!    jump under the reader.
+
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
