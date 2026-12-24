@@ -23,6 +23,42 @@ pub enum Endpoint {
     Google,
 }
 
+/// Which input and output counters could not be confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct MissingCounts {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output: bool,
+}
+
+impl MissingCounts {
+    pub(crate) const BOTH: Self = Self {
+        input: true,
+        output: true,
+    };
+
+    /// Candidate gaps only for legacy records without coverage evidence.
+    pub(crate) fn zero_sides(input: u64, output: u64) -> Self {
+        Self {
+            input: input == 0,
+            output: output == 0,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.input && !self.output
+    }
+
+    /// Across independent requests, a later measurement cannot fill an older gap.
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            input: self.input || other.input,
+            output: self.output || other.output,
+        }
+    }
+}
+
 /// Input/output token counts for one completed request, when the upstream
 /// response carried usage. `input`/`output` are the fresh (non-cached) prompt
 /// and completion counts; the optional cache counters feed the model-usage
@@ -30,6 +66,8 @@ pub enum Endpoint {
 /// explicit `Some(0)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct TokenCounts {
+    #[serde(default, skip_serializing_if = "MissingCounts::is_empty")]
+    pub missing: MissingCounts,
     pub input: u64,
     pub output: u64,
     pub cache_read: Option<u64>,
@@ -53,6 +91,18 @@ pub struct TokenCounts {
 }
 
 impl TokenCounts {
+    pub(crate) fn measured(input: Option<u64>, output: Option<u64>) -> Self {
+        Self {
+            input: input.unwrap_or(0),
+            output: output.unwrap_or(0),
+            missing: MissingCounts {
+                input: input.is_none(),
+                output: output.is_none(),
+            },
+            ..Self::default()
+        }
+    }
+
     /// Full context size for the single-number activity display: fresh input +
     /// cache reads + cache writes + output. Including the cached portion is
     /// essential — `input` is the FRESH (non-cached) prompt only, so when codex
@@ -68,11 +118,16 @@ impl TokenCounts {
             .saturating_add(self.cache_creation.unwrap_or(0))
     }
 
+    pub(crate) fn is_zero(&self) -> bool {
+        self.total() == 0 && self.web_search_requests.unwrap_or(0) == 0
+    }
+
     /// Counter-wise saturating sum; an optional counter is present iff
     /// either side reported it.
     pub fn saturating_add(self, other: TokenCounts) -> TokenCounts {
         let add = crate::proxy::sse::add_opt;
         TokenCounts {
+            missing: self.missing.union(other.missing),
             input: self.input.saturating_add(other.input),
             output: self.output.saturating_add(other.output),
             cache_read: add(self.cache_read, other.cache_read),
@@ -91,6 +146,8 @@ impl TokenCounts {
     pub fn saturating_sub(self, other: TokenCounts) -> TokenCounts {
         let sub = |a: Option<u64>, b: Option<u64>| a.map(|a| a.saturating_sub(b.unwrap_or(0)));
         TokenCounts {
+            // Subtraction alone cannot identify which request lacked a counter.
+            missing: self.missing,
             input: self.input.saturating_sub(other.input),
             output: self.output.saturating_sub(other.output),
             cache_read: sub(self.cache_read, other.cache_read),
@@ -183,6 +240,8 @@ pub enum ActivityEvent {
         /// Mirrors `RequestFinished.user_id`; `None` when the body carried no
         /// identity (metered into the `unknown` bucket) or never parsed.
         user_id: Option<String>,
+        /// Same display-only picker thread as RequestFinished.
+        codex_session_id: Option<String>,
         /// KEYED tenant attribution id (`k-…` / `legacy` / `local`), decided
         /// before the request is forwarded, so the running row resolves the
         /// same client Name column as its completed row. Mirrors
@@ -242,6 +301,14 @@ pub enum ActivityEvent {
         /// Model slug actually served (codex: the configured model; claude:
         /// the inbound model string), when known.
         model: Option<String>,
+        /// Selected catalog id when it differs from the served model (e.g.
+        /// Codex `[1m]`). Context lookup only, never a model accounting key.
+        context_model: Option<String>,
+        /// Injected Codex picker window; zero marks an unresolved explicit
+        /// override, distinct from no picker hint (use the public catalog).
+        codex_context_window: Option<u64>,
+        /// Tenant-scoped picker thread for display only; never a metering identity.
+        codex_session_id: Option<String>,
         /// Reasoning effort (codex: the PER-REQUEST effective effort that went
         /// upstream, after the clamp; claude: thinking budget like `"16k"`),
         /// when known.
@@ -309,8 +376,7 @@ pub enum ActivityEvent {
         /// and NONE of them is a request. Empty for every upstream that
         /// reports no `usage.iterations`, and on pre-field history.
         sub_usage: Vec<SubUsage>,
-        /// The request's price class (#278, #283): the proxy marks only an
-        /// unbilled refusal ([`crate::pricing::PriceClass::UNBILLED`]); the
+        /// The proxy marks non-inference, unbilled refusals and geography; the
         /// dashboard hub resolves the rest from the request's own facts when
         /// it records the request ([`crate::pricing::classify_finished`]),
         /// so the persisted line, the key-usage row and every aggregate

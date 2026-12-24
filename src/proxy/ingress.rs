@@ -25,10 +25,9 @@
 //! - the Responses-only checks behind `responses_input()` [none: the Gemini
 //!   API validates in [`decode`], and drops what a backend refuses in
 //!   [`messages_request`]];
-//! - the relay's native-stream handling, keyed on the
-//!   `x-llmux-native-responses` header in `sse.rs` [not used: the native
-//!   gemini answer goes through the transform relay, `native_request`
-//!   returning `Some(true)`, and its `NativeStream` reads usage and ends];
+//! - the native Responses relay in `sse.rs`, selected by the leased group
+//!   on the native upstream response [the native Gemini answer goes through
+//!   the transform relay and its `NativeStream` reads usage and ends];
 //! - the `client_auth` key extraction [Bearer, `x-api-key` or
 //!   `x-goog-api-key`, refusals in the Google envelope];
 //! - the count-tokens path test [`:countTokens` has its own route in
@@ -42,10 +41,168 @@ use http::{Method, StatusCode};
 use serde_json::Value;
 
 use super::{genai, responses};
+use crate::provider::responses::{validate_request, CompatibilityReport, ResponsesFlavor};
 use crate::routing::BackendGroup;
 use crate::tui::Endpoint;
 
 pub(crate) use super::responses::Capture;
+
+/// Validate Messages tool identity and input once per block. Each adapter owns
+/// its argument buffer so a streaming function need not copy every fragment.
+#[derive(Debug, Default)]
+pub(super) struct MessageTools {
+    open: std::collections::HashMap<u64, ToolInput>,
+    ids: std::collections::HashSet<String>,
+    seen: std::collections::HashSet<u64>,
+    server: std::collections::HashSet<u64>,
+}
+
+#[derive(Debug)]
+pub(super) struct ToolInput {
+    snapshot: Option<Value>,
+    fragmented: bool,
+}
+
+impl ToolInput {
+    /// Claude opens every call with `{}` and an empty fragment. Until the stop
+    /// reason arrives, a call without arguments looks like one cut short.
+    pub fn is_blank(&self, bytes: &str) -> bool {
+        bytes.is_empty()
+            && self
+                .snapshot
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(serde_json::Map::is_empty)
+    }
+
+    /// An empty object at start is a placeholder until the block stops. A
+    /// nonempty snapshot and streamed arguments must describe the same call.
+    pub fn finish(self, bytes: &str) -> Option<Value> {
+        if !self.fragmented {
+            return self.snapshot;
+        }
+        let args: Value = serde_json::from_str(bytes).ok()?;
+        let object = args.as_object()?;
+        if let Some(initial) = self.snapshot.as_ref().and_then(Value::as_object) {
+            if !initial.is_empty() && initial != object {
+                return None;
+            }
+        }
+        Some(args)
+    }
+}
+
+pub(super) enum ToolUpdate<'a> {
+    Other,
+    Fragment(&'a str),
+    Stop(ToolInput),
+}
+
+impl MessageTools {
+    pub fn unfinished(&self) -> bool {
+        !self.open.is_empty()
+    }
+
+    pub fn observe<'a>(&mut self, v: &'a Value) -> Result<ToolUpdate<'a>, &'static str> {
+        let index = v["index"].as_u64();
+        match v["type"].as_str() {
+            Some("content_block_start") => {
+                let block = &v["content_block"];
+                let index = index.ok_or("missing Messages block index")?;
+                if !self.seen.insert(index) {
+                    return Err("repeated Messages block index");
+                }
+                if block["type"] == "server_tool_use" {
+                    self.server.insert(index);
+                } else if block["type"] == "tool_use" {
+                    let id = block["id"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or("missing tool id")?;
+                    if block["name"].as_str().is_none_or(|s| s.trim().is_empty())
+                        || !self.ids.insert(id.to_owned())
+                    {
+                        return Err("missing tool name or repeated tool id");
+                    }
+                    let snapshot = block.get("input");
+                    if snapshot.is_some_and(|v| !v.is_object()) {
+                        return Err("invalid tool input snapshot");
+                    }
+                    self.open.insert(
+                        index,
+                        ToolInput {
+                            snapshot: snapshot.cloned(),
+                            fragmented: false,
+                        },
+                    );
+                }
+            }
+            Some("content_block_delta") => {
+                let delta = &v["delta"];
+                let argument = delta["type"] == "input_json_delta";
+                if let Some(input) = index.and_then(|i| self.open.get_mut(&i)) {
+                    if !argument {
+                        return Err("unexpected delta inside tool input");
+                    }
+                    input.fragmented = true;
+                    return delta["partial_json"]
+                        .as_str()
+                        .map(ToolUpdate::Fragment)
+                        .ok_or("invalid tool input fragment");
+                }
+                if (argument || delta.get("partial_json").is_some())
+                    && !index.is_some_and(|i| self.server.contains(&i))
+                {
+                    return Err("tool input without an open tool block");
+                }
+            }
+            Some("content_block_stop") => {
+                let index = index.ok_or("missing Messages stop index")?;
+                self.server.remove(&index);
+                if let Some(input) = self.open.remove(&index) {
+                    return Ok(ToolUpdate::Stop(input));
+                }
+            }
+            Some(_) => {}
+            None => return Err("missing Messages event type"),
+        }
+        Ok(ToolUpdate::Other)
+    }
+}
+
+/// Cumulative Messages counters shared by both return adapters. A partial
+/// observation cannot establish a prompt total, even with measured cache use.
+#[derive(Default, Debug)]
+pub(crate) struct MessageUsage {
+    input: Option<u64>,
+    pub output: Option<u64>,
+    pub read: Option<u64>,
+    pub write: Option<u64>,
+}
+
+impl MessageUsage {
+    pub fn update(&mut self, usage: &Value) {
+        for (field, target) in [
+            ("input_tokens", &mut self.input),
+            ("output_tokens", &mut self.output),
+            ("cache_read_input_tokens", &mut self.read),
+            ("cache_creation_input_tokens", &mut self.write),
+        ] {
+            if let Some(count) = usage[field].as_u64() {
+                *target = Some(count);
+            }
+        }
+    }
+
+    pub fn prompt(&self) -> Option<u64> {
+        Some(crate::pricing::prompt_tokens(&crate::tui::TokenCounts {
+            input: self.input?,
+            cache_read: self.read,
+            cache_creation: self.write,
+            ..Default::default()
+        }))
+    }
+}
 
 /// The client protocol a request path speaks. Recorded on every activity row
 /// as the endpoint origin, independently of the model and the backend that
@@ -191,49 +348,54 @@ pub(crate) fn native_group(native: &NativeInput) -> Option<BackendGroup> {
     }
 }
 
-/// The native input translated to an Anthropic Messages body for `served`,
-/// a backend that does not serve it natively (claude via the Agent SDK, and
-/// grok, gemini, openrouter for Responses; claude, codex, grok, openrouter
-/// for the Gemini API, which also drops what `served` refuses but its
-/// clients cannot set). `Err` is a client-facing detail for a local 400.
+/// One translation for the leased backend, not a cache on the client request.
+/// Dispatch consumes the same body that passed preflight before refresh.
+pub(crate) struct Translated {
+    pub body: Value,
+    pub report: CompatibilityReport,
+}
+
 pub(crate) fn messages_request(
     native: &NativeInput,
     served: BackendGroup,
-) -> Result<Value, String> {
-    match native {
-        NativeInput::Responses(input) => responses::messages_request(input),
+    gemini: &crate::provider::gemini::GeminiProvider,
+) -> Result<Translated, String> {
+    let input = match native {
+        NativeInput::Responses(input) => input,
         NativeInput::GenAi { model, body, .. } => {
-            genai::request::messages_request(model, body, served)
+            return Ok(Translated {
+                body: genai::request::messages_request(model, body, served)?,
+                report: CompatibilityReport::default(),
+            })
         }
+    };
+    let mut translated = responses::translate(input, served)?;
+    // Report the second leg's losses under the client's field names, not
+    // those of the intermediate Messages request.
+    let adapter = match served {
+        BackendGroup::Grok => validate_request(&translated.body, ResponsesFlavor::Grok, false),
+        BackendGroup::Gemini => gemini.validate_request(&translated.body),
+        _ => return Ok(translated),
     }
-}
-
-/// Mark a successful response from the native backend so [`adapt`] relays its
-/// native stream instead of converting a Messages one: on Responses the
-/// subscription gateway streams Responses SSE even when its content-type is
-/// absent. The gemini group's Cloud Code stream goes through the relay's
-/// [`genai::response::NativeStream`] transform, whose frames carry no
-/// Messages `type` — [`adapt`] tells them apart per event, so only the
-/// content-type is set.
-pub(crate) fn mark_native_response(native: &NativeInput, headers: &mut http::HeaderMap) {
-    match native {
-        NativeInput::GenAi { .. } => {
-            headers.insert(
-                http::header::CONTENT_TYPE,
-                http::HeaderValue::from_static("text/event-stream"),
-            );
-        }
-        NativeInput::Responses(_) => {
-            headers.insert(
-                http::header::CONTENT_TYPE,
-                http::HeaderValue::from_static("text/event-stream"),
-            );
-            headers.insert(
-                "x-llmux-native-responses",
-                http::HeaderValue::from_static("1"),
-            );
-        }
-    }
+    .map_err(|e| {
+        e.to_string()
+            .replacen("output_config.format", "text.format", 1)
+    })?;
+    let field = |name| match name {
+        "max_tokens" => "max_output_tokens",
+        "max_tokens_semantics" => "max_output_tokens_semantics",
+        "disable_parallel_tool_use" => "parallel_tool_calls",
+        other => other,
+    };
+    translated
+        .report
+        .omitted_fields
+        .extend(adapter.omitted_fields.into_iter().map(field));
+    translated
+        .report
+        .warnings
+        .extend(adapter.warnings.into_iter().map(field));
+    Ok(translated)
 }
 
 /// Convert the shared loop's response back to the client protocol of
@@ -248,6 +410,269 @@ pub(crate) async fn adapt(
         NativeInput::Responses(input) => responses::adapt(response, input, capture).await,
         NativeInput::GenAi { model, method, .. } => {
             genai::response::adapt(response, model, method, capture).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod sibling_calls {
+    use super::*;
+    use axum::body::Body;
+    use serde_json::json;
+    use tokio_stream::StreamExt;
+
+    // Check the complete public wire here. Per-event release timing belongs
+    // to the two converter tests, independently of HTTP chunk boundaries.
+    async fn turn(responses: bool, stream: bool, end: &str) -> (StatusCode, Vec<Vec<Value>>) {
+        let mut events = vec![
+            json!({"type":"message_start","message":{"id":"msg","usage":{"input_tokens":7}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"partial"}}),
+            json!({"type":"content_block_stop","index":0}),
+        ];
+        for (index, id, name, args) in [
+            (1, "broken", "bad", "{"),
+            (2, "b", "files__read", r#"{"path":"p"}"#),
+            (3, "c", "files__edit", r#"{"input":"change"}"#),
+            (4, "d", "tool_search", r#"{"query":"x"}"#),
+        ] {
+            if end == "clean" && index == 1 {
+                continue;
+            }
+            let name = if end == "custom_cap" && index == 1 {
+                "files__edit"
+            } else {
+                name
+            };
+            events.extend([
+                json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","name":name,"id":id}}),
+                json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":args}}),
+            ]);
+            if end != "open_cap" || index != 1 {
+                events.push(json!({"type":"content_block_stop","index":index}));
+            }
+        }
+        if end == "missing_stop" {
+            // Even complete JSON is not confirmation without a block stop.
+            events.extend([
+                json!({"type":"content_block_start","index":9,"content_block":{"type":"tool_use","name":"files__read","id":"open"}}),
+                json!({"type":"content_block_delta","index":9,"delta":{"type":"input_json_delta","partial_json":r#"{"path":"unconfirmed"}"#}}),
+            ]);
+        }
+        events.extend([
+            json!({"type":"content_block_start","index":5,"content_block":{"type":"text","text":"tail"}}),
+            json!({"type":"content_block_stop","index":5}),
+            json!({"type":"message_delta","delta":{"stop_reason":match end {
+                "clean" | "tool_use" => "tool_use", "end_turn" => "end_turn", _ => "max_tokens"
+            }},"usage":{"output_tokens":9}}),
+        ]);
+        match end {
+            "error" => events.push(json!({"type":"error","error":{"message":"failed"}})),
+            "eof" | "abort" => (),
+            _ => events.push(json!({"type":"message_stop"})),
+        }
+        let mut chunks: Vec<_> = events
+            .iter()
+            .map(|e| Ok(Bytes::from(format!("data: {e}\n\n"))))
+            .collect();
+        if end == "abort" {
+            chunks.push(Err(std::io::Error::other("aborted")));
+        }
+        let response = Response::new(Body::from_stream(tokio_stream::iter(chunks)));
+        let client = if responses {
+            NativeInput::Responses(
+                json!({"model":"m","stream":stream,"tools":[{"type":"tool_search"},
+                {"type":"namespace","name":"files","tools":[{"type":"function","name":"read"},{"type":"custom","name":"edit"}]}]}),
+            )
+        } else {
+            NativeInput::GenAi {
+                model: "m".into(),
+                method: if stream {
+                    genai::Method::StreamGenerateContent
+                } else {
+                    genai::Method::GenerateContent
+                },
+                body: json!({}),
+            }
+        };
+        let out = adapt(response, client, None).await;
+        let status = out.status();
+        if !stream {
+            let bytes = axum::body::to_bytes(out.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            return (status, vec![vec![serde_json::from_slice(&bytes).unwrap()]]);
+        }
+        let mut chunks = out.into_body().into_data_stream();
+        let mut result = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            result.push(
+                std::str::from_utf8(&chunk.unwrap())
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|v| serde_json::from_str(v).unwrap())
+                    .collect(),
+            );
+        }
+        (status, result)
+    }
+
+    fn check_output_indices(chunks: &[Vec<Value>]) {
+        let events = chunks.iter().flatten().collect::<Vec<_>>();
+        let items = events.last().unwrap()["response"]["output"]
+            .as_array()
+            .unwrap();
+        let mut added = 0;
+        for (sequence, e) in events.iter().enumerate() {
+            assert_eq!(e["sequence_number"], sequence);
+            let Some(index) = e["output_index"].as_u64() else {
+                continue;
+            };
+            if e["type"] == "response.output_item.added" {
+                assert_eq!(index, added);
+                added += 1;
+            }
+            assert!(index < added, "event before item start: {e}");
+            let id = e.get("item_id").unwrap_or(&e["item"]["id"]);
+            assert_eq!(*id, items[index as usize]["id"], "{e}");
+        }
+        assert_eq!(added as usize, items.len());
+    }
+
+    async fn fails_closed(responses: bool) {
+        for end in ["tool_use", "end_turn", "error", "eof", "abort"] {
+            for stream in [true, false] {
+                let (status, chunks) = turn(responses, stream, end).await;
+                assert_eq!(status.is_success(), stream);
+                let last = chunks.last().unwrap().last().unwrap();
+                if responses && stream {
+                    assert_eq!(last["type"], "response.failed");
+                    check_output_indices(&chunks);
+                } else {
+                    assert!(last["error"].is_object(), "{last}");
+                }
+                let body = json!(chunks).to_string();
+                assert!(
+                    !body.contains("functionCall")
+                        && !body.contains("arguments.done")
+                        && !body.contains("\"call_id\":\"b\"")
+                        && !body.contains("custom_tool_call")
+                        && !body.contains("tool_search_call"),
+                    "{end} stream={stream}: {body}"
+                );
+                if stream {
+                    assert!(body.contains("partial") && body.contains("tail"));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_discard_siblings_on_failure() {
+        fails_closed(true).await;
+    }
+
+    #[tokio::test]
+    async fn gemini_discards_siblings_on_failure() {
+        fails_closed(false).await;
+    }
+
+    #[tokio::test]
+    async fn responses_release_siblings_only_at_confirmed_cap() {
+        for end in [
+            "custom_cap",
+            "max_tokens",
+            "open_cap",
+            "missing_stop",
+            "clean",
+        ] {
+            for stream in [true, false] {
+                let (status, chunks) = turn(true, stream, end).await;
+                assert_eq!(status, StatusCode::OK);
+                let last = chunks.last().unwrap();
+                let terminal = last.last().unwrap();
+                let response = if stream {
+                    &terminal["response"]
+                } else {
+                    terminal
+                };
+                assert_eq!(
+                    response["status"],
+                    if end == "clean" {
+                        "completed"
+                    } else {
+                        "incomplete"
+                    }
+                );
+                assert_eq!(response["usage"]["total_tokens"], 16);
+                let items = response["output"].as_array().unwrap();
+                assert_eq!(items.len(), 5);
+                assert_eq!(items[0]["content"][0]["text"], "partial");
+                assert_eq!(items[1]["arguments"], r#"{"path":"p"}"#);
+                assert_eq!(items[1]["namespace"], "files");
+                assert_eq!(items[2]["type"], "custom_tool_call");
+                assert_eq!(items[2]["namespace"], "files");
+                assert_eq!(items[2]["name"], "edit");
+                assert_eq!(items[2]["input"], "change");
+                assert_eq!(items[3]["type"], "tool_search_call");
+                assert_eq!(items[4]["content"][0]["text"], "tail");
+                if stream {
+                    let events: Vec<_> = chunks.iter().flatten().collect();
+                    check_output_indices(&chunks);
+                    assert!(events.iter().all(|e| !matches!(
+                        e["item"]["call_id"].as_str(),
+                        Some("broken" | "open")
+                    )));
+                    let deltas: String = events
+                        .iter()
+                        .filter(|e| e["type"] == "response.function_call_arguments.delta")
+                        .map(|e| e["delta"].as_str().unwrap())
+                        .collect();
+                    assert_eq!(deltas, items[1]["arguments"]);
+                    let done: Vec<_> = events
+                        .iter()
+                        .filter(|e| e["type"] == "response.output_item.done")
+                        .map(|e| e["item"].clone())
+                        .collect();
+                    assert_eq!(&done, items);
+                    let args = events
+                        .iter()
+                        .find(|e| e["type"] == "response.function_call_arguments.done")
+                        .unwrap();
+                    assert_eq!(args["item_id"], items[1]["id"]);
+                    assert_eq!(args["output_index"], 1);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_releases_siblings_only_at_confirmed_cap() {
+        for end in ["max_tokens", "clean"] {
+            for stream in [true, false] {
+                let (status, chunks) = turn(false, stream, end).await;
+                assert_eq!(status, StatusCode::OK);
+                let last = chunks.last().unwrap();
+                let terminal = last.last().unwrap();
+                assert_eq!(terminal["usageMetadata"]["totalTokenCount"], 16);
+                assert_eq!(
+                    terminal["candidates"][0]["finishReason"],
+                    if end == "clean" { "STOP" } else { "MAX_TOKENS" }
+                );
+                let parts: Vec<_> = chunks
+                    .iter()
+                    .flatten()
+                    .flat_map(|v| v["candidates"][0]["content"]["parts"].as_array().unwrap())
+                    .collect();
+                assert_eq!(parts[0]["text"], "partial");
+                assert_eq!(
+                    parts[1]["functionCall"],
+                    json!({"name":"files__read","id":"b","args":{"path":"p"}})
+                );
+                assert_eq!(parts[2]["functionCall"]["id"], "c");
+                assert_eq!(parts[3]["functionCall"]["id"], "d");
+                assert_eq!(parts[4]["text"], "tail");
+            }
         }
     }
 }
@@ -360,7 +785,10 @@ mod tests {
         let summary: Value = serde_json::from_slice(&summary).unwrap();
         assert_eq!(summary["model"], "claude-opus-4-8[1m]");
         assert_eq!(summary["output_config"]["effort"], "low");
-        let messages = messages_request(&native, BackendGroup::Claude).unwrap();
+        let gemini = crate::provider::gemini::GeminiProvider::new("");
+        let messages = messages_request(&native, BackendGroup::Claude, &gemini)
+            .unwrap()
+            .body;
         assert_eq!(messages["model"], "claude-opus-4-8[1m]");
         assert_eq!(messages["messages"][0]["content"][0]["text"], "hi");
 

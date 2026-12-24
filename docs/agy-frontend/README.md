@@ -217,7 +217,16 @@ one `functionCall{name,args,id}` part when its block stops; the final frame carr
 `MAX_TOKENS`, refusal → `SAFETY`) and `usageMetadata` (`promptTokenCount` = input +
 cache reads + cache writes, `cachedContentTokenCount` = cache reads,
 `candidatesTokenCount` = output; no `thoughtsTokenCount` split — Messages output
-counts include thinking), `modelVersion`, `responseId`.
+counts include thinking), `modelVersion`, `responseId`. Only measured counters
+appear. The total requires both fresh input and output, and a reported zero is
+not the same as an absent counter. When an output cap cuts off
+a tool's arguments, llmux keeps partial text and usage, reports `MAX_TOKENS` and
+does not emit that call. After malformed arguments, later `functionCall` parts
+wait for `message_stop`. A confirmed cap releases completed calls in order;
+a normal stop, error or interrupted stream discards them and returns an error.
+While waiting, llmux holds at most 4,096 parts and 1 MiB of compact JSON per
+response, including later text and thinking. Exceeding either limit cancels the
+stream and returns an error without releasing those calls.
 
 ### Native (gemini)
 

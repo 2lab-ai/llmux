@@ -76,13 +76,31 @@ struct Seen {
 /// upstream reproducible (the concurrency tests need guaranteed overlap).
 type Scripted = (u16, String, u64);
 
-/// A one-shot gate on the next usage GET: the handler announces arrival on the
-/// sender and withholds its response until the receiver fires. Lets a test
-/// interleave with an in-flight request EXACTLY, with no sleeps.
-type UsageGate = (
+/// Stop a single mock GET after it has captured the caller's credential.
+#[derive(Default)]
+struct ResponseGate(Mutex<Option<GateSignals>>);
+
+type GateSignals = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
 );
+
+impl ResponseGate {
+    fn arm(&self) -> GateSignals {
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.0.lock().expect("lock") = Some((arrived_tx, release_rx));
+        (release_tx, arrived_rx)
+    }
+
+    async fn wait_if_armed(&self) {
+        let gate = self.0.lock().expect("lock").take();
+        if let Some((arrived, release)) = gate {
+            let _ = arrived.send(());
+            let _ = release.await;
+        }
+    }
+}
 
 #[derive(Default)]
 struct MockState {
@@ -90,9 +108,10 @@ struct MockState {
     usage: Mutex<VecDeque<Scripted>>,
     credits: Mutex<VecDeque<Scripted>>,
     consume: Mutex<VecDeque<Scripted>>,
-    usage_gate: Mutex<Option<UsageGate>>,
-    /// The same one-shot gate on the next redemption POST, either provider.
-    consume_gate: Mutex<Option<UsageGate>>,
+    usage_gate: ResponseGate,
+    credits_gate: ResponseGate,
+    /// The same gate on the next redemption POST, either provider.
+    consume_gate: ResponseGate,
     /// Anthropic side (Claude reset grants, `.prd/20`): scripted replies for
     /// `GET /api/oauth/usage` and `POST /api/organizations/{org}/reset_rate_limits`.
     claude_usage: Mutex<VecDeque<Scripted>>,
@@ -157,45 +176,6 @@ impl WhamMock {
             .lock()
             .expect("lock")
             .push_back((status, body.to_string(), 0));
-    }
-
-    /// Arm the one-shot gate on the NEXT usage GET. Returns
-    /// `(arrived, release)`: awaiting `arrived` resolves the instant the mock
-    /// has the request in hand — which means the daemon has already captured
-    /// the credential it is reading with — and the response is withheld until
-    /// `release.send(())`. That is the deterministic seam an in-flight
-    /// interleaving test needs; no sleeps, no timing assumptions.
-    fn gate_usage(
-        &self,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        *self.state.usage_gate.lock().expect("lock") = Some((arrived_tx, release_rx));
-        (arrived_rx, release_tx)
-    }
-
-    /// [`Self::gate_usage`] for the next redemption POST.
-    fn gate_consume(
-        &self,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        *self.state.consume_gate.lock().expect("lock") = Some((arrived_tx, release_rx));
-        (arrived_rx, release_tx)
-    }
-
-    fn push_usage_delayed(&self, status: u16, body: &str, delay_ms: u64) {
-        self.state
-            .usage
-            .lock()
-            .expect("lock")
-            .push_back((status, body.to_string(), delay_ms));
     }
 
     fn push_credits_delayed(&self, status: u16, body: &str, delay_ms: u64) {
@@ -339,21 +319,12 @@ async fn handle_claude_consume(
         &headers,
         body,
     );
-    wait_for_consume_gate(&state).await;
+    state.consume_gate.wait_if_armed().await;
     next(
         &state.claude_consume,
         r#"{"result":"reset","reason":null,"reset":true,"grant_id":"opus55-launch-promax-20260921","resets_left":0,"cleared":["five_hour","seven_day"],"weekly_resets_at":null,"cooldown_until":null}"#,
     )
     .await
-}
-
-/// Announce an armed redemption POST and hold it until the test releases it.
-async fn wait_for_consume_gate(state: &MockState) {
-    let gate = state.consume_gate.lock().expect("lock").take();
-    if let Some((arrived, release)) = gate {
-        let _ = arrived.send(());
-        let _ = release.await;
-    }
 }
 
 async fn next(queue: &Mutex<VecDeque<Scripted>>, default: &str) -> (http::StatusCode, String) {
@@ -370,13 +341,7 @@ async fn handle_usage(
     headers: http::HeaderMap,
 ) -> (http::StatusCode, String) {
     record(&state, "GET", "/wham/usage", &headers, String::new());
-    // Hold the response open while the test rearranges the world behind the
-    // daemon's back. The guard is released before the await.
-    let gate = state.usage_gate.lock().expect("lock").take();
-    if let Some((arrived, release)) = gate {
-        let _ = arrived.send(());
-        let _ = release.await;
-    }
+    state.usage_gate.wait_if_armed().await;
     next(&state.usage, LIVE_USAGE).await
 }
 
@@ -391,6 +356,7 @@ async fn handle_credits(
         &headers,
         String::new(),
     );
+    state.credits_gate.wait_if_armed().await;
     next(&state.credits, LIVE_CREDITS).await
 }
 
@@ -406,7 +372,7 @@ async fn handle_consume(
         &headers,
         body,
     );
-    wait_for_consume_gate(&state).await;
+    state.consume_gate.wait_if_armed().await;
     next(&state.consume, r#"{"code":"reset","windows_reset":2}"#).await
 }
 
@@ -1530,7 +1496,7 @@ async fn credential_replaced_mid_flight_discards_the_observation() {
     let mock = WhamMock::spawn().await;
     let proxy = Proxy::spawn(&mock, vec![codex_account("cx")]).await;
     seed_exhausted(&proxy.pool, "cx");
-    mock.push_usage_delayed(200, LIVE_USAGE, 250);
+    let (release, arrived) = mock.state.usage_gate.arm();
 
     let refresh = tokio::spawn(post_admin_owned(
         proxy.url("/llmux/refresh-usage"),
@@ -1538,7 +1504,10 @@ async fn credential_replaced_mid_flight_discards_the_observation() {
     ));
     // Swap the credential mid-request: SAME name, SAME upstream account id,
     // different secret — a re-login / replacement.
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::timeout(Duration::from_secs(10), arrived)
+        .await
+        .expect("timed out waiting for the mock GET")
+        .expect("mock GET reached upstream");
     proxy.pool.reload_accounts(&[AccountConfig {
         name: "cx".into(),
         credential: AccountCredential::Codex {
@@ -1550,6 +1519,7 @@ async fn credential_replaced_mid_flight_discards_the_observation() {
         },
     }]);
 
+    release.send(()).expect("release the usage response");
     let (status, body) = refresh.await.expect("refresh task");
     assert_eq!(status, 200, "{body}");
     assert_eq!(
@@ -1796,7 +1766,7 @@ async fn pending_receipt_is_invalidated_when_a_replacement_lands_mid_refresh() {
     assert_eq!(posts_before, 1, "exactly one redemption so far");
 
     // 2. A usage refresh starts under the PREDECESSOR and is frozen mid-flight.
-    let (arrived, release) = mock.gate_usage();
+    let (release, arrived) = mock.state.usage_gate.arm();
     let refresh = tokio::spawn(post_admin_owned(
         proxy.url("/llmux/refresh-usage"),
         serde_json::json!({"account": "cx"}),
@@ -2008,13 +1978,16 @@ async fn credential_replaced_during_inventory_read_blocks_the_redemption() {
         Some(receipts.clone()),
     )
     .await;
-    mock.push_credits_delayed(200, LIVE_CREDITS, 250);
+    let (release, arrived) = mock.state.credits_gate.arm();
 
     let attempt = tokio::spawn(post_admin_owned(
         proxy.url("/llmux/reset-credits/consume"),
         serde_json::json!({"account":"cx","redeem_request_id":"rid-1","confirm":true}),
     ));
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::timeout(Duration::from_secs(10), arrived)
+        .await
+        .expect("timed out waiting for the mock GET")
+        .expect("mock GET reached upstream");
     proxy.pool.reload_accounts(&[AccountConfig {
         name: "cx".into(),
         credential: AccountCredential::Codex {
@@ -2026,6 +1999,7 @@ async fn credential_replaced_during_inventory_read_blocks_the_redemption() {
         },
     }]);
 
+    release.send(()).expect("release the credits response");
     let (status, body) = attempt.await.expect("consume task");
     assert!(
         status >= 400,
@@ -2114,7 +2088,7 @@ async fn reset_safety_consume_for_a_replaced_account_leaves_the_successor_blank(
         } else {
             mock.push_consume(200, answer);
         }
-        let (arrived, release) = mock.gate_consume();
+        let (release, arrived) = mock.state.consume_gate.arm();
         let attempt = tokio::spawn(post_admin_owned(
             proxy.url("/llmux/reset-credits/consume"),
             serde_json::json!({"account":"cx","redeem_request_id":"rid-1","confirm":true}),

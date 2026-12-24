@@ -54,9 +54,9 @@ core with thin per-provider adapters.
 | Quota exhaustion | HTTP 429 body `code`/`error` contains `free-usage-exhausted` → 24h rolling window | xai_executor.go:2521-2545 |
 | Active usage endpoint (**corrected 2026-09-17**) | `GET {base}/billing?format=credits` — the xAI CLI's own billing read. Headers: `Authorization: Bearer <access_token>`, `X-XAI-Token-Auth: xai-grok-cli`, `x-userid: <subject>`, `x-grok-client-version: <version>`, `Accept: application/json`; 15s timeout. 200 body: `config.currentPeriod{type,start,end}` + `creditUsagePercent` (0–100 USED) + `billingPeriodStart/End`; expired token → 401 `{"error":"Invalid or expired credentials (…)"}`. The earlier "no usage endpoint" claim was wrong: it probed /v1/{usage,rate_limits,quota,me} and grok.com/rest/rate-limits, never `/billing`. Passive `x-ratelimit-*` headers also exist (below) and remain the 5h source | xai-org/grok-build `crates/codegen/xai-grok-shell/src/extensions/billing.rs` + `credit_bar.rs`; same strings in the local grok CLI 1.0.34 binary; live capture 2026-09-17 (`creditUsagePercent: 65.0`, `USAGE_PERIOD_TYPE_WEEKLY`, period end `2026-09-22T02:19:18.817992+00:00`) |
 | Passive quota headers | 200 responses carry kind-first `x-ratelimit-{limit,remaining}-{requests,tokens}` (live capture: 900 req / 15M tok, no reset header) | live probes 2026-07-14 (llmux-evidence/2026-07-14-grok-group-usage) |
-| Pricing (API list price, for cost display) | in $2.00/M, out $6.00/M, cached-in $0.50/M, no cache-write charge | docs.x.ai grok-4.5 (web, 2026-07-14) |
-| Pricing — grok-4.6 (API list price) | in $2.00/M, out $6.00/M, cached-in listed $0.50/M (docs.x.ai 2026-09-23; carried from grok-4.5 when first recorded 2026-08-13) | docs.x.ai grok-4.6 (web, 2026-08-13 / re-read 2026-09-23) |
-| Pricing — grok-4.7 (API list price) | in $2.00/M, out $6.00/M, cached-in $0.50/M, no cache-write charge; rates double for prompts ≥200K (priced per request since 2026-11-11, [price classes](../models.md#per-request-price-classes)) | docs.x.ai grok-4.7 (web, 2026-09-23) |
+| Pricing — grok-4.3 (explicit id) | $1.25 input, $0.20 cached, $2.50 output per million | [xAI pricing](https://docs.grok.com/developers/pricing), 2026-12-18 |
+| Pricing — grok-4.5 (also the unknown Grok fallback) | $2 input, $0.30 cached, $6 output per million | [xAI pricing](https://docs.grok.com/developers/pricing), 2026-12-18 |
+| Pricing — grok-4.6 and standard grok-4.7 | $2 input, $0.50 cached, $6 output per million | [xAI pricing](https://docs.grok.com/developers/pricing), 2026-12-18 |
 | Effort default upstream | `high` when unspecified | docs.x.ai reasoning (web, 2026-07-14) |
 
 ## Requirements → design
@@ -150,10 +150,13 @@ core with thin per-provider adapters.
 
 ### R3. Stats & usage display (CLI + islands)
 
-- Token/cost stats: the shared Responses SSE core already yields `StreamUsage`; the
-  dashboard tracks per-(group, model). Add pricing entry `GROK_4_5 {input 2.0, output
-  6.0, cache_read 0.5, cache_creation 0.0}` + `group == "grok"` unknown-model fallback
-  (src/pricing.rs builtin table, pricing.rs:58-100).
+- Token/cost stats: use the exact built-in Grok rate table to recognize a model
+  reported at completion or, if absent or unrecognized, at creation. Otherwise
+  retain the resolved request ID. `grok-4.3` uses its own rates even if requested
+  under another ID; unknown Grok IDs keep the 4.5 fallback.
+  The standard rows above double from 200,000 prompt tokens. No write rate is
+  listed, so writes use the input rate. See [price classes](../models.md#per-request-price-classes)
+  for Fast and overrides. These are API equivalents, not subscription charges.
 - Quota windows (**revised 2026-09-17**, post-ship — supersedes the 2026-07-14 "the 7d
   gauge stays empty" revision):
   - **5h burst slot — headers, unchanged.** 200 responses carry
@@ -292,8 +295,9 @@ v1's image-drop and ignored-choice behavior. Anthropic/OpenRouter paths are unch
   provider/fields/request id. `max_tokens_semantics` is a warning, **not** an omitted field.
   Headers are machine-readable diagnostics, not guaranteed UI visibility. `strict` rejects
   any issue with 400 before refresh/network; other policy values also fail.
-- Valid text/tool-only counts include serialized schemas/property names in a local chars/4
-  heuristic, floor one, with `X-Llmux-Token-Count: estimate`. Image or malformed counts return
+- For valid text/tool-only counts, use the translated prompt and serialized schemas with
+  the local `o200k_base` reference, not a claimed Grok tokenizer. Floor one; send
+  `X-Llmux-Token-Count: estimate`. Media or malformed counts return
   400; counting performs no network/refresh. No image/base64 token estimate is invented.
 - `response.incomplete` or a completed envelope with incomplete status and reason
   `max_output_tokens` yields `stop_reason: max_tokens`, partial text and usage. Other reasons

@@ -9,9 +9,9 @@ use super::oauth::normalize_expires_at_ms;
 use super::AuthError;
 use crate::config::AccountCredential;
 
-/// Raw token envelope read from `~/.claude/.credentials.json`. Turning this
-/// into an `AccountConfig` requires a profile fetch (for `account_uuid` and
-/// the display name) — that composition lives in `cli::import`.
+/// Raw token envelope read from `~/.claude/.credentials.json`. Callers supply
+/// the account UUID separately. `llmux import` parses the envelope through
+/// `config::migrate` without fetching a Claude profile.
 #[derive(Debug, Clone)]
 pub struct ClaudeCredentials {
     pub access_token: String,

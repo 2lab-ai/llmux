@@ -94,6 +94,11 @@ pub(crate) fn derive_ui_state_with_account_handles(
         "in_flight": document.totals.in_flight,
         "cost_usd": document.totals.cost_usd.max(0.0)
     });
+    price_flags(
+        &mut state.statistics.overview,
+        document.totals.priced,
+        document.totals.group_rate,
+    );
     state.statistics.models = model_rows(document);
     state.statistics.clients = client_rows(document);
     state.statistics.health = health_rows(document, account_handles);
@@ -368,6 +373,16 @@ fn token_expiry(expires_at_ms: u64, last_refresh_ms: Option<u64>, now_ms: u64) -
     }
 }
 
+// Omit unavailable flags rather than attributing current semantics to legacy dashboards.
+fn price_flags(row: &mut Value, priced: Option<bool>, group_rate: bool) {
+    if let Some(priced) = priced {
+        row["priced"] = Value::Bool(priced);
+    }
+    if group_rate {
+        row["group_rate"] = Value::Bool(true);
+    }
+}
+
 fn model_rows(document: &DashboardDoc) -> Vec<Value> {
     document
         .model_usage
@@ -387,7 +402,7 @@ fn model_rows(document: &DashboardDoc) -> Vec<Value> {
                     })
                 })
                 .collect();
-            json!({
+            let mut model = json!({
                 "group": sanitize_text(&row.group),
                 "model": sanitize_text(&row.model),
                 "requests": row.requests,
@@ -403,7 +418,9 @@ fn model_rows(document: &DashboardDoc) -> Vec<Value> {
                 "efforts": value_or_empty(&row.efforts),
                 "endpoints": value_or_empty(&row.endpoints),
                 "cost_usd": row.cost_usd.max(0.0)
-            })
+            });
+            price_flags(&mut model, row.priced, row.group_rate);
+            model
         })
         .collect()
 }
@@ -413,7 +430,7 @@ fn client_rows(document: &DashboardDoc) -> Vec<Value> {
         .client_usage
         .iter()
         .map(|row| {
-            json!({
+            let mut client = json!({
                 "client": sanitize_text(&row.client),
                 "requests": row.requests,
                 "ok": row.ok,
@@ -422,7 +439,9 @@ fn client_rows(document: &DashboardDoc) -> Vec<Value> {
                 "tokens_out": row.tokens_out,
                 "cost_usd": row.cost_usd.max(0.0),
                 "last_seen_ms": row.last_seen_ms
-            })
+            });
+            price_flags(&mut client, row.priced, row.group_rate);
+            client
         })
         .collect()
 }

@@ -44,8 +44,11 @@ src/
     anthropic.rs       # passthrough impl (identity hooks, zero-copy fast path)
     codex.rs           # native Responses + Messages translation to Codex subscription gateway
     claude_sdk.rs      # embedded SDK bootstrap, typed errors, private request process group
-    grok.rs openrouter.rs # other backend transports
-    stubs.rs           # gemini/local compile-checked drafts
+    grok.rs openrouter.rs # Grok subscription Responses and OpenRouter Messages
+    gemini.rs          # Gemini Cloud Code transport and thought signatures
+    responses_request.rs # shared Messages validation and Responses request conversion
+    responses.rs       # shared Responses event and aggregate conversion
+    stubs.rs           # public trait examples, not the Gemini transport
   dashboard.rs         # DashboardHub + DashboardDoc (/llmux/dashboard contract)
   key_usage.rs         # durable per-tenant keys usage: SQLite store (bundled), exact
                        # rolling-window + model-filter queries, one-time activity.jsonl
@@ -67,15 +70,16 @@ tests/
 ## Runtime topology
 
 ```text
-Claude Code (/v1/messages)       Codex CLI (/v1/responses)
-  │ ANTHROPIC_BASE_URL              │ session-only llmux provider
-  └─────────────────┬───────────────┘
+Claude Code (/v1/messages)       Codex CLI (/v1/responses)       agy (/v1beta/models/…)
+  │ ANTHROPIC_BASE_URL              │ llmux provider               │ Gemini API
+  └─────────────────┬───────────────┴──────────────────────────────┘
                     ▼
 llmux daemon (axum)
   ├─ AccountPool (scheduler state, windows, leases)
   ├─ Provider dispatch
   │   ├─ Claude + Messages  → native Anthropic HTTP
-  │   ├─ Claude + Responses → private Node / Claude Agent SDK process → Anthropic
+  │   ├─ Claude + other clients → private Node / Claude Agent SDK process → Anthropic
+  │   ├─ Gemini            → Cloud Code (native or translated; no Claude Code)
   │   ├─ Codex             → subscription Responses (native or translated ingress)
   │   ├─ Grok              → Messages adapter → subscription Responses
   │   └─ OpenRouter        → native Messages (Responses ingress converts first)
@@ -143,12 +147,13 @@ has no usage poller, so staleness does not gate it; quota thresholds still gate 
    and provider. OpenAI validation/auth precedes upstream traffic. Metadata normalized for
    activity never replaces the raw client request.
 2. Acquire an `AccountLease`. When `routing.enabled` (see `routing.rs`), the request's
-   `model` first selects a backend **group** (Claude, Codex, Grok or OpenRouter), the
+   `model` first selects a backend **group** (Claude, Codex, Grok, Gemini or OpenRouter), the
    scheduler is filtered to that group, and the lease is sticky per group. The leased
    credential then determines the provider:
    - `oauth` / `apikey` → native Messages, or the official Claude SDK for Responses ingress.
    - `codex` → native Responses, or Messages-to-Responses conversion.
-   - `grok` / `openrouter` → existing provider adapter; Responses ingress first converts
+   - `gemini` → Cloud Code, native for Gemini API or translated via Messages.
+   - `grok` / `openrouter` → respective provider adapter; Responses ingress first converts
      to Messages with explicit compatibility validation.
 
    Routing is **on by default**, so the `model` normally selects the group. With routing disabled
@@ -174,9 +179,11 @@ has no usage poller, so staleness does not gate it; quota thresholds still gate 
    - Incoming Messages / Claude: byte-identity SSE/body relay; usage observed from emitted Anthropic SSE.
    - Incoming Messages / Codex: Responses SSE transform relay; converter emits Anthropic SSE and usage accounting sees
      the emitted events.
-   - OpenAI ingress: preserve native Responses SSE or convert SDK/adapter Messages output
-     back to Responses, including terminal errors and JSON aggregation. Partial tool arguments
-     never become executable calls. Disconnect cancels SDK and releases the account lease.
+   - OpenAI ingress: preserve native Responses SSE at complete record boundaries or convert
+     SDK/adapter Messages output back to Responses. The metering relay observes the original
+     bytes. At the client boundary, a generated failure uses the announced ID or starts one
+     lifecycle if none exists. A partially received tool record cannot confirm a call.
+     Disconnect cancels SDK and releases the account lease.
 7. Finish activity, record totals, update DashboardHub; persist `endpoint` through TUI/native
    projections. SDK raw upstream legs are labeled bridge transport, not private vendor HTTP.
 
@@ -236,12 +243,12 @@ has no usage poller, so staleness does not gate it; quota thresholds still gate 
 
 ## Shared Codex / Grok translation details (incoming Messages)
 
-`provider::responses` owns Messages→Responses validation/conversion and the reverse SSE state
-machine; adapters own endpoint, credentials, model and effort resolution. `ResponsesFlavor`
+`provider::responses_request` validates and converts Messages; `provider::responses` handles
+reverse SSE and JSON. Adapters own endpoints, credentials, models and effort. `ResponsesFlavor`
 (`Codex` / `Grok`) captures the actual subscription-gateway differences, not public-API parity.
 The translator:
-- folds top-level `system` and message-level system text into `instructions` (preserving the
-  existing Codex-compatible policy; this is not a claim that xAI forbids system-role inputs);
+- puts only the top-level `system` in `instructions`, excluding a leading billing header.
+  An operator message inside the transcript becomes a `developer` item at that position;
 - maps legal input roles to `assistant`, `developer`, or `user` and text to
   `input_text`/`output_text`;
 - maps valid `tool_use` to `function_call`, and `tool_result` to `function_call_output` with an
@@ -264,20 +271,25 @@ The translator:
   `thinking_config` in omissions/warnings (strict: 400), without enforcing `budget_tokens` or
   disabled reasoning. Count validation emits no inference-only omission warnings. This is
   an enumerated-controls contract, not an all-fields compatibility guarantee;
-- omits prior assistant `thinking`/`redacted_thinking` with corresponding issues. Remaining
-  transcript order survives; private reasoning does not. No ciphertext cache/replay or foreign
-  signature conversion; those block types on other roles are invalid;
-- sends `stream: true`, `store: false`, adapter-resolved model/effort, Codex-only priority tier
-  and encrypted-reasoning include. Codex retains its stable `prompt_cache_key`; Grok omits the
-  process-wide key because its routing scope is unproven (not an established leak).
+- replays a matching assistant `llmux-rs1:<provider>:…` signature as an opaque reasoning
+  item in its original position. The client carries it, not a server-side history cache.
+  Other thinking and redacted thinking are omitted and reported, or refused on non-assistant roles;
+- sends `stream: true`, `store: false` and the resolved model and effort. Codex alone requests
+  encrypted reasoning and optionally priority. Its translated `prompt_cache_key` and `session-id`
+  use the same tool or instruction prefix. Grok omits the key because its routing scope is unverified.
+
+`cargo test --test e2e coding_turns::` compares both ingress paths on one synthetic read task.
+It also switches providers to check that tool outputs survive while foreign ciphertext does not.
 
 The HTTP boundary consumes `CompatibilityReport { omitted_fields, warnings }`: absent or
 `X-Llmux-Compatibility: compat` permits the enumerated losses; `strict` rejects any issue with
 400 before refresh/network. Other policy values also fail. Successful responses carry relevant
 `X-Llmux-Omitted-Fields` / `X-Llmux-Compatibility-Warnings` lists and structured WARN diagnostics
 (provider/field list/request id). Headers are machine-readable; client UI display is not promised.
-Local validated text/tool counts include serialized tools/property keys, retain a chars/4
-heuristic (floor one), and set `X-Llmux-Token-Count: estimate`; image or malformed counts return
+The count path retains the validated `Prompt` from the same conversion, drops the lease,
+then counts translated text and compact schemas on a bounded blocking worker. Only
+Codex adds estimated framing; Grok counts the fields directly. The local
+`o200k_base` estimate (floor one) sets `X-Llmux-Token-Count: estimate`. Media or malformed counts return
 400 without refresh/network. The internal Codex idle probe explicitly builds a **no-cap** body,
 not a one-token-budget promise or a client strict-policy request.
 

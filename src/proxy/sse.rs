@@ -11,6 +11,7 @@
 //! usage stats and never rewrites the stream, so parse failures cannot
 //! corrupt the relay.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -24,8 +25,9 @@ use crate::tui::{SubUsage, TokenCounts};
 /// field (rendered "—"), distinct from `Some(0)` (an explicit zero).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StreamUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+    /// Neither an absent counter nor a null counter is a measured zero.
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
     pub cache_read_input_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
     /// The extended-TTL subset of `cache_creation_input_tokens` (Anthropic
@@ -39,10 +41,8 @@ pub struct StreamUsage {
     /// include, each billed at its own model's rates
     /// ([`uncounted_iterations`]). Empty for every other upstream.
     pub sub_usage: Vec<SubUsage>,
-    /// The model that produced the returned message when a FALLBACK model
-    /// served the turn ([`fallback_served_model`]): the four counters above
-    /// are that model's, so it is priced and booked under it. `None` on every
-    /// turn the requested model served.
+    /// Book the top-level counters under this model instead of the request's
+    /// resolved id: an Anthropic fallback or a recognized Codex/Grok response id.
     pub served_model: Option<String>,
     /// The response is an Anthropic refusal Anthropic does not bill (#283):
     /// `stop_reason: "refusal"` before any output (no output tokens) with a
@@ -146,6 +146,26 @@ impl RequestedSpeed {
 }
 
 impl StreamUsage {
+    /// The first terminal may supply a more specific ID than creation. Only
+    /// a known wire product on this provider can change the accounting key.
+    pub(crate) fn observe_response_model(&mut self, provider: &str, response: &serde_json::Value) {
+        let Some(model) = response["model"].as_str() else {
+            return;
+        };
+        let model = model.trim().to_ascii_lowercase();
+        let known = match provider {
+            "codex" => {
+                crate::provider::codex::known_model(&model)
+                    && crate::pricing::exact_price(&model).is_some()
+            }
+            "grok" => crate::pricing::grok_price(&model).is_some(),
+            _ => false,
+        };
+        if known {
+            self.served_model = Some(model);
+        }
+    }
+
     /// Mark each sub-usage's speed on its price class (the proxy's mark the
     /// hub resolves, [`crate::pricing::classify_finished`]), per
     /// [`SubSpeed`]: its own reported speed, else the request's speed for
@@ -162,16 +182,82 @@ impl StreamUsage {
             };
         }
     }
-}
 
-impl StreamUsage {
+    /// Only a Messages client requires numeric totals. Intermediate Messages
+    /// frames feed another adapter, which would treat a placeholder as measured.
+    pub(crate) fn message_usage(&self, endpoint: crate::tui::Endpoint) -> serde_json::Value {
+        let placeholder = (endpoint == crate::tui::Endpoint::Anthropic).then_some(0);
+        let mut usage = serde_json::json!({});
+        for (field, count) in [
+            ("input_tokens", self.input_tokens.or(placeholder)),
+            ("cache_read_input_tokens", self.cache_read_input_tokens),
+            (
+                "cache_creation_input_tokens",
+                self.cache_creation_input_tokens,
+            ),
+            ("output_tokens", self.output_tokens.or(placeholder)),
+        ] {
+            if let Some(count) = count {
+                usage[field] = count.into();
+            }
+        }
+        usage
+    }
+
+    pub(crate) fn observe_gemini(
+        &mut self,
+        response: &serde_json::Value,
+        raw: &mut Option<serde_json::Value>,
+    ) {
+        if let Some(usage) = response
+            .get("usageMetadata")
+            .filter(|u| self.update_gemini(u))
+        {
+            *raw = Some(usage.clone());
+        }
+    }
+
+    /// Cloud Code sends cumulative snapshots. Keep the last measured one;
+    /// proto3 can omit a zero cache counter, but an empty frame is not a quote.
+    fn update_gemini(&mut self, usage: &serde_json::Value) -> bool {
+        let count = |key: &str| usage[key].as_u64();
+        let prompt = count("promptTokenCount");
+        let candidates = count("candidatesTokenCount");
+        let thoughts = count("thoughtsTokenCount");
+        if prompt.is_none() && candidates.is_none() && thoughts.is_none() {
+            return false;
+        }
+        let prompt = prompt.unwrap_or(0);
+        let cached = count("cachedContentTokenCount").unwrap_or(0);
+        if cached > prompt {
+            tracing::warn!(
+                provider = "gemini",
+                cached_tokens = cached,
+                prompt_tokens = prompt,
+                "malformed upstream usage (cachedContentTokenCount > promptTokenCount); clamping"
+            );
+        }
+        let cached = cached.min(prompt);
+        *self = Self {
+            input_tokens: Some(prompt - cached),
+            output_tokens: Some(
+                candidates
+                    .unwrap_or(0)
+                    .saturating_add(thoughts.unwrap_or(0)),
+            ),
+            cache_read_input_tokens: Some(cached),
+            ..Default::default()
+        };
+        true
+    }
+
     /// Accumulate another observation (saturating). For the optional cache
     /// counters the result is present iff at least one side reported a value.
     /// `sub_usage` / `served_model` are not per-event observations (the
     /// [`UsageObserver`] derives them once, at the end) and are left alone.
     pub fn add(&mut self, other: StreamUsage) {
-        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.input_tokens = add_opt(self.input_tokens, other.input_tokens);
+        self.output_tokens = add_opt(self.output_tokens, other.output_tokens);
         self.cache_read_input_tokens =
             add_opt(self.cache_read_input_tokens, other.cache_read_input_tokens);
         self.cache_creation_input_tokens = add_opt(
@@ -230,11 +316,11 @@ pub const BILLED_REFUSAL_CATEGORIES: &[&str] = &["bio", "frontier_llm", "reasoni
 pub fn unbilled_refusal(
     stop_reason: Option<&str>,
     category: Option<&str>,
-    output_tokens: u64,
+    output_tokens: Option<u64>,
     streamed_output: bool,
 ) -> bool {
     stop_reason == Some("refusal")
-        && output_tokens == 0
+        && output_tokens == Some(0)
         && !streamed_output
         && !category.is_some_and(|c| BILLED_REFUSAL_CATEGORIES.contains(&c))
 }
@@ -337,7 +423,7 @@ pub fn fallback_served_model(
 ///   produced output. A `message` entry naming the served model is that
 ///   model's own work and stays covered.
 ///
-/// An entry with no `type` or with all-zero counters is skipped. The entry's
+/// An entry with no `type` or with confirmed all-zero counters is skipped. The entry's
 /// `model` is kept as reported; `None` means the request's own model.
 pub fn uncounted_iterations(
     usage: &serde_json::Value,
@@ -435,8 +521,6 @@ pub fn uncounted_iterations_with_speeds(
             let sub = SubUsage {
                 model: iteration_model(it).map(str::to_string),
                 tokens: TokenCounts {
-                    input: count("input_tokens").unwrap_or(0),
-                    output: count("output_tokens").unwrap_or(0),
                     cache_read: count("cache_read_input_tokens"),
                     cache_creation: count("cache_creation_input_tokens"),
                     // Each entry carries its own `cache_creation` split
@@ -447,12 +531,13 @@ pub fn uncounted_iterations_with_speeds(
                         count("cache_creation_input_tokens"),
                     ),
                     web_search_requests: None,
+                    ..TokenCounts::measured(count("input_tokens"), count("output_tokens"))
                 },
                 price_class: crate::pricing::PriceClass::STANDARD,
             };
             (sub, speed)
         })
-        .filter(|(sub, _)| sub.tokens.total() > 0)
+        .filter(|(sub, _)| sub.tokens.total() > 0 || !sub.tokens.missing.is_empty())
         .collect();
     Some(uncounted)
 }
@@ -494,6 +579,10 @@ pub fn web_search_requests(usage: &serde_json::Value) -> Option<u64> {
         .and_then(serde_json::Value::as_u64)
 }
 
+pub(crate) fn response_failed(response: &serde_json::Value) -> bool {
+    response["status"] == "failed" || !response["error"].is_null()
+}
+
 /// Saturating add of two optional counters where `None` means "unavailable":
 /// the sum is present iff at least one operand reported a value. Shared by the
 /// stream-usage accumulator and the model-usage aggregation.
@@ -506,20 +595,62 @@ pub fn add_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
-/// Reassembles SSE events from arbitrarily fragmented chunks. Push bytes in,
-/// get complete events out; partial trailing data stays buffered.
-///
-/// Line endings are normalized on the way in: the SSE spec (WHATWG HTML
-/// §9.2.6) ends a line with CRLF, LF or a lone CR, so `\r\n` and a lone `\r`
-/// become `\n` before the `\n\n` event boundary is searched — every consumer
-/// sees LF-only events whatever the upstream's framing. An LF-only stream
-/// passes through byte-identical.
+/// Scan each byte once. Keep the original framing until delivery: observers
+/// need normalized lines, but a native client needs the original bytes.
 #[derive(Debug, Default)]
 pub struct EventBuffer {
-    buf: Vec<u8>,
-    /// The last byte pushed was a `\r` not yet known to be a lone CR or the
-    /// first half of a CRLF; the next byte (or the stream's end) decides.
-    pending_cr: bool,
+    buf: bytes::BytesMut,
+    scanned: usize,
+    line_end: bool,
+}
+
+pub(super) struct EventFrame {
+    pub wire: Bytes,
+    pub complete: bool,
+}
+
+impl EventFrame {
+    pub fn text(&self) -> Result<Cow<'_, str>, std::str::Utf8Error> {
+        Ok(normalize_lines(std::str::from_utf8(&self.wire)?))
+    }
+
+    pub(super) fn decode(&self) -> Result<Option<serde_json::Value>, &'static str> {
+        let text = self.text().map_err(|_| "invalid UTF-8 in upstream event")?;
+        decode_event(&text)
+    }
+
+    /// A lossy copy is for recovering terminal counters only. Never pass it
+    /// to a tool parser or return it to a client.
+    fn observation(&self) -> Cow<'_, str> {
+        normalize_lines(&String::from_utf8_lossy(&self.wire))
+            .into_owned()
+            .into()
+    }
+
+    pub(super) fn transform(&self, converter: &mut impl SseTransform, reset: bool) -> Vec<u8> {
+        let Ok(text) = self.text() else {
+            return converter.on_unconfirmed(&self.observation(), Unconfirmed::InvalidUtf8);
+        };
+        if self.complete {
+            let event = text.strip_suffix("\n\n").unwrap_or(&text);
+            if event.trim().is_empty() {
+                return Vec::new();
+            }
+            converter.on_event(event)
+        } else if reset {
+            converter.on_unconfirmed(&text, Unconfirmed::Reset)
+        } else {
+            converter.on_unconfirmed(&text, Unconfirmed::Eof)
+        }
+    }
+}
+
+fn normalize_lines(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n").into()
+    } else {
+        text.into()
+    }
 }
 
 impl EventBuffer {
@@ -527,165 +658,309 @@ impl EventBuffer {
         Self::default()
     }
 
-    /// Append `chunk` to the buffer with CRLF / lone CR rewritten to LF.
-    fn append_normalized(&mut self, chunk: &[u8]) {
-        if !self.pending_cr && !chunk.contains(&b'\r') {
-            // LF-only fast path: byte-identical to the pre-normalization
-            // buffer.
-            self.buf.extend_from_slice(chunk);
-            return;
-        }
-        for &byte in chunk {
-            if self.pending_cr {
-                self.pending_cr = false;
-                // The held `\r` is a line end either way; a following `\n`
-                // completes it as CRLF and is consumed with it.
-                self.buf.push(b'\n');
-                if byte == b'\n' {
-                    continue;
+    /// LF, CRLF and lone CR each end one line (HTML §9.2.6). Wait for the
+    /// next chunk to decide a trailing CR. Only EOF releases an unframed tail.
+    pub(super) fn frames(
+        &mut self,
+        chunk: &[u8],
+        eof: bool,
+    ) -> impl Iterator<Item = EventFrame> + '_ {
+        self.buf.extend_from_slice(chunk);
+        std::iter::from_fn(move || {
+            while let Some(&byte) = self.buf.get(self.scanned) {
+                let newline = match byte {
+                    b'\r' => match self.buf.get(self.scanned + 1) {
+                        None if !eof => return None,
+                        Some(b'\n') => {
+                            self.scanned += 1;
+                            true
+                        }
+                        _ => true,
+                    },
+                    _ => byte == b'\n',
+                };
+                self.scanned += 1;
+                let blank = self.line_end && newline;
+                self.line_end = newline;
+                if blank {
+                    return Some(self.split(true));
                 }
             }
-            if byte == b'\r' {
-                self.pending_cr = true;
-            } else {
-                self.buf.push(byte);
-            }
+            (eof && !self.buf.is_empty()).then(|| self.split(false))
+        })
+    }
+
+    fn split(&mut self, complete: bool) -> EventFrame {
+        self.line_end = false;
+        let n = std::mem::take(&mut self.scanned);
+        EventFrame {
+            wire: self.buf.split_to(n).freeze(),
+            complete,
         }
     }
 
-    /// Append a chunk and drain every COMPLETE event (terminated by a blank
-    /// line — `\n\n` after line-ending normalization) accumulated so far, in
-    /// order. Whitespace-only events (stray blank lines) are skipped.
+    /// Return normalized, nonblank events without the final separator.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
-        self.append_normalized(chunk);
-        let mut events = Vec::new();
-        while let Some(pos) = self.buf.windows(2).position(|w| w == b"\n\n") {
-            let event: Vec<u8> = self.buf.drain(..pos + 2).collect();
-            let text = String::from_utf8_lossy(&event[..pos]);
-            if !text.trim().is_empty() {
-                events.push(text.into_owned());
-            }
-        }
-        events
+        self.frames(chunk, false)
+            .filter_map(|frame| {
+                let text = frame.text().ok()?;
+                let event = text.strip_suffix("\n\n")?;
+                (!event.trim().is_empty()).then(|| event.to_owned())
+            })
+            .collect()
     }
 
-    /// Drain whatever is left after the stream ends — an unterminated final
-    /// event still gets parsed for usage (mirrors the teamclaude tail parse).
+    /// At EOF observers can still recover usage from a final JSON record.
     pub fn take_remainder(&mut self) -> Option<String> {
-        // A `\r` held at the stream's end was a line end.
-        if std::mem::take(&mut self.pending_cr) {
-            self.buf.push(b'\n');
-        }
-        let text = String::from_utf8_lossy(&self.buf);
-        let out = if text.trim().is_empty() {
-            None
-        } else {
-            Some(text.into_owned())
-        };
-        self.buf.clear();
-        out
+        let frame = self.frames(&[], true).next()?;
+        let text = frame.text().ok()?;
+        (!text.trim().is_empty()).then(|| text.into_owned())
     }
 }
 
-/// Extract usage from one complete SSE event, if it is a `message_start`
-/// (input tokens) or `message_delta` (output tokens) event. Malformed
-/// events yield `None` — usage stats are best-effort, never fatal.
-pub fn extract_usage(event: &str) -> Option<StreamUsage> {
-    let data = event.lines().find_map(|line| {
-        line.strip_prefix("data: ")
-            .or_else(|| line.strip_prefix("data:"))
-    })?;
-    let value: serde_json::Value = serde_json::from_str(data.trim()).ok()?;
-    match value.get("type")?.as_str()? {
-        "message_start" => {
-            let usage = value.get("message")?.get("usage")?;
-            let input = usage.get("input_tokens")?.as_u64()?;
-            // Anthropic prompt-caching counters, present only when the
-            // request used caching — captured opportunistically (req8/9).
-            let written = usage
-                .get("cache_creation_input_tokens")
-                .and_then(serde_json::Value::as_u64);
-            Some(StreamUsage {
-                input_tokens: input,
-                output_tokens: 0,
-                cache_read_input_tokens: usage
-                    .get("cache_read_input_tokens")
-                    .and_then(serde_json::Value::as_u64),
-                cache_creation_input_tokens: written,
-                cache_creation_extended: extended_cache_writes(usage, written),
-                web_search_requests: web_search_requests(usage),
-                sub_usage: Vec::new(),
-                served_model: None,
-                unbilled_refusal: false,
-                served_fast: served_speed(usage),
-                us_inference: us_inference(usage),
-                sub_speeds: Vec::new(),
-            })
+/// Responses includes both cache subsets in the prompt and reasoning in
+/// output. Without a numeric prompt, the subsets are still measurements,
+/// but neither a bound on them nor the fresh count is known.
+pub(crate) fn responses_usage(usage: &serde_json::Value, provider: &str) -> StreamUsage {
+    let input = usage["input_tokens"].as_u64();
+    let details = &usage["input_tokens_details"];
+    let subset = |field: &str, limit: Option<u64>| {
+        let count = details[field].as_u64()?;
+        if let Some(limit) = limit.filter(|&limit| count > limit) {
+            tracing::warn!(
+                provider,
+                field,
+                count,
+                limit,
+                "clamping malformed Responses usage"
+            );
+            return Some(limit);
         }
+        Some(count)
+    };
+    let read = subset("cached_tokens", input);
+    let remaining = input.map(|total| total - read.unwrap_or(0));
+    let write = subset("cache_write_tokens", remaining);
+    StreamUsage {
+        input_tokens: remaining.map(|n| n - write.unwrap_or(0)),
+        output_tokens: usage["output_tokens"].as_u64(),
+        cache_read_input_tokens: read,
+        cache_creation_input_tokens: write,
+        cache_creation_extended: extended_cache_writes(usage, write),
+        // The Codex gateway echoes "default" even on priority requests.
+        ..Default::default()
+    }
+}
+
+/// The last event field determines the event name, even for a keepalive.
+pub(crate) fn event_name(event: &str) -> Option<&str> {
+    event
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("event:").map(str::trim))
+}
+
+/// SSE joins data fields with LF; borrow the common single-line payload.
+pub(crate) fn event_data(event: &str) -> Option<Cow<'_, str>> {
+    let mut lines = event.lines().filter_map(|line| {
+        let data = line.strip_prefix("data:")?;
+        Some(data.strip_prefix(' ').unwrap_or(data))
+    });
+    let mut data = Cow::Borrowed(lines.next()?);
+    for line in lines {
+        data.to_mut().push('\n');
+        data.to_mut().push_str(line);
+    }
+    Some(data)
+}
+
+pub(crate) fn event_json(event: &str) -> Option<serde_json::Value> {
+    serde_json::from_str(event_data(event)?.trim()).ok()
+}
+
+/// Client adapters and native metering must agree on which records
+/// are keepalives. A premature [DONE] is neither a keepalive nor a terminal.
+pub(super) fn decode_event(text: &str) -> Result<Option<serde_json::Value>, &'static str> {
+    let Some(data) = event_data(text) else {
+        return Ok(None);
+    };
+    let data = data.trim();
+    match serde_json::from_str(data) {
+        Ok(value) => Ok(Some(value)),
+        Err(_)
+            if data.is_empty()
+                || (data != "[DONE]" && matches!(event_name(text), Some("ping" | "heartbeat"))) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err("upstream stream ended without a valid response event"),
+    }
+}
+
+pub(super) fn native_error(v: &serde_json::Value) -> bool {
+    v["type"] == "error" || v["error"].is_object()
+}
+
+/// The first terminal owns the usage, even if its response cannot be delivered.
+fn terminal_payload(event: &serde_json::Value) -> Option<&serde_json::Value> {
+    match event["type"].as_str()? {
         "response.completed" | "response.incomplete" | "response.failed" => {
-            // Native `run --codex` passthrough. OpenAI's `input_tokens` is
-            // cache-inclusive: the cache reads (`cached_tokens`) and the cache
-            // writes (`cache_write_tokens`) are disjoint parts of it
-            // (developers.openai.com/api/docs/guides/prompt-caching, read
-            // 2026-11-11), so fresh input is what is left after both and the
-            // writes are cache creation. Same rule as the translate path
-            // (`crate::provider::responses`).
-            let usage = value.get("response")?.get("usage")?;
-            let input = usage.get("input_tokens")?.as_u64()?;
-            let cache = usage
-                .pointer("/input_tokens_details/cached_tokens")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            let written = usage
-                .pointer("/input_tokens_details/cache_write_tokens")
-                .and_then(serde_json::Value::as_u64);
-            Some(StreamUsage {
-                input_tokens: input
-                    .saturating_sub(cache)
-                    .saturating_sub(written.unwrap_or(0)),
-                output_tokens: usage
-                    .get("output_tokens")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0),
-                cache_read_input_tokens: Some(cache),
-                cache_creation_input_tokens: written,
-                cache_creation_extended: extended_cache_writes(usage, written),
-                web_search_requests: None,
-                sub_usage: Vec::new(),
-                served_model: None,
-                unbilled_refusal: false,
-                // Not `response.service_tier`: the codex backend answers
-                // "default" even for a priority request (see
-                // `the_native_responses_passthrough_ignores_the_codex_service_tier`),
-                // so the requested tier stands.
-                served_fast: None,
-                us_inference: false,
-                sub_speeds: Vec::new(),
-            })
-        }
-        "message_delta" => {
-            let usage = value.get("usage")?;
-            let output = usage.get("output_tokens")?.as_u64()?;
-            Some(StreamUsage {
-                input_tokens: 0,
-                output_tokens: output,
-                cache_read_input_tokens: None,
-                cache_creation_input_tokens: None,
-                cache_creation_extended: None,
-                web_search_requests: None,
-                sub_usage: Vec::new(),
-                served_model: None,
-                unbilled_refusal: false,
-                served_fast: None,
-                us_inference: false,
-                sub_speeds: Vec::new(),
-            })
+            Some(&event["response"])
         }
         _ => None,
     }
 }
 
-/// Usage observer for one relayed Anthropic stream: folds every event, then
+/// A sparse gateway completion can omit the output array (use item.done) or
+/// return an explicit completed array without an ID. An empty object is neither.
+pub(super) fn native_terminal(
+    event: &serde_json::Value,
+) -> Option<Result<&serde_json::Value, &'static str>> {
+    let response = terminal_payload(event)?;
+    let valid = if !response.is_object() {
+        false
+    } else if event["type"] == "response.completed" && !response_failed(response) {
+        let identified = match response.get("id") {
+            Some(id) => id.as_str().is_some_and(|s| !s.trim().is_empty()),
+            None => response["status"] == "completed" && response["output"].is_array(),
+        };
+        identified
+            && response
+                .get("status")
+                .is_none_or(|s| s == "completed" || s == "incomplete")
+            && response.get("output").is_none_or(|v| v.is_array())
+    } else {
+        true
+    };
+    Some(valid.then_some(response).ok_or("invalid terminal response"))
+}
+
+/// Enough history to decide whether a missing final blank line can be
+/// supplied. A sparse terminal can complete an earlier argument prefix, so
+/// checking just the terminal's output array is not sufficient.
+#[derive(Debug, Default)]
+pub(crate) struct ResponseBoundary {
+    id: Option<String>,
+    sequence: Option<u64>,
+    saw_event: bool,
+    saw_tool: bool,
+}
+
+impl ResponseBoundary {
+    pub(super) fn accepts(&mut self, event: &serde_json::Value, complete: bool) -> bool {
+        let kind = event["type"].as_str().unwrap_or_default();
+        if complete {
+            self.observe(kind, event);
+            return true;
+        }
+        if kind == "response.created" && !self.saw_event {
+            let response = &event["response"];
+            return response["id"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty())
+                && response["status"] == "in_progress"
+                && response["error"].is_null()
+                && event["sequence_number"].is_u64()
+                && plain_output(response);
+        }
+        // Bare terminal-only recordings retain their original bytes; the
+        // JSON adapter still checks the envelope with native_terminal.
+        if !self.saw_event && terminal_payload(event).is_some() {
+            return plain_output(&event["response"]);
+        }
+        self.allows_eof(event)
+    }
+
+    pub(crate) fn observe(&mut self, kind: &str, event: &serde_json::Value) {
+        self.saw_event = true;
+        if kind == "response.created" && self.id.is_none() {
+            self.id = event["response"]["id"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+        }
+        self.sequence = self.sequence.max(event["sequence_number"].as_u64());
+        self.saw_tool |= match kind {
+            "response.output_item.added" | "response.output_item.done" => {
+                !plain_item(&event["item"])
+            }
+            _ => {
+                kind.starts_with("response.function_call_arguments.")
+                    || kind.starts_with("response.custom_tool_call_input.")
+            }
+        };
+    }
+
+    pub(crate) fn allows_eof(&self, event: &serde_json::Value) -> bool {
+        let response = &event["response"];
+        if self.saw_tool || !plain_output(response) {
+            return false;
+        }
+        let terminal = native_terminal(event);
+        let status = match event["type"].as_str() {
+            Some("response.completed") if response["error"].is_null() => "completed",
+            Some("response.incomplete") => "incomplete",
+            Some("response.failed") => "failed",
+            _ => return false,
+        };
+        terminal.is_some_and(|r| r.is_ok())
+            && self.id.as_deref().is_some_and(|id| response["id"] == id)
+            && response["status"] == status
+            && event["sequence_number"]
+                .as_u64()
+                .is_some_and(|n| Some(n) > self.sequence)
+    }
+}
+
+fn plain_output(response: &serde_json::Value) -> bool {
+    response.get("output").is_none_or(|out| {
+        out.as_array()
+            .is_some_and(|items| items.iter().all(plain_item))
+    })
+}
+
+fn plain_item(item: &serde_json::Value) -> bool {
+    matches!(item["type"].as_str(), Some("message" | "reasoning"))
+        && item.get("call_id").is_none()
+        && item.get("arguments").is_none()
+}
+
+/// Usage from one complete Messages or Responses event, best-effort.
+pub fn extract_usage(event: &str) -> Option<StreamUsage> {
+    usage_in_event(&event_json(event)?)
+}
+
+fn usage_in_event(value: &serde_json::Value) -> Option<StreamUsage> {
+    match value.get("type")?.as_str()? {
+        "message_start" => {
+            let usage = value.get("message")?.get("usage")?;
+            let written = usage["cache_creation_input_tokens"].as_u64();
+            // Output at start is provisional. Only cumulative message_delta usage
+            // can close that side of the measurement.
+            let start = StreamUsage {
+                input_tokens: usage["input_tokens"].as_u64(),
+                cache_read_input_tokens: usage["cache_read_input_tokens"].as_u64(),
+                cache_creation_input_tokens: written,
+                cache_creation_extended: extended_cache_writes(usage, written),
+                web_search_requests: web_search_requests(usage),
+                served_fast: served_speed(usage),
+                us_inference: us_inference(usage),
+                ..Default::default()
+            };
+            (start != StreamUsage::default()).then_some(start)
+        }
+        "message_delta" => Some(StreamUsage {
+            output_tokens: Some(value.get("usage")?.get("output_tokens")?.as_u64()?),
+            ..Default::default()
+        }),
+        _ => {
+            let usage = responses_usage(terminal_payload(value)?.get("usage")?, "codex");
+            (usage != StreamUsage::default()).then_some(usage)
+        }
+    }
+}
+
+/// Usage observer for one relayed Messages or Responses stream: folds every event, then
 /// [`Self::finish`] yields the request's [`StreamUsage`].
 ///
 /// Anthropic `message_delta` counters are cumulative when present (the SDK
@@ -697,6 +972,9 @@ pub fn extract_usage(event: &str) -> Option<StreamUsage> {
 #[derive(Debug, Default)]
 pub struct UsageObserver {
     usage: StreamUsage,
+    /// One native Responses request has one terminal, even on failure or
+    /// when the final envelope is repeated. Messages deltas stay cumulative.
+    responses_terminal: bool,
     /// The latest `usage` object that carried `iterations`.
     iterations: Option<serde_json::Value>,
     hops: Vec<FallbackHop>,
@@ -711,15 +989,57 @@ pub struct UsageObserver {
 }
 
 impl UsageObserver {
-    /// Fold one complete SSE event. Malformed events are ignored.
-    pub fn observe(&mut self, event: &str) {
-        let data = event
-            .lines()
-            .find_map(|line| line.strip_prefix("data:").map(str::trim));
-        let value = data.and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok());
-        let Some(v) = value else {
+    /// The first Responses terminal closes both observations. Later events
+    /// still travel to the client byte-for-byte, but cannot change the outcome.
+    fn observe_relay(
+        &mut self,
+        frame: &EventFrame,
+        timing: &mut StreamTiming,
+        native: Option<&mut ResponseBoundary>,
+    ) {
+        if self.responses_terminal {
+            return;
+        }
+        let text = frame.text().unwrap_or_else(|_| {
+            timing.saw_error_event = true;
+            frame.observation()
+        });
+        let Some(boundary) = native else {
+            timing.on_payload(text.as_bytes());
+            self.observe(&text);
             return;
         };
+        match decode_event(&text) {
+            Ok(Some(v)) => {
+                // The terminal decides the outcome. The codex client reads on
+                // past an error event whose code it does not know.
+                if !native_error(&v) {
+                    timing.on_payload(text.as_bytes());
+                }
+                if !boundary.accepts(&v, frame.complete) {
+                    timing.saw_error_event = true;
+                }
+                if v["type"] == "response.created" || terminal_payload(&v).is_some() {
+                    self.usage.observe_response_model("codex", &v["response"]);
+                }
+                self.observe_value(v, &text);
+            }
+            Ok(None) => {}
+            Err(_) => timing.saw_error_event = true,
+        }
+    }
+
+    /// Fold one complete SSE event. Malformed events are ignored.
+    pub fn observe(&mut self, event: &str) {
+        if !self.responses_terminal {
+            if let Some(v) = event_json(event) {
+                self.observe_value(v, event);
+            }
+        }
+    }
+
+    fn observe_value(&mut self, v: serde_json::Value, event: &str) {
+        self.responses_terminal = terminal_payload(&v).is_some();
         match v["type"].as_str() {
             Some("message_delta") => {
                 if let Some(reason) = v
@@ -733,12 +1053,8 @@ impl UsageObserver {
                         .map(str::to_string);
                 }
                 let u = &v["usage"];
-                if let Some(n) = u["input_tokens"].as_u64() {
-                    self.usage.input_tokens = n;
-                }
-                if let Some(n) = u["output_tokens"].as_u64() {
-                    self.usage.output_tokens = n;
-                }
+                self.usage.input_tokens = u["input_tokens"].as_u64().or(self.usage.input_tokens);
+                self.usage.output_tokens = u["output_tokens"].as_u64().or(self.usage.output_tokens);
                 if let Some(n) = u["cache_read_input_tokens"].as_u64() {
                     self.usage.cache_read_input_tokens = Some(n);
                 }
@@ -794,7 +1110,7 @@ impl UsageObserver {
             }
             _ => {}
         }
-        if let Some(observed) = extract_usage(event) {
+        if let Some(observed) = usage_in_event(&v) {
             self.usage.add(observed);
         }
     }
@@ -826,8 +1142,8 @@ impl UsageObserver {
             })
         {
             let count = |key: &str| served.get(key).and_then(serde_json::Value::as_u64);
-            usage.input_tokens = count("input_tokens").unwrap_or(0);
-            usage.output_tokens = count("output_tokens").unwrap_or(0);
+            usage.input_tokens = count("input_tokens");
+            usage.output_tokens = count("output_tokens");
             usage.cache_read_input_tokens = count("cache_read_input_tokens");
             usage.cache_creation_input_tokens = count("cache_creation_input_tokens");
             // Its TTL split too (#278): message_start's belongs to the
@@ -847,8 +1163,11 @@ impl UsageObserver {
             usage.output_tokens,
             self.streamed_output,
         );
-        usage.served_model =
-            fallback_served_model(&iterations, &self.hops, self.start_model.as_deref());
+        if let Some(model) =
+            fallback_served_model(&iterations, &self.hops, self.start_model.as_deref())
+        {
+            usage.served_model = Some(model);
+        }
         usage
     }
 }
@@ -928,34 +1247,29 @@ pub fn contains_error_event(payload: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(payload) else {
         return false;
     };
+    // The relay normally supplies one normalized frame, but a transformed
+    // payload may contain several CRLF (or lone CR) separated events.
+    let text = normalize_lines(text);
     for chunk in text.split("\n\n") {
-        for line in chunk.lines() {
-            if let Some(name) = line.strip_prefix("event:") {
-                if matches!(
-                    name.trim(),
-                    "error" | "response.failed" | "response.incomplete"
-                ) {
-                    return true;
-                }
-            } else if let Some(d) = line
-                .strip_prefix("data: ")
-                .or_else(|| line.strip_prefix("data:"))
+        let failed =
+            |kind: &str| matches!(kind, "error" | "response.failed" | "response.incomplete");
+        if chunk.lines().any(|line| {
+            line.strip_prefix("event:")
+                .is_some_and(|name| failed(name.trim()))
+        }) {
+            return true;
+        }
+        if let Some(value) = event_json(chunk) {
+            // Gemini API errors are {"error":{code,message,status}}, without a type.
+            if value["type"].as_str().is_some_and(failed)
+                || native_terminal(&value).is_some_and(|terminal| {
+                    // A nested cap returns usable partial output but must not
+                    // replace a complete turn, just like response.incomplete.
+                    terminal.map_or(true, |r| response_failed(r) || r["status"] == "incomplete")
+                })
+                || (value.get("type").is_none() && value["error"].is_object())
             {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(d.trim()) {
-                    if matches!(
-                        value.get("type").and_then(serde_json::Value::as_str),
-                        Some("error" | "response.failed" | "response.incomplete")
-                    ) {
-                        return true;
-                    }
-                    // A Gemini API error frame (`{"error":{code,message,status}}`,
-                    // no `type`) — the genai ingress's native relay.
-                    if value.get("type").is_none()
-                        && value.get("error").is_some_and(serde_json::Value::is_object)
-                    {
-                        return true;
-                    }
-                }
+                return true;
             }
         }
     }
@@ -1049,6 +1363,14 @@ fn genai_content(frame: &serde_json::Value) -> bool {
             })
 }
 
+/// Why a buffered record cannot be treated as a complete SSE event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unconfirmed {
+    Eof,
+    Reset,
+    InvalidUtf8,
+}
+
 /// Stateful per-request SSE transformer: upstream events in, downstream SSE
 /// bytes out. The codex provider's Responses→Anthropic converter implements
 /// this; the Anthropic passthrough never goes through it (byte-identity path
@@ -1058,11 +1380,16 @@ pub trait SseTransform: Send {
     /// zero or more downstream SSE bytes.
     fn on_event(&mut self, event: &str) -> Vec<u8>;
 
+    /// Only a clean tail is eligible for protocol-specific recovery. On a
+    /// reset or invalid UTF-8 the text is for usage observation only.
+    fn on_unconfirmed(&mut self, _event: &str, _reason: Unconfirmed) -> Vec<u8> {
+        Vec::new()
+    }
+
     /// Upstream ended (cleanly or not) — flush any termination events.
     fn on_end(&mut self) -> Vec<u8>;
 
-    /// Usage accumulated from the EMITTED Anthropic events, for the
-    /// dashboard totals.
+    /// Provider measurements, independent of client delivery.
     fn usage(&self) -> StreamUsage;
 }
 
@@ -1114,57 +1441,58 @@ where
         let mut timing = StreamTiming::default();
         let mut stream = Box::pin(upstream.bytes_stream());
         let mut client_gone = false;
-        'pump: while let Some(item) = stream.next().await {
-            match item {
-                Ok(chunk) => {
+        'pump: loop {
+            let next = stream.next().await;
+            let (chunk, eof) = match next {
+                Some(Ok(chunk)) => {
                     timing.on_chunk();
                     upstream_captured.push(&chunk);
-                    for event in events.push(&chunk) {
-                        let out = transform.on_event(&event);
-                        if out.is_empty() {
-                            continue;
-                        }
-                        // Send FIRST, then observe both buffers.
-                        // Observe timing BEFORE the client send: the latch
-                        // must not absorb client backpressure.
-                        timing.on_payload(&out);
-                        if tx.send(Ok(Bytes::from(out.clone()))).await.is_err() {
-                            client_gone = true;
-                            timing.client_gone = true;
-                            break 'pump;
-                        }
-                        capture(&mut captured, &out, capture_limit);
-                        raw_captured.push(&out);
-                    }
+                    (chunk, false)
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     error = Some(err.to_string());
-                    break;
+                    (Bytes::new(), true)
                 }
+                None => (Bytes::new(), true),
+            };
+            if eof {
+                timing.on_stream_end();
+            }
+            for frame in events.frames(&chunk, eof) {
+                let out = frame.transform(&mut transform, error.is_some());
+                if out.is_empty() {
+                    continue;
+                }
+                timing.on_payload(&out);
+                let bytes = Bytes::from(out);
+                if tx.send(Ok(bytes.clone())).await.is_err() {
+                    client_gone = true;
+                    timing.client_gone = true;
+                    break 'pump;
+                }
+                capture(&mut captured, &bytes, capture_limit);
+                raw_captured.push(&bytes);
+            }
+            if eof {
+                break;
             }
         }
         timing.on_stream_end();
-        if let Some(rest) = events.take_remainder() {
-            let out = transform.on_event(&rest);
-            if !out.is_empty() && !client_gone {
-                timing.on_payload(&out);
-                if tx.send(Ok(Bytes::from(out.clone()))).await.is_err() {
-                    client_gone = true;
-                    timing.client_gone = true;
-                } else {
-                    capture(&mut captured, &out, capture_limit);
-                    raw_captured.push(&out);
-                }
+        let tail = Bytes::from(transform.on_end());
+        if !tail.is_empty() && !client_gone {
+            if tx.send(Ok(tail.clone())).await.is_ok() {
+                timing.on_payload(&tail);
+                capture(&mut captured, &tail, capture_limit);
+                raw_captured.push(&tail);
+            } else {
+                client_gone = true;
+                timing.client_gone = true;
             }
         }
-        let tail = transform.on_end();
-        if !tail.is_empty() && !client_gone && tx.send(Ok(Bytes::from(tail.clone()))).await.is_ok()
-        {
-            capture(&mut captured, &tail, capture_limit);
-            raw_captured.push(&tail);
-        }
+        // An HTTP body error can discard an SSE failure still queued in
+        // hyper. The finish callback always gets the actual transport error.
         if let Some(err) = &error {
-            if !client_gone {
+            if !client_gone && !timing.saw_error_event {
                 let _ = tx.send(Err(std::io::Error::other(err.clone()))).await;
             }
         }
@@ -1270,16 +1598,17 @@ pub fn passthrough_body<F>(
 where
     F: FnOnce(StreamUsage, Vec<u8>, RawCapture, Option<String>, StreamTiming) + Send + 'static,
 {
-    let native_responses = upstream.headers().contains_key("x-llmux-native-responses");
+    let native_responses = upstream.extensions().get::<crate::routing::BackendGroup>()
+        == Some(&crate::routing::BackendGroup::Codex);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     tokio::spawn(async move {
         let mut events = EventBuffer::new();
         let mut usage = UsageObserver::default();
+        let mut boundary = native_responses.then(ResponseBoundary::default);
         let mut captured: Vec<u8> = Vec::new();
         let mut raw_captured = RawCapture::new(raw_capture_limit);
         let mut error: Option<String> = None;
         let mut timing = StreamTiming::default();
-        let mut terminal = false;
         let mut stream = Box::pin(upstream.bytes_stream());
         loop {
             let next = tokio::select! {
@@ -1305,29 +1634,8 @@ where
             match item {
                 Ok(chunk) => {
                     timing.on_chunk();
-                    for event in events.push(&chunk) {
-                        if native_responses
-                            && event
-                                .lines()
-                                .filter_map(|l| l.strip_prefix("data:"))
-                                .filter_map(|d| {
-                                    serde_json::from_str::<serde_json::Value>(d.trim()).ok()
-                                })
-                                .any(|v| {
-                                    matches!(
-                                        v["type"].as_str(),
-                                        Some(
-                                            "response.completed"
-                                                | "response.failed"
-                                                | "response.incomplete"
-                                        )
-                                    )
-                                })
-                        {
-                            terminal = true;
-                        }
-                        timing.on_payload(event.as_bytes());
-                        usage.observe(&event);
+                    for frame in events.frames(&chunk, false) {
+                        usage.observe_relay(&frame, &mut timing, boundary.as_mut());
                     }
                     // Backpressure: bounded channel; client disconnect drops
                     // the receiver and we stop polling upstream. Send FIRST,
@@ -1347,11 +1655,10 @@ where
             }
         }
         timing.on_stream_end();
-        if let Some(rest) = events.take_remainder() {
-            timing.on_payload(rest.as_bytes());
-            usage.observe(&rest);
+        for frame in events.frames(&[], true) {
+            usage.observe_relay(&frame, &mut timing, boundary.as_mut());
         }
-        if native_responses && !terminal && !timing.client_gone {
+        if native_responses && !usage.responses_terminal && !timing.client_gone {
             timing.saw_error_event = true;
             if error.is_none() {
                 error = Some("Responses stream ended without a terminal event".into());
@@ -1538,8 +1845,8 @@ mod tests {
         assert_eq!(
             extract_usage(MESSAGE_START),
             Some(StreamUsage {
-                input_tokens: 25,
-                output_tokens: 0,
+                input_tokens: Some(25),
+                output_tokens: None,
                 // No cache keys in the payload → unavailable, not zero.
                 cache_read_input_tokens: None,
                 cache_creation_input_tokens: None,
@@ -1561,8 +1868,8 @@ mod tests {
         assert_eq!(
             extract_usage(event),
             Some(StreamUsage {
-                input_tokens: 2679,
-                output_tokens: 0,
+                input_tokens: Some(2679),
+                output_tokens: None,
                 // Present in the payload → captured (explicit 0 stays Some(0)).
                 cache_read_input_tokens: Some(40000),
                 cache_creation_input_tokens: Some(0),
@@ -1583,8 +1890,8 @@ mod tests {
         assert_eq!(
             extract_usage(MESSAGE_DELTA),
             Some(StreamUsage {
-                input_tokens: 0,
-                output_tokens: 42,
+                input_tokens: None,
+                output_tokens: Some(42),
                 cache_read_input_tokens: None,
                 cache_creation_input_tokens: None,
                 cache_creation_extended: None,
@@ -1615,6 +1922,195 @@ mod tests {
     }
 
     #[test]
+    fn wire_accounting_conserves_prompt_on_both_responses_paths() {
+        use crate::provider::responses::ResponsesSseConverter;
+        use serde_json::json;
+        let split = json!({"cached_tokens":4000,"cache_write_tokens":7000,
+            "cache_write_tokens_details":{"ttl_12h_tokens":9000}});
+        for (prompt, details, fresh, read, write, extended) in [
+            (Some(100), json!({}), Some(100), None, None, None),
+            (
+                Some(100),
+                json!({"cached_tokens":0,"cache_write_tokens":0}),
+                Some(100),
+                Some(0),
+                Some(0),
+                None,
+            ),
+            (
+                Some(100),
+                json!({"cached_tokens":60,"cache_write_tokens":90,"cache_write_tokens_details":{"ttl_12h_tokens":80}}),
+                Some(0),
+                Some(60),
+                Some(40),
+                Some(40),
+            ),
+            (
+                Some(100),
+                json!({"cached_tokens":u64::MAX,"cache_write_tokens":1}),
+                Some(0),
+                Some(100),
+                Some(0),
+                None,
+            ),
+            // Zero bounds both cache counts. Null only leaves fresh input
+            // unknown; the TTL split is still bounded by the write count.
+            (Some(0), split.clone(), Some(0), Some(0), Some(0), Some(0)),
+            (None, split, None, Some(4000), Some(7000), Some(7000)),
+        ] {
+            let raw = json!({"input_tokens":prompt,"input_tokens_details":details,
+                "output_tokens":302,"output_tokens_details":{"reasoning_tokens":286}});
+            let event = format!(
+                "data: {}",
+                json!({"type":"response.completed","response":{"id":"r","status":"completed","output":[],"usage":raw}})
+            );
+            let expected = StreamUsage {
+                input_tokens: fresh,
+                output_tokens: Some(302),
+                cache_read_input_tokens: read,
+                cache_creation_input_tokens: write,
+                cache_creation_extended: extended,
+                ..Default::default()
+            };
+            let mut converter = ResponsesSseConverter::new();
+            converter.on_event(&event);
+            assert_eq!(converter.raw_usage(), Some(&raw));
+            assert_eq!(converter.usage(), expected, "translated: {raw}");
+            assert_eq!(extract_usage(&event), Some(expected), "native: {raw}");
+        }
+    }
+
+    #[test]
+    fn cloud_code_tail_cannot_publish_an_unframed_function_call() {
+        use crate::provider::gemini::GeminiSseConverter;
+        use crate::proxy::genai::response::NativeStream;
+        let tail = r#"data: {"response":{"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"inspect","args":{}}}]}}],"usageMetadata":{"promptTokenCount":13,"candidatesTokenCount":7}}}"#;
+        let text = tail.replace(
+            r#""functionCall":{"name":"inspect","args":{}}"#,
+            r#""text":"hello""#,
+        );
+        for (wire, valid) in [(tail, false), (text.as_str(), true)] {
+            let frame = EventFrame {
+                wire: Bytes::copy_from_slice(wire.as_bytes()),
+                complete: false,
+            };
+            let mut messages = GeminiSseConverter::with_model("m".into());
+            let mut native = NativeStream::default();
+            let a = frame.transform(&mut messages, false);
+            let b = frame.transform(&mut native, false);
+            for (mut output, end, usage) in [
+                (a, messages.on_end(), messages.usage()),
+                (b, native.on_end(), native.usage()),
+            ] {
+                output.extend(end);
+                let body = String::from_utf8(output).unwrap();
+                assert!(!body.contains("inspect"));
+                assert_eq!(body.contains("hello"), valid);
+                assert_eq!(body.contains("\"error\""), !valid);
+                assert_eq!(usage.output_tokens, Some(7));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn translated_tool_bytes_need_confirmation_even_on_a_reset() {
+        use crate::provider::responses::ResponsesSseConverter;
+        let start = b"data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"r\"}}\n\n";
+        let end = br#"data: {"type":"response.completed","sequence_number":1,"response":{"id":"r","status":"completed","output":[{"type":"function_call","call_id":"cut","name":"read","status":"completed","arguments":"{\"note\":\"X\"}"}],"usage":{"input_tokens":23,"output_tokens":7}}}"#;
+        for (reset, invalid, separator) in [
+            (true, false, ""),
+            (false, true, "\n\n"),
+            (false, false, "\r"),
+            (false, false, "\r\r"),
+        ] {
+            let mut wire = [start.as_slice(), end.as_slice(), separator.as_bytes()].concat();
+            if invalid {
+                let pos = wire.iter().position(|b| *b == b'X').unwrap();
+                wire[pos] = 0xff;
+            }
+            let mut chunks = wire
+                .chunks(7)
+                .map(|bytes| Ok(Bytes::copy_from_slice(bytes)))
+                .collect::<Vec<_>>();
+            if reset {
+                chunks.push(Err(std::io::Error::other("reset")));
+            }
+            let response =
+                http::Response::new(reqwest::Body::wrap_stream(tokio_stream::iter(chunks)));
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let converter = ResponsesSseConverter::new().with_client_delivery(true, None);
+            let body = transform_body(
+                response.into(),
+                converter,
+                8192,
+                0,
+                move |usage, bytes, _, _, _, converter, _, _| {
+                    let _ = tx.send((usage, bytes, converter.error_message().is_some()));
+                },
+            );
+            let delivered = axum::body::to_bytes(body, 8192)
+                .await
+                .expect("do not hide the SSE failure behind a broken HTTP body");
+            let (usage, bytes, failed) = rx.await.unwrap();
+            assert_eq!(delivered.as_ref(), bytes);
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let valid = separator == "\r\r";
+            assert_eq!(text.contains("\"cut\""), valid, "{text}");
+            assert_eq!(text.matches("event: error").count(), usize::from(!valid));
+            assert_eq!(failed, !valid);
+            assert_eq!(
+                (usage.input_tokens, usage.output_tokens),
+                (Some(23), Some(7))
+            );
+        }
+    }
+
+    #[test]
+    fn native_partial_completions_still_validate_id_output_and_status() {
+        use serde_json::json;
+        for response in [
+            json!({"status":"incomplete", "output":[]}),
+            json!({"id":" ", "status":"incomplete", "output":[]}),
+            json!({"id":"partial", "status":"incomplete", "output":{}}),
+            json!({"id":"partial", "status":"in_progress", "output":[]}),
+            json!({"id":"partial", "status":null, "output":[]}),
+        ] {
+            let event = json!({"type":"response.completed", "response":response});
+            assert!(matches!(native_terminal(&event), Some(Err(_))), "{event}");
+        }
+    }
+
+    #[test]
+    fn native_first_terminal_error_detection_frames_crlf_before_joining_data() {
+        for kind in ["error", "response.failed"] {
+            let payload = format!("data: {{\"type\":\"response.output_text.delta\"}}\r\n\r\ndata: {{\"type\":\r\ndata: \"{kind}\"}}\r\n\r\n");
+            assert!(contains_error_event(payload.as_bytes()), "{kind}");
+        }
+    }
+
+    #[test]
+    fn wire_accounting_first_terminal_wins_even_on_partial_or_multiline_usage() {
+        for kind in [
+            "response.completed",
+            "response.failed",
+            "response.incomplete",
+        ] {
+            let mut observer = UsageObserver::default();
+            let first = format!("data: {{\"type\":\"{kind}\",\ndata: \"response\":{{\"usage\":{{\"output_tokens\":7}}}}}}");
+            observer.observe(&first);
+            observer.observe(r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":99,"output_tokens":99}}}"#);
+            assert_eq!(
+                observer.finish(),
+                StreamUsage {
+                    output_tokens: Some(7),
+                    ..Default::default()
+                },
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
     fn native_responses_usage_treats_cache_writes_as_part_of_input() {
         // `run --codex` passthrough: OpenAI's `cached_tokens` and
         // `cache_write_tokens` are both subsets of `input_tokens`, so fresh
@@ -1624,8 +2120,8 @@ mod tests {
         assert_eq!(
             extract_usage(event),
             Some(StreamUsage {
-                input_tokens: 1_000,
-                output_tokens: 10,
+                input_tokens: Some(1_000),
+                output_tokens: Some(10),
                 cache_read_input_tokens: Some(4_000),
                 cache_creation_input_tokens: Some(7_000),
                 cache_creation_extended: None,
@@ -1643,8 +2139,8 @@ mod tests {
         assert_eq!(
             extract_usage(event),
             Some(StreamUsage {
-                input_tokens: 30,
-                output_tokens: 3,
+                input_tokens: Some(30),
+                output_tokens: Some(3),
                 cache_read_input_tokens: Some(20),
                 cache_creation_input_tokens: None,
                 cache_creation_extended: None,
@@ -1663,8 +2159,8 @@ mod tests {
     fn usage_accumulates() {
         let mut total = StreamUsage::default();
         total.add(StreamUsage {
-            input_tokens: 10,
-            output_tokens: 0,
+            input_tokens: Some(10),
+            output_tokens: None,
             cache_read_input_tokens: Some(5),
             cache_creation_input_tokens: None,
             cache_creation_extended: None,
@@ -1677,8 +2173,8 @@ mod tests {
             sub_speeds: Vec::new(),
         });
         total.add(StreamUsage {
-            input_tokens: 0,
-            output_tokens: 7,
+            input_tokens: None,
+            output_tokens: Some(7),
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
             cache_creation_extended: None,
@@ -1693,8 +2189,8 @@ mod tests {
         assert_eq!(
             total,
             StreamUsage {
-                input_tokens: 10,
-                output_tokens: 7,
+                input_tokens: Some(10),
+                output_tokens: Some(7),
                 // cache_read carried from the first observation; cache_creation
                 // never reported → stays unavailable.
                 cache_read_input_tokens: Some(5),
@@ -1720,6 +2216,7 @@ mod tests {
     }
     fn tokens(input: u64, output: u64, read: Option<u64>, write: Option<u64>) -> TokenCounts {
         TokenCounts {
+            missing: Default::default(),
             input,
             output,
             cache_read: read,
@@ -1742,8 +2239,8 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
         observer.observe(ADVISOR_DELTA);
         let usage = observer.finish();
         // Top-level executor counters exactly as before.
-        assert_eq!(usage.input_tokens, 1760);
-        assert_eq!(usage.output_tokens, 531);
+        assert_eq!(usage.input_tokens, Some(1760));
+        assert_eq!(usage.output_tokens, Some(531));
         assert_eq!(usage.cache_read_input_tokens, Some(412));
         assert_eq!(usage.cache_creation_input_tokens, Some(0));
         // The advisor is not in them: it rides along under its own model.
@@ -1878,7 +2375,10 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
             observer.observe(event);
         }
         let usage = observer.finish();
-        assert_eq!((usage.input_tokens, usage.output_tokens), (412, 264));
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(412), Some(264))
+        );
         assert_eq!(usage.served_model.as_deref(), Some("claude-opus-4-8"));
         assert_eq!(
             usage.sub_usage,
@@ -1975,7 +2475,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
                 usage.cache_read_input_tokens,
                 usage.cache_creation_input_tokens
             ),
-            (412, 264, Some(0), Some(0)),
+            (Some(412), Some(264), Some(0), Some(0)),
             "the serving attempt's counters, not message_start's"
         );
         assert_eq!(usage.served_model.as_deref(), Some("claude-opus-4-8"));
@@ -2037,7 +2537,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
             ],
             "the cumulative array replaces the earlier one, never doubles it"
         );
-        assert_eq!(usage.output_tokens, 21);
+        assert_eq!(usage.output_tokens, Some(21));
     }
 
     #[test]
@@ -2046,8 +2546,8 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
         observer.observe(MESSAGE_START);
         observer.observe("data: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":50,\"output_tokens\":12,\"cache_read_input_tokens\":20}}");
         let usage = observer.finish();
-        assert_eq!(usage.input_tokens, 50);
-        assert_eq!(usage.output_tokens, 12);
+        assert_eq!(usage.input_tokens, Some(50));
+        assert_eq!(usage.output_tokens, Some(12));
         assert_eq!(usage.cache_read_input_tokens, Some(20));
     }
 
@@ -2130,7 +2630,7 @@ data: {"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"inp
         // (`input_tokens_details.cache_write_tokens_details.ttl_12h_tokens`).
         let event = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":12000,\"input_tokens_details\":{\"cached_tokens\":4000,\"cache_write_tokens\":7000,\"cache_write_tokens_details\":{\"ttl_30m_tokens\":3000,\"ttl_12h_tokens\":4000}},\"output_tokens\":10}}}";
         let usage = extract_usage(event).expect("usage");
-        assert_eq!(usage.input_tokens, 1_000);
+        assert_eq!(usage.input_tokens, Some(1_000));
         assert_eq!(usage.cache_creation_input_tokens, Some(7_000));
         assert_eq!(usage.cache_creation_extended, Some(4_000));
     }
@@ -2203,7 +2703,7 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text
             assert!(usage.unbilled_refusal, "{category}");
             assert_eq!(
                 (usage.input_tokens, usage.cache_read_input_tokens),
-                (412, Some(100)),
+                (Some(412), Some(100)),
                 "the tokens stay visible"
             );
         }
@@ -2241,7 +2741,10 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
             observer.observe(event);
         }
         let usage = observer.finish();
-        assert_eq!((usage.input_tokens, usage.output_tokens), (950, 0));
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(950), Some(0))
+        );
         assert!(usage.unbilled_refusal, "{usage:?}");
         assert_eq!(usage.sub_usage.len(), 1, "the declined attempt is billed");
         // Text the FINAL attempt streamed still makes it billed.

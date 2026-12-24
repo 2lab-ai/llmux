@@ -9,7 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::event::{ActivityEvent, SubUsage, TokenCounts};
+use super::event::{ActivityEvent, MissingCounts, SubUsage, TokenCounts};
+use crate::dashboard::epoch_ms;
 
 /// Completed-entry ring capacity (matches teamclaude's 200-line log).
 pub(crate) const LOG_CAPACITY: usize = 200;
@@ -66,6 +67,7 @@ pub(crate) struct InFlight {
     /// the RUNNING row keys the same derived session label as its eventual
     /// completed row (TUI UI-3 U2).
     pub user_id: Option<String>,
+    pub codex_session_id: Option<String>,
     /// KEYED tenant attribution id (`k-…` / `legacy` / `local`), known at
     /// start time. `None` only for starts emitted before this field existed
     /// — rendered blank, never coerced into `local`.
@@ -88,7 +90,7 @@ pub(crate) struct InFlight {
 // rare operator lines), so boxing the common variant would trade one heap
 // allocation per real entry for slack in the rare one.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CompletedBody {
     Request {
         /// The request's activity id — the correlation key into the raw-io
@@ -108,6 +110,9 @@ pub(crate) enum CompletedBody {
         /// served for this request, when known.
         group: Option<String>,
         model: Option<String>,
+        context_model: Option<String>,
+        codex_context_window: Option<u64>,
+        codex_session_id: Option<String>,
         effort: Option<String>,
         /// The Fast tier was in effect (codex, or served Claude fast mode;
         /// `None` only for pre-field replayed history — "unknown", never
@@ -149,6 +154,8 @@ pub(crate) enum CompletedBody {
         /// The request's price class (#278), so its cost takes the rates
         /// the provider applied to it. Each sub-usage carries its own.
         price_class: crate::pricing::PriceClass,
+        /// Saved request quote on replay, or supplied by the dashboard document.
+        price: Option<crate::pricing::RequestPrice>,
     },
     Note {
         text: String,
@@ -156,7 +163,7 @@ pub(crate) enum CompletedBody {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Completed {
     pub at: SystemTime,
     pub body: CompletedBody,
@@ -188,11 +195,7 @@ impl Completed {
                 status,
                 ..
             } => Some(ActivityKey {
-                at_ms: self
-                    .at
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-                    .unwrap_or(0),
+                at_ms: epoch_ms(self.at),
                 method: method.clone(),
                 path: path.clone(),
                 status: *status,
@@ -266,6 +269,51 @@ const USAGE_HOURLY_RETAIN_HOURS: u64 = 72;
 /// months beyond this are still covered by the unbounded monthly rollup.
 const USAGE_DAILY_RETAIN_DAYS: u64 = 180;
 
+/// Request totals include local answers and token-count probes. Neither
+/// supplies evidence for an inference rate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UsageCoverage {
+    pub missing: MissingCounts,
+    pub non_inference_requests: u64,
+    // A sub-inference needs a rate too, even when this model served no requests.
+    has_inference: bool,
+}
+
+impl UsageCoverage {
+    fn record(&mut self, class: crate::pricing::PriceClass, tokens: Option<&TokenCounts>) {
+        self.record_group(class, tokens, 1);
+    }
+
+    pub(crate) fn record_group(
+        &mut self,
+        class: crate::pricing::PriceClass,
+        tokens: Option<&TokenCounts>,
+        requests: u64,
+    ) {
+        self.merge(Self {
+            missing: class.missing_counts(tokens),
+            non_inference_requests: if class.non_inference { requests } else { 0 },
+            has_inference: !class.non_inference,
+        });
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.missing = self.missing.union(other.missing);
+        self.non_inference_requests = self
+            .non_inference_requests
+            .saturating_add(other.non_inference_requests);
+        self.has_inference |= other.has_inference;
+    }
+
+    pub(crate) fn priced(self, cost: Option<crate::pricing::ShareQuote>) -> bool {
+        self.non_inference_only() || (cost.is_some() && self.missing.is_empty())
+    }
+
+    pub fn non_inference_only(self) -> bool {
+        self.non_inference_requests > 0 && !self.has_inference
+    }
+}
+
 /// One (bucket, group, model) cell of the Usage tab: request count + the four
 /// token counters. Unlike [`DailyTokens`] (chart cells, token events only),
 /// a cell counts EVERY attributed finished request — a failed request with no
@@ -273,6 +321,7 @@ const USAGE_DAILY_RETAIN_DAYS: u64 = 180;
 /// per-model row semantics.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UsageCell {
+    pub coverage: UsageCoverage,
     pub requests: u64,
     pub input: u64,
     pub output: u64,
@@ -297,6 +346,7 @@ impl UsageCell {
         tokens: Option<TokenCounts>,
         class: crate::pricing::PriceClass,
     ) {
+        self.coverage.record(class, tokens.as_ref());
         if request {
             self.requests = self.requests.saturating_add(1);
         }
@@ -319,6 +369,7 @@ impl UsageCell {
 
     /// Merge another cell (history-behind hydration).
     fn merge(&mut self, other: &UsageCell) {
+        self.coverage.merge(other.coverage);
         self.requests = self.requests.saturating_add(other.requests);
         self.input = self.input.saturating_add(other.input);
         self.output = self.output.saturating_add(other.output);
@@ -482,6 +533,7 @@ impl PerfCell {
 /// optional — `None` until an upstream reports the field (req8/9).
 #[derive(Debug, Default, Clone)]
 struct ModelStats {
+    coverage: UsageCoverage,
     requests: u64,
     ok: u64,
     errors: u64,
@@ -516,6 +568,7 @@ impl ModelStats {
     /// hydration): every counter sums; `last_used` keeps the later of the two
     /// (history is older, so a live row's timestamp survives the merge).
     fn absorb(&mut self, other: ModelStats) {
+        self.coverage.merge(other.coverage);
         self.requests = self.requests.saturating_add(other.requests);
         self.ok = self.ok.saturating_add(other.ok);
         self.errors = self.errors.saturating_add(other.errors);
@@ -523,7 +576,7 @@ impl ModelStats {
         self.tokens_out = self.tokens_out.saturating_add(other.tokens_out);
         self.cache_read = crate::proxy::sse::add_opt(self.cache_read, other.cache_read);
         self.cache_creation = crate::proxy::sse::add_opt(self.cache_creation, other.cache_creation);
-        self.sub_tokens = add_tokens(self.sub_tokens, other.sub_tokens);
+        self.sub_tokens = self.sub_tokens.saturating_add(other.sub_tokens);
         self.cache_creation_extended =
             crate::proxy::sse::add_opt(self.cache_creation_extended, other.cache_creation_extended);
         self.web_search_requests =
@@ -548,29 +601,11 @@ impl ModelStats {
     }
 }
 
-/// Saturating sum of two token counts (optional cache counters present iff
-/// either side reported one).
-fn add_tokens(a: TokenCounts, b: TokenCounts) -> TokenCounts {
-    TokenCounts {
-        input: a.input.saturating_add(b.input),
-        output: a.output.saturating_add(b.output),
-        cache_read: crate::proxy::sse::add_opt(a.cache_read, b.cache_read),
-        cache_creation: crate::proxy::sse::add_opt(a.cache_creation, b.cache_creation),
-        cache_creation_extended: crate::proxy::sse::add_opt(
-            a.cache_creation_extended,
-            b.cache_creation_extended,
-        ),
-        web_search_requests: crate::proxy::sse::add_opt(
-            a.web_search_requests,
-            b.web_search_requests,
-        ),
-    }
-}
-
 /// A finished aggregated model row (snapshot of [`ModelStats`]). Timestamps are
 /// kept as `SystemTime`; the document builder converts to epoch ms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ModelUsage {
+    pub coverage: UsageCoverage,
     pub group: String,
     pub model: String,
     pub requests: u64,
@@ -605,6 +640,7 @@ impl ModelUsage {
             cache_creation: self.cache_creation,
             cache_creation_extended: self.cache_creation_extended,
             web_search_requests: self.web_search_requests,
+            missing: self.coverage.missing,
         }
     }
 }
@@ -662,7 +698,7 @@ pub(crate) fn normalize_model(model: &str) -> String {
 /// after the `:` — one bucket per method, not one per model.
 fn endpoint_class(path: &str) -> String {
     let p = path.split('?').next().unwrap_or(path);
-    if p.contains("count_tokens") {
+    if crate::proxy::classify::is_token_count(p) {
         "count_tokens".to_string()
     } else if p.contains("/messages") {
         "messages".to_string()
@@ -991,7 +1027,7 @@ pub(crate) const PERSIST_VERSION: u8 = 1;
 /// fields of an [`ActivityEvent::RequestFinished`] needed to reconstruct it for
 /// replay (`Duration` flattened to `duration_ms`, `SystemTime` to `ts_ms` since
 /// the Unix epoch). Field-named JSON so adding a field stays backward-readable.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PersistedRequest {
     /// Schema version (`= PERSIST_VERSION`). Lines with an unknown version are
     /// skipped on load.
@@ -999,7 +1035,9 @@ pub(crate) struct PersistedRequest {
     /// Completion timestamp, millis since the Unix epoch.
     pub ts_ms: u64,
     pub id: u64,
+    #[serde(default, deserialize_with = "operation_hint")]
     pub method: String,
+    #[serde(default, deserialize_with = "operation_hint")]
     pub path: String,
     #[serde(default)]
     pub endpoint: crate::tui::Endpoint,
@@ -1012,8 +1050,18 @@ pub(crate) struct PersistedRequest {
     pub status: u16,
     pub duration_ms: u64,
     pub tokens: Option<TokenCounts>,
+    /// Applies to the whole record, including sub-usage. Missing markers
+    /// already identify any unmeasured side; confirm other numeric zeros.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    explicit_zeros: bool,
     pub group: Option<String>,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_session_id: Option<String>,
     pub effort: Option<String>,
     /// The Fast tier was in effect (codex fast mode, or the served Claude
     /// fast mode; see `ActivityEvent::RequestFinished::fast`). Additive:
@@ -1072,6 +1120,24 @@ pub(crate) struct PersistedRequest {
         skip_serializing_if = "crate::pricing::PriceClass::is_standard"
     )]
     pub price_class: crate::pricing::PriceClass,
+    /// Original request quote, including a possible known subtotal. Both
+    /// fields are absent on legacy lines. Keep them typed here: flattening
+    /// an optional quote would treat corrupt prices as unquoted legacy data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    priced: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    group_rate: bool,
+}
+
+/// Bad operation hints cannot establish a free token-count request. Keep
+/// the typed counters and saved quote even when these hints are unreadable.
+pub(crate) fn operation_hint<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => s,
+        _ => String::new(),
+    })
 }
 
 impl PersistedRequest {
@@ -1091,6 +1157,9 @@ impl PersistedRequest {
             tokens,
             group,
             model,
+            context_model,
+            codex_context_window,
+            codex_session_id,
             effort,
             fast,
             ttfb_ms,
@@ -1107,10 +1176,7 @@ impl PersistedRequest {
         else {
             return None;
         };
-        let ts_ms = now
-            .duration_since(UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
+        let ts_ms = epoch_ms(now);
         Some(Self {
             v: PERSIST_VERSION,
             ts_ms,
@@ -1123,8 +1189,15 @@ impl PersistedRequest {
             status: *status,
             duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
             tokens: *tokens,
+            explicit_zeros: tokens
+                .iter()
+                .chain(sub_usage.iter().map(|s| &s.tokens))
+                .any(|t| t.missing.is_empty() && (t.input == 0 || t.output == 0)),
             group: group.clone(),
             model: model.clone(),
+            context_model: context_model.clone(),
+            codex_context_window: *codex_context_window,
+            codex_session_id: codex_session_id.clone(),
             effort: effort.clone(),
             fast: *fast,
             ttfb_ms: *ttfb_ms,
@@ -1137,11 +1210,14 @@ impl PersistedRequest {
             tenant: tenant.clone(),
             sub_usage: sub_usage.clone(),
             price_class: *price_class,
+            cost_usd: None,
+            priced: None,
+            group_rate: false,
         })
     }
 
     /// Reconstruct the `(event, ts)` pair this record was built from, so replay
-    /// can fold it through `ActivityLog::apply` exactly as the live event was.
+    /// can fold it through `ActivityLog::apply_with_price` exactly as the live event was.
     fn into_event(self) -> (ActivityEvent, SystemTime) {
         let ts = UNIX_EPOCH + Duration::from_millis(self.ts_ms);
         let event = ActivityEvent::RequestFinished {
@@ -1156,6 +1232,9 @@ impl PersistedRequest {
             tokens: self.tokens,
             group: self.group,
             model: self.model,
+            context_model: self.context_model,
+            codex_context_window: self.codex_context_window,
+            codex_session_id: self.codex_session_id,
             effort: self.effort,
             fast: self.fast,
             ttfb_ms: self.ttfb_ms,
@@ -1173,18 +1252,21 @@ impl PersistedRequest {
     }
 }
 
-/// Append one finished-request record to `path` as a single JSON line,
-/// best-effort. A `None` path (no state dir), a non-`RequestFinished` event, or
-/// any IO/serde error is swallowed — exactly like [`crate::proxy::codex_trace`]
-/// — so persistence can never break or slow the request path. The parent dir is
-/// created if missing; the file is opened `create(true).append(true)`.
-pub(crate) fn persist_request(path: Option<&Path>, event: &ActivityEvent, now: SystemTime) {
-    let Some(path) = path else {
+/// Best effort: a failed append must not break the request path.
+pub(crate) fn persist_priced_request(
+    path: &Path,
+    event: &ActivityEvent,
+    now: SystemTime,
+    price: Option<crate::pricing::RequestPrice>,
+) {
+    let Some(mut record) = PersistedRequest::from_event(event, now) else {
         return;
     };
-    let Some(record) = PersistedRequest::from_event(event, now) else {
-        return;
-    };
+    if let Some(price) = price {
+        record.cost_usd = Some(price.usd);
+        record.priced = Some(price.priced);
+        record.group_rate = price.group_rate;
+    }
     let Ok(line) = serde_json::to_string(&record) else {
         return;
     };
@@ -1250,11 +1332,9 @@ pub(crate) struct ActivityLog {
     /// served model within its backend group.
     models: HashMap<(String, String), ModelStats>,
     /// Per-client request attribution (issue #32), keyed by `metadata.user_id`
-    /// (the `unknown` bucket holds requests with no id). In-memory only —
-    /// runtime accounting, reset on restart, never persisted to disk. Bounded
-    /// by [`MAX_CLIENTS`] distinct ids (the `unknown` bucket excluded). This is
-    /// pure metering: counting requests/tokens per client, never gating.
-    clients: HashMap<String, Totals>,
+    /// and restored from history. New identities above [`MAX_CLIENTS`] fold
+    /// into `unknown`; a client id is not an authorization identity.
+    clients: HashMap<String, ClientStats>,
     /// Per-TENANT request attribution (multi-tenant #22), keyed by the auth
     /// gate's attribution id (`k-…` / `legacy` / `local`; `unknown` holds
     /// pre-tenant replayed history). Rebuilt from the persisted request log on
@@ -1312,9 +1392,7 @@ impl HealthCounts {
     }
 }
 
-/// Per-tenant aggregate (multi-tenant #22): lifetime counts, the summed
-/// token classes per served `(group, model)` (so API-equivalent cost can be
-/// priced at render time), and the first/last request timestamps.
+/// The keys panel needs the full per-model breakdown for each tenant.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TenantStats {
     pub totals: Totals,
@@ -1325,25 +1403,53 @@ pub(crate) struct TenantStats {
     /// (group, model) → summed tokens + request count for priced breakdown.
     /// Only requests attributed to a served model land here (pre-routing
     /// failures keep group/model `None` and count in `totals` only).
-    pub models: BTreeMap<(String, String), TenantModelStats>,
+    pub models: BTreeMap<(String, String), UsageCell>,
+    /// An unassigned inference cannot be priced from the named cells alone.
+    pub unattributed_inference: bool,
+    pub missing: MissingCounts,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct TenantModelStats {
-    pub requests: u64,
-    pub input: u64,
-    pub output: u64,
-    pub cache_read: u64,
-    pub cache_creation: u64,
-    /// Extended-TTL write subset and web searches (#278), so the cell
-    /// prices as the sum of its requests.
-    pub cache_creation_extended: u64,
-    pub web_search_requests: u64,
-    /// Non-standard price-class tokens among them (#278).
-    pub classes: crate::pricing::ClassSplit,
+impl TenantStats {
+    fn record_model(
+        &mut self,
+        group: Option<&str>,
+        model: Option<&str>,
+        request: bool,
+        tokens: Option<TokenCounts>,
+        class: crate::pricing::PriceClass,
+    ) {
+        self.missing = self.missing.union(class.missing_counts(tokens.as_ref()));
+        let (Some(group), Some(model)) =
+            (group, model.map(normalize_model).filter(|m| !m.is_empty()))
+        else {
+            self.unattributed_inference |= !class.non_inference;
+            return;
+        };
+        self.models
+            .entry((group.to_owned(), model))
+            .or_default()
+            .add(request, tokens, class);
+    }
+
+    fn add_totals(&mut self, totals: &Totals, first: u64, last: u64) {
+        if self.totals.requests == 0 || first < self.first_ms {
+            self.first_ms = first;
+        }
+        self.totals.add(totals);
+        self.last_ms = self.last_ms.max(last);
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.add_totals(&other.totals, other.first_ms, other.last_ms);
+        self.unattributed_inference |= other.unattributed_inference;
+        self.missing = self.missing.union(other.missing);
+        for (key, cell) in other.models {
+            self.models.entry(key).or_default().merge(&cell);
+        }
+    }
 }
 
-impl TenantModelStats {
+impl UsageCell {
     /// The cell's summed counters, for pricing.
     pub(crate) fn token_counts(&self) -> TokenCounts {
         TokenCounts {
@@ -1353,20 +1459,36 @@ impl TenantModelStats {
             cache_creation: Some(self.cache_creation),
             cache_creation_extended: Some(self.cache_creation_extended),
             web_search_requests: Some(self.web_search_requests),
+            missing: self.coverage.missing,
         }
     }
 }
 
-/// A finished per-client attribution row (issue #32): one client identity
-/// (`metadata.user_id`, or `unknown`) and its lifetime request/token counts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Unlike tenant rows, a client only displays a subtotal. Do not retain a
+/// second model history for every caller-controlled `metadata.user_id`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct ClientStats {
+    pub totals: Totals,
+    pub last_ms: u64,
+    pub cost_usd: f64,
+    pub incomplete: bool,
+    pub group_rate: bool,
+}
+
+impl ClientStats {
+    fn merge(&mut self, other: Self) {
+        self.totals.add(&other.totals);
+        self.last_ms = self.last_ms.max(other.last_ms);
+        self.cost_usd += other.cost_usd;
+        self.incomplete |= other.incomplete;
+        self.group_rate |= other.group_rate;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ClientUsage {
     pub client: String,
-    pub requests: u64,
-    pub ok: u64,
-    pub errors: u64,
-    pub tokens_in: u64,
-    pub tokens_out: u64,
+    pub stats: ClientStats,
 }
 
 impl ActivityLog {
@@ -1379,7 +1501,7 @@ impl ActivityLog {
 
     /// Replay a persisted activity log (req-persist A/C): read `path`
     /// line-by-line and fold every parseable [`PersistedRequest`] back through
-    /// [`Self::apply`] at its original timestamp, rebuilding the cumulative
+    /// [`Self::apply_with_price`] at its original timestamp, rebuilding the cumulative
     /// model/account aggregates and seeding the activity ring. Same fold as the
     /// live path → the restored math is identical, no double-counting.
     ///
@@ -1399,7 +1521,7 @@ impl ActivityLog {
             return;
         };
         // Best-effort: a missing/unreadable file = nothing to resume from.
-        let _ = self.load_persisted_prefix(path, u64::MAX);
+        let _ = self.load_persisted_prefix(path, u64::MAX, &HashMap::new());
     }
 
     /// [`Self::load_persisted`] bounded to the FIRST `up_to` bytes of the file.
@@ -1418,6 +1540,7 @@ impl ActivityLog {
         &mut self,
         path: &Path,
         up_to: u64,
+        prices: &HashMap<String, crate::pricing::ModelPrice>,
     ) -> Result<(), std::io::Error> {
         use std::io::Read as _;
         let file = match std::fs::File::open(path) {
@@ -1425,21 +1548,26 @@ impl ActivityLog {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err),
         };
-        let mut contents = String::new();
-        file.take(up_to).read_to_string(&mut contents)?;
-        for line in contents.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let Ok(record) = serde_json::from_str::<PersistedRequest>(line) else {
-                continue; // corrupt / not a PersistedRequest line
+        let mut contents = Vec::new();
+        file.take(up_to).read_to_end(&mut contents)?;
+        // Bytes, not text: one damaged character costs its own line only.
+        for line in contents.split(|&byte| byte == b'\n') {
+            let Ok(record) = serde_json::from_slice::<PersistedRequest>(line) else {
+                continue; // blank, corrupt or not a PersistedRequest line
             };
             if record.v != PERSIST_VERSION {
                 continue; // older/newer schema — skip rather than misread
             }
+            let price = record.cost_usd.zip(record.priced).map(|(usd, priced)| {
+                crate::pricing::RequestPrice {
+                    usd,
+                    priced,
+                    group_rate: record.group_rate,
+                }
+            });
+            let explicit_zeros = record.explicit_zeros;
             let (event, ts) = record.into_event();
-            self.apply(event, ts);
+            self.apply_recorded(event, ts, price, prices, explicit_zeros);
         }
         Ok(())
     }
@@ -1477,18 +1605,11 @@ impl ActivityLog {
         for (key, stats) in history.models {
             self.models.entry(key).or_default().absorb(stats);
         }
-        // Per-client rows respect the same MAX_CLIENTS bound as the live fold:
-        // an unseen client past the cap folds into `unknown`.
-        for (client, totals) in history.clients {
-            let key = if client == UNKNOWN_CLIENT
-                || self.clients.contains_key(&client)
-                || self.clients.len() < MAX_CLIENTS
-            {
-                client
-            } else {
-                UNKNOWN_CLIENT.to_string()
-            };
-            self.clients.entry(key).or_default().add(&totals);
+        for (client, stats) in history.clients {
+            self.client_stats(Some(&client)).merge(stats);
+        }
+        for (tenant, stats) in history.tenants {
+            self.tenants.entry(tenant).or_default().merge(stats);
         }
         self.windowed.merge_behind(history.windowed);
         // Tokens-per-day buckets (UI-3 U14) merge BY DAY so history lands on
@@ -1834,6 +1955,10 @@ impl ActivityLog {
                 cache_creation_extended: c.cache_creation_extended,
                 web_search_requests: c.web_search_requests,
                 price_classes: c.classes.shares(),
+                missing: c.coverage.missing,
+                non_inference_only: c.coverage.non_inference_only(),
+                rate_known: None,
+                group_rate: false,
                 // Priced at doc-build time (the log holds no pricing config);
                 // conservative `false` here so a row that ever bypasses the
                 // doc build renders `—`, never a fabricated $0.
@@ -1933,6 +2058,7 @@ impl ActivityLog {
             .models
             .entry((group.to_string(), normalize_model(model)))
             .or_default();
+        entry.coverage.record(class, tokens.as_ref());
         if let Some(status) = request {
             entry.requests += 1;
             if status < 400 {
@@ -1952,7 +2078,7 @@ impl ActivityLog {
                 crate::proxy::sse::add_opt(entry.cache_creation, t.cache_creation);
             entry.classes.add(class, &t);
             if request.is_none() {
-                entry.sub_tokens = add_tokens(entry.sub_tokens, t);
+                entry.sub_tokens = entry.sub_tokens.saturating_add(t);
                 entry.sub_classes.add(class, &t);
             }
             entry.cache_creation_extended = crate::proxy::sse::add_opt(
@@ -2008,115 +2134,15 @@ impl ActivityLog {
         }
     }
 
-    /// Fold one finished request into its per-client bucket (issue #32).
-    /// `user_id` is the `metadata.user_id` (or `None` → the `unknown` bucket).
-    /// Bounded by [`MAX_CLIENTS`]: once that many distinct ids are tracked, a
-    /// brand-new id is merged into `unknown` rather than allocating a new
-    /// entry (already-tracked ids and `unknown` always accumulate). This is
-    /// counting only — it never affects whether the request was served.
-    /// `request = None` folds a sub-usage: tokens only, never a request.
-    fn record_client(
-        &mut self,
-        user_id: Option<&str>,
-        request: Option<u16>,
-        tokens: Option<TokenCounts>,
-    ) {
-        let key = match user_id {
-            Some(id) if !id.is_empty() => {
-                // Cap distinct named clients: an unseen id past the cap is
-                // folded into `unknown` so the map cannot grow unbounded.
-                if self.clients.contains_key(id) || self.clients.len() < MAX_CLIENTS {
-                    id.to_string()
-                } else {
-                    UNKNOWN_CLIENT.to_string()
-                }
-            }
-            _ => UNKNOWN_CLIENT.to_string(),
+    fn client_stats(&mut self, client: Option<&str>) -> &mut ClientStats {
+        let client = client.filter(|id| !id.is_empty()).unwrap_or(UNKNOWN_CLIENT);
+        let named = self.clients.len() - usize::from(self.clients.contains_key(UNKNOWN_CLIENT));
+        let key = if named < MAX_CLIENTS || self.clients.contains_key(client) {
+            client
+        } else {
+            UNKNOWN_CLIENT
         };
-        let bucket = self.clients.entry(key).or_default();
-        if let Some(status) = request {
-            bucket.requests += 1;
-            if status < 400 {
-                bucket.ok += 1;
-            } else {
-                bucket.errors += 1;
-            }
-        }
-        if let Some(t) = tokens {
-            bucket.tokens_in = bucket.tokens_in.saturating_add(t.input);
-            bucket.tokens_out = bucket.tokens_out.saturating_add(t.output);
-        }
-    }
-
-    /// Per-tenant attribution (multi-tenant #22): every finished request is
-    /// counted against the tenant id the auth gate resolved. `None` — only
-    /// pre-tenant replayed history — lands in `unknown`, NEVER in `local`
-    /// (coercing would silently inflate a live bucket). Model-attributed
-    /// requests additionally fold into the per-(group, model) breakdown the
-    /// keys panel prices; `now` stamps the first/last-seen span (replay
-    /// passes persisted timestamps, so restarts keep the real range).
-    #[allow(clippy::too_many_arguments)]
-    fn record_tenant(
-        &mut self,
-        tenant: Option<&str>,
-        request: Option<u16>,
-        tokens: Option<TokenCounts>,
-        class: crate::pricing::PriceClass,
-        group: Option<&str>,
-        model: Option<&str>,
-        now: SystemTime,
-    ) {
-        let key = match tenant {
-            Some(id) if !id.is_empty() => id.to_string(),
-            _ => UNKNOWN_CLIENT.to_string(),
-        };
-        let bucket = self.tenants.entry(key).or_default();
-        if let Some(status) = request {
-            bucket.totals.requests += 1;
-            if status < 400 {
-                bucket.totals.ok += 1;
-            } else {
-                bucket.totals.errors += 1;
-            }
-        }
-        if let Some(t) = tokens {
-            bucket.totals.tokens_in = bucket.totals.tokens_in.saturating_add(t.input);
-            bucket.totals.tokens_out = bucket.totals.tokens_out.saturating_add(t.output);
-        }
-        let at_ms = now
-            .duration_since(UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
-        if bucket.first_ms == 0 || at_ms < bucket.first_ms {
-            bucket.first_ms = at_ms;
-        }
-        if at_ms > bucket.last_ms {
-            bucket.last_ms = at_ms;
-        }
-        if let (Some(group), Some(model)) = (group, model) {
-            let cell = bucket
-                .models
-                .entry((group.to_string(), normalize_model(model)))
-                .or_default();
-            if request.is_some() {
-                cell.requests += 1;
-            }
-            if let Some(t) = tokens {
-                cell.classes.add(class, &t);
-                cell.input = cell.input.saturating_add(t.input);
-                cell.output = cell.output.saturating_add(t.output);
-                cell.cache_read = cell.cache_read.saturating_add(t.cache_read.unwrap_or(0));
-                cell.cache_creation = cell
-                    .cache_creation
-                    .saturating_add(t.cache_creation.unwrap_or(0));
-                cell.cache_creation_extended = cell
-                    .cache_creation_extended
-                    .saturating_add(t.cache_creation_extended.unwrap_or(0));
-                cell.web_search_requests = cell
-                    .web_search_requests
-                    .saturating_add(t.web_search_requests.unwrap_or(0));
-            }
-        }
+        self.clients.entry(key.to_owned()).or_default()
     }
 
     /// Full per-tenant aggregates (counts + model breakdown + span), for the
@@ -2128,7 +2154,10 @@ impl ActivityLog {
     /// Per-client attribution lookup (issue #32), exercised by the tests.
     #[cfg(test)]
     pub(crate) fn client_totals(&self, client: &str) -> Totals {
-        self.clients.get(client).copied().unwrap_or_default()
+        self.clients
+            .get(client)
+            .map(|stats| stats.totals)
+            .unwrap_or_default()
     }
 
     /// Snapshot of every per-client attribution row (issue #32), sorted by
@@ -2138,20 +2167,18 @@ impl ActivityLog {
         let mut rows: Vec<ClientUsage> = self
             .clients
             .iter()
-            .map(|(client, t)| ClientUsage {
+            .map(|(client, stats)| ClientUsage {
                 client: client.clone(),
-                requests: t.requests,
-                ok: t.ok,
-                errors: t.errors,
-                tokens_in: t.tokens_in,
-                tokens_out: t.tokens_out,
+                stats: *stats,
             })
             .collect();
         rows.sort_by(|a, b| {
-            b.requests
-                .cmp(&a.requests)
-                .then((b.tokens_in + b.tokens_out).cmp(&(a.tokens_in + a.tokens_out)))
-                .then(a.client.cmp(&b.client))
+            let (left, right) = (&a.stats.totals, &b.stats.totals);
+            right
+                .requests
+                .cmp(&left.requests)
+                .then_with(|| right.tokens().cmp(&left.tokens()))
+                .then_with(|| a.client.cmp(&b.client))
         });
         rows
     }
@@ -2190,6 +2217,7 @@ impl ActivityLog {
                     cache_read: stats.cache_read,
                     cache_creation: stats.cache_creation,
                     sub_tokens: stats.sub_tokens,
+                    coverage: stats.coverage,
                     cache_creation_extended: stats.cache_creation_extended,
                     web_search_requests: stats.web_search_requests,
                     classes: stats.classes.clone(),
@@ -2244,8 +2272,35 @@ impl ActivityLog {
         count as f64 / minutes
     }
 
-    /// Fold one proxy event into the log. `now` stamps the resulting entry.
-    pub(crate) fn apply(&mut self, event: ActivityEvent, now: SystemTime) {
+    #[cfg(test)]
+    fn apply(&mut self, event: ActivityEvent, now: SystemTime) {
+        self.apply_recorded(event, now, None, &HashMap::new(), true);
+    }
+
+    /// Recover pre-marker operations before pricing the client aggregate.
+    /// Never recompute the recorded tier, rate day or saved request quote.
+    fn apply_recorded(
+        &mut self,
+        mut event: ActivityEvent,
+        now: SystemTime,
+        price: Option<crate::pricing::RequestPrice>,
+        prices: &HashMap<String, crate::pricing::ModelPrice>,
+        explicit_zeros: bool,
+    ) {
+        crate::pricing::classify_operation(&mut event, explicit_zeros);
+        let current = crate::dashboard::event_price(&event, prices);
+        self.apply_with_price(event, now, price, current);
+    }
+
+    /// `price` belongs to the individual row; `client_price` includes all its
+    /// sub-inferences at the prices used for the current aggregate reports.
+    pub(crate) fn apply_with_price(
+        &mut self,
+        event: ActivityEvent,
+        now: SystemTime,
+        price: Option<crate::pricing::RequestPrice>,
+        client_price: crate::pricing::RequestPrice,
+    ) {
         // Backstop against a dropped `RequestFinished`: any row older than the
         // stale threshold is presumed finished before we fold the next event.
         self.prune_stale_in_flight(now);
@@ -2257,6 +2312,7 @@ impl ActivityLog {
                 endpoint,
                 kind,
                 user_id,
+                codex_session_id,
                 tenant,
                 excerpt,
             } => {
@@ -2284,6 +2340,7 @@ impl ActivityLog {
                     fast: false,
                     kind,
                     user_id,
+                    codex_session_id,
                     tenant,
                     excerpt,
                     // Resolved by the doc builder, never here — key metadata
@@ -2324,6 +2381,9 @@ impl ActivityLog {
                 tokens,
                 group,
                 model,
+                context_model,
+                codex_context_window,
+                codex_session_id,
                 effort,
                 fast,
                 ttfb_ms,
@@ -2344,38 +2404,50 @@ impl ActivityLog {
                     .map(|i| self.in_flight.remove(i))
                     .and_then(|r| r.account);
                 let account = account.or(routed);
-                // Per-client attribution (issue #32): every finished request is
-                // counted against its `metadata.user_id` client bucket (the
-                // `unknown` bucket when absent), independent of routing — so
-                // pre-routing failures are attributed too, never dropped.
-                self.record_client(user_id.as_deref(), Some(status), tokens);
-                // Per-tenant attribution (multi-tenant #22), same independence.
-                self.record_tenant(
-                    tenant.as_deref(),
-                    Some(status),
-                    tokens,
-                    price_class,
+                let (sub_in, sub_out) = SubUsage::input_output(&sub_usage);
+                let counts = Totals {
+                    requests: 1,
+                    ok: u64::from(status < 400),
+                    errors: u64::from(status >= 400),
+                    tokens_in: tokens.map_or(0, |t| t.input).saturating_add(sub_in),
+                    tokens_out: tokens.map_or(0, |t| t.output).saturating_add(sub_out),
+                };
+                let at = epoch_ms(now);
+                self.client_stats(user_id.as_deref()).merge(ClientStats {
+                    totals: counts,
+                    last_ms: at,
+                    cost_usd: client_price.usd,
+                    incomplete: !client_price.priced,
+                    group_rate: client_price.group_rate,
+                });
+                let key = tenant
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or(UNKNOWN_CLIENT);
+                let stats = self.tenants.entry(key.to_owned()).or_default();
+                stats.add_totals(&counts, at, at);
+                stats.record_model(
                     group.as_deref(),
                     model.as_deref(),
-                    now,
+                    true,
+                    tokens,
+                    price_class,
                 );
-                // Same derived-title rule as the start fold (a finish whose
-                // start was dropped must still name its session).
+                for sub in &sub_usage {
+                    stats.record_model(
+                        group.as_deref(),
+                        sub.model.as_deref().or(model.as_deref()),
+                        false,
+                        Some(sub.tokens),
+                        sub.price_class,
+                    );
+                }
                 self.note_session_label(user_id.as_deref(), kind.as_deref(), excerpt.as_deref());
                 let bucket = match &account {
                     Some(name) => self.totals.entry(name.clone()).or_default(),
                     None => &mut self.unrouted,
                 };
-                bucket.requests += 1;
-                if status < 400 {
-                    bucket.ok += 1;
-                } else {
-                    bucket.errors += 1;
-                }
-                if let Some(tokens) = tokens {
-                    bucket.tokens_in += tokens.input;
-                    bucket.tokens_out += tokens.output;
-                }
+                bucket.add(&counts);
                 // Model-usage aggregation (req1-20): only when the request was
                 // attributed to a (group, model). Pre-routing failures keep
                 // group/model None and stay in the global/unrouted accounting
@@ -2434,22 +2506,6 @@ impl ActivityLog {
                 for sub in &sub_usage {
                     let tokens = Some(sub.tokens);
                     let sub_model = sub.model.as_deref().or(model.as_deref());
-                    self.record_client(user_id.as_deref(), None, tokens);
-                    self.record_tenant(
-                        tenant.as_deref(),
-                        None,
-                        tokens,
-                        sub.price_class,
-                        group.as_deref(),
-                        sub_model,
-                        now,
-                    );
-                    let bucket = match &account {
-                        Some(name) => self.totals.entry(name.clone()).or_default(),
-                        None => &mut self.unrouted,
-                    };
-                    bucket.tokens_in = bucket.tokens_in.saturating_add(sub.tokens.input);
-                    bucket.tokens_out = bucket.tokens_out.saturating_add(sub.tokens.output);
                     if let (Some(group), Some(sub_model)) = (group.as_deref(), sub_model) {
                         self.record_model(
                             group,
@@ -2480,6 +2536,9 @@ impl ActivityLog {
                         tokens,
                         group,
                         model,
+                        context_model,
+                        codex_context_window,
+                        codex_session_id,
                         effort,
                         fast,
                         ttfb_ms,
@@ -2494,6 +2553,7 @@ impl ActivityLog {
                         client_name: None,
                         sub_usage,
                         price_class,
+                        price,
                     },
                 });
             }
@@ -2608,6 +2668,7 @@ mod tests {
                 status: 200,
                 duration: Duration::from_millis(100),
                 tokens: Some(TokenCounts {
+                    missing: Default::default(),
                     input: tok_in,
                     output: 10,
                     cache_read: None,
@@ -2617,6 +2678,9 @@ mod tests {
                 }),
                 group: Some("claude".into()),
                 model: Some("claude-fable-5".into()),
+                context_model: None,
+                codex_context_window: None,
+                codex_session_id: None,
                 effort: None,
                 fast: Some(false),
                 ttfb_ms: None,
@@ -2674,6 +2738,7 @@ mod tests {
             endpoint: crate::tui::Endpoint::Anthropic,
             kind: None,
             user_id: None,
+            codex_session_id: None,
             tenant: None,
             excerpt: None,
         }
@@ -2688,6 +2753,7 @@ mod tests {
             endpoint: crate::tui::Endpoint::Anthropic,
             kind: Some("user".into()),
             user_id: Some(user_id.into()),
+            codex_session_id: None,
             tenant: None,
             excerpt: Some(excerpt.into()),
         }
@@ -2736,6 +2802,9 @@ mod tests {
             }),
             group: None,
             model: None,
+            context_model: None,
+            codex_context_window: None,
+            codex_session_id: None,
             effort: None,
             fast: Some(false),
             ttfb_ms: None,
@@ -2776,6 +2845,9 @@ mod tests {
             tokens,
             group: Some(group.into()),
             model: Some(model.into()),
+            context_model: None,
+            codex_context_window: None,
+            codex_session_id: None,
             effort: effort.map(str::to_string),
             fast: Some(false),
             ttfb_ms: None,
@@ -2815,6 +2887,9 @@ mod tests {
             }),
             group: None,
             model: None,
+            context_model: None,
+            codex_context_window: None,
+            codex_session_id: None,
             effort: None,
             fast: Some(false),
             ttfb_ms: None,
@@ -2945,6 +3020,7 @@ mod tests {
                 endpoint: crate::tui::Endpoint::Anthropic,
                 kind: Some("user".into()),
                 user_id: Some("u1".into()),
+                codex_session_id: None,
                 tenant: Some("k-t1".into()),
                 excerpt: Some("hello".into()),
             },
@@ -3201,6 +3277,7 @@ mod tests {
 
     fn tokens(input: u64, output: u64, cache_read: Option<u64>) -> Option<TokenCounts> {
         Some(TokenCounts {
+            missing: Default::default(),
             input,
             output,
             cache_read,
@@ -3524,11 +3601,11 @@ mod tests {
         // total across rows equals the number of finished requests (none lost).
         let rows = log.client_usage();
         assert_eq!(rows.len(), 3, "alice, bob, unknown");
-        let total_requests: u64 = rows.iter().map(|r| r.requests).sum();
+        let total_requests: u64 = rows.iter().map(|r| r.stats.totals.requests).sum();
         assert_eq!(total_requests, 6, "every finished request attributed");
         // alice (2) and unknown (3) outrank bob (1); unknown leads on requests.
         assert_eq!(rows[0].client, UNKNOWN_CLIENT);
-        assert_eq!(rows[0].requests, 3);
+        assert_eq!(rows[0].stats.totals.requests, 3);
     }
 
     /// A `finished_client` variant carrying a tenant attribution id
@@ -3552,6 +3629,9 @@ mod tests {
                 tokens,
                 group,
                 model,
+                context_model,
+                codex_context_window,
+                codex_session_id,
                 effort,
                 fast,
                 ttfb_ms,
@@ -3576,6 +3656,9 @@ mod tests {
                 tokens,
                 group,
                 model,
+                context_model,
+                codex_context_window,
+                codex_session_id,
                 effort,
                 fast,
                 ttfb_ms,
@@ -3612,6 +3695,7 @@ mod tests {
             None,
             200,
             Some(TokenCounts {
+                missing: Default::default(),
                 input: 0,
                 output: 1_000_000,
                 cache_read: None,
@@ -3621,7 +3705,7 @@ mod tests {
             }),
             "/v1/messages",
         );
-        persist_request(Some(&path), &post_float, at(2));
+        persist_priced_request(&path, &post_float, at(2), None);
 
         let mut log = ActivityLog::new(50);
         log.load_persisted(Some(&path));
@@ -3657,7 +3741,7 @@ mod tests {
             (5, None, Some((1, 1)), 200),
         ] {
             let event = finished_tenant(id, tenant, tokens, status);
-            persist_request(Some(&path), &event, at(id));
+            persist_priced_request(&path, &event, at(id), None);
             log.apply(event, at(id));
         }
         let expect = |log: &ActivityLog, key: &str, requests: u64, tokens_in: u64| {
@@ -3698,6 +3782,7 @@ mod tests {
             None,
             200,
             Some(TokenCounts {
+                missing: Default::default(),
                 input: 100,
                 output: 50,
                 cache_read: Some(10),
@@ -3720,6 +3805,7 @@ mod tests {
                 SubUsage {
                     model: Some("claude-fable-5-1".into()),
                     tokens: TokenCounts {
+                        missing: Default::default(),
                         input: 823,
                         output: 1612,
                         cache_read: Some(0),
@@ -3732,6 +3818,7 @@ mod tests {
                 SubUsage {
                     model: None,
                     tokens: TokenCounts {
+                        missing: Default::default(),
                         input: 1000,
                         output: 100,
                         cache_read: None,
@@ -3862,7 +3949,7 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.file();
         let mut live = ActivityLog::new(50);
-        persist_request(Some(&path), &event, now);
+        persist_priced_request(&path, &event, now, None);
         live.apply(event, now);
         let mut replayed = ActivityLog::new(50);
         replayed.load_persisted(Some(&path));
@@ -3978,7 +4065,7 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.file();
         let mut live = ActivityLog::new(50);
-        persist_request(Some(&path), &event, now);
+        persist_priced_request(&path, &event, now, None);
         live.apply(event, now);
         let mut replayed = ActivityLog::new(50);
         replayed.load_persisted(Some(&path));
@@ -4034,6 +4121,8 @@ mod tests {
     #[test]
     fn client_attribution_is_bounded_overflow_folds_into_unknown() {
         let mut log = ActivityLog::new(50);
+        // The anonymous bucket does not take a named client's place.
+        log.apply(finished_client(8_000, None, None, 200), at(0));
         // Fill the named-client cap exactly with distinct ids.
         for i in 0..MAX_CLIENTS {
             log.apply(
@@ -4043,7 +4132,7 @@ mod tests {
         }
         assert_eq!(
             log.client_usage().len(),
-            MAX_CLIENTS,
+            MAX_CLIENTS + 1,
             "every distinct id under the cap gets its own bucket"
         );
         // A brand-new id past the cap does NOT allocate a new entry; it is
@@ -4059,7 +4148,7 @@ mod tests {
         );
         assert_eq!(
             log.client_totals(UNKNOWN_CLIENT).requests,
-            1,
+            2,
             "over-cap id folded into unknown"
         );
         // An ALREADY-tracked id keeps accumulating even past the cap.
@@ -4365,6 +4454,7 @@ mod tests {
             status,
             duration: Duration::from_millis(1_234),
             tokens: Some(TokenCounts {
+                missing: Default::default(),
                 input,
                 output,
                 cache_read,
@@ -4374,6 +4464,9 @@ mod tests {
             }),
             group: Some(group.into()),
             model: Some(model.into()),
+            context_model: None,
+            codex_context_window: None,
+            codex_session_id: None,
             effort: effort.map(str::to_string),
             // Vary fast/timing by id so the persistence round-trip exercises
             // the perf-telemetry fields (Some/None mixes included).
@@ -4406,7 +4499,7 @@ mod tests {
     /// Persist each event to `path`, then load a FRESH log from it.
     fn persisted_then_loaded(path: &Path, events: &[(ActivityEvent, SystemTime)]) -> ActivityLog {
         for (event, ts) in events {
-            persist_request(Some(path), event, *ts);
+            persist_priced_request(path, event, *ts, None);
         }
         let mut log = ActivityLog::new(LOG_CAPACITY);
         log.load_persisted(Some(path));
@@ -4431,6 +4524,11 @@ mod tests {
             a.client_usage(),
             b.client_usage(),
             "per-client attribution must match after restore (issue #32)"
+        );
+        assert_eq!(
+            a.tenant_stats(),
+            b.tenant_stats(),
+            "tenant history must survive a restart"
         );
         for acct in accounts {
             assert_eq!(
@@ -4480,6 +4578,9 @@ mod tests {
             tokens: None,
             group: Some(group.into()),
             model: Some(model.into()),
+            context_model: None,
+            codex_context_window: None,
+            codex_session_id: None,
             effort: None,
             fast: Some(false),
             ttfb_ms: None,
@@ -4846,6 +4947,7 @@ mod tests {
                 status,
                 duration: Duration::from_millis(duration_ms),
                 tokens: Some(TokenCounts {
+                    missing: Default::default(),
                     input: 10,
                     output,
                     cache_read: None,
@@ -4855,6 +4957,9 @@ mod tests {
                 }),
                 group: Some("codex".into()),
                 model: Some("gpt-5.5".into()),
+                context_model: None,
+                codex_context_window: None,
+                codex_session_id: None,
                 effort: None,
                 fast,
                 ttfb_ms,
@@ -4946,6 +5051,7 @@ mod tests {
             status: 200,
             duration: Duration::from_millis(1_000),
             tokens: Some(TokenCounts {
+                missing: Default::default(),
                 input: 1,
                 output: 10,
                 cache_read: None,
@@ -4955,6 +5061,9 @@ mod tests {
             }),
             group: Some("codex".into()),
             model: Some("gpt-5.5".into()),
+            context_model: None,
+            codex_context_window: None,
+            codex_session_id: None,
             effort: None,
             fast: Some(false),
             ttfb_ms: None,
@@ -5115,7 +5224,7 @@ mod tests {
         {
             let mut log1 = ActivityLog::new(LOG_CAPACITY);
             for (event, ts) in &session1 {
-                persist_request(Some(&path), event, *ts);
+                persist_priced_request(&path, event, *ts, None);
                 log1.apply(event.clone(), *ts);
             }
             // log1 dropped here — simulates daemon restart.
@@ -5177,13 +5286,30 @@ mod tests {
     }
 
     #[test]
+    fn malformed_quotes_cannot_become_unquoted_history() {
+        let e = finished_client(1, Some("editor"), None, 502);
+        let row = PersistedRequest::from_event(&e, at(1)).unwrap();
+        let legacy = serde_json::to_string(&row).unwrap();
+        assert!(!legacy.contains("cost_usd") && !legacy.contains("priced"));
+        for fields in [
+            r#""cost_usd":"oops","priced":true"#,
+            r#""cost_usd":1,"priced":"false""#,
+            r#""cost_usd":1,"priced":true,"cost_usd":4"#,
+        ] {
+            let bad = format!("{},{fields}}}", legacy.trim_end_matches('}'));
+            assert!(serde_json::from_str::<serde_json::Value>(&bad).is_ok());
+            assert!(serde_json::from_str::<PersistedRequest>(&bad).is_err());
+        }
+    }
+
+    #[test]
     fn corrupt_and_old_lines_are_tolerated() {
         let tmp = TempDir::new();
         let path = tmp.file();
 
         // A valid line (write it through the real persist path).
-        persist_request(
-            Some(&path),
+        persist_priced_request(
+            &path,
             &finished_full(
                 1,
                 "a",
@@ -5197,6 +5323,7 @@ mod tests {
                 "/v1/messages",
             ),
             at(10),
+            None,
         );
         // Append garbage + a blank line + a wrong-version line by hand.
         {
@@ -5205,6 +5332,8 @@ mod tests {
                 .open(&path)
                 .expect("reopen");
             writeln!(f, "this is not json {{").expect("write garbage");
+            f.write_all(b"{\"v\":1,\"model\":\"\xff\"}\n")
+                .expect("write invalid UTF-8");
             writeln!(f).expect("write blank");
             // Structurally valid JSON but a future/unknown schema version.
             writeln!(
@@ -5214,8 +5343,8 @@ mod tests {
             .expect("write old-version");
         }
         // Another valid line after the junk.
-        persist_request(
-            Some(&path),
+        persist_priced_request(
+            &path,
             &finished_full(
                 2,
                 "b",
@@ -5229,6 +5358,7 @@ mod tests {
                 "/v1/messages",
             ),
             at(20),
+            None,
         );
 
         let mut log = ActivityLog::new(LOG_CAPACITY);
@@ -5245,7 +5375,7 @@ mod tests {
 
     #[test]
     fn persistence_is_best_effort_none_and_unwritable_paths_never_panic() {
-        // None path: persist + load are silent no-ops, fold still works.
+        // No path: the daemon skips the append and the fold still works.
         let mut log = ActivityLog::new(LOG_CAPACITY);
         let event = finished_full(
             1,
@@ -5259,7 +5389,6 @@ mod tests {
             None,
             "/v1/messages",
         );
-        persist_request(None, &event, at(10)); // no panic, nothing written
         log.load_persisted(None); // no panic, no-op
         log.apply(event, at(10)); // in-memory fold unaffected
         assert_eq!(log.totals_global().requests, 1);
@@ -5271,8 +5400,8 @@ mod tests {
         std::fs::write(&blocker, b"x").expect("seed blocker file");
         let bad = blocker.join("activity.jsonl"); // parent is a file
         let mut log2 = ActivityLog::new(LOG_CAPACITY);
-        persist_request(
-            Some(&bad),
+        persist_priced_request(
+            &bad,
             &finished_full(
                 2,
                 "a",
@@ -5286,6 +5415,7 @@ mod tests {
                 "/v1/messages",
             ),
             at(20),
+            None,
         );
         log2.load_persisted(Some(&bad)); // read fails → no-op, no panic
         assert_eq!(
@@ -5468,8 +5598,8 @@ mod tests {
     fn load_persisted_prefix_stops_at_the_cut() {
         let tmp = TempDir::new();
         let path = tmp.file();
-        persist_request(
-            Some(&path),
+        persist_priced_request(
+            &path,
             &finished_full(
                 1,
                 "a",
@@ -5483,11 +5613,12 @@ mod tests {
                 "/v1/messages",
             ),
             at(10),
+            None,
         );
         let cut = std::fs::metadata(&path).expect("metadata").len();
         // A live append lands past the cut while "hydration" is in flight.
-        persist_request(
-            Some(&path),
+        persist_priced_request(
+            &path,
             &finished_full(
                 2,
                 "b",
@@ -5501,10 +5632,12 @@ mod tests {
                 "/v1/messages",
             ),
             at(20),
+            None,
         );
 
         let mut log = ActivityLog::new(LOG_CAPACITY);
-        log.load_persisted_prefix(&path, cut).expect("readable");
+        log.load_persisted_prefix(&path, cut, &HashMap::new())
+            .expect("readable");
         assert_eq!(log.totals_global().requests, 1, "only pre-cut history");
         assert_eq!(log.totals_for("a").requests, 1);
         assert_eq!(

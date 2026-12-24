@@ -199,7 +199,8 @@
 | C11 | Contract | /llmux/login/start grok → status carries verification_uri (+user_code) while pending; _complete absent → plain URI fallback | T2 |
 | C12 | Regression | ENTIRE existing codex test suite green with codex.rs as adapter (no behavioral diff), at the extraction commit itself | R5 |
 | C13 | Contract | status JSON: grok account row shape (group/type/gauges null) | T6 |
-| C14 | Contract | pricing: (grok, grok-4.5) → 2.0/6.0/0.5/0.0; (grok, unknown) → grok fallback | T6 §4 |
+| C14 | Contract | USD/M (fresh, read, write, output): exact `grok-4.3` → 1.25/0.20/1.25/2.50; `grok-4.5` and unknown Grok fallback → 2/0.30/2/6. Both double for a prompt ≥200k. Overrides win. | `grok_4_3_uses_its_own_rates_for_pinned_and_historical_requests`, `c14_grok_prices_and_group_fallback`; [xAI](https://docs.grok.com/developers/pricing), 2026-12-18 |
+| C14b | Regression, 2026-12-18 | A recognized terminal ID, including `grok-4.3`, wins over a recognized creation ID, then the request. A client label, unknown ID or group fallback cannot override this order. Check JSON, stream and failed usage. | `wire_accounting_grok_books_the_reported_model_not_the_stamp`, `grok_created_stamp_is_independent_of_the_metered_model` |
 | C15 | Contract | client `stream:false` through grok: upstream SSE aggregated to one Anthropic JSON response w/ usage (same path codex takes today) | T3 §3/§6 |
 | C16 | Contract | flavor-parameterized translation: system messages (in-place `developer` since 2026-11-09, folded before), tools_to_functions, tool_use/tool_result round trip, SSE→Anthropic events, usage extraction — asserted under the GROK flavor (not only codex) | T3 §3, R5 |
 | C17 | Regression | pre-grok config (no grok fields) parses + round-trips VALUE-stable (new default grok section serializes; old binaries ignore it) — additive-only guarantee | spec §Compatibility |

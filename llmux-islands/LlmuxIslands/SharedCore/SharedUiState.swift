@@ -284,6 +284,7 @@ struct SharedOverview: Decodable, Equatable {
     let rpm5m: Double
     let inFlight: Int
     let costUsd: Double
+    let priced, groupRate: Bool?
 
     enum CodingKeys: String, CodingKey {
         case requests, ok, errors
@@ -292,6 +293,8 @@ struct SharedOverview: Decodable, Equatable {
         case rpm5m = "rpm_5m"
         case inFlight = "in_flight"
         case costUsd = "cost_usd"
+        case priced
+        case groupRate = "group_rate"
     }
 
 }
@@ -305,6 +308,7 @@ struct SharedModelStatistics: Decodable, Equatable {
     let accounts: [SharedModelAccountStatistics]
     let efforts, endpoints: [SharedStatisticsCount]
     let costUsd: Double
+    let priced, groupRate: Bool?
 
     enum CodingKeys: String, CodingKey {
         case group, model, requests, ok, errors, accounts, efforts, endpoints
@@ -315,6 +319,8 @@ struct SharedModelStatistics: Decodable, Equatable {
         case lastUsedMs = "last_used_ms"
         case inFlight = "in_flight"
         case costUsd = "cost_usd"
+        case priced
+        case groupRate = "group_rate"
     }
 
 }
@@ -341,6 +347,7 @@ struct SharedClientStatistics: Decodable, Equatable {
     let client: String
     let requests, ok, errors, tokensIn, tokensOut: UInt64
     let costUsd: Double
+    let priced, groupRate: Bool?
     let lastSeenMs: UInt64
 
     enum CodingKeys: String, CodingKey {
@@ -348,6 +355,8 @@ struct SharedClientStatistics: Decodable, Equatable {
         case tokensIn = "tokens_in"
         case tokensOut = "tokens_out"
         case costUsd = "cost_usd"
+        case priced
+        case groupRate = "group_rate"
         case lastSeenMs = "last_seen_ms"
     }
 
@@ -413,6 +422,7 @@ struct SharedActivityReceipt: Decodable, Equatable, Identifiable {
     let tokens: SharedReceiptTokens?
     let cache: SharedReceiptCache?
     let costUsd: Double?
+    let priced, groupRate: Bool?
     let durationMs, elapsedMs: UInt64?
     let message: String?
     let error: Bool
@@ -429,6 +439,8 @@ struct SharedActivityReceipt: Decodable, Equatable, Identifiable {
         case occurredAtMs = "occurred_at_ms"
         case accountDisplay = "account_display"
         case costUsd = "cost_usd"
+        case priced
+        case groupRate = "group_rate"
         case durationMs = "duration_ms"
         case elapsedMs = "elapsed_ms"
         case clientName = "client_name"

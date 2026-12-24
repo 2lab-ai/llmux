@@ -32,6 +32,18 @@ pub struct Classified {
     pub excerpt: Option<String>,
 }
 
+/// Shared by activity labels and pricing. The query can contain arbitrary
+/// client data and must never change the operation being billed.
+pub(crate) fn is_token_count(path: &str) -> bool {
+    let route = path.split('?').next().unwrap_or(path);
+    route == "/v1/messages/count_tokens"
+        || (route.starts_with("/v1beta/")
+            && matches!(
+                super::genai::parse_target(route),
+                Ok((_, super::genai::Method::CountTokens))
+            ))
+}
+
 /// Classify one inbound request. `path` is the request path (for the
 /// `count_tokens` endpoint class); `body` is the buffered JSON body.
 /// Infallible: unparseable bodies classify as `other` with no excerpt.
@@ -47,7 +59,7 @@ pub fn classify(path: &str, body: &[u8]) -> Classified {
 
     // `count_tokens` first: Claude Code fires these constantly as context
     // probes — the body looks like a user turn but the request is not one.
-    let kind = if path.contains("count_tokens") {
+    let kind = if is_token_count(path) {
         "count"
     } else {
         kind_from_signatures(&system, &last_user, max_tokens)
@@ -314,6 +326,12 @@ mod tests {
             classify("/v1/messages/count_tokens?beta=true", &b).kind,
             "count"
         );
+        for path in [
+            "/v1/messages?hint=count_tokens",
+            "/v1/messages/count_tokens/other",
+        ] {
+            assert_ne!(classify(path, &b).kind, "count", "{path}");
+        }
     }
 
     #[test]

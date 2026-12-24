@@ -12,8 +12,8 @@
 #   README can reference them via releases/latest/download/<name>.
 set -uo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT"
+demo_dir=$(dirname -- "${BASH_SOURCE[0]}") || exit 1
+cd -- "$demo_dir/.." || exit 1
 
 TAG="${1:-$(git describe --tags --abbrev=0 2>/dev/null || true)}"
 REPO_SLUG="${LLMUX_REPO_SLUG:-2lab-ai/llmux}"

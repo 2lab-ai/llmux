@@ -24,9 +24,7 @@ final class DashboardAnalyticsTests: XCTestCase {
     }
 
     func testClientZerosAreOmitted() {
-        // S1 ships wire-ready ZEROS for client cost/last-seen (#32 pending):
-        // 0 means "not attributed" — the element is OMITTED (nil, issue #68),
-        // never "$0.00" / a 1970 date / a `—` placeholder column.
+        // Legacy zero placeholders still omit the cost and last-seen elements.
         XCTAssertNil(DashFormat.clientCost(0))
         XCTAssertNil(DashFormat.clientCost(nil))
         XCTAssertEqual(DashFormat.clientCost(0.5), "$0.50")
@@ -35,6 +33,44 @@ final class DashboardAnalyticsTests: XCTestCase {
         XCTAssertNil(DashFormat.clientLastSeen(nil, now: now))
         let fiveMinAgo = UInt64((now.timeIntervalSince1970 - 300) * 1000)
         XCTAssertEqual(DashFormat.clientLastSeen(fiveMinAgo, now: now), "5m")
+    }
+
+    func testClientPriceCompletenessInDashboardAndSharedState() throws {
+        let cases: [(Double, Bool?, String?)] = [
+            (0, true, "$0.00"), (0, false, "—"), (0, nil, nil),
+            (0.5, true, "$0.50"), (0.5, false, "$0.50+?"), (0.5, nil, "$0.50"),
+            (0.00001, true, "<$0.01"), (0.00001, false, "<$0.01+?"),
+            (0.01, false, "$0.01+?"), (8689.71, false, "$8.7k+?"),
+        ]
+        for (amount, priced, expected) in cases {
+            var row: [String: Any] = [
+                "client": "test", "requests": 1, "ok": 1, "errors": 0,
+                "tokens_in": 5, "tokens_out": 2, "cost_usd": amount, "last_seen_ms": 0,
+            ]
+            if let priced { row["priced"] = priced }
+            let data = try JSONSerialization.data(withJSONObject: row)
+            let direct = try JSONDecoder().decode(LlmuxDashboardClientUsage.self, from: data)
+            let shared = try JSONDecoder().decode(SharedClientStatistics.self, from: data)
+            XCTAssertEqual(direct.priced, priced)
+            let projected = shared.dashboardProjection
+            XCTAssertEqual(shared.priced, priced)
+            XCTAssertEqual(projected.priced, priced)
+            XCTAssertEqual(DashFormat.clientCost(direct.costUsd, priced: direct.priced), expected)
+            XCTAssertEqual(DashFormat.clientCost(projected.costUsd, priced: projected.priced, groupRate: projected.groupRate), expected)
+        }
+    }
+
+    func testRateSourceSurvivesClientAndActivityProjection() throws {
+        let client = #"{"client":"local","requests":1,"ok":1,"errors":0,"tokens_in":3,"tokens_out":1,"last_seen_ms":12,"cost_usd":1.25,"group_rate":true,"priced":false}"#
+        let projected = try JSONDecoder().decode(SharedClientStatistics.self, from: Data(client.utf8)).dashboardProjection
+        XCTAssertEqual(DashFormat.clientCost(projected.costUsd, priced: projected.priced, groupRate: projected.groupRate), "≈$1.25+?")
+        let sample = #"{"kind":"request","receipt_id":"r","occurred_at_ms":12,"fast":false,"error":true,"cost_usd":1.25,"group_rate":true,"priced":false}"#
+        let receipt = try JSONDecoder().decode(SharedActivityReceipt.self, from: Data(sample.utf8))
+        let entry = try XCTUnwrap(receipt.completedProjection)
+        XCTAssertEqual(ActivityRowModel.receipt(receipt, now: Date()).trailing, "≈$1.25+?")
+        XCTAssertEqual(ActivityRowModel.completed(entry, now: Date()).trailing, "≈$1.25+?")
+        XCTAssertEqual(DashFormat.quotedCost(0, priced: false, groupRate: nil), "—")
+        XCTAssertEqual(DashFormat.quotedCost(0, priced: true, groupRate: nil), "$0.00")
     }
 
     // MARK: - Client id labels (#68): raw metadata.user_id JSON → short label

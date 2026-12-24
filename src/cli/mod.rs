@@ -1,6 +1,5 @@
-//! CLI surface (FR5) — mirrors teamclaude's commands. Arg structs here are
-//! COMPLETE (they are the user-facing contract); handlers live in their own
-//! files and are `todo!()` until the port lands.
+//! CLI surface (FR5). The argument structs define the user-facing contract;
+//! [`dispatch`] routes each command to its handler.
 
 pub mod accounts;
 pub mod api;

@@ -1,14 +1,3 @@
-//
-//  NotchView.swift — the floating "dynamic island" root view.
-//
-//  Lifted verbatim from agent-island and stripped of the Claude-Code session
-//  monitor / Sparkle update machinery: the notch shape, expand/collapse spring
-//  animation, hover, and visibility behaviour are unchanged; the expanded panel
-//  shows the llmux usage view or the settings menu.
-//
-
-import AppKit
-import CoreGraphics
 import SwiftUI
 
 // Corner radius constants
@@ -19,48 +8,23 @@ private let cornerRadiusInsets = (
 
 struct NotchView: View {
     @ObservedObject var viewModel: NotchViewModel
-    @StateObject private var activityCoordinator = NotchActivityCoordinator.shared
     @ObservedObject private var usageModel = IslandUsageModel.shared
     @State private var isVisible: Bool = false
     @State private var isHovering: Bool = false
-    @State private var isBouncing: Bool = false
-
-    @Namespace private var activityNamespace
-
-    // llmux-islands has no Claude-session monitor, so the closed-state "activity"
-    // pill never lights up. These stay constant so the layout math is identical.
-    private var hasPendingPermission: Bool { false }
-    private var hasWaitingForInput: Bool { false }
 
     // MARK: - Sizing
 
     private var closedNotchSize: CGSize {
-        CGSize(width: viewModel.deviceNotchRect.width, height: viewModel.deviceNotchRect.height)
-    }
-
-    private var expansionWidth: CGFloat {
-        if activityCoordinator.expandingActivity.show {
-            switch activityCoordinator.expandingActivity.type {
-            case .claude:
-                return 2 * max(0, closedNotchSize.height - 12) + 20
-            case .none:
-                break
-            }
-        }
-        return 0
+        viewModel.deviceNotchRect.size
     }
 
     private var notchSize: CGSize {
         switch viewModel.status {
-        case .closed, .popping:
+        case .closed:
             return closedNotchSize
         case .opened:
             return viewModel.openedSize
         }
-    }
-
-    private var closedContentWidth: CGFloat {
-        closedNotchSize.width + expansionWidth
     }
 
     // MARK: - Corner Radii
@@ -111,8 +75,6 @@ struct NotchView: View {
                     )
                     .animation(viewModel.status == .opened ? openAnimation : closeAnimation, value: viewModel.status)
                     .animation(openAnimation, value: notchSize)
-                    .animation(.smooth, value: activityCoordinator.expandingActivity)
-                    .animation(.spring(response: 0.3, dampingFraction: 0.5), value: isBouncing)
                     .contentShape(Rectangle())
                     .onHover { hovering in
                         withAnimation(.spring(response: 0.38, dampingFraction: 0.8)) {
@@ -138,14 +100,6 @@ struct NotchView: View {
         }
     }
 
-    private var isProcessing: Bool {
-        activityCoordinator.expandingActivity.show && activityCoordinator.expandingActivity.type == .claude
-    }
-
-    private var showClosedActivity: Bool {
-        isProcessing || hasPendingPermission || hasWaitingForInput
-    }
-
     // MARK: - Notch Layout
 
     @ViewBuilder
@@ -156,7 +110,6 @@ struct NotchView: View {
 
             if viewModel.status == .opened {
                 contentView
-                    .frame(width: notchSize.width - 24)
                     .transition(
                         .asymmetric(
                             insertion: .scale(scale: 0.8, anchor: .top)
@@ -172,21 +125,10 @@ struct NotchView: View {
     @ViewBuilder
     private var headerRow: some View {
         HStack(spacing: 0) {
-            if showClosedActivity {
-                HStack(spacing: 4) {
-                    ClaudeCrabIcon(size: 14, animateLegs: isProcessing)
-                        .matchedGeometryEffect(id: "crab", in: activityNamespace, isSource: showClosedActivity)
-                }
-                .frame(width: viewModel.status == .opened ? nil : sideWidth)
-                .padding(.leading, viewModel.status == .opened ? 8 : 0)
-            }
-
             if viewModel.status == .opened {
                 openedHeaderContent
-            } else if !showClosedActivity {
-                // Closed island: render the info label instead of a black box
-                // (todo.md items 1–2). minWidth keeps the pill at least as wide
-                // as the notch; wider content grows the pill to fit.
+            } else {
+                // Grow to fit the counts, keeping the camera gap on a notched display.
                 NotchClosedLabelView(
                     claudeCount: usageModel.claudeInFlight,
                     codexCount: usageModel.codexInFlight,
@@ -197,33 +139,16 @@ struct NotchView: View {
                     notchGap: viewModel.hasPhysicalNotch ? closedNotchSize.width : nil
                 )
                 .frame(minWidth: closedNotchSize.width - 20)
-            } else {
-                Rectangle()
-                    .fill(.black)
-                    .frame(width: closedNotchSize.width - cornerRadiusInsets.closed.top + (isBouncing ? 16 : 0))
-            }
-
-            if showClosedActivity, isProcessing {
-                ProcessingSpinner()
-                    .matchedGeometryEffect(id: "spinner", in: activityNamespace, isSource: showClosedActivity)
-                    .frame(width: viewModel.status == .opened ? 20 : sideWidth)
             }
         }
         .frame(height: closedNotchSize.height)
     }
 
-    private var sideWidth: CGFloat {
-        max(0, closedNotchSize.height - 12) + 10
-    }
-
     @ViewBuilder
     private var openedHeaderContent: some View {
         HStack(spacing: 12) {
-            if !showClosedActivity {
-                ClaudeCrabIcon(size: 14)
-                    .matchedGeometryEffect(id: "crab", in: activityNamespace, isSource: !showClosedActivity)
-                    .padding(.leading, 8)
-            }
+            ClaudeCrabIcon(size: 14)
+                .padding(.leading, 8)
 
             Spacer()
 

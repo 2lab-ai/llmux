@@ -331,19 +331,46 @@ Claude grants are gated upstream on the client **surface and version**: the endp
 
 ### Stats tab (models ledger)
 
-The `stats` tab (`g`) lists every model with `group`, `model`, `req`, `ok/err` (completed and failed requests), `in`/`out` tokens, the API-equivalent `$`, `last` (time since the model's last completed request) and `if` (requests in flight now). From 110 terminal columns a detail pane for the highlighted model sits beside the table, and from 196 columns a `cache` (cache-read tokens) column joins before `last`. When the table is too narrow to give a model name 20 cells, `last` goes first (the detail pane still shows it), then `ok/err` shrinks from 13 cells to 9. `if` is always shown.
+The `stats` tab (`g`) lists every model with `group`, `model`, `req`, `ok/err` (completed and failed requests), `in`/`out` tokens, the API-equivalent `$`, `last` (time since the model's last completed request) and `if` (requests in flight now). From 110 terminal columns a detail pane for the highlighted model sits beside the table, and from 196 columns a `cache` (cache-read tokens) column joins before `last`. When the table is too narrow to give a model name 20 cells, `last` goes first (the detail pane still shows it), then `ok/err` shrinks from 13 cells to 9 and `in`/`out` from 8 to 7. `if` is always shown.
 
 ### Usage tab (calendar usage + cost)
 
+**A known zero is not a missing price.** The daemon sets `priced` on completed
+requests and model rows in `GET /llmux/dashboard`. `true` includes zero-rate
+models and explicit zero overrides. `false` means the total is not known, even
+if `cost_usd` contains a known subtotal. The terminal shows `—` for an unknown
+price and `+?` after a positive subtotal in activity and calendar views. A
+local estimate or refusal before any inference attempt costs zero even after
+routing. Native Claude token counting is also free, even though it goes to
+Anthropic. `price_class.non_inference` keeps both kinds of request out of
+inference averages and token totals on replay. An empty response to a sent
+inference does not prove the work was free. `tokens.missing` identifies each
+unreported input or output count. Even if both are missing, numeric Responses
+cache reads and writes still contribute to the subtotal, not to a complete
+context reading. Model and calendar rows keep the gap even after other requests
+add measured tokens. Both local and attached
+views use the daemon's quote. A legacy document without a quote can fall back
+to local rates. The expanded view lists token components, not invented dollar
+shares: equal totals need not mean equal rates. The daemon applies the same overrides
+to its request log. Replay keeps each saved `activity.jsonl` quote (`cost_usd`
+and `priced`), including partial and zero prices. Aggregate reports and older
+requests without a quote use the current overrides and recorded counters.
+These reports can therefore differ from the sum of original quotes after a
+rate change. The client identity and the authenticated tenant remain
+separate: both totals include each model's own rates and sub-inferences. The
+client list keeps a running subtotal, not a copy of every model for every
+client. On restart, the daemon rebuilds that subtotal at the loaded rates.
+It merges older client and tenant records with newer traffic exactly once. These estimates do not measure a subscription invoice.
+
 The `usage` tab (`U`, or click the tab bar) shows calendar-bucketed usage over the persisted request history: hourly, daily, or monthly buckets (`g` cycles), each bucket broken down per model with request count, the four token classes (input / output / cache read / cache write), and the API-equivalent USD cost per model and per bucket. The table scrolls by row (a bucket row plus one per model): `j`/`k` (or arrows, the mouse wheel) step to the next or previous bucket, at most a page at a time, so a bucket taller than the screen is read a page at a time; `PgUp`/`PgDn` move a page and `Home`/`End` jump to the top and to the last model. When the rows overflow, a scrollbar in the table's last column shows where you are (it counts the same rows) — click the track to jump, drag the thumb to scroll, and the table lands on that row; the title's **ALL** count and sums include every bucket returned by the daemon for the current granularity, including buckets outside the viewport — not just the first displayed date. Scrolling changes the top/displayed bucket, not the ALL totals, and is not a date filter or date selection. The existing spare footer status row identifies that top bucket when no flash status or modal owns it; real status messages take precedence. The title keeps `≈ API-equivalent estimate · NOT ACTUAL BILL` visible independently of the footer (`≈ API est. · NOT BILL` below 160 columns, shortened further to `≈API est/NOT BILL` when needed to keep the ALL count, token/cost totals, and `(+unpriced)` qualifier together; the narrowest form, `≈API est/NOT BILL · ALL <n> <granularity> · <tok> tok <cost>`, is exactly as wide as the title before these labels, so it fits wherever that title fit). Retention: hourly buckets cover the trailing 72 h, daily buckets 180 days, monthly buckets are unbounded (all replayed history from `activity.jsonl`). Day/month boundaries follow the daemon's local calendar; costs are API-equivalent estimates priced with the daemon's `pricing` overrides — not a bill. Amounts render ledger-style — decimal points aligned to one column (up to $999,999 per bucket), thousands separators, integer digits emphasized over the dimmer fraction digits, per-model rows a tier darker than bucket totals. A model with no known rate shows `—` instead of a cost, its bucket total is marked `+?`, and the title gains `(+unpriced)` — a missing rate is never rendered as a free `$0`. The same rows are served to attach clients on `GET /llmux/dashboard` (`usage_stats`), so local and remote render identically.
 
-**Sub-inferences under their own model.** A Claude response can report work that ran outside its top-level `usage` in `usage.iterations`: an advisor call (`advisor_message`, on the advisor's model), a context compaction (`compaction`, on the request's model) or, when a fallback model served the turn, each declined attempt (on the model that declined). Anthropic bills each at its own model's rates and leaves it out of the top-level counters — a declined attempt only when it streamed output or its refusal category is `bio`, `frontier_llm` or `reasoning_extraction` (named on the response's `fallback` block; an attempt whose block cannot be matched counts only if it streamed output) — so llmux books it the same way: its tokens and cost land under that model's row in every aggregate — the per-model rows, the `usage` tab, tokens per day, the windowed heatmap, account, client and tenant totals, and the keys usage store — and it never counts as a request (such a row can show `0` requests with tokens). A request's activity line keeps its own model and top-level token columns, while its token total and `$` include its sub-inferences (the expanded detail lists each with its model, tokens and cost), so the per-request costs add up to the per-model rows; the same goes for the `request finished` log line, the per-request `cost_usd` (and additive `sub_usage`) on `GET /llmux/dashboard`, and the per-account lifetime tokens in `/llmux/status`. Each model row on `GET /llmux/dashboard` also reports `sub_cost_usd`, the part of its cost booked from sub-inferences, so `(cost_usd − sub_cost_usd) / requests` is its average request cost. A turn a fallback model served is recorded under the model that served it (the response's `model`), since its top-level usage is that model's. Since 2026-11-11 (#278); older history has no sub-inferences recorded.
+**Sub-inferences under their own model.** A Claude response can report work that ran outside its top-level `usage` in `usage.iterations`: an advisor call (`advisor_message`, on the advisor's model), a context compaction (`compaction`, on the request's model) or, when a fallback model served the turn, each declined attempt (on the model that declined). Anthropic bills each at its own model's rates and leaves it out of the top-level counters — a declined attempt only when it streamed output or its refusal category is `bio`, `frontier_llm` or `reasoning_extraction` (named on the response's `fallback` block; an attempt whose block cannot be matched counts only if it streamed output) — so llmux books it the same way: its tokens and cost land under that model's row in every aggregate — the per-model rows, the `usage` tab, tokens per day, the windowed heatmap, account, client and tenant totals, and the keys usage store — and it never counts as a request (such a row can show `0` requests with tokens). A request's activity line keeps its own model and top-level token columns, while its token total and `$` include its sub-inferences (the expanded detail lists each with its model and tokens), so the per-request costs add up to the per-model rows; the same goes for the `request finished` log line, the per-request `cost_usd` (and additive `sub_usage`) on `GET /llmux/dashboard`, and the per-account lifetime tokens in `/llmux/status`. Each model row on `GET /llmux/dashboard` also reports `sub_cost_usd`, the part of its cost booked from sub-inferences, so `(cost_usd − sub_cost_usd) / requests` is its average request cost. A turn a fallback model served is recorded under the model that served it (the response's `model`), since its top-level usage is that model's. Since 2026-11-11 (#278); older history has no sub-inferences recorded.
 
-**Cache-write TTLs and web searches.** A response that reports its cache writes by TTL — Claude `usage.cache_creation.ephemeral_1h_input_tokens`, OpenAI `input_tokens_details.cache_write_tokens_details.ttl_12h_tokens` — has the extended part (1 hour / 12 hours) priced at that TTL's rate and the rest at the default (5-minute / 30-minute) rate; a Claude response's server web searches (`usage.server_tool_use.web_search_requests`) add $10 per 1,000 ([models.md](models.md#current-claude-reference-prices)). The cache-write column still shows every write; the expanded activity detail adds `(extended N)` and `web_search N` when the response reported them, and its cost line a `web_search` part. Every priced aggregate — the per-model rows, the `usage` tab, the tenant totals and the keys usage store — keeps the extended-write count and the search count, so it prices as the sum of its requests (a model row's `sub_cost_usd` prices its sub-inferences' extended writes the same way). On a fallback-served turn the split is the serving attempt's, like the other top-level counters. Known under-count: when a stream's final `message_delta` reports a larger cumulative `cache_creation_input_tokens` but no `cache_creation` split object, the increment over the last reported split is priced at the 5-minute rate. On `GET /llmux/dashboard` they are the additive `cache_creation_extended` and `web_search_requests` fields of a request's `tokens` (and of each `sub_usage`), of `model_usage`, `usage_stats` and the tenant model cells, absent when not reported (or 0). `activity.jsonl` carries them in `tokens`, absent when not reported, so older lines load unchanged and price as before. Since 2026-11-11 (#278); earlier history has no split and keeps the default-TTL price.
+**Cache-write TTLs and web searches.** A response that reports its cache writes by TTL — Claude `usage.cache_creation.ephemeral_1h_input_tokens`, OpenAI `input_tokens_details.cache_write_tokens_details.ttl_12h_tokens` — has the extended part (1 hour / 12 hours) priced at that TTL's rate and the rest at the default (5-minute / 30-minute) rate; a Claude response's server web searches (`usage.server_tool_use.web_search_requests`) add $10 per 1,000 ([models.md](models.md#current-claude-reference-prices)). The cache-write column still shows every write; the expanded activity detail adds `(extended N)` and `web_search N` when the response reported them; the quoted total includes the search charge. Every priced aggregate — the per-model rows, the `usage` tab, the tenant totals and the keys usage store — keeps the extended-write count and the search count, so it prices as the sum of its requests (a model row's `sub_cost_usd` prices its sub-inferences' extended writes the same way). On a fallback-served turn the split is the serving attempt's, like the other top-level counters. Known under-count: when a stream's final `message_delta` reports a larger cumulative `cache_creation_input_tokens` but no `cache_creation` split object, the increment over the last reported split is priced at the 5-minute rate. On `GET /llmux/dashboard` they are the additive `cache_creation_extended` and `web_search_requests` fields of a request's `tokens` (and of each `sub_usage`), of `model_usage`, `usage_stats` and the tenant model cells, absent when not reported (or 0). `activity.jsonl` carries them in `tokens`, absent when not reported, so older lines load unchanged and price as before. Since 2026-11-11 (#278); earlier history has no split and keeps the default-TTL price.
 
 **Price classes.** Each request is priced with the rates the provider applies to that one request ([models.md](models.md#per-request-price-classes)): a long-context prompt (OpenAI over 272,000 tokens, xAI 200,000 or more, Claude Haiku 5.5 over 100,000 — input plus cache reads plus cache writes) bills the whole request at the long rates, a codex Fast request at the Fast rates, and a request on a model with a dated price change at the rates of its own UTC day (Gemini 4 Argon and Carbon and `gpt-5.6-sol` from 2026-12-01, Gemini 3.8 Flash from 2027-01-01, Gemini 4 cache writes from 2027-01-12). Claude fast mode (2× on Fable 5.2, Mythos 5.2, Opus 5.5, Opus 5 and Opus 4.8) and US-only inference (1.1× on Claude 4.6 and later, on top of everything else) are priced from what the response reports, `usage.speed` and `usage.inference_geo`; a codex request's Fast tier is the requested `codex.fast` (`service_tier: "priority"`), because the codex backend does not report the tier that served it: on 3,272 priority requests captured on 2026-09-08 and 2026-09-10 every `response.completed` said `"default"` (and `response.created` `"auto"`). The recorded `fast` flag (activity rows, the perf tab's fast series, `activity.jsonl`) is that served tier, so Claude fast-mode requests now count as fast there too. The daemon resolves the request's class once, when it records the request, before its `request finished` line, and each sub-inference's class from its own prompt, model and speed — its iteration's reported `speed`, else the speed the request asked for that fallback attempt (the `fallbacks[]` entry's override, else the request's `speed`), standard for an advisor call, the request's served speed for a compaction — with the request's geography ([models.md](models.md#per-request-price-classes)). `activity.jsonl` keeps it as `price_class` on the line and on each `sub_usage` entry (absent for the standard class, so older lines load unchanged and price as before). Every priced aggregate — the per-model rows, the `usage` tab, the tenant totals and the keys usage store — keeps the tokens of each non-standard class apart, so it prices as the sum of its requests; a model row's `sub_cost_usd` does the same for its sub-inferences. The expanded activity detail shows a `rates` line (`long context`, `fast`, `rates from 2026-12-01`) when the request was not standard. On `GET /llmux/dashboard` a request carries the additive `price_class` (absent when standard) and `model_usage`, `usage_stats` and the tenant model cells carry the additive `price_classes` list: each non-standard class with its tokens and its own `cost_usd`; the rest of the row is the standard class. Since 2026-11-12 (#278); older history is the standard class.
 
-**Unbilled refusals.** Anthropic does not bill a refusal that arrives before any output unless its `stop_details.category` is `bio`, `frontier_llm` or `reasoning_extraction` ([refusals and fallback](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback), "How refusals are billed"). A Claude response with `stop_reason: "refusal"`, no output tokens and (on a stream) no content delta relayed, in any other category or a `null` one, is recorded with the `unbilled` price class: its tokens stay in every count, and it costs 0 on its activity row and in every aggregate, the keys usage store included. A billed category, or a refusal after streamed output, is priced like any request. Declined attempts inside a fallback turn already followed the same rule. Not covered: the Agent SDK bridge (Claude through `llmux run --codex`) reports every turn as `end_turn`, so a refusal there is still priced. Since 2026-11-12 (#283).
+**Unbilled refusals.** Anthropic does not bill a refusal that arrives before any output unless its `stop_details.category` is `bio`, `frontier_llm` or `reasoning_extraction` ([refusals and fallback](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback), "How refusals are billed"). A Claude response with `stop_reason: "refusal"`, a reported output count of zero and (on a stream) no content delta relayed, in any other category or a `null` one, is recorded with the `unbilled` price class: its tokens stay in every count, and it costs 0 on its activity row and in every aggregate, the keys usage store included. A billed category, or a refusal after streamed output, is priced like any request. Declined attempts inside a fallback turn already followed the same rule. Not covered: the Agent SDK bridge (Claude through `llmux run --codex`) reports every turn as `end_turn`, so a refusal there is still priced. Since 2026-11-12 (#283).
 
 ### Logs tab
 
@@ -401,10 +428,18 @@ Metric semantics (v1, deliberately conservative):
 - TTFB and the first-delta offset are measured from the **served attempt's upstream dispatch** (the moment the winning upstream request was sent) — request-body buffering, scheduling, token refreshes, and 429 parks never contaminate them.
 - `est t/s` = output tokens / the **stream-side span from the first streamed output delta to the end of the upstream stream** (fixed inside the relay pump at upstream EOF — file IO and post-processing never inflate it) (the first `content_block_delta`, thinking deltas included; empty deltas never count). Labeled *estimated* because hidden reasoning (e.g. Codex reasoning that streams only as summaries) may precede the first delta — this is **not** a model decode-speed claim. Derived only from requests whose UPSTREAM stream produced a first delta (a client asking for `stream=false` still counts — llmux streams from the provider either way); legacy history and upstream JSON/non-SSE responses never mix into it.
 - Codex **fast mode** splits every series: `⚡` = fast on, no marker = off, `?` = history recorded before the field existed (unknown — kept separate, never counted as off).
-- Confidence is judged per statistic: `e2e` dims under its own throughput-sample count, `est` under its measured-sample count (fewer than 5 → dim; still shown — low traffic is itself a signal); aggregates whose summed span can't support a stable ratio show `—`. Quiet days are chart GAPS and `—` health rows, never a fabricated `0`. A mid-stream upstream abort — transport break, converter-level `response.failed`, or an SSE `error` event — counts as an error even though the client already held a 200. In the perf tab, `h`/`l` (←/→) drill the series table into a single day (the user-facing per-day provider/model stats); `Esc`-ward `l` past today returns to the span aggregate.
+- Confidence is judged per statistic: `e2e` dims under its own throughput-sample count, `est` under its measured-sample count (fewer than 5 → dim; still shown — low traffic is itself a signal); aggregates whose summed span can't support a stable ratio show `—`. Quiet days are chart GAPS and `—` health rows, never a fabricated `0`. A mid-stream upstream abort — transport break, `response.failed`, or an SSE `error` event with no completed response after it — counts as an error even though the client already held a 200. In the perf tab, `h`/`l` (←/→) drill the series table into a single day (the user-facing per-day provider/model stats); `Esc`-ward `l` past today returns to the span aggregate.
 - Data is rebuilt from the persisted request log on restart and retained 90 days; the tab title carries `timing since <date>` — the first day that actually observed v1 timing, not the oldest replayed legacy row.
 
 The activity feed gains the same per-request view: a `t/s` column (e2e) on every completed row, and the click-expanded detail shows `e2e` / `est … post-delta` / `ttfb` / `first output` when recorded. Attach clients receive the same rows on `GET /llmux/dashboard` (`daily_perf`).
+
+Session history reads usage from JSON and complete Messages or Responses event streams.
+It joins multi-line `data:` fields and counts only the first terminal event, even if a
+second one reports different usage (`history_matches_the_first_terminal_across_sse_data_lines`, 2026-12-15).
+It keeps the client's `input_tokens` convention (fresh on Messages, cache-inclusive on
+Responses). A truncated stream without a terminal event contributes no tokens. This
+changes newly indexed records and legacy file reads; it does not rewrite older database
+rows. Session totals measure traffic, not the context left in the current turn.
 
 In the `sessions` tab, `o` cycles the sort (recent → tokens → requests), the mouse wheel moves the cursor, and a left-click selects the row under the pointer. When the sessions overflow, a scrollbar in the list's last column shows where you are; clicking its track or dragging its thumb scrolls the list by moving the cursor, as the wheel does. The `t/s` column is the honest per-session output rate — Σ output tokens over Σ recorded request durations (raw-io records now carry `duration_ms`; pre-field history shows `—`, never a wall-clock-span fake).
 
@@ -417,7 +452,7 @@ The `config` tab (`c`, or click the tab bar) is a mouse-driven config editor cov
 - `session` — this TUI only (reset display).
 - `ro` — managed elsewhere, with the note saying where (accounts → Accounts tab, per-account limits → `L`, events → `POST /llmux/events`, pricing/gradient colors/domain abbreviations (`domain_abbrev`, empty by default — for example `{"example.com": "ex"}`) → config file, `remote.api_key` → secret).
 
-Rows show a section column, the label, then the value in a column measured on the widest label (so a label never runs into its value), the apply state and a note cut with `…` where the screen ends. Read-only rows are dim and marked `(disabled: <where it is managed>)`. When the rows do not all fit, `▾`/`▴` and `N of M` say so. `j`/`k`, the arrows, `PgUp`/`PgDn`, `Home`/`End` (or the wheel) move the cursor over the editable rows — read-only rows are skipped — and stop at the ends; **Enter or a left-click on the value cell** activates the row — toggles flip in place, `theme` switches between `new` and `classic` ([TUI theme](configuration.md#tui-theme)), value rows open a prefilled edit prompt, a text field (see **Text fields** above) with the caret at the end of the current value (`Enter` applies, `Esc` cancels). Blast-radius changes — scheduler mode, `routing.enabled`, raw-io capture, upstream endpoints, a ceiling set to 0, a retention decrease — open a confirmation card above the footer that states the setting and its current → new value (`Set routing.enabled: off → on?`) and what applying it does, with two numbered choices: `1`/`y` applies, `2`/`n`/`Esc` cancels, `↑↓` move the mark and `Enter` answers the marked choice (Apply until you move it). The raw-io `retention` row is read-only ("never deletes"); the settings API rejects `raw_io_retention_days`. Everything goes through `POST /llmux/settings` semantics (identical validation locally and in attach mode); invalid values are rejected before anything is written.
+Rows show a section column, the label, then the value in a column measured on the widest label (so a label never runs into its value), the apply state and a note cut with `…` where the screen ends. Read-only rows are dim and marked `(disabled: <where it is managed>)`. When the rows do not all fit, `▾`/`▴` and `N of M` say so. `j`/`k`, the arrows, `PgUp`/`PgDn`, `Home`/`End` (or the wheel) move the cursor over the editable rows — read-only rows are skipped — and stop at the ends; **Enter or a left-click on the value cell** activates the row — toggles flip in place, `theme` switches between `new` and `classic` ([TUI theme](configuration.md#tui-theme)), value rows open a prefilled edit prompt, a text field (see **Text fields** above) with the caret at the end of the current value (`Enter` applies, `Esc` cancels). Blast-radius changes — scheduler mode, `routing.enabled`, raw-io capture, upstream endpoints, or a ceiling set to 0 — open a confirmation card above the footer that states the setting and its current → new value (`Set routing.enabled: off → on?`) and what applying it does, with two numbered choices: `1`/`y` applies, `2`/`n`/`Esc` cancels, `↑↓` move the mark and `Enter` answers the marked choice (Apply until you move it). The raw-io `retention` row is read-only ("never deletes"); the settings API rejects `raw_io_retention_days`. Everything goes through `POST /llmux/settings` semantics (identical validation locally and in attach mode); invalid values are rejected before anything is written.
 
 The `misc` tab (`?`) carries the keybinding reference plus daemon facts. The reference is built from the same key tables the footers use — one group per surface (dashboard, accounts, stats, usage, keys, perf, sessions, logs, config), the account switcher, the raw viewer, the surface keys and the mouse — in up to three columns; in attach mode it shows `R disabled (attached)` exactly as the footer does, and when the groups do not fit it ends in `… +N more` instead of dropping rows silently. Every footer bar, the limits and add-key prompts and the raw viewer's legend drop whole hints and count them (`… +N more`) when the terminal is too narrow. The facts, under the key grid: the build (version, daemon pid, port, uptime) on the left and the daemon (account count, raw-io capture state and store size — partitions, archives, spool, legacy — and the activity-log size) on the right, figures right-aligned on their last digit and `—` for a size not measured yet (sizes refresh at most every 30s); one column under the other on a narrow pane; the config path on its own row below.
 
@@ -597,6 +632,11 @@ llmux run --codex -- exec -m haiku 'Run the tests'
 Local readiness/version handling and `--force` match the Claude launcher; remote
 mode targets the configured daemon without starting or restarting a local one.
 Arguments after `--`, working directory and exit/signal status pass through.
+When the launcher injects a picker, it sets `x-llmux-codex-windows` on the session-only
+llmux provider. The header lists curated picker ids and windows, including bounded overrides
+from [Codex settings](models.md#codex-model-picker), not credentials, profile names or
+prompts. The daemon uses the matching entry for [session estimates](web-dashboard.md#numbers)
+only and does not forward it upstream. No injected picker means no launcher hint.
 Claude-through-Codex needs Node.js 18+ and npm on the daemon host; the pinned SDK
 installs lazily from embedded assets. Caller tools execute in Codex. See the
 [frontend guide](codex-frontend/README.md), [model picker](models.md#codex-model-picker)
@@ -715,7 +755,8 @@ usage is recorded per tenant (name + email) instead of one anonymous pool.
   `local`/`legacy` buckets included, so every request is accounted for.
   Costs are ledger-style like the `usage` tab: decimal points in one
   column, thousands grouped, cents dimmer, model rows a tier darker, and
-  `—` for a key with no usage in the window.
+  `—` for no usage or no known amount. A positive subtotal with a missing
+  measurement or rate reads `$1.25+?`; a known free operation reads `$0.0000`.
   History persisted before multi-tenant keys shows as the `unknown` tenant —
   it is never folded into a live bucket.
 
@@ -751,9 +792,10 @@ accounts for every observed completion.
   `0700`. It holds request METADATA only — when, tenant, group, model,
   status, token counts — never prompts, responses, or credentials.
 - **Legacy history.** On startup the daemon imports the existing
-  `activity.jsonl` prefix once (transactional byte offset + per-request
-  identity), so a restart neither re-imports nor double-counts, and requests
-  that land while the import runs are recorded exactly once. The JSONL log is
+  `activity.jsonl` prefix in chunks. The first upgrade to coverage tracking
+  checks that prefix again, even if an older daemon reached the end. It saves
+  a separate offset and source identity with each chunk. Restarts resume the
+  check without duplicating requests. The JSONL log is
   NOT deleted or replaced — the activity feed, sessions, perf, and stats
   surfaces keep using it. Rotation is detected by the source's file id AND its
   head bytes, so a replaced or truncated-and-refilled log is re-read instead of
@@ -812,6 +854,33 @@ accounts for every observed completion.
   prices everything); and it rewrites `schema_version` back to `3` (the next
   current daemon sets it to `4` again). A day it archives in the format-3 line
   shape is exported again by a current binary.
+- **Price coverage.** The dashboard `client_usage`, `tenant_usage` and tenant
+  model cells, and the filtered keys endpoint, return `cost_usd` and `priced`.
+  If `priced` is false, the amount is only a subtotal. For example, a $4
+  input-only row and a $1 output-only row total `$5+?`, not a complete $5:
+  each request still lacks a measurement. Selecting a model recomputes
+  coverage over just its rows. Free token counting needs no inference rate.
+  `missing.input` and `missing.output` on each key and model identify gaps
+  independently of the dollar amount. In the `K` panel a missing output
+  reads `—`; if a second request contributes 10 output tokens it reads `10+?`.
+  New v4 rows record gaps such as `"missing":{"output":true}` and mark a
+  measured zero on either side with `"explicit_zeros":true` in `price_class`
+  when neither counter is missing. Older readers ignore these fields. Invalid
+  price metadata fails the query rather than silently substituting standard rates.
+- **Older zeros.** Earlier daemons substituted zero for each absent counter.
+  On an inference without coverage markers, zero input and zero output are
+  each unconfirmed. A record of 10,000 input and zero output keeps its input
+  charge as a subtotal, even if another request has measured output. Cache
+  charges and searches also keep their value but do not prove a zero was
+  measured. The importer can recover a free count, a rejection before
+  routing or missing usage from matching activity. It checks the event key,
+  timestamp, tenant, provider, model, status, counters, request count and
+  original class. It changes only coverage metadata on matching rows.
+  A `missing` flag anywhere in a saved request identifies a writer that
+  tracked each side, including sub-inferences. A price alone does not.
+  Earlier builds also left some real zeros unmarked. Without evidence,
+  those zeros stay unconfirmed, including in SQLite without the original log.
+  The counters and any saved request quote remain unchanged.
 - **Coverage caveat.** Rows come from the same best-effort activity-event
   stream the dashboard folds (`try_send`, dropped on a full channel). This is
   faithful metering of observed completions, not an independent billing
@@ -1047,7 +1116,7 @@ pinned on top, then completed ones newest first
   there while the request runs — both are known at forward entry, not at the
   finish.
 - **Clicking a row** expands its detail lines (full method+path, client id,
-  account, token/cost breakdown). Clicking again collapses.
+  account, token breakdown and cost). Clicking again collapses.
 - **Grouping** — only consecutive `count` probes fold, into
   `▸ HH:MM:SS count N× …` (start time). The leading `▸` marker toggles the
   fold; clicking the header body only ever expands; clicking a member row
@@ -1096,9 +1165,10 @@ that receives rows after it was sealed gets a further generation
 
 An expanded entry's `🔍 request` detail line opens a DevTools-style modal
 over the dashboard with the request's captured payloads (from the raw-io
-store; see `raw_io` in [configuration.md](configuration.md)). A request
-from a day that is already archived answers "in the DAY archive — run
-`llmux raw-io restore DAY`".
+store; see `raw_io` in [configuration.md](configuration.md)). The TUI reports
+no record if capture was disabled, the day was archived, or the ID is unknown.
+For an archived day, `GET /llmux/raw-io` names the day to restore with
+`llmux raw-io restore DAY` on the daemon host.
 
 - **Tabs follow the wire.** A translated (codex/grok/gemini) exchange shows all
   four HTTP legs — `Request` (client → llmux) → `Upstream Req` (the rewritten
@@ -1214,14 +1284,11 @@ For account *selection*, the model string's only job is to choose the group. Any
 
 ### Context-window display for Codex models
 
-When you route to the Codex group with a bare codex id such as `gpt-6.2-sol`, Claude Code's **remaining context** indicator is wrong because the client computes the window from the **model-name string**. llmux can route and stream the request, but it cannot set Claude Code's local context-window table:
+Claude Code computes the window locally from the submitted id. Older versions assumed 200,000 tokens for an unknown id; since 2.1.323 the default assumption is 1,000,000. Neither the Messages response nor the web dashboard sets Claude Code's compaction threshold. See the [Claude Code 2.1.347 check](faq.md#why-does-the-dashboard-show-60-when-claude-code-shows-more-room).
 
-- Claude Code derives the context **window** from the model name, client-side.
-- A bare codex id can fall back to a **200,000** token window in Claude Code.
-- The Codex backend window is larger, and the `[1m]` spelling (`gpt-6.2-sol[1m]`) makes Claude Code display a **1,000,000** token window.
-- No `/v1/messages` response field or endpoint lets the proxy set the client's context window.
+`llmux run --codex` instead injects a [temporary Codex catalog](models.md#codex-model-picker). For the current GPT-5.6 and GPT-6 rows, base defaults are 272,000 or 500,000 and the native maximum is 872,000. The `[1m]` rows select up to that maximum, not a million tokens.
 
-Use the `[1m]` suffix when you want Claude Code to display a 1M window:
+To select the extended catalog row in Claude Code:
 
 ```text
 /model gpt-6.2-sol[1m]
@@ -1260,7 +1327,7 @@ These are **subscription gateways**, not the public OpenAI or xAI API: Codex use
 | Prior assistant `thinking` / `redacted_thinking` | A block llmux signed `llmux-rs1:codex:` (Codex's own reasoning) is replayed as a `reasoning` item in place; any other is omitted with matching omission/warning names, and strict mode returns 400 | Same, for `llmux-rs1:grok:` |
 | Top-level `thinking` configuration | Validate shape, then omit with `thinking_config` omission/warning; strict mode returns 400 | Same |
 | Other generation controls | Non-null `temperature`/`top_p`/`top_k` or nonempty `stop_sequences`: local 400; scoped monitor/title exceptions below | Same, without the scoped exceptions |
-| Text/tool-only `count_tokens` | Local heuristic, including serialized tool schemas/property names; `X-Llmux-Token-Count: estimate` | Same |
+| Text/tool-only `count_tokens` | Local `o200k_base` estimate of translated text and schemas; `X-Llmux-Token-Count: estimate` | Same |
 | Image `count_tokens` (top-level or nested) | Local HTTP 400: no reliable image-token estimate | Same |
 | `prompt_cache_key` / `session-id` | One key per shared prefix (hash of the translated tools, else the instructions), so requests that can reuse one cached prefix share a route | `prompt_cache_key` omitted |
 
@@ -1312,7 +1379,17 @@ See [provider contract and dated tests](provider-compatibility.md#claude-code-au
 
 **Reasoning continuity (since 2026-11-10).** When the client asks for thinking, each response's encrypted reasoning comes back as a `thinking` block whose `signature` is `llmux-rs1:<codex|grok>:<ciphertext>`; the client sends it back and llmux replays it to the same provider as a `reasoning` item, so the model keeps its reasoning across tool calls (live probe: the same private codeword on every replay, a different one each time without). Anthropic signatures and the other provider's ciphertext are still omitted, and a switch back to Claude strips `llmux-rs1:` blocks. Replayed reasoning counts as input tokens. Returned reasoning summaries are not a continuity mechanism. Thinking blocks in other roles are rejected. Grok's process-wide cache key is removed because the public reference describes routing through `x-grok-conv-id`, not because a cross-session data leak was established. Upstream text is relayed verbatim, including literal XML or artifact-looking text; there is no heuristic output scrub. Reported output usage retains the upstream total including reasoning, without subtracting reasoning or clamping it to the requested limit.
 
-**Counting is an estimate, not upstream usage.** For validated text/tool-only input, the heuristic sums string characters under system/messages and compact serialized tool JSON (including keys), divides by four, and floors the result at one. It is not a model tokenizer. Malformed JSON/structures and image requests return 400 instead of a plausible-looking count; Codex/Grok counting uses no upstream call or credential refresh. The estimate marker does not apply a new contract to OpenRouter's existing local count path.
+**Counting is an estimate, not upstream usage.** Codex and Grok count the translated
+instructions, roles, text, calls, arguments, results, tool definitions and structured output
+format with a bundled `o200k_base` vocabulary. Codex estimates message and call
+framing instead of counting the text of random call IDs. Grok counts fields only.
+A valid count is at least one. It uses no network request or credential refresh.
+Nested schemas, private framing and the token cost of
+replayed opaque reasoning can make measured usage differ. Only the response measurements
+feed the active window and pricing. Malformed input, images and audio return 400. If a
+local counting worker fails the proxy returns 502, not a fabricated `1`. Gemini and
+OpenRouter retain their earlier heuristic. Diagnostic trace sections still describe the
+source request in characters divided by four; they are not the client preflight total.
 
 ### Compatibility evidence and scope
 

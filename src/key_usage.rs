@@ -38,8 +38,9 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::dashboard::{KeyRowDoc, TenantModelDoc, TenantUsageDoc};
-use crate::tui::activity::normalize_model;
-use crate::tui::{ActivityEvent, SubUsage, TokenCounts};
+use crate::pricing::PriceClass;
+use crate::tui::activity::{normalize_model, UsageCoverage};
+use crate::tui::{ActivityEvent, MissingCounts, SubUsage, TokenCounts};
 
 /// Schema version stored in `meta`. Bump only with a migration.
 /// v2 (#278): the `requests` column — `1` for a finished request, `0` for a
@@ -48,8 +49,8 @@ use crate::tui::{ActivityEvent, SubUsage, TokenCounts};
 /// `cache_creation`: Anthropic 1h, OpenAI 12h writes) and
 /// `web_search_requests`, both default 0 — what every older row means.
 /// v4 (#278): `price_class` — the row's price class
-/// ([`crate::pricing::PriceClass`]) as compact JSON, `''` for the standard
-/// class, which is what every older row means.
+/// ([`PriceClass`]) plus optional missing-counter flags as compact JSON.
+/// `''` is the standard class with no evidence that numeric zeros were measured.
 pub const SCHEMA_VERSION: u32 = 4;
 
 /// Schema version of `activity.jsonl` lines this importer understands — the
@@ -78,6 +79,8 @@ const UNKNOWN_TENANT: &str = "unknown";
 
 #[derive(Debug, thiserror::Error)]
 pub enum UsageError {
+    #[error("invalid usage price metadata: {0}")]
+    PriceMetadata(#[from] serde_json::Error),
     #[error("usage store at {path}: {source}")]
     Sqlite {
         path: String,
@@ -246,6 +249,9 @@ pub struct TenantUsage {
     pub last_ms: u64,
     /// Per-(group, model) cells, sorted by total tokens desc.
     pub models: Vec<ModelUsage>,
+    /// A billable row without a model or provider has no breakdown cell.
+    pub unattributed_inference: bool,
+    pub missing: MissingCounts,
 }
 
 /// One tenant's usage of one served model within the window.
@@ -264,6 +270,9 @@ pub struct ModelUsage {
     /// The tokens of the non-standard price classes among the counters
     /// above (#278, schema v4), so the cell prices as the sum of its rows.
     pub classes: crate::pricing::ClassSplit,
+    pub(crate) coverage: UsageCoverage,
+    /// Subset retained in usage but excluded from all tariff calculations.
+    unclassified: Option<TokenCounts>,
 }
 
 impl ModelUsage {
@@ -271,6 +280,7 @@ impl ModelUsage {
     /// as the sum of its rows).
     pub fn token_counts(&self) -> TokenCounts {
         TokenCounts {
+            missing: self.coverage.missing,
             input: self.tokens_in,
             output: self.tokens_out,
             cache_read: Some(self.cache_read),
@@ -329,7 +339,9 @@ pub struct UsageRow {
     pub sub_index: Option<u32>,
     /// The request's (or sub-usage's) price class, resolved when the request
     /// was recorded (#278, schema v4). Standard on every older row.
-    pub price_class: crate::pricing::PriceClass,
+    pub price_class: PriceClass,
+    /// Counts stored as numeric placeholders, not measured zeros.
+    pub missing: MissingCounts,
 }
 
 impl UsageRow {
@@ -353,6 +365,7 @@ impl UsageRow {
                 .map(normalize_model)
                 .filter(|m: &String| !m.is_empty()),
             status,
+            missing: MissingCounts::BOTH,
             ..Default::default()
         }
     }
@@ -364,6 +377,7 @@ impl UsageRow {
         cache_read: u64,
         cache_creation: u64,
     ) -> Self {
+        self.missing = MissingCounts::default();
         self.tokens_in = tokens_in;
         self.tokens_out = tokens_out;
         self.cache_read = cache_read;
@@ -373,7 +387,7 @@ impl UsageRow {
 
     /// [`Self::with_tokens`] from a request's (or sub-usage's) counters,
     /// the extended-TTL write subset and the web searches included; a
-    /// counter the upstream did not report is stored as 0. The extended
+    /// missing input/output keeps its marker beside the numeric 0. The extended
     /// subset is clamped to the write total, as every parser clamps it (a
     /// hand-edited `activity.jsonl` line could claim more).
     pub fn with_counts(self, t: &TokenCounts) -> Self {
@@ -388,7 +402,17 @@ impl UsageRow {
             .unwrap_or(0)
             .min(row.cache_creation);
         row.web_search_requests = t.web_search_requests.unwrap_or(0);
+        row.missing = t.missing;
         row
+    }
+
+    fn with_usage(mut self, class: PriceClass, tokens: Option<&TokenCounts>) -> Self {
+        if let Some(t) = tokens {
+            self = self.with_counts(t);
+        }
+        self.price_class = class;
+        self.missing = class.missing_counts(tokens);
+        self
     }
 
     /// Every row one finished-request event books: the request itself, then
@@ -422,13 +446,16 @@ impl UsageRow {
                 sub.model.as_deref().or(request_model),
                 self.status,
             )
-            .with_counts(&sub.tokens);
+            .with_usage(sub.price_class, Some(&sub.tokens));
             row.sub_index = Some(u32::try_from(index).unwrap_or(u32::MAX));
-            row.price_class = sub.price_class;
             rows.push(row);
         }
         rows.insert(0, self);
         rows
+    }
+
+    fn has_zero_side(&self) -> bool {
+        self.tokens_in == 0 || self.tokens_out == 0
     }
 
     /// `1` for the request row, `0` for a sub-usage row.
@@ -454,7 +481,7 @@ impl UsageRow {
             return None;
         };
         let ts_ms = epoch_ms(now);
-        let mut row = Self::new(
+        let row = Self::new(
             ts_ms,
             *id,
             tenant.as_deref(),
@@ -462,11 +489,7 @@ impl UsageRow {
             model.as_deref(),
             *status,
         );
-        row.price_class = *price_class;
-        Some(match tokens {
-            Some(t) => row.with_counts(t),
-            None => row,
-        })
+        Some(row.with_usage(*price_class, tokens.as_ref()))
     }
 
     /// Stable identity: the same finished request produces the same key
@@ -510,6 +533,14 @@ pub struct ImportOutcome {
 /// fields carry their pre-field meaning (`tenant: None` → `unknown`).
 #[derive(Debug, Deserialize)]
 struct LegacyLine {
+    // Legacy operation hints are optional. Bad hints cannot invalidate
+    // measured counters or serve as evidence for a free request.
+    #[serde(default, deserialize_with = "crate::tui::activity::operation_hint")]
+    method: String,
+    #[serde(default, deserialize_with = "crate::tui::activity::operation_hint")]
+    path: String,
+    #[serde(default)]
+    account: serde_json::Value,
     v: u8,
     ts_ms: u64,
     id: u64,
@@ -522,6 +553,8 @@ struct LegacyLine {
     tenant: Option<String>,
     #[serde(default)]
     tokens: Option<TokenCounts>,
+    #[serde(default)]
+    explicit_zeros: bool,
     /// Sub-usages (#278); absent on every line written before them.
     #[serde(default)]
     sub_usage: Vec<SubUsage>,
@@ -619,7 +652,7 @@ impl UsageDb {
     pub fn insert(&self, row: &UsageRow) -> Result<bool, UsageError> {
         let changed = self
             .conn
-            .execute(INSERT_SQL, rusqlite::params_from_iter(insert_values(row)))
+            .execute(INSERT_SQL, rusqlite::params_from_iter(insert_values(row)?))
             .map_err(|e| UsageError::sqlite(&self.path, e))?;
         Ok(changed > 0)
     }
@@ -637,7 +670,7 @@ impl UsageDb {
                 .map_err(|e| UsageError::sqlite(&self.path, e))?;
             for row in rows {
                 inserted +=
-                    stmt.execute(rusqlite::params_from_iter(insert_values(row)))
+                    stmt.execute(rusqlite::params_from_iter(insert_values(row)?))
                         .map_err(|e| UsageError::sqlite(&self.path, e))? as u64;
             }
         }
@@ -654,7 +687,7 @@ impl UsageDb {
     }
 
     /// Run one bounded, indexed aggregate query. The SQL returns at most one
-    /// row per `(tenant, group, model)` present in the window — never the
+    /// row per `(tenant, group, model, class, missing)` — never the
     /// underlying request rows, so cost is bounded by the ANSWER, not by how
     /// much history exists.
     pub fn query(&self, query: &UsageQuery) -> Result<UsageReport, UsageError> {
@@ -666,7 +699,7 @@ impl UsageDb {
              SUM(CASE WHEN status >= 400 THEN requests ELSE 0 END), \
              SUM(tokens_in), SUM(tokens_out), SUM(cache_read), SUM(cache_creation), \
              MIN(ts_ms), MAX(ts_ms), SUM(cache_creation_extended), SUM(web_search_requests), \
-             price_class \
+             price_class, MAX(tokens_in = 0), MAX(tokens_out = 0) \
              FROM usage WHERE ts_ms >= ?1 AND ts_ms <= ?2",
         );
         let mut params: Vec<rusqlite::types::Value> = vec![
@@ -709,7 +742,15 @@ impl UsageDb {
                     last_ms: r.get::<_, i64>(11)? as u64,
                     cache_creation_extended: r.get::<_, i64>(12)? as u64,
                     web_search_requests: r.get::<_, i64>(13)? as u64,
-                    price_class: parse_price_class(&r.get::<_, String>(14)?),
+                    price: r
+                        .get_ref(14)?
+                        .as_str()
+                        .ok()
+                        .and_then(|s| StoredPrice::parse(s).ok()),
+                    zero_sides: MissingCounts {
+                        input: r.get(15)?,
+                        output: r.get(16)?,
+                    },
                 })
             })
             .map_err(|e| UsageError::sqlite(&self.path, e))?;
@@ -718,6 +759,25 @@ impl UsageDb {
         let mut total = 0_u64;
         for row in rows {
             let row = row.map_err(|e| UsageError::sqlite(&self.path, e))?;
+            // A damaged class cannot establish a free operation or confirm a
+            // defaulted zero. Never log stored contents or price it as standard.
+            let missing = match &row.price {
+                None => {
+                    tracing::warn!(
+                        requests = row.requests,
+                        "invalid stored price metadata; excluding group from cost"
+                    );
+                    row.zero_sides
+                }
+                Some(facts)
+                    if !facts.explicit_zeros
+                        && facts.missing.is_empty()
+                        && facts.class.requires_counts() =>
+                {
+                    row.zero_sides
+                }
+                Some(facts) => facts.missing,
+            };
             total += row.requests;
             let entry = tenants
                 .entry(row.tenant.clone())
@@ -725,6 +785,7 @@ impl UsageDb {
                     tenant: row.tenant.clone(),
                     ..Default::default()
                 });
+            entry.missing = entry.missing.union(missing);
             entry.requests += row.requests;
             entry.ok += row.ok;
             entry.errors += row.errors;
@@ -738,8 +799,9 @@ impl UsageDb {
             // failures stay in the tenant totals (same rule as the in-memory
             // fold), so the two can legitimately disagree on token sums. The
             // price classes of one (group, model) fold into one cell.
-            if let (Some(group), Some(model)) = (row.group.clone(), row.model.clone()) {
+            if let (Some(group), Some(model)) = (row.group, row.model) {
                 let tokens = TokenCounts {
+                    missing,
                     input: row.tokens_in,
                     output: row.tokens_out,
                     cache_read: Some(row.cache_read),
@@ -774,7 +836,17 @@ impl UsageDb {
                 cell.web_search_requests = cell
                     .web_search_requests
                     .saturating_add(row.web_search_requests);
-                cell.classes.add(row.price_class, &tokens);
+                if let Some(facts) = row.price {
+                    cell.coverage
+                        .record_group(facts.class, Some(&tokens), row.requests);
+                    cell.classes.add(facts.class, &tokens);
+                } else {
+                    cell.coverage.missing = cell.coverage.missing.union(missing);
+                    cell.unclassified =
+                        Some(cell.unclassified.unwrap_or_default().saturating_add(tokens));
+                }
+            } else {
+                entry.unattributed_inference |= row.price.is_none_or(|p| !p.class.non_inference);
             }
         }
 
@@ -956,10 +1028,42 @@ impl UsageDb {
             let mut stmt = tx
                 .prepare_cached(INSERT_SQL)
                 .map_err(|e| UsageError::sqlite(&self.path, e))?;
+            let mut repair = tx
+                .prepare_cached(REPAIR_SQL)
+                .map_err(|e| UsageError::sqlite(&self.path, e))?;
+            let mut changed = BTreeSet::new();
             for row in rows {
-                inserted +=
-                    stmt.execute(rusqlite::params_from_iter(insert_values(row)))
-                        .map_err(|e| UsageError::sqlite(&self.path, e))? as u64;
+                let values = insert_values(row)?;
+                if stmt
+                    .execute(rusqlite::params_from_iter(&values))
+                    .map_err(|e| UsageError::sqlite(&self.path, e))?
+                    != 0
+                {
+                    inserted += 1;
+                    continue;
+                }
+                if row.price_class.unbilled || (row.missing.is_empty() && !row.has_zero_side()) {
+                    continue;
+                }
+                // Require the exact class the previous writer would have
+                // emitted. No newer markers or unknown class fields can match.
+                let prior =
+                    rusqlite::types::Value::Text(StoredPrice::legacy_text(row.price_class)?);
+                if repair
+                    .execute(rusqlite::params_from_iter(values.iter().chain([&prior])))
+                    .map_err(|e| UsageError::sqlite(&self.path, e))?
+                    != 0
+                {
+                    changed.insert(crate::proxy::raw_store::day_of(row.ts_ms));
+                }
+            }
+            for day in changed {
+                tx.execute(
+                    "INSERT INTO meta (k, v) VALUES (?1, '1') \
+                    ON CONFLICT(k) DO UPDATE SET v = v + 1",
+                    [coverage_revision(&day)],
+                )
+                .map_err(|e| UsageError::sqlite(&self.path, e))?;
             }
         }
         tx.execute(
@@ -990,27 +1094,55 @@ const INSERT_SQL: &str = "INSERT OR IGNORE INTO usage \
       cache_creation_extended, web_search_requests, price_class) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)";
 
-/// The stored form of a price class: `''` for the standard class (the
-/// column default, what every pre-v4 row holds), else its compact JSON
-/// (`{"long_context":true}`).
-fn price_class_text(class: &crate::pricing::PriceClass) -> String {
-    if class.is_standard() {
-        return String::new();
-    }
-    serde_json::to_string(class).unwrap_or_default()
+// Same bindings as INSERT_SQL, plus the exact pre-coverage class. A reused
+// event key is not proof of identity. Change metadata only, never counters.
+const REPAIR_SQL: &str = "UPDATE usage SET price_class = ?14 \
+    WHERE event_key = ?1 AND ts_ms = ?2 AND tenant = ?3 AND grp IS ?4 AND model IS ?5 \
+    AND status = ?6 AND tokens_in = ?7 AND tokens_out = ?8 AND cache_read = ?9 \
+    AND cache_creation = ?10 AND requests = ?11 AND cache_creation_extended = ?12 \
+    AND web_search_requests = ?13 AND price_class = ?15";
+
+pub(crate) fn coverage_revision(day: &str) -> String {
+    format!("usage_coverage:{day}")
 }
 
-/// Read a stored price class. `''` is standard; a class with facts this
-/// binary does not know is read without them; unreadable text is logged and
-/// priced standard rather than failing the query.
-fn parse_price_class(text: &str) -> crate::pricing::PriceClass {
-    if text.is_empty() {
-        return crate::pricing::PriceClass::STANDARD;
+/// Keep v4's flat class JSON readable by older daemons. Coverage groups
+/// reunite before pricing: gaps and confirmed zeros are not new rate tiers.
+#[derive(Default, Serialize, Deserialize)]
+struct StoredPrice {
+    #[serde(flatten)]
+    class: PriceClass,
+    #[serde(default, skip_serializing_if = "MissingCounts::is_empty")]
+    missing: MissingCounts,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    explicit_zeros: bool,
+}
+
+impl StoredPrice {
+    // Match the exact v4 encoding, including its empty standard class. A
+    // non-inference flag is recovered from the path, not part of that encoding.
+    fn legacy_text(mut class: PriceClass) -> Result<String, serde_json::Error> {
+        class.non_inference = false;
+        Self {
+            class,
+            ..Default::default()
+        }
+        .text()
     }
-    serde_json::from_str(text).unwrap_or_else(|err| {
-        tracing::warn!(error = %err, class = text, "unreadable usage price class, priced standard");
-        crate::pricing::PriceClass::STANDARD
-    })
+
+    fn text(&self) -> Result<String, serde_json::Error> {
+        if self.class.is_standard() && self.missing.is_empty() && !self.explicit_zeros {
+            return Ok(String::new());
+        }
+        serde_json::to_string(self)
+    }
+
+    fn parse(text: &str) -> Result<Self, serde_json::Error> {
+        if text.is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_str(text)
+    }
 }
 
 /// Columns added after v1, in order, with their `ADD COLUMN` definition. Each
@@ -1058,13 +1190,20 @@ fn migrate(conn: &mut Connection) -> Result<(), rusqlite::Error> {
 
 /// Owned bind values for [`INSERT_SQL`] (owned, so the array outlives the
 /// statement call without borrowing a temporary).
-fn insert_values(row: &UsageRow) -> [rusqlite::types::Value; 14] {
+fn insert_values(row: &UsageRow) -> Result<[rusqlite::types::Value; 14], UsageError> {
     use rusqlite::types::Value;
     let text = |v: &Option<String>| match v {
         Some(v) => Value::Text(v.clone()),
         None => Value::Null,
     };
-    [
+    let facts = StoredPrice {
+        class: row.price_class,
+        missing: row.missing,
+        explicit_zeros: row.has_zero_side()
+            && row.missing.is_empty()
+            && row.price_class.requires_counts(),
+    };
+    Ok([
         Value::Text(row.event_key()),
         Value::Integer(row.ts_ms as i64),
         Value::Text(row.tenant.clone()),
@@ -1078,8 +1217,8 @@ fn insert_values(row: &UsageRow) -> [rusqlite::types::Value; 14] {
         Value::Integer(row.requests() as i64),
         Value::Integer(row.cache_creation_extended as i64),
         Value::Integer(row.web_search_requests as i64),
-        Value::Text(price_class_text(&row.price_class)),
-    ]
+        Value::Text(facts.text()?),
+    ])
 }
 
 struct GroupRow {
@@ -1097,7 +1236,8 @@ struct GroupRow {
     last_ms: u64,
     cache_creation_extended: u64,
     web_search_requests: u64,
-    price_class: crate::pricing::PriceClass,
+    price: Option<StoredPrice>,
+    zero_sides: MissingCounts,
 }
 
 fn total_tokens(m: &ModelUsage) -> u64 {
@@ -1140,17 +1280,18 @@ pub(crate) fn read_chunk(
         .seek(SeekFrom::Start(offset))
         .map_err(|e| UsageError::io(path, e))?;
     let mut reader = reader.take(end - offset);
-    let mut line = String::new();
-    while chunk.rows.len() < max_rows {
+    let mut line = Vec::new();
+    while chunk.rows.len() + (chunk.skipped as usize) < max_rows {
         line.clear();
         let read = reader
-            .read_line(&mut line)
+            .read_until(b'\n', &mut line)
             .map_err(|e| UsageError::io(path, e))?;
-        if read == 0 || !line.ends_with('\n') {
+        if read == 0 || !line.ends_with(b"\n") {
             break; // end of range, or a torn trailing record
         }
         chunk.bytes += read as u64;
-        match parse_legacy_line(&line) {
+        // Bytes, not text: one damaged character costs its own line only.
+        match std::str::from_utf8(&line).ok().and_then(parse_legacy_line) {
             Some(rows) => chunk.rows.extend(rows),
             None => chunk.skipped += 1,
         }
@@ -1158,17 +1299,20 @@ pub(crate) fn read_chunk(
     Ok(chunk)
 }
 
+// The first coverage pass only recovered wholly zero rows. Recheck the
+// retained prefix once for one-sided gaps, without moving older writers' cursors.
+const COVERAGE_PREFIX: &str = "coverage_v2";
+
 fn offset_key(path: &Path) -> String {
-    format!("import_offset:{}", path.display())
+    format!("{COVERAGE_PREFIX}:offset:{}", path.display())
 }
 
 fn witness_key(path: &Path) -> String {
-    format!("import_source:{}", path.display())
+    format!("{COVERAGE_PREFIX}:source:{}", path.display())
 }
 
-/// Bytes of the source head that identify its content. Appending never
-/// touches them, so this is stable for the normal case and differs the moment
-/// the file is rewritten.
+/// A short file can change its witness until this prefix fills. Re-reading
+/// that prefix is harmless: inserts and coverage repairs are idempotent.
 const WITNESS_HEAD_BYTES: usize = 4096;
 
 /// Identity of the imported file: its file id (changes when the log is
@@ -1217,7 +1361,7 @@ fn parse_legacy_line(line: &str) -> Option<Vec<UsageRow>> {
     if trimmed.is_empty() {
         return None;
     }
-    let parsed: LegacyLine = serde_json::from_str(trimmed).ok()?;
+    let mut parsed: LegacyLine = serde_json::from_str(trimmed).ok()?;
     if parsed.v != LEGACY_PERSIST_VERSION {
         return None;
     }
@@ -1229,14 +1373,22 @@ fn parse_legacy_line(line: &str) -> Option<Vec<UsageRow>> {
         parsed.model.as_deref(),
         parsed.status,
     );
-    let row = UsageRow {
-        price_class: parsed.price_class,
-        ..row
+    let class = if parsed.account.is_null() || parsed.account.is_string() {
+        parsed.price_class.for_operation(
+            &parsed.method,
+            &parsed.path,
+            parsed.tokens.as_ref(),
+            (parsed.status, parsed.account.as_str()),
+            parsed.group.as_deref(),
+            &parsed.sub_usage,
+        )
+    } else {
+        parsed.price_class
     };
-    let row = match parsed.tokens {
-        Some(t) => row.with_counts(&t),
-        None => row,
-    };
+    if !parsed.explicit_zeros {
+        class.restore_legacy_zeros(&mut parsed.tokens, &mut parsed.sub_usage);
+    }
+    let row = row.with_usage(class, parsed.tokens.as_ref());
     Some(row.with_sub_usage(parsed.model.as_deref(), &parsed.sub_usage))
 }
 
@@ -1551,28 +1703,16 @@ pub fn usage_doc(
                 .models
                 .into_iter()
                 .map(|m| {
-                    let mut price_classes = m.classes.shares();
-                    let cost_usd = crate::pricing::price_shares(
-                        &m.group,
-                        &m.model,
-                        &m.token_counts(),
-                        &mut price_classes,
+                    let tokens = m.token_counts();
+                    TenantModelDoc::from_usage(
+                        (m.group, m.model),
+                        m.requests,
+                        tokens,
+                        m.unclassified,
+                        m.coverage,
+                        &m.classes,
                         overrides,
                     )
-                    .unwrap_or(0.0);
-                    TenantModelDoc {
-                        cost_usd,
-                        group: m.group,
-                        model: m.model,
-                        requests: m.requests,
-                        tokens_in: m.tokens_in,
-                        tokens_out: m.tokens_out,
-                        cache_read: m.cache_read,
-                        cache_creation: m.cache_creation,
-                        cache_creation_extended: m.cache_creation_extended,
-                        web_search_requests: m.web_search_requests,
-                        price_classes,
-                    }
                 })
                 .collect();
             TenantUsageDoc {
@@ -1585,6 +1725,9 @@ pub fn usage_doc(
                 tokens_in: t.tokens_in,
                 tokens_out: t.tokens_out,
                 cost_usd: models.iter().map(|m| m.cost_usd).sum(),
+                missing: t.missing,
+                priced: !t.unattributed_inference && models.iter().all(|m| m.priced),
+                group_rate: models.iter().any(|m| m.group_rate),
                 first_ms: t.first_ms,
                 last_ms: t.last_ms,
                 models,
@@ -1717,6 +1860,7 @@ mod tests {
             status: 200,
             duration: std::time::Duration::from_millis(5),
             tokens: Some(TokenCounts {
+                missing: Default::default(),
                 input: 100,
                 output: 50,
                 cache_read: Some(10),
@@ -1726,6 +1870,9 @@ mod tests {
             }),
             group: Some("claude".into()),
             model: Some("claude-opus-5-5".into()),
+            context_model: None,
+            codex_context_window: None,
+            codex_session_id: None,
             effort: None,
             fast: Some(false),
             ttfb_ms: None,
@@ -1740,6 +1887,7 @@ mod tests {
                 crate::tui::SubUsage {
                     model: Some("claude-fable-5-1".into()),
                     tokens: TokenCounts {
+                        missing: Default::default(),
                         input: 823,
                         output: 1612,
                         cache_read: Some(0),
@@ -1752,6 +1900,7 @@ mod tests {
                 crate::tui::SubUsage {
                     model: None,
                     tokens: TokenCounts {
+                        missing: Default::default(),
                         input: 1000,
                         output: 100,
                         cache_read: None,
@@ -2015,6 +2164,7 @@ mod tests {
         } = &mut event
         {
             *tokens = Some(TokenCounts {
+                missing: Default::default(),
                 input: 100,
                 output: 50,
                 cache_read: Some(10),
@@ -2240,6 +2390,601 @@ mod tests {
         );
     }
 
+    #[test]
+    fn v4_upgrade_rechecks_consumed_history_once_and_only_repairs_matching_facts() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("usage.sqlite3");
+        let log = tmp.path().join("activity.jsonl");
+        let route = "/v1/messages/count_tokens?beta=1";
+        let tier = serde_json::json!({"fast":true,"rates_from":"2026-12-01"});
+        let gaps = serde_json::json!({"input":true,"output":true});
+        let mut rows = Vec::new();
+        for id in 1..=10 {
+            let mut row: serde_json::Value = serde_json::from_str(&line(1000, id, "k")).unwrap();
+            row["tokens"] = serde_json::Value::Null;
+            row["path"] = route.into();
+            match id {
+                1 => {
+                    row["status"] = 502.into();
+                    row["path"] = "/v1/messages".into();
+                    row["price_class"] = tier.clone();
+                }
+                3 => {
+                    row["status"] = 400.into();
+                    row["path"] = "/v1/messages".into();
+                    for k in ["group", "model", "account"] {
+                        row[k] = serde_json::Value::Null;
+                    }
+                }
+                4 => row["tenant"] = "other".into(),
+                5 => row["model"] = "other".into(),
+                6 => row["group"] = "codex".into(),
+                7 => row["status"] = 401.into(),
+                8 => row["price_class"] = tier.clone(),
+                2 | 9 | 10 => {}
+                _ => unreachable!(),
+            }
+            rows.push(row.to_string());
+        }
+        append(&log, &(rows.join("\n") + "\nbad line\n"));
+        // A line that is not even UTF-8 is one more skipped line.
+        let mut bytes = std::fs::read(&log).unwrap();
+        bytes.extend_from_slice(b"{\"v\":1,\"model\":\"\xff\"}\n");
+        std::fs::write(&log, bytes).unwrap();
+        let cut = len(&log);
+        append(&log, "{\"v\":1");
+        {
+            let db = UsageDb::open(&path).unwrap();
+            // Seed the old columns and the exact pre-upgrade EOF cursor, bypassing today's writer.
+            db.conn.execute_batch(
+                r#"INSERT INTO usage(event_key,ts_ms,tenant,grp,model,status,price_class)
+                   VALUES('1000:1',1000,'k','claude','m1',502,'{"fast":true,"rates_from":"2026-12-01"}'),
+                         ('1000:3',1000,'k',NULL,NULL,400,'');"#,
+            ).unwrap();
+            for id in [2, 4, 5, 6, 7, 8, 9] {
+                db.conn
+                    .execute(
+                        "INSERT INTO usage(event_key,ts_ms,tenant,grp,model,status,tokens_in)
+                     VALUES(?1,1000,'k','claude','m1',200,?2)",
+                        rusqlite::params![format!("1000:{id}"), u32::from(id == 9)],
+                    )
+                    .unwrap();
+            }
+            let measured = UsageRow::new(1000, 10, Some("k"), Some("claude"), Some("m1"), 200)
+                .with_tokens(0, 0, 0, 0);
+            assert!(db.insert(&measured).unwrap());
+            let witness = source_witness(&log, &std::fs::metadata(&log).unwrap()).unwrap();
+            for (key, value) in [
+                ("import_source", witness),
+                ("import_offset", cut.to_string()),
+            ] {
+                db.conn
+                    .execute(
+                        "INSERT INTO meta VALUES (?1, ?2)",
+                        rusqlite::params![format!("{key}:{}", log.display()), value],
+                    )
+                    .unwrap();
+            }
+        }
+        let mut db = UsageDb::open(&path).unwrap();
+        let outcome = db.import_activity_jsonl(&log, len(&log)).unwrap();
+        assert_eq!(
+            (
+                outcome.imported,
+                outcome.duplicates,
+                outcome.skipped,
+                outcome.bytes
+            ),
+            (0, 10, 2, cut)
+        );
+        let facts = |id| {
+            let text: String = db
+                .conn
+                .query_row(
+                    "SELECT price_class FROM usage WHERE event_key=?1",
+                    [format!("1000:{id}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if text.is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str(&text).unwrap()
+            }
+        };
+        assert_eq!(facts(1)["missing"], gaps);
+        assert_eq!(facts(1)["fast"], true);
+        assert_eq!(facts(1)["rates_from"], "2026-12-01");
+        for id in [2, 3] {
+            assert_eq!(facts(id)["non_inference"], true, "{id}");
+        }
+        for id in 4..=9 {
+            assert_eq!(facts(id), serde_json::json!({}), "unrelated row {id}");
+        }
+        assert_eq!(facts(10), serde_json::json!({"explicit_zeros":true}));
+        drop(db);
+        let mut db = UsageDb::open(&path).unwrap();
+        assert_eq!(db.import_offset(&log).unwrap(), cut);
+        assert_eq!(
+            db.import_activity_jsonl(&log, len(&log)).unwrap(),
+            ImportOutcome::default()
+        );
+        assert_eq!(db.row_count().unwrap(), 10);
+        let report = db.query(&UsageQuery::new(UsageWindow::All, 1001)).unwrap();
+        let tenant = &report.tenants[0];
+        assert_eq!(
+            (
+                report.rows,
+                tenant.requests,
+                tenant.errors,
+                tenant.tokens_in
+            ),
+            (10, 10, 2, 1)
+        );
+        assert!(!tenant.unattributed_inference);
+        assert_eq!(tenant.models[0].coverage.non_inference_requests, 1);
+    }
+
+    #[test]
+    fn v4_upgrade_replays_old_zero_defaults_without_inventing_a_measurement() {
+        let mut old: serde_json::Value = serde_json::from_str(&line(1000, 1, "k")).unwrap();
+        old["tokens"] = serde_json::json!({"input":0,"output":0});
+        old["sub_usage"] = serde_json::json!([{"tokens":old["tokens"],"model":"advisor"}]);
+        let tmp = TempDir::new();
+        let log = tmp.path().join("activity.jsonl");
+        append(&log, &format!("{old}\n"));
+        let mut db = UsageDb::open_in_memory().unwrap();
+        assert_eq!(
+            db.import_activity_jsonl(&log, len(&log)).unwrap().imported,
+            2
+        );
+        let report = db.query(&UsageQuery::new(UsageWindow::All, 1001)).unwrap();
+        assert_eq!(report.rows, 1);
+        let gaps = MissingCounts::BOTH;
+        assert_eq!(report.tenants[0].models.len(), 2);
+        for model in &report.tenants[0].models {
+            assert_eq!(model.coverage.missing, gaps, "{model:?}");
+        }
+        let mut activity = crate::tui::activity::ActivityLog::new(10);
+        activity
+            .load_persisted_prefix(&log, len(&log), &HashMap::new())
+            .unwrap();
+        assert_eq!(activity.tenant_stats()["k"].missing, gaps);
+        old["tokens"]["missing"] = serde_json::json!({"output":true});
+        // Writers with per-side markers recorded missing counters on every
+        // component, even before they marked measured zeros explicitly.
+        old["sub_usage"][0]["tokens"] = serde_json::json!({"input":535,"output":0});
+        let parsed = parse_legacy_line(&old.to_string()).unwrap();
+        assert!(parsed[1].missing.is_empty());
+        assert_eq!(
+            parsed[0].missing,
+            MissingCounts {
+                input: false,
+                output: true
+            }
+        );
+    }
+
+    #[test]
+    fn legacy_one_sided_usage_survives_grouping_repair_and_restart() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("usage.sqlite3");
+        let log = tmp.path().join("activity.jsonl");
+        let mut db = UsageDb::open(&path).unwrap();
+        // Bypass today's writer: all three rows have the same empty v4 class.
+        db.conn.execute_batch(
+            "INSERT INTO usage(event_key,ts_ms,tenant,grp,model,status,tokens_in,tokens_out) VALUES
+            ('1000:1',1000,'k','claude','claude-opus-5-5',200,1000000,0),
+            ('2000:2',2000,'k','claude','claude-opus-5-5',200,0,50000),
+            ('4000000:3',4000000,'k','claude','claude-opus-5-5',200,250000,50000);",
+        ).unwrap();
+        let check = |db: &UsageDb| {
+            for (window, now, usd, input, output) in [
+                (UsageWindow::All, 1000, 4.0, false, true),
+                (UsageWindow::All, 2000, 5.0, true, true),
+                (UsageWindow::All, 4_000_000, 7.0, true, true),
+                (UsageWindow::H1, 4_000_000, 2.0, false, false),
+            ] {
+                let report = db.query(&UsageQuery::new(window, now)).unwrap();
+                let doc = usage_doc(report, &[], &HashMap::new(), UsageHealth::default(), now);
+                let key = &doc.tenants[0];
+                let gaps = MissingCounts { input, output };
+                assert_eq!(
+                    (key.cost_usd, key.priced, key.missing),
+                    (usd, gaps.is_empty(), gaps)
+                );
+                assert_eq!(key.models[0].missing, gaps);
+            }
+        };
+        check(&db);
+        let mut old: serde_json::Value = serde_json::from_str(&line(1000, 1, "k")).unwrap();
+        old["model"] = "claude-opus-5-5".into();
+        old["tokens"] = serde_json::json!({"input":1000000,"output":0});
+        append(&log, &format!("{old}\n"));
+        let witness = source_witness(&log, &std::fs::metadata(&log).unwrap()).unwrap();
+        for (key, value) in [("source", witness), ("offset", len(&log).to_string())] {
+            db.conn
+                .execute(
+                    "INSERT INTO meta VALUES (?1, ?2)",
+                    rusqlite::params![format!("coverage_v1:{key}:{}", log.display()), value],
+                )
+                .unwrap();
+        }
+        let outcome = db.import_activity_jsonl(&log, len(&log)).unwrap();
+        assert_eq!((outcome.imported, outcome.duplicates), (0, 1));
+        let facts: String = db
+            .conn
+            .query_row(
+                "SELECT price_class FROM usage WHERE event_key='1000:1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(facts, r#"{"missing":{"output":true}}"#);
+        drop(db);
+        let mut db = UsageDb::open(&path).unwrap();
+        assert_eq!(db.import_activity_jsonl(&log, len(&log)).unwrap().bytes, 0);
+        check(&db);
+    }
+
+    #[test]
+    fn metering_bad_metadata_preserves_healthy_charges_and_all_counters() {
+        let tmp = TempDir::new();
+        let file = tmp.path().join("usage.sqlite3");
+        let db = UsageDb::open(&file).unwrap();
+        let opus = "claude-opus-5-5";
+        for (id, tenant, model, n) in [
+            (1, "a", opus, 1_000_000),
+            (2, "a", opus, 2_000_000),
+            (3, "a", "claude-future-9", 1_000_000),
+            (4, "b", opus, 1_000_000),
+            (5, "b", "bad", 300),
+        ] {
+            let r = UsageRow::new(id, id, Some(tenant), Some("claude"), Some(model), 200)
+                .with_tokens(n, 0, 0, 0);
+            assert!(db.insert(&r).unwrap());
+        }
+        db.conn
+            .execute_batch(
+                r#"UPDATE usage SET price_class='{"fast":42}' WHERE ts_ms=2;
+                                  UPDATE usage SET price_class=X'FF' WHERE ts_ms=5;"#,
+            )
+            .unwrap();
+        drop(db);
+        let db = UsageDb::open(&file).unwrap();
+        let report = |filter: &[&str], through| {
+            let q = UsageQuery::new(UsageWindow::All, through).with_models(filter);
+            let doc = usage_doc(
+                db.query(&q).unwrap(),
+                &[],
+                &HashMap::new(),
+                Default::default(),
+                through,
+            );
+            serde_json::to_value(doc).unwrap()
+        };
+        let good = report(&[], 1);
+        assert_eq!(good["tenants"][0]["priced"], true);
+        let rows = report(&[], 5);
+        assert_eq!(rows["rows"], 5);
+        let tenant = |id: &str| {
+            rows["tenants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["tenant"] == id)
+                .unwrap()
+        };
+        assert_eq!(tenant("a")["tokens_in"], 4_000_000);
+        assert_eq!(tenant("a")["cost_usd"], 9.0);
+        assert_eq!(tenant("a")["group_rate"], true);
+        assert_eq!(tenant("a")["priced"], false);
+        assert_eq!(tenant("b")["cost_usd"], 4.0);
+        assert_eq!(tenant("b")["priced"], false);
+        let filtered = report(&[opus], 4);
+        for item in filtered["tenants"].as_array().unwrap() {
+            let damaged = item["tenant"] == "a";
+            for cell in [item, &item["models"][0]] {
+                assert_eq!(cell["cost_usd"], 4.0);
+                assert_eq!(
+                    cell["tokens_in"],
+                    if damaged { 3_000_000 } else { 1_000_000 }
+                );
+                assert_eq!(cell["priced"], !damaged);
+                assert_ne!(cell["group_rate"], true);
+                assert_eq!(cell["missing"]["output"] == true, damaged);
+            }
+        }
+        let clean = report(&["claude-future-9"], 5);
+        for cell in [&clean["tenants"][0], &clean["tenants"][0]["models"][0]] {
+            assert_eq!(cell["priced"], true);
+            assert_eq!(cell["group_rate"], true);
+            assert_eq!(cell["cost_usd"], 5.0);
+        }
+        let bad = report(&["bad"], 5);
+        assert_eq!(bad["tenants"][0]["tokens_in"], 300);
+        assert_eq!(bad["tenants"][0]["cost_usd"], 0.0);
+        assert_eq!(bad["tenants"][0]["priced"], false);
+        assert_eq!(db.row_count().unwrap(), 5);
+    }
+
+    #[test]
+    fn metering_damaged_operation_hints_never_erase_healthy_usage() {
+        let mut old: serde_json::Value = serde_json::from_str(&line(1000, 1, "k")).unwrap();
+        old["sub_usage"] =
+            serde_json::json!([{"tokens":{"input":50,"output":2},"model":"advisor"}]);
+        for (field, bad) in [
+            ("method", serde_json::json!([])),
+            ("path", serde_json::Value::Null),
+            ("account", serde_json::json!(42)),
+        ] {
+            let mut record = old.clone();
+            record[field] = bad;
+            let rows = parse_legacy_line(&record.to_string()).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!((rows[0].tokens_in, rows[1].tokens_in), (1, 50));
+            assert_eq!(rows[0].price_class, PriceClass::STANDARD);
+            assert_eq!(rows[1].requests(), 0);
+        }
+        let damaged = serde_json::json!({"v":1,"ts_ms":1000,"id":9,"account":42,"status":502,"path":"/v1/messages","method":"POST"});
+        let rows = parse_legacy_line(&damaged.to_string()).unwrap();
+        assert_eq!(rows[0].missing, MissingCounts::BOTH);
+        assert!(!rows[0].price_class.non_inference);
+    }
+
+    #[test]
+    fn metering_gemini_history_matches_only_the_actual_count_route() {
+        for (method, path, free) in [
+            ("POST", "/v1beta/models/argon:countTokens?alt=json", true),
+            (
+                "POST",
+                "/v1beta/v1beta/models/models%2Fneon%3AcountTokens",
+                true,
+            ),
+            ("GET", "/v1beta/models/argon:countTokens", false),
+            (
+                "POST",
+                "/v1beta/models/argon:generateContent?q=:countTokens",
+                false,
+            ),
+            ("POST", "/models/argon:countTokens", false),
+            ("POST", "/v1beta/models/%FF:countTokens", false),
+            ("POST", "/v1beta/models/:countTokens", false),
+        ] {
+            let mut record: serde_json::Value = serde_json::from_str(&line(1000, 1, "k")).unwrap();
+            record["method"] = method.into();
+            record["path"] = path.into();
+            record["group"] = "gemini".into();
+            record["tokens"] = serde_json::Value::Null;
+            let rows = parse_legacy_line(&record.to_string()).unwrap();
+            assert_eq!(rows[0].price_class.non_inference, free, "{path}");
+            assert_eq!(rows[0].missing.is_empty(), free, "{path}");
+            record["tokens"] = serde_json::json!({"input":7,"output":1});
+            assert!(
+                !parse_legacy_line(&record.to_string()).unwrap()[0]
+                    .price_class
+                    .non_inference
+            );
+        }
+    }
+
+    #[test]
+    fn metering_matching_history_can_confirm_an_existing_zero_without_rebooking() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("usage.sqlite3");
+        let file = tmp.path().join("activity.jsonl");
+        let mut db = UsageDb::open(&path).unwrap();
+        db.conn.execute_batch("INSERT INTO usage(event_key,ts_ms,tenant,grp,model,status,tokens_in) VALUES ('1000:1',1000,'k','claude','claude-opus-5-5',200,1000000)").unwrap();
+        let check = |db: &UsageDb, known: bool| {
+            let report = db.query(&UsageQuery::new(UsageWindow::All, 1001)).unwrap();
+            let doc = usage_doc(report, &[], &HashMap::new(), Default::default(), 1001);
+            assert_eq!(doc.rows, 1);
+            let t = &doc.tenants[0];
+            assert_eq!(
+                (t.requests, t.cost_usd, t.priced, t.missing.output),
+                (1, 4.0, known, !known)
+            );
+        };
+        check(&db, false);
+        let mut row: serde_json::Value = serde_json::from_str(&line(1000, 1, "k")).unwrap();
+        row["model"] = "claude-opus-5-5".into();
+        row["explicit_zeros"] = true.into();
+        row["tokens"] = serde_json::json!({"input":1_000_000,"output":0});
+        append(&file, &format!("{row}\n"));
+        let first = db.import_activity_jsonl(&file, len(&file)).unwrap();
+        assert_eq!((first.imported, first.duplicates), (0, 1));
+        drop(db);
+        let mut db = UsageDb::open(&path).unwrap();
+        assert_eq!(
+            db.import_activity_jsonl(&file, len(&file)).unwrap().bytes,
+            0
+        );
+        check(&db, true);
+    }
+
+    #[test]
+    fn metering_out_of_range_rate_day_never_prices_or_panics() {
+        for year in ["99999999999999999", "9223372036854775807"] {
+            let invalid = format!(r#"{{"rates_from":"{year}-12-01"}}"#);
+            assert!(StoredPrice::parse(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn stored_coverage_is_optional_for_old_readers_but_invalid_facts_are_not_free() {
+        let class = PriceClass {
+            fast: true,
+            ..Default::default()
+        };
+        let missing = MissingCounts {
+            input: true,
+            output: false,
+        };
+        for (missing, explicit_zeros) in [(missing, false), (MissingCounts::default(), true)] {
+            let text = StoredPrice {
+                class,
+                missing,
+                explicit_zeros,
+            }
+            .text()
+            .unwrap();
+            assert_eq!(serde_json::from_str::<PriceClass>(&text).unwrap(), class);
+            let parsed = StoredPrice::parse(&text).unwrap();
+            assert_eq!(
+                (parsed.missing, parsed.explicit_zeros),
+                (missing, explicit_zeros)
+            );
+        }
+        assert_eq!(StoredPrice::default().text().unwrap(), "");
+        assert!(StoredPrice::parse("").unwrap().missing.is_empty());
+        for bad in [
+            r#"{"fast":42}"#,
+            r#"{"explicit_zeros":"true"}"#,
+            r#"{"missing":{"input":"false"}}"#,
+            r#"{"missing":{},"missing":{}}"#,
+        ] {
+            assert!(StoredPrice::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rolling_cost_distinguishes_partial_usage_from_a_free_count_after_restart() {
+        for (id, tokens, class, model, priced, usd) in [
+            (1, None, PriceClass::STANDARD, "claude-opus-5-5", false, 0.0),
+            (
+                6,
+                Some(TokenCounts::measured(Some(1_000_000), Some(0))),
+                PriceClass::STANDARD,
+                "claude-opus-5-5",
+                true,
+                4.0,
+            ),
+            (
+                7,
+                Some(TokenCounts::measured(Some(0), Some(50_000))),
+                PriceClass::STANDARD,
+                "claude-opus-5-5",
+                true,
+                1.0,
+            ),
+            (
+                2,
+                Some(TokenCounts::default()),
+                PriceClass::STANDARD,
+                "claude-opus-5-5",
+                true,
+                0.0,
+            ),
+            (
+                3,
+                Some(TokenCounts::measured(Some(1_000_000), None)),
+                PriceClass::STANDARD,
+                "claude-opus-5-5",
+                false,
+                4.0,
+            ),
+            (
+                4,
+                None,
+                PriceClass::NON_INFERENCE,
+                "vendor/unpriced",
+                true,
+                0.0,
+            ),
+            (
+                5,
+                Some(TokenCounts::default()),
+                PriceClass::STANDARD,
+                "vendor/unpriced",
+                false,
+                0.0,
+            ),
+        ] {
+            let tmp = TempDir::new();
+            let path = tmp.path().join("usage.sqlite3");
+            let at = UNIX_EPOCH + std::time::Duration::from_millis(1000);
+            let mut event = event_with_sub_usage(id);
+            if let ActivityEvent::RequestFinished {
+                group,
+                model: m,
+                tokens: t,
+                price_class,
+                sub_usage,
+                ..
+            } = &mut event
+            {
+                if model == "vendor/unpriced" {
+                    *group = Some("openrouter".into());
+                }
+                *m = Some(model.into());
+                *t = tokens;
+                *price_class = class;
+                sub_usage.clear();
+            }
+            let live = UsageRow::rows_from_event(&event, at);
+            let record = crate::tui::activity::PersistedRequest::from_event(&event, at).unwrap();
+            let replay = parse_legacy_line(&serde_json::to_string(&record).unwrap()).unwrap();
+            assert_eq!(live, replay);
+            let mut db = UsageDb::open(&path).unwrap();
+            assert_eq!(db.insert_many(&live).unwrap(), 1);
+            drop(db);
+            let mut db = UsageDb::open(&path).unwrap();
+            assert_eq!(db.insert_many(&replay).unwrap(), 0);
+            let report = db.query(&UsageQuery::new(UsageWindow::All, 2000)).unwrap();
+            let doc = usage_doc(report, &[], &HashMap::new(), UsageHealth::default(), 2000);
+            let row = serde_json::to_value(&doc.tenants[0]).unwrap();
+            for item in [&row, &row["models"][0]] {
+                assert_eq!(item["cost_usd"], usd, "{id}");
+                assert_eq!(item["priced"], priced, "{id} {item}");
+                match id {
+                    1 => assert_eq!(
+                        item["missing"],
+                        serde_json::json!({"input":true,"output":true})
+                    ),
+                    3 => assert_eq!(item["missing"], serde_json::json!({"output":true})),
+                    _ => assert!(item.get("missing").is_none()),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn key_price_keeps_the_subtotal_of_incomplete_sub_inferences() {
+        let at = UNIX_EPOCH + std::time::Duration::from_millis(1000);
+        let mut event = event_with_sub_usage(1);
+        if let ActivityEvent::RequestFinished {
+            tokens, sub_usage, ..
+        } = &mut event
+        {
+            *tokens = Some(TokenCounts::default());
+            sub_usage.truncate(1);
+            let sub = &mut sub_usage[0];
+            sub.model = Some("claude-opus-5-5".into());
+            sub.tokens = TokenCounts::measured(Some(1_000_000), None);
+            sub.price_class.us_inference = true;
+        }
+        let mut db = UsageDb::open_in_memory().unwrap();
+        let rows = UsageRow::rows_from_event(&event, at);
+        assert_eq!(db.insert_many(&rows).unwrap(), 2);
+        let report = db.query(&UsageQuery::new(UsageWindow::All, 2000)).unwrap();
+        assert_eq!(report.rows, 1);
+        let model = &report.tenants[0].models[0];
+        assert!(model.token_counts().missing.output);
+        assert_eq!(model.classes.iter().count(), 1);
+        let doc = usage_doc(report, &[], &HashMap::new(), UsageHealth::default(), 2000);
+        let tenant = serde_json::to_value(&doc.tenants[0]).unwrap();
+        assert_eq!(tenant["cost_usd"], 4.4);
+        for row in [&tenant, &tenant["models"][0]] {
+            assert_eq!(row["missing"], serde_json::json!({"output": true}));
+        }
+        assert_eq!(tenant["priced"], false);
+        assert_eq!(tenant["models"][0]["priced"], false);
+        assert_eq!(
+            tenant["models"][0]["price_classes"][0]["class"],
+            serde_json::json!({"us_inference":true})
+        );
+    }
+
     /// #278 PR 3: a long-context Haiku 5.5 request with a short compaction
     /// sub-usage and a Fast codex request, classified as the hub records
     /// them (2026-11-11 12:00 UTC).
@@ -2398,6 +3143,7 @@ mod tests {
             "codex",
             "gpt-6.1-terra",
             &TokenCounts {
+                missing: Default::default(),
                 input: 300_000,
                 output: 1_000,
                 cache_read: Some(0),
@@ -2536,15 +3282,22 @@ mod tests {
             ..crate::pricing::PriceClass::STANDARD
         };
         assert_eq!(
-            price_class_text(&class),
+            StoredPrice {
+                class,
+                ..Default::default()
+            }
+            .text()
+            .unwrap(),
             r#"{"fast":true,"us_inference":true}"#
         );
         assert_eq!(
-            parse_price_class(r#"{"fast":true,"us_inference":true}"#),
+            StoredPrice::parse(r#"{"fast":true,"us_inference":true}"#)
+                .unwrap()
+                .class,
             class
         );
         assert_eq!(
-            parse_price_class(r#"{"fast":true}"#),
+            StoredPrice::parse(r#"{"fast":true}"#).unwrap().class,
             crate::pricing::PriceClass {
                 fast: true,
                 ..crate::pricing::PriceClass::STANDARD

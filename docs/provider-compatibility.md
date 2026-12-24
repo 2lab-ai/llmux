@@ -48,9 +48,10 @@ behavior with simulated grants, not provider redirect support or real enrollment
 | OpenRouter | Native Messages with model/thinking normalization | Responses → Messages → OpenRouter Messages → Responses | genai → Messages at `/v1/messages` → genai frames; sampling knobs carried |
 | Gemini | Messages → Cloud Code `streamGenerateContent` → Messages; Claude Code requests get a local 400 ([below](#gemini-no-cap-sent-thought-signatures-replayed)) | Responses → Messages → existing Gemini adapter → Responses; a Claude Code client gets the same local 400 in the OpenAI error shape | **Native**: the body in the Cloud Code envelope (signatures, call ids, schemas untouched; declarations merged into one `tools` entry; level from `thinkingLevel` into the model id via the family table; labels dropped; `maxOutputTokens` forwarded), frames unwrapped |
 
-Transport source checked 2026-10-07: [`src/proxy/forward.rs`](../src/proxy/forward.rs)
-(`run_taxonomy_loop`) and [`src/proxy/responses.rs`](../src/proxy/responses.rs)
-(`messages_request`); the Gemini row (2026-10-15) is [`gemini/spec.md`](gemini/spec.md)
+Transport source checked 2026-12-15: [`run_taxonomy_loop`](../src/proxy/forward.rs)
+chooses the serving backend. [`messages_request`](../src/proxy/ingress.rs) prepares
+translated requests using [`translate`](../src/proxy/responses.rs) for Responses.
+The Gemini row (2026-10-15) is [`gemini/spec.md`](gemini/spec.md)
 §R5 and `src/provider/gemini.rs`. This table describes implementation paths, not live parity
 proof for every backend; installed release smokes cover native Codex and Claude SDK.
 
@@ -64,6 +65,116 @@ structured output, tool replay and refusal/omission rules. In particular, Claude
 SDK requests preserve `[1m]`, execute caller tools in the Codex client and reject
 unsupported sampling/forced-tool controls. Native Codex Responses retains reasoning
 continuity; the Messages translation losses below do not apply universally.
+On the Responses ingress, a translated request needs conversation content, not
+only operator instructions. For OpenRouter, `tool_choice: none` needs no parallel
+flag. Ordinary function arguments from OpenRouter and the Claude SDK stream before
+block stop. Only a validated stop can complete a tool. The interrupted slot of an
+already announced function stays incomplete, never done. The client tests use
+`translated_controls` with a paused upstream (2026-12-16).
+
+For Responses on Grok, operator items stay in place. A missing phase can delay
+ordered item completions, not later text deltas or validated tool arguments.
+A phase supplied later appears on its own completed item. Known assistant phases,
+named JSON schemas and function strictness survive, and disabling parallel calls
+works without naming a tool choice. Other translated routes report a lost
+`input.phase` or a moved instruction (`operator_position`). The Claude SDK and
+Gemini also report an unenforceable `tools.strict:true`. Strict compatibility
+mode rejects reported losses before refresh. Native Codex passes `json_object`
+through; all four translated routes report it as omitted (`text.format`). Plain
+`text` needs no warning. Evidence: the mock HTTP tests
+[`translated_controls`](../tests/e2e/translated_controls.rs), including the
+pre-terminal Grok stream and JSON-object checks (2026-12-16), and the cumulative
+usage test `sparse_usage_updates_keep_cache_buckets_and_explicit_zeroes`
+(2026-12-15). These are local fixtures, not live gateway probes.
+
+**Responses return contract (local review candidate, 2026-12-18).** Generated
+Responses include the request's top-level tool declarations, tool choice and
+parallel setting. The adapter supplies the schema-required empty log-probability
+list on text events. For a complete input/output pair, detail counters missing
+from the source have numeric placeholders; `llmux_unreported_details` lists
+their names. These placeholders never enter metering. An incomplete pair keeps
+`usage: null`; the optional `llmux_partial_usage` extension carries only the
+observed counters. No usage block means no extension. A reported total does not
+establish a missing side.
+
+For native Codex streams the adapter waits for a complete SSE record, not
+for a whole answer. Valid, framed response events keep their original bytes
+and line endings. Empty data and named non-JSON heartbeats become SSE comments
+so that SDKs do not try to parse them as JSON. At clean EOF the adapter only
+supplies a missing blank line for a matching ID, consistent status, advancing
+sequence and an absent, empty or text/reasoning-only output array. It does not
+turn unfinished or unconfirmed tool records into calls. Bare terminal-only
+recordings retain their original framing; clients that require an opening
+lifecycle event cannot consume those recordings directly.
+
+If an upstream stream cuts off mid-record, the client receives a failure
+rather than an invalid JSON fragment. The adapter reuses the announced ID
+and advances the sequence. An empty stream or an error before the start
+gets one `response.created` before `response.failed`, on both native and
+translated paths. A client must not execute incomplete tool calls or treat a
+failed response as completed.
+
+### How an answer can end
+
+Besides a normal completion:
+
+- **A completion that is not one.** After `response.created`, a
+  `response.completed` whose status is still `queued` or `in_progress`, or
+  whose ID or output is malformed, becomes `response.failed`. Its tool calls
+  never reach the client. A completion with status `incomplete` stays a
+  partial answer.
+- **A prompt that is too long.** Messages clients receive
+  `invalid_request_error` with the provider's words, and Claude Code compacts
+  the conversation and carries on. Responses clients receive
+  `context_length_exceeded`. Long conversations depend on this: Claude Code
+  assumes 1,000,000 tokens for these models, so it can meet the provider's limit
+  before its own. Until 2026-12-23 llmux called it a server error on Codex.
+  Claude Code 2.1.357 then sent the same prompt 11 times in 140 seconds and
+  gave up, on every later turn too. Now it compacts and answers in the same
+  turn (both measured through llmux against a local mock provider).
+- **Another refusal by Codex.** `invalid_prompt`, the policy codes and the
+  audio codes are `invalid_request_error` too. Claude Code shows the reason at
+  once instead of resending the request.
+- **An `error` event from Codex.** Responses clients receive it as sent, and
+  the provider's own ending decides the outcome. If the stream stops without
+  one, or sends a bare `[DONE]`, llmux adds `response.failed` with the code and
+  message of that event.
+  Messages has no such event, so there it ends the turn.
+- **A refusal.** Codex and Grok send refusal text in its own field. Messages
+  clients receive it as assistant text with `stop_reason: refusal`. When a
+  Claude refusal follows a tool call, JSON replies leave the call out. A
+  stream cannot take back a call it has sent, but drops any still waiting.
+- **A call without arguments.** Claude opens every call with an empty input,
+  so this looks the same as a call cut short. Responses and Gemini clients
+  receive it as `{}` only when the turn ends with `tool_use`.
+- **A full context window.** The Responses reply is `incomplete` with its
+  partial text and counts. The public schema has no reason for this case, so
+  `incomplete_details` stays null and `llmux_stop_reason` is
+  `model_context_window_exceeded`.
+- **Late Gemini counts.** Final `usageMetadata` can follow the finished
+  answer. llmux uses the counts and ignores anything else sent after it.
+
+These are local contract tests, not gateway availability or latency
+guarantees. See
+`framed_nonterminal_status_cannot_complete_an_announced_stream`,
+`native_partial_output_survives_a_completion_envelope`,
+`an_oversized_prompt_tells_each_client_to_compact`,
+`a_refused_request_is_not_reported_as_a_server_error`,
+`a_refused_request_keeps_its_code`,
+`a_native_error_counts_as_a_failure_when_the_client_hangs_up`,
+`native_error_events_leave_the_outcome_to_the_provider`,
+`refusal_content_is_not_dropped_as_an_empty_message`,
+`a_refusal_ends_the_turn_without_its_calls`,
+`blank_arguments_run_only_when_the_turn_ends_for_a_tool`,
+`a_failed_blank_call_ends_the_turn_once`,
+`blank_and_refused_calls_follow_the_stop_reason`,
+`messages_context_exhaustion_keeps_partial_output_and_counts`,
+`native_gemini_late_usage_survives_without_reopening_content`,
+`translated_envelopes_keep_tool_controls_and_distinguish_partial_counts`,
+`early_stream_failure_has_one_lifecycle_on_both_routes`,
+`native_truncated_record_cannot_swallow_a_failure`,
+`native_completed_frames_keep_bytes_and_only_repair_an_announced_eof` and
+`native_interruption_keeps_the_announced_response_identity_and_sequence`.
 
 ## Collaboration is not wire parity
 
@@ -72,8 +183,9 @@ When Claude Code delegates to an agent whose `model:` is `gpt-6-astra[1m]` or
 take the **incoming Anthropic Messages → Codex/Grok** rows of the matrices below,
 with the same drops and refusals: `max_tokens` is not sent to Codex at all;
 non-null `temperature`/`top_p`/`top_k` and non-empty `stop_sequences` are refused
-with a local 400; prior `thinking` blocks are dropped and there is no reasoning
-continuity across turns. The parent (Claude) keeps the native Messages path.
+with a local 400. Only the originating provider can replay its own encrypted
+reasoning ([details](#reasoning-continuity-on-codexgrok)). The parent (Claude)
+keeps the native Messages path.
 An agent on `gemini` / a Gemini 4 alias (`argon`, `neon`, `carbon`, `hydrogen`, `helium`) gets a local 400 instead: since 2026-10-15 llmux does not
 forward Claude Code traffic, subagents included, to the gemini group
 ([Gemini](#gemini-no-cap-sent-thought-signatures-replayed)).
@@ -215,6 +327,7 @@ Gemini API, not the Antigravity backend llmux talks to.
 | tools / `tool_choice` / `disable_parallel_tool_use` | forwarded | forwarded | converted; unnamed or undeclared tool → **400** | same | converted to `functionDeclarations`, `tool_choice` → `AUTO` / `ANY` / `NONE`; a tool without `input_schema` is **dropped** (`server_tools`); `disable_parallel_tool_use: true` is **dropped** when tools are sent (Gemini cannot forbid parallel calls) |
 | `/v1/messages/count_tokens` | upstream count | **local chars/4 estimate** (upstream 404s) | local estimate; images → **400** | local estimate; images → **400** | local chars/4 estimate (no upstream count); Claude Code → the local **400** ([below](#gemini-no-cap-sent-thought-signatures-replayed)) |
 | usage booked for activity and cost | the upstream `usage` counters (fresh input, output, cache read, cache write), the 1-hour part of the cache writes (`usage.cache_creation.ephemeral_1h_input_tokens`, clamped to the total) and the web-search count (`usage.server_tool_use.web_search_requests`), streamed (`message_start`, replaced by a cumulative `message_delta`) or not (`src/proxy/sse.rs` `extended_cache_writes` / `web_search_requests`, 2026-11-11), plus each `usage.iterations` entry the top level leaves out — advisor, compaction, a declined fallback attempt Anthropic bills (it streamed output, or its refusal category is in `BILLED_REFUSAL_CATEGORIES`) — under its own model and never as a request; a fallback-served turn is booked under the serving model (`src/proxy/sse.rs` `uncounted_iterations` / `fallback_served_model`, 2026-11-11) | same as Claude | `input_tokens − cached_tokens − cache_write_tokens` as input, `cached_tokens` as cache read, `cache_write_tokens` as cache write (both are parts of `input_tokens`), and its `cache_write_tokens_details.ttl_12h_tokens` as the 12-hour part of the writes; a `response.failed` / `response.incomplete` terminal keeps the usage it reports, streamed or not (`src/provider/responses.rs` `record_usage`, 2026-11-11) | same | output includes thoughts; cached prompt tokens as cache read ([below](#gemini-no-cap-sent-thought-signatures-replayed)) |
+| answer length (`text.verbosity`; Messages has no such field) | n/a | n/a | `low`, as the native Codex client sends for every model in its picker ([below](#compared-with-the-native-codex-client)) | not sent | n/a |
 | `prompt_cache_key` / `session-id` | n/a | n/a | one key **per shared prefix** (hash of the translated tools, else the instructions) | not sent | n/a |
 | top-level `system` | forwarded | forwarded | `instructions`, identical on every turn; a leading `x-anthropic-billing-header:` line is left out | same | `systemInstruction`, same rule |
 | mid-conversation `role:"system"` message (Claude Code operator text: environment, skills, nested CLAUDE.md, task notifications, reminders) | forwarded | forwarded | a `developer` input item **at its own position** (never folded into `instructions`) — [spec §R8](responses-compatibility/spec.md#r8--operator-text-system) | same | user text `<system-reminder>…</system-reminder>` at its own position (held until a pending function call is answered); warning `system_message_as_user` — Gemini `contents` have no operator role |
@@ -230,10 +343,17 @@ This is what makes a mid-session `/model` switch back to a native-Messages group
 
 Sources: matrix rows and their refusal reasons are enumerated in
 [responses-compatibility/spec.md §2](responses-compatibility/spec.md#2-compatibility-matrix);
-the local-estimate behavior is `src/proxy/forward.rs:2595-2611`. The Gemini column is
+see [the counting contract](responses-compatibility/spec.md#r6--counting). The Gemini column is
 [`gemini/spec.md`](gemini/spec.md) §R3–§R4 and `src/provider/gemini.rs` (`translate_request`,
 `generation_config`, and `validate_request` for the omission names), with the `/v1/messages`
 compatibility gate in `src/proxy/forward.rs` (`CompatTarget::Gemini`), 2026-10-15.
+
+**Estimates are not usage.** Codex and Grok preflight uses a local `o200k_base`
+reference over the translated text and schemas. Only Codex adds estimated message
+and tool framing; Grok uses field counts. Neither is a verified match for the
+subscription tokenizer. Opaque reasoning is excluded, but a tool argument named
+`signature` is ordinary input. Source diagnostic traces still use characters divided by
+four. For current context and pricing, use the provider's response measurements.
 
 ## Codex: no output-limit guarantee — `max_tokens` is not sent at all
 
@@ -295,7 +415,70 @@ instead of claiming budget equivalence.
 
 llmux maps `incomplete_details.reason: "max_output_tokens"` to Anthropic `stop_reason:
 "max_tokens"`, keeping the partial text and the true upstream usage — the reported
-`output_tokens` is never reduced to the number you asked for (`src/provider/responses.rs:725-743`).
+`output_tokens` is never reduced to the number you asked for (`incomplete_retains_upstream_usage`).
+
+**Responses accounting (2026-12-18, local tests).** Native Codex and translated Codex/Grok
+count the first terminal event's usage once, even on failure or incomplete output. Prompt tokens
+split into cache reads, writes up to the remaining prompt, and fresh input. Extended writes are
+part of writes; reasoning is already in output. Grok uses a recognized terminal `response.model`,
+then the one from `response.created`, otherwise the resolved request model. Recognition
+uses the same exact IDs as the built-in Grok rate table. A reported `grok-4.3` can
+replace an older requested ID; `grok-4.30` cannot. `grok-4.7-build` uses
+standard 4.7 rates; `grok-4.7-build-fast` is a distinct model, not a service-tier flag. Neither
+`client_model` nor subscription ticks determine API-equivalent cost. Tests:
+`wire_accounting_conserves_prompt_on_both_responses_paths` and
+`wire_accounting_grok_books_the_reported_model_not_the_stamp`.
+
+For translated Grok, the Messages model label comes from `response.created` unless
+`grok.client_model` overrides it. A later model change affects accounting, not the streamed
+or JSON label. An unfamiliar label is not a pricing key (2026-12-16, local test
+`grok_created_stamp_is_independent_of_the_metered_model`).
+
+For native Codex, the first terminal determines the JSON result and recorded stream outcome.
+A missing, non-object or empty success envelope, a nested failure or a non-null response
+error means HTTP 502 for JSON and a failed activity entry. A completion needs a nonempty
+response ID or, when the ID is absent, `status: completed` with an output array. With a
+valid ID, `response.completed` can also carry `status: incomplete`: JSON preserves the
+partial output, reason and usage, and activity treats the turn as incomplete just as for
+`response.incomplete` (`native_partial_output_survives_a_completion_envelope`). Other
+nonterminal statuses are invalid. When present, `output` must be an array.
+Reported usage is still priced, even if the envelope fails validation. No later terminal
+can supply missing usage or rewrite the result. Native streaming clients
+receive the original framed response events, including repeats. The adapter
+will not repair an unterminated success that includes tool output items,
+a mismatched ID or a nonterminal status; the SDK sees a failure instead
+(2026-12-18, local tests `native_first_terminal_controls_json_stream_and_activity`
+and `native_heartbeats_do_not_hide_the_terminal_or_repair_invalid_eof`).
+
+For Messages translated to Codex or Grok, a nested failed status or error also wins over
+a completion or token-cap event. JSON returns 502 and the stream ends in an error, not a
+successful turn. Activity records the failure and keeps its reported usage.
+
+A missing or null Responses `input_tokens` leaves fresh input unknown. Native Codex and
+translated Codex/Grok still count numeric `cached_tokens` and `cache_write_tokens`, even
+if neither input nor output is reported. Only a numeric prompt total bounds the cache
+counts; 12-hour writes always require and cannot exceed the reported write count.
+On the public Messages API, translated starts use zero input and output until the final
+update. Aggregate JSON and the final stream delta supply zero for an unavailable input
+or output count so strict clients can decode them. A wire zero alone does not prove
+the request was free. Missing cache counters stay absent. Internal Messages frames for
+Responses or Gemini clients do not add these placeholders.
+Activity marks each missing side under `tokens.missing` and keeps the
+known subtotal with `priced: false`. Without any numeric input, output, read or write
+count, `tokens` stays absent or null. Explicit input and output zeros at known rates
+remain a complete zero (2026-12-16, local tests
+`wire_accounting_one_sided_responses_preserve_only_the_known_charge` and
+`wire_accounting_sparse_cache_usage_survives_messages_translation`).
+Messages streams combine prompt counts with cumulative completion updates. A serving
+fallback replaces the previous attempt’s counts. Local token estimates and refusals cost
+zero even after account selection if no inference was attempted. Native Claude
+[`POST /v1/messages/count_tokens`](https://platform.claude.com/docs/en/build-with-claude/token-counting#pricing-and-rate-limits)
+is free too: the returned input count is an estimate, not billed usage. An empty upstream
+error on a generation request is not proof of a free request. Saved quotes are not rewritten (`wire_accounting_*`).
+Gemini uses the last `usageMetadata` with numeric prompt, candidate or thought counts;
+an empty object does not erase an earlier measurement. Without a numeric snapshot,
+public Messages placeholders do not create an activity measurement. A numeric all-zero
+snapshot stays a measured zero (`gemini_public_messages_usage_is_decodable_without_a_measurement`).
 
 ## Gemini: no cap sent, thought signatures replayed
 
@@ -330,9 +513,10 @@ Gemini is the Antigravity subscription backend, translated Messages ↔ Cloud Co
   `X-Llmux-Compatibility: strict`, any omission is a local 400 `invalid_request_error`
   (`gemini cannot serve this request without loss: …`) before any credential refresh,
   project lookup or upstream call.
-- **Incoming Responses is not covered yet.** A Codex CLI request (`/v1/responses`) served by
-  Gemini carries no compatibility headers, and strict mode does not refuse it. On that path
-  `max_output_tokens`, a structured `text.format` and web_search tools are left out silently.
+- **Incoming Responses uses the same gate.** On Gemini, a Codex CLI request reports
+  `max_output_tokens`, structured `text.format`, `tools.web_search` and, with functions,
+  `parallel_tool_calls:false` as omissions. Strict mode refuses these before refresh or
+  project lookup (`gemini_merges_adapter_losses_before_refresh_and_project_lookup`, 2026-12-15).
 - **Thought signatures are the only reasoning carried across turns.** Tool calls Gemini emits
   carry a thought signature. llmux gives every call its own tool id (`toolu_gemini_…`, never
   Google's call id, which repeats across conversations) and caches the signature and
@@ -379,6 +563,127 @@ Gemini is the Antigravity subscription backend, translated Messages ↔ Cloud Co
 - **Terms of service.** Google states that using Antigravity through third-party tools or
   proxies violates the Antigravity ToS, and it has suspended accounts for it; see
   [account types](configuration.md#account-types) before you add one.
+
+## Coding turns on Codex and Grok
+
+For incoming **Messages**, llmux forwards an explicit `output_config.format` JSON
+schema as `text.format`. The default name is `response` and the default is strict.
+The recognized title request keeps its `session_title` name. Function tools keep
+explicit `strict` flags; omitted flags stay `false`. llmux does not rewrite optional
+properties into required ones. A malformed control gets a local 400; each gateway
+still decides which JSON Schema features it accepts. A client-side `StructuredOutput`
+tool stays a tool. It does not turn every response into a schema-constrained answer.
+
+The stream translator ignores empty frames and non-JSON heartbeats named
+`ping` or `heartbeat` in the SSE header. Malformed Responses data still fails
+an active turn. Arguments and text can arrive in deltas or final snapshots.
+A confirmed empty argument string becomes an explicit `{}` in Messages;
+an empty announcement alone is not confirmation.
+A matching snapshot contributes just the missing suffix. An item close without
+content stops deltas but can still receive its first complete snapshot. If the
+gateway supplies a message ID and index separately, llmux waits for a link or
+a single matching text snapshot. Two explicitly different IDs stay separate,
+even for identical text. An unresolved message keeps its place from the first
+fragment: later messages and tools wait rather than taking its position.
+Once linked, both the ID and the index belong to the message. A tool cannot
+reuse either. The queue holds at most 4,096 unresolved writes per turn.
+If the final list omits messages, llmux checks each text part against both
+queued and delivered text. A repeated opening is not another delta. An empty
+content list contributes no text. An ambiguous match fails the turn.
+Reasoning events do not displace unaddressed text. Repeated tool announcements
+do not append arguments twice.
+
+**Which call owns the input?** Item IDs, explicit output indexes and `call_id`
+must agree. If argument deltas or a snapshot arrive under a missing ID or
+index, llmux buffers them in order until the gateway links that address to
+an announced call. An unaddressed incremental fragment belongs only to the
+single call still open when it arrived, after applying any earlier queued
+closes. A full snapshot may be a retry for an earlier call, even if only
+one call remains open. Hidden reasoning and ignored items
+keep their identities. A shorter final array can omit them, so its positions
+are not output indexes. Only a verified full layout can supply a missing index.
+Even then, a tool snapshot without an address can only repeat complete input
+already received for that indexed call. It cannot introduce new arguments.
+A terminal-only call needs its own call ID and name.
+
+If a compact batch omits a same-name parallel call and both indexed calls
+still lack input, a call ID alone is not enough to introduce arguments: the
+snapshot needs an item ID or explicit index. A call that closes before its
+input arrives no longer accepts deltas, but can still receive a final snapshot.
+On an output cap, llmux can discard unlinked fragments that could belong only
+to unfinished calls. They cannot confirm a call. Other missing links, ambiguous
+matches and conflicting or duplicate IDs fail the turn (SSE `error` or HTTP 502)
+before calls recovered from that batch are released. A later usage record
+still counts once. See the local `ownership_*`, `sparse_text_*` and `sparse_tool_*`
+converter tests (2026-12-16).
+
+### Compared with the native Codex client
+
+What a `gpt-*` model receives from Claude Code through llmux, next to what the
+Codex CLI sends for the same model. Native values are from a recorded Codex CLI
+request (2026-12-15) and openai/codex `models.json` @ 219674a (read 2026-12-23).
+
+| Part of the request | Codex CLI | Claude Code through llmux |
+| --- | --- | --- |
+| Reasoning effort, fast tier | the client's choice | the same values, resolved by llmux |
+| Earlier private reasoning | sent back every turn | the same when Claude Code asks for thinking. 2.1.357 does so by default: a local mock got it back at every step of a tool loop and in the next turn. |
+| Progress and final-answer marks (`phase`) on earlier text | sent back | the same since 2026-12-23. Before, they were dropped. OpenAI: "[Dropping the phase can degrade performance](https://developers.openai.com/api/reference/resources/responses/methods/create)." |
+| Answer length (`text.verbosity`) | `low` | `low` since 2026-12-23. Before, nothing was sent and the backend chose. |
+| Notes added mid-conversation | `developer` items, in place | the same |
+| `store`, `stream`, encrypted reasoning | off, on, requested | the same |
+| Instructions | Codex's own prompt for that model | Claude Code's system prompt |
+| Tools | `functions.exec`, which runs JavaScript that calls the client's tools, plus `clock` and `collaboration` | Claude Code's tools, one function each |
+| Parallel tool calls | off; one `exec` script can take several steps | on |
+
+The last three rows are the client itself, not the translation. llmux does not
+rewrite another client's prompt or tools, so an answer can still differ from
+the Codex CLI's. No measurement here says by how much.
+
+**Claude Code runs its own tools.** For `claude-cli/` Messages requests,
+including routed coding helpers, llmux waits to announce a tool until the
+arguments are valid and the provider confirms the item or completes the turn.
+An explicit `status: completed` can release the call before the turn ends.
+If a later event links queued arguments to that call, llmux validates the
+linking event before releasing the call. A repeat can omit the status, but
+any explicit status other than `completed`, including `null`, fails the turn
+before buffered calls are released. This cannot retract an earlier delivery.
+A cap does not confirm a statusless call, even with complete JSON. Partial
+text, reported usage and confirmed sibling calls survive. A failed status or
+non-null error takes precedence over the cap reason: llmux retains usage but
+does not release new calls from that terminal response. Other Messages
+clients can receive partial argument deltas: never run a block after a parse
+error or treat missing input as an empty object.
+
+**Assistant phases.** Claude Code receives text without waiting for the
+upstream phase. If the phase is known when a text block starts, llmux sends
+it in `llmux_phase`. Without a usable tenant and `metadata.user_id`, llmux
+sends no reference and cannot add a later phase to an already streamed block.
+The non-streaming aggregate can still include a phase supplied at completion.
+
+With a session identity, each unphased text block gets its own opaque
+reference, even when an interleaved message resumes. After validating the
+turn, llmux stores the provider-qualified phase and a fingerprint of the
+tenant, session and exact text of that fragment (4,096 references in memory).
+Only unchanged assistant blocks echoed by Claude Code in the same scope can
+restore a late phase to the originating provider. Edited or joined fragments,
+failed turns, eviction and restarts leave the reference unresolved. Native
+Messages requests strip the extension. Repeated announcements of the same
+text prefix do not duplicate it; a changed prefix fails the turn.
+
+Local converter tests (2026-12-16): `buffered_completed_call_*`,
+`confirmed_tool_closes_on_the_validated_argument_bridge_before_text`,
+`completion_named_heartbeats_keep_the_turn_open_for_tools`,
+`completion_malformed_data_is_not_a_named_heartbeat`,
+`segments_unscoped_client_streams_text_and_confirmed_tool_before_terminal`,
+`segments_split_text_replays_only_validated_wire_fragments_on_the_next_request`
+and `segments_repeated_text_announcement_validates_each_original_prefix`.
+
+Evidence (2026-12-15): `coding_controls_*`, `terminal_*`, `review_cap_*`,
+`completion_rejected_tool_still_meters_the_first_terminal_once`,
+`scoped_phase_streams_the_first_delta_then_binds_only_a_validated_snapshot` and
+`claude_code_never_sees_an_interrupted_tool_or_loses_its_confirmed_sibling`.
+Local fixtures and Claude Code 2.1.347 with scripted responses do not establish
+live gateway acceptance of every schema.
 
 ## Reasoning continuity on Codex/Grok
 
@@ -454,7 +759,7 @@ headers at all, so their **presence** is the signal:
 | --- | --- |
 | `X-Llmux-Omitted-Fields` | fields that were **not** sent upstream (e.g. `max_tokens` on Codex and Gemini, `thinking`, `thinking_config`) |
 | `X-Llmux-Compatibility-Warnings` | the omissions plus semantic caveats (e.g. `max_tokens_semantics` on Grok) |
-| `X-Llmux-Token-Count: estimate` | this count came from a local heuristic, not a tokenizer |
+| `X-Llmux-Token-Count: estimate` | local reference estimate, not a measured provider count |
 
 Two ways to act on them:
 
@@ -464,8 +769,8 @@ Two ways to act on them:
   HTTP 400 *before* upstream traffic. Since normal clients always send `max_tokens`, strict
   mode rejects Codex and Gemini requests rather than pretending to enforce a budget.
 
-Not covered: Gemini requests that arrive as OpenAI Responses (Codex CLI) carry none of these
-headers, and strict mode does not refuse them
+For incoming OpenAI Responses the headers name the client's fields, for example
+`max_output_tokens` rather than the intermediate Messages field `max_tokens`
 ([Gemini](#gemini-no-cap-sent-thought-signatures-replayed)).
 
 The headers are stamped on both terminal legs of a served request — streamed SSE and
@@ -510,7 +815,7 @@ Codex sends Responses and the following additional contracts apply:
 | Axis | Codex subscription backend | Claude Agent SDK backend |
 |---|---|---|
 | Endpoint/auth | Native gateway Responses, leased Codex token; ingress Bearer is a llmux key | Official SDK 0.3.354 (Claude Code 2.1.354, the Opus 5.6 / Sonnet 5.6 floor; pinned 2026-12-22, was 0.3.321), isolated leased Claude OAuth/API key; no direct HTTP fallback. Inline settings go on argv (`settingsDelivery: 'argv'`), and `CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE=1` turns off Claude Code's resend of an unknown gateway 400/422 without earlier thinking (one identical resend remains, measured; [below](#claude-thinking-off-on-sonnet-56-and-opus-56)) |
-| Output cap | `max_output_tokens` omitted + headers; strict policy rejects | Mapped to SDK `CLAUDE_CODE_MAX_OUTPUT_TOKENS` |
+| Output cap | A positive `max_output_tokens` is omitted with headers; strict mode rejects it. `null` means no cap in either mode (`responses_native_null_cap_is_unset_in_both_modes`, 2026-12-15). | A positive cap maps to SDK `CLAUDE_CODE_MAX_OUTPUT_TOKENS`; `null` is unset. |
 | Reasoning | Native items/encrypted content preserved; existing model effort policy applies | SDK effort mapped (`minimal` → `low`, `ultra` → `max`, `none` and no effort → thinking off); on Sonnet 5.6 and Opus 5.6, which cannot turn thinking off, thinking off becomes adaptive thinking at `low` effort ([below](#claude-thinking-off-on-sonnet-56-and-opus-56)); foreign reasoning history omitted + headers; private signatures are not fabricated |
 | Structured output | Native `text.format` reaches the gateway | SDK outputFormat validates the supplied JSON Schema; object and scalar/array/null results return as JSON text |
 | Tools/images | Native function/custom/namespace/additional-tools payloads preserved | Structured transcript and MCP definitions; caller executes tools in Codex; string custom inputs and namespaces restored; user/tool-result images retained |

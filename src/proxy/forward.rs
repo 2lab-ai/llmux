@@ -27,12 +27,13 @@ use axum::response::Response;
 use bytes::Bytes;
 use http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 
-use super::auto_classifier::{Route, Target};
+use super::auto_classifier::Target;
 use super::gemini_project::{self, GeminiProject};
 use super::ingress;
 use super::logging::BODY_LOG_LIMIT;
 use super::server::AppState;
 use super::sse::{self, SseTransform as _};
+use crate::catalog::PICKER_ROWS as CONTEXT_ROWS;
 use crate::config::AccountCredential;
 use crate::provider::{
     anthropic, gemini, responses, responses_request, AnthropicRequest, Provider as _,
@@ -220,6 +221,7 @@ fn effort_header_body(
 pub fn strip_hop_by_hop(headers: &mut HeaderMap) {
     headers.remove(super::internal_requests::LAUNCH_MODEL_HEADER);
     headers.remove(super::internal_requests::LAUNCH_TIME_HEADER);
+    headers.remove(crate::catalog::CODEX_WINDOWS_HEADER);
     // llmux's own per-request effort (#349): read into the codex body, never
     // sent on to Anthropic or OpenRouter.
     headers.remove(crate::provider::codex::EFFORT_HEADER);
@@ -282,11 +284,14 @@ pub(crate) const GEMINI_CLAUDE_CODE_REFUSAL: &str = "gemini models are not avail
 /// gemini group on ANY method and path (`/v1/messages`, its `count_tokens`,
 /// the Responses ingress), and none of it may.
 fn refuses_claude_code_gemini(group: Option<BackendGroup>, headers: &HeaderMap) -> bool {
-    group == Some(BackendGroup::Gemini)
-        && headers
-            .get(header::USER_AGENT)
-            .and_then(|ua| ua.to_str().ok())
-            .is_some_and(|ua| ua.starts_with("claude-cli/"))
+    group == Some(BackendGroup::Gemini) && claude_cli(headers)
+}
+
+fn claude_cli(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|ua| ua.to_str().ok())
+        .is_some_and(|ua| ua.starts_with("claude-cli/"))
 }
 
 /// Google RPC `details[]` entry types a gemini 429 carries.
@@ -426,8 +431,8 @@ struct ForwardContext {
     /// relay sees belongs to the attempt that actually produced the
     /// response). TTFB/TTFT are measured from THIS baseline — measuring from
     /// `started` would fold body buffering, scheduling, token refreshes, and
-    /// 429 parks into a provider metric (review MUST-FIX 7). `None` only on
-    /// pre-dispatch failures, where no timing is emitted anyway.
+    /// 429 parks into a provider metric. `None` means no attempt was sent,
+    /// including local token estimates. Never clear it between retries.
     dispatched: Option<std::time::Instant>,
     /// The model named in the request body (for the routing log line).
     model: Option<String>,
@@ -436,6 +441,7 @@ struct ForwardContext {
     /// attributed to the `unknown` bucket. The classifier adapter separately
     /// normalizes the identity to scope its main-model context.
     user_id: Option<String>,
+    codex_session_id: Option<String>,
     /// KEYED tenant attribution id resolved by the auth gate (multi-tenant
     /// #22): client-key id / `legacy` / `local`. Counting only; the gate
     /// already enforced access before forward ran.
@@ -549,84 +555,12 @@ impl ForwardContext {
         }
     }
 
-    /// The `(group, model, effort, fast)` shown in the activity log. Codex: the
-    /// PER-REQUEST resolved upstream model + effective effort/fast that went
-    /// upstream ([`CodexProvider::request_meta`]); Claude: the inbound model
-    /// (a superseded id recorded as the id that served it, see
-    /// [`recorded_claude_model`]) + the thinking budget, never fast. All
-    /// `None`/`false` before the provider path is chosen (early failures).
+    /// A harness override is known even before a lease. Otherwise use the
+    /// backend that served the request, not the originally selected group.
     fn finished_meta(&self, state: &AppState) -> FinishedMeta {
-        // The override is known even on a pre-lease failure (Codex exhausted).
-        if let Some(route) = &self.auto_classifier {
-            let (model, effort, fast) = route.meta();
-            return FinishedMeta {
-                group: Some(route.group().as_str().into()),
-                model: Some(model),
-                effort,
-                fast,
-            };
-        }
-        match self.served_by {
-            Some(BackendGroup::Codex) => {
-                // Per-request effective model + effort + fast (matches the
-                // wire), not the static shape defaults: a request for gpt-5.5
-                // under a gpt-5.6-sol pin records gpt-5.5, and a FAILED
-                // request still names the model that failed.
-                let (model, effort, fast) = self.codex_meta(state);
-                FinishedMeta {
-                    group: Some("codex".to_string()),
-                    model: Some(model),
-                    effort,
-                    fast,
-                }
-            }
-            Some(BackendGroup::Grok) => {
-                let (model, effort) = self.grok_meta(state);
-                FinishedMeta {
-                    group: Some("grok".to_string()),
-                    model: Some(model),
-                    effort,
-                    fast: false,
-                }
-            }
-            // OpenRouter is a PASSTHROUGH, so there is no per-request
-            // `request_meta` to consult — but the wire model still differs
-            // from the inbound one (`or-ox-alpha` → `stealth/ox-alpha`), and
-            // the activity log must name what actually went upstream. Effort
-            // is client metadata here exactly as on the claude passthrough.
-            Some(BackendGroup::OpenRouter) => FinishedMeta {
-                group: Some("openrouter".to_string()),
-                // The pin MUST come from the provider, not from raw config:
-                // `OpenRouterProvider::new` normalizes an advertised-id pin
-                // (`or-ox-alpha`) to its wire slug, and this metadata is what
-                // usage and pricing are booked against. Reading the raw config
-                // here would book a pinned request as `or-ox-alpha` while the
-                // wire carried `stealth/ox-alpha` — unpriced and misattributed.
-                model: Some(crate::provider::openrouter::resolve_model(
-                    self.model.as_deref(),
-                    state.openrouter.model(),
-                )),
-                effort: claude_effort(&self.body),
-                fast: false,
-            },
-            Some(BackendGroup::Claude) => FinishedMeta {
-                group: Some("claude".to_string()),
-                model: recorded_claude_model(self.model.as_deref(), self.superseded_float),
-                effort: claude_effort(&self.body),
-                fast: false,
-            },
-            // The provider-resolved UPSTREAM id for every alias form
-            // (`argon`, `gemini-4-argon[1m]` → `gemini-4-argon-high`) — codex
-            // parity; pricing keys off this string. No effort: the thinking
-            // level is baked into the gemini model id (a Gemini 4 family's
-            // client effort has become its `-<level>` suffix) and no effort
-            // field goes upstream (docs/gemini/spec.md §R3).
-            Some(BackendGroup::Gemini) => FinishedMeta {
-                group: Some("gemini".to_string()),
-                model: Some(state.gemini.request_meta(&self.body).0),
-                effort: None,
-                fast: false,
-            },
+        let override_group = self.auto_classifier.as_ref().map(|r| r.group());
+        match override_group.or(self.served_by) {
+            Some(served) => self.routed_meta(state, served),
             // An early failure classified to the claude group would have been
             // served through the same resolver, so it names the same model;
             // any other (or no) group keeps the inbound string.
@@ -647,9 +581,7 @@ impl ForwardContext {
     /// for the group of the leased credential: codex → the PER-REQUEST
     /// resolved upstream model + effective effort/fast; claude → the inbound
     /// model (a floated superseded id recorded as the served id, see
-    /// [`recorded_claude_model`]) + client effort, never fast. Mirrors
-    /// `finished_meta` so the in-flight row matches its eventual finish (same
-    /// badge while running as when done).
+    /// [`recorded_claude_model`]) + client effort, never fast. Also used at finish.
     fn routed_meta(&self, state: &AppState, served: BackendGroup) -> FinishedMeta {
         let (group, model, effort, fast) = match served {
             BackendGroup::Codex => {
@@ -662,8 +594,7 @@ impl ForwardContext {
             }
             BackendGroup::OpenRouter => (
                 Some("openrouter".to_string()),
-                // Provider-normalized pin — same reason as `finished_meta`:
-                // the in-flight row must name what actually goes on the wire.
+                // The provider normalizes advertised pins to billable wire slugs.
                 Some(crate::provider::openrouter::resolve_model(
                     self.model.as_deref(),
                     state.openrouter.model(),
@@ -677,8 +608,7 @@ impl ForwardContext {
                 claude_effort(&self.body),
                 false,
             ),
-            // Same contract as `finished_meta`'s gemini arm
-            // (provider-resolved upstream model, no effort).
+            // Gemini encodes the thinking level in its resolved model id.
             BackendGroup::Gemini => (
                 Some("gemini".to_string()),
                 Some(state.gemini.request_meta(&self.body).0),
@@ -715,10 +645,71 @@ impl ForwardContext {
         }
     }
 
+    /// Only the validated selection and exact Messages opt-in outlive dispatch.
+    /// Never keep the launcher's picker table or raw request headers for metering.
+    fn activity(&self, state: &AppState, account: Option<&AccountId>) -> RequestActivity {
+        let meta = self.finished_meta(state);
+        let context_model = self.context_model(meta.model.as_deref());
+        let codex_context_window =
+            self.picker_window(meta.model.as_deref(), context_model.as_deref());
+        let claude_1m = self.served_by == Some(BackendGroup::Claude)
+            && self.native.is_none()
+            && self.method == Method::POST
+            && self.path_query.split('?').next() == Some("/v1/messages")
+            && self.headers.get_all("anthropic-beta").iter().any(|v| {
+                v.to_str().is_ok_and(|s| {
+                    s.split(',')
+                        .any(|beta| beta.trim() == "context-1m-2025-08-07")
+                })
+            });
+        RequestActivity {
+            events: state.events.clone(),
+            delivery: None,
+            activity_id: self.activity_id,
+            method: self.method.to_string(),
+            path: self.path_query.clone(),
+            endpoint_origin: self.endpoint_origin,
+            account: account.map(|a| a.0.clone()),
+            pool: self.pool_of(account),
+            started: self.started,
+            dispatched: self.dispatched.unwrap_or(self.started),
+            meta,
+            user_id: self.user_id.clone(),
+            codex_session_id: self.codex_session_id.clone(),
+            tenant: self.tenant.clone(),
+            context_model,
+            codex_context_window,
+            claude_1m,
+            kind: self.kind.clone(),
+            excerpt: self.excerpt.clone(),
+        }
+    }
+
+    /// Take the log sections but leave the request intact for `ingress::adapt`.
+    fn take_relay_capture(&mut self, state: &AppState, account: &AccountId) -> RelayCapture {
+        let raw_io_path = self.raw_io_path(state).map(std::path::Path::to_path_buf);
+        RelayCapture {
+            totals: state.totals.clone(),
+            logger: state.logger.clone(),
+            request_id: self.request_id,
+            sections: std::mem::take(&mut self.sections),
+            log_enabled: self.log_enabled,
+            activity: self.activity(state, Some(account)),
+            raw_io_request: raw_io_path
+                .as_ref()
+                .map(|_| self.ingress_body.clone())
+                .unwrap_or_default(),
+            raw_io_req_headers: raw_io_path
+                .as_ref()
+                .map(|_| redacted_header_pairs(&self.headers)),
+            raw_io_path,
+        }
+    }
+
     /// Best-effort raw payload capture (Feature B) for the NON-streaming /
     /// buffered terminal points (codex aggregate, codex error, the JSON relay
-    /// path). The streaming relays capture inside their `finish` closures with
-    /// the teed bytes instead, because `ctx` is moved into the closure there.
+    /// path). Streaming relays use `RelayCapture` and the teed bytes in their
+    /// `finish` closures instead.
     /// `response` is the body delivered to the client (or the error body).
     /// `upstream` is the proxy→API half of a TRANSLATED exchange (`None` on
     /// the byte-identity passthrough — the 2-payload case). A `None` path
@@ -754,116 +745,122 @@ impl ForwardContext {
         );
     }
 
-    /// Emit the terminal activity event for this request (no stream timing —
-    /// error paths and non-streaming relays, where TTFB/first-delta were never
-    /// observed).
+    /// No response body or usage is not proof of a free request. Once any
+    /// dispatch was attempted, even a local retry exit may hide upstream work.
+    fn unmetered_class(&self) -> crate::pricing::PriceClass {
+        if self.dispatched.is_none() {
+            crate::pricing::PriceClass::NON_INFERENCE
+        } else {
+            crate::pricing::PriceClass::STANDARD
+        }
+    }
+
+    /// No pump timing for a buffered upstream body or an early exit. An
+    /// unmeasured dispatch is not proof of a free request.
     fn emit_finished(
         &self,
         state: &AppState,
         account: Option<&AccountId>,
         status: StatusCode,
-        tokens: Option<TokenCounts>,
+        usage: Option<sse::StreamUsage>,
     ) {
-        self.emit_finished_timed(
-            state,
-            account,
+        let (usage, class) = match usage {
+            Some(mut usage) => {
+                usage.mark_sub_speeds(&sse::RequestedSpeed::from_body(&self.body));
+                let class = served_class(usage.unbilled_refusal, usage.us_inference);
+                (usage, class)
+            }
+            None => (sse::StreamUsage::default(), self.unmetered_class()),
+        };
+        self.activity(state, account).finish(
             status,
-            tokens,
-            Vec::new(),
-            None,
-            crate::pricing::PriceClass::STANDARD,
-            None,
+            usage,
+            class,
             sse::StreamTiming::default(),
+            false,
         );
     }
 
-    /// [`Self::emit_finished`] for a relay that observed upstream usage: the
-    /// top-level counters plus the sub-inferences they leave out
-    /// ([`sse::StreamUsage::sub_usage`]).
-    fn emit_finished_usage(
-        &self,
-        state: &AppState,
-        account: Option<&AccountId>,
-        status: StatusCode,
-        mut usage: sse::StreamUsage,
-    ) {
-        usage.mark_sub_speeds(&sse::RequestedSpeed::from_body(&self.body));
-        self.emit_finished_timed(
-            state,
-            account,
-            status,
-            Some(token_counts(&usage)),
-            usage.sub_usage,
-            usage.served_model,
-            served_class(usage.unbilled_refusal, usage.us_inference),
-            usage.served_fast,
-            sse::StreamTiming::default(),
-        );
+    /// Keep the picker row separate from the served model used for billing.
+    /// Never transfer a suffix from an unrecognized request to the fallback pin.
+    fn context_model(&self, served: Option<&str>) -> Option<String> {
+        let served = served?;
+        match self.served_by? {
+            BackendGroup::OpenRouter => crate::catalog::OPENROUTER_MODELS
+                .iter()
+                .find(|(_, slug, ..)| *slug == served)
+                .map(|(id, ..)| id.to_string()),
+            BackendGroup::Codex => {
+                // Codex alias ownership is static. A bare alias can belong to
+                // the twin (astra), or explicitly opt in (sol[1m]).
+                let requested = self.model.as_deref()?.trim().to_ascii_lowercase();
+                let bare = requested.strip_suffix("[1m]").unwrap_or(&requested);
+                let twin = CONTEXT_ROWS
+                    .iter()
+                    .find(|r| r.group == "codex" && r.id.strip_suffix("[1m]") == Some(served))?;
+                let alias = |r: &crate::catalog::ModelEntry| r.aliases.iter().any(|a| a == bare);
+                let selected = alias(twin)
+                    || (bare != requested
+                        && (bare == served
+                            || CONTEXT_ROWS.iter().any(|r| r.id == served && alias(r))));
+                selected.then(|| twin.id.to_string())
+            }
+            _ => None,
+        }
     }
 
-    /// Emit the terminal activity event with the stream-timing landmarks the
-    /// relay pump observed (perf telemetry v1): TTFB + first streamed output
-    /// delta, both as millis offsets from this request's start.
-    ///
-    /// `served_model` is the model a FALLBACK served the turn on
-    /// ([`sse::StreamUsage::served_model`]): the top-level usage is that
-    /// model's, so the record names it instead of the requested one.
-    /// `price_class` is the proxy's mark ([`served_class`]); the dashboard
-    /// hub resolves the rest of the class when it records the request.
-    /// `served_fast` is the tier the response reported serving the request
-    /// at (Claude `usage.speed`, OpenAI `service_tier`); `None` records the
-    /// requested tier.
-    #[allow(clippy::too_many_arguments)]
-    fn emit_finished_timed(
-        &self,
-        state: &AppState,
-        account: Option<&AccountId>,
-        status: StatusCode,
-        tokens: Option<TokenCounts>,
-        sub_usage: Vec<crate::tui::SubUsage>,
-        served_model: Option<String>,
-        price_class: crate::pricing::PriceClass,
-        served_fast: Option<bool>,
-        timing: sse::StreamTiming,
-    ) {
-        let FinishedMeta {
-            group,
-            model,
-            effort,
-            fast,
-        } = self.finished_meta(state);
-        let model = served_model.or(model);
-        state.emit(ActivityEvent::RequestFinished {
-            id: self.activity_id,
-            endpoint: self.endpoint_origin,
-            method: self.method.to_string(),
-            path: self.path_query.clone(),
-            account: account.map(|a| a.0.clone()),
-            pool: self.pool_of(account),
-            status: status.as_u16(),
-            duration: self.started.elapsed(),
-            tokens,
-            group,
-            model,
-            effort,
-            fast: Some(served_fast.unwrap_or(fast)),
-            ttfb_ms: self
-                .dispatched
-                .and_then(|d| timing.first_byte.map(|at| ms_since(d, at))),
-            ttft_ms: self
-                .dispatched
-                .and_then(|d| timing.first_content.map(|at| ms_since(d, at))),
-            // Fixed inside the pump at upstream EOF (StreamTiming::gen_ms) —
-            // JSON assembly / raw-io capture never inflates the span.
-            gen_ms: timing.gen_ms(),
-            aborted: timing.saw_error_event,
-            user_id: self.user_id.clone(),
-            kind: self.kind.clone(),
-            excerpt: self.excerpt.clone(),
-            tenant: self.tenant.clone(),
-            sub_usage,
-            price_class,
-        });
+    /// A per-launch picker table is advisory, never used for routing or billing.
+    /// Match the actual submitted id (or its catalog alias) AND the served row:
+    /// a request silently routed to the configured pin did not select that row.
+    fn picker_window(&self, served: Option<&str>, context_model: Option<&str>) -> Option<u64> {
+        self.responses_input()?;
+        let group = self.served_by?;
+        let table = picker_table(&self.headers)?;
+        let served = served?;
+        let requested = self.model.as_deref()?.trim().to_ascii_lowercase();
+        // context_model already proved that a Codex twin (including a
+        // suffixed alias) resolves to this served model. For base rows, still
+        // require an exact id or alias so the pin cannot inherit a hint.
+        let id = match group {
+            BackendGroup::Claude => crate::catalog::resolve_claude_alias(served).unwrap_or(served),
+            _ => context_model.unwrap_or(served),
+        };
+        let row = CONTEXT_ROWS
+            .iter()
+            .find(|r| r.group == group.as_str() && r.id.eq_ignore_ascii_case(id))?;
+        let selected = match group {
+            BackendGroup::Codex if context_model.is_some() => true,
+            BackendGroup::Grok => {
+                requested.strip_suffix("[1m]").unwrap_or(&requested) == served
+                    || matches!(requested.as_str(), "grok" | "grok[1m]")
+            }
+            BackendGroup::OpenRouter => requested == row.id || requested == "or",
+            _ => requested == row.id || row.aliases.contains(&requested),
+        };
+        if !selected {
+            return None;
+        }
+        let id = row.id.as_ref();
+        let mut matches = table
+            .split(',')
+            .filter_map(|entry| entry.split_once('='))
+            .filter(|(key, _)| *key == id);
+        let value = matches.next()?.1;
+        if matches.next().is_some() {
+            return None;
+        }
+        // Distinguish an unresolved explicit picker override from raw API
+        // traffic (no hint). The former must not display a guessed window.
+        if value == "?" {
+            return Some(0);
+        }
+        let size = value.parse::<u64>().ok()?;
+        let ceiling = if group == BackendGroup::Codex {
+            crate::catalog::codex_picker_ceiling(id, row.max_context)?
+        } else {
+            row.max_context?
+        };
+        (size > 0 && size <= ceiling).then_some(size)
     }
 
     /// The pool a record names next to `account`: the served lane's, and
@@ -910,6 +907,9 @@ impl ForwardContext {
             account: account.map(|a| a.0.clone()),
             pool: self.pool_of(account),
             status: StatusCode::BAD_REQUEST.as_u16(),
+            context_model: None,
+            codex_context_window: None,
+            codex_session_id: self.codex_session_id.clone(),
             duration: self.started.elapsed(),
             tokens: None,
             group: Some(BackendGroup::Gemini.as_str().to_string()),
@@ -925,7 +925,7 @@ impl ForwardContext {
             excerpt: self.excerpt.clone(),
             tenant: self.tenant.clone(),
             sub_usage: Vec::new(),
-            price_class: crate::pricing::PriceClass::STANDARD,
+            price_class: self.unmetered_class(),
         });
         ingress::error(self.endpoint_origin, StatusCode::BAD_REQUEST, &message)
     }
@@ -940,6 +940,160 @@ struct FinishedMeta {
     model: Option<String>,
     effort: Option<String>,
     fast: bool,
+}
+
+/// Request state owned by the `'static` SSE finish callback. The response
+/// headers, converter and lease stay with the relay that handles the stream.
+///
+/// Raw I/O keeps the original client input only when capture is enabled.
+/// Both relays tee the client bytes AFTER forwarding them (unchanged on
+/// passthrough, emitted SSE on translation). The debug excerpt (`captured`,
+/// 8 KiB `BODY_LOG_LIMIT`) and raw payload (`raw_captured`, `max_body_bytes`)
+/// are observe-only and capped independently.
+struct RelayCapture {
+    totals: std::sync::Arc<super::server::UsageTotals>,
+    logger: Option<std::sync::Arc<super::logging::RequestLogger>>,
+    request_id: u64,
+    sections: Vec<String>,
+    log_enabled: bool,
+    activity: RequestActivity,
+    raw_io_path: Option<std::path::PathBuf>,
+    raw_io_request: Bytes,
+    raw_io_req_headers: super::raw_io::HeaderPairs,
+}
+
+/// A Messages relay can finish before the return adapter validates its last
+/// block. The two tasks each hold one handle. The last one to exit publishes
+/// the single measured event, without keeping the account lease alive.
+#[derive(Clone, Default)]
+pub(super) struct ReturnActivity(std::sync::Arc<ReturnOutcome>);
+
+#[derive(Default)]
+struct ReturnOutcome {
+    measured: std::sync::OnceLock<(tokio::sync::mpsc::Sender<ActivityEvent>, ActivityEvent)>,
+    failure: std::sync::OnceLock<StatusCode>,
+}
+
+impl ReturnActivity {
+    pub(super) fn failed(&self, status: StatusCode) {
+        let _ = self.0.failure.set(status);
+    }
+}
+
+impl Drop for ReturnOutcome {
+    fn drop(&mut self) {
+        let Some((events, mut event)) = self.measured.take() else {
+            return;
+        };
+        if let (
+            Some(code),
+            ActivityEvent::RequestFinished {
+                status, aborted, ..
+            },
+        ) = (self.failure.get(), &mut event)
+        {
+            *status = code.as_u16();
+            *aborted = true;
+        }
+        let _ = events.try_send(event);
+    }
+}
+
+/// Shared by buffered, passthrough and translated completions. A streamed
+/// provider can change the serving model after the request has been routed.
+struct RequestActivity {
+    events: Option<tokio::sync::mpsc::Sender<ActivityEvent>>,
+    delivery: Option<ReturnActivity>,
+    activity_id: u64,
+    method: String,
+    path: String,
+    endpoint_origin: crate::tui::Endpoint,
+    started: std::time::Instant,
+    dispatched: std::time::Instant,
+    account: Option<String>,
+    pool: Option<String>,
+    meta: FinishedMeta,
+    user_id: Option<String>,
+    codex_session_id: Option<String>,
+    tenant: Option<String>,
+    claude_1m: bool,
+    context_model: Option<String>,
+    codex_context_window: Option<u64>,
+    kind: Option<String>,
+    excerpt: Option<String>,
+}
+
+impl RequestActivity {
+    fn finish(
+        self,
+        status: StatusCode,
+        usage: sse::StreamUsage,
+        price_class: crate::pricing::PriceClass,
+        timing: sse::StreamTiming,
+        aborted: bool,
+    ) {
+        let Some(events) = self.events else { return };
+        let tokens = reported_tokens(&usage);
+        let FinishedMeta {
+            group,
+            model,
+            effort,
+            fast,
+        } = self.meta;
+        // Build and Build Fast share the 4.7 context row, not necessarily its price.
+        let same_window = usage.served_model.as_deref().is_none_or(|reported| {
+            model.as_deref() == Some(reported)
+                || (group.as_deref() == Some("grok")
+                    && model.as_deref() == Some("grok-4.7")
+                    && matches!(reported, "grok-4.7-build" | "grok-4.7-build-fast"))
+        });
+        let model = usage.served_model.or(model);
+        let context_model = if self.claude_1m {
+            model.as_deref().and_then(|served| {
+                crate::catalog::CLAUDE_MODELS.iter().find_map(|(id, ..)| {
+                    id.strip_suffix("[1m]")
+                        .filter(|base| base.eq_ignore_ascii_case(served.trim()))
+                        .map(|_| id.to_string())
+                })
+            })
+        } else {
+            self.context_model.filter(|_| same_window)
+        };
+        let finished = ActivityEvent::RequestFinished {
+            id: self.activity_id,
+            endpoint: self.endpoint_origin,
+            codex_context_window: self.codex_context_window.filter(|_| same_window),
+            codex_session_id: self.codex_session_id,
+            context_model,
+            method: self.method,
+            path: self.path,
+            account: self.account,
+            pool: self.pool,
+            status: status.as_u16(),
+            duration: self.started.elapsed(),
+            tokens,
+            group,
+            model,
+            effort,
+            fast: Some(usage.served_fast.unwrap_or(fast)),
+            ttfb_ms: timing.first_byte.map(|at| ms_since(self.dispatched, at)),
+            ttft_ms: timing.first_content.map(|at| ms_since(self.dispatched, at)),
+            // Measured inside the pump, before raw capture or JSON assembly.
+            gen_ms: timing.gen_ms(),
+            aborted,
+            user_id: self.user_id,
+            kind: self.kind,
+            excerpt: self.excerpt,
+            tenant: self.tenant,
+            sub_usage: usage.sub_usage,
+            price_class,
+        };
+        if let Some(delivery) = self.delivery {
+            let _ = delivery.0.measured.set((events, finished));
+        } else {
+            let _ = events.try_send(finished);
+        }
+    }
 }
 
 /// The model a CLAUDE activity record names: the inbound string exactly as
@@ -1295,10 +1449,9 @@ fn responses_flavor(group: BackendGroup) -> Option<responses_request::ResponsesF
     }
 }
 
-/// A request the gate accepted: the body parsed ONCE (the count path answers
-/// straight out of it) plus what serving it will cost in fidelity.
+/// Only preflight needs to keep the translated prompt after validation.
 struct CompatibilityCheck {
-    body: serde_json::Value,
+    count_prompt: Option<responses_request::Prompt>,
     report: responses_request::CompatibilityReport,
 }
 
@@ -1373,12 +1526,20 @@ fn compatibility_gate(
     let validated = match target {
         CompatTarget::Responses {
             flavor,
-            count_tokens,
-        } => responses_request::validate_request(&body, flavor, count_tokens),
-        CompatTarget::Gemini => state.gemini.validate_request(&body),
+            count_tokens: true,
+        } => responses_request::prepare_count(&body, flavor)
+            .map(|(report, prompt)| (report, Some(prompt))),
+        CompatTarget::Responses {
+            flavor,
+            count_tokens: false,
+        } => responses_request::validate_request(&body, flavor, false).map(|report| (report, None)),
+        CompatTarget::Gemini => state
+            .gemini
+            .validate_request(&body)
+            .map(|report| (report, None)),
     };
-    let mut report = match validated {
-        Ok(report) => report,
+    let (mut report, count_prompt) = match validated {
+        Ok(result) => result,
         Err(ProviderError::InvalidRequest(message)) => {
             return Err(Box::new(invalid_request_response(
                 state, ctx, account, &message,
@@ -1436,7 +1597,10 @@ fn compatibility_gate(
             "compatibility: serving a lossy request"
         );
     }
-    Ok(CompatibilityCheck { body, report })
+    Ok(CompatibilityCheck {
+        count_prompt,
+        report,
+    })
 }
 
 /// The compatibility headers for one report, as `(name, value)` pairs. Empty
@@ -1509,6 +1673,50 @@ fn transient_response(detail: &str) -> Response {
     response
 }
 
+/// A managed Codex client sends `thread-id`, not `metadata.user_id`. Keep its
+/// session separate from billing, and never use the shared prompt cache key.
+fn picker_session(headers: &HeaderMap, tenant: Option<&str>) -> Option<String> {
+    use sha2::{Digest as _, Sha256};
+    let table = picker_table(headers)?;
+    if !table.split(',').any(|entry| {
+        entry.split_once('=').is_some_and(|(id, value)| {
+            crate::catalog::codex_limits(id.strip_suffix("[1m]").unwrap_or(id)).is_some_and(
+                |(_, max)| value == "?" || value.parse::<u64>().is_ok_and(|n| n > 0 && n <= max),
+            )
+        })
+    }) {
+        return None;
+    }
+    let mut ids = headers.get_all("thread-id").iter();
+    let id = ids.next()?.to_str().ok()?;
+    if ids.next().is_some()
+        || id.len() != 36
+        || !id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+    {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"llmux-codex-thread-v1\0");
+    hash.update(tenant?.as_bytes());
+    hash.update([0]);
+    hash.update(id.to_ascii_lowercase());
+    Some(crate::provider::responses::digest_uuid(
+        hash.finalize().into(),
+    ))
+}
+
+fn picker_table(headers: &HeaderMap) -> Option<&str> {
+    let mut entries = headers.get_all(crate::catalog::CODEX_WINDOWS_HEADER).iter();
+    let table = entries.next()?.to_str().ok()?;
+    (entries.next().is_none() && table.len() <= 2048).then_some(table)
+}
+
 /// Forward one client request upstream: buffer the body (needed for retry),
 /// then run the lease → refresh → rewrite → send → taxonomy loop until the
 /// request is relayed or the pool is exhausted. Once a response starts
@@ -1571,6 +1779,9 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
                 tokens: None,
                 group: None,
                 model: None,
+                context_model: None,
+                codex_context_window: None,
+                codex_session_id: None,
                 effort: None,
                 fast: Some(false),
                 ttfb_ms: None,
@@ -1583,7 +1794,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
                 excerpt: None,
                 tenant,
                 sub_usage: Vec::new(),
-                price_class: crate::pricing::PriceClass::STANDARD,
+                price_class: crate::pricing::PriceClass::NON_INFERENCE,
             });
             // The Gemini API answers in its own envelope; Messages and
             // Responses keep the Anthropic shape they always had here.
@@ -1606,6 +1817,9 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
             tokens: None,
             group: None,
             model: crate::routing::model_from_body(&body),
+            context_model: None,
+            codex_context_window: None,
+            codex_session_id: None,
             effort: None,
             fast: Some(false),
             ttfb_ms: None,
@@ -1617,7 +1831,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
             excerpt: None,
             tenant: tenant.clone(),
             sub_usage: Vec::new(),
-            price_class: crate::pricing::PriceClass::STANDARD,
+            price_class: crate::pricing::PriceClass::NON_INFERENCE,
         });
         ingress::error(endpoint_origin, status, detail)
     };
@@ -1630,6 +1844,18 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
             Ok(decoded) => decoded,
             Err((status, detail)) => return early_error(status, &detail),
         };
+    // Resolve only the opaque label on an assistant text block. The serving
+    // adapter still checks provider ownership; raw capture keeps ingress_body.
+    let body = if native.is_none()
+        && claude_cli(&parts.headers)
+        && parts.uri.path() == "/v1/messages"
+        && parts.method == Method::POST
+        && std::str::from_utf8(&body).is_ok_and(|s| s.contains("ref:"))
+    {
+        restore_late_phases(state, tenant.as_deref(), body)
+    } else {
+        body
+    };
     let log_enabled = state.logger.is_some();
     // Parse the model once (body is buffered) and classify to a backend group.
     // Routing disabled ⇒ group = None (legacy single-slot path); the
@@ -1639,6 +1865,11 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
     // buffered body, same pattern as `model`. The auto-mode adapter also uses
     // its normalized session component to isolate the main-model context.
     let user_id = crate::routing::user_id_from_body(&body);
+    let codex_session_id = if endpoint_origin == crate::tui::Endpoint::OpenAi && user_id.is_none() {
+        picker_session(&parts.headers, tenant.as_deref())
+    } else {
+        None
+    };
     // Message-kind + input excerpt (TUI UI-3 U1): same parse-once-at-entry
     // pattern; rides the RequestFinished event for the activity feed.
     let classified = crate::proxy::classify::classify(&path_query, &body);
@@ -1818,6 +2049,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         // eventual completed row renders. Cloned — the originals move into
         // `ctx` just below.
         user_id: user_id.clone(),
+        codex_session_id: codex_session_id.clone(),
         tenant: tenant.clone(),
         excerpt: classified.excerpt.clone(),
     });
@@ -1844,6 +2076,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         dispatched: None,
         model,
         user_id,
+        codex_session_id,
         tenant,
         kind: Some(classified.kind.to_string()),
         excerpt: classified.excerpt,
@@ -1919,6 +2152,11 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         } else {
             None
         };
+        // Carry the actual lease across the return boundary, never a header
+        // or a guess based on the requested model (which may have retried).
+        if let Some(served) = ctx.served_by {
+            response.extensions_mut().insert(served);
+        }
         ingress::adapt(response, native, capture).await
     } else {
         response
@@ -1992,21 +2230,6 @@ fn native_request(
             .build_native_request(model, super::genai::effort(body), body, credential)
             .map(|req| (req, state.gemini.endpoint().to_string(), Some(true))),
     }
-}
-
-/// A routed title request asks for the captured JSON schema as Responses
-/// `text.format` (strict), on whichever provider serves the route.
-fn with_title_format(
-    route: &Route,
-    (mut request, stream): (crate::provider::ProviderRequest, bool),
-) -> Result<(crate::provider::ProviderRequest, bool), ProviderError> {
-    if let Some(format) = &route.title_format {
-        let mut body: serde_json::Value = serde_json::from_slice(&request.body)
-            .map_err(|e| ProviderError::Convert(e.to_string()))?;
-        body["text"] = serde_json::json!({ "format": format });
-        request.body = Bytes::from(body.to_string());
-    }
-    Ok((request, stream))
 }
 
 async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Response {
@@ -2244,7 +2467,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             return ctx.claude_code_gemini_refusal(state, Some(&account));
         }
         let request_path = ctx.path_query.split('?').next().unwrap_or("").to_string();
-        let count_tokens = request_path == "/v1/messages/count_tokens";
+        let count_tokens = super::classify::is_token_count(&request_path);
 
         // 2. Responses compatibility gate (codex/grok), BEFORE the refresh:
         // a request the flavor cannot carry is answered locally, so a doomed
@@ -2257,12 +2480,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // stays the legacy local estimate in step 4), which also answers a
         // body the adapter refuses before any refresh or project lookup.
         let gate = match responses_flavor(served) {
-            Some(flavor)
-                if matches!(
-                    request_path.as_str(),
-                    "/v1/messages" | "/v1/messages/count_tokens"
-                ) =>
-            {
+            Some(flavor) if count_tokens || request_path == "/v1/messages" => {
                 Some(CompatTarget::Responses {
                     flavor,
                     count_tokens,
@@ -2276,15 +2494,23 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         if let Some(target) = gate {
             match compatibility_gate(state, ctx, &account, served, target) {
                 Ok(check) => {
-                    if count_tokens {
+                    if let Some(prompt) = check.count_prompt {
                         ctx.served_by = Some(served);
                         drop(lease);
+                        let Ok(estimate) = count_prompt(prompt).await else {
+                            ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
+                            return error_response(
+                                StatusCode::BAD_GATEWAY,
+                                "proxy_error",
+                                "local token estimate unavailable",
+                            );
+                        };
                         return translate_count_tokens_response(
                             state,
                             ctx,
                             &account,
                             served,
-                            Some(&check.body),
+                            Some(estimate),
                         );
                     }
                     ctx.compatibility = Some(check.report);
@@ -2296,133 +2522,70 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             }
         }
 
-        if let Some(input) = ctx.responses_input() {
-            let mode = match compatibility_mode(&ctx.headers) {
-                Ok(mode) => mode,
-                Err(detail) => return invalid_request_response(state, ctx, &account, &detail),
-            };
-            let mut report = responses_request::CompatibilityReport::default();
-            if served == BackendGroup::Codex {
-                if input.get("max_output_tokens").is_some_and(|v| !v.is_null()) {
-                    if !input["max_output_tokens"].as_u64().is_some_and(|n| n > 0) {
-                        return invalid_request_response(
-                            state,
-                            ctx,
-                            &account,
-                            "max_output_tokens must be a positive integer",
-                        );
-                    }
-                    report.omitted_fields.push("max_output_tokens");
-                    report.warnings.push("max_output_tokens");
+        // A legacy retry can switch providers. Only this lease's translation,
+        // report and capture hints belong to the attempt we are about to send.
+        let mut translated = None;
+        // Validate and send against the same model and effort, even if the
+        // operator changes the pin while this lease refreshes its token.
+        let grok_shape =
+            (ctx.native.is_some() && served == BackendGroup::Grok).then(|| state.grok.shape());
+        if let Some(native) = &ctx.native {
+            ctx.served_by = Some(served);
+            ctx.native_account = None;
+            ctx.native_upstream = None;
+            ctx.gemini_converter = None;
+            ctx.compatibility = None;
+            let mode = if ctx.responses_input().is_some() {
+                match compatibility_mode(&ctx.headers) {
+                    Ok(mode) => mode,
+                    Err(detail) => return invalid_request_response(state, ctx, &account, &detail),
                 }
             } else {
-                if let Err(detail) = super::responses::messages_request(input) {
-                    return invalid_request_response(state, ctx, &account, &detail);
-                }
-                if served == BackendGroup::Grok {
-                    let normalized = match super::responses::messages_request(input) {
-                        Ok(body) => body,
-                        Err(detail) => {
-                            return invalid_request_response(state, ctx, &account, &detail)
-                        }
-                    };
-                    report = match responses_request::validate_request(
-                        &normalized,
-                        responses_request::ResponsesFlavor::Grok,
-                        false,
-                    ) {
-                        Ok(report) => report,
-                        Err(err) => {
-                            return invalid_request_response(state, ctx, &account, &err.to_string())
-                        }
-                    };
-                }
-                if served == BackendGroup::Claude {
-                    if matches!(
-                        input
-                            .pointer("/reasoning/effort")
-                            .and_then(serde_json::Value::as_str),
-                        Some("minimal" | "ultra" | "persistent" | "disabled")
-                    ) {
-                        report.warnings.push("reasoning.effort");
-                    }
-                    if input.get("max_output_tokens").is_some()
-                        && (input
-                            .pointer("/text/format")
-                            .is_some_and(|f| f["type"] != "text")
-                            || input["tools"].as_array().is_some_and(|tools| {
-                                tools.iter().any(|t| {
-                                    matches!(
-                                        t["type"].as_str(),
-                                        Some("web_search" | "web_search_preview")
-                                    )
-                                })
-                            }))
-                    {
-                        report.warnings.push("max_output_tokens_semantics");
-                    }
-                    if input
-                        .get("service_tier")
-                        .is_some_and(|v| !v.is_null() && v != "auto" && v != "default")
-                    {
-                        return invalid_request_response(
-                            state,
-                            ctx,
-                            &account,
-                            "Claude Agent SDK does not expose service_tier",
-                        );
-                    }
-                    if input.pointer("/text/verbosity").is_some() {
-                        report.omitted_fields.push("text.verbosity");
-                        report.warnings.push("text.verbosity");
-                    }
-                    if input["parallel_tool_calls"] == false {
-                        return invalid_request_response(
-                            state,
-                            ctx,
-                            &account,
-                            "Claude Agent SDK cannot enforce parallel_tool_calls:false",
-                        );
-                    }
-                    for field in ["temperature", "top_p"] {
-                        if input.get(field).is_some_and(|v| !v.is_null()) {
-                            return invalid_request_response(
-                                state,
-                                ctx,
-                                &account,
-                                &format!("Claude Agent SDK does not expose {field}"),
-                            );
-                        }
-                    }
-                    if input
-                        .get("tool_choice")
-                        .is_some_and(|v| !matches!(v.as_str(), Some("auto" | "none")))
-                    {
-                        return invalid_request_response(
-                            state,
-                            ctx,
-                            &account,
-                            "Claude Agent SDK supports tool_choice auto or none",
-                        );
-                    }
-                    if input["input"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|i| i["type"] == "reasoning"))
-                    {
-                        report.omitted_fields.push("reasoning_history");
-                        report.warnings.push("reasoning_history");
+                CompatibilityMode::Compat
+            };
+            let mut report = responses_request::CompatibilityReport::default();
+            if ingress::native_group(native) != Some(served) {
+                let prepared = match ingress::messages_request(native, served, &state.gemini) {
+                    Ok(prepared) => prepared,
+                    Err(detail) => return invalid_request_response(state, ctx, &account, &detail),
+                };
+                report = prepared.report;
+                if let (Some(shape), Some(requested)) = (
+                    grok_shape.as_ref(),
+                    native
+                        .responses()
+                        .and_then(|input| input.pointer("/reasoning/effort"))
+                        .and_then(serde_json::Value::as_str),
+                ) {
+                    let (_, effective) =
+                        crate::provider::grok::effective_request_meta(&prepared.body, shape);
+                    if effective.as_deref().unwrap_or("none") != requested {
+                        report.warn("reasoning.effort");
                     }
                 }
+                translated = Some(prepared.body);
+            } else if ctx
+                .responses_input()
+                .is_some_and(|v| !v["max_output_tokens"].is_null())
+            {
+                // Already validated by Responses decode; native Codex omits it.
+                report.omit("max_output_tokens");
             }
-            if mode == CompatibilityMode::Strict && !report.is_empty() {
-                return invalid_request_response(
-                    state,
-                    ctx,
-                    &account,
-                    &format!("backend cannot preserve: {}", report.warnings.join(",")),
-                );
+            if !report.is_empty() {
+                let report = report.finish();
+                if mode == CompatibilityMode::Strict {
+                    return invalid_request_response(
+                        state,
+                        ctx,
+                        &account,
+                        &format!("backend cannot preserve: {}", report.warnings.join(",")),
+                    );
+                }
+                tracing::warn!(provider = %served, request_id = ctx.request_id,
+                    omitted = %report.omitted_fields.join(","), warnings = %report.warnings.join(","),
+                    "compatibility: serving a lossy request");
+                ctx.compatibility = Some(report);
             }
-            ctx.compatibility = Some(report);
         }
 
         // 3. Proactive refresh: oauth-style tokens (anthropic oauth AND
@@ -2572,7 +2735,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         }
 
         // 4. Non-anthropic accounts (codex, grok, openrouter, gemini) serve the
-        // Messages API only: count_tokens is answered locally with a naive
+        // Messages API only: count_tokens is answered locally with an
         // estimate (no upstream equivalent); any other endpoint is a clear
         // 501.
         //
@@ -2600,7 +2763,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         ctx.served_by = Some(served);
         if messages_only && ctx.native.is_none() {
             let path = request_path.as_str();
-            if path == "/v1/messages/count_tokens" {
+            if count_tokens {
                 // OpenRouter and gemini: the Responses flavors already
                 // answered their count above (pre-refresh), so this arm is
                 // the unchanged legacy estimate for the groups the
@@ -2640,35 +2803,9 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // A native-ingress body goes to its native backend as it is
         // ([`ingress::native_group`]); every other backend is handed its
         // Messages translation and takes the same arm a Messages client would.
-        let serves_native = ctx.native.as_ref().and_then(ingress::native_group) == Some(served);
+        let serves_native = ctx.native.is_some() && translated.is_none();
         let (upstream_req, endpoint) = if let Some(native) = &ctx.native {
-            if serves_native {
-                match native_request(state, native, &credential) {
-                    Ok((req, endpoint, relay)) => {
-                        translate_stream = relay;
-                        (req, endpoint)
-                    }
-                    Err(err) => {
-                        ctx.emit_finished(state, Some(&account), StatusCode::BAD_REQUEST, None);
-                        return error_response(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request_error",
-                            &err.to_string(),
-                        );
-                    }
-                }
-            } else {
-                let body = match ingress::messages_request(native, served) {
-                    Ok(body) => body,
-                    Err(err) => {
-                        ctx.emit_finished(state, Some(&account), StatusCode::BAD_REQUEST, None);
-                        return error_response(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request_error",
-                            &err,
-                        );
-                    }
-                };
+            if let Some(body) = translated {
                 if served == BackendGroup::Claude {
                     let mut body = body;
                     shape_claude_sdk_body(&mut body);
@@ -2702,11 +2839,12 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                             );
                         }
                     }
-                } else if served == BackendGroup::Grok {
-                    match state
-                        .grok
-                        .build_request(body.to_string().as_bytes(), &credential)
-                    {
+                } else if let Some(shape) = &grok_shape {
+                    match state.grok.build_request_with_shape(
+                        body.to_string().as_bytes(),
+                        &credential,
+                        shape,
+                    ) {
                         Ok((req, _)) => {
                             translate_stream = Some(true);
                             (req, state.grok.endpoint().to_string())
@@ -2751,6 +2889,21 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                         Err(err) => return rewrite_error(state, ctx, err.to_string()),
                     }
                 }
+            } else {
+                match native_request(state, native, &credential) {
+                    Ok((req, endpoint, relay)) => {
+                        translate_stream = relay;
+                        (req, endpoint)
+                    }
+                    Err(err) => {
+                        ctx.emit_finished(state, Some(&account), StatusCode::BAD_REQUEST, None);
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            &err.to_string(),
+                        );
+                    }
+                }
             }
         } else if is_translate {
             let built = match served {
@@ -2758,20 +2911,19 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     let request = match ctx.auto_classifier.as_ref().map(|r| (r, &r.target)) {
                         Some((route, Target::Codex(shape))) => state
                             .codex
-                            .build_request_with_shape(&route.body, &credential, shape)
-                            .and_then(|out| with_title_format(route, out)),
+                            .build_request_with_shape(&route.body, &credential, shape),
                         _ => state.codex.build_request(ctx.codex_body(), &credential),
                     };
                     request.map(|out| (out, state.codex.endpoint().to_string()))
                 }
                 BackendGroup::Grok => {
-                    let request = match ctx.auto_classifier.as_ref().map(|r| (r, &r.target)) {
-                        Some((route, Target::Grok(shape))) => state
-                            .grok
-                            .build_request_with_shape(&route.body, &credential, shape)
-                            .and_then(|out| with_title_format(route, out)),
-                        _ => state.grok.build_request(&ctx.body, &credential),
-                    };
+                    let request =
+                        match ctx.auto_classifier.as_ref().map(|r| (r, &r.target)) {
+                            Some((route, Target::Grok(shape))) => state
+                                .grok
+                                .build_request_with_shape(&route.body, &credential, shape),
+                            _ => state.grok.build_request(&ctx.body, &credential),
+                        };
                     request.map(|out| (out, state.grok.endpoint().to_string()))
                 }
                 // A body the adapter refuses was already a local 400 at the
@@ -2931,10 +3083,16 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             },
         };
 
+        // Only the local lease determines which protocol arrived. Never let
+        // a provider's header change metering or select the return adapter.
+        response.headers_mut().remove("x-llmux-native-responses");
         if serves_native && response.status().is_success() {
-            if let Some(native) = &ctx.native {
-                ingress::mark_native_response(native, response.headers_mut());
-            }
+            response.extensions_mut().insert(served);
+            // The Codex subscription gateway can stream without a content type.
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            );
         }
         // 4. Feed rate-limit evidence to the scheduler. If this evidence
         // just pushed the CURRENT account over a threshold, re-evaluate NOW
@@ -4417,50 +4575,19 @@ async fn relay(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.contains("text/event-stream"));
 
+    let delivery =
+        (is_sse && status.is_success() && ctx.native.is_some() && state.events.is_some())
+            .then(ReturnActivity::default);
     let body = if is_sse {
-        let totals = state.totals.clone();
-        let logger = state.logger.clone();
-        let request_id = ctx.request_id;
-        let mut sections = std::mem::take(&mut ctx.sections);
-        let log_enabled = ctx.log_enabled;
-        let events = state.events.clone();
-        let activity_id = ctx.activity_id;
-        let method = ctx.method.to_string();
-        let path = ctx.path_query.clone();
-        let endpoint_origin = ctx.endpoint_origin;
-        let started = ctx.started;
-        let dispatched = ctx.dispatched.unwrap_or(started);
-        let FinishedMeta {
-            group,
-            model,
-            effort,
-            fast,
-        } = ctx.finished_meta(state);
-        let user_id = ctx.user_id.clone();
-        let tenant = ctx.tenant.clone();
-        let kind = ctx.kind.clone();
-        let excerpt = ctx.excerpt.clone();
-        // Raw-io capture (Feature B) for the Claude SSE passthrough: the request
-        // body + a tee of the bytes streamed to the client. The relay keeps TWO
-        // observe-only buffers, both filled AFTER each chunk is forwarded (never
-        // blocks/mutates/slows the client stream): `captured` (8 KiB
-        // `BODY_LOG_LIMIT`, the debug log excerpt) and `raw_captured` (capped at
-        // the configurable `max_body_bytes`, the FULL raw-io payload — decoupled
-        // from the 8 KiB debug cap). Owned here so the closure stays `'static`;
-        // `None` path when capture is disabled.
-        let raw_io_path = ctx.raw_io_path(state).map(std::path::Path::to_path_buf);
-        let raw_io_request = raw_io_path
-            .as_ref()
-            .map(|_| ctx.ingress_body.clone())
-            .unwrap_or_default();
-        let raw_io_req_headers = raw_io_path
-            .as_ref()
-            .map(|_| redacted_header_pairs(&ctx.headers));
-        let raw_io_res_headers = raw_io_path
+        let mut relay = ctx.take_relay_capture(state, &account);
+        relay.activity.delivery = delivery.clone();
+        // Capture the same sanitized headers and byte-identical SSE the client receives.
+        let raw_io_res_headers = relay
+            .raw_io_path
             .as_ref()
             .map(|_| redacted_header_pairs(&headers));
-        let raw_io_group = group.clone();
-        let raw_io_model = model.clone();
+        let raw_io_group = relay.activity.meta.group.clone();
+        let raw_io_model = relay.activity.meta.model.clone();
         let raw_io_max_body = state.config.raw_io.max_body_bytes;
         // The upstream RESPONSE half is byte-identical to the client's here (no
         // transform), so it is filled from the same tee; only the REQUEST half
@@ -4485,25 +4612,28 @@ async fn relay(
                     false,
                     timing.saw_error_event,
                 );
-                totals.record_usage(&account, &usage);
+                relay.totals.record_usage(&account, &usage);
                 // Best-effort: write the raw record from the FULL raw-io tee
                 // (whatever was captured, even on a mid-stream disconnect/error).
                 // `raw_captured` carries the bounded prefix + the total streamed
                 // length, so an over-cap body is marker-truncated accurately.
                 crate::proxy::raw_io::capture_streamed(
-                    raw_io_path.as_deref(),
-                    activity_id,
+                    relay.raw_io_path.as_deref(),
+                    relay.activity.activity_id,
                     raw_io_group,
                     raw_io_model,
                     Some(account.0.clone()),
                     Some(lease.lane().pool.0.clone()),
                     Some(status.as_u16()),
-                    Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-                    &raw_io_request,
+                    Some(
+                        u64::try_from(relay.activity.started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    ),
+                    &relay.raw_io_request,
                     raw_captured.bytes(),
                     raw_captured.total(),
                     raw_io_max_body,
-                    raw_io_req_headers,
+                    relay.raw_io_req_headers,
                     raw_io_res_headers,
                     raw_io_upstream_meta.map(|m| {
                         m.into_raw(
@@ -4516,50 +4646,25 @@ async fn relay(
                         )
                     }),
                 );
-                if log_enabled {
-                    sections.push(format!(
+                if relay.log_enabled {
+                    relay.sections.push(format!(
                         "=== RESPONSE BODY (streamed, first {} bytes) ===\n{}",
                         captured.len(),
                         String::from_utf8_lossy(&captured)
                     ));
                     if let Some(error) = error {
-                        sections.push(format!("=== ERROR ===\nstream aborted: {error}"));
+                        relay
+                            .sections
+                            .push(format!("=== ERROR ===\nstream aborted: {error}"));
                     }
-                    if let Some(logger) = logger {
-                        logger.write(request_id, sections);
+                    if let Some(logger) = relay.logger {
+                        logger.write(relay.request_id, relay.sections);
                     }
                 }
-                if let Some(events) = events {
-                    let _ = events.try_send(ActivityEvent::RequestFinished {
-                        id: activity_id,
-                        endpoint: endpoint_origin,
-                        method,
-                        path,
-                        account: Some(account.0.clone()),
-                        pool: Some(lease.lane().pool.0.clone()),
-                        status: status.as_u16(),
-                        duration: started.elapsed(),
-                        tokens: Some(token_counts(&usage)),
-                        group,
-                        // A fallback-served turn is booked under the model
-                        // that served it (its top-level usage is that one's).
-                        model: usage.served_model.clone().or(model),
-                        effort,
-                        fast: Some(usage.served_fast.unwrap_or(fast)),
-                        ttfb_ms: timing.first_byte.map(|at| ms_since(dispatched, at)),
-                        ttft_ms: timing.first_content.map(|at| ms_since(dispatched, at)),
-                        // Fixed INSIDE the pump at upstream EOF — finish-side
-                        // raw-io/log work never inflates the span.
-                        gen_ms: timing.gen_ms(),
-                        aborted: upstream_error,
-                        user_id,
-                        kind,
-                        excerpt,
-                        tenant,
-                        sub_usage: usage.sub_usage,
-                        price_class: served_class(usage.unbilled_refusal, usage.us_inference),
-                    });
-                }
+                let class = served_class(usage.unbilled_refusal, usage.us_inference);
+                relay
+                    .activity
+                    .finish(status, usage, class, timing, upstream_error);
                 // The lease (and its in-flight pin) lives exactly as long as
                 // the stream: dropped here, when the relay finishes.
                 drop(lease);
@@ -4606,51 +4711,50 @@ async fn relay(
             Some(&headers),
             upstream_raw,
         );
-        ctx.emit_finished_usage(state, Some(&account), status, usage);
+        ctx.emit_finished(state, Some(&account), status, Some(usage));
         drop(lease);
         axum::body::Body::from(bytes)
     };
 
     let mut out = Response::new(body);
+    if let Some(delivery) = delivery {
+        out.extensions_mut().insert(delivery);
+    }
     *out.status_mut() = status;
     *out.headers_mut() = headers;
     out
 }
 
-/// `/v1/messages/count_tokens` on a codex, grok or openrouter account: no
-/// upstream equivalent — answer locally with a naive chars/4 estimate (good
-/// enough for Claude Code's context-window bookkeeping, and strictly better
-/// than an error). OpenRouter genuinely 404s that path (live probe
-/// 2026-08-21), so this is not a convenience for it but a correctness fix.
-///
-/// For the Responses flavors the body arrives pre-validated (`validated`):
-/// the shapes with no honest estimate were already refused with a 400, so
-/// what reaches here is a number the caller may act on — and it is labeled as
-/// an estimate on the way out. "Better than an error" stops being true once
-/// the alternative is a fabricated count.
-///
-/// Deliberately NOT codex-traced: it makes no upstream call, so there is no
-/// "hung vs completed" question and no real upstream usage to record — the
-/// trace exists to diagnose the `/v1/messages` relay path. Tracing it would
-/// only add instant, usage-less noise to the file.
+/// Bound CPU work independently of inference. The permit follows the worker
+/// even if the waiting HTTP client disconnects after the job has started.
+async fn count_prompt(prompt: responses_request::Prompt) -> Result<u64, ProviderError> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let permit = SLOTS
+        .acquire()
+        .await
+        .map_err(|_| ProviderError::Convert("count queue closed".into()))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        prompt.estimate()
+    })
+    .await
+    .map_err(|_| ProviderError::Convert("local count worker failed".into()))
+}
+
+/// Local counts never create inference usage. Gemini and OpenRouter retain
+/// the original source heuristic; Responses preflight supplies its own count.
 fn translate_count_tokens_response(
     state: &AppState,
     ctx: &mut ForwardContext,
     account: &AccountId,
     served: BackendGroup,
-    validated: Option<&serde_json::Value>,
+    validated: Option<u64>,
 ) -> Response {
-    // `Some` = the Responses compatibility gate already parsed AND validated
-    // this body (rejecting the shapes that have no honest estimate, e.g.
-    // images), so the number is answerable and rides in a header that names
-    // it an estimate. `None` = OpenRouter's untouched legacy path, including
-    // its historical `1` fallback for a body it cannot parse.
-    let estimate = match validated {
-        Some(body) => responses::estimate_input_tokens(body),
-        None => serde_json::from_slice::<serde_json::Value>(&ctx.body)
+    let estimate = validated.unwrap_or_else(|| {
+        serde_json::from_slice::<serde_json::Value>(&ctx.body)
             .map(|v| responses::estimate_input_tokens(&v))
-            .unwrap_or(1),
-    };
+            .unwrap_or(1)
+    });
     ctx.log(format!(
         "=== RESPONSE ({served} count_tokens estimate: {estimate}) ==="
     ));
@@ -4663,10 +4767,6 @@ fn translate_count_tokens_response(
         HeaderValue::from_static("application/json"),
     );
     if validated.is_some() {
-        // A LABEL, not a second copy of the number: `input_tokens` already
-        // carries the value, and repeating it would say nothing about how it
-        // was produced. This header is the provenance — a local chars/4
-        // heuristic, never a tokenizer's count.
         response
             .headers_mut()
             .insert(TOKEN_COUNT_HEADER, HeaderValue::from_static("estimate"));
@@ -4681,33 +4781,38 @@ fn translate_count_tokens_response(
 /// through this one type.
 #[derive(Debug)]
 enum TranslateConverter {
-    Responses(responses::ResponsesSseConverter),
-    Gemini(gemini::GeminiSseConverter),
+    Responses(Box<responses::ResponsesSseConverter>),
+    Gemini(Box<gemini::GeminiSseConverter>),
     /// The Gemini API ingress served natively by the gemini group: Cloud
     /// Code frames in, public genai frames out (not Anthropic SSE — the
     /// ingress's `adapt` relays them as they are). Always streamed, so the
     /// aggregate path never sees it.
-    GenAi(super::genai::response::NativeStream),
+    GenAi(Box<super::genai::response::NativeStream>),
 }
 
 impl From<responses::ResponsesSseConverter> for TranslateConverter {
     fn from(converter: responses::ResponsesSseConverter) -> Self {
-        Self::Responses(converter)
+        Self::Responses(Box::new(converter))
     }
 }
 
 impl From<gemini::GeminiSseConverter> for TranslateConverter {
     fn from(converter: gemini::GeminiSseConverter) -> Self {
-        Self::Gemini(converter)
+        Self::Gemini(Box::new(converter))
     }
 }
 
 impl TranslateConverter {
-    /// See `ResponsesSseConverter::with_safeguards_requested`.
-    fn with_safeguards_requested(self, requested: bool) -> Self {
+    fn for_client(self, endpoint: crate::tui::Endpoint, safeguards: bool) -> Self {
         match self {
-            Self::Responses(c) => Self::Responses(c.with_safeguards_requested(requested)),
-            Self::Gemini(c) => Self::Gemini(c.with_safeguards_requested(requested)),
+            Self::Responses(mut c) => {
+                c.endpoint = endpoint;
+                Self::Responses(Box::new(c.with_safeguards_requested(safeguards)))
+            }
+            Self::Gemini(mut c) => {
+                c.endpoint = endpoint;
+                Self::Gemini(Box::new(c.with_safeguards_requested(safeguards)))
+            }
             Self::GenAi(c) => Self::GenAi(c),
         }
     }
@@ -4729,6 +4834,11 @@ impl TranslateConverter {
             Self::Gemini(c) => c.error_message(),
             Self::GenAi(c) => c.error_message(),
         }
+    }
+
+    /// The provider refused the request itself, so a resend cannot help.
+    fn rejected(&self) -> bool {
+        matches!(self, Self::Responses(c) if c.rejected())
     }
 
     /// Verbatim upstream usage object, for the trace.
@@ -4759,6 +4869,14 @@ impl sse::SseTransform for TranslateConverter {
         }
     }
 
+    fn on_unconfirmed(&mut self, event: &str, reason: sse::Unconfirmed) -> Vec<u8> {
+        match self {
+            Self::Responses(c) => c.on_unconfirmed(event, reason),
+            Self::Gemini(c) => c.on_unconfirmed(event, reason),
+            Self::GenAi(c) => c.on_unconfirmed(event, reason),
+        }
+    }
+
     fn on_end(&mut self) -> Vec<u8> {
         match self {
             Self::Responses(c) => c.on_end(),
@@ -4776,6 +4894,28 @@ impl sse::SseTransform for TranslateConverter {
     }
 }
 
+fn phase_session(
+    state: &AppState,
+    tenant: Option<&str>,
+    body: &serde_json::Value,
+) -> Option<responses::PhaseSession> {
+    let identity = super::auto_classifier::identity(tenant, body)?;
+    Some(responses::PhaseSession::new(
+        state.late_phases.clone(),
+        identity,
+    ))
+}
+
+fn restore_late_phases(state: &AppState, tenant: Option<&str>, body: Bytes) -> Bytes {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return body;
+    };
+    if phase_session(state, tenant, &value).is_some_and(|session| session.restore(&mut value)) {
+        return Bytes::from(value.to_string());
+    }
+    body
+}
+
 /// The converter for one translate-path response, by served group: grok and
 /// gemini from their providers, codex (or the auto classifier's pinned
 /// model) otherwise. Gemini reuses the `(stamp, sessionId)` recorded at
@@ -4790,40 +4930,57 @@ fn translate_converter(
     if served == BackendGroup::Gemini
         && matches!(ctx.native, Some(ingress::NativeInput::GenAi { .. }))
     {
-        return TranslateConverter::GenAi(Default::default());
+        return TranslateConverter::GenAi(Box::default());
     }
     // Parsed once for every per-request knob below.
     let body =
         serde_json::from_slice::<serde_json::Value>(&ctx.body).unwrap_or(serde_json::Value::Null);
-    // The backend's reasoning goes back to the client only when it asked for
-    // thinking (spec §R4); the classifier's pinned route never does.
-    let replay = |flavor| responses::requests_thinking(&body).then_some(flavor);
-    let converter = match served {
-        BackendGroup::Grok => TranslateConverter::from(match &ctx.auto_classifier {
-            Some(route) => {
-                responses::ResponsesSseConverter::with_model(route.meta().0).with_tag("grok")
-            }
-            None => state
-                .grok
-                .converter()
-                .with_reasoning_replay(replay(responses::ResponsesFlavor::Grok)),
-        }),
-        BackendGroup::Gemini => {
-            let (stamp, session_id) = ctx
-                .gemini_converter
-                .clone()
-                .unwrap_or_else(|| gemini_converter_keys(state, &body));
-            TranslateConverter::from(state.gemini.converter(stamp, session_id))
-        }
-        _ => TranslateConverter::from(match &ctx.auto_classifier {
-            Some(route) => responses::ResponsesSseConverter::with_model(route.meta().0),
-            None => state
-                .codex
-                .converter()
-                .with_reasoning_replay(replay(responses::ResponsesFlavor::Codex)),
-        }),
+    let converter = if served == BackendGroup::Gemini {
+        let (stamp, session_id) = ctx
+            .gemini_converter
+            .clone()
+            .unwrap_or_else(|| gemini_converter_keys(state, &body));
+        TranslateConverter::from(state.gemini.converter(stamp, session_id))
+    } else {
+        // A routed coding helper still uses its caller's tools. Only the
+        // monitor and tool-free utility prompts skip conversation replay.
+        let flavor = if served == BackendGroup::Grok {
+            responses::ResponsesFlavor::Grok
+        } else {
+            responses::ResponsesFlavor::Codex
+        };
+        let converter = match &ctx.auto_classifier {
+            Some(route) => responses::ResponsesSseConverter::with_model(route.meta().0)
+                .with_tag(flavor.label()),
+            None if served == BackendGroup::Grok => state.grok.converter(),
+            None => state.codex.converter(),
+        };
+        let claude_code = ctx.native.is_none() && claude_cli(&ctx.headers);
+        let replay = ctx.auto_classifier.is_none()
+            || body["tools"].as_array().is_some_and(|t| !t.is_empty());
+        let phase = replay && (claude_code || ctx.responses_input().is_some());
+        let session = if claude_code && phase && body["stream"] == true {
+            phase_session(state, ctx.tenant.as_deref(), &body)
+        } else {
+            None
+        };
+        let converter = if ctx.responses_input().is_some() {
+            converter.with_indexed_return()
+        } else {
+            converter.with_client_delivery(claude_code, session)
+        };
+        TranslateConverter::from(
+            converter
+                .with_reasoning_replay(
+                    (replay && responses::requests_thinking(&body)).then_some(flavor),
+                )
+                .with_phase_replay(phase.then_some(flavor)),
+        )
     };
-    converter.with_safeguards_requested(responses::requests_tool_use_review_value(&body))
+    converter.for_client(
+        ctx.endpoint_origin,
+        responses::requests_tool_use_review_value(&body),
+    )
 }
 
 /// `(client model stamp, sessionId)` for the gemini converter answering a
@@ -4990,53 +5147,19 @@ async fn relay_translate(
     }
 
     if client_stream && ctx.auto_classifier.as_ref().is_none_or(|r| !r.is_monitor()) {
-        // Streaming transform relay: upstream Responses events in, Anthropic
-        // SSE out. Usage accounting runs on the EMITTED events (converter
-        // totals), so the dashboard keeps working.
+        // Account from the converter's measurements, never from the public
+        // Messages counters, which may include schema-required placeholders.
         let converter = translate_converter(state, ctx, served);
-        let totals = state.totals.clone();
-        let logger = state.logger.clone();
-        let request_id = ctx.request_id;
-        let mut sections = std::mem::take(&mut ctx.sections);
-        let log_enabled = ctx.log_enabled;
-        let events = state.events.clone();
-        let activity_id = ctx.activity_id;
-        let method = ctx.method.to_string();
-        let path = ctx.path_query.clone();
-        let endpoint_origin = ctx.endpoint_origin;
-        let started = ctx.started;
-        let dispatched = ctx.dispatched.unwrap_or(started);
-        let FinishedMeta {
-            group,
-            model,
-            effort,
-            fast,
-        } = ctx.finished_meta(state);
-        let user_id = ctx.user_id.clone();
-        let tenant = ctx.tenant.clone();
-        let kind = ctx.kind.clone();
-        let excerpt = ctx.excerpt.clone();
-        // Raw-io capture (Feature B) for the codex streaming path: the request
-        // body + a tee of the Anthropic-SSE bytes EMITTED to the client. The
-        // relay keeps TWO observe-only buffers, both filled after each chunk is
-        // forwarded (never blocks/mutates/slows the client stream): `captured`
-        // (8 KiB `BODY_LOG_LIMIT`, debug log excerpt) and `raw_captured`
-        // (`max_body_bytes`, the FULL raw-io payload — decoupled from the 8 KiB
-        // debug cap). Owned for the `'static` closure; `None` when disabled.
-        let raw_io_path = ctx.raw_io_path(state).map(std::path::Path::to_path_buf);
-        let raw_io_request = raw_io_path
-            .as_ref()
-            .map(|_| ctx.ingress_body.clone())
-            .unwrap_or_default();
-        let raw_io_req_headers = raw_io_path
-            .as_ref()
-            .map(|_| redacted_header_pairs(&ctx.headers));
+        let mut relay = ctx.take_relay_capture(state, &account);
+        let delivery =
+            (ctx.native.is_some() && state.events.is_some()).then(ReturnActivity::default);
+        relay.activity.delivery = delivery.clone();
         // 4-payload split (UI-8): the transform relay synthesizes its own SSE
         // response, so the CLIENT response headers are the synthesized ones
         // (mirroring what `out` sets below); the upstream's real headers
         // (request ids, ratelimits) ride in the record's `upstream` half.
         let compat_pairs = compatibility_header_pairs(ctx.compatibility.as_ref());
-        let raw_io_res_headers = raw_io_path.as_ref().map(|_| {
+        let raw_io_res_headers = relay.raw_io_path.as_ref().map(|_| {
             let mut pairs = vec![
                 ("content-type".to_string(), "text/event-stream".to_string()),
                 ("cache-control".to_string(), "no-cache".to_string()),
@@ -5051,16 +5174,17 @@ async fn relay_translate(
             pairs.extend(redacted_header_pairs(&quota_headers));
             pairs
         });
-        let raw_io_upstream_res_headers = raw_io_path
+        let raw_io_upstream_res_headers = relay
+            .raw_io_path
             .as_ref()
             .map(|_| redacted_header_pairs(response.headers()));
-        let raw_io_group = group.clone();
-        let raw_io_model = model.clone();
+        let raw_io_group = relay.activity.meta.group.clone();
+        let raw_io_model = relay.activity.meta.model.clone();
         let raw_io_max_body = state.config.raw_io.max_body_bytes;
         // With capture off, a 0 tee limit keeps the relay from copying (and
         // pinning up to 2×max_body_bytes of) stream bytes that `finish` would
         // only throw away (hotpath review).
-        let raw_io_tee_limit = if raw_io_path.is_some() {
+        let raw_io_tee_limit = if relay.raw_io_path.is_some() {
             raw_io_max_body
         } else {
             0
@@ -5088,7 +5212,7 @@ async fn relay_translate(
                     converter.error_message().is_some(),
                     timing.saw_error_event,
                 );
-                totals.record_usage(&account, &usage);
+                relay.totals.record_usage(&account, &usage);
                 // Raw-io capture: request + the FULL emitted-SSE tee (best-effort;
                 // on a client disconnect we still record whatever was delivered).
                 // `raw_captured` carries the bounded prefix + the total emitted
@@ -5106,26 +5230,29 @@ async fn relay_translate(
                     )
                 });
                 crate::proxy::raw_io::capture_streamed(
-                    raw_io_path.as_deref(),
-                    activity_id,
+                    relay.raw_io_path.as_deref(),
+                    relay.activity.activity_id,
                     raw_io_group,
                     raw_io_model,
                     Some(account.0.clone()),
                     Some(lease.lane().pool.0.clone()),
                     Some(StatusCode::OK.as_u16()),
-                    Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-                    &raw_io_request,
+                    Some(
+                        u64::try_from(relay.activity.started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    ),
+                    &relay.raw_io_request,
                     raw_captured.bytes(),
                     raw_captured.total(),
                     raw_io_max_body,
-                    raw_io_req_headers,
+                    relay.raw_io_req_headers,
                     raw_io_res_headers,
                     upstream_raw,
                 );
                 // Codex trace: terminal outcome of the streamed request. A
                 // client disconnect mid-stream, an upstream stream error, or a
                 // clean completion are distinct outcomes for diagnosis.
-                let duration_ms = started.elapsed().as_millis();
+                let duration_ms = relay.activity.started.elapsed().as_millis();
                 let upstream_events = converter.events_seen();
                 if client_gone {
                     trace.write_client_disconnect(upstream_events, duration_ms);
@@ -5138,51 +5265,36 @@ async fn relay_translate(
                 } else {
                     trace.write_completed(converter.raw_usage(), upstream_events, duration_ms);
                 }
-                if log_enabled {
-                    sections.push(format!(
+                if relay.log_enabled {
+                    relay.sections.push(format!(
                         "=== RESPONSE BODY (translate→anthropic, first {} bytes) ===\n{}",
                         captured.len(),
                         String::from_utf8_lossy(&captured)
                     ));
                     if let Some(error) = error {
-                        sections.push(format!("=== ERROR ===\nstream aborted: {error}"));
+                        relay
+                            .sections
+                            .push(format!("=== ERROR ===\nstream aborted: {error}"));
                     }
-                    if let Some(logger) = logger {
-                        logger.write(request_id, sections);
+                    if let Some(logger) = relay.logger {
+                        logger.write(relay.request_id, relay.sections);
                     }
                 }
-                if let Some(events) = events {
-                    let _ = events.try_send(ActivityEvent::RequestFinished {
-                        id: activity_id,
-                        endpoint: endpoint_origin,
-                        method,
-                        path,
-                        account: Some(account.0.clone()),
-                        pool: Some(lease.lane().pool.0.clone()),
-                        status: StatusCode::OK.as_u16(),
-                        duration: started.elapsed(),
-                        tokens: Some(token_counts(&usage)),
-                        group,
-                        model,
-                        effort,
-                        fast: Some(usage.served_fast.unwrap_or(fast)),
-                        ttfb_ms: timing.first_byte.map(|at| ms_since(dispatched, at)),
-                        ttft_ms: timing.first_content.map(|at| ms_since(dispatched, at)),
-                        gen_ms: timing.gen_ms(),
-                        aborted: upstream_error,
-                        user_id,
-                        kind,
-                        excerpt,
-                        tenant,
-                        sub_usage: usage.sub_usage,
-                        price_class: crate::pricing::PriceClass::STANDARD,
-                    });
-                }
+                relay.activity.finish(
+                    StatusCode::OK,
+                    usage,
+                    crate::pricing::PriceClass::STANDARD,
+                    timing,
+                    upstream_error,
+                );
                 // Lease pinned for the stream's whole lifetime, as always.
                 drop(lease);
             },
         );
         let mut out = Response::new(body);
+        if let Some(delivery) = delivery {
+            out.extensions_mut().insert(delivery);
+        }
         out.headers_mut().extend(quota_headers);
         *out.status_mut() = StatusCode::OK;
         out.headers_mut().insert(
@@ -5214,6 +5326,7 @@ async fn relay_translate(
     let mut timing = sse::StreamTiming::default();
     let mut stream = Box::pin(response.bytes_stream());
     let mut classifier_bytes = 0usize;
+    let mut transport_error = None;
     while let Some(item) = stream.next().await {
         match item {
             Ok(chunk) => {
@@ -5232,50 +5345,56 @@ async fn relay_translate(
                 if let Some(tee) = upstream_tee.as_mut() {
                     tee.push(&chunk);
                 }
-                for event in events.push(&chunk) {
-                    let out = converter.on_event(&event);
-                    timing.on_payload(&out);
+                for frame in events.frames(&chunk, false) {
+                    timing.on_payload(&frame.transform(&mut converter, false));
                 }
             }
             Err(err) => {
-                // Nothing was sent to the client yet — transient.
-                ctx.log(format!("=== ERROR ===\ncodex stream read failed: {err}"));
-                ctx.flush_log(state);
-                trace.write_error(
-                    &format!("codex upstream stream failed: {err}"),
-                    converter.events_seen(),
-                    ctx.started.elapsed().as_millis(),
-                );
-                ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                drop(lease);
-                return transient_response(&format!("codex upstream stream failed: {err}"));
+                transport_error = Some(err);
+                break;
             }
         }
     }
     timing.on_stream_end();
-    if let Some(rest) = events.take_remainder() {
-        let out = converter.on_event(&rest);
-        timing.on_payload(&out);
+    for frame in events.frames(&[], true) {
+        timing.on_payload(&frame.transform(&mut converter, transport_error.is_some()));
     }
-    let _ = converter.on_end();
+    timing.on_payload(&converter.on_end());
     let usage = converter.usage();
     state.totals.record_usage(&account, &usage);
+    if let Some(err) = transport_error {
+        // No body has gone to the client, but the provider may already have
+        // reported billable usage. Keep the transient HTTP failure either way.
+        let message = format!("codex upstream stream failed: {err}");
+        ctx.log(format!("=== ERROR ===\n{message}"));
+        ctx.flush_log(state);
+        trace.write_error(
+            &message,
+            converter.events_seen(),
+            ctx.started.elapsed().as_millis(),
+        );
+        let class = served_class(usage.unbilled_refusal, usage.us_inference);
+        ctx.activity(state, Some(&account)).finish(
+            StatusCode::BAD_GATEWAY,
+            usage,
+            class,
+            timing,
+            true,
+        );
+        return transient_response(&message);
+    }
     // Capture converter-level trace detail BEFORE into_message_json consumes it.
     let trace_raw_usage = converter.raw_usage().cloned();
     let trace_events_seen = converter.events_seen();
     let trace_duration_ms = ctx.started.elapsed().as_millis();
     let error_message = converter.error_message().map(str::to_string);
+    let rejected = converter.rejected();
     let result = match converter.into_message_json() {
         Some(mut message) => {
             if let Some(route) = &ctx.auto_classifier {
                 if let Err(detail) = route.finish(&mut message) {
                     trace.write_error(detail, trace_events_seen, trace_duration_ms);
-                    ctx.emit_finished(
-                        state,
-                        Some(&account),
-                        StatusCode::BAD_GATEWAY,
-                        Some(token_counts(&usage)),
-                    );
+                    ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, Some(usage));
                     return error_response(StatusCode::BAD_GATEWAY, "api_error", detail);
                 }
             }
@@ -5328,17 +5447,6 @@ async fn relay_translate(
                 Some(&client_headers),
                 upstream_raw,
             );
-            ctx.emit_finished_timed(
-                state,
-                Some(&account),
-                StatusCode::OK,
-                Some(token_counts(&usage)),
-                usage.sub_usage,
-                usage.served_model,
-                served_class(usage.unbilled_refusal, usage.us_inference),
-                usage.served_fast,
-                timing,
-            );
             let mut out = Response::new(axum::body::Body::from(message_bytes));
             *out.headers_mut() = client_headers;
             out
@@ -5348,18 +5456,21 @@ async fn relay_translate(
                 error_message.unwrap_or_else(|| "codex upstream produced no response".into());
             ctx.log(format!("=== ERROR ===\n{message}"));
             trace.write_error(&message, trace_events_seen, trace_duration_ms);
-            // A failed or cut-short turn still burned the tokens its terminal
-            // event reported (the converter folded them; `raw_usage` says
-            // whether there were any) — book them like the streamed leg does.
-            ctx.emit_finished(
-                state,
-                Some(&account),
-                StatusCode::BAD_GATEWAY,
-                trace_raw_usage.is_some().then(|| token_counts(&usage)),
-            );
-            error_response(StatusCode::BAD_GATEWAY, "api_error", &message)
+            // A failed or cut-short turn still bills the usage it reported.
+            // on_end can also detect a failure after the final upstream chunk.
+            timing.saw_error_event = true;
+            let (status, kind) = if rejected {
+                (StatusCode::BAD_REQUEST, "invalid_request_error")
+            } else {
+                (StatusCode::BAD_GATEWAY, "api_error")
+            };
+            error_response(status, kind, &message)
         }
     };
+    let class = served_class(usage.unbilled_refusal, usage.us_inference);
+    let aborted = timing.saw_error_event;
+    ctx.activity(state, Some(&account))
+        .finish(result.status(), usage, class, timing, aborted);
     ctx.flush_log(state);
     drop(lease);
     result
@@ -5419,14 +5530,8 @@ fn usage_from_json_body(body: &[u8]) -> sse::StreamUsage {
             .into_iter()
             .unzip();
     sse::StreamUsage {
-        input_tokens: usage
-            .get("input_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-        output_tokens: usage
-            .get("output_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
+        input_tokens: usage["input_tokens"].as_u64(),
+        output_tokens: usage["output_tokens"].as_u64(),
         // Cache counters present only when the upstream reported them (req8/9).
         cache_read_input_tokens: usage
             .get("cache_read_input_tokens")
@@ -5449,10 +5554,7 @@ fn usage_from_json_body(body: &[u8]) -> sse::StreamUsage {
             value
                 .pointer("/stop_details/category")
                 .and_then(serde_json::Value::as_str),
-            usage
-                .get("output_tokens")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
+            usage["output_tokens"].as_u64(),
             false,
         ),
         // Claude fast mode and US-only inference, as served.
@@ -5481,14 +5583,23 @@ fn served_class(unbilled_refusal: bool, us_inference: bool) -> crate::pricing::P
 
 /// Map observed stream usage into the activity-event token counts, carrying the
 /// optional cache counters through to the model-usage rows.
+fn reported_tokens(usage: &sse::StreamUsage) -> Option<TokenCounts> {
+    (usage.input_tokens.is_some()
+        || usage.output_tokens.is_some()
+        || usage.cache_read_input_tokens.is_some()
+        || usage.cache_creation_input_tokens.is_some()
+        || usage.web_search_requests.is_some()
+        || usage.unbilled_refusal)
+        .then(|| token_counts(usage))
+}
+
 fn token_counts(usage: &sse::StreamUsage) -> TokenCounts {
     TokenCounts {
-        input: usage.input_tokens,
-        output: usage.output_tokens,
         cache_read: usage.cache_read_input_tokens,
         cache_creation: usage.cache_creation_input_tokens,
         cache_creation_extended: usage.cache_creation_extended,
         web_search_requests: usage.web_search_requests,
+        ..TokenCounts::measured(usage.input_tokens, usage.output_tokens)
     }
 }
 
@@ -5517,7 +5628,7 @@ mod tests {
         for category in [r#""cyber""#, "null"] {
             let usage = usage_from_json_body(body(category, 0).as_bytes());
             assert!(usage.unbilled_refusal, "{category}");
-            assert_eq!(usage.input_tokens, 412);
+            assert_eq!(usage.input_tokens, Some(412));
         }
         for category in crate::proxy::sse::BILLED_REFUSAL_CATEGORIES {
             let usage = usage_from_json_body(body(&format!("\"{category}\""), 0).as_bytes());
@@ -5587,6 +5698,7 @@ mod tests {
         assert_eq!(
             token_counts(&usage),
             TokenCounts {
+                missing: Default::default(),
                 input: 1760,
                 output: 531,
                 cache_read: Some(412),
@@ -5600,6 +5712,7 @@ mod tests {
             vec![crate::tui::SubUsage {
                 model: Some("claude-fable-5-1".into()),
                 tokens: TokenCounts {
+                    missing: Default::default(),
                     input: 823,
                     output: 1612,
                     cache_read: Some(0),
@@ -5638,7 +5751,10 @@ mod tests {
         };
         let unbilled = usage_from_json_body(body("cyber").as_bytes());
         assert_eq!(unbilled.served_model.as_deref(), Some("claude-opus-4-8"));
-        assert_eq!((unbilled.input_tokens, unbilled.output_tokens), (412, 264));
+        assert_eq!(
+            (unbilled.input_tokens, unbilled.output_tokens),
+            (Some(412), Some(264))
+        );
         assert!(unbilled.sub_usage.is_empty(), "{:?}", unbilled.sub_usage);
         let billed = usage_from_json_body(body("bio").as_bytes());
         assert_eq!(billed.served_model.as_deref(), Some("claude-opus-4-8"));
@@ -5647,6 +5763,7 @@ mod tests {
             vec![crate::tui::SubUsage {
                 model: Some("claude-fable-5".into()),
                 tokens: TokenCounts {
+                    missing: Default::default(),
                     input: 535,
                     output: 0,
                     cache_read: None,
@@ -5931,6 +6048,7 @@ mod tests {
             dispatched: Some(std::time::Instant::now()),
             model: Some(model.to_string()),
             user_id: None,
+            codex_session_id: None,
             kind: None,
             excerpt: None,
             tenant: None,
@@ -5942,6 +6060,140 @@ mod tests {
             auto_classifier: None,
             gemini_converter: None,
         }
+    }
+
+    #[test]
+    fn relay_capture_keeps_original_input_and_served_attribution_separate() {
+        let mut state = test_state("http://127.0.0.1:9", vec![]);
+        state.raw_io_path = Some("unused.jsonl".into());
+        let mut ctx = ctx_for_group("or-free", BackendGroup::Claude);
+        ctx.served_by = Some(BackendGroup::OpenRouter);
+        ctx.tenant = Some("client-a".into());
+        ctx.user_id = Some("user-b".into());
+        ctx.request_id = 11;
+        ctx.activity_id = 42;
+        ctx.dispatched = None;
+        ctx.log_enabled = true;
+        ctx.log("request".into());
+        ctx.ingress_body = Bytes::from_static(br#"{"model":"or-free","stream":true}"#);
+        ctx.headers
+            .insert("x-api-key", HeaderValue::from_static("test-only"));
+
+        let relay = ctx.take_relay_capture(&state, &AccountId("test".into()));
+        assert!(ctx.sections.is_empty());
+        assert!(relay.log_enabled);
+        assert_eq!(relay.sections, ["request"]);
+        assert_eq!((relay.request_id, relay.activity.activity_id), (11, 42));
+        assert_eq!(relay.activity.dispatched, ctx.started);
+        assert_eq!(relay.activity.tenant, ctx.tenant);
+        assert_eq!(relay.activity.user_id, ctx.user_id);
+        assert_eq!(relay.activity.meta.group.as_deref(), Some("openrouter"));
+        assert_eq!(
+            relay.activity.meta.model.as_deref(),
+            Some("openrouter/free")
+        );
+        assert_eq!(relay.activity.context_model.as_deref(), Some("or-free"));
+        assert_eq!(relay.raw_io_path, state.raw_io_path);
+        assert_eq!(relay.raw_io_request, ctx.ingress_body);
+        assert_eq!(
+            relay.raw_io_req_headers,
+            Some(vec![("x-api-key".into(), "•••redacted".into())])
+        );
+    }
+
+    #[test]
+    fn relay_capture_skips_raw_input_when_disabled_or_owned_by_native_ingress() {
+        let mut state = test_state("http://127.0.0.1:9", vec![]);
+        state.raw_io_path = Some("unused.jsonl".into());
+        let mut ctx = ctx_for_group("or-free", BackendGroup::OpenRouter);
+        ctx.served_by = Some(BackendGroup::OpenRouter);
+        ctx.ingress_body = ctx.body.clone();
+        ctx.headers.insert(
+            crate::catalog::CODEX_WINDOWS_HEADER,
+            HeaderValue::from_static("or-free=100000"),
+        );
+        let no_raw_input = |relay: &RelayCapture| {
+            assert!(relay.raw_io_path.is_none());
+            assert!(relay.raw_io_request.is_empty());
+            assert!(relay.raw_io_req_headers.is_none());
+        };
+        state
+            .settings_live
+            .raw_io_enabled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        no_raw_input(&ctx.take_relay_capture(&state, &AccountId("test".into())));
+
+        state
+            .settings_live
+            .raw_io_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        ctx.native = Some(ingress::NativeInput::Responses(serde_json::json!({})));
+        ctx.endpoint_origin = crate::tui::Endpoint::OpenAi;
+        ctx.path_query = "/v1/responses".into();
+        ctx.codex_session_id = Some("picker-thread".into());
+        ctx.dispatched = Some(ctx.started + Duration::from_millis(10));
+        let relay = ctx.take_relay_capture(&state, &AccountId("test".into()));
+        no_raw_input(&relay);
+        assert_eq!(relay.activity.endpoint_origin, crate::tui::Endpoint::OpenAi);
+        assert_eq!(relay.activity.path, ctx.path_query);
+        assert_eq!(relay.activity.codex_session_id, ctx.codex_session_id);
+        assert_eq!(relay.activity.codex_context_window, Some(100_000));
+        assert_eq!(Some(relay.activity.dispatched), ctx.dispatched);
+    }
+
+    #[test]
+    fn picker_windows_require_matching_served_rows_and_respect_alternate_caps() {
+        use BackendGroup::*;
+        // The alias moves with every model sweep; the picker names its owner.
+        let (opus, ..) = crate::catalog::CLAUDE_MODELS
+            .iter()
+            .find(|(_, aliases, ..)| aliases.contains(&"opus"))
+            .unwrap();
+        let windows = format!("gpt-6.3-astra=272000,gpt-6.3-astra[1m]=600000,gpt-6.2-sol[1m]=400000,grok-4.7=200000,grok-4.6=500001,{opus}=200000,gemini-4-neon-high=200000,or-free=100000");
+        for (group, requested, served, expected) in [
+            (Codex, "gpt-6.3[1m]", "gpt-6.3-astra", Some(600000)),
+            (Codex, "gpt-unknown[1m]", "gpt-6.3-astra", None),
+            (Codex, "sol[1m]", "gpt-6.2-sol", Some(400000)),
+            (Grok, "grok-4.7", "grok-4.7", Some(200000)),
+            (Grok, "grok-4.6", "grok-4.6", None),
+            (Grok, "gpt-6.3-astra", "grok-4.7", None),
+            (Claude, "opus", "opus", Some(200000)),
+            (Gemini, "neon", "gemini-4-neon-high", Some(200000)),
+            (OpenRouter, "or-free", "openrouter/free", Some(100000)),
+        ] {
+            let mut ctx = ctx_for_group(requested, group);
+            ctx.served_by = Some(group);
+            ctx.headers.insert(
+                crate::catalog::CODEX_WINDOWS_HEADER,
+                HeaderValue::from_str(&windows).unwrap(),
+            );
+            let variant = ctx.context_model(Some(served));
+            assert_eq!(ctx.picker_window(Some(served), variant.as_deref()), None);
+            ctx.native = Some(ingress::NativeInput::Responses(serde_json::json!({})));
+            assert_eq!(
+                ctx.picker_window(Some(served), variant.as_deref()),
+                expected,
+                "{requested}"
+            );
+        }
+    }
+
+    #[test]
+    fn picker_sessions_are_tenant_scoped_and_reject_duplicate_ids() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            crate::catalog::CODEX_WINDOWS_HEADER,
+            HeaderValue::from_static("gpt-6.3-astra=272000"),
+        );
+        let id = HeaderValue::from_static("12345678-1234-5678-9234-567812345678");
+        headers.insert("thread-id", id.clone());
+        let a = picker_session(&headers, Some("a")).unwrap();
+        let b = picker_session(&headers, Some("b")).unwrap();
+        assert_eq!((a.len(), b.len()), (36, 36));
+        assert_ne!(a, b);
+        assert!(picker_session(&headers, None).is_none());
+        headers.append("thread-id", id);
+        assert!(picker_session(&headers, Some("a")).is_none());
     }
 
     // ---- #349: x-llmux-effort reaches the codex body only ----
@@ -6012,10 +6264,15 @@ mod tests {
     }
 
     #[test]
-    fn the_effort_header_is_not_sent_on_to_other_backends() {
+    fn llmux_effort_and_picker_headers_are_not_sent_on_to_other_backends() {
         let mut headers = header_persistent();
+        headers.insert(
+            crate::catalog::CODEX_WINDOWS_HEADER,
+            HeaderValue::from_static("gpt-6.3-astra[1m]=600000"),
+        );
         strip_hop_by_hop(&mut headers);
         assert!(headers.get(crate::provider::codex::EFFORT_HEADER).is_none());
+        assert!(headers.get(crate::catalog::CODEX_WINDOWS_HEADER).is_none());
     }
 
     // ---- C9: grok free-usage-exhausted marker ----
@@ -6051,6 +6308,57 @@ mod tests {
             condense_error_body(anthropic),
             "rate_limit_error: slow down"
         );
+    }
+
+    #[test]
+    fn serving_meta_matches_at_route_and_finish_including_fallback_and_overrides() {
+        use crate::proxy::auto_classifier::Target;
+        use crate::proxy::internal_requests::{route, Task};
+        use BackendGroup::{Claude, Codex, Grok, OpenRouter};
+
+        let state = test_state("http://127.0.0.1:9", vec![]);
+        let mut shape = state.codex.shape();
+        shape.model = "gpt-5.5".into();
+        shape.effort = Some("max".into());
+        shape.fast = true;
+        state.codex.set_shape(shape);
+        let fields = |m: FinishedMeta| (m.group, m.model, m.effort, m.fast);
+        for (model, served, upstream, effort, fast) in [
+            ("opus", Codex, "gpt-5.5", "xhigh", true),
+            ("luna[1M]", Codex, "gpt-6-luna", "max", true),
+            ("grok-4.5[1m]", Grok, "grok-4.5", "low", false),
+            ("or", OpenRouter, state.openrouter.model(), "low", false),
+        ] {
+            let mut ctx = ctx_for_group(model, Claude);
+            ctx.body =
+                format!(r#"{{"model":"{model}","output_config":{{"effort":"low"}}}}"#).into();
+            let routed = ctx.routed_meta(&state, served);
+            assert_eq!(routed.group.as_deref(), Some(served.as_str()));
+            assert_eq!(routed.model.as_deref(), Some(upstream));
+            assert_eq!(routed.effort.as_deref(), Some(effort));
+            assert_eq!(routed.fast, fast);
+            ctx.served_by = Some(served);
+            assert_eq!(fields(ctx.finished_meta(&state)), fields(routed));
+        }
+        for target in [
+            Target::codex("luna", Some("medium".into())),
+            Target::grok("grok-4.5", Some("medium".into())),
+        ] {
+            let group = target.group();
+            let mut ctx = ctx_for_group("opus", group);
+            let early = ctx.finished_meta(&state);
+            assert_eq!(early.model.as_deref(), Some("opus"));
+            assert!(!early.fast);
+            ctx.auto_classifier =
+                Some(route(&serde_json::json!({}), Task::Helper, target).unwrap());
+            let routed = ctx.routed_meta(&state, group);
+            assert_eq!(routed.effort.as_deref(), Some("medium"));
+            assert!(!routed.fast);
+            let expected = fields(routed);
+            assert_eq!(fields(ctx.finished_meta(&state)), expected, "before lease");
+            ctx.served_by = Some(group);
+            assert_eq!(fields(ctx.finished_meta(&state)), expected);
+        }
     }
 
     /// Codex parity (`request_meta_records_gpt_6_astra_for_every_alias_form`):
@@ -9075,11 +9383,52 @@ mod tests {
         out
     }
 
+    #[test]
+    fn intermediate_messages_never_seed_a_missing_usage_counter() {
+        use crate::tui::Endpoint;
+        use serde_json::json;
+        let state = test_state("http://127.0.0.1:9", vec![oauth_account("a", "at-a")]);
+        for (model, group, endpoint) in [
+            ("grok-4.7", BackendGroup::Grok, Endpoint::OpenAi),
+            ("gpt-6.3-astra", BackendGroup::Codex, Endpoint::Google),
+            ("argon", BackendGroup::Gemini, Endpoint::OpenAi),
+        ] {
+            let mut ctx = ctx_for_group(model, group);
+            ctx.endpoint_origin = endpoint;
+            let mut converter = translate_converter(&state, &ctx, group);
+            let (events, expected) = if group == BackendGroup::Gemini {
+                (
+                    vec![
+                        json!({"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}),
+                    ],
+                    json!({}),
+                )
+            } else {
+                (
+                    vec![
+                        json!({"type":"response.created","response":{"id":"r"}}),
+                        json!({"type":"response.completed","response":{"id":"r","status":"completed","output":[],"usage":{"output_tokens":3}}}),
+                    ],
+                    json!({"output_tokens":3}),
+                )
+            };
+            let wire = String::from_utf8(feed(&mut converter, &events)).unwrap();
+            let frames: Vec<_> = wire.split("\n\n").filter_map(sse::event_json).collect();
+            assert_eq!(frames[0]["message"]["usage"], json!({}), "{model}");
+            let delta = frames
+                .iter()
+                .find(|v| v["type"] == "message_delta")
+                .unwrap();
+            assert_eq!(delta["usage"], expected, "{model}");
+            assert_eq!(converter.into_message_json().unwrap()["usage"], expected);
+        }
+    }
+
     fn wrapped_readout(
         converter: TranslateConverter,
         events: &[serde_json::Value],
     ) -> ConverterReadout {
-        let mut converter = converter.with_safeguards_requested(true);
+        let mut converter = converter.for_client(crate::tui::Endpoint::Anthropic, true);
         let bytes = feed(&mut converter, events);
         let usage = sse::SseTransform::usage(&converter);
         let events_seen = converter.events_seen();

@@ -26,7 +26,21 @@ const groupBy = (rows, read) => {
 };
 export const modelKey = r => JSON.stringify([r.group, r.model]);
 export const tokens = r => r.tokens_in + r.tokens_out + (r.cache_read ?? 0) + (r.cache_creation ?? 0);
-export const costOf = row => row?.priced !== false && Number.isFinite(row?.cost_usd) && row.cost_usd >= 0 ? row.cost_usd : null;
+// Keys and models report the known subtotal directly. Only ledger rows from
+// older daemons may carry an unsupported number when priced is false.
+export const costOf = row => Number.isFinite(row?.cost_usd) && row.cost_usd >= 0 ? row.cost_usd : null;
+export const ledgerCost = row => row.priced === false && row.rate_known !== true ? null : costOf(row);
+
+function subtotal(rows, read) {
+  let cost = null, unpriced = 0, group_rate = false;
+  for (const row of rows) {
+    const amount = read(row);
+    if (amount !== null) cost = (cost ?? 0) + amount;
+    if (amount > 0 && row.group_rate) group_rate = true;
+    if (amount === null || row.priced === false) unpriced++;
+  }
+  return { cost, unpriced, group_rate };
+}
 
 export function keyOverview(keys, users) {
   if (keys.tenants.some(row => typeof row.tenant !== 'string' ||
@@ -47,6 +61,7 @@ export function keyOverview(keys, users) {
     const r = row.usage;
     (r && (r.requests || r.tokens_in || r.tokens_out || r.cost_usd || r.models?.length) ? used : idle).push(row);
   }
+  const { cost, unpriced, group_rate } = subtotal(keys.tenants, costOf);
   return {
     used, idle,
     activeKeys: used.filter(u => !u.system).length,
@@ -54,7 +69,8 @@ export function keyOverview(keys, users) {
     requests: sum(keys.tenants, t => t.requests),
     errors: sum(keys.tenants, t => t.errors),
     tokens: sum(keys.tenants, t => t.tokens_in + t.tokens_out),
-    cost: keys.tenants.every(t => costOf(t) !== null) ? sum(keys.tenants, costOf) : null,
+    tokensIncomplete: keys.tenants.some(t => t.missing?.input || t.missing?.output),
+    cost: keys.tenants.length ? cost : 0, costIncomplete: unpriced > 0, group_rate,
   };
 }
 
@@ -71,15 +87,18 @@ export function hourlyBars(users) {
     for (const h of u.hourly) {
       if (!hours.has(h.at)) hours.set(h.at, { values: {}, requests: 0, errors: 0 });
       const hour = hours.get(h.at);
-      if (Number.isFinite(h.cost)) hour.values[key] = (hour.values[key] || 0) + h.cost;
+      if (Number.isFinite(h.cost) && (!h.costIncomplete || h.cost > 0)) hour.values[key] = (hour.values[key] || 0) + h.cost;
       hour.requests += h.req || 0;
       hour.errors += h.err || 0;
+      hour.incomplete ||= h.costIncomplete;
+      hour.group_rate ||= h.group_rate;
     }
   });
   const bars = [...hours].sort(([a], [b]) => a - b).map(([at, h]) => {
     const date = new Date(at);
     const label = date.getHours() + '시';
-    const title = (date.getMonth() + 1) + '/' + date.getDate() + ' ' + label + ' · 요청 ' + h.requests + '건 · 오류 ' + h.errors + '건';
+    const title = (date.getMonth() + 1) + '/' + date.getDate() + ' ' + label + ' · 요청 ' + h.requests + '건 · 오류 ' + h.errors + '건' +
+      (h.incomplete ? ' · 일부 비용 미포함' : '') + (h.group_rate ? ' · 기본 단가 포함' : '');
     return { key: String(at), label, title, values: h.values, value: h.values.p0 ?? null };
   });
   return { bars, series: series.length > 1 ? series : undefined };
@@ -113,11 +132,7 @@ export function heatmap(windows, selected, filter = '') {
 }
 
 function ledgerTotals(rows) {
-  const priced = rows.filter(r => costOf(r) !== null);
-  return {
-    tokens: sum(rows, tokens), requests: sum(rows, r => r.requests),
-    cost: priced.length ? sum(priced, costOf) : null, unpriced: rows.length - priced.length,
-  };
+  return { tokens: sum(rows, tokens), requests: sum(rows, r => r.requests), ...subtotal(rows, ledgerCost) };
 }
 
 export function ledger(history, gran) {

@@ -1440,6 +1440,728 @@ async fn codex_failed_non_streaming_request_books_its_reported_usage() {
     assert_eq!(row["cache_read"], 30, "{row}");
 }
 
+async fn accounting_doc(proxy: &Proxy) -> serde_json::Value {
+    finished_origins(proxy, 1).await;
+    get_dashboard(proxy, Some(E2E_ADMIN_KEY))
+        .await
+        .json()
+        .await
+        .unwrap()
+}
+
+fn finished_row(doc: &serde_json::Value) -> &serde_json::Value {
+    let rows = doc["activity"]["completed"].as_array().unwrap();
+    rows.iter().find(|r| r["kind"] == "request").unwrap()
+}
+
+async fn accounting_row(proxy: &Proxy) -> serde_json::Value {
+    let doc = accounting_doc(proxy).await;
+    let row = finished_row(&doc);
+    let model = &doc["model_usage"][0];
+    assert_eq!(model["requests"], 1);
+    assert_eq!(model["model"], row["model"]);
+    assert_eq!(model["cost_usd"], row["cost_usd"]);
+    assert_eq!(model["priced"], row["priced"], "{model} vs {row}");
+    let calendar = doc["usage_stats"].as_array().unwrap();
+    assert_eq!(calendar.len(), 3);
+    for bucket in calendar {
+        assert_eq!(bucket["cost_usd"], row["cost_usd"]);
+        assert_eq!(bucket["priced"], row["priced"], "{bucket} vs {row}");
+    }
+    row.clone()
+}
+
+fn assert_no_inference_quote(row: &serde_json::Value) {
+    assert!(
+        row["tokens"].is_null(),
+        "an estimate is not metering: {row}"
+    );
+    assert_eq!(row["cost_usd"], 0.0);
+    assert_eq!(row["priced"], true, "{row}");
+    assert_eq!(row["price_class"]["non_inference"], true);
+}
+
+#[tokio::test]
+async fn wire_accounting_native_claude_count_is_free_but_not_measured_usage() {
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let client = reqwest::Client::new();
+    let body = r#"{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}"#;
+    for url in [
+        "/v1/messages/count_tokens",
+        "/v1/messages/count_tokens?beta=true",
+    ] {
+        mock.push(ScriptedResponse::ok(r#"{"input_tokens":12345}"#));
+        let response = client
+            .post(proxy.url(url))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["input_tokens"],
+            12345
+        );
+    }
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 2);
+    assert!(seen
+        .iter()
+        .all(|r| r.method == "POST" && r.path == "/v1/messages/count_tokens"));
+    finished_origins(&proxy, 2).await;
+    let doc = accounting_doc(&proxy).await;
+    let model = &doc["model_usage"][0];
+    assert_eq!(model["group"], "claude");
+    assert_eq!(model["requests"], 2);
+    assert_eq!(model["priced"], true, "{model}");
+    assert_eq!(model["non_inference_requests"], 2);
+    assert_eq!(model["tokens_in"], 0);
+    let calendar = doc["usage_stats"].as_array().unwrap();
+    assert_eq!(calendar.len(), 3);
+    for bucket in calendar {
+        assert_eq!(bucket["priced"], true, "{bucket}");
+        assert!(bucket["missing"].is_null());
+        assert_eq!(bucket["cost_usd"], 0.0);
+    }
+    for row in doc["activity"]["completed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "request")
+    {
+        assert_no_inference_quote(row);
+    }
+    mock.push(ScriptedResponse::ok(
+        r#"{"usage":{"input_tokens":1000,"output_tokens":100}}"#,
+    ));
+    let response = post_messages(&client, &proxy, body).await;
+    assert_eq!(response.status(), 200);
+    finished_origins(&proxy, 3).await;
+    let doc = accounting_doc(&proxy).await;
+    let model = &doc["model_usage"][0];
+    assert_eq!(model["requests"], 3);
+    assert_eq!(model["non_inference_requests"], 2);
+    assert_eq!(model["priced"], true);
+    assert_eq!(model["tokens_in"], 1000);
+    assert_eq!(model["tokens_out"], 100);
+    assert!((model["cost_usd"].as_f64().unwrap() - 0.006).abs() < 1e-12);
+    assert!(doc["usage_stats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|b| b["priced"] == true && b["cost_usd"] == model["cost_usd"]));
+}
+
+#[tokio::test]
+async fn wire_accounting_query_mentioning_count_tokens_is_still_inference() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::ok(r#"{"input_tokens":12345}"#));
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let response = reqwest::Client::new()
+        .post(proxy.url("/v1/messages?hint=count_tokens"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(mock.seen()[0].path, "/v1/messages");
+    let row = accounting_row(&proxy).await;
+    assert_eq!(row["priced"], false);
+    assert_ne!(row["msg_kind"], "count");
+    assert!(row["tokens"].is_null());
+}
+
+#[tokio::test]
+async fn wire_accounting_empty_provider_error_is_not_a_local_refusal() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::ClientError {
+        status: 400,
+        body: String::new(),
+    });
+    let proxy =
+        Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
+    let response = post_messages(
+        &reqwest::Client::new(),
+        &proxy,
+        r#"{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}]}"#,
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(mock.seen().len(), 1);
+    let row = accounting_row(&proxy).await;
+    assert!(row["tokens"].is_null());
+    assert_eq!(row["priced"], false, "{row}");
+    assert!(row["price_class"]["non_inference"].is_null());
+}
+
+#[tokio::test]
+async fn wire_accounting_native_repeated_terminal_is_relayed_but_not_charged_twice() {
+    let mock = MockUpstream::spawn().await;
+    let event = r#"data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":272000,"input_tokens_details":{"cached_tokens":60000,"cache_write_tokens":30000,"cache_write_tokens_details":{"ttl_12h_tokens":20000}},"output_tokens":1000,"output_tokens_details":{"reasoning_tokens":800}}}}"#;
+    let wire = format!("{event}\r\n\r\n{event}\r\n\r\n");
+    mock.push(ScriptedResponse::sse_codex(&wire, 7, &[]));
+    let proxy =
+        Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
+    let response = reqwest::Client::new()
+        .post(proxy.url("/v1/responses"))
+        .bearer_auth(E2E_ADMIN_KEY)
+        .json(&serde_json::json!({"model":"gpt-6.3-astra","stream":true,"input":"hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.text().await.unwrap(), wire);
+    let row = accounting_row(&proxy).await;
+    assert_eq!(row["tokens"]["input"], 182000);
+    assert_eq!(row["tokens"]["output"], 1000);
+    assert!(
+        (row["cost_usd"].as_f64().unwrap() - 2.02).abs() < 1e-9,
+        "{row}"
+    );
+}
+
+#[tokio::test]
+async fn native_first_terminal_controls_json_stream_and_activity() {
+    let completed = "data: {\"type\":\"response.completed\",\r\ndata: \"response\":{\"id\":\"ok\",\"status\":\"completed\",\"usage\":{\"input_tokens\":23,\"output_tokens\":7}}}";
+    let failed = "data: {\"type\":\"response.failed\",\r\ndata: \"response\":{\"id\":\"bad\",\"status\":\"failed\",\"error\":{\"message\":\"boom\"},\"usage\":{\"input_tokens\":99,\"output_tokens\":2}}}";
+    let unmetered =
+        r#"data: {"type":"response.completed","response":{"id":"empty","status":"completed"}}"#;
+    let malformed = r#"data: {"type":"response.completed","response":null}"#;
+    let empty = r#"data: {"type":"response.completed","response":{}}"#;
+    let invalid = r#"data: {"type":"response.completed","response":{"id":42,"status":"completed","usage":{"input_tokens":2,"output_tokens":8}}}"#;
+    let bad_output = r#"data: {"type":"response.completed","response":{"id":"bad","output":{}}}"#;
+    let nested = r#"data: {"type":"response.completed","response":{"id":"nested","status":"failed","usage":{"input_tokens":2,"output_tokens":3}}}"#;
+    let with_error = r#"data: {"type":"response.completed","response":{"id":"err","error":{"message":"bad"},"usage":{"input_tokens":5,"output_tokens":1}}}"#;
+    let zero = r#"data: {"type":"response.completed","response":{"id":"zero","status":"completed","usage":{"input_tokens":0,"output_tokens":0}}}"#;
+    // The codex client reads on past an error event whose code it doesn't know.
+    let notice = r#"data: {"type":"error","error":{"code":"new_notice","message":"slow"}}"#;
+    let noticed = [completed, failed].map(|end| format!("{notice}\r\n\r\n{end}"));
+    for (first, last, aborted, id, input, output) in [
+        (noticed[0].as_str(), failed, false, "ok", 23, 7),
+        (noticed[1].as_str(), completed, true, "bad", 99, 2),
+        (completed, failed, false, "ok", 23, 7),
+        (failed, completed, true, "bad", 99, 2),
+        (completed, "", false, "ok", 23, 7),
+        (failed, "", true, "bad", 99, 2),
+        (nested, completed, true, "nested", 2, 3),
+        (with_error, completed, true, "err", 5, 1),
+        (zero, failed, false, "zero", 0, 0),
+        (unmetered, failed, false, "empty", 0, 0),
+        (malformed, failed, true, "", 0, 0),
+        (malformed, "", true, "", 0, 0),
+        (empty, failed, true, "", 0, 0),
+        (empty, "", true, "", 0, 0),
+        (invalid, completed, true, "", 2, 8),
+        (bad_output, completed, true, "", 0, 0),
+    ] {
+        for stream in [false, true] {
+            // A single terminal at EOF, or contradictory terminals; exercise both
+            // the normal frame loop and the final unterminated event.
+            let wire = if last.is_empty() {
+                first.to_owned()
+            } else {
+                format!(
+                    "{first}\r\n\r\n{last}{}",
+                    if stream { "" } else { "\r\n\r\n" }
+                )
+            };
+            let mock = MockUpstream::spawn().await;
+            mock.push(ScriptedResponse::sse_codex(&wire, 5, &[]));
+            let proxy =
+                Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")]))
+                    .await;
+            let response = reqwest::Client::new()
+                .post(proxy.url("/v1/responses"))
+                .bearer_auth(E2E_ADMIN_KEY)
+                .json(&serde_json::json!({"model":"gpt-6.3-astra","input":"hi","stream":stream}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                if aborted && !stream { 502 } else { 200 }
+            );
+            if stream {
+                assert_eq!(response.bytes().await.unwrap().as_ref(), wire.as_bytes());
+            } else {
+                let json: serde_json::Value = response.json().await.unwrap();
+                if id.is_empty() {
+                    assert_eq!(json["error"]["message"], "invalid terminal response");
+                } else {
+                    assert_eq!(json["id"], id);
+                }
+                if !aborted {
+                    assert_eq!(json["status"], "completed");
+                }
+                if id.is_empty() || first == unmetered {
+                    assert!(json.get("usage").is_none());
+                } else {
+                    assert_eq!(json["usage"]["input_tokens"], input);
+                    assert_eq!(json["usage"]["output_tokens"], output);
+                }
+            }
+            let row = accounting_row(&proxy).await;
+            let measured = first == invalid || (!id.is_empty() && first != unmetered);
+            assert_eq!(row["priced"], measured, "{row}");
+            if measured {
+                assert_eq!(row["tokens"]["input"], input);
+                assert_eq!(row["tokens"]["output"], output);
+            } else {
+                assert!(row["tokens"].is_null(), "{row}");
+            }
+            assert_eq!(
+                row["aborted"].as_bool().unwrap_or(false),
+                aborted,
+                "{stream}: {row}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn unframed_tool_is_never_delivered_but_terminal_usage_still_counts() {
+    use serde_json::json;
+    let client = reqwest::Client::new();
+    let start = json!({"type":"response.created","sequence_number":0,"response":{"id":"r"}});
+    let call = json!({"type":"function_call","id":"fc","call_id":"cut","name":"Read",
+        "arguments":"{}","status":"completed"});
+    let last = json!({"type":"response.completed","sequence_number":1,"response":{"id":"r",
+        "status":"completed","usage":{"input_tokens":23,"output_tokens":7},"output":[call]}});
+    for flavor in [CompatFlavor::Codex, CompatFlavor::Grok] {
+        for messages in [true, false] {
+            for stream in [false, true] {
+                let mock = MockUpstream::spawn().await;
+                mock.push(ScriptedResponse::sse_plain(
+                    &format!("data: {start}\r\n\r\ndata: {last}\r\n"),
+                    17,
+                ));
+                let mut config = flavor.config(&mock);
+                config.routing.enabled = true;
+                let proxy = Proxy::spawn_config(config).await;
+                let model = match flavor {
+                    CompatFlavor::Codex => "gpt-6.3-astra",
+                    CompatFlavor::Grok => "grok-4.7",
+                };
+                let response = if messages {
+                    let input = json!({"model":model,"stream":stream,"messages":[{"role":"user","content":"hi"}],
+                        "tools":[{"name":"Read","input_schema":{"type":"object"}}]});
+                    post_claude_code(&client, &proxy, &input.to_string()).await
+                } else {
+                    client
+                        .post(proxy.url("/v1/responses"))
+                        .bearer_auth(E2E_ADMIN_KEY)
+                        .json(&json!({"model":model,"input":"hi","stream":stream}))
+                        .send()
+                        .await
+                        .unwrap()
+                };
+                assert_eq!(response.status(), if stream { 200 } else { 502 });
+                let body = response.text().await.unwrap();
+                assert!(!body.contains("\"cut\""), "{body}");
+                if stream {
+                    assert!(
+                        body.contains(if messages {
+                            "event: error"
+                        } else {
+                            "response.failed"
+                        }),
+                        "{body}"
+                    );
+                }
+                let row = accounting_row(&proxy).await;
+                assert_eq!(row["aborted"], true);
+                assert_eq!(row["priced"], true);
+                assert_eq!(row["tokens"]["input"], 23);
+                assert_eq!(row["tokens"]["output"], 7);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_partial_output_survives_a_completion_envelope() {
+    use serde_json::json;
+    let partial = json!({
+        "id":"partial", "status":"incomplete", "incomplete_details":{"reason":"max_output_tokens"},
+        "output":[{"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"first half"}]}],
+        "usage":{"input_tokens":23, "output_tokens":7}
+    });
+    let late = json!({"type":"response.completed", "response":{"id":"late", "status":"completed",
+        "usage":{"input_tokens":99, "output_tokens":42}}});
+    for kind in ["response.incomplete", "response.completed"] {
+        for stream in [false, true] {
+            let first = json!({"type":kind, "response":partial});
+            let wire = format!("data: {first}\r\n\r\ndata: {late}\r\n\r\n");
+            let mock = MockUpstream::spawn().await;
+            mock.push(ScriptedResponse::sse_codex(&wire, 5, &[]));
+            let proxy =
+                Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")]))
+                    .await;
+            let response = reqwest::Client::new()
+                .post(proxy.url("/v1/responses"))
+                .bearer_auth(E2E_ADMIN_KEY)
+                .json(&json!({"model":"gpt-6.3-astra", "input":"hi", "stream":stream}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{kind} stream={stream}");
+            if stream {
+                assert_eq!(response.bytes().await.unwrap().as_ref(), wire.as_bytes());
+            } else {
+                assert_eq!(response.json::<serde_json::Value>().await.unwrap(), partial);
+            }
+            let row = accounting_row(&proxy).await;
+            assert_eq!(row["tokens"]["input"], 23);
+            assert_eq!(row["tokens"]["output"], 7);
+            assert_eq!(row["priced"], true);
+            assert_eq!(
+                row["aborted"], true,
+                "incomplete is not a complete main turn"
+            );
+        }
+    }
+}
+
+fn assert_messages_usage(body: &str, stream: bool, input: u64, output: u64) {
+    #[derive(serde::Deserialize)]
+    struct Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+    }
+    let check = |usage: &serde_json::Value, expected| {
+        let counts: Usage = serde_json::from_value(usage.clone()).unwrap();
+        assert_eq!((counts.input_tokens, counts.output_tokens), expected);
+    };
+    if stream {
+        let events = parse_anthropic_sse(body);
+        assert_eq!(events[0].0, "message_start");
+        check(&events[0].1["message"]["usage"], (0, 0));
+        let (_, delta) = events
+            .iter()
+            .find(|(kind, _)| kind == "message_delta")
+            .unwrap();
+        check(&delta["usage"], (input, output));
+    } else {
+        let message: serde_json::Value = serde_json::from_str(body).unwrap();
+        check(&message["usage"], (input, output));
+    }
+}
+
+#[tokio::test]
+async fn wire_accounting_absent_usage_is_not_an_explicit_zero() {
+    use serde_json::json;
+    for grok in [false, true] {
+        for stream in [false, true] {
+            for usage in [
+                serde_json::Value::Null,
+                json!({}),
+                json!({"input_tokens":null}),
+                // A TTL split alone is not a write count. Numeric cache-only
+                // reports are metered by the partial-usage cases below.
+                json!({"input_tokens_details":{"cached_tokens":null,"cache_write_tokens":null,
+                    "cache_write_tokens_details":{"ttl_12h_tokens":3}}}),
+                json!({"input_tokens":0,"output_tokens":0}),
+            ] {
+                let mock = MockUpstream::spawn().await;
+                let model = if grok { "grok-4.7" } else { "gpt-6.3-astra" };
+                let frame = json!({"type":"response.completed","response":{"id":"r","model":model,"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":usage}});
+                let wire = format!("data: {frame}\n\n");
+                let config = if grok {
+                    mock.push(ScriptedResponse::sse_plain(&wire, 13));
+                    let mut c = routing_config(&mock, vec![grok_routing_account(&mock)], "error");
+                    c.grok.upstream = mock.base_url();
+                    c
+                } else {
+                    mock.push(ScriptedResponse::sse_codex(&wire, 13, &[]));
+                    codex_config(&mock, vec![codex_account("cx", "at-codex")])
+                };
+                let proxy = Proxy::spawn_config(config).await;
+                let req = json!({"model":model,"stream":stream,"messages":[{"role":"user","content":"hi"}]});
+                let reply = post_messages(&reqwest::Client::new(), &proxy, &req.to_string()).await;
+                assert_eq!(reply.status(), 200);
+                assert_messages_usage(&reply.text().await.unwrap(), stream, 0, 0);
+                let row = accounting_row(&proxy).await;
+                let measured = usage["input_tokens"] == 0;
+                assert_eq!(
+                    row["priced"], measured,
+                    "{model} stream={stream}, {usage}: {row}"
+                );
+                assert_eq!(row["tokens"].is_object(), measured);
+                assert_eq!(row["cost_usd"], 0.0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn wire_accounting_one_sided_responses_preserve_only_the_known_charge() {
+    use serde_json::json;
+    for (model, native) in [
+        ("gpt-6.3-astra", true),
+        ("gpt-6.3-astra", false),
+        ("grok-4.7", false),
+    ] {
+        for stream in [false, true] {
+            // Expected microdollars (fresh/output/read/write/12h per million):
+            // Astra 8/40/0.40/10/20, Grok 2/6/0.50/2/2.
+            for (usage, astra, grok) in [
+                (json!({"input_tokens":0}), 0, 0),
+                (json!({"output_tokens":0}), 0, 0),
+                (json!({"input_tokens":12,"output_tokens":null}), 96, 24),
+                (json!({"input_tokens":null,"output_tokens":3}), 120, 18),
+                (
+                    json!({"input_tokens_details":{"cached_tokens":90,"cache_write_tokens":3}}),
+                    66,
+                    51,
+                ),
+                (
+                    json!({"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":null}}),
+                    0,
+                    0,
+                ),
+                (
+                    json!({"input_tokens":null,"output_tokens":10,"input_tokens_details":{
+                        "cache_write_tokens":7000,"cache_write_tokens_details":{"ttl_12h_tokens":4000}
+                    }}),
+                    110_400,
+                    14_060,
+                ),
+            ] {
+                let mock = MockUpstream::spawn().await;
+                let frame = json!({"type":"response.completed","response":{"id":"r","model":model,"status":"completed","output":[],"usage":usage}});
+                let wire = format!("data: {frame}\n\n");
+                let config = if model == "grok-4.7" {
+                    mock.push(ScriptedResponse::sse_plain(&wire, 13));
+                    let mut c = routing_config(&mock, vec![grok_routing_account(&mock)], "error");
+                    c.grok.upstream = mock.base_url();
+                    c
+                } else {
+                    mock.push(ScriptedResponse::sse_codex(&wire, 13, &[]));
+                    codex_config(&mock, vec![codex_account("cx", "at-codex")])
+                };
+                let proxy = Proxy::spawn_config(config).await;
+                let client = reqwest::Client::new();
+                let reply = if native {
+                    client
+                        .post(proxy.url("/v1/responses"))
+                        .bearer_auth(E2E_ADMIN_KEY)
+                        .json(&json!({"model":model,"input":"hi","stream":stream}))
+                        .send()
+                        .await
+                        .unwrap()
+                } else {
+                    let req = json!({"model":model,"stream":stream,"messages":[{"role":"user","content":"hi"}]});
+                    post_messages(&client, &proxy, &req.to_string()).await
+                };
+                assert_eq!(reply.status(), 200);
+                let text = reply.text().await.unwrap();
+                if !native {
+                    assert_messages_usage(
+                        &text,
+                        stream,
+                        usage["input_tokens"].as_u64().unwrap_or(0),
+                        usage["output_tokens"].as_u64().unwrap_or(0),
+                    );
+                }
+                let row = accounting_row(&proxy).await;
+                assert_eq!(
+                    row["priced"], false,
+                    "{model} {native} {stream} {usage}: {row}"
+                );
+                let usd = f64::from(if model == "grok-4.7" { grok } else { astra }) / 1e6;
+                assert!(
+                    (row["cost_usd"].as_f64().unwrap() - usd).abs() < 1e-12,
+                    "{model} native={native} stream={stream} {usage}: expected {usd}, got {row}"
+                );
+                let details = &usage["input_tokens_details"];
+                let saved: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(proxy.config_path.with_file_name("activity.jsonl")).unwrap(),
+                )
+                .unwrap();
+                for key in ["id", "cost_usd", "priced"] {
+                    assert_eq!(saved[key], row[key]);
+                }
+                for tokens in [&row["tokens"], &saved["tokens"]] {
+                    for (side, field) in [("input", "input_tokens"), ("output", "output_tokens")] {
+                        let count = usage[field].as_u64();
+                        assert_eq!(tokens[side], count.unwrap_or(0));
+                        assert_eq!(tokens["missing"][side] == true, count.is_none(), "{tokens}");
+                    }
+                    assert_eq!(tokens["cache_read"], details["cached_tokens"]);
+                    assert_eq!(tokens["cache_creation"], details["cache_write_tokens"]);
+                    assert_eq!(
+                        tokens["cache_creation_extended"],
+                        details["cache_write_tokens_details"]["ttl_12h_tokens"]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn wire_accounting_messages_coverage_tracks_each_attempt() {
+    use serde_json::json;
+    for (usage, stream, complete, expected) in [
+        (json!({"input_tokens":12}), false, false, 48),
+        (json!({"output_tokens":3}), false, false, 60),
+        (json!({}), false, false, 0),
+        (json!({"input_tokens":0,"output_tokens":0}), false, true, 0),
+        (
+            json!({"input_tokens":12,"output_tokens":3}),
+            false,
+            true,
+            108,
+        ),
+        (json!({"output_tokens":3}), true, true, 108),
+        (json!({"output_tokens":0}), true, true, 48),
+        (json!({"input_tokens":15}), true, false, 60),
+        (
+            json!({"output_tokens":3,"iterations":[{"type":"fallback_message","model":"claude-opus-5-5","output_tokens":3}]}),
+            true,
+            false,
+            60,
+        ),
+        (
+            json!({"input_tokens":12,"output_tokens":3,"iterations":[{"type":"advisor_message","model":"claude-opus-5-5","input_tokens":2}]}),
+            false,
+            false,
+            116,
+        ),
+    ] {
+        let mock = MockUpstream::spawn().await;
+        let body = if stream {
+            let start = json!({"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":12}}});
+            let end =
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":usage});
+            format!("data: {start}\n\ndata: {end}\n\ndata: {{\"type\":\"message_stop\"}}\n\n")
+        } else {
+            json!({"type":"message","id":"m","model":"claude-opus-5-5","usage":usage}).to_string()
+        };
+        mock.push(if stream {
+            ScriptedResponse::sse_plain(&body, 7)
+        } else {
+            ScriptedResponse::ok(&body)
+        });
+        let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+        let req = json!({"model":"claude-opus-5-5","stream":stream,"messages":[{"role":"user","content":"hi"}]});
+        let reply = post_messages(&reqwest::Client::new(), &proxy, &req.to_string()).await;
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.text().await.unwrap(), body);
+        let row = accounting_row(&proxy).await;
+        assert_eq!(row["priced"], complete, "{usage}: {row}");
+        assert!(
+            (row["cost_usd"].as_f64().unwrap() - f64::from(expected) / 1e6).abs() < 1e-12,
+            "{usage}: {row}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn wire_accounting_failed_envelopes_keep_usage_but_never_complete() {
+    use serde_json::json;
+    for stream in [false, true] {
+        for mut response in [
+            json!({"status":"failed"}),
+            json!({"status":"completed","error":{"message":"bad"}}),
+            json!({"status":"incomplete","error":"bad","incomplete_details":{"reason":"max_output_tokens"}}),
+        ] {
+            let mock = MockUpstream::spawn().await;
+            response["usage"] = json!({"input_tokens":12,"output_tokens":3});
+            let kind = if response["status"] == "incomplete" {
+                "response.incomplete"
+            } else {
+                "response.completed"
+            };
+            let frame = json!({"type":kind,"response":response});
+            mock.push(ScriptedResponse::sse_codex(
+                &format!("data: {frame}\n\n"),
+                13,
+                &[],
+            ));
+            let proxy =
+                Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")]))
+                    .await;
+            let req = json!({"model":"gpt-6.3-astra","stream":stream,"messages":[{"role":"user","content":"hi"}]});
+            let reply = post_messages(&reqwest::Client::new(), &proxy, &req.to_string()).await;
+            assert_eq!(reply.status(), if stream { 200 } else { 502 });
+            let body = reply.text().await.unwrap();
+            assert!(body.contains("\"error\"") && !body.contains("message_stop"));
+            let row = accounting_row(&proxy).await;
+            assert_eq!(row["aborted"], true, "{frame}: {row}");
+            assert_eq!(row["priced"], true);
+            assert!((row["cost_usd"].as_f64().unwrap() - 0.000216).abs() < 1e-12);
+        }
+    }
+}
+
+#[tokio::test]
+async fn wire_accounting_grok_books_the_reported_model_not_the_stamp() {
+    use serde_json::json;
+    let build = "grok-4.7-build";
+    let fast = "grok-4.7-build-fast";
+    for (created, terminal, expected, usd) in [
+        (build, Some(fast), fast, 0.948),
+        (fast, Some(build), build, 0.632),
+        (fast, None, fast, 0.948),
+        // 140k fresh + written, 60k cached, 1k output, at the long 4.3 rates.
+        (fast, Some("grok-4.3"), "grok-4.3", 0.379),
+        ("GROK-4.3", None, "grok-4.3", 0.379),
+        ("grok-4.3", Some("grok-4.30"), "grok-4.3", 0.379),
+        ("grok-4.3", Some(fast), fast, 0.948),
+        (
+            "grok-4.7-builder",
+            Some("claude-opus-5-5"),
+            "grok-4.7",
+            0.632,
+        ),
+    ] {
+        for (stream, kind) in [
+            (true, "response.completed"),
+            (false, "response.completed"),
+            (false, "response.failed"),
+        ] {
+            let mock = MockUpstream::spawn().await;
+            let start = json!({"type":"response.created","response":{"model":created}});
+            let end = json!({"type":kind,"response":{"model":terminal,"usage":{"input_tokens":200000,
+                "input_tokens_details":{"cached_tokens":60000,"cache_write_tokens":30000},
+                "output_tokens":1000,"output_tokens_details":{"reasoning_tokens":800},"cost_in_usd_ticks":1}}});
+            mock.push(ScriptedResponse::sse_plain(
+                &format!("data: {start}\n\ndata: {end}\n\n"),
+                13,
+            ));
+            let mut config = routing_config(&mock, vec![grok_routing_account(&mock)], "error");
+            config.grok.upstream = mock.base_url();
+            config.grok.client_model = Some("display-only".into());
+            let proxy = Proxy::spawn_config(config).await;
+            let request =
+                json!({"model":"grok","stream":stream,"messages":[{"role":"user","content":"hi"}]});
+            let reply = post_messages(&reqwest::Client::new(), &proxy, &request.to_string()).await;
+            let failed = kind == "response.failed";
+            assert_eq!(reply.status(), if failed { 502 } else { 200 });
+            let body = reply.text().await.unwrap();
+            assert!(
+                failed || body.contains("\"model\":\"display-only\""),
+                "{body}"
+            );
+            let row = accounting_row(&proxy).await;
+            assert_eq!(row["group"], "grok");
+            assert_eq!(row["model"], expected, "{kind} stream={stream}: {row}");
+            assert_eq!(
+                row["fast"], false,
+                "Fast is a distinct model, not a service tier"
+            );
+            assert_eq!(row["price_class"], json!({"long_context":true}));
+            assert!(
+                (row["cost_usd"].as_f64().unwrap() - usd).abs() < 1e-9,
+                "{row}"
+            );
+        }
+    }
+}
+
 /// Claude Code auto mode's server-side tool-use review request, as a body
 /// fragment. `stream` is spliced in so the same request drives both legs.
 fn safeguarded_request(stream: bool, safeguards: bool) -> String {
@@ -1543,6 +2265,9 @@ async fn codex_without_safeguards_emits_no_safeguard_results() {
     assert_eq!(message["stop_reason"], "tool_use");
     assert!(message.get("safeguard_results").is_none(), "{message}");
 }
+
+#[path = "e2e/context.rs"]
+mod context;
 
 /// The codex twin of `client_context_window_suffix_is_stripped_before_upstream`:
 /// a raw client (curl / an SDK) sends the `[1m]` context-window annotation
@@ -1661,6 +2386,7 @@ async fn codex_count_tokens_is_estimated_locally() {
         mock.seen().is_empty(),
         "count_tokens must not reach the codex upstream"
     );
+    assert_no_inference_quote(&accounting_row(&proxy).await);
 
     let response = client
         .get(proxy.url("/v1/unsupported"))
@@ -3996,6 +4722,7 @@ async fn openrouter_count_tokens_is_answered_locally_not_proxied() {
         mock.seen().is_empty(),
         "count_tokens must never reach the openrouter upstream (it 404s there)"
     );
+    assert_no_inference_quote(&accounting_row(&proxy).await);
 }
 
 /// An openrouter account must refuse endpoints outside the Messages API with a
@@ -4265,6 +4992,26 @@ fn assert_gemini_stream_call(
     body
 }
 
+#[tokio::test]
+async fn gemini_public_messages_usage_is_decodable_without_a_measurement() {
+    for stream in [false, true] {
+        let mock = MockUpstream::spawn().await;
+        let proxy = Proxy::spawn_config(gemini_only_config(&mock)).await;
+        let wire = gemini_sse(&[serde_json::json!({
+            "candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}]
+        })]);
+        mock.push(ScriptedResponse::sse_plain(&wire, 11));
+        let body = serde_json::json!({"model":"argon","stream":stream,"max_tokens":64,
+            "messages":[{"role":"user","content":"hi"}]});
+        let reply = post_messages(&reqwest::Client::new(), &proxy, &body.to_string()).await;
+        assert_eq!(reply.status(), 200);
+        assert_messages_usage(&reply.text().await.unwrap(), stream, 0, 0);
+        let row = accounting_row(&proxy).await;
+        assert!(row["tokens"].is_null());
+        assert_eq!(row["priced"], false);
+    }
+}
+
 /// S1 (G1-G4 through the real HTTP boundary): an alias (`argon`, `neon`), a
 /// Gemini 4 level id, a bare Gemini 4 id with a client effort and the `[1m]`
 /// flash id all reach Cloud Code as their resolved upstream ids, and the
@@ -4453,6 +5200,7 @@ async fn gemini_refuses_claude_code_without_an_upstream_call() {
 
     let response = post_claude_code(&client, &proxy, body).await;
     assert_claude_code_gemini_refused(response, "gemini", &mock).await;
+    assert_no_inference_quote(&accounting_row(&proxy).await);
 
     mock.push(ScriptedResponse::sse_plain(
         &gemini_text_turn("Hello from gemini"),
@@ -5412,6 +6160,9 @@ const COMPAT_RESPONSES_SSE: &str = concat!(
     "\n\n",
 );
 
+#[path = "e2e/coding_turns.rs"]
+mod coding_turns;
+
 /// The Responses-family backends the compatibility policy covers.
 #[derive(Clone, Copy, Debug)]
 enum CompatFlavor {
@@ -5483,6 +6234,68 @@ impl CompatFlavor {
         let mut config = self.config_with(mock, account);
         config.scheduler.refresh_ahead_secs = 0;
         config
+    }
+}
+
+/// Claude Code can try an announced tool even when its JSON never parses.
+/// A capped turn may expose only calls positively confirmed by the provider.
+#[tokio::test]
+async fn claude_code_never_sees_an_interrupted_tool_or_loses_its_confirmed_sibling() {
+    use serde_json::json;
+    let client = reqwest::Client::new();
+    let body = json!({"model":"claude-sonnet-4-5", "stream":true,
+        "messages":[{"role":"user","content":"Check the samples."}],
+        "tools":[{"name":"Read","input_schema":{"type":"object"}}],
+        "safeguards":[{"type":"dangerous_tool_use"}]})
+    .to_string();
+    for flavor in [CompatFlavor::Codex, CompatFlavor::Grok] {
+        let mock = MockUpstream::spawn().await;
+        let proxy = Proxy::spawn_config(flavor.config(&mock)).await;
+        for provisional in [false, true] {
+            let mut frames = vec![json!({"type":"response.output_item.added","output_index":0,
+                    "item":{"type":"function_call","id":"a","name":"Read","call_id":"cut","arguments":""}})];
+            if provisional {
+                frames.extend([
+                    json!({"type":"response.function_call_arguments.delta","item_id":"a","delta":"{\"file"}),
+                    json!({"type":"response.function_call_arguments.done","item_id":"a","arguments":r#"{"file_path":"x"}"#}),
+                    json!({"type":"response.output_item.done","item":{"type":"function_call","id":"a"}}),
+                ]);
+            }
+            frames.extend([
+                json!({"type":"response.output_item.done","output_index":1,
+                    "item":{"type":"function_call","id":"b","name":"Read","call_id":"ok",
+                        "status":"completed","arguments":r#"{"file_path":"y"}"#}}),
+                json!({"type":"response.output_text.delta","output_index":2,"delta":"partial"}),
+                json!({"type":"response.incomplete","response":{"status":"incomplete",
+                    "incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":21,"output_tokens":9}}}),
+            ]);
+            let wire: String = frames
+                .iter()
+                .map(|frame| format!("data: {frame}\n\n"))
+                .collect();
+            mock.push(ScriptedResponse::sse_plain(&wire, 13));
+            let res = post_claude_code(&client, &proxy, &body).await;
+            assert_eq!(res.status(), 200);
+            let events = parse_anthropic_sse(&res.text().await.unwrap());
+            let blocks: Vec<_> = events
+                .iter()
+                .filter(|(t, _)| t == "content_block_start")
+                .map(|(_, v)| &v["content_block"])
+                .collect();
+            assert_eq!(blocks.len(), 2, "{flavor:?}: {events:?}");
+            assert_eq!(blocks[0]["id"], "ok");
+            assert_eq!(blocks[1]["type"], "text");
+            assert_eq!(events[2].1["delta"]["partial_json"], r#"{"file_path":"y"}"#);
+            assert_eq!(events[5].1["delta"]["text"], "partial");
+            let delta = &events[7].1;
+            assert_eq!(delta["delta"]["stop_reason"], "max_tokens");
+            assert_eq!(delta["usage"]["output_tokens"], 9);
+            assert_eq!(
+                delta["delta"]["safeguard_results"][0]["status"]["tool_uses"],
+                json!({"ok":{"type":"unavailable","reason":"unsupported"}})
+            );
+            assert_eq!(events.last().unwrap().0, "message_stop");
+        }
     }
 }
 
@@ -6162,14 +6975,10 @@ async fn compat_count_tokens_counts_tools(flavor: CompatFlavor) {
 
     let bare = post_count_tokens(&client, &proxy, &without_tools).await;
     assert_eq!(bare.status(), 200);
-    // The header LABELS the answer, it does not repeat it: the number already
-    // has a home in `input_tokens`, and a second copy of it would say nothing
-    // about HOW the number was produced — the one thing a client reading a
-    // local chars/4 heuristic needs to know.
     assert_eq!(
         header_value(&bare, "x-llmux-token-count").as_deref(),
         Some("estimate"),
-        "the count is marked an estimate, not a tokenizer's count"
+        "the reference tokenizer is not a provider measurement"
     );
     let bare_doc: serde_json::Value = bare.json().await.expect("json");
     let bare_count = bare_doc["input_tokens"].as_u64().expect("input_tokens");
@@ -6182,6 +6991,67 @@ async fn compat_count_tokens_counts_tools(flavor: CompatFlavor) {
         with_count > bare_count,
         "{flavor:?} tool schemas raise the estimate: {with_count} vs {bare_count}"
     );
+
+    // Same user message: only the translated output schema changes.
+    let mut structured: serde_json::Value = serde_json::from_str(&without_tools).unwrap();
+    structured["output_config"] = serde_json::json!({"format":{
+        "type":"json_schema", "schema":{"type":"object",
+        "properties":{"번역_결과":{"type":"string"}}}
+    }});
+    let counted: serde_json::Value = post_count_tokens(&client, &proxy, &structured.to_string())
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        counted["input_tokens"].as_u64().unwrap() > bare_count,
+        "{flavor:?} output format was not counted"
+    );
+
+    // Role + ordinary text, then only the active backend's framing estimate.
+    // Literal special-token text is data. No ciphertext or billing header enters the estimate.
+    let framing = match flavor {
+        CompatFlavor::Codex => 5,
+        CompatFlavor::Grok => 0,
+    };
+    for (text, expected) in [
+        ("안녕하세요. 코드를 확인해 주세요.", 10 + framing),
+        ("<|endoftext|>", 8 + framing),
+    ] {
+        let request = serde_json::json!({
+            "model":"claude-sonnet-4-5", "system":"x-anthropic-billing-header: client metadata",
+            "messages":[{"role":"user","content":text},
+                {"role":"assistant","content":[{"type":"redacted_thinking","data":"x".repeat(4096)}]}]
+        });
+        let response = post_count_tokens(&client, &proxy, &request.to_string()).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            header_value(&response, "x-llmux-token-count").as_deref(),
+            Some("estimate")
+        );
+        let got: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(got["input_tokens"], expected, "{flavor:?}: {text}");
+    }
+
+    if matches!(flavor, CompatFlavor::Codex) {
+        // The provider assigns tokens to the call and result, not to the random
+        // correlation ID twice. A change of ID must not change the estimate.
+        for id in ["call_1", "call_XY7wBBnwD35Jpcu7sQ0vGLJk"] {
+            let request = serde_json::json!({
+                "model":"claude-sonnet-4-5", "system":"Test",
+                "messages":[
+                    {"role":"user","content":"Hello"},
+                    {"role":"assistant","content":[{"type":"tool_use","id":id,"name":"test","input":{}}]},
+                    {"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"ok"}]}
+                ]
+            });
+            let response = post_count_tokens(&client, &proxy, &request.to_string()).await;
+            assert_eq!(response.status(), 200);
+            let got: serde_json::Value = response.json().await.unwrap();
+            // Priming + instructions + user message + function + result.
+            assert_eq!(got["input_tokens"], 2 + 5 + 5 + 16 + 10);
+        }
+    }
 
     assert!(
         mock.seen().is_empty(),
@@ -6235,6 +7105,7 @@ async fn compat_count_tokens_image_is_400(flavor: CompatFlavor) {
     );
     assert!(mock.seen().is_empty());
     assert_eq!(mock.token_hits(), 0);
+    assert_no_inference_quote(finished_row(&accounting_doc(&proxy).await));
 }
 
 #[tokio::test]
@@ -6478,6 +7349,9 @@ async fn compatibility_grok_strict_mode_rejects_thinking_config() {
     compat_strict_rejects_thinking_config(CompatFlavor::Grok).await;
 }
 
+#[path = "e2e/translated_controls.rs"]
+mod translated_controls;
+
 // .prd/codex-frontend/trace.md T1: full native protocol survives the real HTTP boundary.
 #[tokio::test]
 async fn responses_native_preserves_custom_tools_reasoning_and_usage() {
@@ -6588,6 +7462,44 @@ async fn responses_disconnect_releases_lease_without_waiting_for_idle_timeout() 
     .expect("disconnect releases the account before the 120s idle timer");
 }
 
+/// The codex client hangs up on an error code it knows, before the provider's
+/// own ending arrives. The turn still failed.
+#[tokio::test]
+async fn a_native_error_counts_as_a_failure_when_the_client_hangs_up() {
+    for (event, aborted) in [
+        (
+            r#"{"type":"error","error":{"code":"server_is_overloaded","message":"busy"}}"#,
+            true,
+        ),
+        (
+            r#"{"type":"response.in_progress","response":{"id":"r1"}}"#,
+            false,
+        ),
+    ] {
+        let mock = MockUpstream::spawn().await;
+        mock.push(ScriptedResponse::SseThenStall { prefix: format!(
+            "data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"r1\"}}}}\n\ndata: {event}\n\n"
+        ) });
+        let proxy =
+            Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
+        let mut reply = reqwest::Client::new()
+            .post(proxy.url("/v1/responses"))
+            .bearer_auth(E2E_ADMIN_KEY)
+            .json(&serde_json::json!({"model":"sol","input":"hi","stream":true}))
+            .send()
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains(event) {
+            seen.extend_from_slice(&reply.chunk().await.unwrap().expect("relayed as sent"));
+        }
+        drop(reply);
+        let doc = accounting_doc(&proxy).await;
+        let row = finished_row(&doc);
+        assert_eq!(row["aborted"].as_bool().unwrap_or(false), aborted, "{row}");
+    }
+}
+
 #[tokio::test]
 async fn responses_native_cap_is_reported_or_rejected_under_strict() {
     let mock = MockUpstream::spawn().await;
@@ -6619,6 +7531,39 @@ async fn responses_native_cap_is_reported_or_rejected_under_strict() {
     let sent: serde_json::Value = serde_json::from_slice(&mock.seen()[0].body).unwrap();
     assert!(sent.get("max_output_tokens").is_none());
     assert_eq!(sent["input"][0]["content"][0]["text"], "hi");
+}
+
+#[tokio::test]
+async fn responses_native_null_cap_is_unset_in_both_modes() {
+    let mock = MockUpstream::spawn().await;
+    let proxy =
+        Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
+    for (cap, status) in [
+        (serde_json::json!(0), 400),
+        (serde_json::json!("1"), 400),
+        (serde_json::Value::Null, 200),
+    ] {
+        for mode in ["strict", "compat"] {
+            let before = mock.seen().len();
+            if status == 200 {
+                mock.push(ScriptedResponse::sse_codex(CODEX_RESPONSES_SSE, 7, &[]));
+            }
+            let body = serde_json::json!({"model":"sol","input":"hi","max_output_tokens":cap});
+            let response = translated_controls::post(&proxy, &body, mode).await;
+            assert_eq!(response.status(), status, "{mode}, cap={cap}");
+            assert!(!response.headers().contains_key("x-llmux-omitted-fields"));
+            assert!(!response
+                .headers()
+                .contains_key("x-llmux-compatibility-warnings"));
+            let _ = response.bytes().await.unwrap();
+            assert_eq!(mock.seen().len(), before + usize::from(status == 200));
+            if status == 200 {
+                let wire: serde_json::Value =
+                    serde_json::from_slice(&mock.seen()[before].body).unwrap();
+                assert!(wire.get("max_output_tokens").is_none());
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -7931,6 +8876,40 @@ fn stale_launch(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
 }
 fn upstream_body(mock: &MockUpstream, index: usize) -> serde_json::Value {
     serde_json::from_slice(&mock.seen()[index].body).unwrap()
+}
+
+#[tokio::test]
+async fn claude_code_routed_helper_does_not_attempt_an_interrupted_read() {
+    use serde_json::json;
+    let client = reqwest::Client::new();
+    for (flavor, model) in [(CompatFlavor::Codex, "astra"), (CompatFlavor::Grok, "grok")] {
+        let mock = MockUpstream::spawn().await;
+        let mut config = flavor.config(&mock);
+        config.routing.enabled = true;
+        let proxy = Proxy::spawn_config(config).await;
+        mock.push(ScriptedResponse::sse_plain(COMPAT_RESPONSES_SSE, 128));
+        let warmup = harness_warmup("helper-cap", model);
+        let first = post_claude_code(&client, &proxy, &warmup.to_string()).await;
+        assert_eq!(first.status(), 200);
+        first.bytes().await.unwrap();
+        let mut helper = harness_subagent("helper-cap", "claude-sonnet-5-5", "medium");
+        helper["stream"] = json!(true);
+        helper["thinking"] = json!({"type":"adaptive"});
+        let wire: String = [
+            json!({"type":"response.output_item.done","item":{"type":"reasoning","id":"r","encrypted_content":"opaque"}}),
+            json!({"type":"response.output_item.added","item":{"type":"function_call","id":"f","call_id":"cut","name":"Read","arguments":""}}),
+            json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}),
+        ].iter().map(|frame| format!("data: {frame}\n\n")).collect();
+        mock.push(ScriptedResponse::sse_plain(&wire, 19));
+        let res = post_claude_code(&client, &proxy, &helper.to_string()).await;
+        assert_eq!(res.status(), 200);
+        let sse = res.text().await.unwrap();
+        assert!(
+            sse.contains("max_tokens") && sse.contains("signature_delta"),
+            "{sse}"
+        );
+        assert!(!sse.contains("tool_use"), "{flavor:?}: {sse}");
+    }
 }
 
 /// Spec A1 (live #50915 → #50916): the title starts before the first main
