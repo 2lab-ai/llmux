@@ -28,7 +28,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderValue};
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 
@@ -136,7 +136,6 @@ fn on_the_side(kind: Option<&str>) -> bool {
                 | "quota"
                 | "recap"
                 | "progress"
-                | "count"
         )
     )
 }
@@ -333,22 +332,17 @@ impl Threads {
     }
 }
 
-/// How to send a turn again after a 400 or 404, or `None` when the client's own
-/// request got it, or for any other status. These errors come before the model
-/// runs, so nothing was used or stored.
+/// How to send a turn again after a 400 or 404 to a request on a thread. These
+/// errors come before the model runs, so nothing was used or stored.
 ///
 /// A thread that is gone starts over. Any other refusal may be about what llmux
 /// changed, so the client's own request goes out before the client sees an
 /// error: a request that works without llmux must work through it.
-pub fn after_refusal(sent: &Plan, status: StatusCode, body: &[u8]) -> Option<Plan> {
-    if !matches!(status.as_u16(), 400 | 404) {
-        return None;
-    }
-    let strikes = match sent {
-        Plan::Whole => return None,
-        Plan::Create { .. } => return Some(Plan::Whole),
-        Plan::Continue { strikes, .. } => strikes + 1,
+pub fn after_refusal(sent: &Plan, body: &[u8]) -> Plan {
+    let Plan::Continue { strikes, .. } = sent else {
+        return Plan::Whole;
     };
+    let strikes = strikes + 1;
     let body = serde_json::from_slice::<Value>(body).unwrap_or_default();
     let starts_over = matches!(
         body.pointer("/error/details/error_code")
@@ -360,11 +354,11 @@ pub fn after_refusal(sent: &Plan, status: StatusCode, body: &[u8]) -> Option<Pla
                 | "thread_continue_in_flight"
         )
     );
-    Some(if starts_over && strikes < MAX_STRIKES {
+    if starts_over && strikes < MAX_STRIKES {
         Plan::Create { strikes }
     } else {
         Plan::Whole
-    })
+    }
 }
 
 /// Add the beta value every request of a thread must carry.

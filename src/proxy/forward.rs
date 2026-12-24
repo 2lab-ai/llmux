@@ -4461,14 +4461,13 @@ impl Threaded {
                 self.whole.body = Bytes::new();
                 return Ok((response, req));
             }
-            if !matches!(status.as_u16(), 400 | 404) {
+            // Without a thread the error is about the client's own request.
+            if self.plan == threads::Plan::Whole || !matches!(status.as_u16(), 400 | 404) {
                 return Ok((response, req));
             }
-            let headers = response.headers().clone();
-            let body = response.bytes().await?;
-            let Some(next) = threads::after_refusal(&self.plan, status, &body) else {
-                return Ok((rebuilt_response(status, headers, body), req));
-            };
+            // An error that breaks off is still a refusal.
+            let body = response.bytes().await.unwrap_or_default();
+            let next = threads::after_refusal(&self.plan, &body);
             ctx.log(format!(
                 "=== THREAD REFUSED {status} ===\n{}",
                 condense_error_body(&body)
@@ -4488,14 +4487,6 @@ impl Threaded {
                 .record(&self.turn, account, &self.plan, answer, now);
         }
     }
-}
-
-/// A response whose body was read to look at it, whole again.
-fn rebuilt_response(status: StatusCode, headers: HeaderMap, body: Bytes) -> reqwest::Response {
-    let mut response = http::Response::new(body);
-    *response.status_mut() = status;
-    *response.headers_mut() = headers;
-    reqwest::Response::from(response)
 }
 
 /// Headers stripped from the upstream response before relaying. We never

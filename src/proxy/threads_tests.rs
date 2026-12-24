@@ -344,16 +344,15 @@ fn refusal(code: &str) -> Vec<u8> {
 
 #[test]
 fn a_thread_that_is_gone_starts_over() {
-    for (status, code) in [
-        (404, "thread_not_found"),
-        (400, "thread_fingerprint_mismatch"),
-        (400, "thread_already_continued"),
-        (400, "thread_continue_in_flight"),
+    for code in [
+        "thread_not_found",
+        "thread_fingerprint_mismatch",
+        "thread_already_continued",
+        "thread_continue_in_flight",
     ] {
-        let status = StatusCode::from_u16(status).expect("status");
         assert_eq!(
-            after_refusal(&continues(), status, &refusal(code)),
-            Some(Plan::Create { strikes: 1 }),
+            after_refusal(&continues(), &refusal(code)),
+            Plan::Create { strikes: 1 },
             "{code}"
         );
     }
@@ -363,7 +362,6 @@ fn a_thread_that_is_gone_starts_over() {
 /// refusal of a changed request is answered with the client's own.
 #[test]
 fn any_other_refusal_falls_back_to_the_clients_own_request() {
-    let bad = StatusCode::BAD_REQUEST;
     let create = Plan::Create { strikes: 0 };
     for body in [
         &refusal("thread_unsupported_request")[..],
@@ -373,17 +371,8 @@ fn any_other_refusal_falls_back_to_the_clients_own_request() {
         br#"{"type":"error","error":{"message":"prompt is too long"}}"#,
         b"not json",
     ] {
-        assert_eq!(after_refusal(&continues(), bad, body), Some(Plan::Whole));
-        assert_eq!(after_refusal(&create, bad, body), Some(Plan::Whole));
-        // Its error is the client's.
-        assert_eq!(after_refusal(&Plan::Whole, bad, body), None);
-    }
-    for status in [401, 403, 413, 429, 500, 529] {
-        let status = StatusCode::from_u16(status).expect("status");
-        assert_eq!(
-            after_refusal(&continues(), status, &refusal("thread_not_found")),
-            None
-        );
+        assert_eq!(after_refusal(&continues(), body), Plan::Whole);
+        assert_eq!(after_refusal(&create, body), Plan::Whole);
     }
 }
 
@@ -400,8 +389,8 @@ fn a_conversation_that_cannot_be_stored_stops_using_a_thread() {
     threads.record(&turn, &acct, &Plan::Create { strikes: 1 }, answer(), now);
     let turn = read(&second_turn()).expect("turn");
     let send = threads.plan(&turn, &acct, now);
-    let next = after_refusal(&send, StatusCode::NOT_FOUND, &refusal("thread_not_found"));
-    assert_eq!(next, Some(Plan::Whole));
+    let next = after_refusal(&send, &refusal("thread_not_found"));
+    assert_eq!(next, Plan::Whole);
     threads.record(&turn, &acct, &Plan::Whole, answer(), now);
 
     let mut third = second_turn();

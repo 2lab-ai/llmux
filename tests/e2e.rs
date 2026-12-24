@@ -10168,28 +10168,113 @@ async fn a_claude_conversation_sends_only_its_new_messages() {
     assert!(upstream.request_body.expect("body").len() < 400);
 }
 
-/// The API may drop a thread at any time. The client must not notice.
+/// `thread.type` of every request the API got, `none` without a thread.
+fn sent_threads(mock: &MockUpstream) -> Vec<String> {
+    sent_bodies(mock)
+        .iter()
+        .map(|b| b["thread"]["type"].as_str().unwrap_or("none").to_string())
+        .collect()
+}
+
+/// An answer that is not streamed is remembered too.
 #[tokio::test]
-async fn a_lost_claude_thread_is_sent_again_whole_and_goes_on() {
+async fn a_conversation_without_streaming_sends_only_its_new_messages() {
     let mock = MockUpstream::spawn().await;
-    mock.push(claude_answer("msg_1", "one"));
-    mock.push(ScriptedResponse::ClientError {
-        status: 404,
-        body: r#"{"type":"error","error":{"type":"not_found_error","message":"No thread state was found","details":{"error_code":"thread_not_found"}}}"#.into(),
-    });
-    mock.push(claude_answer("msg_2", "two"));
-    mock.push(claude_answer("msg_3", "three"));
+    let answer = |id: &str, text: &str| {
+        serde_json::json!({
+            "id": id, "type": "message", "role": "assistant", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": text}],
+            "usage": {"input_tokens": 5, "output_tokens": 2},
+        })
+    };
+    let first = answer("msg_1", "one");
+    mock.push(ScriptedResponse::ok(&first.to_string()));
+    mock.push(ScriptedResponse::ok(&answer("msg_2", "two").to_string()));
     let proxy = threaded_proxy(&mock).await;
     let client = reqwest::Client::new();
     let mut chat = ClaudeChat { messages: vec![] };
-    for (say, hear) in [("first", "one"), ("second", "two"), ("third", "three")] {
+    for text in ["first", "second"] {
+        chat.messages
+            .push(serde_json::json!({"role": "user", "content": text}));
+        let mut body = chat.body();
+        body["stream"] = false.into();
+        let response = post_messages(&client, &proxy, &body.to_string()).await;
+        assert_eq!(response.status(), 200);
+        let heard: serde_json::Value = response.json().await.expect("json");
+        if text == "first" {
+            assert_eq!(heard, first);
+        }
+        chat.messages
+            .push(serde_json::json!({"role": "assistant", "content": heard["content"]}));
+    }
+    assert_eq!(sent_threads(&mock), ["create", "continue"]);
+    let sent = sent_bodies(&mock);
+    assert_eq!(sent[1]["thread"]["previous_message_id"], "msg_1");
+    assert_eq!(sent[1]["messages"].as_array().expect("messages").len(), 1);
+}
+
+/// Claude Code asks for a progress line with a copy of the conversation. The
+/// conversation itself goes on after it, and an answer can be continued once.
+#[tokio::test]
+async fn a_side_request_does_not_use_up_the_thread() {
+    let mock = MockUpstream::spawn().await;
+    for (id, text) in [("msg_1", "one"), ("msg_side", "Reading"), ("msg_2", "two")] {
+        mock.push(claude_answer(id, text));
+    }
+    let proxy = threaded_proxy(&mock).await;
+    let client = reqwest::Client::new();
+    let mut chat = ClaudeChat { messages: vec![] };
+    chat.say(&client, &proxy, "first").await;
+    let mut side = ClaudeChat {
+        messages: chat.messages.clone(),
+    };
+    side.say(
+        &client,
+        &proxy,
+        "Describe your most recent action in 3-5 words using present tense (-ing).",
+    )
+    .await;
+    chat.say(&client, &proxy, "second").await;
+    assert_eq!(sent_threads(&mock), ["create", "none", "continue"]);
+    assert_eq!(
+        sent_bodies(&mock)[2]["thread"]["previous_message_id"],
+        "msg_1"
+    );
+}
+
+/// The API may drop a thread at any time. The client must not notice.
+#[tokio::test]
+async fn a_lost_claude_thread_is_sent_again_whole_and_goes_on() {
+    let lost = || {
+        ScriptedResponse::ClientError {
+        status: 404,
+        body: r#"{"type":"error","error":{"type":"not_found_error","message":"No thread state was found","details":{"error_code":"thread_not_found"}}}"#.into(),
+    }
+    };
+    let mock = MockUpstream::spawn().await;
+    mock.push(claude_answer("msg_1", "one"));
+    mock.push(lost());
+    mock.push(claude_answer("msg_2", "two"));
+    mock.push(claude_answer("msg_3", "three"));
+    // Lost once more. The continue in between worked, so a new thread is still
+    // worth a try.
+    mock.push(lost());
+    mock.push(claude_answer("msg_4", "four"));
+    let proxy = threaded_proxy(&mock).await;
+    let client = reqwest::Client::new();
+    let mut chat = ClaudeChat { messages: vec![] };
+    for (say, hear) in [
+        ("first", "one"),
+        ("second", "two"),
+        ("third", "three"),
+        ("fourth", "four"),
+    ] {
         assert_eq!(chat.say(&client, &proxy, say).await, hear);
     }
-    let kinds: Vec<String> = sent_bodies(&mock)
-        .iter()
-        .map(|b| b["thread"]["type"].as_str().unwrap_or("none").to_string())
-        .collect();
-    assert_eq!(kinds, ["create", "continue", "create", "continue"]);
+    assert_eq!(
+        sent_threads(&mock),
+        ["create", "continue", "create", "continue", "continue", "create"]
+    );
     let sent = sent_bodies(&mock);
     assert_eq!(sent[2]["messages"].as_array().expect("messages").len(), 3);
     assert_eq!(sent[3]["thread"]["previous_message_id"], "msg_2");
@@ -10204,30 +10289,53 @@ async fn a_refused_request_is_tried_as_the_client_sent_it() {
         status: 400,
         body: ERROR.into(),
     };
+    // The second error breaks off before it can be read.
+    for refusal in [refused(), ScriptedResponse::ClientErrorCut { status: 400 }] {
+        let mock = MockUpstream::spawn().await;
+        mock.push(claude_answer("msg_1", "one"));
+        mock.push(refusal);
+        mock.push(claude_answer("msg_2", "two"));
+        let proxy = threaded_proxy(&mock).await;
+        let client = reqwest::Client::new();
+        let mut chat = ClaudeChat { messages: vec![] };
+        chat.say(&client, &proxy, "first").await;
+        assert_eq!(chat.say(&client, &proxy, "second").await, "two");
+        let last = mock.seen().pop().expect("request");
+        let answer = chat.messages.pop().expect("answer");
+        assert_eq!(last.body, chat.body().to_string().into_bytes());
+        assert_eq!(last.anthropic_beta, None);
+
+        // Refused as the client sent it too: that is the client's error.
+        chat.messages.push(answer);
+        chat.messages
+            .push(serde_json::json!({"role": "user", "content": "third"}));
+        mock.push(refused());
+        let sent = mock.seen().len();
+        let response = post_messages(&client, &proxy, &chat.body().to_string()).await;
+        assert_eq!(response.status(), 400);
+        assert_eq!(response.text().await.expect("body"), ERROR);
+        assert_eq!(mock.seen().len(), sent + 1, "sent once, as it came");
+    }
+}
+
+/// Any other error is not about the thread and goes to the client as it is.
+#[tokio::test]
+async fn an_error_that_is_not_a_refusal_is_not_sent_again() {
     let mock = MockUpstream::spawn().await;
     mock.push(claude_answer("msg_1", "one"));
-    mock.push(refused());
-    mock.push(claude_answer("msg_2", "two"));
+    mock.push(ScriptedResponse::ClientError {
+        status: 413,
+        body: r#"{"type":"error","error":{"type":"request_too_large","message":"m"}}"#.into(),
+    });
     let proxy = threaded_proxy(&mock).await;
     let client = reqwest::Client::new();
     let mut chat = ClaudeChat { messages: vec![] };
     chat.say(&client, &proxy, "first").await;
-    assert_eq!(chat.say(&client, &proxy, "second").await, "two");
-    let last = mock.seen().pop().expect("request");
-    let answer = chat.messages.pop().expect("answer");
-    assert_eq!(last.body, chat.body().to_string().into_bytes());
-    assert_eq!(last.anthropic_beta, None);
-
-    // Refused as the client sent it too: that is the client's error.
-    chat.messages.push(answer);
     chat.messages
-        .push(serde_json::json!({"role": "user", "content": "third"}));
-    mock.push(refused());
-    let sent = mock.seen().len();
+        .push(serde_json::json!({"role": "user", "content": "second"}));
     let response = post_messages(&client, &proxy, &chat.body().to_string()).await;
-    assert_eq!(response.status(), 400);
-    assert_eq!(response.text().await.expect("body"), ERROR);
-    assert_eq!(mock.seen().len(), sent + 1, "sent once, as it came");
+    assert_eq!(response.status(), 413);
+    assert_eq!(sent_threads(&mock), ["create", "continue"]);
 }
 
 /// Without a thread the client's request goes out byte for byte: when it is

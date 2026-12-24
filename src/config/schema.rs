@@ -1905,6 +1905,26 @@ fn default_on_empty_group() -> String {
 mod claude_code_tests {
     use super::*;
     #[test]
+    fn claude_threads_reads_the_documented_values() {
+        use ClaudeThreads::{All, AnyUpstream, Off, Subscriptions};
+        let read = |proxy: &str| {
+            serde_json::from_str::<Config>(&format!(r#"{{"proxy":{proxy}}}"#))
+                .map(|config| config.proxy.claude_threads)
+        };
+        assert_eq!(read("{}").unwrap(), Subscriptions);
+        for (text, value) in [
+            ("subscriptions", Subscriptions),
+            ("all", All),
+            ("any-upstream", AnyUpstream),
+            ("off", Off),
+        ] {
+            let proxy = format!(r#"{{"claude_threads":"{text}"}}"#);
+            assert_eq!(read(&proxy).unwrap(), value);
+        }
+        assert!(read(r#"{"claude_threads":"on"}"#).is_err());
+    }
+
+    #[test]
     fn claude_code_defaults_partial_overrides_and_validation() {
         let value: Config =
             serde_json::from_str(r#"{"claude_code":{"gpt_model_mapping":{"sonnet":"luna"}}}"#)
