@@ -5165,7 +5165,9 @@ fn frame_due(redraw: bool, copy_mode_before: bool, copy_mode_now: bool, input: b
 /// non-blocking readiness check), so a multi-byte paste is one redraw rather
 /// than one per byte. Returns whether anything warrants a redraw.
 fn drain_input(app: &mut App, first: Event) -> std::io::Result<bool> {
-    drain(app, first, || {
+    // Built once per drain: key handlers read the same frame the user saw.
+    let mut view = None;
+    drain(app, first, &mut view, || {
         crossterm::event::poll(Duration::ZERO)?
             .then(crossterm::event::read)
             .transpose()
@@ -5176,19 +5178,18 @@ fn drain_input(app: &mut App, first: Event) -> std::io::Result<bool> {
 fn drain(
     app: &mut App,
     first: Event,
+    view: &mut Option<Option<DashboardView>>,
     mut next: impl FnMut() -> std::io::Result<Option<Event>>,
 ) -> std::io::Result<bool> {
     let mut dirty = false;
-    // Built once per drain: key handlers read the same frame the user saw.
-    let mut view: Option<Option<DashboardView>> = None;
     let mut asks = app.asks();
-    apply_event(app, first, &mut view, &mut dirty);
+    apply_event(app, first, view, &mut dirty);
     // A key typed ahead must not answer a question that was never on
     // screen: what is left waits for the frame that shows it.
     while asks || !app.asks() {
         let Some(event) = next()? else { break };
         asks = app.asks();
-        apply_event(app, event, &mut view, &mut dirty);
+        apply_event(app, event, view, &mut dirty);
     }
     Ok(dirty)
 }
@@ -5639,7 +5640,7 @@ mod tests {
         assert_eq!(app.take_pending_remove(), Some("claude:b@x.com".into()));
     }
 
-    /// `d` on a risky setting and the `y` typed right behind it: the `y`
+    /// Enter on a risky setting and the `y` typed right behind it: the `y`
     /// stays in the queue until the question has been drawn, and answers it
     /// then.
     #[test]
@@ -5647,17 +5648,24 @@ mod tests {
         let mut app = remote_app();
         with_settings(&mut app);
         app.screen = Screen::Settings;
-        app.screens.settings.select("proxy.port");
+        app.screens.settings.select("routing.enabled");
         let key = |c| Event::Key(press(KeyCode::Char(c)));
         let mut queue = std::collections::VecDeque::from([key('y'), key('x')]);
-        drain(&mut app, key('d'), || Ok(queue.pop_front())).expect("drained");
+        let view = &mut Some(Some(empty_view()));
+        drain(&mut app, Event::Key(press(KeyCode::Enter)), view, || {
+            Ok(queue.pop_front())
+        })
+        .expect("drained");
         assert!(app.asks(), "the question is open");
         assert_eq!(app.sent, None, "and not answered");
         assert_eq!(queue.len(), 2, "what was typed ahead waits");
         // The next turn of the loop, after a frame.
         let first = queue.pop_front().expect("the y");
-        drain(&mut app, first, || Ok(queue.pop_front())).expect("drained");
-        assert_eq!(app.sent.as_ref().map(|s| s.0.as_str()), Some("proxy.port"));
+        drain(&mut app, first, view, || Ok(queue.pop_front())).expect("drained");
+        assert_eq!(
+            app.sent.as_ref().map(|s| s.0.as_str()),
+            Some("routing.enabled")
+        );
         assert!(queue.is_empty());
     }
 
@@ -6848,7 +6856,12 @@ mod tests {
             generation: app.keys.generation,
             result: Ok(doc),
         });
-        keys_key(&mut app, KeyCode::Char('r'));
+        app.screen = Screen::Usage;
+        app.screens.usage.by = By::Key;
+        app.poll_keys();
+        assert!(!app.keys.loading, "asked a moment ago");
+        app.keys_asked = None;
+        app.poll_keys();
         assert!(app.keys.doc.is_some(), "same question → same rows stay");
         assert!(app.keys.loading, "and a refresh is still in flight");
     }
