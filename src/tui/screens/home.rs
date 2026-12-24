@@ -287,7 +287,7 @@ fn cells(look: &Look, i: usize) -> Vec<Line<'static>> {
     row
 }
 
-/// `paused icedac 49%, ai26 86%   signed out ai, ai3`.
+/// `paused  ada 49%, alan 86%    signed out  grace, linus`.
 fn others(look: &Look, p: &Provider) -> Line<'static> {
     let accounts = &look.view.snapshot.accounts;
     let short = |i: usize| {
@@ -508,7 +508,7 @@ fn draw_hours(frame: &mut Frame, area: Rect, look: &Look) {
     }
 }
 
-/// `Grok ai@iq.io`: one person can have the same name at several providers.
+/// `Grok ada@example.com`: one person can have the same name at several providers.
 fn with_provider(look: &Look, id: &str) -> String {
     let accounts = &look.view.snapshot.accounts;
     let name = look.account(id);
