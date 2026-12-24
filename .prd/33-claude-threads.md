@@ -9,17 +9,17 @@ Claude Code sends the whole conversation on every turn. On the owner's daemon Cl
 upstream, with a median body of 1.2 MB and many above 8 MB. Prompt caching saves the model from reading the conversation
 again; it does not save the upload, or the API's parsing and validation of it.
 
-Claude Code can avoid this itself on a direct connection, with message threads and gzip. It turns both off behind a proxy
-(`ANTHROPIC_BASE_URL`), so using llmux made this part slower than not using it.
+Claude Code 2.1.357 contains code for message threads and for gzip, but none of its recorded requests to llmux used either. Its
+documentation says that it compresses only on direct connections; for threads the same is an inference, not measured.
 
 ## Options
 
 | Option | Result | Verdict |
 |---|---|---|
 | [Message threads](https://platform.claude.com/docs/en/build-with-claude/message-threads) (beta `message-threads-2026-08-12`) | the API keeps the conversation, a turn sends only new messages; same price, same prompt cache; works on subscription accounts (measured) | **used** |
-| gzip request bodies | 1.6 times smaller on real bodies (screenshots do not compress), 54 ms per MB at level 3; slower than sending raw above about 200 Mbit/s | not used |
-| zstd, or a delta against the last request | the API answers `request_body_encoding_unsupported` | not possible |
-| Let Claude Code use threads itself through llmux | it turns them off for any `ANTHROPIC_BASE_URL` other than Anthropic's; no setting found that changes this | not possible |
+| gzip request bodies | 1.6 times smaller on real bodies (screenshots do not compress), 54 ms per MB at level 3, so slower than sending raw above about 56 Mbit/s | not used |
+| zstd, or a delta against the last request | the API is reported to refuse zstd ([CLIProxyAPI #9063](https://github.com/router-for-me/CLIProxyAPI/issues/9063)); not tried here | not used |
+| Let Claude Code use threads itself through llmux | it sent none in 3,000 recorded requests, and no documented setting turns them on | not possible today |
 | Codex / Grok | 3% of the bytes | left out |
 
 ## Rules
@@ -80,9 +80,9 @@ The rest of the wait is the model's own time. Threads cannot shorten that.
 
 While a thread lives, Anthropic holds the conversation in memory, encrypted, for at most one hour after its last use, and
 never writes it to disk ([data retention](https://platform.claude.com/docs/en/build-with-claude/message-threads#data-retention)).
-Threads are not part of a zero-data-retention or HIPAA agreement. Claude Code uses threads for subscription logins on a direct
-connection, so they are the default. An API key may belong to an organization that has such an agreement, so it needs `"all"`,
-set by the operator. Enterprise logins of such an organization need `"off"`.
+Threads are not part of a zero-data-retention or HIPAA agreement. An API key may belong to an organization that has one, so it
+needs `"all"`, set by the operator. Subscription logins get threads by default; Enterprise logins of such an organization need
+`"off"`.
 
 ## Review
 

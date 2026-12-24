@@ -1151,8 +1151,7 @@ pub struct ProxyConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ClaudeThreads {
-    /// Subscription logins, where Claude Code does the same on a direct
-    /// connection.
+    /// Subscription logins on Anthropic's own API.
     #[default]
     Subscriptions,
     /// API keys too. Threads are not eligible for zero data retention, and an

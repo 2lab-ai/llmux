@@ -3,8 +3,8 @@
 //! Claude Code sends the whole conversation on every turn. The Messages API
 //! can keep it instead ([message threads], beta): a request creates a thread,
 //! and the next one names the previous response and carries only what came
-//! after it. Claude Code does this itself on a direct connection and leaves it
-//! off behind a proxy, so llmux does it for the client.
+//! after it. Claude Code has code for this but sends none of it through
+//! llmux (2.1.357), so llmux does it for the client.
 //!
 //! The client never sees a thread. It sends whole conversations and gets
 //! ordinary answers; when a thread cannot be continued, the same request goes
