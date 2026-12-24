@@ -36,7 +36,7 @@ Claude Code can avoid this itself on a direct connection, with message threads a
    a copy of a running conversation. An answer can be continued only once, so these would take the thread from the
    conversation itself. They go out as before (`on_the_side`).
 4. **Only Anthropic's own API by default.** A server that ignores the `thread` field would answer a continued turn without the
-   conversation, and no error would show it. Another `upstream` needs `"all"`.
+   conversation, and no error would show it. Another `upstream` needs a setting of its own, `"any-upstream"`.
 5. **A conversation the API cannot keep stops trying.** After two failed continues in a row it is sent without a thread.
 6. **The raw viewer keeps both halves**: what the client sent and what went upstream.
 
@@ -80,17 +80,21 @@ The rest of the wait is the model's own time. Threads cannot shorten that.
 
 While a thread lives, Anthropic holds the conversation in memory, encrypted, for at most one hour after its last use, and
 never writes it to disk ([data retention](https://platform.claude.com/docs/en/build-with-claude/message-threads#data-retention)).
-Threads are not part of a zero-data-retention or HIPAA agreement. Subscription logins have no such agreement to break and
-Claude Code uses threads for them on a direct connection, so they are the default. An API key may belong to an organization
-that has one, so it needs `"all"`, set by the operator.
+Threads are not part of a zero-data-retention or HIPAA agreement. Claude Code uses threads for subscription logins on a direct
+connection, so they are the default. An API key may belong to an organization that has such an agreement, so it needs `"all"`,
+set by the operator. Enterprise logins of such an organization need `"off"`.
 
 ## Review
 
 Three engines, 2026-12-24. Taken from it: rules 2 and 4 (first version: only `thread_*` errors were sent again, and any
-upstream got threads), subscriptions only by default, reading answers independently of the raw log's cap, the counters.
+upstream got threads), subscriptions only by default, a setting of its own for other servers, reading answers independently
+of the raw log's cap, the counters. One engine approved after round 2; the open points of the other two were the separate
+setting, taken, and the last item below.
 Not taken:
 
 - "Two sessions with the same history could swap threads." The hash covers system, tools, settings and every message, so such
   threads hold the same conversation, and the model reads the same either way.
+- "Every answer on a thread reserves 8 MiB." The buffer grows with the answer (median 12 KB, largest of 3,000 answers 1.4 MB),
+  and 8 MiB was already the raw log's default cap.
 - "Remove a `thread` field a client sends itself." Such requests passed through before; continuing someone else's thread needs
   its answer id, which only that client has seen.

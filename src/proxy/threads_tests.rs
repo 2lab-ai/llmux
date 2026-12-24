@@ -514,7 +514,7 @@ fn the_list_of_conversations_stays_bounded() {
 /// answer without the conversation.
 #[test]
 fn threads_need_anthropics_own_api_and_a_subscription_by_default() {
-    use ClaudeThreads::{All, Off, Subscriptions};
+    use ClaudeThreads::{All, AnyUpstream, Off, Subscriptions};
     let login = AccountCredential::Oauth {
         account_uuid: String::new(),
         access_token: String::new(),
@@ -543,7 +543,9 @@ fn threads_need_anthropics_own_api_and_a_subscription_by_default() {
         (Subscriptions, &login, "http://api.anthropic.com", false),
         (Subscriptions, &key, own, false),
         (All, &key, own, true),
-        (All, &login, other, true),
+        (All, &login, other, false),
+        (All, &key, other, false),
+        (AnyUpstream, &key, other, true),
         (Off, &login, own, false),
     ] {
         assert_eq!(

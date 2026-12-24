@@ -599,9 +599,9 @@ You do not have to do anything, and Claude Code notices nothing. Price, limits a
   model, effort or tools, an edited history, a switch to another account, and after a daemon restart.
 - **What the API keeps:** the conversation, in memory and encrypted, for at most an hour after its last use.
 - **If the API refuses a thread,** llmux sends the client's own request before the client sees anything.
-- **Who gets it:** Claude subscription logins on Anthropic's own API. API keys and another `upstream` only with
-  `proxy.claude_threads: "all"`; `"off"` turns it off ([configuration](configuration.md#claude-message-threads)). Codex,
-  Grok, Gemini and OpenRouter requests are not affected.
+- **Who gets it:** Claude subscription logins on Anthropic's own API. `proxy.claude_threads` can include API keys and other
+  servers, or turn it off ([configuration](configuration.md#claude-message-threads)). Codex, Grok, Gemini and OpenRouter
+  requests are not affected.
 - **Is it working?** `llmux status --json` has `claude_threads`: turns that went out as new messages only (`continued`) and
   whole (`sent_whole`), how often the API refused (`refused`), and the bytes the client sent and llmux passed on, since the
   daemon started. Conversations under 32 KB and side questions are not counted.

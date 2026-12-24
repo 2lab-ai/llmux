@@ -10093,13 +10093,13 @@ impl ClaudeChat {
     }
 }
 
-/// The mock is not `api.anthropic.com`, so threads need `"all"` here.
+/// The mock is not `api.anthropic.com`, so threads need `"any-upstream"` here.
 async fn threaded_proxy(mock: &MockUpstream) -> Proxy {
     Proxy::spawn_config(Config {
         upstream: mock.base_url(),
         accounts: vec![oauth_account("a", "at-a")],
         proxy: llmux::config::ProxyConfig {
-            claude_threads: llmux::config::ClaudeThreads::All,
+            claude_threads: llmux::config::ClaudeThreads::AnyUpstream,
             ..Default::default()
         },
         ..Default::default()
@@ -10235,8 +10235,13 @@ async fn a_refused_request_is_tried_as_the_client_sent_it() {
 /// ignore the `thread` field and answer without the conversation.
 #[tokio::test]
 async fn another_upstream_gets_threads_only_when_the_config_says_so() {
-    use llmux::config::ClaudeThreads::{All, Off, Subscriptions};
-    for (setting, threaded) in [(Subscriptions, false), (All, true), (Off, false)] {
+    use llmux::config::ClaudeThreads::{All, AnyUpstream, Off, Subscriptions};
+    for (setting, threaded) in [
+        (Subscriptions, false),
+        (All, false),
+        (AnyUpstream, true),
+        (Off, false),
+    ] {
         let mock = MockUpstream::spawn().await;
         mock.push(claude_answer("msg_1", "one"));
         mock.push(claude_answer("msg_2", "two"));
@@ -10269,7 +10274,7 @@ async fn an_openrouter_conversation_never_uses_a_thread() {
     mock.push(claude_answer("gen_1", "one"));
     mock.push(claude_answer("gen_2", "two"));
     let mut config = openrouter_config(&mock, vec![openrouter_account("or", "sk-or-v1-key")]);
-    config.proxy.claude_threads = llmux::config::ClaudeThreads::All;
+    config.proxy.claude_threads = llmux::config::ClaudeThreads::AnyUpstream;
     let proxy = Proxy::spawn_config(config).await;
     let client = reqwest::Client::new();
     let mut messages = vec![];
@@ -10307,7 +10312,7 @@ async fn threads_work_with_the_raw_log_off_or_small() {
             upstream: mock.base_url(),
             accounts: vec![oauth_account("a", "at-a")],
             proxy: llmux::config::ProxyConfig {
-                claude_threads: llmux::config::ClaudeThreads::All,
+                claude_threads: llmux::config::ClaudeThreads::AnyUpstream,
                 ..Default::default()
             },
             raw_io: llmux::config::RawIoConfig {

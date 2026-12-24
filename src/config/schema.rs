@@ -1159,6 +1159,10 @@ pub enum ClaudeThreads {
     /// API key can belong to an organization with such an agreement, so this
     /// is the operator's choice.
     All,
+    /// Every account on whatever server `upstream` names. The operator knows
+    /// that it supports threads: one that ignored them would answer without the
+    /// conversation.
+    AnyUpstream,
     /// Every conversation goes out whole.
     Off,
 }

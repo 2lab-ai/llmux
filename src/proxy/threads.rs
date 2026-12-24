@@ -105,16 +105,17 @@ pub enum Plan {
 
 /// Whether requests on this account may use a thread.
 ///
-/// By default only on Anthropic's own API: another server at `upstream` may
-/// ignore the `thread` field, and then the model would answer a continued turn
-/// without the conversation, and nobody would see an error.
+/// Another server than Anthropic's may ignore the `thread` field. The model
+/// would then answer a continued turn without the conversation, and nobody
+/// would see an error. So another `upstream` has a setting of its own.
 pub fn wanted(setting: ClaudeThreads, credential: &AccountCredential, upstream: &str) -> bool {
+    let anthropic = upstream.trim_end_matches('/') == DEFAULT_UPSTREAM;
     match setting {
         ClaudeThreads::Subscriptions => {
-            upstream.trim_end_matches('/') == DEFAULT_UPSTREAM
-                && matches!(credential, AccountCredential::Oauth { .. })
+            anthropic && matches!(credential, AccountCredential::Oauth { .. })
         }
-        ClaudeThreads::All => true,
+        ClaudeThreads::All => anthropic,
+        ClaudeThreads::AnyUpstream => true,
         ClaudeThreads::Off => false,
     }
 }
