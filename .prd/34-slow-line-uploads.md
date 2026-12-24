@@ -93,6 +93,10 @@ servers above. Gemini's server takes 1 MB at once, but not more than that for al
 cannot be flooded either. Over HTTP/1.1 (another `upstream`) the operating system takes up to 4 MB per connection, and the
 queue does little.
 
+When a server answers early and then neither takes the rest of the request nor resets the stream, the rest stays in memory until
+the connection ends. That was so before: reqwest's limit also ended with the first line of the answer, and hyper offers no way
+to stop such an upload. It does not hold up the queue for more than 10 seconds.
+
 ## Not done
 
 - **The Claude Agent SDK route** has its own HTTP client in Node.js and does not go through `uplink`.

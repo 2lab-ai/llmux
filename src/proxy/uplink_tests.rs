@@ -172,6 +172,23 @@ async fn a_missing_answer_has_the_whole_limit_after_the_upload() {
 }
 
 #[tokio::test]
+async fn an_answer_may_take_longer_than_the_limit_on_silence() {
+    let (listener, endpoint) = listen().await;
+    serve(listener, |_, mut respond| async move {
+        let mut stream = respond
+            .send_response(http::Response::new(()), false)
+            .expect("response");
+        for end in [false, false, false, true] {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stream.send_data("x".into(), end).expect("body");
+        }
+    });
+    let uplinks = uplinks(Duration::from_millis(1500));
+    let answer = send(&uplinks, &endpoint, 10).await.expect("answer");
+    assert_eq!(answer.text().await.expect("text"), "xxxx");
+}
+
+#[tokio::test]
 async fn an_answer_that_stops_ends_after_the_limit() {
     let (listener, endpoint) = listen().await;
     serve(listener, |_, mut respond| async move {
@@ -314,6 +331,13 @@ async fn small_and_urgent_requests_pass_the_queue_and_who_left_is_not_in_it() {
     drop(answer.expect("answer"));
     assert!(sent.is_some());
     until(&uplinks, &endpoint, (AT_ONCE, 2)).await;
+    let (listener, other) = listen().await;
+    serve(listener, |request, respond| async move {
+        read(request, Duration::ZERO).await;
+        ok(respond, String::new());
+    });
+    let elsewhere = send(&uplinks, &other, MB).await;
+    drop(elsewhere.expect("another upstream has its own line"));
     for send in sends {
         send.abort();
     }

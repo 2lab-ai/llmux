@@ -386,14 +386,8 @@ impl fmt::Display for SendError {
     }
 }
 
-impl Error for SendError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match &self.failure {
-            Failure::Http(err) => Some(err),
-            Failure::Silence(_) => None,
-        }
-    }
-}
+// Without a `source`: the text already has all of them.
+impl Error for SendError {}
 
 /// An answer whose body ends with an error when no byte comes for `limit`:
 /// what `read_timeout` does on a client that has one.

@@ -6866,6 +6866,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_safety_check_does_not_wait_for_large_uploads() {
+        let mut ctx = ctx_for_group("m", BackendGroup::Claude);
+        for (kind, urgent) in [("security", true), ("subagent", false), ("progress", false)] {
+            ctx.kind = Some(kind.into());
+            assert_eq!(ctx.is_safety_check(), urgent, "{kind}");
+        }
+    }
+
     #[tokio::test]
     async fn non_connect_send_error_is_transient() {
         let state = test_state("ftp://127.0.0.1", Vec::new());
