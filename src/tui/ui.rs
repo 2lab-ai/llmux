@@ -1954,7 +1954,7 @@ fn draw_sessions_table(
             // no record carried a duration (pre-field raw-io history); dim
             // under 5 timed samples.
             let tps = (s.duration_ms_sum > 0)
-                .then(|| s.tokens_out_timed as f64 * 1000.0 / s.duration_ms_sum as f64);
+                .then_some(s.tokens_out_timed as f64 * 1000.0 / s.duration_ms_sum as f64);
             let tps_style = if s.timed_requests < 5 {
                 dim()
             } else {
@@ -2180,7 +2180,7 @@ impl PerfAgg {
     /// window has no throughput sample (never fabricate a rate).
     fn e2e_tps(&self) -> Option<f64> {
         (self.tps_n > 0 && self.e2e_ms > 0)
-            .then(|| self.output_tokens as f64 * 1000.0 / self.e2e_ms as f64)
+            .then_some(self.output_tokens as f64 * 1000.0 / self.e2e_ms as f64)
     }
 
     /// Estimated post-delta throughput — measured samples only (requests
@@ -2191,7 +2191,7 @@ impl PerfAgg {
     /// data accrues).
     fn est_tps(&self) -> Option<f64> {
         (self.measured_n > 0 && self.post_ttft_ms >= 50)
-            .then(|| self.measured_output as f64 * 1000.0 / self.post_ttft_ms as f64)
+            .then_some(self.measured_output as f64 * 1000.0 / self.post_ttft_ms as f64)
     }
 
     fn err_pct(&self) -> f64 {
