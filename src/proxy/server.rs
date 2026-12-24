@@ -26,6 +26,7 @@ use super::{forward, ProxyError};
 use crate::auth::oauth::RefreshCoalescer;
 use crate::config::{AccountConfig, AccountCredential, Config};
 use crate::dashboard::{self, DashboardHub};
+use crate::dashboard_wire;
 use crate::logging::LogLine;
 use crate::provider::anthropic::AnthropicPassthrough;
 use crate::scheduler::idle_probe::IdleProber;
@@ -523,6 +524,9 @@ pub struct AppState {
     /// poller health, log console). The local TUI renders it directly; the
     /// `GET /llmux/dashboard` endpoint serializes it.
     pub hub: Arc<DashboardHub>,
+    /// Documents sent to attached TUIs lately, so the next poll can be answered
+    /// with what changed ([`crate::dashboard_wire`]).
+    dashboard_sent: Arc<crate::dashboard_wire::Sent>,
     /// Activity-event receiver, taken by `serve` to spawn the fold task.
     /// `Mutex<Option<_>>` so `AppState` stays `Clone` (the receiver is a
     /// single-consumer resource — only the first `serve` takes it).
@@ -719,6 +723,7 @@ impl AppState {
             config,
             events: Some(events_tx),
             hub: Arc::new(DashboardHub::default()),
+            dashboard_sent: Arc::default(),
             pending_events: Arc::new(Mutex::new(Some(events_rx))),
             pending_logs: Arc::new(Mutex::new(logs_rx)),
             request_counter: Arc::new(AtomicU64::new(0)),
@@ -3845,18 +3850,53 @@ async fn me_unknown_endpoint() -> Response {
 /// loopback + proxy-api-key gate as every route. The attach-mode client
 /// (`llmux dashboard`) polls this; the local TUI builds the same document
 /// in-process — one contract, one renderer.
-async fn dashboard_endpoint(State(state): State<AppState>) -> Response {
+///
+/// A client that names the document it holds ([`dashboard_wire::BASE_HEADER`])
+/// gets the same document compressed against it; every other client gets plain
+/// JSON.
+async fn dashboard_endpoint(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     let doc = dashboard::build_doc(&state, SystemTime::now());
-    match serde_json::to_string(&doc) {
-        Ok(body) => (
+    let body = match serde_json::to_vec(&doc) {
+        Ok(body) => body,
+        Err(err) => {
+            return relay_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("dashboard serialize failed: {err}"),
+            )
+        }
+    };
+    let Some(asked) = headers
+        .get(dashboard_wire::BASE_HEADER)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
             body,
         )
-            .into_response(),
+            .into_response();
+    };
+    match state.dashboard_sent.pack(body, asked, Instant::now()) {
+        Ok(packed) => {
+            let mut response = (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, dashboard_wire::CONTENT_TYPE)],
+                packed.body,
+            )
+                .into_response();
+            let out = response.headers_mut();
+            out.insert(dashboard_wire::ID_HEADER, packed.id.into());
+            if let Some(base) = packed.base {
+                out.insert(dashboard_wire::BASE_HEADER, base.into());
+            }
+            response
+        }
         Err(err) => relay_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("dashboard serialize failed: {err}"),
+            &format!("dashboard compress failed: {err}"),
         ),
     }
 }

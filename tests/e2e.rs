@@ -1960,6 +1960,55 @@ async fn get_dashboard(proxy: &Proxy, api_key: Option<&str>) -> reqwest::Respons
     request.send().await.expect("dashboard reachable")
 }
 
+/// An attached TUI names the document it holds and gets only what changed;
+/// anyone else keeps getting the whole document as JSON.
+#[tokio::test]
+async fn an_attached_tui_gets_only_what_changed() {
+    use llmux::dashboard_wire::{Held, BASE_HEADER, CONTENT_TYPE, ID_HEADER};
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let client = reqwest::Client::new();
+    let mut held = Held::default();
+    for poll in 0..3 {
+        let response = client
+            .get(proxy.url("/llmux/dashboard"))
+            .header("x-api-key", E2E_ADMIN_KEY)
+            .header(BASE_HEADER, held.ask())
+            .send()
+            .await
+            .expect("dashboard reachable");
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], CONTENT_TYPE);
+        let number = |name: &str| -> Option<u64> {
+            response.headers().get(name)?.to_str().ok()?.parse().ok()
+        };
+        let (id, base) = (number(ID_HEADER).expect("id"), number(BASE_HEADER));
+        assert_eq!(
+            base.is_some(),
+            poll > 0,
+            "every later poll builds on the last"
+        );
+        let body = response.bytes().await.expect("body");
+        let doc: serde_json::Value =
+            serde_json::from_slice(held.unpack(id, base, &body).expect("unpack")).expect("json");
+        assert_eq!(doc["upstream"], mock.base_url());
+        assert_eq!(doc["accounts"][0]["name"], "a");
+    }
+
+    // Without the key the answer is refused as before, whatever it asks for.
+    let refused = client
+        .get(proxy.url("/llmux/dashboard"))
+        .header(BASE_HEADER, "none")
+        .send()
+        .await
+        .expect("reachable");
+    assert!(refused.status().is_client_error(), "{}", refused.status());
+
+    let plain = get_dashboard(&proxy, Some(E2E_ADMIN_KEY)).await;
+    assert_eq!(plain.headers()["content-type"], "application/json");
+    assert!(!plain.headers().contains_key(ID_HEADER));
+}
+
 /// A client that still presents a key's pre-rotation secret from loopback
 /// meters as that key — not as `local` — and the key row says so; the new
 /// secret meters as the key too. (The rotated user's history went empty.)

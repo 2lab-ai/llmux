@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod cli;
 pub mod config;
 pub mod dashboard;
+pub mod dashboard_wire;
 pub mod demo;
 pub mod event;
 pub mod key_usage;
