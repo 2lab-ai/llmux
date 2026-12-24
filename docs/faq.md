@@ -59,6 +59,13 @@ Moving to another provider is always your explicit choice, through `/model` or a
 
 No. Each client keeps its own configuration; llmux routes model traffic only. A shared cross-CLI configuration is an idea, not a shipped feature.
 
+## Does llmux send the whole conversation on every turn?
+
+Not for Claude. Claude Code sends all of it to llmux, and llmux sends Anthropic only the new messages while the API keeps
+the rest. After a pause of more than five minutes, or when the conversation changed, the whole of it goes out once more.
+[Details and how to turn it off](operational-reference.md#claude-conversations-send-only-what-is-new). Codex and Grok get
+the whole conversation every time.
+
 ## Which features need the preview channel?
 
 As of 2026-10-15, one: the Gemini backend group (`llmux login --gemini`, the `gemini` / `argon` models) is on preview only. Stable v0.2.25 (2026-10-08) contains the Islands setup screens and launcher, authenticated local control between the app and the daemon, `llmux env --codex` and the Haiku 5.5 row. Stable 0.2.24 lacked all four; run `llmux update`. The rolling preview channel carries whatever landed on `main` after the last tag. See [operational-reference.md](operational-reference.md#release-availability).

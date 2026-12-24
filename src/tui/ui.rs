@@ -3684,10 +3684,10 @@ fn config_rows(view: &DashboardView, chrome: &Chrome) -> Vec<CfgRow> {
         },
         CfgRow {
             section: "daemon",
-            label: "idle timeout / idle probe",
+            label: "timeout / probe / threads",
             value: "config file".into(),
             state: CfgState::ReadOnly,
-            note: "proxy.forward_idle_timeout_secs · proxy.idle_probe.*",
+            note: "proxy.forward_idle_timeout_secs · idle_probe.* · claude_threads",
             action: None,
         },
         CfgRow {
@@ -21547,6 +21547,7 @@ mod tests {
                 forward_idle_timeout_secs: _,
                 max_request_bytes: _,
                 idle_probe,
+                claude_threads: _,
             } = proxy;
             let crate::config::IdleProbeConfig {
                 enabled: _,
@@ -21641,6 +21642,7 @@ mod tests {
             "proxy.max_request_bytes",
             "proxy.api_key",
             "proxy.forward_idle_timeout_secs",
+            "proxy.claude_threads",
             "proxy.idle_probe.enabled",
             "proxy.idle_probe.stale_after_secs",
             "proxy.idle_probe.sweep_secs",

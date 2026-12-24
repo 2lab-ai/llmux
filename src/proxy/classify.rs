@@ -23,6 +23,9 @@
 /// truncates independently, so this only governs stored/modal length.
 pub const EXCERPT_MAX_CHARS: usize = 4000;
 
+/// How Claude Code's request for an agent's progress line begins.
+const PROGRESS_PROMPT: &str = "Describe your most recent action in 3-5 words";
+
 /// Classified request kind + input excerpt. `kind` is a short stable token
 /// (≤8 chars) rendered directly by the TUI; `excerpt` is the cleaned text of
 /// the newest human-relevant input, `None` when the body carries none.
@@ -85,6 +88,12 @@ fn kind_from_signatures(system: &str, last_user: &str, max_tokens: Option<u64>) 
     }
     if last_user.starts_with("[SUGGESTION MODE") {
         return "suggest";
+    }
+    // The line Claude Code shows for a background agent, asked for every half
+    // minute with a copy of that agent's whole conversation (CLI 2.1.357,
+    // captured 2026-12-24).
+    if last_user.starts_with(PROGRESS_PROMPT) {
+        return "progress";
     }
     // Claude Code's notification status classifier (CLI 2.1.322, captured
     // 2026-11-12): done / working / blocked for a walked-away agent.
@@ -301,6 +310,28 @@ mod tests {
         ];
         for (b, want) in cases {
             assert_eq!(classify("/v1/messages", &b).kind, want);
+        }
+    }
+
+    /// As Claude Code sends it: the prompt rides behind a tool result, and a
+    /// system message may follow it.
+    #[test]
+    fn a_progress_line_request_is_not_the_agents_own_turn() {
+        let prompt = "Describe your most recent action in 3-5 words using present tense (-ing).";
+        let system = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
+        for tail in [None, Some("The advisor tool is no longer available.")] {
+            let mut messages = vec![
+                serde_json::json!({"role": "user", "content": "port the module"}),
+                serde_json::json!({"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t", "name": "Read", "input": {}}]}),
+                serde_json::json!({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t", "content": "…"},
+                    {"type": "text", "text": prompt}]}),
+            ];
+            messages.extend(tail.map(|t| serde_json::json!({"role": "system", "content": t})));
+            let body = serde_json::json!({"system": system, "messages": messages});
+            let kind = classify("/v1/messages", body.to_string().as_bytes()).kind;
+            assert_eq!(kind, "progress", "tail {tail:?}");
         }
     }
 

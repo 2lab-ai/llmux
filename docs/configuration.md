@@ -131,6 +131,19 @@ Every subscription belongs to exactly one pool, and every client key walks its o
 - **Older binaries.** A binary from before pools ignores the four keys when it loads the config, and drops them when it writes the config (any change it saves: a token refresh, a pause, a key). After a downgrade the subscriptions serve from `shared` and the pool setup must be entered again.
 - **Demo mode** (`LLMUX_DEMO_MODE`) aliases the `account_pools` keys with the account names, so assignments keep matching.
 
+## Claude message threads
+
+| Key | Default | Meaning |
+|---|---:|---|
+| `proxy.claude_threads` | `"subscriptions"` | Which Claude accounts send only the new messages of a conversation and let the API keep the rest ([how it works](operational-reference.md#claude-conversations-send-only-what-is-new)). Read at startup: restart the daemon after a change. |
+
+| Value | Who sends only new messages |
+|---|---|
+| `"subscriptions"` | Claude logins on Anthropic's own API |
+| `"all"` | also API keys on Anthropic's own API. Not for an organization with a zero-data-retention or HIPAA agreement: threads are not part of one |
+| `"any-upstream"` | also on another `upstream`. Only when you know that it supports message threads: a server that ignores them answers without the conversation, and no error shows it |
+| `"off"` | nobody: every conversation goes out whole, byte for byte as the client sent it. Choose it for Enterprise logins of an organization with such an agreement |
+
 ## Idle probe (cold-account refresh)
 
 The usage poller covers Claude subscription (`oauth`), Grok and Gemini accounts: Claude through `/api/oauth/usage`, Grok through its billing endpoint, Gemini through Cloud Code `fetchAvailableModels` (`src/scheduler/usage.rs`, `refresh_schedule`). Codex

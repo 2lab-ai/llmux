@@ -183,7 +183,7 @@ recorded model agree for a bare and a Claude Code-shaped request).
 
 | Group | Upstream | Path |
 | --- | --- | --- |
-| Claude (`fable`, `opus`, `sonnet`, `claude-*`) | `https://api.anthropic.com` (config `upstream`), subscription OAuth or API key | **native Messages, no translation** — the request keeps its path and shape; llmux swaps the credential header and normalizes the body only: model-alias resolution (plus the superseded Haiku 4.5 ids on Claude Code / Agent SDK–shaped requests with default sampling and the bare `quota` probe), `[1m]` suffix strip, unsigned-`thinking` strip, and the Claude Code system block on the bare `quota` probe ([above](#haiku-55-catalog-update); `src/provider/anthropic.rs:23-315`, upstream build `src/proxy/forward.rs:3499-3515`, called from the claude branch at `:2426`) |
+| Claude (`fable`, `opus`, `sonnet`, `claude-*`) | `https://api.anthropic.com` (config `upstream`), subscription OAuth or API key | **native Messages, no translation** — the request keeps its path and, except on a [message thread](#claude-message-threads), its shape; llmux swaps the credential header and normalizes the body only: model-alias resolution (plus the superseded Haiku 4.5 ids on Claude Code / Agent SDK–shaped requests with default sampling and the bare `quota` probe), `[1m]` suffix strip, unsigned-`thinking` strip, and the Claude Code system block on the bare `quota` probe ([above](#haiku-55-catalog-update); `src/provider/anthropic.rs:23-315`, upstream build `src/proxy/forward.rs:3499-3515`, called from the claude branch at `:2426`) |
 | OpenRouter (`or-*`) | `https://openrouter.ai/api/v1/messages` — a native Anthropic Messages endpoint (`src/config/schema.rs:1191-1205`) | **native Messages, no translation**, but the body IS rewritten: `model` → wire slug, and the SAME unsigned-`thinking` strip as the Claude path (`src/provider/openrouter.rs:143-167`, which calls `anthropic::strip_foreign_thinking` at `:147`); the `anthropic-beta` / `anthropic-dangerous-direct-browser-access` headers are dropped (`:300-314`) |
 | Codex (`gpt-*`, `sol`, `terra`, `luna`) | `https://chatgpt.com/backend-api/codex/responses` — the **ChatGPT subscription gateway**, not the public OpenAI API | **translation** Messages → Responses (`src/provider/responses_request.rs`) |
 | Grok (`grok-*`) | `https://cli-chat-proxy.grok.com/v1/responses` — the **Grok subscription gateway**, not api.x.ai | **translation** Messages → Responses |
@@ -193,6 +193,22 @@ The two gateways share Responses *syntax* with the vendors' public APIs; that do
 their *capabilities* the same. Public API docs are a hypothesis about them, not a receipt.
 The same holds for Gemini: the ai.google.dev model and pricing pages describe the public
 Gemini API, not the Antigravity backend llmux talks to.
+
+### Claude message threads
+
+A Claude conversation of 32 KB or more goes out as a [message thread](https://platform.claude.com/docs/en/build-with-claude/message-threads)
+(beta `message-threads-2026-08-12`): the first request whole, later ones with only the new messages. The model reads the
+same conversation. Design and measurements: [`.prd/33-claude-threads.md`](../.prd/33-claude-threads.md).
+
+| Axis | Behaviour | Evidence |
+| --- | --- | --- |
+| Who | Claude logins on `https://api.anthropic.com`; API keys and other servers only by [`proxy.claude_threads`](configuration.md#claude-message-threads) | `proxy::threads::tests::threads_need_anthropics_own_api_and_a_subscription_by_default`, `tests/e2e.rs` `another_upstream_gets_threads_only_when_the_config_says_so`, `an_openrouter_conversation_never_uses_a_thread` |
+| Request changes | `thread` and the beta value are added; on a later turn `system`, `tools` and earlier messages are left out, and the client's last cache breakpoint moves to the new messages when they have none | `tests/e2e.rs` `a_claude_conversation_sends_only_its_new_messages` |
+| Never on a thread | requests with `thread`, `fallbacks`, `compaction`, `container` or `mcp_servers`, other context edits than `clear_thinking` with `keep: "all"`, running async tools, side questions of Claude Code | `proxy::threads::tests::requests_a_thread_cannot_carry_are_left_as_they_are`, `side_questions_leave_the_thread_alone` |
+| Refusals | a lost thread: the whole conversation as a new thread; any other 400 or 404: the client's own request, whose error is relayed | `tests/e2e.rs` `a_lost_claude_thread_is_sent_again_whole_and_goes_on`, `a_refused_request_is_tried_as_the_client_sent_it` |
+| Output cap, thinking, tools, images, streaming, errors | unchanged | relayed as they come (`proxy::sse::passthrough_body`) |
+| Usage and prompt cache | unchanged | live probe 2026-12-24: the same cache reads and writes with and without a thread |
+| Retention | the API holds the conversation in memory, encrypted, at most an hour after its last use; not part of a zero-data-retention or HIPAA agreement | Anthropic's page above, read 2026-12-24; live probe the same day: a thread goes on after 4 minutes and is gone after 6 |
 
 ## Difference matrix (incoming Messages)
 

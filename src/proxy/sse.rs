@@ -559,13 +559,17 @@ impl EventBuffer {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
         self.append_normalized(chunk);
         let mut events = Vec::new();
-        while let Some(pos) = self.buf.windows(2).position(|w| w == b"\n\n") {
-            let event: Vec<u8> = self.buf.drain(..pos + 2).collect();
-            let text = String::from_utf8_lossy(&event[..pos]);
+        // Drained once at the end: a whole answer pushed in one piece holds
+        // tens of thousands of events.
+        let mut done = 0;
+        while let Some(len) = self.buf[done..].windows(2).position(|w| w == b"\n\n") {
+            let text = String::from_utf8_lossy(&self.buf[done..done + len]);
             if !text.trim().is_empty() {
                 events.push(text.into_owned());
             }
+            done += len + 2;
         }
+        self.buf.drain(..done);
         events
     }
 
@@ -1393,6 +1397,27 @@ mod tests {
         let mut buf = EventBuffer::new();
         let events = buf.push(format!("{MESSAGE_START}\n\n").as_bytes());
         assert_eq!(events, vec![MESSAGE_START.to_string()]);
+    }
+
+    /// A long answer read back in one piece gives the same events as the
+    /// stream did, and does not take quadratic time (it took seconds).
+    #[test]
+    fn a_long_answer_in_one_chunk_equals_its_stream() {
+        let event = |i: usize| format!("event: content_block_delta\ndata: {{\"i\":{i}}}");
+        let whole: String = (0..50_000).map(|i| event(i) + "\n\n").collect();
+        let mut buf = EventBuffer::new();
+        let at_once = buf.push(format!("{whole}event: cut").as_bytes());
+        assert_eq!(at_once.len(), 50_000);
+        assert_eq!(at_once[49_999], event(49_999));
+        assert_eq!(buf.take_remainder().as_deref(), Some("event: cut"));
+
+        let mut buf = EventBuffer::new();
+        let streamed: Vec<String> = whole
+            .as_bytes()
+            .chunks(97)
+            .flat_map(|c| buf.push(c))
+            .collect();
+        assert!(streamed == at_once);
     }
 
     #[test]

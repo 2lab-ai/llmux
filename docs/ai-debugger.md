@@ -21,6 +21,9 @@ dashboard.
 - A translated Codex, Grok or Gemini exchange shows four legs: `Request` (what the client
   sent) → `Upstream Req` (what llmux rewrote it into) → `Upstream Resp` (the
   provider's verbatim reply) → `Response` (what your client received).
+- A Claude conversation of 32 KB or more shows the same four: `Upstream Req` is what
+  llmux sent, often only the new messages
+  ([why](operational-reference.md#claude-conversations-send-only-what-is-new)).
 - A byte-identical Claude passthrough shows two legs.
 - `C` copies the selected HTTP leg as a `curl` command. Credential values stay
   `•••redacted`; substitute your own before replaying.

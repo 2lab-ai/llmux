@@ -57,6 +57,8 @@ pub enum ScriptedResponse {
     /// Arbitrary 4xx client error (e.g. a Responses-API 400) with a verbatim
     /// JSON body — the branch `relay_translate` wraps into an Anthropic error.
     ClientError { status: u16, body: String },
+    /// A client error whose connection breaks inside the body.
+    ClientErrorCut { status: u16 },
 }
 
 impl ScriptedResponse {
@@ -125,6 +127,8 @@ pub struct SeenRequest {
     pub query: Option<String>,
     /// `anthropic-version` (Messages-header assertions on translated legs).
     pub anthropic_version: Option<String>,
+    /// `anthropic-beta` (message threads).
+    pub anthropic_beta: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -297,6 +301,7 @@ async fn catch_all(
         user_agent: header("user-agent"),
         query: parts.uri.query().map(str::to_string),
         anthropic_version: header("anthropic-version"),
+        anthropic_beta: header("anthropic-beta"),
         body: body.to_vec(),
     });
 
@@ -395,6 +400,24 @@ async fn catch_all(
             .header("x-request-id", "req_mock_4xx")
             .body(axum::body::Body::from(body))
             .expect("4xx response"),
+        ScriptedResponse::ClientErrorCut { status } => {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Ok(Bytes::from_static(b"{\"type\":\"error\"")))
+                    .await;
+                // The status and the first bytes must be on their way before
+                // the connection breaks.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let _ = tx.send(Err(std::io::Error::other("cut"))).await;
+            });
+            let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+            http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from_stream(stream))
+                .expect("cut 4xx response")
+        }
     }
 }
 
@@ -428,6 +451,7 @@ async fn token_endpoint(
             user_agent: header("user-agent"),
             query: parts.uri.query().map(str::to_string),
             anthropic_version: header("anthropic-version"),
+            anthropic_beta: header("anthropic-beta"),
             body: body.to_vec(),
         });
     shared.token_hits.fetch_add(1, Ordering::SeqCst);

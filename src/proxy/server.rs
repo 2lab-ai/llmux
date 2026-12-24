@@ -524,6 +524,9 @@ pub struct AppState {
     /// poller health, log console). The local TUI renders it directly; the
     /// `GET /llmux/dashboard` endpoint serializes it.
     pub hub: Arc<DashboardHub>,
+    /// Claude conversations the API holds, so the next turn sends only what is
+    /// new ([`super::threads`]).
+    pub threads: Arc<super::threads::Threads>,
     /// Documents sent to attached TUIs lately, so the next poll can be answered
     /// with what changed ([`crate::dashboard_wire`]).
     dashboard_sent: Arc<crate::dashboard_wire::Sent>,
@@ -723,6 +726,7 @@ impl AppState {
             config,
             events: Some(events_tx),
             hub: Arc::new(DashboardHub::default()),
+            threads: Arc::default(),
             dashboard_sent: Arc::default(),
             pending_events: Arc::new(Mutex::new(Some(events_rx))),
             pending_logs: Arc::new(Mutex::new(logs_rx)),
@@ -3750,6 +3754,9 @@ async fn status(State(state): State<AppState>) -> Response {
         &meta,
     );
     let routing = state.pool_routing.get();
+    // Diagnostic, additive: how many Claude turns went out on a message thread
+    // and what that saved, since the daemon started.
+    body["claude_threads"] = state.threads.counts();
     body["pools"] = pools_json(&snapshot, &routing);
     body["default_pools"] = serde_json::json!(routing
         .default_pools

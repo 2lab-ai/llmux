@@ -1141,6 +1141,29 @@ pub struct ProxyConfig {
     /// DISABLED (`enabled = false`).
     #[serde(default)]
     pub idle_probe: IdleProbeConfig,
+    /// Which Claude accounts send only the new messages of a conversation, with
+    /// the rest kept by the API as a message thread ([`crate::proxy::threads`]).
+    #[serde(default)]
+    pub claude_threads: ClaudeThreads,
+}
+
+/// [`ProxyConfig::claude_threads`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClaudeThreads {
+    /// Subscription logins on Anthropic's own API.
+    #[default]
+    Subscriptions,
+    /// API keys too. Threads are not eligible for zero data retention, and an
+    /// API key can belong to an organization with such an agreement, so this
+    /// is the operator's choice.
+    All,
+    /// Every account on whatever server `upstream` names. The operator knows
+    /// that it supports threads: one that ignored them would answer without the
+    /// conversation.
+    AnyUpstream,
+    /// Every conversation goes out whole.
+    Off,
 }
 
 impl Default for ProxyConfig {
@@ -1151,6 +1174,7 @@ impl Default for ProxyConfig {
             forward_idle_timeout_secs: default_forward_idle_timeout_secs(),
             max_request_bytes: default_max_request_bytes(),
             idle_probe: IdleProbeConfig::default(),
+            claude_threads: ClaudeThreads::default(),
         }
     }
 }
@@ -1880,6 +1904,26 @@ fn default_on_empty_group() -> String {
 #[cfg(test)]
 mod claude_code_tests {
     use super::*;
+    #[test]
+    fn claude_threads_reads_the_documented_values() {
+        use ClaudeThreads::{All, AnyUpstream, Off, Subscriptions};
+        let read = |proxy: &str| {
+            serde_json::from_str::<Config>(&format!(r#"{{"proxy":{proxy}}}"#))
+                .map(|config| config.proxy.claude_threads)
+        };
+        assert_eq!(read("{}").unwrap(), Subscriptions);
+        for (text, value) in [
+            ("subscriptions", Subscriptions),
+            ("all", All),
+            ("any-upstream", AnyUpstream),
+            ("off", Off),
+        ] {
+            let proxy = format!(r#"{{"claude_threads":"{text}"}}"#);
+            assert_eq!(read(&proxy).unwrap(), value);
+        }
+        assert!(read(r#"{"claude_threads":"on"}"#).is_err());
+    }
+
     #[test]
     fn claude_code_defaults_partial_overrides_and_validation() {
         let value: Config =
