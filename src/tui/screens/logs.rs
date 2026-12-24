@@ -311,6 +311,19 @@ impl Logs {
             .after
             .is_none()
             .then(|| self.lines.back().map(|l| l.at));
+        // Lines that came and went while nobody asked, on another screen.
+        let first = page.lines.first().and_then(|doc| Some((doc.seq?, doc)));
+        if let (Some(after), Some((seq, doc))) = (self.after, first) {
+            if seq > after {
+                self.append(LogLine {
+                    level: Level::WARN,
+                    at: LogLine::from(doc).at,
+                    target: "llmux::logs".into(),
+                    message: format!("{} lines are no longer kept", seq - after),
+                    fields: Vec::new(),
+                });
+            }
+        }
         self.after = Some(page.next);
         for doc in &page.lines {
             let line = LogLine::from(doc);
@@ -856,6 +869,15 @@ mod tests {
         assert_eq!(logs.request(), Some(7));
         logs.cursor.at = 2;
         assert_eq!(logs.request(), None, "another account's");
+    }
+
+    /// Lines the daemon dropped before they were asked for leave a row.
+    #[test]
+    fn a_gap_in_the_numbers_is_told() {
+        let mut logs = Logs::default();
+        logs.page(page(1, 0, &[line(1, Level::WARN, "a", None)]));
+        logs.page(page(1, 41, &[line(9, Level::WARN, "b", None)]));
+        assert_eq!(shown(&logs), ["a", "40 lines are no longer kept", "b"]);
     }
 
     /// A daemon that was restarted is asked from its first line on, also

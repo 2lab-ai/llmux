@@ -67,12 +67,10 @@ impl LogConsole {
         (page, next)
     }
 
-    /// The newest `n` lines, oldest first.
-    pub(crate) fn tail(&self, n: usize) -> impl DoubleEndedIterator<Item = &LogLine> {
-        self.lines
-            .iter()
-            .skip(self.lines.len().saturating_sub(n))
-            .map(|(_, line)| line)
+    /// Every line kept, the newest first.
+    pub(crate) fn newest(&self) -> impl Iterator<Item = &LogLine> {
+        let both = self.lines.iter().rev().chain(self.trouble.iter().rev());
+        both.map(|(_, line)| line)
     }
 }
 
@@ -100,11 +98,8 @@ mod tests {
         for i in 0..5 {
             console.push(line(Level::INFO, &format!("l{i}")));
         }
-        let all: Vec<&str> = console
-            .tail(usize::MAX)
-            .map(|l| l.message.as_str())
-            .collect();
-        assert_eq!(all, vec!["l2", "l3", "l4"], "capacity 3, oldest evicted");
+        let all: Vec<&str> = console.newest().map(|l| l.message.as_str()).collect();
+        assert_eq!(all, vec!["l4", "l3", "l2"], "capacity 3, oldest evicted");
         let (new, next) = console.since(4, 10);
         assert_eq!((messages(&new), next), (vec!["l4"], 5));
         assert_eq!(console.since(5, 10), (Vec::new(), 5), "nothing new");

@@ -394,14 +394,11 @@ impl DashboardHub {
             // For readers older than `/llmux/logs`: without the two lines
             // every request writes, which would push out all others.
             logs: {
-                let each = |l: &&crate::logging::LogLine| {
-                    !l.message.starts_with("routing:") && l.message != "request finished"
-                };
                 let mut told: Vec<_> = state
                     .console
-                    .tail(usize::MAX)
-                    .rev()
-                    .filter(each)
+                    .newest()
+                    .filter(|l| !l.message.starts_with("routing:"))
+                    .filter(|l| l.message != "request finished")
                     .take(LOG_TAIL)
                     .cloned()
                     .collect();
@@ -1934,7 +1931,8 @@ impl From<&LogLineDoc> for LogLine {
                 .checked_add(std::time::Duration::from_millis(doc.at_ms))
                 .unwrap_or(std::time::UNIX_EPOCH),
             target: doc.target.clone(),
-            message,
+            // A daemon from before `ChannelLayer` cleaned its lines.
+            message: crate::logging::printable(&message),
             fields: doc.fields.clone(),
         }
     }

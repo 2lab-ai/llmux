@@ -240,7 +240,7 @@ impl Visit for LineVisitor {
 
 /// `text` with every control character a space. A provider's error text ends
 /// up here: it must not move the reader's cursor, or be more than one line.
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()

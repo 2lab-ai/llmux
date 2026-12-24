@@ -4846,6 +4846,11 @@ fn apply_setting(state: &AppState, key: &str, stored: &Config) {
         // Everything else waits for the next start.
         _ => {}
     }
+    // The account in use may be over the new ceiling: choose again now, not
+    // at the next tick. `apply_save_until` has done so itself.
+    if key.starts_with("scheduler.") && key != "scheduler.save_until" {
+        state.evaluate_lanes(&state.select_params(), SystemTime::now());
+    }
 }
 
 /// `GET /llmux/settings` — every setting with its stored, default and running
@@ -7291,6 +7296,41 @@ mod tests {
         let doc = response_json(status(State(state.clone())).await).await;
         assert_eq!(doc["save_mode"]["active"], false);
         assert_eq!(doc["save_mode"]["held"], 0);
+    }
+
+    /// A lower ceiling moves requests off an account that is over it with
+    /// the same call, not at the next tick.
+    #[tokio::test]
+    async fn a_lower_ceiling_moves_the_current_account_off_at_once() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let state = endpoint_state(&path, vec![oauth_account("a"), oauth_account("b")]);
+        let now = SystemTime::now();
+        // `a` is half used and ends tomorrow, so it is used up first.
+        for (name, utilization, days) in [("a", 0.5, 1), ("b", 0.1, 5)] {
+            let usage = crate::scheduler::usage::UsageSnapshot {
+                seven_day: Some(crate::scheduler::headers::WindowReading {
+                    utilization,
+                    resets_at: now + Duration::from_secs(days * 86_400),
+                }),
+                scoped: Vec::new(),
+            };
+            state
+                .pool
+                .record_usage(&AccountId(name.into()), &usage, now);
+        }
+        let current = || {
+            let snapshot = state.pool.snapshot();
+            snapshot.representative_current().map(|c| c.0.clone())
+        };
+        state.evaluate_lanes(&state.select_params(), now);
+        assert_eq!(current(), Some("a".to_string()));
+        let request = crate::settings::SetRequest {
+            key: "scheduler.seven_day_max".into(),
+            value: serde_json::json!(0.4),
+        };
+        set_setting(&state, &request).expect("set");
+        assert_eq!(current(), Some("b".to_string()));
     }
 
     #[tokio::test]
