@@ -523,7 +523,7 @@ impl ModelStats {
         self.tokens_out = self.tokens_out.saturating_add(other.tokens_out);
         self.cache_read = crate::proxy::sse::add_opt(self.cache_read, other.cache_read);
         self.cache_creation = crate::proxy::sse::add_opt(self.cache_creation, other.cache_creation);
-        self.sub_tokens = add_tokens(self.sub_tokens, other.sub_tokens);
+        self.sub_tokens = self.sub_tokens.saturating_add(other.sub_tokens);
         self.cache_creation_extended =
             crate::proxy::sse::add_opt(self.cache_creation_extended, other.cache_creation_extended);
         self.web_search_requests =
@@ -545,25 +545,6 @@ impl ModelStats {
             let entry = self.endpoints.entry(label).or_default();
             *entry = entry.saturating_add(count);
         }
-    }
-}
-
-/// Saturating sum of two token counts (optional cache counters present iff
-/// either side reported one).
-fn add_tokens(a: TokenCounts, b: TokenCounts) -> TokenCounts {
-    TokenCounts {
-        input: a.input.saturating_add(b.input),
-        output: a.output.saturating_add(b.output),
-        cache_read: crate::proxy::sse::add_opt(a.cache_read, b.cache_read),
-        cache_creation: crate::proxy::sse::add_opt(a.cache_creation, b.cache_creation),
-        cache_creation_extended: crate::proxy::sse::add_opt(
-            a.cache_creation_extended,
-            b.cache_creation_extended,
-        ),
-        web_search_requests: crate::proxy::sse::add_opt(
-            a.web_search_requests,
-            b.web_search_requests,
-        ),
     }
 }
 
@@ -1952,7 +1933,7 @@ impl ActivityLog {
                 crate::proxy::sse::add_opt(entry.cache_creation, t.cache_creation);
             entry.classes.add(class, &t);
             if request.is_none() {
-                entry.sub_tokens = add_tokens(entry.sub_tokens, t);
+                entry.sub_tokens = entry.sub_tokens.saturating_add(t);
                 entry.sub_classes.add(class, &t);
             }
             entry.cache_creation_extended = crate::proxy::sse::add_opt(
