@@ -448,6 +448,8 @@ fn live_key_ids(config: &Config) -> std::collections::BTreeSet<String> {
 pub struct AppState {
     pub pool: AccountPool,
     pub client: reqwest::Client,
+    /// The way of every client request to its upstream.
+    pub uplinks: Arc<super::uplink::Uplinks>,
     pub config: Config,
     /// `None` when request logging is disabled.
     pub logger: Option<Arc<RequestLogger>>,
@@ -631,17 +633,21 @@ impl AppState {
         // Pool membership too, so the boot evaluation already fills each
         // lane from its real members (`.prd/28` scenario 10: no write).
         pool.apply_pools(&config.pools, &config.account_pools, &live_key_ids(&config));
-        // `connect_timeout` bounds the connect phase; `read_timeout` bounds
-        // post-connect silence — a silent upstream that connects then stalls
-        // would otherwise hang the session and pin the account. This is an
-        // inactivity ceiling (it resets on every received byte), not a total
-        // deadline, so long legitimate LLM streams are unaffected. Defense in
+        // A silent upstream that connects then stalls would otherwise hang the
+        // session and pin the account. The limit counts silence, not the whole
+        // request, so long legitimate LLM streams are unaffected. Defense in
         // depth with the per-chunk timeout in `sse::passthrough_body`.
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(config.proxy.forward_idle_timeout_secs))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let silence = Duration::from_secs(config.proxy.forward_idle_timeout_secs);
+        let builder = || {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+        };
+        // For small calls such as sign-in and usage. `read_timeout` starts with
+        // the request, so it is no limit for a request that takes long to
+        // upload: those go through `uplinks`.
+        let client = builder().read_timeout(silence).build()?;
+        let uplinks = Arc::new(super::uplink::Uplinks::new(builder(), silence)?);
         let provider = Arc::new(AnthropicPassthrough::new(config.upstream.clone()));
         let codex = Arc::new(crate::provider::codex::CodexProvider::with_shape(
             config.codex.upstream.clone(),
@@ -696,6 +702,7 @@ impl AppState {
         Ok(Self {
             pool,
             client,
+            uplinks,
             logger,
             provider,
             codex,

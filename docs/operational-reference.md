@@ -398,7 +398,7 @@ The `perf` tab (`p`, or click the tab bar) is the observed-performance surface: 
 Metric semantics (v1, deliberately conservative):
 
 - `e2e t/s` = output tokens / total request duration — always available, includes queueing and time-to-first-token.
-- TTFB and the first-delta offset are measured from the **served attempt's upstream dispatch** (the moment the winning upstream request was sent) — request-body buffering, scheduling, token refreshes, and 429 parks never contaminate them.
+- TTFB and the first-delta offset are measured from the **served attempt's upstream dispatch** (the moment the winning upstream request was sent) — request-body buffering, scheduling, the wait for a turn [on a slow line](#uploads-on-a-slow-line), token refreshes, and 429 parks never contaminate them.
 - `est t/s` = output tokens / the **stream-side span from the first streamed output delta to the end of the upstream stream** (fixed inside the relay pump at upstream EOF — file IO and post-processing never inflate it) (the first `content_block_delta`, thinking deltas included; empty deltas never count). Labeled *estimated* because hidden reasoning (e.g. Codex reasoning that streams only as summaries) may precede the first delta — this is **not** a model decode-speed claim. Derived only from requests whose UPSTREAM stream produced a first delta (a client asking for `stream=false` still counts — llmux streams from the provider either way); legacy history and upstream JSON/non-SSE responses never mix into it.
 - Codex **fast mode** splits every series: `⚡` = fast on, no marker = off, `?` = history recorded before the field existed (unknown — kept separate, never counted as off).
 - Confidence is judged per statistic: `e2e` dims under its own throughput-sample count, `est` under its measured-sample count (fewer than 5 → dim; still shown — low traffic is itself a signal); aggregates whose summed span can't support a stable ratio show `—`. Quiet days are chart GAPS and `—` health rows, never a fabricated `0`. A mid-stream upstream abort — transport break, converter-level `response.failed`, or an SSE `error` event — counts as an error even though the client already held a 200. In the perf tab, `h`/`l` (←/→) drill the series table into a single day (the user-facing per-day provider/model stats); `Esc`-ward `l` past today returns to the span aggregate.
@@ -574,7 +574,13 @@ It also makes Claude Code's `/model` picker list the llmux catalog, minus the ge
 
 Daemon stderr is written to `~/.local/state/llmux/server.log`, respecting `$XDG_STATE_HOME`. A port occupied by a foreign process is an error; llmux never overwrites it.
 
-Upstream transport send failures return a recoverable 502 without marking the account authentication-failed. Subsequent requests can select the same account without restarting the daemon; actual upstream 401s retain the refresh/authentication-failure handling.
+Upstream transport send failures return a recoverable 502 without marking the account authentication-failed. Subsequent requests can select the same account without restarting the daemon; actual upstream 401s retain the refresh/authentication-failure handling. The 502, the dashboard and `server.log` name the reason, how much of the request was uploaded, and after how long:
+
+```
+transient upstream error: error sending request for url (https://api.anthropic.com/v1/messages?beta=true): client error (SendRequest): connection error: Connection reset by peer (os error 54) (1312 of 4096 KB uploaded, 37.2 s after the start)
+```
+
+An answer that breaks off in the middle is in `server.log` as `upstream broke off in the middle of an answer`. On a slow line, such as a phone hotspot, see [Uploads on a slow line](#uploads-on-a-slow-line).
 
 Manual shell wiring:
 
@@ -607,6 +613,22 @@ You do not have to do anything, and Claude Code notices nothing. Price, limits a
   daemon started. Conversations under 32 KB and side questions are not counted.
 
 The raw viewer shows both: the client's request, and as the upstream request what llmux sent.
+
+### Uploads on a slow line
+
+A conversation can be several megabytes, and several agents often send theirs at the same moment. On a slow line, such as a
+phone hotspot, all of them together would arrive too late. llmux lets at most six large requests go up at a time.
+
+- **Who waits:** requests of 256 KB or more when six are on their way to the same upstream, first come, first served. Smaller
+  requests never wait, which includes most turns of a
+  [continued conversation](#claude-conversations-send-only-what-is-new), and neither do safety checks.
+- **What you see:** the answer to a waiting request comes later. After more than a second, `server.log` has a line
+  `large request waited for its turn`, or `client left while its large request waited for its turn`, with the time and the size.
+- **When llmux gives up:** 120 seconds after the last sign of life, in either direction (`proxy.forward_idle_timeout_secs`).
+  A slow upload that still moves is not cut. The wait for a turn has no limit in llmux, but the client may have one.
+- **An upload that is stuck** for 10 seconds no longer holds up the others.
+
+Claude through the Agent SDK bridge is not part of this.
 
 ### Running Codex through llmux
 

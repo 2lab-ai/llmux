@@ -92,6 +92,21 @@ fn is_token_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
 }
 
+/// An error with everything it was caused by, outermost first. `reqwest` and
+/// `hyper` print only their own part, so `{err}` alone hides the reason.
+pub fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut text = err.to_string();
+    for cause in std::iter::successors(err.source(), |&err| err.source()) {
+        let cause = cause.to_string();
+        // Some errors already print their cause.
+        if !text.contains(&cause) {
+            text.push_str(": ");
+            text.push_str(&cause);
+        }
+    }
+    text
+}
+
 /// Mask every credential-shaped substring before anything reaches disk:
 /// `sk-ant-*` tokens keep their first 15 chars, `Bearer <token>` values keep
 /// their first 20 chars (teamclaude's truncation widths), `lm-*` proxy keys

@@ -144,6 +144,12 @@ Every subscription belongs to exactly one pool, and every client key walks its o
 | `"any-upstream"` | also on another `upstream`. Only when you know that it supports message threads: a server that ignores them answers without the conversation, and no error shows it |
 | `"off"` | nobody: every conversation goes out whole, byte for byte as the client sent it. Choose it for Enterprise logins of an organization with such an agreement |
 
+## Limit on silence
+
+| Key | Default | Meaning |
+|---|---:|---|
+| `proxy.forward_idle_timeout_secs` | `120` | Ends a request on its way when nothing has moved for this many seconds: no piece of the request went out and no byte of the answer came in. The time that a request needs to upload does not count, nor does the wait for its turn ([uploads on a slow line](operational-reference.md#uploads-on-a-slow-line)). Read at startup. |
+
 ## Idle probe (cold-account refresh)
 
 The usage poller covers Claude subscription (`oauth`), Grok and Gemini accounts: Claude through `/api/oauth/usage`, Grok through its billing endpoint, Gemini through Cloud Code `fetchAvailableModels` (`src/scheduler/usage.rs`, `refresh_schedule`). Codex

@@ -22,6 +22,7 @@ pub mod responses;
 pub mod server;
 pub mod sse;
 pub mod threads;
+pub mod uplink;
 pub mod usage_archive;
 pub mod usage_controls;
 

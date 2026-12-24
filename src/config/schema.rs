@@ -1116,9 +1116,10 @@ pub struct ProxyConfig {
     /// with long inter-token gaps, so the clock resets on every chunk. A
     /// silent upstream that connects and then stalls would otherwise hang the
     /// session and pin the account; this bounds the silence. Default 120.
-    /// Applied two ways (defense in depth): `reqwest`'s `read_timeout` on the
-    /// serving client and a per-chunk `tokio::time::timeout` around the SSE
-    /// pump (see [`crate::proxy::sse::passthrough_body`]).
+    /// While the request goes out, every piece that leaves resets the clock too.
+    /// Applied two ways (defense in depth): in [`crate::proxy::uplink`] and by
+    /// a per-chunk `tokio::time::timeout` around the SSE pump (see
+    /// [`crate::proxy::sse::passthrough_body`]).
     #[serde(default = "default_forward_idle_timeout_secs")]
     pub forward_idle_timeout_secs: u64,
     /// Hard cap, in bytes, on a client request body buffered on the ingress

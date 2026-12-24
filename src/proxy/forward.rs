@@ -31,10 +31,11 @@ use http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use super::auto_classifier::{Route, Target};
 use super::gemini_project::{self, GeminiProject};
 use super::ingress;
-use super::logging::BODY_LOG_LIMIT;
+use super::logging::{error_chain, BODY_LOG_LIMIT};
 use super::server::AppState;
 use super::sse::{self, SseTransform as _};
 use super::threads;
+use super::uplink::SendError;
 use crate::config::AccountCredential;
 use crate::provider::{
     anthropic, gemini, responses, responses_request, AnthropicRequest, Provider as _,
@@ -186,7 +187,7 @@ pub fn classify(status: StatusCode, headers: &HeaderMap) -> UpstreamSignal {
 /// A send failure has no upstream authentication verdict. Return a recoverable
 /// transport error without benching the account; actual 401s are handled by
 /// `classify` after a response arrives.
-pub fn classify_send_error(_err: &reqwest::Error) -> UpstreamSignal {
+pub fn classify_send_error(_err: &SendError) -> UpstreamSignal {
     UpstreamSignal::Transient
 }
 
@@ -423,11 +424,12 @@ struct ForwardContext {
     /// Correlates RequestStarted → Routed → Finished in the activity feed.
     activity_id: u64,
     started: std::time::Instant,
-    /// The instant the SERVED upstream attempt was dispatched (set right
-    /// before each `send_upstream`; retries overwrite it, so the value the
+    /// The instant the SERVED upstream attempt was dispatched (set when its
+    /// upload starts, [`crate::proxy::uplink`]; retries overwrite it, so the value the
     /// relay sees belongs to the attempt that actually produced the
     /// response). TTFB/TTFT are measured from THIS baseline — measuring from
-    /// `started` would fold body buffering, scheduling, token refreshes, and
+    /// `started` would fold body buffering, scheduling, the wait for a turn to
+    /// upload, token refreshes, and
     /// 429 parks into a provider metric (review MUST-FIX 7). `None` only on
     /// pre-dispatch failures, where no timing is emitted anyway.
     dispatched: Option<std::time::Instant>,
@@ -754,6 +756,15 @@ impl ForwardContext {
             response_headers.map(redacted_header_pairs),
             upstream,
         );
+    }
+
+    /// A tool call waits for the answer, with a deadline of its own.
+    fn is_safety_check(&self) -> bool {
+        self.kind.as_deref() == Some("security")
+            || self
+                .auto_classifier
+                .as_ref()
+                .is_some_and(|r| r.is_monitor())
     }
 
     /// Emit the terminal activity event for this request (no stream timing —
@@ -1165,7 +1176,7 @@ fn body_excerpt(body: &[u8]) -> String {
 async fn upstream_error_detail(response: reqwest::Response) -> String {
     match response.bytes().await {
         Ok(body) => condense_error_body(&body),
-        Err(err) => format!("<error body unreadable: {err}>"),
+        Err(err) => format!("<error body unreadable: {}>", error_chain(&err)),
     }
 }
 
@@ -2902,7 +2913,11 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 response
             })
         } else {
-            send_upstream(state, &endpoint, &upstream_req).await
+            let urgent = ctx.is_safety_check();
+            state
+                .uplinks
+                .send(&endpoint, &upstream_req, urgent, &mut ctx.dispatched)
+                .await
         };
 
         let mut response = match send_result {
@@ -2931,7 +2946,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     state.record_auth_failure(
                         &account,
                         lease.fingerprint(),
-                        err.status(),
+                        None,
                         "persistent provider send error; HTTP status may be unavailable",
                         crate::auth_cause::AuthCause::ProviderError,
                     );
@@ -3011,7 +3026,10 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 // condensed form drops). Same detail as `upstream_error_detail`.
                 let (detail, raw_body) = match response.bytes().await {
                     Ok(body) => (condense_error_body(&body), body),
-                    Err(err) => (format!("<error body unreadable: {err}>"), Bytes::new()),
+                    Err(err) => (
+                        format!("<error body unreadable: {}>", error_chain(&err)),
+                        Bytes::new(),
+                    ),
                 };
                 ctx.log(format!(
                     "=== RESPONSE 429 (retry-after: {retry_after:?}) ===\n{headers_log}\n{detail}"
@@ -4366,22 +4384,6 @@ async fn build_openrouter_messages_request(
     Ok(upstream_req)
 }
 
-async fn send_upstream(
-    state: &AppState,
-    endpoint: &str,
-    req: &ProviderRequest,
-) -> Result<reqwest::Response, reqwest::Error> {
-    let url = format!("{}{}", endpoint.trim_end_matches('/'), req.path);
-    let mut builder = state
-        .client
-        .request(req.method.clone(), url)
-        .headers(req.headers.clone());
-    if req.method != Method::GET && req.method != Method::HEAD && !req.body.is_empty() {
-        builder = builder.body(req.body.clone());
-    }
-    builder.send().await
-}
-
 /// How long a refusal of a thread may take to arrive. They are a few hundred
 /// bytes, and the client's own request waits for this.
 const REFUSAL_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -4452,9 +4454,13 @@ impl Threaded {
         endpoint: &str,
         mut req: ProviderRequest,
         account: &AccountId,
-    ) -> Result<(reqwest::Response, ProviderRequest), reqwest::Error> {
+    ) -> Result<(reqwest::Response, ProviderRequest), SendError> {
         loop {
-            let response = send_upstream(state, endpoint, &req).await?;
+            let urgent = ctx.is_safety_check();
+            let response = state
+                .uplinks
+                .send(endpoint, &req, urgent, &mut ctx.dispatched)
+                .await?;
             let status = response.status();
             if status.is_success() {
                 self.known
@@ -4643,6 +4649,9 @@ async fn relay(
                     false,
                     timing.saw_error_event,
                 );
+                if let Some(error) = error.as_ref().filter(|_| upstream_error) {
+                    tracing::warn!(%account, %error, "upstream broke off in the middle of an answer");
+                }
                 totals.record_usage(&account, &usage);
                 // Best-effort: write the raw record from the FULL raw-io tee
                 // (whatever was captured, even on a mid-stream disconnect/error).
@@ -4729,6 +4738,8 @@ async fn relay(
             Err(err) => {
                 // Body died before we sent anything to the client —
                 // transient per the taxonomy (client retries).
+                let err = error_chain(&err);
+                tracing::warn!(%account, error = %err, "upstream body read failed");
                 ctx.log(format!("=== ERROR ===\nbody read failed: {err}"));
                 ctx.flush_log(state);
                 ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
@@ -5249,6 +5260,9 @@ async fn relay_translate(
                     converter.error_message().is_some(),
                     timing.saw_error_event,
                 );
+                if let Some(error) = error.as_ref().filter(|_| upstream_error) {
+                    tracing::warn!(%account, %error, "upstream broke off in the middle of an answer");
+                }
                 totals.record_usage(&account, &usage);
                 // Raw-io capture: request + the FULL emitted-SSE tee (best-effort;
                 // on a client disconnect we still record whatever was delivered).
@@ -5400,6 +5414,8 @@ async fn relay_translate(
             }
             Err(err) => {
                 // Nothing was sent to the client yet — transient.
+                let err = error_chain(&err);
+                tracing::warn!(%account, error = %err, "codex upstream stream failed");
                 ctx.log(format!("=== ERROR ===\ncodex stream read failed: {err}"));
                 ctx.flush_log(state);
                 trace.write_error(
@@ -6852,13 +6868,18 @@ mod tests {
 
     #[tokio::test]
     async fn non_connect_send_error_is_transient() {
-        let err = reqwest::Client::new()
-            .get("ftp://127.0.0.1/")
-            .send()
+        let state = test_state("ftp://127.0.0.1", Vec::new());
+        let request = ProviderRequest {
+            method: Method::GET,
+            path: "/".into(),
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+        };
+        let err = state
+            .uplinks
+            .send("ftp://127.0.0.1", &request, false, &mut None)
             .await
             .expect_err("unsupported scheme");
-        assert!(!err.is_connect());
-        assert!(!err.is_timeout());
         assert_eq!(classify_send_error(&err), UpstreamSignal::Transient);
     }
 
@@ -9208,6 +9229,8 @@ mod tests {
             "close",
             "transient errors close the client connection"
         );
+        let body = String::from_utf8(response_body(response).await).expect("text");
+        assert!(body.contains("Connection refused"), "the reason: {body}");
         let snapshot = state.pool.snapshot();
         assert!(
             snapshot.accounts[0].healthy,
