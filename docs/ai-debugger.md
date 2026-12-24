@@ -14,9 +14,9 @@ DevTools for your agent's model traffic.
 
 ## Open it
 
-Run `llmux dashboard` (or the foreground `llmux server`), expand a row in the
-Activity feed, and choose `🔍 request`. The raw viewer opens as a modal over the
-dashboard.
+Run `llmux dashboard` (or the foreground `llmux server`), press `3` for
+Requests, and `Enter` on a request. Press it on a line of the log (`6`) to get
+to its request first.
 
 - A translated Codex, Grok or Gemini exchange shows four legs: `Request` (what the client
   sent) → `Upstream Req` (what llmux rewrote it into) → `Upstream Resp` (the
@@ -33,26 +33,25 @@ Viewer key reference: [operational-reference.md](operational-reference.md#raw-re
 
 ![llmux raw viewer demo — from the live activity feed into the raw request/response viewer: request body, then the Response tab with the SSE stream and rate-limit headers](../screenshots/llmux-raw-viewer-demo.gif)
 
-[Original raw-viewer recording (mp4)](../screenshots/llmux-raw-viewer-demo.mp4) — captured 2026-07-16.
+[Original raw-viewer recording (mp4)](../screenshots/llmux-raw-viewer-demo.mp4) — captured 2026-07-16, with the dashboard of that time.
 
 ## Multi-model sessions
 
 When Claude Code delegates to agents on other models (see
 [multi-model-agents.md](multi-model-agents.md)), each agent's request is its own
-Activity row, with kind `subagent`, the served account, and the backend group.
+row on the Requests screen, with kind `subagent`, the served account, and the backend group.
 Open that row to see exactly what the GPT or Grok worker received — including the
 system prompt Claude Code injected — and compare it with the parent's request.
 Claude through Codex still stops at the SDK transport boundary described below.
 
 ## What it records
 
-- **Live per-request receipts.** The activity feed prints one row per completed
+- **Live per-request receipts.** The Requests screen has one row per
   request: what it was (`user` turn, `subagent`, `security` pass, `compact`,
   `count`, …), model + effort, serving account, status, latency, tokens,
   API-equivalent cost, and a session-tagged input preview. "Which subagent just
   burned 236k tokens on that turn" has a one-glance answer.
-- **A DevTools-style raw viewer.** Open any request (`🔍 request` on an expanded
-  row) into a modal over the dashboard and walk the legs listed above. Headers,
+- **A DevTools-style raw viewer.** Open any request with `Enter` and walk the legs listed above. Headers,
   SSE events, rate-limit state, request bodies: scroll, pan, and read the actual
   bytes.
 - **SDK transport boundary.** For Claude through Codex, the client legs preserve
@@ -77,7 +76,7 @@ Claude through Codex still stops at the SDK transport boundary described below.
 
 ![llmux usage & cost tab and raw request headers — calendar cost buckets per model, failure states surfaced honestly in the status banner, and the request general/headers view](../screenshots/llmux-usage-raw-demo.gif)
 
-[Original usage-tab recording (mp4)](../screenshots/llmux-usage-raw-demo.mp4) — captured 2026-07-16.
+[Original usage-tab recording (mp4)](../screenshots/llmux-usage-raw-demo.mp4) — captured 2026-07-16, with the dashboard of that time.
 
 The kinds of questions this answers in seconds, because the evidence is already on
 screen: why is this request 428 KB; did `context_management` edits actually apply

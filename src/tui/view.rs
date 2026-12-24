@@ -5,18 +5,16 @@
 //! renderer — the rendering is never forked.
 
 use std::collections::HashMap;
-use std::str::FromStr as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::dashboard::{CompletedDoc, DashboardDoc, WindowDoc};
-use crate::logging::LogLine;
 use crate::scheduler::select::SelectParams;
 use crate::scheduler::window::{LimitSeverity, QuotaWindow, ScopedQuotaWindow, WindowSource};
 use crate::scheduler::{AccountId, AccountSnapshot, CooldownSource, LaneSlot, PoolSnapshot};
 
 use super::activity::{Completed, CompletedBody, InFlight, Totals};
 use super::triage::AccountSort;
-use super::{LastSwitch, PollHealth, TokenCounts};
+use super::{PollHealth, TokenCounts};
 
 /// Everything one frame renders. Owned (no borrow into app state) so a
 /// remote document and live local state produce the identical input.
@@ -29,9 +27,7 @@ pub(crate) struct DashboardView {
     pub config_path: Option<String>,
     pub select_params: SelectParams,
     pub refresh_ahead: Duration,
-    pub evaluate_tick: Duration,
     pub snapshot: PoolSnapshot,
-    pub last_switch: Option<LastSwitch>,
     pub poll_health: HashMap<String, PollHealth>,
     /// Per-account activity totals (table req/tok columns, detail pane).
     pub session_totals: HashMap<String, Totals>,
@@ -44,15 +40,10 @@ pub(crate) struct DashboardView {
     /// Derived session titles (TUI UI-3 U2): client `user_id` → first
     /// user-input excerpt, carried from the document.
     pub session_labels: std::collections::BTreeMap<String, String>,
-    /// Oldest→newest tail.
-    pub logs: Vec<LogLine>,
     /// Per-(group, model) usage rows (req1-20), already sorted by total tokens.
     /// One representation — the serializable doc row — used by both the
     /// document and the renderer, so local and attach render identically.
     pub model_usage: Vec<crate::dashboard::ModelUsageDoc>,
-    /// Per-client request attribution rows (issue #32), already sorted by
-    /// requests desc. One representation used by both document and renderer.
-    pub client_usage: Vec<crate::dashboard::ClientUsageDoc>,
     /// Issued client keys (metadata only — never secrets). The keys panel's
     /// NUMBERS no longer ride on the document: they come from the durable
     /// keys-usage query (`docs/keys-history/spec.md` K), so only the roster is
@@ -67,8 +58,6 @@ pub(crate) struct DashboardView {
     pub codex: crate::dashboard::CodexSettingsDoc,
     /// Live grok settings (UI-3 U12): shown + cycled from the group bar.
     pub grok: crate::dashboard::GrokSettingsDoc,
-    /// Tokens-per-day chart rows (UI-3 U14), straight from the document.
-    pub daily_usage: Vec<crate::dashboard::DailyUsageDoc>,
     /// Observed-performance rows (perf telemetry v1), oldest day first.
     pub daily_perf: Vec<crate::dashboard::DailyPerfDoc>,
     /// The daemon's current civil day, on the calendar the two day-keyed row
@@ -137,7 +126,7 @@ pub(crate) struct DashboardView {
     ///
     /// An account with no entry is UNKNOWN, not "zero resets" — the daemon
     /// only emits an entry once it has something observed to report, and the
-    /// renderer keeps the two apart ([`reset_cell`]). Carried on the document,
+    /// renderer keeps the two apart ([`reset_detail`]). Carried on the document,
     /// so local and attach render identically.
     pub usage_controls:
         std::collections::BTreeMap<String, crate::proxy::usage_controls::UsageControlDoc>,
@@ -467,19 +456,10 @@ impl DashboardView {
                 },
             })
             .collect();
-        let logs = doc
-            .logs
-            .iter()
-            .map(|line| LogLine {
-                level: tracing::Level::from_str(&line.level).unwrap_or(tracing::Level::INFO),
-                text: line.text.clone(),
-            })
-            .collect();
 
         Self {
             session_labels: doc.session_labels.clone(),
             grok: doc.grok.clone(),
-            daily_usage: doc.daily_usage.clone(),
             daily_perf: doc.daily_perf.clone(),
             calendar_day: doc.calendar_day,
             config_facts: doc.config_facts.clone(),
@@ -492,14 +472,7 @@ impl DashboardView {
             config_path: doc.config_path.clone(),
             select_params: SelectParams::from(&doc.select_params),
             refresh_ahead: Duration::from_secs(doc.refresh_ahead_secs),
-            evaluate_tick: Duration::from_secs(doc.evaluate_tick_secs.max(1)),
             snapshot,
-            last_switch: doc.scheduler.last_switch.as_ref().map(|s| LastSwitch {
-                from: s.from.clone(),
-                to: s.to.clone(),
-                reason: s.reason.clone(),
-                at: ms_time(s.at_ms),
-            }),
             poll_health,
             session_totals,
             global_totals: Totals {
@@ -512,9 +485,7 @@ impl DashboardView {
             rpm_5m: doc.totals.rpm_5m,
             in_flight,
             completed,
-            logs,
             model_usage: doc.model_usage.clone(),
-            client_usage: doc.client_usage.clone(),
             client_keys: doc.client_keys.clone(),
             windowed: doc.windowed.clone(),
             codex: doc.codex.clone(),
@@ -591,7 +562,7 @@ impl DashboardView {
         super::triage::display_order(&self.snapshot, &self.select_params, sort, now)
     }
 
-    /// Today as a day number of `daily_usage` / `daily_perf`: the daemon says
+    /// Today as a day number of `daily_perf` and the day buckets: the daemon says
     /// which civil day it is; an older daemon's rows are keyed by UTC day.
     pub(crate) fn today(&self, now: SystemTime) -> u64 {
         self.calendar_day.unwrap_or_else(|| {
@@ -839,101 +810,41 @@ pub(crate) fn plan_source_detail(plan: &crate::proxy::plans::AccountPlan) -> Opt
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-/// The compact accounts-table cell for an account's reset count:
-/// `—` this provider has no resets · `?` unknown (never observed) · `N` owned ·
-/// `N*` owned but upstream currently reports none applicable.
-///
-/// The `*` exists because upstream can report owned resets alongside
-/// `applicable_available_count: 0` (a live read recorded in the contract
-/// showed 3 owned / 0 applicable): llmux reports both and claims neither —
-/// owned is not the same as usable now.
-pub(crate) fn reset_cell(
-    control: Option<&crate::proxy::usage_controls::UsageControlDoc>,
-    credential_kind: &str,
-) -> String {
-    if !has_usage_controls(credential_kind) {
-        return "—".to_string();
-    }
-    // A Claude account the server declared ineligible on this surface is not
-    // "unknown" — the verdict is known; the detail pane carries the reason.
-    if control
-        .and_then(|c| c.eligibility.as_ref())
-        .is_some_and(|e| e.eligible == Some(false))
-    {
-        return "n/e".to_string();
-    }
-    match control.and_then(|c| c.available_resets) {
-        None => "?".to_string(),
-        Some(owned) => {
-            let non_applicable = owned > 0
-                && control
-                    .and_then(|c| c.applicable_resets)
-                    .is_some_and(|applicable| applicable == 0);
-            if non_applicable {
-                format!("{owned}*")
-            } else {
-                owned.to_string()
-            }
-        }
-    }
-}
-
-/// The detail-pane sentence for the same facts: counts, the applicability
-/// caveat, the age of the last successful observation, a retained error
-/// (which never erases the last good counts), and any pending redemption id.
+/// An account's reset credits in words: how many, how many work now, when the
+/// first one ends, how old that is, and what went wrong. What was not read is
+/// never 0.
 pub(crate) fn reset_detail(
     control: Option<&crate::proxy::usage_controls::UsageControlDoc>,
-    credential_kind: &str,
     now: SystemTime,
 ) -> String {
-    if !has_usage_controls(credential_kind) {
-        return format!("n/a ({credential_kind} has no rate-limit resets)");
-    }
     let Some(control) = control else {
-        return "unknown — press f to refresh".to_string();
+        return "not read yet, f reads them".to_string();
     };
-    let ineligible = control
+    let refused = control
         .eligibility
         .as_ref()
         .filter(|e| e.eligible == Some(false));
-    let mut text = match (ineligible, control.available_resets) {
+    let mut parts = vec![match (refused, control.available_resets) {
         (Some(e), _) => format!(
-            "not eligible on this surface ({})",
+            "not for this account ({})",
             e.ineligible_reason.as_deref().unwrap_or("no reason given")
         ),
-        (None, None) => "unknown — press f to refresh".to_string(),
-        (None, Some(owned)) => {
-            let applicable = match control.applicable_resets {
-                Some(applicable) => format!(" · {applicable} applicable now"),
-                None => " · applicable unknown".to_string(),
-            };
-            format!("{owned} owned{applicable}")
-        }
-    };
+        (None, None) => "unknown, f reads them".to_string(),
+        (None, Some(owned)) => match control.applicable_resets {
+            Some(usable) => format!("{owned}, {usable} usable now"),
+            None => owned.to_string(),
+        },
+    }];
     if let Some(expires) = earliest_expiry(control) {
-        text.push_str(&format!(" · expires {}", expiry_label(expires, now)));
+        parts.push(format!("the first ends {}", expiry_label(expires, now)));
     }
-    if let Some(weekly) = control
-        .eligibility
-        .as_ref()
-        .and_then(|e| e.weekly_resets_at.as_deref())
-    {
-        text.push_str(&format!(" · weekly resets {}", expiry_label(weekly, now)));
-    }
-    if let Some(ms) = control.last_refresh_ms {
-        let age = now.duration_since(ms_time(ms)).unwrap_or_default();
-        text.push_str(&format!(
-            " · read {} ago",
-            crate::scheduler::select::compact_duration(age)
-        ));
-    }
-    if let Some(pending) = &control.pending_request_id {
-        text.push_str(&format!(" · redemption pending (request id {pending})"));
+    if control.pending_request_id.is_some() {
+        parts.push("the last try is unresolved, R asks again".into());
     }
     if let Some(error) = &control.last_error {
-        text.push_str(&format!(" · last error: {error}"));
+        parts.push(format!("last try failed: {error}"));
     }
-    text
+    parts.join(", ")
 }
 
 #[cfg(test)]
@@ -1309,12 +1220,6 @@ mod tests {
             }
             other => panic!("expected request, got {other:?}"),
         }
-        assert_eq!(view.logs.len(), 2);
-        assert_eq!(view.logs[1].level, tracing::Level::ERROR);
-
-        let switch = view.last_switch.expect("last switch");
-        assert_eq!(switch.to, "a");
-        assert_eq!(switch.from, None);
     }
 
     /// Activity client-name: the per-row tenant id + resolved display name
@@ -1551,161 +1456,62 @@ mod tests {
         assert!(DashboardView::from_doc(&legacy).usage_controls.is_empty());
     }
 
-    /// The compact accounts-table cell keeps four states apart: unknown (`?`),
-    /// a plain count, a count whose resets upstream says are NOT applicable
-    /// right now (`3*`), and an account whose provider has no controls (`—`).
-    /// Unknown must never render as `0`.
+    /// What was not read is never 0, and none usable now is not none.
     #[test]
-    fn reset_cell_keeps_unknown_zero_and_non_applicable_apart() {
+    fn reset_credits_are_told_in_words() {
+        use crate::auth::codex_usage::{ResetCredit, ResetEligibility};
         use crate::proxy::usage_controls::UsageControlDoc;
-        assert_eq!(reset_cell(None, "codex"), "?", "no metadata = unknown");
+        let now = UNIX_EPOCH + Duration::from_secs(1_791_300_000);
+        let read = |control: UsageControlDoc| reset_detail(Some(&control), now);
+        assert!(reset_detail(None, now).contains("f reads them"));
+        assert!(read(UsageControlDoc::default()).starts_with("unknown"));
         assert_eq!(
-            reset_cell(None, "oauth"),
-            "?",
-            "claude accounts have controls too"
+            read(UsageControlDoc {
+                available_resets: Some(3),
+                applicable_resets: Some(0),
+                last_error: Some("upstream 502".into()),
+                ..Default::default()
+            }),
+            "3, 0 usable now, last try failed: upstream 502",
+            "an error does not erase the last good reading"
         );
-        assert_eq!(
-            reset_cell(None, "apikey"),
-            "—",
-            "a provider with no controls is not 'unknown'"
-        );
-        assert_eq!(reset_cell(None, "grok"), "—");
-        let ineligible = UsageControlDoc {
-            eligibility: Some(crate::auth::codex_usage::ResetEligibility {
+        assert!(read(UsageControlDoc {
+            available_resets: Some(3),
+            pending_request_id: Some("01PENDING".into()),
+            ..Default::default()
+        })
+        .contains("unresolved, R asks again"));
+        assert!(read(UsageControlDoc {
+            eligibility: Some(ResetEligibility {
                 eligible: Some(false),
                 ineligible_reason: Some("surface".into()),
                 weekly_resets_at: None,
             }),
             ..Default::default()
-        };
-        assert_eq!(reset_cell(Some(&ineligible), "oauth"), "n/e");
-        let detail = reset_detail(Some(&ineligible), "oauth", SystemTime::UNIX_EPOCH);
-        assert!(
-            detail.starts_with("not eligible on this surface (surface)"),
-            "{detail}"
-        );
-        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_791_300_000);
-        let eligible = UsageControlDoc {
-            available_resets: Some(1),
-            applicable_resets: Some(1),
-            eligibility: Some(crate::auth::codex_usage::ResetEligibility {
-                eligible: Some(true),
-                ineligible_reason: None,
-                weekly_resets_at: Some("2026-10-12T22:00:00+00:00".into()),
-            }),
-            credits: vec![crate::auth::codex_usage::ResetCredit {
-                id: Some("g".into()),
-                status: Some("available".into()),
-                expires_at: Some("2026-10-22T16:00:00+00:00".into()),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let detail = reset_detail(Some(&eligible), "oauth", now);
-        assert!(
-            detail.starts_with("1 owned · 1 applicable now · expires "),
-            "{detail}"
-        );
-        assert!(detail.contains("weekly resets"), "{detail}");
-        assert!(
-            detail.contains("(in "),
-            "a future expiry carries a countdown: {detail}"
-        );
-        assert_eq!(
-            expiry_label("not-a-date", now),
-            "not-a-date",
-            "unparseable stays visible"
-        );
-        // Soonest expiry is chosen by INSTANT: the +09:00 row expires before
-        // the Z row even though it sorts after it as a string, and a
-        // malformed row never wins.
-        let credit = |id: &str, expires: &str| crate::auth::codex_usage::ResetCredit {
-            id: Some(id.into()),
+        })
+        .starts_with("not for this account (surface)"));
+
+        // The soonest is chosen by instant: the +09:00 credit ends before
+        // the Z one, though it sorts after it as text; one that cannot be
+        // read never wins.
+        let credit = |expires: &str| ResetCredit {
             status: Some("available".into()),
             expires_at: Some(expires.into()),
             ..Default::default()
         };
         let mixed = UsageControlDoc {
+            available_resets: Some(2),
             credits: vec![
-                credit("z", "2026-10-22T23:00:00Z"),
-                credit("kst", "2026-10-23T00:30:00+09:00"),
-                credit("bad", "garbage"),
+                credit("2026-10-22T23:00:00Z"),
+                credit("2026-10-23T00:30:00+09:00"),
+                credit("garbage"),
             ],
             ..Default::default()
         };
         assert_eq!(earliest_expiry(&mixed), Some("2026-10-23T00:30:00+09:00"));
-        let only_bad = UsageControlDoc {
-            credits: vec![credit("bad", "garbage")],
-            ..Default::default()
-        };
-        assert_eq!(earliest_expiry(&only_bad), None);
+        assert!(read(mixed).contains("the first ends "));
+        assert_eq!(expiry_label("not-a-date", now), "not-a-date");
         assert!(expiry_label("2026-01-01T00:00:00Z", now).ends_with("(expired)"));
-        let doc = |available, applicable| UsageControlDoc {
-            available_resets: available,
-            applicable_resets: applicable,
-            ..Default::default()
-        };
-        assert_eq!(reset_cell(Some(&doc(None, None)), "codex"), "?");
-        assert_eq!(reset_cell(Some(&doc(Some(0), Some(0))), "codex"), "0");
-        assert_eq!(reset_cell(Some(&doc(Some(3), None)), "codex"), "3");
-        assert_eq!(
-            reset_cell(Some(&doc(Some(3), Some(0))), "codex"),
-            "3*",
-            "owned but none applicable now is visibly distinct"
-        );
-        assert_eq!(reset_cell(Some(&doc(Some(3), Some(3))), "codex"), "3");
-    }
-
-    /// The detail line spells the same facts out in words, including the
-    /// applicability caveat, the last successful refresh and a retained error.
-    #[test]
-    fn reset_detail_spells_out_unknown_applicability_and_errors() {
-        use crate::proxy::usage_controls::UsageControlDoc;
-        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let none = reset_detail(None, "codex", now);
-        assert!(none.contains("unknown"), "{none}");
-        assert!(none.contains("f"), "names the refresh key: {none}");
-        assert!(reset_detail(None, "apikey", now).contains("n/a"));
-
-        let full = reset_detail(
-            Some(&UsageControlDoc {
-                available_resets: Some(3),
-                applicable_resets: Some(0),
-                last_refresh_ms: Some(999_940_000),
-                ..Default::default()
-            }),
-            "codex",
-            now,
-        );
-        assert!(full.contains("3 owned"), "{full}");
-        assert!(full.contains("0 applicable now"), "{full}");
-        assert!(full.contains("ago"), "carries the observation age: {full}");
-
-        let failed = reset_detail(
-            Some(&UsageControlDoc {
-                available_resets: Some(3),
-                last_error: Some("upstream 502".into()),
-                ..Default::default()
-            }),
-            "codex",
-            now,
-        );
-        assert!(
-            failed.contains("3 owned") && failed.contains("upstream 502"),
-            "a retained error never erases the last good observation: {failed}"
-        );
-
-        let pending = reset_detail(
-            Some(&UsageControlDoc {
-                available_resets: Some(3),
-                pending_request_id: Some("01PENDING".into()),
-                ..Default::default()
-            }),
-            "codex",
-            now,
-        );
-        assert!(pending.contains("01PENDING"), "{pending}");
-        assert!(pending.contains("pending"), "{pending}");
     }
 
     #[test]

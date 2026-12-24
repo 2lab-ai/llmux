@@ -511,7 +511,7 @@ async fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
 /// response). A pid we are not allowed to signal (`EPERM`) counts as alive;
 /// only "no such process" counts as gone.
 #[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
@@ -526,7 +526,7 @@ fn pid_alive(pid: u32) -> bool {
 /// `[target.'cfg(unix)'.dependencies]`); report "gone" so the note is simply
 /// never printed rather than guessed at.
 #[cfg(not(unix))]
-fn pid_alive(_pid: u32) -> bool {
+pub(crate) fn pid_alive(_pid: u32) -> bool {
     false
 }
 
