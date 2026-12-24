@@ -135,7 +135,7 @@ Every subscription belongs to exactly one pool, and every client key walks its o
 
 | Key | Default | Meaning |
 |---|---:|---|
-| `proxy.claude_threads` | `true` | Send only the new messages of a Claude conversation and let the API keep the rest ([how it works](operational-reference.md#claude-conversations-send-only-what-is-new)). `false` sends every conversation whole, byte for byte as the client sent it. Set it to `false` if your Anthropic organization has a zero-data-retention or HIPAA agreement. Read at startup: restart the daemon after a change. |
+| `proxy.claude_threads` | `"subscriptions"` | Which Claude accounts send only the new messages of a conversation and let the API keep the rest ([how it works](operational-reference.md#claude-conversations-send-only-what-is-new)). `"subscriptions"`: Claude logins on Anthropic's own API. `"all"`: also API keys and another `upstream`. Choose it only when your organization has no zero-data-retention or HIPAA agreement (threads are not part of one) and that upstream supports threads: one that ignores them would answer without the conversation. `"off"`: every conversation goes out whole, byte for byte as the client sent it. Read at startup: restart the daemon after a change. |
 
 ## Idle probe (cold-account refresh)
 

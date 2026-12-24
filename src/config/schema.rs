@@ -1141,11 +1141,26 @@ pub struct ProxyConfig {
     /// DISABLED (`enabled = false`).
     #[serde(default)]
     pub idle_probe: IdleProbeConfig,
-    /// Send only the new messages of a Claude conversation, with the rest kept
-    /// by the API as a message thread ([`crate::proxy::threads`]). `false`
-    /// sends every conversation whole. Default `true`.
-    #[serde(default = "default_true")]
-    pub claude_threads: bool,
+    /// Which Claude accounts send only the new messages of a conversation, with
+    /// the rest kept by the API as a message thread ([`crate::proxy::threads`]).
+    #[serde(default)]
+    pub claude_threads: ClaudeThreads,
+}
+
+/// [`ProxyConfig::claude_threads`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClaudeThreads {
+    /// Subscription logins, where Claude Code does the same on a direct
+    /// connection.
+    #[default]
+    Subscriptions,
+    /// API keys too. Threads are not eligible for zero data retention, and an
+    /// API key can belong to an organization with such an agreement, so this
+    /// is the operator's choice.
+    All,
+    /// Every conversation goes out whole.
+    Off,
 }
 
 impl Default for ProxyConfig {
@@ -1156,7 +1171,7 @@ impl Default for ProxyConfig {
             forward_idle_timeout_secs: default_forward_idle_timeout_secs(),
             max_request_bytes: default_max_request_bytes(),
             idle_probe: IdleProbeConfig::default(),
-            claude_threads: true,
+            claude_threads: ClaudeThreads::default(),
         }
     }
 }

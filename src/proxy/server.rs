@@ -3749,6 +3749,9 @@ async fn status(State(state): State<AppState>) -> Response {
         &meta,
     );
     let routing = state.pool_routing.get();
+    // Diagnostic, additive: how many Claude turns went out on a message thread
+    // and what that saved, since the daemon started.
+    body["claude_threads"] = state.threads.counts();
     body["pools"] = pools_json(&snapshot, &routing);
     body["default_pools"] = serde_json::json!(routing
         .default_pools

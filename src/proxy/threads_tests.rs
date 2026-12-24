@@ -84,18 +84,18 @@ fn after_first_turn() -> Threads {
     let now = Instant::now();
     let turn = read(&first_turn()).expect("turn");
     let send = threads.plan(&turn, &account("acct"), now);
-    assert_eq!(send, Send::Create { strikes: 0 });
+    assert_eq!(send, Plan::Create { strikes: 0 });
     let answer = Answer::read(ANSWER_EVENTS.as_bytes(), true).expect("answer");
     threads.record(&turn, &account("acct"), &send, answer, now);
     threads
 }
 
-fn plan(threads: &Threads, body: &Value) -> Send {
+fn plan(threads: &Threads, body: &Value) -> Plan {
     threads.plan(&read(body).expect("turn"), &account("acct"), Instant::now())
 }
 
-fn continues() -> Send {
-    Send::Continue {
+fn continues() -> Plan {
+    Plan::Continue {
         after: "msg_1".into(),
         strikes: 0,
     }
@@ -132,7 +132,7 @@ fn a_new_thread_carries_the_request_as_it_came() {
     let whole = bytes(&body);
     let sent = read(&body)
         .expect("turn")
-        .body(&Send::Create { strikes: 0 }, &whole)
+        .body(&Plan::Create { strikes: 0 }, &whole)
         .expect("body");
     let sent: Value = serde_json::from_slice(&sent).expect("json");
     let mut expected = body;
@@ -146,19 +146,9 @@ fn an_answer_is_continued_once() {
     assert_eq!(plan(&threads, &second_turn()), continues());
     assert_eq!(
         plan(&threads, &second_turn()),
-        Send::Create { strikes: 0 },
+        Plan::Create { strikes: 0 },
         "the client's own retry goes out whole"
     );
-}
-
-#[test]
-fn a_request_that_never_reached_the_model_leaves_the_thread_usable() {
-    let threads = after_first_turn();
-    let turn = read(&second_turn()).expect("turn");
-    let now = Instant::now();
-    let send = threads.plan(&turn, &account("acct"), now);
-    threads.put_back(&turn, &account("acct"), &send, now);
-    assert_eq!(plan(&threads, &second_turn()), continues());
 }
 
 /// Every change to what the model reads, or to what a thread holds fixed,
@@ -207,7 +197,7 @@ fn any_other_conversation_is_sent_whole() {
         let threads = after_first_turn();
         let mut body = second_turn();
         change(&mut body);
-        assert_eq!(plan(&threads, &body), Send::Create { strikes: 0 }, "{what}");
+        assert_eq!(plan(&threads, &body), Plan::Create { strikes: 0 }, "{what}");
         assert_eq!(
             plan(&threads, &second_turn()),
             continues(),
@@ -222,12 +212,17 @@ fn another_account_tenant_or_beta_set_is_sent_whole() {
     let threads = after_first_turn();
     let turn = read(&second_turn()).expect("turn");
     let other = threads.plan(&turn, &account("other"), Instant::now());
-    assert_eq!(other, Send::Create { strikes: 0 });
+    assert_eq!(other, Plan::Create { strikes: 0 });
+    assert_eq!(
+        plan(&threads, &second_turn()),
+        continues(),
+        "the thread stays with its own account"
+    );
 
     let threads = after_first_turn();
     let turn = Turn::read(&body, &headers(), Some("user"), Some("k-1")).expect("turn");
     let send = threads.plan(&turn, &account("acct"), Instant::now());
-    assert_eq!(send, Send::Create { strikes: 0 });
+    assert_eq!(send, Plan::Create { strikes: 0 });
 
     let mut more = headers();
     more.insert(
@@ -236,7 +231,7 @@ fn another_account_tenant_or_beta_set_is_sent_whole() {
     );
     let turn = Turn::read(&body, &more, Some("user"), Some("local")).expect("turn");
     let send = threads.plan(&turn, &account("acct"), Instant::now());
-    assert_eq!(send, Send::Create { strikes: 0 });
+    assert_eq!(send, Plan::Create { strikes: 0 });
 
     // The same values in another order are the same set.
     let mut reordered = headers();
@@ -257,7 +252,7 @@ fn an_expired_thread_is_not_tried() {
     let turn = read(&second_turn()).expect("turn");
     let later = Instant::now() + MAX_AGE;
     let send = threads.plan(&turn, &account("acct"), later);
-    assert_eq!(send, Send::Create { strikes: 0 });
+    assert_eq!(send, Plan::Create { strikes: 0 });
 }
 
 /// Claude Code asks for side answers with a copy of a running conversation.
@@ -348,8 +343,7 @@ fn refusal(code: &str) -> Vec<u8> {
 }
 
 #[test]
-fn a_refused_thread_is_sent_again_whole() {
-    let sent = continues();
+fn a_thread_that_is_gone_starts_over() {
     for (status, code) in [
         (404, "thread_not_found"),
         (400, "thread_fingerprint_mismatch"),
@@ -358,51 +352,39 @@ fn a_refused_thread_is_sent_again_whole() {
     ] {
         let status = StatusCode::from_u16(status).expect("status");
         assert_eq!(
-            after_refusal(&sent, status, &refusal(code)),
-            Some(Send::Create { strikes: 1 }),
+            after_refusal(&continues(), status, &refusal(code)),
+            Some(Plan::Create { strikes: 1 }),
             "{code}"
         );
     }
-    let bad = StatusCode::BAD_REQUEST;
-    assert_eq!(
-        after_refusal(&sent, bad, &refusal("thread_unsupported_request")),
-        Some(Send::Whole)
-    );
-    assert_eq!(
-        after_refusal(
-            &Send::Create { strikes: 0 },
-            bad,
-            &refusal("thread_unsupported_request")
-        ),
-        Some(Send::Whole)
-    );
-    // Some refusals carry no code, only a message.
-    let plain = br#"{"type":"error","error":{"type":"invalid_request_error","message":"thread: Extra inputs are not permitted"}}"#;
-    assert_eq!(
-        after_refusal(&Send::Create { strikes: 0 }, bad, plain),
-        Some(Send::Whole)
-    );
 }
 
+/// A request that works without llmux must work through it, so any other
+/// refusal of a changed request is answered with the client's own.
 #[test]
-fn other_errors_belong_to_the_client() {
+fn any_other_refusal_falls_back_to_the_clients_own_request() {
     let bad = StatusCode::BAD_REQUEST;
+    let create = Plan::Create { strikes: 0 };
     for body in [
-        &refusal("model_not_found")[..],
-        br#"{"error":{"message":"prompt is too long"}}"#,
+        &refusal("thread_unsupported_request")[..],
+        &refusal("thread_of_a_new_kind"),
+        br#"{"type":"error","error":{"message":"thread: Extra inputs are not permitted"}}"#,
+        br#"{"type":"error","error":{"message":"Unexpected value(s) for the `anthropic-beta` header"}}"#,
+        br#"{"type":"error","error":{"message":"prompt is too long"}}"#,
         b"not json",
     ] {
-        assert_eq!(after_refusal(&continues(), bad, body), None);
+        assert_eq!(after_refusal(&continues(), bad, body), Some(Plan::Whole));
+        assert_eq!(after_refusal(&create, bad, body), Some(Plan::Whole));
+        // Its error is the client's.
+        assert_eq!(after_refusal(&Plan::Whole, bad, body), None);
     }
-    let limited = StatusCode::TOO_MANY_REQUESTS;
-    assert_eq!(
-        after_refusal(&continues(), limited, &refusal("thread_not_found")),
-        None
-    );
-    assert_eq!(
-        after_refusal(&Send::Whole, bad, &refusal("thread_not_found")),
-        None
-    );
+    for status in [401, 403, 413, 429, 500, 529] {
+        let status = StatusCode::from_u16(status).expect("status");
+        assert_eq!(
+            after_refusal(&continues(), status, &refusal("thread_not_found")),
+            None
+        );
+    }
 }
 
 /// A conversation the API cannot store fails on every turn. After two failed
@@ -415,12 +397,12 @@ fn a_conversation_that_cannot_be_stored_stops_using_a_thread() {
     let turn = read(&first_turn()).expect("turn");
     let answer = || Answer::read(ANSWER_EVENTS.as_bytes(), true).expect("answer");
     // One failed continue already: this answer came from the replay.
-    threads.record(&turn, &acct, &Send::Create { strikes: 1 }, answer(), now);
+    threads.record(&turn, &acct, &Plan::Create { strikes: 1 }, answer(), now);
     let turn = read(&second_turn()).expect("turn");
     let send = threads.plan(&turn, &acct, now);
     let next = after_refusal(&send, StatusCode::NOT_FOUND, &refusal("thread_not_found"));
-    assert_eq!(next, Some(Send::Whole));
-    threads.record(&turn, &acct, &Send::Whole, answer(), now);
+    assert_eq!(next, Some(Plan::Whole));
+    threads.record(&turn, &acct, &Plan::Whole, answer(), now);
 
     let mut third = second_turn();
     let messages = third["messages"].as_array_mut().expect("array");
@@ -429,7 +411,7 @@ fn a_conversation_that_cannot_be_stored_stops_using_a_thread() {
         { "type": "tool_use", "id": "toolu_1", "name": "Read", "input": { "path": "a.rs" } }
     ] }));
     messages.push(json!({ "role": "user", "content": "next" }));
-    assert_eq!(plan(&threads, &third), Send::Whole);
+    assert_eq!(plan(&threads, &third), Plan::Whole);
 }
 
 #[test]
@@ -439,7 +421,7 @@ fn a_successful_continue_clears_earlier_failures() {
     let now = Instant::now();
     let turn = read(&second_turn()).expect("turn");
     let answer = Answer::read(ANSWER_EVENTS.as_bytes(), true).expect("answer");
-    let send = Send::Continue {
+    let send = Plan::Continue {
         after: "msg_1".into(),
         strikes: 1,
     };
@@ -496,6 +478,13 @@ fn the_beta_value_is_added_to_the_clients_own() {
         sent[BETA_HEADER],
         "oauth-2025-04-20,effort-2025-11-24,message-threads-2026-08-12"
     );
+    sent = headers();
+    sent.append(BETA_HEADER, HeaderValue::from_static("second-line"));
+    add_beta(&mut sent);
+    assert_eq!(
+        sent.get_all(BETA_HEADER).iter().collect::<Vec<_>>(),
+        ["oauth-2025-04-20,effort-2025-11-24,second-line,message-threads-2026-08-12"]
+    );
     let mut none = HeaderMap::new();
     add_beta(&mut none);
     assert_eq!(none[BETA_HEADER], BETA);
@@ -519,4 +508,61 @@ fn the_list_of_conversations_stays_bounded() {
     let entries = threads.entries.lock().expect("lock");
     assert_eq!(entries.len(), MAX_ENTRIES);
     assert!(!entries.contains_key(&[0u8; 32]), "the oldest goes first");
+}
+
+/// A server that is not Anthropic's may ignore `thread`; the model would then
+/// answer without the conversation.
+#[test]
+fn threads_need_anthropics_own_api_and_a_subscription_by_default() {
+    use ClaudeThreads::{All, Off, Subscriptions};
+    let login = AccountCredential::Oauth {
+        account_uuid: String::new(),
+        access_token: String::new(),
+        refresh_token: String::new(),
+        expires_at_ms: 0,
+        tier: None,
+        last_refresh_ms: None,
+        login_expires_at_ms: None,
+    };
+    let key = AccountCredential::Apikey {
+        api_key: String::new(),
+    };
+    let own = "https://api.anthropic.com";
+    let slash = "https://api.anthropic.com/";
+    let other = "https://gateway.example.com/anthropic";
+    for (setting, credential, upstream, expected) in [
+        (Subscriptions, &login, own, true),
+        (Subscriptions, &login, slash, true),
+        (Subscriptions, &login, other, false),
+        (
+            Subscriptions,
+            &login,
+            "https://api.anthropic.com.example.com",
+            false,
+        ),
+        (Subscriptions, &login, "http://api.anthropic.com", false),
+        (Subscriptions, &key, own, false),
+        (All, &key, own, true),
+        (All, &login, other, true),
+        (Off, &login, own, false),
+    ] {
+        assert_eq!(
+            wanted(setting, credential, upstream),
+            expected,
+            "{setting:?} {upstream}"
+        );
+    }
+}
+
+#[test]
+fn the_counters_say_what_threads_save() {
+    let threads = Threads::default();
+    threads.count_answered(&Plan::Create { strikes: 0 }, 1000, 1027);
+    threads.count_answered(&continues(), 1100, 40);
+    threads.count_refused();
+    assert_eq!(
+        threads.counts(),
+        json!({ "continued": 1, "sent_whole": 1, "refused": 1,
+                "client_bytes": 2100, "sent_bytes": 1067 })
+    );
 }

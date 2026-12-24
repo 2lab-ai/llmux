@@ -10093,6 +10093,20 @@ impl ClaudeChat {
     }
 }
 
+/// The mock is not `api.anthropic.com`, so threads need `"all"` here.
+async fn threaded_proxy(mock: &MockUpstream) -> Proxy {
+    Proxy::spawn_config(Config {
+        upstream: mock.base_url(),
+        accounts: vec![oauth_account("a", "at-a")],
+        proxy: llmux::config::ProxyConfig {
+            claude_threads: llmux::config::ClaudeThreads::All,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+}
+
 fn sent_bodies(mock: &MockUpstream) -> Vec<serde_json::Value> {
     let seen = mock.seen();
     let messages = seen.iter().filter(|r| r.path == "/v1/messages");
@@ -10107,7 +10121,7 @@ async fn a_claude_conversation_sends_only_its_new_messages() {
     for (id, text) in [("msg_1", "one"), ("msg_2", "two"), ("msg_3", "three")] {
         mock.push(claude_answer(id, text));
     }
-    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let proxy = threaded_proxy(&mock).await;
     let client = reqwest::Client::new();
     let mut chat = ClaudeChat { messages: vec![] };
     for (say, hear) in [("first", "one"), ("second", "two"), ("third", "three")] {
@@ -10165,7 +10179,7 @@ async fn a_lost_claude_thread_is_sent_again_whole_and_goes_on() {
     });
     mock.push(claude_answer("msg_2", "two"));
     mock.push(claude_answer("msg_3", "three"));
-    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let proxy = threaded_proxy(&mock).await;
     let client = reqwest::Client::new();
     let mut chat = ClaudeChat { messages: vec![] };
     for (say, hear) in [("first", "one"), ("second", "two"), ("third", "three")] {
@@ -10181,50 +10195,156 @@ async fn a_lost_claude_thread_is_sent_again_whole_and_goes_on() {
     assert_eq!(sent[3]["thread"]["previous_message_id"], "msg_2");
 }
 
-/// An ordinary error of a request on a thread reaches the client as it is.
+/// llmux changed the request, so a refusal may be its own doing: the client's
+/// own request goes out before the client sees an error.
 #[tokio::test]
-async fn an_error_that_is_not_about_the_thread_reaches_the_client() {
+async fn a_refused_request_is_tried_as_the_client_sent_it() {
     const ERROR: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}"#;
-    let mock = MockUpstream::spawn().await;
-    mock.push(claude_answer("msg_1", "one"));
-    mock.push(ScriptedResponse::ClientError {
+    let refused = || ScriptedResponse::ClientError {
         status: 400,
         body: ERROR.into(),
-    });
-    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    };
+    let mock = MockUpstream::spawn().await;
+    mock.push(claude_answer("msg_1", "one"));
+    mock.push(refused());
+    mock.push(claude_answer("msg_2", "two"));
+    let proxy = threaded_proxy(&mock).await;
     let client = reqwest::Client::new();
     let mut chat = ClaudeChat { messages: vec![] };
     chat.say(&client, &proxy, "first").await;
+    assert_eq!(chat.say(&client, &proxy, "second").await, "two");
+    let last = mock.seen().pop().expect("request");
+    let answer = chat.messages.pop().expect("answer");
+    assert_eq!(last.body, chat.body().to_string().into_bytes());
+    assert_eq!(last.anthropic_beta, None);
+
+    // Refused as the client sent it too: that is the client's error.
+    chat.messages.push(answer);
     chat.messages
-        .push(serde_json::json!({"role": "user", "content": "second"}));
+        .push(serde_json::json!({"role": "user", "content": "third"}));
+    mock.push(refused());
+    let sent = mock.seen().len();
     let response = post_messages(&client, &proxy, &chat.body().to_string()).await;
     assert_eq!(response.status(), 400);
     assert_eq!(response.text().await.expect("body"), ERROR);
-    assert_eq!(sent_bodies(&mock).len(), 2, "not sent again");
+    assert_eq!(mock.seen().len(), sent + 1, "sent once, as it came");
 }
 
-/// `proxy.claude_threads: false` sends what the client sent, byte for byte.
+/// Without a thread the client's request goes out byte for byte: when it is
+/// turned off, and by default on any server but Anthropic's own, which might
+/// ignore the `thread` field and answer without the conversation.
 #[tokio::test]
-async fn claude_threads_can_be_turned_off() {
-    let mock = MockUpstream::spawn().await;
-    mock.push(claude_answer("msg_1", "one"));
-    mock.push(claude_answer("msg_2", "two"));
-    let proxy = Proxy::spawn_config(Config {
-        upstream: mock.base_url(),
-        accounts: vec![oauth_account("a", "at-a")],
-        proxy: llmux::config::ProxyConfig {
-            claude_threads: false,
+async fn another_upstream_gets_threads_only_when_the_config_says_so() {
+    use llmux::config::ClaudeThreads::{All, Off, Subscriptions};
+    for (setting, threaded) in [(Subscriptions, false), (All, true), (Off, false)] {
+        let mock = MockUpstream::spawn().await;
+        mock.push(claude_answer("msg_1", "one"));
+        mock.push(claude_answer("msg_2", "two"));
+        let proxy = Proxy::spawn_config(Config {
+            upstream: mock.base_url(),
+            accounts: vec![oauth_account("a", "at-a")],
+            proxy: llmux::config::ProxyConfig {
+                claude_threads: setting,
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
-    })
-    .await;
+        })
+        .await;
+        let client = reqwest::Client::new();
+        let mut chat = ClaudeChat { messages: vec![] };
+        chat.say(&client, &proxy, "first").await;
+        chat.say(&client, &proxy, "second").await;
+        let last = mock.seen().pop().expect("request");
+        chat.messages.pop();
+        let as_sent = last.body == chat.body().to_string().into_bytes();
+        assert_eq!(as_sent, !threaded, "{setting:?}");
+        assert_eq!(last.anthropic_beta.is_none(), !threaded, "{setting:?}");
+    }
+}
+
+/// OpenRouter speaks the same format but has no threads.
+#[tokio::test]
+async fn an_openrouter_conversation_never_uses_a_thread() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(claude_answer("gen_1", "one"));
+    mock.push(claude_answer("gen_2", "two"));
+    let mut config = openrouter_config(&mock, vec![openrouter_account("or", "sk-or-v1-key")]);
+    config.proxy.claude_threads = llmux::config::ClaudeThreads::All;
+    let proxy = Proxy::spawn_config(config).await;
     let client = reqwest::Client::new();
-    let mut chat = ClaudeChat { messages: vec![] };
-    chat.say(&client, &proxy, "first").await;
-    chat.say(&client, &proxy, "second").await;
-    let last = mock.seen().pop().expect("request");
-    chat.messages.pop();
-    assert_eq!(last.body, chat.body().to_string().into_bytes());
-    assert_eq!(last.anthropic_beta, None);
+    let mut messages = vec![];
+    for text in ["first", "second"] {
+        messages.push(serde_json::json!({"role": "user", "content": text.repeat(8_000)}));
+        let body = serde_json::json!({
+            "model": "or-nemotron-3-ultra", "max_tokens": 8, "stream": true, "messages": messages
+        });
+        let response = post_messages(&client, &proxy, &body.to_string()).await;
+        assert_eq!(response.status(), 200);
+        response.text().await.expect("stream");
+        messages.push(serde_json::json!({"role": "assistant", "content": "one"}));
+    }
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 2);
+    for request in seen {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).expect("json");
+        assert!(body.get("thread").is_none());
+        assert!(!request
+            .anthropic_beta
+            .unwrap_or_default()
+            .contains("threads"));
+    }
+}
+
+/// Threads do not depend on what the raw log keeps, and the status says what
+/// they saved.
+#[tokio::test]
+async fn threads_work_with_the_raw_log_off_or_small() {
+    for (enabled, max_body_bytes) in [(false, 8 << 20), (true, 100)] {
+        let mock = MockUpstream::spawn().await;
+        mock.push(claude_answer("msg_1", "one"));
+        mock.push(claude_answer("msg_2", "two"));
+        let proxy = Proxy::spawn_config(Config {
+            upstream: mock.base_url(),
+            accounts: vec![oauth_account("a", "at-a")],
+            proxy: llmux::config::ProxyConfig {
+                claude_threads: llmux::config::ClaudeThreads::All,
+                ..Default::default()
+            },
+            raw_io: llmux::config::RawIoConfig {
+                enabled,
+                max_body_bytes,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+        let client = reqwest::Client::new();
+        let mut chat = ClaudeChat { messages: vec![] };
+        chat.say(&client, &proxy, "first").await;
+        chat.say(&client, &proxy, "second").await;
+        assert_eq!(sent_bodies(&mock)[1]["thread"]["type"], "continue");
+        let status: serde_json::Value = client
+            .get(proxy.url("/llmux/status"))
+            .header("x-api-key", E2E_ADMIN_KEY)
+            .send()
+            .await
+            .expect("status")
+            .json()
+            .await
+            .expect("json");
+        let counts = &status["claude_threads"];
+        assert_eq!(counts["continued"], 1);
+        assert_eq!(counts["sent_whole"], 1);
+        assert!(counts["client_bytes"].as_u64() > Some(80_000));
+        assert!(counts["sent_bytes"].as_u64() < Some(42_000));
+        if enabled {
+            let path = proxy._tmp.path().join("raw-io.jsonl");
+            for record in llmux::proxy::raw_io::load_all(&path) {
+                assert!(
+                    record.response_body.len() < 200,
+                    "the log keeps its own cap"
+                );
+            }
+        }
+    }
 }

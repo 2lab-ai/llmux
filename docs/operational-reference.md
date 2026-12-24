@@ -591,16 +591,22 @@ Claude Code sends the whole conversation on every turn, often several megabytes.
 lets the API keep the rest for the next turn ([message threads](https://platform.claude.com/docs/en/build-with-claude/message-threads)).
 You do not have to do anything, and Claude Code notices nothing. Price, limits and prompt caching stay the same.
 
-- **What you gain:** the first words come sooner, the more so the longer the conversation and the slower your upload. On a
-  300 Mbit/s line a 4.8 MB conversation started answering after 1.0 s instead of 2.5 s, a 1.2 MB one after 0.9 s instead of
-  1.0 s. The model's own time does not change.
+- **What you gain:** the first words come sooner, the more so the longer the conversation and the slower your upload. A 4.8 MB
+  conversation started answering after 1.0 s instead of 2.5 s on a 300 Mbit/s line, and after 0.8 s instead of 4.9 s at
+  20 Mbit/s. For a 1.2 MB one it was 0.9 s instead of 1.0 s, and 0.8 s instead of 1.7 s. The model's own time does not
+  change.
 - **When everything is sent again:** the first turn, after a pause of more than five minutes, after `/compact`, a change of
   model, effort or tools, an edited history, a switch to another account, and after a daemon restart.
 - **What the API keeps:** the conversation, in memory and encrypted, for at most an hour after its last use.
-- **Turn it off:** `proxy.claude_threads: false` ([configuration](configuration.md#claude-message-threads)).
+- **If the API refuses a thread,** llmux sends the client's own request before the client sees anything.
+- **Who gets it:** Claude subscription logins on Anthropic's own API. API keys and another `upstream` only with
+  `proxy.claude_threads: "all"`; `"off"` turns it off ([configuration](configuration.md#claude-message-threads)). Codex,
+  Grok, Gemini and OpenRouter requests are not affected.
+- **Is it working?** `llmux status --json` has `claude_threads`: turns that went out as new messages only (`continued`) and
+  whole (`sent_whole`), how often the API refused (`refused`), and the bytes the client sent and llmux passed on, since the
+  daemon started. Conversations under 32 KB and side questions are not counted.
 
-The raw viewer shows both: the client's request, and as the upstream request what llmux sent. Only Claude subscriptions and
-API keys on `/v1/messages` use threads; Codex, Grok, Gemini and OpenRouter requests do not.
+The raw viewer shows both: the client's request, and as the upstream request what llmux sent.
 
 ### Running Codex through llmux
 

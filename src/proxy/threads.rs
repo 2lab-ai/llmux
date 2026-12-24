@@ -1,4 +1,4 @@
-//! Send only the new messages of a Claude conversation.
+//! Plan only the new messages of a Claude conversation.
 //!
 //! Claude Code sends the whole conversation on every turn. The Messages API
 //! can keep it instead ([message threads], beta): a request creates a thread,
@@ -23,6 +23,7 @@
 //! [message threads]: https://platform.claude.com/docs/en/build-with-claude/message-threads
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,7 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 
+use crate::config::{AccountCredential, ClaudeThreads, DEFAULT_UPSTREAM};
 use crate::proxy::sse::EventBuffer;
 use crate::scheduler::AccountId;
 
@@ -42,9 +44,12 @@ const MIN_BODY_BYTES: usize = 32 * 1024;
 /// The API keeps a thread for five minutes after its last answer. Measured on
 /// 2026-12-24: after 4 minutes it goes on, after 6 it is gone, with a 5-minute
 /// and a 1-hour prompt cache alike. Asking later would only cost a round trip.
-const MAX_AGE: Duration = Duration::from_secs(5 * 60 + 30);
+const MAX_AGE: Duration = Duration::from_secs(5 * 60);
 /// Conversations remembered at once. An entry is about 200 bytes.
 const MAX_ENTRIES: usize = 4096;
+/// Keep at least this much of a streamed answer to read it back, whatever the
+/// raw log keeps.
+pub const ANSWER_BYTES: usize = 8 * 1024 * 1024;
 /// Failed continues in a row after which a conversation is sent without a
 /// thread: the API may be unable to store it ("a very large one, for example").
 const MAX_STRIKES: u8 = 2;
@@ -68,6 +73,11 @@ struct Entry {
 #[derive(Default)]
 pub struct Threads {
     entries: Mutex<HashMap<Hash, Entry>>,
+    continued: AtomicU64,
+    whole: AtomicU64,
+    refused: AtomicU64,
+    client_bytes: AtomicU64,
+    sent_bytes: AtomicU64,
 }
 
 /// One request, read once: which conversation it carries on and which one it
@@ -84,13 +94,29 @@ pub struct Turn {
 
 /// How a turn goes out.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Send {
+pub enum Plan {
     /// Only the new messages, after this answer.
     Continue { after: String, strikes: u8 },
     /// The whole conversation, kept by the API for the next turn.
     Create { strikes: u8 },
     /// The whole conversation, as the client sent it.
     Whole,
+}
+
+/// Whether requests on this account may use a thread.
+///
+/// By default only on Anthropic's own API: another server at `upstream` may
+/// ignore the `thread` field, and then the model would answer a continued turn
+/// without the conversation, and nobody would see an error.
+pub fn wanted(setting: ClaudeThreads, credential: &AccountCredential, upstream: &str) -> bool {
+    match setting {
+        ClaudeThreads::Subscriptions => {
+            upstream.trim_end_matches('/') == DEFAULT_UPSTREAM
+                && matches!(credential, AccountCredential::Oauth { .. })
+        }
+        ClaudeThreads::All => true,
+        ClaudeThreads::Off => false,
+    }
 }
 
 /// Request kinds ([`crate::proxy::classify`]) that ask something on the side.
@@ -158,11 +184,11 @@ impl Turn {
 
     /// The body to send in place of `whole`, the body this turn was read from.
     /// `None` when `whole` itself goes out.
-    pub fn body(&self, send: &Send, whole: &Bytes) -> Option<Bytes> {
+    pub fn body(&self, send: &Plan, whole: &Bytes) -> Option<Bytes> {
         match send {
-            Send::Whole => None,
-            Send::Create { .. } => with_field(whole, br#""thread":{"type":"create"},"#),
-            Send::Continue { after, .. } => {
+            Plan::Whole => None,
+            Plan::Create { .. } => with_field(whole, br#""thread":{"type":"create"},"#),
+            Plan::Continue { after, .. } => {
                 let messages = self.body["messages"].as_array()?;
                 let mut new = messages[self.new_from..].to_vec();
                 if !new.iter().any(|m| breakpoint(m).is_some()) {
@@ -209,42 +235,58 @@ impl Turn {
 }
 
 impl Threads {
-    /// Decide how `turn` goes out on `account`. A thread that will be continued
-    /// is taken out, because an answer can be continued only once; hand it back
-    /// with [`Self::put_back`] when the request never reached the model.
-    pub fn plan(&self, turn: &Turn, account: &AccountId, now: Instant) -> Send {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let known = turn.before.and_then(|key| entries.remove(&key));
-        match known {
-            Some(entry)
-                if entry.account == *account
-                    && now.saturating_duration_since(entry.at) < MAX_AGE =>
-            {
-                match entry.message_id {
-                    Some(after) => Send::Continue {
-                        after,
-                        strikes: entry.strikes,
-                    },
-                    None => Send::Whole,
-                }
-            }
-            _ => Send::Create { strikes: 0 },
-        }
+    /// An answered request: what the client sent and what went upstream.
+    pub fn count_answered(&self, plan: &Plan, client_bytes: usize, sent_bytes: usize) {
+        let kind = match plan {
+            Plan::Continue { .. } => &self.continued,
+            Plan::Create { .. } | Plan::Whole => &self.whole,
+        };
+        kind.fetch_add(1, Ordering::Relaxed);
+        self.client_bytes
+            .fetch_add(client_bytes as u64, Ordering::Relaxed);
+        self.sent_bytes
+            .fetch_add(sent_bytes as u64, Ordering::Relaxed);
     }
 
-    /// The request of a [`Send::Continue`] was refused before the model ran
-    /// (a rate limit, an overload): the thread is unchanged.
-    pub fn put_back(&self, turn: &Turn, account: &AccountId, send: &Send, now: Instant) {
-        if let (Some(key), Send::Continue { after, strikes }) = (turn.before, send) {
-            self.insert(
-                key,
-                Entry {
-                    account: account.clone(),
-                    message_id: Some(after.clone()),
-                    strikes: *strikes,
-                    at: now,
-                },
-            );
+    /// The API refused a request llmux had changed.
+    pub fn count_refused(&self) {
+        self.refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The counters since the daemon started, for `/llmux/status`. Without them
+    /// a client that changes how it repeats an answer would quietly end every
+    /// thread.
+    pub fn counts(&self) -> Value {
+        let read = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        json!({
+            "continued": read(&self.continued),
+            "sent_whole": read(&self.whole),
+            "refused": read(&self.refused),
+            "client_bytes": read(&self.client_bytes),
+            "sent_bytes": read(&self.sent_bytes),
+        })
+    }
+
+    /// Decide how `turn` goes out on `account`. A thread that will be continued
+    /// is taken out, because an answer can be continued only once: when this
+    /// attempt fails, the next one goes out whole.
+    pub fn plan(&self, turn: &Turn, account: &AccountId, now: Instant) -> Plan {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let usable = |entry: &Entry| {
+            entry.account == *account && now.saturating_duration_since(entry.at) < MAX_AGE
+        };
+        let known = turn
+            .before
+            .filter(|key| entries.get(key).is_some_and(usable))
+            .and_then(|key| entries.remove(&key));
+        match known {
+            Some(Entry {
+                message_id: Some(after),
+                strikes,
+                ..
+            }) => Plan::Continue { after, strikes },
+            Some(_) => Plan::Whole,
+            None => Plan::Create { strikes: 0 },
         }
     }
 
@@ -254,14 +296,14 @@ impl Threads {
         &self,
         turn: &Turn,
         account: &AccountId,
-        send: &Send,
+        send: &Plan,
         answer: Answer,
         now: Instant,
     ) {
         let (threaded, strikes) = match send {
-            Send::Whole => (false, 0),
-            Send::Create { strikes } => (true, *strikes),
-            Send::Continue { .. } => (true, 0),
+            Plan::Whole => (false, 0),
+            Plan::Create { strikes } => (true, *strikes),
+            Plan::Continue { .. } => (true, 0),
         };
         self.insert(
             turn.after(&answer.content),
@@ -290,45 +332,59 @@ impl Threads {
     }
 }
 
-/// How to send a turn again after the API refused its thread, or `None` when
-/// the refusal is about something else and belongs to the client. These errors
-/// come before the model runs, so nothing was used or stored.
-pub fn after_refusal(sent: &Send, status: StatusCode, body: &[u8]) -> Option<Send> {
-    if *sent == Send::Whole || !matches!(status.as_u16(), 400 | 404) {
-        return None;
-    }
-    let error = serde_json::from_slice::<Value>(body).ok()?;
-    let error = error.get("error")?;
-    let code = error.pointer("/details/error_code").and_then(Value::as_str);
-    let about_threads = code.is_some_and(|c| c.starts_with("thread_"))
-        || error["message"]
-            .as_str()
-            .is_some_and(|m| m.starts_with("thread"));
-    if !about_threads {
+/// How to send a turn again after a 400 or 404, or `None` when the client's own
+/// request got it, or for any other status. These errors come before the model
+/// runs, so nothing was used or stored.
+///
+/// A thread that is gone starts over. Any other refusal may be about what llmux
+/// changed, so the client's own request goes out before the client sees an
+/// error: a request that works without llmux must work through it.
+pub fn after_refusal(sent: &Plan, status: StatusCode, body: &[u8]) -> Option<Plan> {
+    if !matches!(status.as_u16(), 400 | 404) {
         return None;
     }
     let strikes = match sent {
-        Send::Continue { strikes, .. } => strikes + 1,
-        _ => return Some(Send::Whole),
+        Plan::Whole => return None,
+        Plan::Create { .. } => return Some(Plan::Whole),
+        Plan::Continue { strikes, .. } => strikes + 1,
     };
-    Some(
-        if code == Some("thread_unsupported_request") || strikes >= MAX_STRIKES {
-            Send::Whole
-        } else {
-            Send::Create { strikes }
-        },
-    )
+    let body = serde_json::from_slice::<Value>(body).unwrap_or_default();
+    let starts_over = matches!(
+        body.pointer("/error/details/error_code")
+            .and_then(Value::as_str),
+        Some(
+            "thread_not_found"
+                | "thread_fingerprint_mismatch"
+                | "thread_already_continued"
+                | "thread_continue_in_flight"
+        )
+    );
+    Some(if starts_over && strikes < MAX_STRIKES {
+        Plan::Create { strikes }
+    } else {
+        Plan::Whole
+    })
 }
 
 /// Add the beta value every request of a thread must carry.
 pub fn add_beta(headers: &mut HeaderMap) {
-    let value = match headers.get(BETA_HEADER).and_then(|v| v.to_str().ok()) {
-        Some(list) if !list.trim().is_empty() => format!("{list},{BETA}"),
-        _ => BETA.to_string(),
-    };
-    if let Ok(value) = HeaderValue::from_str(&value) {
+    let mut values = betas(headers);
+    values.push(BETA);
+    if let Ok(value) = HeaderValue::from_str(&values.join(",")) {
         headers.insert(BETA_HEADER, value);
     }
+}
+
+/// The beta values of a request. A client may spread them over several lines.
+fn betas(headers: &HeaderMap) -> Vec<&str> {
+    headers
+        .get_all(BETA_HEADER)
+        .iter()
+        .filter_map(|line| line.to_str().ok())
+        .flat_map(|line| line.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect()
 }
 
 /// A finished answer that a next turn can go on from.
@@ -421,8 +477,10 @@ fn apply_delta(block: &mut Value, input: &mut String, delta: &Value) -> Option<(
         _ => return None,
     };
     let add = delta[field].as_str()?;
-    let text = format!("{}{add}", block[field].as_str().unwrap_or_default());
-    block[field] = Value::String(text);
+    match &mut block[field] {
+        Value::String(text) => text.push_str(add),
+        missing => *missing = Value::String(add.to_string()),
+    }
     Some(())
 }
 
@@ -482,14 +540,7 @@ fn fixed_fields(
     tenant: Option<&str>,
 ) {
     hash_str(hash, tenant.unwrap_or_default());
-    let mut betas: Vec<&str> = headers
-        .get_all(BETA_HEADER)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .collect();
+    let mut betas = betas(headers);
     betas.sort_unstable();
     betas.dedup();
     hash_str(hash, &betas.join(","));

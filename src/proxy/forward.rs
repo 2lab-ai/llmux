@@ -2822,7 +2822,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         } else {
             match build_upstream_request(state, ctx, &credential).await {
                 Ok(mut req) => {
-                    threaded = Threaded::plan(state, ctx, &account, &mut req);
+                    threaded = Threaded::new(state, ctx, &account, &credential, &mut req);
                     (req, state.provider.endpoint().to_string())
                 }
                 Err(err) => {
@@ -4386,21 +4386,27 @@ async fn send_upstream(
 struct Threaded {
     known: Arc<threads::Threads>,
     turn: threads::Turn,
-    send: threads::Send,
+    plan: threads::Plan,
     /// The request as it would go out without a thread.
     whole: ProviderRequest,
 }
 
 impl Threaded {
     /// Put `req` on a thread when it can go on one. `None` leaves it as it is.
-    fn plan(
+    fn new(
         state: &AppState,
         ctx: &ForwardContext,
         account: &AccountId,
+        credential: &AccountCredential,
         req: &mut ProviderRequest,
     ) -> Option<Self> {
         let path = ctx.path_query.split('?').next();
-        if !state.config.proxy.claude_threads || path != Some("/v1/messages") {
+        let wanted = threads::wanted(
+            state.config.proxy.claude_threads,
+            credential,
+            state.provider.endpoint(),
+        );
+        if !wanted || path != Some("/v1/messages") {
             return None;
         }
         let turn = threads::Turn::read(
@@ -4410,29 +4416,30 @@ impl Threaded {
             ctx.tenant.as_deref(),
         )?;
         let known = Arc::clone(&state.threads);
-        let send = known.plan(&turn, account, std::time::Instant::now());
+        let plan = known.plan(&turn, account, std::time::Instant::now());
         let planned = Self {
             known,
             turn,
-            send,
+            plan,
             whole: req.clone(),
         };
         *req = planned.request();
         Some(planned)
     }
 
-    /// The request for the current [`Self::send`].
+    /// The request for the current [`Self::plan`].
     fn request(&self) -> ProviderRequest {
         let mut req = self.whole.clone();
-        if let Some(body) = self.turn.body(&self.send, &self.whole.body) {
+        if let Some(body) = self.turn.body(&self.plan, &self.whole.body) {
             req.body = body;
             threads::add_beta(&mut req.headers);
         }
         req
     }
 
-    /// Send, and send again as a whole conversation when the API refuses the
-    /// thread. The refusal comes before the model runs, so all it costs is a
+    /// Send, and send again when the API refuses the thread, at the latest with
+    /// the client's own request ([`threads::after_refusal`]): three requests at
+    /// most. The refusal comes before the model runs, so all it costs is a
     /// round trip. Returns the answer and the request that got it.
     async fn send(
         &mut self,
@@ -4446,29 +4453,29 @@ impl Threaded {
             let response = send_upstream(state, endpoint, &req).await?;
             let status = response.status();
             if status.is_success() {
+                self.known
+                    .count_answered(&self.plan, self.whole.body.len(), req.body.len());
                 // The answer can stream for minutes; the conversation is not
                 // needed for that.
                 self.turn.release();
                 self.whole.body = Bytes::new();
                 return Ok((response, req));
             }
-            let now = std::time::Instant::now();
             if !matches!(status.as_u16(), 400 | 404) {
-                self.known.put_back(&self.turn, account, &self.send, now);
                 return Ok((response, req));
             }
             let headers = response.headers().clone();
             let body = response.bytes().await?;
-            let Some(next) = threads::after_refusal(&self.send, status, &body) else {
-                self.known.put_back(&self.turn, account, &self.send, now);
+            let Some(next) = threads::after_refusal(&self.plan, status, &body) else {
                 return Ok((rebuilt_response(status, headers, body), req));
             };
             ctx.log(format!(
                 "=== THREAD REFUSED {status} ===\n{}",
                 condense_error_body(&body)
             ));
-            tracing::debug!(%account, sent = ?self.send, ?next, "message thread refused");
-            self.send = next;
+            self.known.count_refused();
+            tracing::debug!(%account, sent = ?self.plan, ?next, "message thread refused");
+            self.plan = next;
             req = self.request();
         }
     }
@@ -4478,7 +4485,7 @@ impl Threaded {
         if let Some(answer) = threads::Answer::read(body, streamed) {
             let now = std::time::Instant::now();
             self.known
-                .record(&self.turn, account, &self.send, answer, now);
+                .record(&self.turn, account, &self.plan, answer, now);
         }
     }
 }
@@ -4603,6 +4610,11 @@ async fn relay(
         let raw_io_group = group.clone();
         let raw_io_model = model.clone();
         let raw_io_max_body = state.config.raw_io.max_body_bytes;
+        // A thread goes on only from an answer that was read to its end.
+        let tee_limit = match &threaded {
+            Some(_) => raw_io_max_body.max(threads::ANSWER_BYTES),
+            None => raw_io_max_body,
+        };
         // The upstream RESPONSE half is byte-identical to the client's here (no
         // transform), so it is filled from the same tee; only the REQUEST half
         // differs, and that is the half worth keeping.
@@ -4614,7 +4626,7 @@ async fn relay(
         sse::passthrough_body(
             response,
             BODY_LOG_LIMIT,
-            raw_io_max_body,
+            tee_limit,
             std::time::Duration::from_secs(state.config.proxy.forward_idle_timeout_secs),
             move |mut usage, captured, raw_captured, error, timing: sse::StreamTiming| {
                 // First: the client may already be sending its next turn.
@@ -4624,6 +4636,8 @@ async fn relay(
                         threaded.record(&account, raw_captured.bytes(), true);
                     }
                 }
+                let raw_kept = raw_captured.bytes();
+                let raw_kept = &raw_kept[..raw_kept.len().min(raw_io_max_body)];
                 usage.mark_sub_speeds(&requested_speed);
                 // Provider failure = transport break OR a protocol-level SSE
                 // `error` event (arrives under a clean HTTP 200).
@@ -4648,7 +4662,7 @@ async fn relay(
                     Some(status.as_u16()),
                     Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
                     &raw_io_request,
-                    raw_captured.bytes(),
+                    raw_kept,
                     raw_captured.total(),
                     raw_io_max_body,
                     raw_io_req_headers,
@@ -4657,7 +4671,7 @@ async fn relay(
                         m.into_raw(
                             raw_io_max_body,
                             Some(crate::proxy::raw_io::bounded_body_streamed(
-                                raw_captured.bytes(),
+                                raw_kept,
                                 raw_captured.total(),
                             )),
                             raw_io_upstream_res_headers,
