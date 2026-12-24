@@ -6896,7 +6896,10 @@ async fn fetch_doc(
     let packed = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
-        .is_some_and(|v| v == dashboard_wire::CONTENT_TYPE);
+        .is_some_and(|v| {
+            v.as_bytes()
+                .starts_with(dashboard_wire::CONTENT_TYPE.as_bytes())
+        });
     if !packed {
         held.clear();
         return response.json().await.ok();

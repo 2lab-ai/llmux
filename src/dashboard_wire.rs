@@ -35,9 +35,8 @@ pub const CONTENT_TYPE: &str = "application/vnd.llmux.dashboard+zstd";
 pub const NO_BASE: &str = "none";
 
 const LEVEL: i32 = 3;
-/// Documents kept for clients to build on: one per attached client and poll,
-/// so this is also how many clients can poll side by side and still get a
-/// small answer. A client whose document is gone gets a whole one.
+/// Documents kept for clients to build on, one per attached client. A client
+/// whose document is gone gets a whole one.
 const KEPT: usize = 8;
 /// A client polls every second; one that has been silent this long starts over.
 const KEPT_FOR: Duration = Duration::from_secs(30);
@@ -114,11 +113,14 @@ impl Sent {
             state
                 .docs
                 .retain(|(_, at, _)| now.saturating_duration_since(*at) < KEPT_FOR);
+            // Taken out: the client moves on to the new document, so each client
+            // holds one place, in whatever order they poll.
             let base = asked
                 .parse::<u64>()
                 .ok()
-                .and_then(|id| state.docs.iter().find(|(kept, ..)| *kept == id))
-                .map(|(id, _, doc)| (*id, Arc::clone(doc)));
+                .and_then(|id| state.docs.iter().position(|(kept, ..)| *kept == id))
+                .and_then(|at| state.docs.remove(at))
+                .map(|(id, _, doc)| (id, doc));
             if state.next_id == 0 {
                 // A restarted daemon must not reuse the ids of the last one: a
                 // client still attached would build on the wrong document.
@@ -249,29 +251,41 @@ mod tests {
         }
     }
 
+    /// Text that does not compress by itself, so only the base can make the
+    /// answer small, and larger than the smallest window.
     #[test]
-    fn a_document_larger_than_the_smallest_window_still_builds_on_its_base() {
-        let big = document(0, 1).repeat(12);
-        assert!(big.len() > 3 << 20, "{}", big.len());
-        let mut next = big.clone();
+    fn a_large_document_builds_on_its_base() {
+        let mut state = 1u64;
+        let base: Vec<u8> = (0..3 << 20)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                (state >> 56) as u8
+            })
+            .collect();
+        let mut next = base.clone();
         next.extend_from_slice(b"tail");
-        let body = encode(&next, Some(&big)).expect("encode");
-        assert!(body.len() * 100 < next.len(), "{}", body.len());
-        assert!(decode(&body, Some(&big)).expect("decode") == next);
+        let alone = encode(&next, None).expect("encode");
+        assert!(alone.len() > base.len() / 2, "{}", alone.len());
+        let built = encode(&next, Some(&base)).expect("encode");
+        assert!(built.len() * 100 < next.len(), "{}", built.len());
+        assert!(decode(&built, Some(&base)).expect("decode") == next);
     }
 
     #[test]
-    fn clients_polling_side_by_side_each_get_their_own_document() {
+    fn eight_clients_each_get_their_own_document_in_any_order() {
         let sent = Sent::default();
-        let mut clients: Vec<Held> = (0..KEPT).map(|_| Held::default()).collect();
+        let mut clients: Vec<(usize, Held)> = (0..8).map(|i| (i, Held::default())).collect();
         let now = Instant::now();
-        for tick in 0..3 {
-            for (client, held) in clients.iter_mut().enumerate() {
-                let doc = document(client, tick);
+        for tick in 0..4 {
+            for (client, held) in &mut clients {
+                let doc = document(*client, tick);
                 let body = sent.pack(doc.clone(), &held.ask(), now).expect("pack");
                 assert_eq!(base_of(&body) != 0, tick > 0);
                 assert!(held.unpack(&body).expect("unpack") == doc.as_slice());
             }
+            clients.reverse();
         }
     }
 
@@ -294,13 +308,19 @@ mod tests {
     }
 
     #[test]
-    fn two_daemon_runs_do_not_share_ids() {
+    fn a_client_goes_on_with_a_restarted_daemon() {
         let now = Instant::now();
-        let id = || {
-            let body = Sent::default().pack(document(0, 0), NO_BASE, now);
-            body.expect("pack")[..8].to_vec()
-        };
-        assert_ne!(id(), id());
+        let mut held = Held::default();
+        let before = Sent::default().pack(document(0, 0), &held.ask(), now);
+        held.unpack(&before.expect("pack")).expect("unpack");
+
+        let restarted = Sent::default();
+        for tick in 1..3 {
+            let doc = document(0, tick);
+            let body = restarted.pack(doc.clone(), &held.ask(), now).expect("pack");
+            assert_eq!(base_of(&body) != 0, tick > 1);
+            assert!(held.unpack(&body).expect("unpack") == doc.as_slice());
+        }
     }
 
     #[test]
