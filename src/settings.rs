@@ -942,7 +942,9 @@ impl Setting {
             Kind::Bytes { .. } => parse_bytes(typed)
                 .ok_or("must be a size, like 64 MB")?
                 .into(),
-            Kind::Number { .. } | Kind::Until => typed
+            // Offered as a list of lengths, never typed.
+            Kind::Until => return Err("is picked from a list".into()),
+            Kind::Number { .. } => typed
                 .parse::<u64>()
                 .map_err(|_| "must be a whole number".to_string())?
                 .into(),

@@ -2822,6 +2822,16 @@ pub(crate) fn build_doc(state: &AppState, now: SystemTime) -> DashboardDoc {
 
 #[cfg(test)]
 mod tests {
+    /// A daemon from before the parts were sent has a level and one text.
+    #[test]
+    fn a_log_line_of_an_older_daemon_keeps_its_text() {
+        let old = r#"{"level":"WARN","text":"llmux::auth: refresh failed\u001b[2J n=3"}"#;
+        let doc: LogLineDoc = serde_json::from_str(old).expect("the old shape");
+        let line = LogLine::from(&doc);
+        assert_eq!(line.level, tracing::Level::WARN);
+        assert_eq!(line.text(), "llmux::auth: refresh failed [2J n=3");
+    }
+
     #[test]
     fn daily_perf_doc_wire_round_trip_preserves_every_field() {
         // Attach parity (perf telemetry v1): the perf rows an attach client

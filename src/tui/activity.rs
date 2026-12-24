@@ -2574,6 +2574,27 @@ impl ActivityLog {
 mod tests {
 
     #[test]
+    fn a_conversation_is_called_by_its_own_words() {
+        for (text, title) in [
+            ("  Fix the login page", "Fix the login page"),
+            (
+                "A session-scoped Stop hook is now active with condition: \"ship it\"",
+                "ship it\"",
+            ),
+            (
+                "Base directory for this skill: /home/u/.claude/skills/link\n# Link",
+                "Skill link",
+            ),
+            ("<task> Build the parser", "Build the parser"),
+            ("<a b> stays", "<a b> stays"),
+            ("<task>", "<task>"),
+        ] {
+            assert_eq!(session_title(text), title, "{text}");
+        }
+        assert_eq!(session_title(&"가".repeat(100)).chars().count(), 80);
+    }
+
+    #[test]
     fn hydration_merges_daily_buckets_and_session_labels_behind_live() {
         use std::time::{Duration, UNIX_EPOCH};
         let day = |d: u64| UNIX_EPOCH + Duration::from_secs(d * 86_400 + 3600);
