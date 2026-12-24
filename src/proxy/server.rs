@@ -4684,6 +4684,8 @@ async fn settings_endpoint(
 
 /// Every setting's stored, default and running value ([`crate::settings`]).
 pub fn settings_page(state: &AppState) -> Result<crate::settings::SettingsPage, String> {
+    // Not between the write of a change and its use.
+    let _config_write = crate::config::write_lock();
     let stored = match &state.config_path {
         Some(path) => crate::config::load_path(path).map_err(|e| e.to_string())?,
         // Nothing is stored: what runs is all there is, and a change is

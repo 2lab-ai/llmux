@@ -824,10 +824,19 @@ fn check(setting: &Setting, value: &Value) -> Result<(), String> {
             }
             Ok(())
         }
-        Kind::Pairs => match value.as_object() {
-            Some(pairs) if pairs.values().all(Value::is_string) => Ok(()),
-            _ => Err("must be pairs like example.com=ex".into()),
-        },
+        Kind::Pairs => {
+            let word = |s: &str| !s.trim().is_empty() && !s.chars().any(char::is_control);
+            match value.as_object() {
+                Some(map)
+                    if map
+                        .iter()
+                        .all(|(k, v)| word(k) && v.as_str().is_some_and(word)) =>
+                {
+                    Ok(())
+                }
+                _ => Err("must be pairs like example.com=ex".into()),
+            }
+        }
     }
 }
 
@@ -1334,6 +1343,22 @@ pub(crate) mod tests {
                 1,
                 "{field}: a setting, a table or left out with a reason"
             );
+        }
+    }
+
+    #[test]
+    fn a_pair_needs_two_printable_words() {
+        let config = Config::default();
+        let set = |value| checked(&config, "domain_abbrev", &value);
+        assert!(set(json!({"example.com": "ex"})).is_ok());
+        assert!(set(json!({})).is_ok(), "none at all");
+        for bad in [
+            json!({"": "x"}),
+            json!({"example.com": ""}),
+            json!({"example.com": "e\u{1b}[2J"}),
+            json!({"example.com": 1}),
+        ] {
+            assert!(set(bad.clone()).is_err(), "{bad}");
         }
     }
 
