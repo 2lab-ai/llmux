@@ -69,7 +69,7 @@ impl LogConsole {
     }
 
     /// The newest `n` lines, oldest first.
-    pub(crate) fn tail(&self, n: usize) -> impl Iterator<Item = &LogLine> {
+    pub(crate) fn tail(&self, n: usize) -> impl DoubleEndedIterator<Item = &LogLine> {
         self.lines
             .iter()
             .skip(self.lines.len().saturating_sub(n))

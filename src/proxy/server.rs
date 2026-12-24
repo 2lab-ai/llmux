@@ -4133,6 +4133,9 @@ async fn codex_config_endpoint(
     State(state): State<AppState>,
     body: axum::extract::Json<CodexConfigRequest>,
 ) -> Response {
+    // From the read of the shape to the live change: another writer in
+    // between would be undone.
+    let _config_write = crate::config::write_lock();
     let mut shape = state.codex.shape();
     if let Some(fast) = body.fast {
         shape.fast = fast;
@@ -4160,7 +4163,6 @@ async fn codex_config_endpoint(
             "config write failed: no config path — persistence unavailable",
         );
     };
-    let _config_write = crate::config::write_lock();
     if let Err(err) = crate::config::update_path(path, |c| {
         c.codex.default_model = shape.model.clone();
         c.codex.fast = shape.fast;
@@ -4203,6 +4205,9 @@ async fn grok_config_endpoint(
     State(state): State<AppState>,
     body: axum::extract::Json<GrokConfigRequest>,
 ) -> Response {
+    // From the read of the shape to the live change: another writer in
+    // between would be undone.
+    let _config_write = crate::config::write_lock();
     let mut shape = state.grok.shape();
     if let Some(model) = body.default_model.as_deref() {
         if !model.trim().is_empty() {
@@ -4230,7 +4235,6 @@ async fn grok_config_endpoint(
             "config write failed: no config path — persistence unavailable",
         );
     };
-    let _config_write = crate::config::write_lock();
     if let Err(err) = crate::config::update_path(path, |c| {
         c.grok.default_model = shape.model.clone();
         c.grok.reasoning_effort = shape.effort.clone();
@@ -4686,9 +4690,55 @@ pub fn settings_page(state: &AppState) -> Result<crate::settings::SettingsPage, 
     let stored = crate::config::load_path(path).map_err(|e| e.to_string())?;
     Ok(crate::settings::page(
         &stored,
-        &state.config,
+        &running_config(state, &stored),
         Some(path.display().to_string()),
     ))
+}
+
+/// The config the daemon runs on: what it started with, and over that every
+/// setting that has been changed since ([`apply_setting`]).
+fn running_config(state: &AppState, stored: &Config) -> Config {
+    let mut config = state.config.clone();
+    let live = &state.settings_live;
+    let on = |held: &AtomicBool| held.load(Ordering::Relaxed);
+    let params = state.select_params();
+    config.scheduler.mode = params.mode;
+    config.scheduler.seven_day_max = params.seven_day_max;
+    config.scheduler.fable_weekly_max = params.fable_weekly_max;
+    config.scheduler.usage_max_age_secs = params.usage_max_age.as_secs();
+    config.scheduler.save_until =
+        Some(live.save_until.load(Ordering::Relaxed)).filter(|until| *until > 0);
+    let codex = state.codex.shape();
+    config.codex.default_model = codex.model;
+    config.codex.client_model = codex.client_model;
+    config.codex.fast = codex.fast;
+    config.codex.reasoning_effort = codex.effort;
+    let grok = state.grok.shape();
+    config.grok.default_model = grok.model;
+    config.grok.client_model = grok.client_model;
+    config.grok.reasoning_effort = grok.effort;
+    config.routing.enabled = on(&live.routing_enabled);
+    config.raw_io.enabled = on(&live.raw_io_enabled);
+    let theme = if on(&live.tui_theme_new) {
+        crate::config::TuiTheme::New
+    } else {
+        crate::config::TuiTheme::Classic
+    };
+    // A file that names no theme means the default one.
+    config.tui_theme = if stored.tui_theme.unwrap_or_default() == theme {
+        stored.tui_theme
+    } else {
+        Some(theme)
+    };
+    config.tui_effects = on(&live.tui_effects);
+    config.show_fable_weekly = on(&live.show_fable_weekly);
+    config.email_anonymous = on(&state.email_anonymous);
+    config.quota_display = if on(&live.quota_remaining) {
+        crate::config::QuotaDisplay::Remaining
+    } else {
+        crate::config::QuotaDisplay::Used
+    };
+    config
 }
 
 /// Why a setting was not changed.
@@ -4758,15 +4808,26 @@ fn apply_setting(state: &AppState, key: &str, stored: &Config) {
             .store(stored.scheduler.usage_max_age_secs, Ordering::Relaxed),
         "scheduler.save_until" => state.apply_save_until(stored.scheduler.save_until),
         "codex.default_model" | "codex.reasoning_effort" | "codex.fast" | "codex.client_model" => {
-            state
-                .codex
-                .set_shape(crate::provider::codex::CodexShape::from_config(
-                    &stored.codex,
-                ))
+            let new = crate::provider::codex::CodexShape::from_config(&stored.codex);
+            let mut shape = state.codex.shape();
+            match key {
+                "codex.default_model" => shape.model = new.model,
+                "codex.reasoning_effort" => shape.effort = new.effort,
+                "codex.fast" => shape.fast = new.fast,
+                _ => shape.client_model = new.client_model,
+            }
+            state.codex.set_shape(shape);
         }
-        "grok.default_model" | "grok.reasoning_effort" | "grok.client_model" => state
-            .grok
-            .set_shape(crate::provider::grok::GrokShape::from_config(&stored.grok)),
+        "grok.default_model" | "grok.reasoning_effort" | "grok.client_model" => {
+            let new = crate::provider::grok::GrokShape::from_config(&stored.grok);
+            let mut shape = state.grok.shape();
+            match key {
+                "grok.default_model" => shape.model = new.model,
+                "grok.reasoning_effort" => shape.effort = new.effort,
+                _ => shape.client_model = new.client_model,
+            }
+            state.grok.set_shape(shape);
+        }
         "routing.enabled" => flag(&live.routing_enabled, stored.routing.enabled),
         "raw_io.enabled" => flag(&live.raw_io_enabled, stored.raw_io.enabled),
         "tui_theme" => flag(
@@ -6996,6 +7057,29 @@ mod tests {
             assert!(!held.load(Ordering::Relaxed), "{name} is live");
         }
         assert!(state.email_anonymous.load(Ordering::Relaxed));
+
+        // An edit of the file by hand waits for the restart, also when its
+        // neighbour is changed here.
+        crate::config::update_path(&path, |c| c.codex.default_model = "gpt-6-luna".into())
+            .expect("a hand edit");
+        let before = state.codex.shape().model;
+        assert_eq!(
+            set("codex.fast", json!(false)).await.status(),
+            StatusCode::OK
+        );
+        assert!(!state.codex.shape().fast);
+        assert_eq!(state.codex.shape().model, before);
+        let page = response_json(settings_page_endpoint(State(state.clone())).await).await;
+        let row = |key: &str| {
+            let all = page["settings"].as_array().expect("rows");
+            all.iter().find(|s| s["key"] == key).expect("row").clone()
+        };
+        let model = row("codex.default_model");
+        assert_eq!(model["value"], "gpt-6-luna", "what the file says");
+        assert_eq!(model["running"], before, "what the daemon uses");
+        for key in ["codex.fast", "scheduler.mode", "tui_theme", "quota_display"] {
+            assert_eq!(row(key)["value"], row(key)["running"], "{key}");
+        }
 
         // One that waits: on disk, not in the running daemon, and the page
         // says so. The account is still there after all these writes.

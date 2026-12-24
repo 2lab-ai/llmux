@@ -92,7 +92,7 @@ pub(crate) const EVERYWHERE: &[(&str, &str)] = &[
 /// Letters from Home that open a screen.
 pub(crate) const LETTERS: &[(&str, &str)] = &[
     ("a", "accounts"),
-    ("r /", "requests, filter"),
+    ("/", "requests, filter"),
     ("s", "conversations"),
     ("g U", "usage"),
     ("K", "usage by client key"),

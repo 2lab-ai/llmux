@@ -59,7 +59,7 @@ fn all(attached: bool) -> Vec<(String, &'static str, Do)> {
         ("Quit".into(), "q", Do::Quit),
     ]);
     if !attached {
-        list.push(("Read accounts from the config file".into(), "R", Do::Reload));
+        list.push(("Read accounts from the config file".into(), "", Do::Reload));
     }
     list.extend(SETTINGS.iter().map(|s| {
         (

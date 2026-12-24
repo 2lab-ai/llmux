@@ -169,7 +169,7 @@ pub(crate) fn draw(
     let ctx = FrameCtx {
         now,
         tz_offset: format::local_offset_secs(now),
-        order: view.display_order(chrome.account_sort, now),
+        order: view.display_order(chrome.account_sort, chrome.order_at),
         gates: triage::account_gates(view, now),
         frame: chrome.frame,
         mask: view.email_anonymous,
@@ -184,7 +184,15 @@ pub(crate) fn draw(
     };
     // Every surface pushes its click targets as it draws, so where two
     // overlap the one on top wins.
-    let main = hits.insert(MainChrome::default());
+    let accounts = &view.snapshot.accounts;
+    let main = hits.insert(MainChrome {
+        accounts: ctx
+            .order
+            .iter()
+            .map(|&i| accounts[i].id.0.clone())
+            .collect(),
+        ..MainChrome::default()
+    });
     let area = frame.area();
     let body = draw_top(frame, &look, main);
     match chrome.screen {
@@ -556,8 +564,8 @@ fn draw_footer(frame: &mut Frame, area: Rect, look: &Look) {
         Mode::Setting | Mode::AddKey | Mode::EditLimits { .. } => bar(FIELD),
         Mode::PoolPicker { .. } => bar(&POOL_PICKER_KEYS),
         Mode::ContextMenu { .. } => bar(&[("Enter", "do it"), ("↑↓", "move"), ("Esc", "close")]),
-        Mode::ConfirmRemove { .. } => bar(&[("1", "remove"), ("Esc", "leave it")]),
-        Mode::ConfirmReset { .. } => bar(&[("1", "use one"), ("Esc", "keep it")]),
+        Mode::ConfirmRemove { .. } => bar(&[("y", "remove"), ("Esc", "leave it")]),
+        Mode::ConfirmReset { .. } => bar(&[("y", "use one"), ("Esc", "keep it")]),
         Mode::NewLogin { .. } => bar(&[("1-5", "pick"), ("Enter", "sign in"), ("Esc", "cancel")]),
     };
     frame.render_widget(Paragraph::new(vec![status, keys]), area);
@@ -639,6 +647,9 @@ pub(crate) struct MainChrome {
     pub field_width: Option<u16>,
     /// Where the selected account's row drew: its menu opens there.
     pub account_row: Option<(u16, u16)>,
+    /// The accounts in the order they were drawn in: what an
+    /// [`ClickTarget::AccountRow`] stands for.
+    pub accounts: Vec<String>,
 }
 
 impl MainChrome {
@@ -2866,14 +2877,11 @@ pub(super) fn loading_spin(frame: usize, motion: twolab_tui::Motion) -> usize {
     }
 }
 
-/// The option an account gate (remove / reset) keeps marked: Cancel, so
-/// Enter — like every key but `1` / `y` — never deletes or spends anything.
-pub(crate) const ACCOUNT_GATE_MARK: usize = 1;
-
 /// A two-option confirm gate as the card above the footer draws it
-/// (twolab-tui `choice_form`). The question names its subject — the account,
+/// The question names its subject — the account,
 /// or the setting old → new — for as long as the gate is open, not only for
-/// the status line's five seconds; option 1 confirms, option 2 cancels.
+/// the status line's five seconds; `y` confirms, every other key
+/// leaves things as they are. No digit answers: digits open screens.
 struct GateCard {
     title: &'static str,
     question: String,
@@ -2966,23 +2974,31 @@ fn draw_gate(
     chrome: &Chrome,
     hits: &mut Hits,
 ) {
-    use twolab_tui::choice_form::{ChoiceForm, ChoiceOption, ChoiceState};
     let Some(gate) = gate_card(view, ctx, chrome) else {
         return;
     };
-    let width = card_width(frame.area());
-    let form = ChoiceForm::new(gate.question, gate.options.map(ChoiceOption::new))
-        .no_other()
-        // The footer row under the card carries the keys (fitted like every bar).
-        .hints(false)
-        .theme(THEME);
-    let mut state = ChoiceState::at(ACCOUNT_GATE_MARK);
-    // A gate taller than the room windows its options (`⋯ N more`) instead
-    // of cutting them.
-    let body = form.height(&state, width.saturating_sub(2));
-    if let Some(inner) = footer_card(frame, hits, body, gate.title, gate.color) {
-        frame.render_stateful_widget(&form, inner, &mut state);
+    let width = usize::from(card_width(frame.area()).saturating_sub(4));
+    let question: Vec<String> = gate
+        .question
+        .split('\n')
+        .flat_map(|part| kit::wrapped(part, width))
+        .collect();
+    let rows = question.len() as u16 + 3;
+    let Some(inner) = footer_card(frame, hits, rows, gate.title, gate.color) else {
+        return;
+    };
+    // On a screen too short for all of it the answers stay.
+    let answers = inner.height.saturating_sub(2);
+    for (y, text) in question.into_iter().enumerate().take(answers.into()) {
+        let line = Line::from(format!(" {text}"));
+        kit::put(frame.buffer_mut(), kit::row(inner, y as u16), line);
     }
+    let [yes, no] = gate.options;
+    for (y, key, what) in [(answers, "y", yes), (answers + 1, "n", no)] {
+        let line = Line::from(format!("  {key}  {what}"));
+        kit::put(frame.buffer_mut(), kit::row(inner, y), line);
+    }
+    kit::select(frame.buffer_mut(), kit::row(inner, answers + 1));
 }
 
 /// Width of a card standing on the footer: a card, not a sheet — on a wide
@@ -3349,6 +3365,7 @@ pub(crate) mod tests_support {
             motion: Default::default(),
             keys: Default::default(),
             account_sort: Default::default(),
+            order_at: SystemTime::now(),
             reset_held: Vec::new(),
             attach: None,
             field: Default::default(),
@@ -3865,9 +3882,8 @@ mod tests {
         assert!(cells::width(row) <= 80, "{row:?}");
     }
 
-    /// Under `NO_COLOR` the frame loop strips every colour; the gate's marked
-    /// choice must still read as marked — bold label and the `❯` — while the
-    /// other choice stays plain.
+    /// The answer that leaves things as they are is the marked one, also
+    /// when `NO_COLOR` has taken the colours: Enter does not say yes.
     #[test]
     fn gate_mark_survives_no_color() {
         let view = usage_control_view();
@@ -3875,26 +3891,17 @@ mod tests {
         chrome.mode = Mode::ConfirmRemove { idx: 0 };
         let mut buf = render_buffer(&view, &chrome, 80, 24);
         twolab_tui::theme::decolor(&mut buf);
-        let row_with = |needle: &str| {
-            (0..24u16)
+        let marked = |needle: &str| {
+            let y = (0..24u16)
                 .find(|&y| {
-                    (0..80u16)
-                        .map(|x| buf[(x, y)].symbol())
-                        .collect::<String>()
-                        .contains(needle)
+                    let row: String = (0..80u16).map(|x| buf[(x, y)].symbol()).collect();
+                    row.contains(needle)
                 })
-                .expect(needle)
+                .expect(needle);
+            buf[(4, y)].modifier.contains(Modifier::REVERSED)
         };
-        let bold_at = |y: u16, needle: &str| {
-            let line: String = (0..80u16).map(|x| buf[(x, y)].symbol()).collect();
-            let col = cells::width(&line[..line.find(needle).expect(needle)]) as u16;
-            buf[(col, y)].modifier.contains(Modifier::BOLD)
-        };
-        let marked = row_with("2) Leave it");
-        assert_eq!(marked, row_with("❯"), "the marked choice carries the mark");
-        assert!(bold_at(marked, "Leave it"), "and is bold");
-        let other = row_with("1) Remove it");
-        assert!(!bold_at(other, "Remove it"), "the other is plain");
+        assert!(marked("n  Leave it"));
+        assert!(!marked("y  Remove it"));
     }
 
     #[test]

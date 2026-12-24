@@ -109,8 +109,8 @@ pub(crate) enum Ask {
 fn kind_of(line: &LogLine) -> LogKind {
     let mut words = String::new();
     for word in line.message.split_whitespace().take(6) {
-        // `upstream 5xx; closing …`: one word names nothing yet.
-        let value = word.contains(|c: char| c.is_ascii_digit()) && words.contains(' ');
+        // `5xx` is a word: it names a class of answers.
+        let value = word.contains(|c: char| c.is_ascii_digit()) && !word.contains("xx");
         if word.contains('=') || value {
             break;
         }
@@ -301,12 +301,17 @@ impl Logs {
             return;
         }
         self.pid = Some(page.pid);
+        // The first page can repeat what the file already gave; the ones
+        // after it carry new lines only, some of them in the same
+        // millisecond as the last.
+        let read = self
+            .after
+            .is_none()
+            .then(|| self.lines.back().map(|l| l.at));
         self.after = Some(page.next);
-        // The first page can repeat what the file already gave.
-        let last = self.lines.back().map(|l| l.at);
         for doc in &page.lines {
             let line = LogLine::from(doc);
-            if doc.seq.is_none() || last.is_none_or(|l| line.at > l) {
+            if !matches!(read, Some(Some(last)) if line.at <= last) {
                 self.append(line);
             }
         }
@@ -723,9 +728,9 @@ mod tests {
         logs
     }
 
-    /// A kind is the words before the first value, at least two of them.
+    /// A kind is the words before the first value.
     #[test]
-    fn a_kind_is_named_by_more_than_one_word() {
+    fn a_kind_is_named_by_the_words_before_a_value() {
         let kind = |message| kind_of(&line(1, Level::WARN, message, None)).1;
         assert_eq!(
             kind("upstream 5xx; closing client connection"),
@@ -848,6 +853,16 @@ mod tests {
         assert_eq!(logs.request(), Some(7));
         logs.cursor.at = 2;
         assert_eq!(logs.request(), None, "another account's");
+    }
+
+    /// Lines written in one millisecond are all kept, also when a page ends
+    /// between them.
+    #[test]
+    fn a_line_of_the_same_millisecond_on_the_next_page_is_kept() {
+        let mut logs = Logs::default();
+        logs.page(page(1, 0, &[line(5, Level::WARN, "first of two", None)]));
+        logs.page(page(1, 1, &[line(5, Level::WARN, "second of two", None)]));
+        assert_eq!(shown(&logs), ["first of two", "second of two"]);
     }
 
     #[test]

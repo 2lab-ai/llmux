@@ -393,7 +393,23 @@ impl DashboardHub {
                 .iter()
                 .map(|&w| (w, state.log.windowed_rows(w, now)))
                 .collect(),
-            logs: state.console.tail(LOG_TAIL).cloned().collect(),
+            // For readers older than `/llmux/logs`: without the two lines
+            // every request writes, which would push out all others.
+            logs: {
+                let each = |l: &&crate::logging::LogLine| {
+                    !l.message.starts_with("routing:") && l.message != "request finished"
+                };
+                let mut told: Vec<_> = state
+                    .console
+                    .tail(usize::MAX)
+                    .rev()
+                    .filter(each)
+                    .take(LOG_TAIL)
+                    .cloned()
+                    .collect();
+                told.reverse();
+                told
+            },
             session_labels: state.log.session_labels(),
             daily_usage: state.log.daily_usage(),
             daily_perf: state.log.daily_perf(),

@@ -249,6 +249,11 @@ impl Settings {
         Some(Ask::Set(setting, value))
     }
 
+    /// A risky change waits for its yes.
+    pub(crate) fn asks(&self) -> bool {
+        matches!(self.edit, Some((_, Edit::Confirm { .. })))
+    }
+
     /// A key while a change is open; `typed` is the text field.
     pub(crate) fn edit_key(&mut self, code: KeyCode, typed: &str) -> Option<Ask> {
         let (setting, edit) = self.edit.clone()?;
@@ -293,8 +298,8 @@ impl Settings {
             Edit::Type { .. } => None,
             Edit::Confirm { value, yes } => {
                 let yes = match code {
-                    KeyCode::Char('y' | '1') => true,
-                    KeyCode::Char('n' | '2') => {
+                    KeyCode::Char('y') => true,
+                    KeyCode::Char('n') => {
                         self.edit = None;
                         return None;
                     }
@@ -399,7 +404,7 @@ pub(crate) fn options(setting: &Setting) -> Vec<Choice> {
 fn takes(kind: Kind) -> String {
     match kind {
         Kind::Switch => "on or off".into(),
-        Kind::Percent => "0% to 100%".into(),
+        Kind::Percent => "1% to 100%".into(),
         Kind::Seconds { min, max } => format!(
             "{} to {}, like 90s, 5m or 2h",
             settings::seconds_text(min),
@@ -780,8 +785,8 @@ pub(crate) fn draw_edit(frame: &mut Frame, look: &Look, main: &mut MainChrome) {
                 Line::from(vec![muted(format!(" {old} → ")), bold(new)]),
                 Line::from(format!(" {}", setting.risk.unwrap_or(""))),
                 Line::default(),
-                Line::from("  1  Change it"),
-                Line::from("  2  Leave it as it is"),
+                Line::from("  y  Change it"),
+                Line::from("  n  Leave it as it is"),
             ];
             for (y, line) in text.into_iter().enumerate() {
                 kit::put(frame.buffer_mut(), kit::row(inner, y as u16), line);
@@ -879,6 +884,11 @@ mod tests {
         assert_eq!(s.key(KeyCode::Char('d')), None, "a port is asked about");
         assert_eq!(
             s.edit_key(KeyCode::Char('1'), ""),
+            None,
+            "no digit says yes"
+        );
+        assert_eq!(
+            s.edit_key(KeyCode::Char('y'), ""),
             Some(Ask::Set(port, Value::Null))
         );
     }

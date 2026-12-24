@@ -709,11 +709,15 @@ fn running(look: &Look, r: &InFlight) -> Vec<Line<'static>> {
 /// Home shows. Every row leads to this screen.
 pub(crate) fn draw_latest(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainChrome) {
     let feed = &look.screens.feed;
-    // Token counts are no answers: they stay on the Requests screen.
-    let counts = |item: &Item| matches!(&item.entry.body, CompletedBody::Request { kind: Some(k), .. } if k == "count");
+    // Token counts are no answers, and what llmux noted about a failure says
+    // again what the failed row does: both stay on the Requests screen.
+    let aside = |item: &Item| match &item.entry.body {
+        CompletedBody::Request { kind, .. } => kind.as_deref() == Some("count"),
+        CompletedBody::Note { error, .. } => *error,
+    };
     let items: Vec<(i64, &Item)> = feed
         .iter()
-        .filter(|(_, item)| !counts(item))
+        .filter(|(_, item)| !aside(item))
         .take(usize::from(area.height))
         .collect();
     let runs = &look.view.in_flight;

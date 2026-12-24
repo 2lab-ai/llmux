@@ -488,6 +488,23 @@ pub(crate) fn spark(values: &[Option<f64>], max: f64, color: Color) -> Vec<Span<
         .collect()
 }
 
+/// `text` in rows of at most `width` cells, broken between words.
+pub(crate) fn wrapped(text: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    for word in text.split(' ') {
+        let row = rows.len() - 1;
+        if !rows[row].is_empty() && cells::width(&rows[row]) + 1 + cells::width(word) > width {
+            rows.push(word.to_string());
+            continue;
+        }
+        if !rows[row].is_empty() {
+            rows[row].push(' ');
+        }
+        rows[row].push_str(word);
+    }
+    rows
+}
+
 /// `label  value`, a long plain value wrapped under itself.
 pub(crate) fn fact(
     label: &str,
@@ -501,20 +518,9 @@ pub(crate) fn fact(
         head.extend(value);
         return vec![Line::from(head)];
     };
-    let mut rows = vec![String::new()];
-    for word in only.content.split(' ') {
-        let row = rows.len() - 1;
-        if !rows[row].is_empty() && cells::width(&rows[row]) + 1 + cells::width(word) > room {
-            rows.push(word.to_string());
-            continue;
-        }
-        if !rows[row].is_empty() {
-            rows[row].push(' ');
-        }
-        rows[row].push_str(word);
-    }
     let style = only.style;
-    rows.into_iter()
+    wrapped(&only.content, room)
+        .into_iter()
         .enumerate()
         .map(|(i, text)| {
             let lead = if i == 0 {

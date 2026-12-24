@@ -500,6 +500,8 @@ pub(crate) struct Chrome {
     pub motion: twolab_tui::Motion,
     pub keys: KeysPanel,
     pub account_sort: triage::AccountSort,
+    /// [`App::order_at`].
+    pub order_at: SystemTime,
     /// Redemptions whose outcome is unknown, the latest first.
     pub reset_held: Vec<PendingRedemption>,
     /// `None` when the daemon is this process.
@@ -902,12 +904,22 @@ struct App {
     table_scroll: Option<ui::TableScroll>,
     table_drag: twolab_tui::scrollbar::ScrollbarDrag,
     account_row: Option<(u16, u16)>,
+    /// The ids of the account rows on screen, by row.
+    drawn_accounts: Vec<String>,
+    /// The process and the config file of the daemon the view came from.
+    daemon: Option<(u32, Option<String>)>,
+    /// A setting picked by name: its change opens when its value is here.
+    edit_setting: Option<&'static str>,
     raw_chrome: ui::RawModalChrome,
     raw_drag: twolab_tui::scrollbar::ScrollbarDrag,
     menu_anchor: Option<(u16, u16)>,
     /// The selected account's id: rows reorder and accounts come and go, the
     /// selection stays with the account.
     picked: Option<String>,
+    /// The moment the order of the accounts was last worked out for
+    /// ([`App::refresh`]). The order by next use changes with the clock: what
+    /// a frame draws and what a key acts on is the same order.
+    order_at: SystemTime,
     account_sort: triage::AccountSort,
     field: ComposerState,
     field_width: u16,
@@ -965,10 +977,14 @@ impl App {
             table_scroll: None,
             table_drag: Default::default(),
             account_row: None,
+            drawn_accounts: Vec::new(),
+            daemon: None,
+            edit_setting: None,
             raw_chrome: ui::RawModalChrome::default(),
             raw_drag: Default::default(),
             menu_anchor: None,
             picked: None,
+            order_at: SystemTime::now(),
             account_sort: triage::AccountSort::default(),
             field: Default::default(),
             field_width: 0,
@@ -1025,7 +1041,9 @@ impl App {
         if !new.is_empty() {
             self.screens.requests.arrived(&self.screens.feed, &new);
         }
-        let order = view.display_order(self.account_sort, SystemTime::now());
+        self.daemon = Some((view.pid, view.config_path.clone()));
+        self.order_at = SystemTime::now();
+        let order = view.display_order(self.account_sort, self.order_at);
         let accounts = &view.snapshot.accounts;
         let cursor = &mut self.screens.accounts.cursor;
         let place = self
@@ -1054,10 +1072,19 @@ impl App {
         }
     }
 
+    /// A question is open whose answer changes something for good, or cuts
+    /// off traffic.
+    fn asks(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::ConfirmRemove { .. } | Mode::ConfirmReset { .. }
+        ) || self.screens.settings.asks()
+    }
+
     /// Select the account in row `at`.
     fn pick(&mut self, at: usize, view: Option<&DashboardView>) {
         let Some(view) = view else { return };
-        let order = view.display_order(self.account_sort, SystemTime::now());
+        let order = view.display_order(self.account_sort, self.order_at);
         let at = at.min(order.len().saturating_sub(1));
         self.screens.accounts.cursor.at = at;
         self.picked = order
@@ -1066,10 +1093,20 @@ impl App {
     }
 
     /// The daemon runs on this machine: its files are readable here.
+    ///
+    /// A loopback address is not enough: an `ssh -L` tunnel to another
+    /// machine has one too. The daemon's own process and its config file
+    /// have to be here as well.
     fn on_this_machine(&self) -> bool {
         match &self.backend {
             Backend::Local(_) => true,
-            Backend::Remote(remote) => base_url_is_loopback(&remote.base_url),
+            Backend::Remote(remote) => {
+                base_url_is_loopback(&remote.base_url)
+                    && self.daemon.as_ref().is_some_and(|(pid, config)| {
+                        crate::cli::daemon::pid_alive(*pid)
+                            && config.as_ref().is_some_and(|c| is_here(c))
+                    })
+            }
         }
     }
 
@@ -1083,6 +1120,7 @@ impl App {
             screen: self.screen,
             keys: self.keys.clone(),
             account_sort: self.account_sort,
+            order_at: self.order_at,
             reset_held: self.held_redemptions().cloned().collect(),
             // Only while a field is open; a masked clone hides its text the
             // same way the original does.
@@ -1430,7 +1468,7 @@ impl App {
             | KeyCode::Down
             | KeyCode::Up
             | KeyCode::PageDown
-            | KeyCode::Char('r' | 'j') => {
+            | KeyCode::Char('j') => {
                 self.screens.requests.by_session = false;
                 self.open(Screen::Requests, view);
             }
@@ -1456,7 +1494,6 @@ impl App {
             KeyCode::Char('c') => self.open(Screen::Settings, view),
             KeyCode::Char('u') => self.toggle_quota_display(view),
             KeyCode::Char('t') => self.toggle_reset_display(),
-            KeyCode::Char('R') => self.reload(),
             _ => {}
         }
     }
@@ -1532,7 +1569,7 @@ impl App {
         view: Option<&'a DashboardView>,
     ) -> Option<&'a crate::scheduler::AccountSnapshot> {
         let view = view?;
-        let order = view.display_order(self.account_sort, SystemTime::now());
+        let order = view.display_order(self.account_sort, self.order_at);
         view.snapshot.accounts.get(*order.get(idx)?)
     }
 
@@ -1584,9 +1621,6 @@ impl App {
 
     fn on_key_settings(&mut self, code: KeyCode, view: Option<&DashboardView>) {
         use screens::settings::Ask;
-        if code == KeyCode::Char('r') {
-            return self.ask_settings();
-        }
         match self.screens.settings.key(code) {
             Some(Ask::EditFilter) => self.edit_filter(),
             Some(Ask::Home) => self.open(Screen::Home, view),
@@ -1611,6 +1645,27 @@ impl App {
         } else if self.mode == Mode::Setting {
             self.mode = Mode::Normal;
             self.close_field();
+        }
+    }
+
+    /// Open the change that was picked by name, once its value is known. A
+    /// switch is only selected: opening one would flip it.
+    fn open_wanted_setting(&mut self) {
+        let Some(key) = self.edit_setting else { return };
+        let settings = &mut self.screens.settings;
+        let here = settings.selected().filter(|s| s.key == key);
+        let still = self.screen == Screen::Settings && self.mode == Mode::Normal;
+        let (true, Some(setting)) = (still, here) else {
+            self.edit_setting = None;
+            return;
+        };
+        if settings.value(key).is_none() {
+            return;
+        }
+        self.edit_setting = None;
+        if setting.kind != crate::settings::Kind::Switch {
+            let ask = settings.key(KeyCode::Enter);
+            self.setting_asked(ask);
         }
     }
 
@@ -1720,6 +1775,8 @@ impl App {
             Do::Setting(key) => {
                 self.open(Screen::Settings, view);
                 self.screens.settings.select(key);
+                self.edit_setting = Some(key);
+                self.open_wanted_setting();
             }
             Do::SignIn => self.open_new_login(),
             Do::AddKey => self.open_add_key(),
@@ -1903,7 +1960,10 @@ impl App {
             Load::LogFile(lines) => self.screens.logs.before(lines),
             Load::Logs(Ok(page)) => self.screens.logs.page(page),
             Load::Logs(Err(err)) => self.screens.logs.failed(err),
-            Load::Settings(page) => self.screens.settings.loaded(page),
+            Load::Settings(page) => {
+                self.screens.settings.loaded(page);
+                self.open_wanted_setting();
+            }
             Load::Set(result) => self.setting_done(result),
         }
     }
@@ -2046,7 +2106,17 @@ impl App {
     ) {
         use ui::ClickTarget;
         match target {
-            Some(ClickTarget::AccountRow(at)) => {
+            Some(ClickTarget::AccountRow(row)) => {
+                // The account that was drawn there: the rows may have moved
+                // since.
+                let Some(at) = self.drawn_accounts.get(row).and_then(|id| {
+                    let view = view?;
+                    let order = view.display_order(self.account_sort, self.order_at);
+                    let accounts = &view.snapshot.accounts;
+                    order.iter().position(|&i| accounts[i].id.0 == *id)
+                }) else {
+                    return;
+                };
                 let again =
                     self.screen == Screen::Accounts && self.screens.accounts.cursor.at == at;
                 self.pick(at, view);
@@ -2994,7 +3064,7 @@ impl App {
             self.mode = Mode::Normal;
             return;
         };
-        if gate_answer(code, ui::ACCOUNT_GATE_MARK) == GateAnswer::Confirm {
+        if says_yes(code) {
             self.mode = Mode::Normal;
             return self.submit_reset(idx, view);
         }
@@ -3022,9 +3092,7 @@ impl App {
     /// a codex account; the idempotency key is minted HERE, once, and a held
     /// (unresolved) key for this account is REUSED rather than replaced.
     fn submit_reset(&mut self, idx: usize, view: &DashboardView) {
-        let now = SystemTime::now();
-        let order = view.display_order(self.account_sort, now);
-        let Some(target) = order.get(idx).and_then(|&i| view.snapshot.accounts.get(i)) else {
+        let Some(target) = self.account_at(idx, Some(view)) else {
             return;
         };
         if !view::has_usage_controls(target.credential_kind) {
@@ -3196,9 +3264,7 @@ impl App {
         limits: crate::config::AccountLimits,
     ) {
         let Some(view) = view else { return };
-        let now = SystemTime::now();
-        let order = view.display_order(self.account_sort, now);
-        let Some(target) = order.get(idx).and_then(|&i| view.snapshot.accounts.get(i)) else {
+        let Some(target) = self.account_at(idx, Some(view)) else {
             return;
         };
         let name = target.id.0.clone();
@@ -3222,10 +3288,7 @@ impl App {
     /// queues the POST for the event loop.
     fn toggle_pause_selected(&mut self, idx: usize, view: Option<&DashboardView>) {
         let Some(view) = view else { return };
-        let now = SystemTime::now();
-        // The cursor indexes DISPLAY rows (selection order), not config order.
-        let order = view.display_order(self.account_sort, now);
-        let Some(target) = order.get(idx).and_then(|&i| view.snapshot.accounts.get(i)) else {
+        let Some(target) = self.account_at(idx, Some(view)) else {
             return;
         };
         let name = target.id.0.clone();
@@ -3406,9 +3469,7 @@ impl App {
     /// Queue an explicit usage refresh for the switcher's highlighted row.
     fn refresh_selected(&mut self, idx: usize, view: Option<&DashboardView>) {
         let Some(view) = view else { return };
-        let now = SystemTime::now();
-        let order = view.display_order(self.account_sort, now);
-        let Some(target) = order.get(idx).and_then(|&i| view.snapshot.accounts.get(i)) else {
+        let Some(target) = self.account_at(idx, Some(view)) else {
             return;
         };
         let account = target.id.0.clone();
@@ -3639,7 +3700,7 @@ impl App {
     /// The delete's question: `1` / `y` removes, everything else leaves it.
     fn on_key_confirm_remove(&mut self, code: KeyCode, idx: usize, view: Option<&DashboardView>) {
         self.mode = Mode::Normal;
-        if gate_answer(code, ui::ACCOUNT_GATE_MARK) == GateAnswer::Confirm {
+        if says_yes(code) {
             self.submit_remove(idx, view);
         } else {
             self.set_status(StatusMsg::warn("Nothing was removed"));
@@ -3650,10 +3711,7 @@ impl App {
     /// (local) or queue a `POST /llmux/remove-account` (remote).
     fn submit_remove(&mut self, idx: usize, view: Option<&DashboardView>) {
         let Some(view) = view else { return };
-        let now = SystemTime::now();
-        // The cursor indexes DISPLAY rows (selection order), not config order.
-        let order = view.display_order(self.account_sort, now);
-        let Some(target) = order.get(idx).and_then(|&i| view.snapshot.accounts.get(i)) else {
+        let Some(target) = self.account_at(idx, Some(view)) else {
             return;
         };
         let name = target.id.0.clone();
@@ -4019,10 +4077,7 @@ impl App {
     /// and refuses with its own reason.
     fn try_manual_switch(&mut self, idx: usize, view: Option<&DashboardView>) {
         let Some(view) = view else { return };
-        let now = SystemTime::now();
-        // The cursor indexes DISPLAY rows (selection order), not config order.
-        let order = view.display_order(self.account_sort, now);
-        let Some(target) = order.get(idx).and_then(|&i| view.snapshot.accounts.get(i)) else {
+        let Some(target) = self.account_at(idx, Some(view)) else {
             return;
         };
         let account = target.id.0.clone();
@@ -4292,39 +4347,19 @@ fn limits_char(c: char) -> bool {
     c.is_ascii_digit() || c == ',' || c == '.' || c == ' '
 }
 
-/// What a key does on a two-option confirm gate (option 1 confirms, option 2
-/// cancels — the card drawn by `ui::draw_gate`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GateAnswer {
-    Confirm,
-    Cancel,
-    /// ↑↓ / Tab moved the mark to this option.
-    Moved(usize),
-    Ignored,
+/// The file is on this machine; `~/` is this user's home.
+fn is_here(path: &str) -> bool {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => std::path::Path::new(&home).join(rest).exists(),
+        _ => std::path::Path::new(path).exists(),
+    }
 }
 
-/// Run `code` through the gate's [`ChoiceForm`](twolab_tui::choice_form::ChoiceForm)
-/// with option `marked` marked: digits answer at once, Enter answers the
-/// marked option, Esc cancels, ↑↓ / Tab move the mark. `y` and `n` stay as
-/// aliases for options 1 and 2 (the keys these gates always had).
-fn gate_answer(code: KeyCode, marked: usize) -> GateAnswer {
-    use twolab_tui::choice_form::{ChoiceAnswer, ChoiceEvent, ChoiceForm, ChoiceState};
-    match code {
-        KeyCode::Char('y' | 'Y') => return GateAnswer::Confirm,
-        KeyCode::Char('n' | 'N') => return GateAnswer::Cancel,
-        _ => {}
-    }
-    let Some(key) = key_input(code) else {
-        return GateAnswer::Ignored;
-    };
-    let form = ChoiceForm::new("", ["confirm", "cancel"]).no_other();
-    let mut state = ChoiceState::at(marked);
-    match form.key(&mut state, key) {
-        ChoiceEvent::Answered(ChoiceAnswer::Option(0)) => GateAnswer::Confirm,
-        ChoiceEvent::Answered(_) | ChoiceEvent::Cancelled => GateAnswer::Cancel,
-        ChoiceEvent::Moved => GateAnswer::Moved(state.selected()),
-        ChoiceEvent::Edited | ChoiceEvent::Ignored => GateAnswer::Ignored,
-    }
+/// Whether a key says yes to removing an account or spending a credit. Only
+/// `y`: a digit opens a screen everywhere else, and Enter opened the menu
+/// the question came from.
+fn says_yes(code: KeyCode) -> bool {
+    matches!(code, KeyCode::Char('y' | 'Y'))
 }
 
 /// Map a daemon-side control error onto a client outcome. The two errors that
@@ -5071,6 +5106,7 @@ async fn event_loop(
             app.hits = main.hits;
             app.table_scroll = main.table_scroll;
             app.account_row = main.account_row;
+            app.drawn_accounts = main.accounts;
             app.raw_chrome = main.raw_modal.clone().unwrap_or_default();
             // The open text field's window, as drawn.
             app.track_field(main.field_width);
@@ -5117,8 +5153,12 @@ fn drain_input(app: &mut App, first: Event) -> std::io::Result<bool> {
     let mut dirty = false;
     // Built once per drain: key handlers read the same frame the user saw.
     let mut view: Option<Option<DashboardView>> = None;
+    let mut asks = app.asks();
     apply_event(app, first, &mut view, &mut dirty);
-    while crossterm::event::poll(Duration::ZERO)? {
+    // A key typed ahead must not answer a question that was never on
+    // screen: what is left waits for the frame that shows it.
+    while (asks || !app.asks()) && crossterm::event::poll(Duration::ZERO)? {
+        asks = app.asks();
         apply_event(app, crossterm::event::read()?, &mut view, &mut dirty);
     }
     Ok(dirty)
@@ -5247,8 +5287,7 @@ fn base_url_is_loopback(base_url: &str) -> bool {
 
 /// Parse the limits-editor input: comma/space-separated percents in order
 /// `7d, fbl` — `"98,98"`, `"98"` (7d only), `",98"` (skip 7d), `""` (all
-/// global). Values are percents; `>1` divides by 100, `<=1` is taken as a
-/// fraction, so `0.98` and `98` mean the same ceiling.
+/// global). [`crate::settings::parse_share`] reads each.
 fn parse_limits_input(raw: &str) -> Result<crate::config::AccountLimits, String> {
     let mut vals: [Option<f64>; 2] = [None, None];
     let cleaned = raw.trim();
@@ -5262,14 +5301,7 @@ fn parse_limits_input(raw: &str) -> Result<crate::config::AccountLimits, String>
             if part.is_empty() {
                 continue;
             }
-            let n: f64 = part
-                .parse()
-                .map_err(|_| format!("not a number: {part:?}"))?;
-            let frac = if n > 1.0 { n / 100.0 } else { n };
-            if !(frac > 0.0 && frac <= 1.0) {
-                return Err(format!("{part:?} out of range (1..=100%)"));
-            }
-            vals[i] = Some(frac);
+            vals[i] = Some(crate::settings::parse_share(part)?);
         }
     }
     Ok(crate::config::AccountLimits {
@@ -5354,6 +5386,7 @@ mod tests {
         app.hits = main.hits;
         app.table_scroll = main.table_scroll;
         app.account_row = main.account_row;
+        app.drawn_accounts = main.accounts;
         app.track_field(main.field_width);
         app.raw_chrome = main.raw_modal.clone().unwrap_or_default();
         if let (Some(modal), Some(raw)) = (app.raw_modal.as_mut(), main.raw_modal.as_ref()) {
@@ -5439,7 +5472,8 @@ mod tests {
         }
         for (key, screen) in [
             ('a', Screen::Accounts),
-            ('r', Screen::Requests),
+            ('r', Screen::Home),
+            ('R', Screen::Home),
             ('s', Screen::Requests),
             ('g', Screen::Usage),
             ('K', Screen::Usage),
@@ -5547,11 +5581,80 @@ mod tests {
             .retain(|a| a.id.0 != "claude:b@x.com");
         app.refresh(&view);
         assert_eq!(app.mode, Mode::Normal, "nothing left to ask about");
-        keys(&mut app, &view, &[KeyCode::Char('1')]);
+        keys(&mut app, &view, &[KeyCode::Char('y')]);
         assert_eq!(app.take_pending_remove(), None);
         assert!(app
             .status_line()
             .is_some_and(|s| s.contains("b@x.com is gone")));
+    }
+
+    /// The order by next use changes with the clock alone. A question acts on
+    /// the account it names, whatever the order is by the time of the yes.
+    #[test]
+    fn a_yes_is_for_the_account_that_was_named() {
+        let mut view = two_account_view();
+        let back = SystemTime::now() + Duration::from_millis(400);
+        view.snapshot.accounts[0].cooldown_until = Some(back);
+        let mut app = remote_app();
+        app.account_sort = triage::AccountSort::Next;
+        let order = |at| view.display_order(triage::AccountSort::Next, at);
+        assert_ne!(
+            order(back - Duration::from_millis(300)),
+            order(back + Duration::from_millis(1)),
+            "the rows change places when the wait ends"
+        );
+        let idx = on_account(&mut app, &view, "claude:b@x.com");
+        app.mode = Mode::ConfirmRemove { idx };
+        std::thread::sleep(Duration::from_millis(450));
+        app.on_key_confirm_remove(KeyCode::Char('y'), idx, Some(&view));
+        assert_eq!(app.take_pending_remove(), Some("claude:b@x.com".into()));
+    }
+
+    /// Typed-ahead keys stop at a question: it is drawn before it is
+    /// answered.
+    #[test]
+    fn a_question_is_known_as_one() {
+        let view = control_view();
+        let mut app = remote_app();
+        assert!(!app.asks());
+        for key in ['r', 'R'] {
+            on_account(&mut app, &view, "codex:c@x.com");
+            app.on_key_accounts(KeyCode::Char(key), Some(&view));
+            assert!(app.asks(), "{key}");
+            app.mode = Mode::Normal;
+        }
+        with_settings(&mut app);
+        app.screen = Screen::Settings;
+        app.screens.settings.select("routing.enabled");
+        keys(&mut app, &view, &[KeyCode::Enter]);
+        assert!(app.asks(), "a change that can cut off traffic");
+    }
+
+    /// A click means the account that was drawn under the pointer, also when
+    /// the rows have moved since; one that left is not clicked at all.
+    #[test]
+    fn a_click_means_the_account_that_was_drawn_there() {
+        let mut view = two_account_view();
+        let mut app = remote_app();
+        app.screen = Screen::Accounts;
+        draw_and_adopt(&mut app, &view, 160, 40);
+        let (x, y) = find(&app, |t| *t == ui::ClickTarget::AccountRow(1));
+        let mut first = view.snapshot.accounts[0].clone();
+        first.id.0 = "claude:aa@x.com".into();
+        view.snapshot.accounts.insert(0, first);
+        app.refresh(&view);
+        let right = mouse(MouseEventKind::Down(MouseButton::Right), x, y);
+        app.on_mouse(right, Some(&view));
+        assert_eq!(app.picked.as_deref(), Some("claude:b@x.com"));
+        assert_eq!(app.mode, Mode::ContextMenu { idx: 2, item: 0 });
+
+        app.mode = Mode::Normal;
+        app.pick(0, Some(&view));
+        view.snapshot
+            .accounts
+            .retain(|a| a.id.0 != "claude:b@x.com");
+        app.on_mouse(right, Some(&view));
+        assert_eq!(app.mode, Mode::Normal);
     }
 
     #[test]
@@ -5631,6 +5734,15 @@ mod tests {
             app.screens.settings.selected().map(|s| s.key),
             Some("codex.reasoning_effort")
         );
+        // Its list opens as soon as its value is known.
+        assert_eq!(app.mode, Mode::Normal);
+        with_settings(&mut app);
+        assert_eq!(app.mode, Mode::Setting);
+        keys(&mut app, &view, &[KeyCode::Esc]);
+        // A switch is only selected: one more Enter flips it.
+        run(&mut app, "codex fast");
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.sent, None);
         run(&mut app, "quit");
         assert!(app.should_quit);
     }
@@ -5740,6 +5852,16 @@ mod tests {
     #[test]
     fn older_requests_come_from_this_machines_file_only() {
         let mut app = remote_app();
+        let mut view = empty_view();
+        // A loopback address with a daemon that is not here: a tunnel.
+        view.config_path = Some("/no/such/llmux.json".into());
+        app.refresh(&view);
+        assert!(!app.on_this_machine());
+        view.config_path = std::env::current_exe()
+            .ok()
+            .map(|p| p.display().to_string());
+        view.pid = std::process::id();
+        app.refresh(&view);
         assert!(app.on_this_machine());
         if let Backend::Remote(remote) = &mut app.backend {
             remote.base_url = "http://studio.example:3456".into();
@@ -7491,6 +7613,7 @@ mod tests {
         for cancel in [
             KeyCode::Enter,
             KeyCode::Char('2'),
+            KeyCode::Char('1'),
             KeyCode::Char('n'),
             KeyCode::Tab,
             KeyCode::Char('q'),
@@ -7503,7 +7626,7 @@ mod tests {
             assert_eq!(app.pending_control, None, "{cancel:?} spends nothing");
             assert!(app.pending_redemption.is_none(), "{cancel:?} holds nothing");
         }
-        for confirm in [KeyCode::Char('1'), KeyCode::Char('y')] {
+        for confirm in [KeyCode::Char('Y'), KeyCode::Char('y')] {
             let mut app = remote_app();
             let idx = open(&mut app);
             app.on_key_confirm_reset(confirm, idx, Some(&view));
@@ -7530,8 +7653,8 @@ mod tests {
             for part in [
                 "Reset the quota of codex:c@x.com now?",
                 "3 credits",
-                "1) Use one credit",
-                "❯ 2) Keep it",
+                "y  Use one credit",
+                "n  Keep it",
             ] {
                 assert!(frame.contains(part), "{part}:\n{frame}");
             }
@@ -7549,9 +7672,10 @@ mod tests {
         assert!(app.status_line().is_some_and(|s| s.contains("Only Codex")));
     }
 
-    /// The card says which account goes; only `1` and `y` remove it.
+    /// The card says which account goes; only `y` removes it. `1` opens Home
+    /// everywhere else, so here it must not mean yes.
     #[test]
-    fn remove_gate_names_the_account_and_only_1_or_y_remove() {
+    fn remove_gate_names_the_account_and_only_y_removes() {
         let view = control_view();
         let mut app = remote_app();
         let idx = on_account(&mut app, &view, "codex:c@x.com");
@@ -7562,6 +7686,7 @@ mod tests {
             KeyCode::Char('q'),
             KeyCode::Down,
             KeyCode::Char('1'),
+            KeyCode::Char('y'),
         ] {
             app.on_key_accounts(KeyCode::Char('r'), Some(&view));
             assert_eq!(app.mode, Mode::ConfirmRemove { idx });
@@ -7569,7 +7694,7 @@ mod tests {
             assert!(frame.contains("Remove codex:c@x.com?"), "{frame}");
             app.on_key(press(answer), Some(&view));
             assert_eq!(app.mode, Mode::Normal, "{answer:?} closes it");
-            let removed = (answer == KeyCode::Char('1')).then(|| "codex:c@x.com".to_string());
+            let removed = (answer == KeyCode::Char('y')).then(|| "codex:c@x.com".to_string());
             assert_eq!(app.take_pending_remove(), removed, "{answer:?}");
         }
     }
@@ -8388,7 +8513,7 @@ mod tests {
             let frame = render_app(&mut app, &view, w, h);
             assert!(frame.contains("not known whether"), "{frame}");
             assert!(frame.contains("01DAEMON"), "{frame}");
-            assert!(frame.contains("1) Ask again"), "{frame}");
+            assert!(frame.contains("y  Ask again"), "{frame}");
             assert!(!frame.contains("Reset the quota"), "{frame}");
         }
         // Closing it does not claim there is nothing outstanding.
@@ -8532,8 +8657,8 @@ mod tests {
             let frame = render_app(&mut app, &view, w, h);
             assert!(frame.contains("nothing_to_reset"), "{frame}");
             assert!(frame.contains("no_credit"), "{frame}");
-            assert!(frame.contains("1) Use one credit"), "{frame}");
-            assert!(frame.contains("2) Keep it"), "{frame}");
+            assert!(frame.contains("y  Use one credit"), "{frame}");
+            assert!(frame.contains("n  Keep it"), "{frame}");
         }
         for applicable in [Some(1), None] {
             let mut doc = control_doc(Some(3), None);

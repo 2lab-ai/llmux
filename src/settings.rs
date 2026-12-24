@@ -628,6 +628,24 @@ pub const FILE_ONLY: &[(&str, &str)] = &[
     ("Remote daemon", "remote"),
 ];
 
+/// A share of a quota as a person types it, everywhere the same: `98`,
+/// `98%` and `0.98` are one value. Never 0: that would stop everything.
+pub fn parse_share(typed: &str) -> Result<f64, String> {
+    let (number, percent) = match typed.trim().strip_suffix('%') {
+        Some(number) => (number.trim_end(), true),
+        None => (typed.trim(), false),
+    };
+    let n: f64 = number
+        .parse()
+        .map_err(|_| format!("{typed:?} is not a percentage, like 98"))?;
+    let percent = if percent || n > 1.0 { n } else { n * 100.0 };
+    if !(percent > 0.0 && percent <= 100.0) {
+        return Err("must be above 0%, up to 100%".into());
+    }
+    // Rounded, so 99 is stored as 0.99 and not 0.9900000000000001.
+    Ok((percent * 1e4).round() / 1e6)
+}
+
 pub fn find(key: &str) -> Option<&'static Setting> {
     SETTINGS.iter().find(|s| s.key == key)
 }
@@ -681,8 +699,8 @@ pub struct SetAck {
     pub applied: bool,
 }
 
-/// Every setting's value: `stored` is the config file, `running` the config
-/// the daemon started with. A setting that applies at once runs as stored.
+/// Every setting's value: `stored` is the config file, `running` what the
+/// daemon uses now.
 pub fn page(stored: &Config, running: &Config, config_path: Option<String>) -> SettingsPage {
     let json = |c: &Config| serde_json::to_value(c).unwrap_or(Value::Null);
     let (stored, running, default) = (json(stored), json(running), json(&Config::default()));
@@ -695,10 +713,7 @@ pub fn page(stored: &Config, running: &Config, config_path: Option<String>) -> S
                 SettingValue {
                     key: s.key.to_string(),
                     default: value_in(&default, s.key),
-                    running: match s.applies {
-                        Applies::Now => value.clone(),
-                        Applies::Restart => value_in(&running, s.key),
-                    },
+                    running: value_in(&running, s.key),
                     value,
                 }
             })
@@ -765,8 +780,8 @@ fn check(setting: &Setting, value: &Value) -> Result<(), String> {
             None => Err("must be on or off".into()),
         },
         Kind::Percent => match value.as_f64() {
-            Some(n) if (0.0..=1.0).contains(&n) => Ok(()),
-            _ => Err("must be from 0% to 100%".into()),
+            Some(n) if n > 0.0 && n <= 1.0 => Ok(()),
+            _ => Err("must be above 0%, up to 100%".into()),
         },
         Kind::Seconds { min, max } => whole(min, max, seconds_text),
         Kind::Bytes { min, max } => whole(min, max, bytes_text),
@@ -909,13 +924,7 @@ impl Setting {
                 _ => return Err("must be on or off".into()),
             },
             Kind::Percent => {
-                let n: f64 = typed
-                    .trim_end_matches('%')
-                    .trim_end()
-                    .parse()
-                    .map_err(|_| "must be a percentage, like 98".to_string())?;
-                // Rounded, so 99 is stored as 0.99 and not 0.9900000000000001.
-                serde_json::json!((n * 1e4).round() / 1e6)
+                serde_json::json!(parse_share(typed)?)
             }
             Kind::Seconds { .. } => parse_seconds(typed)
                 .ok_or("must be a time, like 90s, 5m or 2h")?
@@ -1323,6 +1332,17 @@ mod tests {
     }
 
     #[test]
+    fn a_share_reads_the_same_however_it_is_typed() {
+        for typed in ["98", "98%", " 98 % ", "0.98"] {
+            assert_eq!(parse_share(typed), Ok(0.98), "{typed}");
+        }
+        assert_eq!(parse_share("1%"), Ok(0.01));
+        for typed in ["0", "0%", "101", "-5", "", "x", "NaN"] {
+            assert!(parse_share(typed).is_err(), "{typed}");
+        }
+    }
+
+    #[test]
     fn keys_are_unique_and_sections_do_not_split() {
         let mut seen = std::collections::HashSet::new();
         let mut sections: Vec<&str> = Vec::new();
@@ -1394,12 +1414,11 @@ mod tests {
     fn the_page_shows_what_waits_for_a_restart() {
         let running = Config::default();
         let stored = checked(&running, "proxy.port", &json!(4000)).expect("port");
-        let stored = checked(&stored, "codex.fast", &json!(true)).expect("fast");
         let page = page(&stored, &running, None);
         let row = |key: &str| page.settings.iter().find(|s| s.key == key).expect("row");
         assert_eq!(row("proxy.port").value, json!(4000));
         assert_eq!(row("proxy.port").running, json!(3456));
-        assert_eq!(row("codex.fast").running, json!(true), "live at once");
+        assert_eq!(row("codex.fast").value, row("codex.fast").running);
         assert_eq!(page.settings.len(), SETTINGS.len());
     }
 

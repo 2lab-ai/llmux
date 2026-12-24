@@ -26,6 +26,25 @@ Measured on a live daemon with 16 accounts at 200×50, before:
 - The attached dashboard got the last 100 log lines, had no filter and no way from a line to its request. Attached to a daemon started without a terminal, which is how `llmux run` starts one, it showed none.
 - The config tab named settings as the file does, without what they do, their default or what they take, and 18 of its rows only sent the reader to the file.
 
+## What others do
+
+Read on 2026-12-24, source and screenshots of 12 programs. What was taken, and from where:
+
+| Taken | From |
+|---|---|
+| One sentence per provider on whether its accounts last until a reset | [teamclaude](https://github.com/KarpelesLab/teamclaude/blob/644ab8d4348d1e00e521ce33a12e9549de5c4fe9/src/status-renderer.js#L441-L474) |
+| A mark in the bar where an even pace would be; colour by pace, not by level | [cq](https://github.com/jacobcxdev/cq/blob/96ec783f9f2cf91a17b982f68ef907ad474b0552/internal/output/tty_bar.go#L31-L58), Few's [bullet graph](https://www.perceptualedge.com/articles/misc/Bullet_Graph_Design_Spec.pdf) |
+| Accounts that need no decision on one row | [CodexBar](https://github.com/steipete/CodexBar) |
+| Cost columns stacked by model above the model list | [tokscale](https://github.com/junhoyeo/tokscale) |
+| A small trend beside its number | [btop](https://github.com/aristocratos/btop) |
+| The selected row explained beside the list | [otel-tui](https://github.com/ymtdzzz/otel-tui), [mitmproxy](https://github.com/mitmproxy/mitmproxy) |
+| Lines folded by kind, and how many are hidden | [gonzo](https://github.com/control-theory/gonzo), [lnav](https://github.com/tstack/lnav) |
+| `field:value` and a minus in one filter line | [Datadog's log search](https://docs.datadoghq.com/logs/explorer/search_syntax/) |
+| Settings with an explanation, a mark on changed ones and `d` for the default | btop, mitmproxy |
+| One key table for the bottom row and the help; everything by name | [lazygit](https://github.com/jesseduffield/lazygit), [posting](https://github.com/darrenburns/posting) |
+
+A count of 20,000 lines of a real log (8.5 hours) decided the Logs screen: 96 % were `routing:` or `request finished`, and 626 of the 646 warnings were one message.
+
 ## Decisions
 
 1. **One question per screen**, seven screens, digits `1`–`7`: Home, Accounts, Requests, Usage, Speed, Logs, Settings. The old letters still open what replaced their tab.
@@ -34,7 +53,8 @@ Measured on a live daemon with 16 accounts at 200×50, before:
 4. **One filter language** for requests, logs and settings: words, `field:value`, `-term`.
 5. **Everything has a name.** `:` runs a screen, an action or a setting by name. `?` and the bottom row read the same key table (`screens/help.rs`).
 6. **Settings come from one table** (`src/settings.rs`): the daemon checks and stores with it, the screen draws from it. A test fails when a field of the config is in neither that table nor the list of what is only in the file.
-7. **Colour has a meaning.** Provider names, orange for "will not last", red for "failed". Quiet text for labels. The rest is the terminal's own text colour.
+7. **Nothing that cannot be undone shares a key with something ordinary.** Removing an account and spending a reset credit ask first, name the account, and take only `y`. Digits open screens, so no digit says yes. The question is about an account's id, not about a row.
+8. **Colour has a meaning.** Provider names, orange for "will not last", red for "failed". Quiet text for labels. The rest is the terminal's own text colour.
 
 ## Interfaces added
 
@@ -44,7 +64,7 @@ Measured on a live daemon with 16 accounts at 200×50, before:
 | `GET /llmux/settings` | Every setting: stored value, value in use, default, and the config file's path. Admin credential |
 | `POST /llmux/settings/set` `{key, value}` | Checks and stores one setting; `null` puts the default back. Answers `{key, value, applied}`. Admin credential |
 
-The daemon keeps 5,000 log lines, and 1,000 warnings and errors beyond them. `POST /llmux/settings` is unchanged for its other users.
+The daemon keeps 5,000 log lines, and 1,000 warnings and errors beyond them. `POST /llmux/settings` is unchanged for its other users. The `logs` of `GET /llmux/dashboard` stay for older dashboards: 100 lines, without the two that every request writes.
 
 An older daemon answers none of the three: the Settings screen then says that `llmux restart` is needed, and Logs reads the log file when the daemon is on the same machine.
 
