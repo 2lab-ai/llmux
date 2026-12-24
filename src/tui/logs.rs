@@ -47,25 +47,24 @@ impl LogConsole {
         self.next += 1;
     }
 
-    /// The number the next line will get: a reader that has everything asks
-    /// for lines from here.
-    pub(crate) fn next(&self) -> u64 {
-        self.next
-    }
-
-    /// The newest `limit` lines numbered `from` or later, oldest first.
-    pub(crate) fn since(&self, from: u64, limit: usize) -> Vec<(u64, LogLine)> {
-        let mut newest: Vec<(u64, LogLine)> = self
-            .lines
+    /// The first `limit` lines numbered `from` or later, oldest first, and
+    /// the number to go on from: a reader that follows it misses nothing
+    /// that is kept.
+    pub(crate) fn since(&self, from: u64, limit: usize) -> (Vec<(u64, LogLine)>, u64) {
+        // What `trouble` holds was dropped by `lines`, so it is all older.
+        let page: Vec<(u64, LogLine)> = self
+            .trouble
             .iter()
-            .rev()
-            .chain(self.trouble.iter().rev())
-            .take_while(|(seq, _)| *seq >= from)
+            .chain(&self.lines)
+            .filter(|(seq, _)| *seq >= from)
             .take(limit)
             .cloned()
             .collect();
-        newest.reverse();
-        newest
+        let next = match page.last() {
+            Some((seq, _)) if page.len() == limit => seq + 1,
+            _ => self.next,
+        };
+        (page, next)
     }
 
     /// The newest `n` lines, oldest first.
@@ -106,10 +105,9 @@ mod tests {
             .map(|l| l.message.as_str())
             .collect();
         assert_eq!(all, vec!["l2", "l3", "l4"], "capacity 3, oldest evicted");
-        assert_eq!(console.next(), 5);
-        assert_eq!(messages(&console.since(4, 10)), vec!["l4"]);
-        assert!(console.since(5, 10).is_empty(), "nothing new");
-        assert_eq!(messages(&console.since(0, 2)), vec!["l3", "l4"]);
+        let (new, next) = console.since(4, 10);
+        assert_eq!((messages(&new), next), (vec!["l4"], 5));
+        assert_eq!(console.since(5, 10), (Vec::new(), 5), "nothing new");
     }
 
     #[test]
@@ -120,8 +118,26 @@ mod tests {
             console.push(line(Level::INFO, &format!("routing {i}")));
         }
         assert_eq!(
-            messages(&console.since(0, 10)),
+            messages(&console.since(0, 10).0),
             vec!["login refused", "routing 2", "routing 3"]
         );
+    }
+
+    /// Page after page gives every kept line once, the old warnings too.
+    #[test]
+    fn pages_follow_each_other_without_a_gap() {
+        let mut console = LogConsole::new(3);
+        console.push(line(Level::ERROR, "early"));
+        for i in 0..5 {
+            console.push(line(Level::INFO, &format!("l{i}")));
+        }
+        let (mut told, mut from) = (Vec::new(), 0);
+        for _ in 0..3 {
+            let (page, next) = console.since(from, 2);
+            told.extend(page.iter().map(|(_, l)| l.message.clone()));
+            from = next;
+        }
+        assert_eq!(told, ["early", "l2", "l3", "l4"]);
+        assert_eq!(from, 6);
     }
 }

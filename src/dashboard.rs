@@ -349,13 +349,11 @@ impl DashboardHub {
 
     /// The daemon's own log from line `from` on (`GET /llmux/logs`).
     pub fn logs_since(&self, from: u64, limit: usize) -> LogPageDoc {
-        let state = self.lock();
+        let (lines, next) = self.lock().console.since(from, limit);
         LogPageDoc {
             pid: std::process::id(),
-            next: state.console.next(),
-            lines: state
-                .console
-                .since(from, limit)
+            next,
+            lines: lines
                 .iter()
                 .map(|(seq, line)| LogLineDoc::numbered(*seq, line))
                 .collect(),

@@ -11,6 +11,7 @@
 //! All modes respect `RUST_LOG` (default `info`).
 
 use std::fmt::Write as _;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
@@ -20,10 +21,10 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::EnvFilter;
 
-/// Bound for the tracing→TUI log channel. The layer drops events on a full
-/// channel (best-effort observability — a stalled dashboard must never block
-/// or backpressure the code that happened to emit a log line).
-pub const LOG_CHANNEL_CAPACITY: usize = 512;
+/// Bound for the log channel. The layer drops events on a full channel: the
+/// code that writes a line must never wait for the one that keeps it. How
+/// many were dropped is told by a line of its own.
+pub const LOG_CHANNEL_CAPACITY: usize = 4_096;
 
 /// One tracing event, its parts kept apart so the log view can filter on them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,14 +74,14 @@ impl LogLine {
             .filter_map(|part| {
                 let part = strip_ansi(part);
                 let (name, value) = part.split_once('=')?;
-                Some((name.to_string(), unquote(value.trim_end())))
+                Some((name.to_string(), printable(&unquote(value.trim_end()))))
             })
             .collect();
         Some(LogLine {
             level,
             at,
             target: target.to_string(),
-            message: message.trim_end().to_string(),
+            message: printable(message.trim_end()),
             fields,
         })
     }
@@ -165,11 +166,16 @@ pub fn init_tui_bridge() -> mpsc::Receiver<LogLine> {
 /// panic, or write to the terminal.
 pub struct ChannelLayer {
     tx: mpsc::Sender<LogLine>,
+    /// Lines that found the channel full and were not told of yet.
+    lost: std::sync::atomic::AtomicU64,
 }
 
 impl ChannelLayer {
     pub fn new(tx: mpsc::Sender<LogLine>) -> Self {
-        Self { tx }
+        Self {
+            tx,
+            lost: Default::default(),
+        }
     }
 }
 
@@ -178,13 +184,31 @@ impl<S: Subscriber> Layer<S> for ChannelLayer {
         let meta = event.metadata();
         let mut visitor = LineVisitor::default();
         event.record(&mut visitor);
-        let _ = self.tx.try_send(LogLine {
+        let line = LogLine {
             level: *meta.level(),
             at: SystemTime::now(),
             target: meta.target().to_string(),
             message: visitor.message,
             fields: visitor.fields,
-        });
+        };
+        let lost = self.lost.swap(0, Ordering::Relaxed);
+        let told = lost == 0
+            || self
+                .tx
+                .try_send(LogLine {
+                    level: Level::WARN,
+                    at: line.at,
+                    target: module_path!().to_string(),
+                    message: format!("{lost} lines came too fast and are missing here"),
+                    fields: Vec::new(),
+                })
+                .is_ok();
+        if !told {
+            self.lost.fetch_add(lost, Ordering::Relaxed);
+        }
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(line) {
+            self.lost.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -197,22 +221,25 @@ struct LineVisitor {
 
 impl Visit for LineVisitor {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            let _ = write!(self.message, "{value:?}");
-        } else {
-            self.fields
-                .push((field.name().to_string(), format!("{value:?}")));
-        }
+        self.record_str(field, &format!("{value:?}"));
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
+        let value = printable(value);
         if field.name() == "message" {
-            self.message.push_str(value);
+            self.message.push_str(&value);
         } else {
-            self.fields
-                .push((field.name().to_string(), value.to_string()));
+            self.fields.push((field.name().to_string(), value));
         }
     }
+}
+
+/// `text` with every control character a space. A provider's error text ends
+/// up here: it must not move the reader's cursor, or be more than one line.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 #[cfg(test)]
@@ -249,6 +276,36 @@ mod tests {
         let line = rx.try_recv().expect("first event delivered");
         assert!(line.text().ends_with("first"));
         assert!(rx.try_recv().is_err(), "overflow events were dropped");
+    }
+
+    /// Dropped lines leave a trace: how many, before the next one.
+    #[test]
+    fn dropped_lines_are_counted_in_the_log() {
+        let (tx, mut rx) = mpsc::channel(2);
+        tracing::subscriber::with_default(subscriber(tx), || {
+            for _ in 0..5 {
+                tracing::info!("burst");
+            }
+            while rx.try_recv().is_ok() {}
+            tracing::info!("after");
+        });
+        let told = rx.try_recv().expect("the count");
+        assert_eq!(told.level, Level::WARN);
+        assert!(told.message.starts_with("3 lines"), "{}", told.message);
+        assert_eq!(rx.try_recv().expect("the line").message, "after");
+    }
+
+    /// Text from outside cannot carry an escape sequence into the terminal
+    /// or the clipboard.
+    #[test]
+    fn control_characters_are_taken_out() {
+        let (tx, mut rx) = mpsc::channel(8);
+        tracing::subscriber::with_default(subscriber(tx), || {
+            tracing::warn!(error = %"a\u{1b}]52;c;eA==\u{7}b\nc", "bad\u{1b}[2J");
+        });
+        let line = rx.try_recv().expect("delivered");
+        assert!(!line.text().contains(char::is_control), "{line:?}");
+        assert_eq!(line.field("error"), Some("a ]52;c;eA== b c"));
     }
 
     #[test]

@@ -38,9 +38,10 @@ const HEALTH_BUCKET_CAP: usize = HEALTH_WINDOW.as_secs() as usize + 1;
 /// Age after which an in-flight row is presumed finished and swept, even if no
 /// `RequestFinished` event ever arrived (the event was dropped on a full
 /// activity channel). A long answer at high effort streams for ten minutes
-/// and more, and a row swept under it was reported as an error, so the bound
-/// is well past that; a leaked row still goes instead of growing for hours.
-const STALE_IN_FLIGHT: Duration = Duration::from_secs(1_800);
+/// and more, and a row swept under it was reported as an error; a provider may
+/// be silent for up to an hour (`proxy.forward_idle_timeout_secs`). The bound
+/// is past both; a leaked row still goes.
+const STALE_IN_FLIGHT: Duration = Duration::from_secs(7_200);
 
 /// A request that has started but not finished — rendered with a spinner.
 /// `group`/`model`/`effort`/`fast` are filled at routing time so the dashboard

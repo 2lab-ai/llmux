@@ -3917,7 +3917,8 @@ struct RawIoQuery {
 /// on, for the dashboard's Logs screen. Operator only, like the rest of the
 /// control plane: log lines name accounts.
 async fn logs_endpoint(State(state): State<AppState>, Query(q): Query<LogsQuery>) -> Response {
-    const PAGE: usize = 5_000;
+    const PAGE: usize =
+        crate::tui::logs::LOG_CONSOLE_CAPACITY + crate::tui::logs::LOG_TROUBLE_CAPACITY;
     json_ok(
         &state
             .hub
@@ -4683,15 +4684,16 @@ async fn settings_endpoint(
 
 /// Every setting's stored, default and running value ([`crate::settings`]).
 pub fn settings_page(state: &AppState) -> Result<crate::settings::SettingsPage, String> {
-    let path = state
-        .config_path
-        .as_ref()
-        .ok_or("this daemon has no config file")?;
-    let stored = crate::config::load_path(path).map_err(|e| e.to_string())?;
+    let stored = match &state.config_path {
+        Some(path) => crate::config::load_path(path).map_err(|e| e.to_string())?,
+        // Nothing is stored: what runs is all there is, and a change is
+        // refused.
+        None => running_config(state, &state.config),
+    };
     Ok(crate::settings::page(
         &stored,
         &running_config(state, &stored),
-        Some(path.display().to_string()),
+        state.config_path.as_ref().map(|p| p.display().to_string()),
     ))
 }
 
@@ -7098,6 +7100,26 @@ mod tests {
             (&json!(4000), &json!(3456))
         );
 
+        // Whatever applies at once is in use when the answer comes.
+        for setting in crate::settings::SETTINGS {
+            if setting.applies != crate::settings::Applies::Now {
+                continue;
+            }
+            let value = crate::settings::tests::another(setting, &state.config);
+            let ack = set(setting.key, value.clone()).await;
+            assert_eq!(ack.status(), StatusCode::OK, "{}", setting.key);
+            let page = settings_page(&state).expect("page");
+            let row = page.settings.iter().find(|s| s.key == setting.key);
+            let row = row.expect("row");
+            assert_eq!(
+                (&row.value, &row.running),
+                (&value, &value),
+                "{}",
+                setting.key
+            );
+        }
+        set("scheduler.seven_day_max", json!(0.8)).await;
+
         // A refused value changes neither.
         let response = set("scheduler.seven_day_max", json!(1.4)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -7111,6 +7133,57 @@ mod tests {
         let ack = response_json(set("codex.reasoning_effort", json!(null)).await).await;
         assert!(ack["value"].is_null());
         assert_eq!(state.codex.effort(), None);
+    }
+
+    /// A daemon without a config file still shows its settings; it cannot
+    /// change them.
+    #[tokio::test]
+    async fn settings_are_shown_without_a_config_file() {
+        let dir = TempDir::new();
+        let mut state = endpoint_state(&dir.path().join("llmux.json"), vec![]);
+        state.config_path = None;
+        let page = settings_page(&state).expect("page");
+        assert_eq!(page.config_path, None);
+        assert!(page.settings.iter().all(|s| s.value == s.running));
+        let request = crate::settings::SetRequest {
+            key: "codex.fast".into(),
+            value: serde_json::json!(true),
+        };
+        assert!(matches!(
+            set_setting(&state, &request),
+            Err(SetError::Write(_))
+        ));
+    }
+
+    /// What the daemon writes with `tracing` is what `/llmux/logs` answers.
+    #[tokio::test]
+    async fn a_traced_line_reaches_the_log_endpoint() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let dir = TempDir::new();
+        let state = endpoint_state(&dir.path().join("llmux.json"), vec![]);
+        let (log_tx, log_rx) = tokio::sync::mpsc::channel(8);
+        let (_events, event_rx) = tokio::sync::mpsc::channel(8);
+        let fold = tokio::spawn(dashboard::fold(state.hub.clone(), event_rx, Some(log_rx)));
+        let layer = crate::logging::ChannelLayer::new(log_tx);
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            tracing::warn!(id = 7, "the provider did not answer");
+        });
+        let mut page = serde_json::Value::Null;
+        for _ in 0..200 {
+            let query = LogsQuery {
+                after: 0,
+                limit: None,
+            };
+            page = response_json(logs_endpoint(State(state.clone()), Query(query)).await).await;
+            if page["next"] == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        fold.abort();
+        assert_eq!(page["lines"][0]["message"], "the provider did not answer");
+        assert_eq!(page["lines"][0]["level"], "WARN");
+        assert_eq!(page["lines"][0]["fields"][0][1], "7");
     }
 
     /// The daemon's log pages by number, so a reader asks only for what is new.

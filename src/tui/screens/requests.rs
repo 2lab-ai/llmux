@@ -182,7 +182,19 @@ impl Requests {
             self.cursor.shift(rows);
             self.unseen += rows;
         }
+        self.forget(feed.oldest_number());
         self.fold(feed);
+    }
+
+    /// Drop the rows of entries the feed no longer has.
+    fn forget(&mut self, oldest: i64) {
+        while self.rows.back().is_some_and(|r| r.number < oldest) {
+            self.rows.pop_back();
+        }
+        if let Some(last) = self.rows.back_mut() {
+            last.len = last.len.min((last.number - oldest + 1) as usize);
+        }
+        self.cursor.at = self.cursor.at.min(self.rows.len().saturating_sub(1));
     }
 
     /// Older entries came from disk (their numbers, newest first).
@@ -1365,6 +1377,27 @@ mod tests {
             requests.set_query(query, &feed);
             assert_eq!(times(&feed, &requests), expected, "{query}");
         }
+    }
+
+    /// What the feed dropped leaves the list too, and a folded row keeps the
+    /// part that is left.
+    #[test]
+    fn rows_go_with_the_entries_the_feed_dropped() {
+        let (feed, mut requests) = loaded(&[
+            request(1, 200, "m", "s"),
+            count(2),
+            count(3),
+            count(4),
+            request(5, 200, "m", "s"),
+        ]);
+        assert_eq!(requests.rows.len(), 3);
+        requests.cursor.at = 2;
+        requests.forget(feed.oldest_number() + 2);
+        assert_eq!(times(&feed, &requests), [5, 4, 3]);
+        assert_eq!((requests.rows.len(), requests.rows[1].len), (2, 2));
+        assert_eq!(requests.cursor.at, 1);
+        requests.forget(feed.oldest_number() + 9);
+        assert!(requests.rows.is_empty());
     }
 
     #[test]

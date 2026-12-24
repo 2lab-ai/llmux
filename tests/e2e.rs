@@ -9436,6 +9436,8 @@ async fn me_refuses_keyless_and_dead_keys_and_opens_nothing_else() {
         "/llmux/status",
         "/llmux/keys",
         "/llmux/dashboard",
+        "/llmux/logs",
+        "/llmux/settings",
         "/llmux/me/x",
         "/llmux/me/",
         "/llmux/meta",
@@ -9455,6 +9457,14 @@ async fn me_refuses_keyless_and_dead_keys_and_opens_nothing_else() {
             .send()
     };
     assert_eq!(post_me(&secret).await.expect("reachable").status(), 403);
+    let set = client
+        .post(proxy.url("/llmux/settings/set"))
+        .header("x-api-key", &secret)
+        .json(&serde_json::json!({"key": "codex.fast", "value": true}))
+        .send()
+        .await
+        .expect("reachable");
+    assert_eq!(set.status(), 403, "a default key changes no setting");
     assert_eq!(
         post_me(E2E_ADMIN_KEY).await.expect("reachable").status(),
         405
@@ -9589,6 +9599,12 @@ async fn control_plane_answers_are_never_cached() {
     for (path, key, status) in [
         ("/llmux/status", Some(E2E_ADMIN_KEY), 200),
         ("/llmux/dashboard", Some(E2E_ADMIN_KEY), 200),
+        ("/llmux/logs", Some(E2E_ADMIN_KEY), 200),
+        ("/llmux/logs", Some(secret.as_str()), 403),
+        ("/llmux/logs", Some("lmk-not-a-key"), 401),
+        ("/llmux/settings", Some(E2E_ADMIN_KEY), 200),
+        ("/llmux/settings", Some(secret.as_str()), 403),
+        ("/llmux/settings", Some("lmk-not-a-key"), 401),
         ("/llmux/status", Some(secret.as_str()), 403),
         ("/llmux/me", Some(secret.as_str()), 200),
         ("/llmux/me", None, 403),

@@ -1003,9 +1003,31 @@ fn parse_bytes(typed: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A value the setting takes that is not its default.
+    pub(crate) fn another(s: &Setting, config: &Config) -> Value {
+        match s.kind {
+            Kind::Switch => {
+                let json = serde_json::to_value(config).expect("json");
+                json!(value_in(&json, s.key) != json!(true))
+            }
+            Kind::Percent => json!(0.5),
+            Kind::Seconds { min, .. } => json!(min + 61),
+            Kind::Bytes { min, .. } => json!(min + 1),
+            Kind::Number { min, .. } => json!(min + 7),
+            Kind::Decimal { .. } => json!(2.5),
+            Kind::Choice(options) => json!(options[options.len() - 1].0),
+            Kind::Model => json!("gpt-6-luna"),
+            Kind::Text => json!("something"),
+            Kind::Url => json!("https://example.com/v1"),
+            Kind::Color => json!("#102030"),
+            Kind::Pairs => json!({"example.com": "ex"}),
+            Kind::Until => json!(1_800_000_000u64),
+        }
+    }
 
     fn setting(key: &str) -> &'static Setting {
         find(key).expect(key)
@@ -1018,24 +1040,7 @@ mod tests {
     fn every_setting_is_a_real_key_of_the_config() {
         let config = Config::default();
         for s in SETTINGS {
-            let other = match s.kind {
-                Kind::Switch => {
-                    let json = serde_json::to_value(&config).expect("json");
-                    json!(value_in(&json, s.key) != json!(true))
-                }
-                Kind::Percent => json!(0.5),
-                Kind::Seconds { min, .. } => json!(min + 61),
-                Kind::Bytes { min, .. } => json!(min + 1),
-                Kind::Number { min, .. } => json!(min + 7),
-                Kind::Decimal { .. } => json!(2.5),
-                Kind::Choice(options) => json!(options[options.len() - 1].0),
-                Kind::Model => json!("gpt-6-luna"),
-                Kind::Text => json!("something"),
-                Kind::Url => json!("https://example.com/v1"),
-                Kind::Color => json!("#102030"),
-                Kind::Pairs => json!({"example.com": "ex"}),
-                Kind::Until => json!(1_800_000_000u64),
-            };
+            let other = another(s, &config);
             let changed = checked(&config, s.key, &other)
                 .unwrap_or_else(|e| panic!("{} refused {other}: {e}", s.key));
             let stored = serde_json::to_value(&changed).expect("json");

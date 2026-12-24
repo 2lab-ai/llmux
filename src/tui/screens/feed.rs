@@ -169,6 +169,11 @@ impl Feed {
         self.items.get(usize::try_from(self.newest - number).ok()?)
     }
 
+    /// The number of the oldest entry kept.
+    pub(crate) fn oldest_number(&self) -> i64 {
+        self.newest + 1 - self.items.len() as i64
+    }
+
     /// Numbered entries, newest first.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (i64, &Item)> {
         self.items
