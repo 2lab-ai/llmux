@@ -644,6 +644,8 @@ fn trace_event(event: &ActivityEvent) {
                 "usage polled"
             );
         }
+        ActivityEvent::Error { message, .. }
+            if message.starts_with(crate::proxy::forward::NO_ANSWER) => {}
         ActivityEvent::Error { context, message } => {
             // Not a field named `message`: that is the line's own text.
             tracing::warn!(context = context.as_deref().unwrap_or("-"), error = %message, "proxy error");
@@ -2833,6 +2835,29 @@ pub(crate) fn build_doc(state: &AppState, now: SystemTime) -> DashboardDoc {
 
 #[cfg(test)]
 mod tests {
+    /// The proxy logs a request without an answer itself. Every other error
+    /// is logged here, or nowhere.
+    #[test]
+    fn a_failure_the_proxy_has_logged_is_not_logged_again() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let subscriber = tracing_subscriber::registry().with(crate::logging::ChannelLayer::new(tx));
+        let error = |message: String| ActivityEvent::Error {
+            context: Some("upstream".into()),
+            message,
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            trace_event(&error(format!(
+                "{} claude:a: no route",
+                crate::proxy::forward::NO_ANSWER
+            )));
+            trace_event(&error("429 from claude:a: slow down".into()));
+        });
+        let line = rx.try_recv().expect("the refusal");
+        assert_eq!(line.field("error"), Some("429 from claude:a: slow down"));
+        assert!(rx.try_recv().is_err(), "one line only");
+    }
+
     /// A daemon from before the parts were sent has a level and one text.
     #[test]
     fn a_log_line_of_an_older_daemon_keeps_its_text() {

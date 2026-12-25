@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use crossterm::event::KeyCode;
 use ratatui::layout::Rect;
@@ -32,10 +32,7 @@ const KEEP: usize = 50_000;
 const TAIL: u64 = 4 << 20;
 /// Lines written for every request: folded until asked for. The Requests
 /// screen says the same, better.
-const ROUTINE: [&str; 4] = ["routing:", "request finished", "compatibility:", SAID];
-/// The second line of one failure: the dashboard notes what the proxy has
-/// logged itself a moment before.
-const SAID: &str = "proxy error, said above";
+const ROUTINE: [&str; 3] = ["routing:", "request finished", "compatibility:"];
 
 /// Lines that say the same thing: where from, and the words before the first
 /// value.
@@ -248,27 +245,7 @@ impl Logs {
         }
     }
 
-    /// Whether the proxy has just told of the same failure itself: `line`
-    /// ends in the account and the error of a warning written with it.
-    fn said(&self, line: &LogLine) -> bool {
-        if line.message != "proxy error" {
-            return false;
-        }
-        let text = line.text();
-        let apart = |l: &LogLine| line.at.duration_since(l.at).unwrap_or_default();
-        self.lines
-            .iter()
-            .rev()
-            .take_while(|l| apart(l) < Duration::from_millis(50))
-            .filter(|l| l.level <= Level::WARN)
-            .filter_map(|l| Some(format!(" {}: {}", l.field("account")?, l.field("error")?)))
-            .any(|told| text.ends_with(&told))
-    }
-
-    fn append(&mut self, mut line: LogLine) {
-        if self.said(&line) {
-            line.message = SAID.into();
-        }
+    fn append(&mut self, line: LogLine) {
         let kind = kind_of(&line);
         let level = line.level;
         let tally = self.kinds.entry(kind).or_default();
@@ -919,49 +896,6 @@ mod tests {
         assert_eq!(logs.request(), Some(7));
         logs.cursor.at = 2;
         assert_eq!(logs.request(), None, "another account's");
-    }
-
-    /// One failure is one row, and a failure told of only once is kept.
-    #[test]
-    fn a_failure_that_was_just_told_is_folded() {
-        let with = |mut line: LogLine, name: &str, value: &str| {
-            line.fields.push((name.into(), value.into()));
-            line
-        };
-        let warned = |message: &str, error: &str| {
-            let line = with(line(1, Level::WARN, message, None), "account", "claude:a");
-            with(line, "error", error)
-        };
-        let noted = |secs, who: &str| {
-            let text = format!("transient error on {who}: no answer");
-            with(line(secs, Level::WARN, "proxy error", None), "error", &text)
-        };
-        let of = |lines: &[LogLine]| {
-            let mut logs = Logs::default();
-            logs.page(page(1, 0, lines));
-            logs
-        };
-        let mut logs = of(&[
-            warned("transient", "no answer"),
-            noted(1, "claude:a"),
-            noted(1, "claude:ab"),
-            noted(9, "claude:a"),
-        ]);
-        assert_eq!(shown(&logs), ["transient", "proxy error", "proxy error"]);
-        logs.set_query("said");
-        assert_eq!(shown(&logs), [SAID], "a filter still finds it");
-
-        // However many lines a burst puts between the two.
-        let mut burst = vec![warned("transient", "no answer")];
-        burst.extend((0..20).map(|n| line(1, Level::INFO, "request finished", Some(n))));
-        burst.push(noted(1, "claude:a"));
-        assert_eq!(shown(&of(&burst)), ["transient"]);
-
-        // Another warning about the account says nothing of this failure.
-        let quota = warned("usage poll failed", "429 Too Many Requests");
-        let low = with(line(1, Level::WARN, "low", None), "account", "claude:a");
-        let logs = of(&[quota, low, noted(1, "claude:a")]);
-        assert_eq!(shown(&logs), ["usage poll failed", "low", "proxy error"]);
     }
 
     /// Lines the daemon dropped before they were asked for leave a row.

@@ -131,7 +131,7 @@ The numbers come back from the request log after a restart and are kept for 90 d
 
 ### Logs
 
-The daemon's log, following new lines. The row under the filter names the kinds of lines that come most often. Four start hidden: `routing` and `request finished`, which llmux writes for every request, `compatibility`, a note on every Codex request that left something out, and `proxy error, said above`, the second line of a failure the line before it told of. A click on a name hides or shows its lines, `x` hides those like the selected one. A line that repeats within a minute is one row with a count (`×6`).
+The daemon's log, following new lines. The row under the filter names the kinds of lines that come most often. Three start hidden: `routing` and `request finished`, which llmux writes for every request, and `compatibility`, a note on every Codex request that left something out. A click on a name hides or shows its lines, `x` hides those like the selected one. A line that repeats within a minute is one row with a count (`×6`).
 
 ![Logs: warnings with their request number, repeats counted, routine lines hidden](../screenshots/llmux-dashboard-logs.png)
 
