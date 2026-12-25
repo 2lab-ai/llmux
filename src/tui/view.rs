@@ -153,6 +153,8 @@ pub(crate) struct DashboardView {
     /// = no telemetry: the verdict skips storm detection and renders the err
     /// surface as unavailable — never a fabricated healthy zero.
     pub health: Option<super::activity::HealthCounts>,
+    /// The sums are too low: the daemon still reads its old requests.
+    pub history_loading: bool,
 }
 
 fn ms_time(ms: u64) -> SystemTime {
@@ -542,6 +544,7 @@ impl DashboardView {
                 .filter(|p| !crate::scheduler::PoolId::is_implicit_name(&p.name))
                 .map(|p| p.name.clone())
                 .collect(),
+            history_loading: doc.history_loading,
             health: doc.health.as_ref().map(|h| super::activity::HealthCounts {
                 requests: h.requests,
                 errors: h.errors,

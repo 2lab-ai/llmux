@@ -77,6 +77,8 @@ struct HubState {
     /// rule as `persist_path`: a hub built with `default()` opens no database,
     /// so unit tests can never touch the user's real `usage.sqlite3`.
     usage_store: Option<std::sync::Arc<crate::key_usage::KeyUsageStore>>,
+    /// The requests of before this start are not all counted yet.
+    history_loading: bool,
     /// Each tenant's most recent served request, by tenant id — the
     /// `last_served` of `GET /llmux/me` (`.prd/28` trace T4 3d). Live folds
     /// only: hydrated history never passes [`DashboardHub::apply_classified`],
@@ -113,6 +115,7 @@ impl Default for DashboardHub {
                 console: LogConsole::new(crate::tui::logs::LOG_CONSOLE_CAPACITY),
                 persist_path: None,
                 usage_store: None,
+                history_loading: false,
                 last_served: HashMap::new(),
             }),
             account_history: crate::account_history::AccountHistory::default(),
@@ -150,7 +153,9 @@ impl DashboardHub {
             .and_then(|p| std::fs::metadata(p).ok())
             .map(|m| m.len())
             .unwrap_or(0);
-        self.lock().persist_path = path;
+        let mut state = self.lock();
+        state.persist_path = path;
+        state.history_loading = cut > 0;
         cut
     }
 
@@ -178,6 +183,7 @@ impl DashboardHub {
         let loaded = history.load_persisted_prefix(path, up_to);
         let now = SystemTime::now();
         let mut state = self.lock();
+        state.history_loading = false;
         match loaded {
             Ok(()) => {
                 let merged = state.log.merge_history_behind(history);
@@ -378,6 +384,7 @@ impl DashboardHub {
             poll_health: state.poll_health.clone(),
             account_history: self.account_history.snapshot(),
             health: state.log.health_counts(now),
+            history_loading: state.history_loading,
             in_flight: state.log.in_flight().to_vec(),
             completed: state.log.completed().take(ACTIVITY_TAIL).cloned().collect(),
             account_totals: state.log.totals_map(),
@@ -424,6 +431,7 @@ pub(crate) struct HubView {
     /// (glance-triage). From the log's dedicated sample deque, NOT the
     /// capacity-bounded completed ring.
     pub health: super::tui::activity::HealthCounts,
+    pub history_loading: bool,
     pub in_flight: Vec<InFlight>,
     /// Newest first (activity renders newest-top).
     pub completed: Vec<Completed>,
@@ -743,6 +751,10 @@ pub struct DashboardDoc {
     /// unavailable err surface — never as a fabricated healthy 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<HealthDoc>,
+    /// The daemon is still reading the requests of before its start: every
+    /// sum in this document is too low.
+    #[serde(default)]
+    pub history_loading: bool,
     /// Derived session titles (TUI UI-3 U2): client `user_id` → the first
     /// plain user-input excerpt seen for it. Additive: absent in older docs →
     /// empty map, rows just render without a session label.
@@ -2665,6 +2677,7 @@ pub(crate) fn dashboard_doc(
         client_keys: meta.client_keys.clone(),
         windowed: windowed_docs(hub),
         activity,
+        history_loading: hub.history_loading,
         health: Some(HealthDoc {
             requests: hub.health.requests,
             errors: hub.health.errors,
@@ -5480,7 +5493,10 @@ mod tests {
         // AND appends to the same file past the cut.
         hub.apply_event(finished_for(3, "live"), now());
 
+        let loading = || hub.view(SystemTime::now()).history_loading;
+        assert!(loading(), "its sums are too low until then");
         hub.hydrate_persisted(Some(&path), cut);
+        assert!(!loading());
 
         let view = hub.view(now());
         assert_eq!(
