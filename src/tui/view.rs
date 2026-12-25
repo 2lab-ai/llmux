@@ -1080,6 +1080,19 @@ mod tests {
         assert_eq!(view2.in_flight[0].client_name, None);
     }
 
+    /// An older daemon sends no such field: its sums are taken as they are.
+    #[test]
+    fn from_doc_carries_that_the_history_is_still_read() {
+        let loading = |json| {
+            let doc: DashboardDoc = serde_json::from_value(json).expect("parse doc");
+            DashboardView::from_doc(&doc).history_loading
+        };
+        assert!(!loading(doc_json()));
+        let mut json = doc_json();
+        json["history_loading"] = true.into();
+        assert!(loading(json));
+    }
+
     #[test]
     fn from_doc_round_trips_the_event_banners() {
         // The event banners ride the doc from the daemon's live holder, so both

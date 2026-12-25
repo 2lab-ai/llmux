@@ -5654,10 +5654,14 @@ mod tests {
         let bad = path.join("activity.jsonl"); // parent is a FILE → open fails
 
         let hub = DashboardHub::default();
+        // The file was there at the start and cannot be read any more.
+        assert!(hub.arm_persistence(Some(path.clone())) > 0);
         hub.apply_event(finished_for(1, "live"), now());
+        assert!(hub.view(now()).history_loading);
         hub.hydrate_persisted(Some(&bad), 999);
 
         let view = hub.view(now());
+        assert!(!view.history_loading, "nothing more will come");
         assert_eq!(view.global_totals.requests, 1, "live state untouched");
         match &view.completed[0].body {
             CompletedBody::Note { text, error } => {
