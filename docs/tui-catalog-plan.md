@@ -3,6 +3,8 @@
 **In one line:** every catalog entry that fits the dashboard is done. It landed in five pull requests (#231, #233, #234,
 #235, #236); the four entries that do not fit say why. Tracker: https://github.com/2lab-ai/llmux/issues/232.
 
+> The dashboard was rebuilt on 2026-12-25 ([spec](../.prd/34-tui-screens.md)): the panes and tabs named below are gone, the components are still what it is drawn with.
+
 **How to read this:** the map below says where each catalog entry landed. The table after it gives, for every entry,
 what llmux drew before, what the person at the terminal sees now, and the pull request. Evidence (file and line,
 captured frames) is in the two research reports named at the end.

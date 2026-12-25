@@ -8,17 +8,16 @@
 //! that already names an RGB colour (the model-name gradients, the
 //! endpoint-origin rows) keeps it.
 //!
-//! One thing cannot be read off the finished frame: on the cursor row a
-//! gauge's reversed fill and a reversed word are the same cell. So the
-//! accounts table draws its gauges through [`solid_fill`] under `new`, and
-//! every reversed cell [`paint`] meets is a selection or a caret.
+//! Bars and trends are block glyphs, left out of a selected row's reverse
+//! video (`screens::kit::select`): every reversed cell [`paint`] meets is a
+//! selection, the open tab or a caret, and a bar between reversed cells lies
+//! on the selection too.
 
 use std::collections::HashMap;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier};
-use ratatui::text::Line;
 use twolab_tui::color::{best_color, ColorLevel, Rgb};
 
 use super::ui::{ClickTarget, MainChrome, Surface};
@@ -48,8 +47,6 @@ impl Token {
 
 /// The frame under everything.
 pub(super) const BG: Token = Token::new((0x0d, 0x08, 0x1a), 232);
-/// The body of a tab drawn over MAIN.
-pub(super) const PANEL: Token = Token::new((0x14, 0x0d, 0x25), 233);
 /// The body of a modal, a card, a menu or a toast.
 pub(super) const RAISED: Token = Token::new((0x21, 0x14, 0x31), 234);
 /// A selected row or item.
@@ -77,25 +74,6 @@ pub(super) const BLUE: Token = Token::new((0x7e, 0x9c, 0xfa), 111);
 /// the grey of an OpenAI row, and the two origins must stay apart.
 const GOOGLE_INDEXED: Color = Color::Indexed(17);
 
-/// A gauge's line with its reverse-video fill as a background instead: the
-/// level's colour behind the frame's own dark. The fill then says of itself
-/// what it is, also on a reversed row, where the row's reverse would hide it.
-pub(super) fn solid_fill(mut line: Line<'static>) -> Line<'static> {
-    for span in &mut line.spans {
-        if let (true, Some(level)) = (
-            span.style.add_modifier.contains(Modifier::REVERSED),
-            span.style.fg,
-        ) {
-            span.style = span
-                .style
-                .bg(level)
-                .fg(Color::Black)
-                .remove_modifier(Modifier::REVERSED);
-        }
-    }
-    line
-}
-
 /// The token a terminal-palette colour stands for; `None` for a colour that
 /// is already fixed. Every named colour has its arm, so a hue added to the
 /// palette is given a token here.
@@ -121,18 +99,16 @@ fn surfaces(main: &MainChrome) -> (Vec<(Rect, Token)>, Vec<Rect>) {
     let (mut grounds, mut tabs) = (Vec::new(), Vec::new());
     for (rect, target) in main.hits.iter() {
         match target {
-            ClickTarget::Surface(Surface::Overlay) => grounds.push((rect, PANEL)),
             ClickTarget::Surface(Surface::Menu | Surface::Card) | ClickTarget::Toast(_) => {
                 grounds.push((rect, RAISED));
             }
-            ClickTarget::Tab(_) | ClickTarget::RawTab(_) => tabs.push(rect),
+            ClickTarget::RawTab(_) => tabs.push(rect),
             // `Surface::Modal` is the whole screen a modal holds; its popup
             // is in the modal's own layout.
             _ => {}
         }
     }
-    let text_modals = [&main.input_modal, &main.account_modal];
-    let popups = text_modals.into_iter().flatten().map(|m| m.outer);
+    let popups = main.account_modal.iter().map(|m| m.outer);
     let viewer = main.raw_modal.iter().map(|m| m.area);
     grounds.extend(popups.chain(viewer).map(|rect| (rect, RAISED)));
     (grounds, tabs)
@@ -174,12 +150,18 @@ pub(super) fn paint(buf: &mut Buffer, main: Option<&MainChrome>, level: ColorLev
                 reversed[i..i + glyph_cells(cell.symbol())].fill(true);
             }
         }
+        let mut selected = false;
         for (i, x) in (area.left()..area.right()).enumerate() {
             let at = Position::new(x, y);
             let cell = &mut buf[(x, y)];
             // DIM is quiet text, and everything behind a modal.
             let quiet = cell.modifier.contains(Modifier::DIM);
             let plain = cell.bg == Color::Reset;
+            // A bar on a selected row is left out of the reverse: its ground
+            // is the row's all the same.
+            let block_cell = super::screens::kit::is_block(cell.symbol());
+            let on_selection = reversed[i] || (block_cell && i > 0 && selected);
+            selected = on_selection;
             // A solid block: a caret, which is one reversed glyph on its own,
             // or the open tab.
             let block = reversed[i] && plain && !quiet;
@@ -190,7 +172,7 @@ pub(super) fn paint(buf: &mut Buffer, main: Option<&MainChrome>, level: ColorLev
                 Some(TEXT)
             } else if open_tab {
                 Some(MAGENTA)
-            } else if plain && reversed[i] {
+            } else if plain && on_selection {
                 Some(SELECTION)
             } else if plain {
                 let ground = grounds.iter().rev().find(|(rect, _)| rect.contains(at));
@@ -202,7 +184,12 @@ pub(super) fn paint(buf: &mut Buffer, main: Option<&MainChrome>, level: ColorLev
             let fg = if caret || open_tab {
                 Some(BG)
             } else if quiet {
-                Some(MUTED)
+                // A bar's empty part is a ground, not text.
+                Some(match (block_cell, on_selection) {
+                    (true, true) => BG,
+                    (true, false) => SELECTION,
+                    _ => MUTED,
+                })
             } else {
                 token(cell.fg)
             };
@@ -256,7 +243,6 @@ mod tests {
         for level in LEVELS {
             let grounds = [
                 ("bg", BG.color(level)),
-                ("panel", PANEL.color(level)),
                 ("raised", RAISED.color(level)),
                 ("selection", SELECTION.color(level)),
                 ("openai row", fixed(OPENAI_ROW, level)),
@@ -310,7 +296,6 @@ mod tests {
         };
         apart(&[
             BG.color(level),
-            PANEL.color(level),
             RAISED.color(level),
             SELECTION.color(level),
             fixed(OPENAI_ROW, level),
@@ -451,35 +436,31 @@ mod tests {
         assert_eq!(buf[(4, 0)].fg, MUTED.color(ColorLevel::TrueColor));
     }
 
-    /// A gauge's fill reaches the frame as a background: in the level's
-    /// colour with dark text on it, and faint behind a modal.
+    /// A bar keeps its colour on a selected row and lies on the row's
+    /// ground; its empty part is a groove in either ground.
     #[test]
-    fn tui_theme_gauge_fills_are_blocks_of_their_level() {
-        let fill = Style::new()
-            .fg(Color::Green)
-            .add_modifier(Modifier::REVERSED | Modifier::BOLD);
-        let rest = Style::new().fg(Color::Green);
-        let line = solid_fill(Line::from(vec![
-            ratatui::text::Span::styled("2d", fill),
-            ratatui::text::Span::styled(" 3h", rest),
-        ]));
-        assert_eq!(line.spans[1].style, rest, "the empty part is as it was");
-        let style = line.spans[0].style;
-        assert_eq!(
-            (style.fg, style.bg),
-            (Some(Color::Black), Some(Color::Green))
-        );
-        assert!(style.sub_modifier.contains(Modifier::REVERSED));
-        assert!(style.add_modifier.contains(Modifier::BOLD));
-        // On the cursor row the row's own reverse is under it.
-        let row = Style::new().add_modifier(Modifier::REVERSED);
-        let mut buf = Buffer::empty(Rect::new(0, 0, 5, 1));
-        buf.set_style(buf.area, row);
-        buf.set_line(0, 0, &line, 5);
+    fn tui_theme_a_bar_reads_the_same_on_a_selected_row() {
+        use crate::tui::screens::kit::{bar_spans, select, Bar};
+        let mut buf = Buffer::empty(Rect::new(0, 0, 8, 2));
+        for y in 0..2 {
+            let bar = Bar {
+                share: 0.5,
+                even: None,
+                color: Color::Green,
+            };
+            buf.set_string(0, y, "ab", Style::new());
+            buf.set_line(2, y, &bar_spans(bar, 4).into(), 4);
+        }
+        select(&mut buf, Rect::new(0, 1, 8, 1));
         paint(&mut buf, None, ColorLevel::TrueColor);
-        assert_eq!(colors(&buf, 0), pair(BG, SUCCESS));
-        assert_eq!(colors(&buf, 1), pair(BG, SUCCESS));
-        let behind = painted(&[("2", style.add_modifier(Modifier::DIM))]);
-        assert_eq!(colors(&behind, 0), pair(MUTED, SELECTION));
+        let at = |x: u16, y: u16| {
+            let cell = &buf[(x, y)];
+            (cell.fg, cell.bg)
+        };
+        assert_eq!(at(2, 0), pair(SUCCESS, BG));
+        assert_eq!(at(5, 0), pair(SELECTION, BG), "the empty part");
+        assert_eq!(at(2, 1), pair(SUCCESS, SELECTION));
+        assert_eq!(at(5, 1), pair(BG, SELECTION));
+        assert_eq!(at(7, 1).1, pair(TEXT, SELECTION).1, "and on behind it");
     }
 }
