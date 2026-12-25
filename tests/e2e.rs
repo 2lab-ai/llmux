@@ -10369,10 +10369,8 @@ async fn a_turn_that_failed_is_continued_by_the_next_attempt() {
     assert_eq!(sent[2], sent[1]);
 }
 
-/// Claude Code asks what an agent is doing with the agent's whole conversation.
-/// The last steps are enough, unless the API disagrees.
-#[tokio::test]
-async fn a_progress_question_carries_the_last_steps_only() {
+/// What Claude Code asks for the line about a background agent.
+fn progress_question() -> serde_json::Value {
     let mut messages = vec![serde_json::json!({"role": "user", "content": "Fix the build."})];
     for step in 0..40 {
         let id = format!("toolu_{step}");
@@ -10385,11 +10383,57 @@ async fn a_progress_question_carries_the_last_steps_only() {
     }
     messages.push(serde_json::json!({"role": "user", "content":
         "Describe your most recent action in 3-5 words using present tense (-ing)."}));
-    let body = serde_json::json!({
+    serde_json::json!({
         "model": "claude-opus-5-6", "max_tokens": 100, "stream": true,
         "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
         "messages": messages,
+    })
+}
+
+#[tokio::test]
+async fn progress_questions_stay_whole_without_threads() {
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn_config(Config {
+        upstream: mock.base_url(),
+        accounts: vec![oauth_account("a", "at-a")],
+        proxy: llmux::config::ProxyConfig {
+            claude_threads: llmux::config::ClaudeThreads::Off,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let body = progress_question();
+    let client = reqwest::Client::new();
+    let answer = post_messages(&client, &proxy, &body.to_string()).await;
+    assert_eq!(answer.status(), 200);
+    let sent = sent_bodies(&mock);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["messages"], body["messages"]);
+}
+
+/// An error that is not about the request is no reason to send megabytes.
+#[tokio::test]
+async fn a_failed_progress_question_is_not_sent_whole() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::ClientError {
+        status: 500,
+        body: "{}".into(),
     });
+    let proxy = threaded_proxy(&mock).await;
+    let body = progress_question().to_string();
+    let answer = post_messages(&reqwest::Client::new(), &proxy, &body).await;
+    assert_eq!(answer.status(), 502);
+    let sent = sent_bodies(&mock);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].to_string().len() < 12_000);
+}
+
+/// Claude Code asks what an agent is doing with the agent's whole conversation.
+/// The last steps are enough, unless the API disagrees.
+#[tokio::test]
+async fn a_progress_question_carries_the_last_steps_only() {
+    let body = progress_question();
     let refused = ScriptedResponse::ClientError {
         status: 400,
         body: r#"{"type":"error","error":{"type":"invalid_request_error","message":"no"}}"#.into(),

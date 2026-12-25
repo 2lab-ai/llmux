@@ -146,8 +146,9 @@ fn a_new_thread_carries_the_request_as_it_came() {
 fn an_answer_is_continued_until_there_is_a_next_one() {
     let threads = after_first_turn();
     assert_eq!(plan(&threads, &second_turn()), continues());
-    assert_eq!(plan(&threads, &second_turn()), continues());
     let turn = read(&second_turn()).expect("turn");
+    threads.forget(&turn, &account("another"));
+    assert_eq!(plan(&threads, &second_turn()), continues());
     let answer = Answer::read(ANSWER_EVENTS.as_bytes(), true).expect("answer");
     threads.record(
         &turn,

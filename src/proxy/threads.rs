@@ -269,7 +269,7 @@ impl Threads {
     }
 
     /// Decide how `turn` goes out on `account`. An answer can be continued only
-    /// once, but it stays known until [`Self::record`]: when this attempt breaks
+    /// once, but it stays known until [`Self::forget`]: when this attempt breaks
     /// off, the client's next one continues it again. The API then goes on, or
     /// refuses in a few bytes when the first attempt did reach it. Sending the
     /// whole conversation right away would put megabytes on a line that has just
@@ -294,6 +294,17 @@ impl Threads {
         }
     }
 
+    /// The answer before `turn` cannot be continued any more: it has a next one,
+    /// or the API refused.
+    pub fn forget(&self, turn: &Turn, account: &AccountId) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(before) = &turn.before {
+            if entries.get(before).is_some_and(|e| e.account == *account) {
+                entries.remove(before);
+            }
+        }
+    }
+
     /// Remember the conversation `answer` completes, so the next turn can go on
     /// from it.
     pub fn record(
@@ -309,10 +320,7 @@ impl Threads {
             Plan::Create { strikes } => (true, *strikes),
             Plan::Continue { .. } => (true, 0),
         };
-        if let Some(before) = &turn.before {
-            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-            entries.remove(before);
-        }
+        self.forget(turn, account);
         self.insert(
             turn.after(&answer.content),
             Entry {

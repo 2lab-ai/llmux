@@ -761,8 +761,11 @@ impl ForwardContext {
 
     /// Who goes first when the line to the upstream is full.
     fn priority(&self) -> Priority {
-        let monitor = |route: &Route| route.is_monitor();
-        if self.auto_classifier.as_ref().is_some_and(monitor) {
+        if self
+            .auto_classifier
+            .as_ref()
+            .is_some_and(|r| r.is_monitor())
+        {
             return Priority::Now;
         }
         match self.kind.as_deref() {
@@ -4514,6 +4517,7 @@ impl Threaded {
                 condense_error_body(&body)
             ));
             self.known.count_refused(req.body.len());
+            self.known.forget(&self.turn, account);
             tracing::debug!(%account, sent = ?self.plan, ?next, "message thread refused");
             self.plan = next;
             req = self.request();
