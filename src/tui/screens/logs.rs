@@ -196,7 +196,7 @@ impl Logs {
     fn shows(&self, line: &LogLine) -> bool {
         // What is asked for by name is looked for in folded kinds too. A
         // level names none: "warnings" are those that are not routine.
-        let named = |word: &str| !word.starts_with("level:");
+        let named = |word: &str| !word.trim_start_matches('-').starts_with("level:");
         if self.query.split_whitespace().any(named) {
             return self.filter.passes(|field, value| holds(line, field, value));
         }
@@ -835,6 +835,8 @@ mod tests {
         assert_eq!(shown(&logs), ["poll failed", "account switched"]);
         logs.set_query("level:warn");
         assert_eq!(shown(&logs), ["poll failed"]);
+        logs.set_query("-level:error");
+        assert_eq!(shown(&logs), ["poll failed", "account switched"]);
         logs.set_query("level:warn lossy");
         assert_eq!(shown(&logs), [text]);
     }
