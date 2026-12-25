@@ -153,6 +153,8 @@ pub(crate) struct DashboardView {
     /// = no telemetry: the verdict skips storm detection and renders the err
     /// surface as unavailable — never a fabricated healthy zero.
     pub health: Option<super::activity::HealthCounts>,
+    /// The sums are too low: the daemon still reads its old requests.
+    pub history_loading: bool,
 }
 
 fn ms_time(ms: u64) -> SystemTime {
@@ -542,6 +544,7 @@ impl DashboardView {
                 .filter(|p| !crate::scheduler::PoolId::is_implicit_name(&p.name))
                 .map(|p| p.name.clone())
                 .collect(),
+            history_loading: doc.history_loading,
             health: doc.health.as_ref().map(|h| super::activity::HealthCounts {
                 requests: h.requests,
                 errors: h.errors,
@@ -1075,6 +1078,19 @@ mod tests {
         assert_eq!(view2.in_flight[0].tenant, None);
         assert_eq!(view2.in_flight[0].excerpt, None);
         assert_eq!(view2.in_flight[0].client_name, None);
+    }
+
+    /// An older daemon sends no such field: its sums are taken as they are.
+    #[test]
+    fn from_doc_carries_that_the_history_is_still_read() {
+        let loading = |json| {
+            let doc: DashboardDoc = serde_json::from_value(json).expect("parse doc");
+            DashboardView::from_doc(&doc).history_loading
+        };
+        assert!(!loading(doc_json()));
+        let mut json = doc_json();
+        json["history_loading"] = true.into();
+        assert!(loading(json));
     }
 
     #[test]

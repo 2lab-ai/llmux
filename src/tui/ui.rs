@@ -3310,6 +3310,7 @@ pub(crate) mod tests_support {
             named_pools: Vec::new(),
             auth_history: Default::default(),
             health: Default::default(),
+            history_loading: false,
             session_labels: Default::default(),
             pid: 1,
             uptime: Duration::from_secs(1),

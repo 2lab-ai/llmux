@@ -51,7 +51,7 @@ The pictures here are drawn with invented accounts and amounts.
 
 Three keys work everywhere. `:` finds a screen, an action or a setting by name: `:` `codex effort` `Enter` opens the list of efforts. `?` lists the keys of the open screen. `q` quits. The bottom row shows the keys of the open screen, as many as fit; `… +N more` counts the rest.
 
-The top row says what is wrong now, worst first: as much as fits, and how much more there is. `!` lists it all. With nothing wrong it says `All good`. An account you paused is never on that list. If the daemon stops answering, the row says how old the screen is and the dashboard keeps trying.
+The top row says what is wrong now, worst first: as much as fits, and how much more there is. `!` lists it all. With nothing wrong it says `All good`. An account you paused is never on that list. After a start the daemon answers at once and reads its old requests in the background; until that is done, or has failed, the row says `Still reading old requests, the sums are too low`. If the daemon stops answering, the row says how old the screen is and the dashboard keeps trying.
 
 ### Home
 
@@ -712,6 +712,7 @@ change, restart the daemon separately and update the service's `LLMUX_URL`.
 
 Only one process can own port 3456 — normally the background daemon created by `llmux run`. To inspect it:
 
+- `history_loading` in the dashboard document is `true` from the start of the daemon until its old requests are read or the read failed: totals, costs and speeds are too low until then. An older daemon does not send it.
 - `llmux dashboard` polls `GET /llmux/dashboard` once a second and draws the same screens as `llmux server` does in its own terminal. Each poll transfers only what changed since the last one, compressed: about 1 KB instead of the whole document (2 MB on a busy daemon). The first poll, and any poll after the daemon restarted, transfers the whole document compressed. An older daemon, or an older client, exchanges the whole document as before. When the connection drops, the top row says so and how old the screen is, and the dashboard keeps trying. Until the first document arrives the screen shows a spinner and how long it has been trying — `⠋ connecting to daemon — retrying… (42s) - q quit`; `q` quits. With `LLMUX_REDUCED_MOTION` set to any non-empty value that spinner holds still and its label is plain bold (the count still runs).
 - `llmux server`, when a llmux daemon already owns the port, prints `daemon already running (pid N) — attaching…` and enters attach mode instead of failing with `Address already in use`.
 - A foreign process on the port remains a clean error and is never overwritten.

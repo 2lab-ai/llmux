@@ -191,6 +191,10 @@ pub(crate) fn health_verdict(view: &DashboardView, now: SystemTime) -> Vec<Condi
         let text = format!("A login ends in {}", super::screens::pace::span(left));
         found(VerdictLevel::Warn, text, Some(account));
     }
+    if view.history_loading {
+        let text = "Still reading old requests, the sums are too low".to_string();
+        found(VerdictLevel::Warn, text, None);
+    }
     // No telemetry is no evidence of health.
     if view.health.is_none() {
         let text = "This daemon is older than the dashboard: run `llmux restart`".to_string();
@@ -737,6 +741,22 @@ mod tests {
         assert_eq!(
             found(&unreached)[0].1,
             "36 of 500 requests failed in 5 minutes"
+        );
+    }
+
+    /// After a start the day's cost is a few cents until the old requests are
+    /// read: the header says so, or it looks like the truth.
+    #[test]
+    fn sums_that_are_too_low_are_said_to_be() {
+        let mut view = view_with(pool(vec![account("a")]), HealthCounts::default());
+        assert_eq!(found(&view), vec![]);
+        view.history_loading = true;
+        assert_eq!(
+            found(&view),
+            vec![(
+                VerdictLevel::Warn,
+                "Still reading old requests, the sums are too low".into()
+            )]
         );
     }
 
