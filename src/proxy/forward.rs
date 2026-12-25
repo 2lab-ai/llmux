@@ -1460,6 +1460,7 @@ fn compatibility_gate(
         // warning (never a user-visible error).
         tracing::warn!(
             provider = %group,
+            id = ctx.activity_id,
             request_id = ctx.request_id,
             omitted = %report.omitted_fields.join(","),
             warnings = %report.warnings.join(","),
@@ -2151,6 +2152,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     }
                     if exhaust_parks > 0 {
                         tracing::info!(
+                            id = ctx.activity_id,
                             parks = exhaust_parks,
                             parked_ms = exhaust_parked.as_millis() as u64,
                             "exhaustion grace parks did not outlast the burst; answering transient 502"
@@ -2211,6 +2213,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         );
         if let Some(mismatch) = mismatch {
             tracing::error!(
+                id = ctx.activity_id,
                 account = %account, ?group, ?leased_group, ?lane,
                 "routing bug: leased account does not match the request's lanes"
             );
@@ -2231,6 +2234,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         }
         // One-line routing trace: model → group → pool → account.
         tracing::info!(
+            id = ctx.activity_id,
             model = ctx.model.as_deref().unwrap_or("<none>"),
             group = group.map(|g| g.as_str()).unwrap_or("legacy"),
             pool = %lane.pool,
@@ -2946,7 +2950,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             Ok(response) => response,
             Err(err) => match classify_send_error(&err) {
                 UpstreamSignal::Transient => {
-                    tracing::warn!(account = %account, error = %err, "transient upstream error");
+                    tracing::warn!(id = ctx.activity_id, account = %account, error = %err, "transient upstream error");
                     ctx.log(format!("=== ERROR ===\ntransient: {err}"));
                     ctx.flush_log(state);
                     state.emit(ActivityEvent::Error {
@@ -2961,7 +2965,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     // health-degrading event is record_auth_failure — it
                     // doubles as the generic "errored, needs attention"
                     // marker; a credential update heals it), switch.
-                    tracing::warn!(account = %account, error = %err, "persistent upstream error; switching");
+                    tracing::warn!(id = ctx.activity_id, account = %account, error = %err, "persistent upstream error; switching");
                     ctx.log(format!("=== ERROR ===\npersistent: {err}"));
                     // Guarded: this verdict belongs to the credential the lease
                     // pinned, not to whatever replaced it (relogin-trace B1).
@@ -3064,6 +3068,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 let retry_after = match retry_after {
                     None if served == BackendGroup::Grok && grok_free_usage_exhausted(&detail) => {
                         tracing::info!(
+                            id = ctx.activity_id,
                             account = %account,
                             "grok free usage exhausted; parking ~24h (estimated rolling window)"
                         );
@@ -3078,6 +3083,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                         let wait = gemini_retry_after(&body);
                         if wait.is_some() && gemini_stated_delay(&body).is_none() {
                             tracing::info!(
+                                id = ctx.activity_id,
                                 account = %account,
                                 "gemini quota exhausted; parking ~1h (estimated, no retry delay)"
                             );
@@ -3230,6 +3236,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                                 // 502s the very request we parked to rescue.
                                 switches = 0;
                                 tracing::info!(
+                                    id = ctx.activity_id,
                                     parks = exhaust_parks,
                                     parked_ms = exhaust_parked.as_millis() as u64,
                                     candidates,
@@ -3247,6 +3254,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                             // path, so the client retries promptly instead of
                             // honoring a bogus quota-exhausted wait.
                             tracing::info!(
+                                id = ctx.activity_id,
                                 parks = exhaust_parks,
                                 parked_ms = exhaust_parked.as_millis() as u64,
                                 "429-burst sweep parks did not outlast the burst; answering transient 502"
@@ -3383,7 +3391,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 let status = response.status();
                 let headers_log = format_headers(response.headers());
                 let detail = upstream_error_detail(response).await;
-                tracing::warn!(account = %account, %status, "upstream 5xx; closing client connection");
+                tracing::warn!(id = ctx.activity_id, account = %account, %status, "upstream 5xx; closing client connection");
                 ctx.log(format!(
                     "=== RESPONSE {status} (transient) ===\n{headers_log}\n{detail}"
                 ));
@@ -3398,7 +3406,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             UpstreamSignal::Persistent => {
                 let status = response.status();
                 let detail = upstream_error_detail(response).await;
-                tracing::warn!(account = %account, %status, "SDK account rejected; switching");
+                tracing::warn!(id = ctx.activity_id, account = %account, %status, "SDK account rejected; switching");
                 ctx.log(format!(
                     "=== RESPONSE {status} (account rejected) ===\n{detail}"
                 ));
@@ -4563,7 +4571,7 @@ impl Shortened {
         if !matches!(status.as_u16(), 400 | 404 | 413 | 422) {
             return Ok((response, req));
         }
-        tracing::info!(%status, "shortened progress request refused, sending it whole");
+        tracing::info!(id = ctx.activity_id, %status, "shortened progress request refused, sending it whole");
         let response = uplinks
             .send(endpoint, &self.whole, priority, &mut ctx.dispatched)
             .await?;
@@ -4721,7 +4729,7 @@ async fn relay(
                     timing.saw_error_event,
                 );
                 if let Some(error) = error.as_ref().filter(|_| upstream_error) {
-                    tracing::warn!(%account, %error, "upstream broke off in the middle of an answer");
+                    tracing::warn!(id = activity_id, %account, %error, "upstream broke off in the middle of an answer");
                 }
                 totals.record_usage(&account, &usage);
                 // Best-effort: write the raw record from the FULL raw-io tee
@@ -4810,7 +4818,7 @@ async fn relay(
                 // Body died before we sent anything to the client —
                 // transient per the taxonomy (client retries).
                 let err = error_chain(&err);
-                tracing::warn!(%account, error = %err, "upstream body read failed");
+                tracing::warn!(id = ctx.activity_id, %account, error = %err, "upstream body read failed");
                 ctx.log(format!("=== ERROR ===\nbody read failed: {err}"));
                 ctx.flush_log(state);
                 ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
@@ -5166,7 +5174,7 @@ async fn relay_translate(
             && status == StatusCode::FORBIDDEN
             && gemini_tos_suspended(&bytes)
         {
-            tracing::warn!(account = %account, "gemini 403: Google suspended Antigravity access (ToS); benching");
+            tracing::warn!(id = ctx.activity_id, account = %account, "gemini 403: Google suspended Antigravity access (ToS); benching");
             state.record_auth_failure(
                 &account,
                 lease.fingerprint(),
@@ -5332,7 +5340,7 @@ async fn relay_translate(
                     timing.saw_error_event,
                 );
                 if let Some(error) = error.as_ref().filter(|_| upstream_error) {
-                    tracing::warn!(%account, %error, "upstream broke off in the middle of an answer");
+                    tracing::warn!(id = activity_id, %account, %error, "upstream broke off in the middle of an answer");
                 }
                 totals.record_usage(&account, &usage);
                 // Raw-io capture: request + the FULL emitted-SSE tee (best-effort;
@@ -5486,7 +5494,7 @@ async fn relay_translate(
             Err(err) => {
                 // Nothing was sent to the client yet — transient.
                 let err = error_chain(&err);
-                tracing::warn!(%account, error = %err, "codex upstream stream failed");
+                tracing::warn!(id = ctx.activity_id, %account, error = %err, "codex upstream stream failed");
                 ctx.log(format!("=== ERROR ===\ncodex stream read failed: {err}"));
                 ctx.flush_log(state);
                 trace.write_error(

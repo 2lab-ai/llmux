@@ -21,14 +21,18 @@ const doc = {
 const fields = rows(doc);
 const field = id => fields.find(f => f.id === id);
 const change = (id, raw) => edit(field(id), raw);
-const rust = path => readFileSync(new URL('../../src/tui/' + path, import.meta.url), 'utf8');
+const table = readFileSync(new URL('../../src/settings.rs', import.meta.url), 'utf8');
+// Key in the config file -> when a change applies, from the daemon's own table.
+const daemon = new Map([...table.matchAll(/^    (now|restart)\(\s*"([\w.]+)"/gm)].map(([, when, key]) => [key, when === 'now' ? 'Live' : 'Restart']));
+const keyOf = f => ({ settings: settings[f.name]?.[0], codex: 'codex.' + f.name, grok: 'grok.' + f.name, 'scheduler-mode': 'scheduler.mode' })[f.action];
 
-test('every active Rust Config action maps to one web control with the same apply time', () => {
-  const source = rust('ui.rs').split('fn config_rows(')[1].split('\n}')[0];
-  const tui = [...source.matchAll(/state:\s*CfgState::(\w+),\s*note:[^\n]*\n\s*action:\s*Some\(ConfigAction::(\w+)\)/g)];
-  assert.equal(tui.length, [...source.matchAll(/action:\s*Some\(/g)].length);
-  assert.equal(tui.length, 24);
-  assert.deepEqual(fields.map(f => [f.id, f.timing]).sort(), tui.map(([, timing, id]) => [id, timing]).sort());
+test('every web control changes a setting the daemon has, with the same apply time', () => {
+  assert.ok(daemon.size > 50, 'the table was read');
+  assert.equal(fields.length, 24);
+  for (const f of fields.filter(f => f.timing !== 'Session')) {
+    assert.ok(daemon.has(keyOf(f)), f.id + ' has no setting ' + keyOf(f));
+    assert.equal(f.timing, daemon.get(keyOf(f)), f.id);
+  }
   assert.deepEqual(fields.filter(f => f.action === 'settings').map(f => f.name).sort(), Object.keys(settings).sort());
   for (const f of fields) {
     assert.ok(!f.locked, f.id);
@@ -59,8 +63,8 @@ test('missing provider, custom model, bypass and all TUI efforts have distinct s
   assert.equal(edit(custom, 'custom'), null);
   assert.ok(edit(custom, 'other').error);
   for (const name of ['Codex', 'Grok']) {
-    const efforts = rust('mod.rs').split('const ' + name.toUpperCase() + '_EFFORTS:')[1].split('];')[0];
-    const values = [...efforts.matchAll(/"([^"]*)"/g)].map(m => m[1]);
+    const efforts = table.split('const ' + name.toUpperCase() + '_EFFORT:')[1].split(']);')[0];
+    const values = ['', ...[...efforts.matchAll(/\("([^"]*)"/g)].map(m => m[1])];
     assert.deepEqual(field(name + 'Effort').options.map(o => o.value), values);
   }
   assert.equal(change('CodexEffort', '').value, '');

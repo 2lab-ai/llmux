@@ -10,13 +10,13 @@ The config file is written with mode `0600`. Updates use atomic read-merge-write
 
 | Path | What |
 |---|---|
-| `~/.config/llmux/usage.sqlite3` | Durable per-tenant keys usage (the `K` tab's windows/filters). `llmux-preview` builds use `~/.config/llmux-preview/usage.sqlite3`, so the two channels never share history. |
+| `~/.config/llmux/usage.sqlite3` | Durable per-tenant keys usage (the Usage screen's client-key table). `llmux-preview` builds use `~/.config/llmux-preview/usage.sqlite3`, so the two channels never share history. |
 | `<config dir>/<config stem>/usage.sqlite3` | Where the store moves when `$LLMUX_CONFIG` points at a non-default file — e.g. `LLMUX_CONFIG=/tmp/x/alt.json` → `/tmp/x/alt/usage.sqlite3`. An alternate config therefore never reads or writes your real history. |
 
 The usage database is created `0600` inside a `0700` directory and stores
 request METADATA only — timestamp, tenant id, backend group, served model,
 status, token counts. No prompts, no responses, no credentials. Deleting it
-loses only the keys tab's history (the daemon recreates it and re-imports
+loses only the client-key table's history (the daemon recreates it and re-imports
 whatever `activity.jsonl` still holds); everything else keeps working.
 
 ## Example
@@ -242,7 +242,7 @@ For Claude Code model-selection details, including `gpt-6.2-sol[1m]` and the lon
 
 ## Grok request shaping
 
-Grok settings are configurable in the config file and adjustable live from the dashboard — click the Grok group's `effort:` value on the settings bar, or edit the rows in the config tab (`c`). There is no `fast` knob — xAI has no service tier.
+Grok settings are configurable in the config file and adjustable live on the dashboard's Settings screen (`7`). There is no `fast` knob — xAI has no service tier.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -421,11 +421,11 @@ This differs from demo mode: demo mode uses stable fake identities and suppresse
 ```
 
 - `"new"`: dark violet with pink, cyan and lime accents. This is the default. A config without the key, including one written before this version, uses it, and llmux does not add the key for you.
-- `"classic"`: your terminal's own colours, exactly as the dashboard looked before themes. Set this to keep the old look.
+- `"classic"`: your terminal's own colours.
 
 Any other value stops the config from loading, with an error that names `tui_theme`. That includes the wrong case and `null`.
 
-Change it live in the dashboard's config tab (`display` · `theme`), in the web console, or with `POST /llmux/settings {"tui_theme": "classic"}`. It is saved and applied without a restart. An edit to the file itself takes effect at the next daemon start; `R` in the dashboard does not pick it up. With `LLMUX_DEMO_MODE` on the theme cannot be changed.
+Change it live on the dashboard's Settings screen (`Colours`), in the web console, or with `POST /llmux/settings {"tui_theme": "classic"}`. It is saved and applied without a restart. An edit to the file itself takes effect at the next daemon start. With `LLMUX_DEMO_MODE` on the theme cannot be changed.
 
 The theme belongs to the daemon: `llmux dashboard` attached to it draws the daemon's theme, not the one in the viewer's own config. A daemon older than this setting is drawn in classic.
 

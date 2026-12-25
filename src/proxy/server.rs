@@ -794,6 +794,14 @@ impl AppState {
         // the file holding one cutoff and the live scheduler the other.
         let _config_write = crate::config::write_lock();
         crate::config::update_path(path, |c| c.scheduler.save_until = until)?;
+        self.apply_save_until(until);
+        tracing::info!(save_until = ?until, "save mode updated");
+        Ok(())
+    }
+
+    /// Use a stored save mode cutoff: the scheduler sees it, and accounts it
+    /// now holds lose their pin and their place at once.
+    fn apply_save_until(&self, until: Option<u64>) {
         self.settings_live
             .save_until
             .store(until.unwrap_or(0), Ordering::Relaxed);
@@ -802,8 +810,6 @@ impl AppState {
         // A pin on a held account ends, as a pause ends it.
         self.pool.end_pins_held_by_save(&params, now);
         self.evaluate_lanes(&params, now);
-        tracing::info!(save_until = ?until, "save mode updated");
-        Ok(())
     }
 
     /// Flip the scheduler mode live + persist it (config `scheduler.mode`,
@@ -1942,11 +1948,11 @@ pub async fn serve(
         None => tracing::debug!("no config path — keys usage store disabled"),
     }
 
-    // Dashboard fold: the single consumer of the activity-event channel (and,
-    // in TUI mode, the tracing-bridge channel) into the hub. Spawned once —
-    // the receiver is taken out of `pending_events`/`pending_logs`. Without a
-    // bridge feed (plain/daemon mode) the fold also re-traces each activity
-    // event so `server.log` keeps the request history the TUI would show.
+    // Dashboard fold: the single consumer of the activity-event channel and
+    // the tracing-bridge channel into the hub. Spawned once — the receivers
+    // are taken out of `pending_events`/`pending_logs`. It traces each
+    // activity event, so the log (`server.log`, the Logs screen) says when a
+    // request ended and an account changed.
     let fold_events = state
         .pending_events
         .lock()
@@ -1957,15 +1963,8 @@ pub async fn serve(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    let fold_task = fold_events.map(|events| {
-        let trace_events = fold_logs.is_none();
-        tokio::spawn(dashboard::fold(
-            state.hub.clone(),
-            events,
-            fold_logs,
-            trace_events,
-        ))
-    });
+    let fold_task = fold_events
+        .map(|events| tokio::spawn(dashboard::fold(state.hub.clone(), events, fold_logs)));
 
     // Background: active usage polling (FR3) + periodic re-evaluation tick.
     // One priming pass runs BEFORE the initial selection so the very first
@@ -2735,12 +2734,17 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/llmux/status", get(status))
         .route("/llmux/dashboard", get(dashboard_endpoint))
+        .route("/llmux/logs", get(logs_endpoint))
         .route("/llmux/raw-io", get(raw_io_endpoint))
         .route("/llmux/raw-io/status", get(raw_io_status_endpoint))
         .route("/llmux/switch", post(switch_endpoint))
         .route("/llmux/codex", post(codex_config_endpoint))
         .route("/llmux/grok", post(grok_config_endpoint))
-        .route("/llmux/settings", post(settings_endpoint))
+        .route(
+            "/llmux/settings",
+            get(settings_page_endpoint).post(settings_endpoint),
+        )
+        .route("/llmux/settings/set", post(settings_set_endpoint))
         .route("/llmux/add-account", post(add_account_endpoint))
         .route("/llmux/inject-account", post(inject_account_endpoint))
         .route("/llmux/remove-account", post(remove_account_endpoint))
@@ -3916,6 +3920,26 @@ struct RawIoQuery {
     at_ms: u64,
 }
 
+/// `GET /llmux/logs?after=N&limit=N` — the daemon's own log from line `after`
+/// on, for the dashboard's Logs screen. Operator only, like the rest of the
+/// control plane: log lines name accounts.
+async fn logs_endpoint(State(state): State<AppState>, Query(q): Query<LogsQuery>) -> Response {
+    const PAGE: usize =
+        crate::tui::logs::LOG_CONSOLE_CAPACITY + crate::tui::logs::LOG_TROUBLE_CAPACITY;
+    json_ok(
+        &state
+            .hub
+            .logs_since(q.after, q.limit.unwrap_or(PAGE).min(PAGE)),
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct LogsQuery {
+    #[serde(default)]
+    after: u64,
+    limit: Option<usize>,
+}
+
 /// `GET /llmux/raw-io?id=&at_ms=` — the raw request/response record for one
 /// activity entry (TUI UI-7 raw viewer; the attach client has no local file).
 /// Sits behind the same proxy-api-key gate as every route. 404 when capture is
@@ -4117,6 +4141,9 @@ async fn codex_config_endpoint(
     State(state): State<AppState>,
     body: axum::extract::Json<CodexConfigRequest>,
 ) -> Response {
+    // From the read of the shape to the live change: another writer in
+    // between would be undone.
+    let _config_write = crate::config::write_lock();
     let mut shape = state.codex.shape();
     if let Some(fast) = body.fast {
         shape.fast = fast;
@@ -4144,7 +4171,6 @@ async fn codex_config_endpoint(
             "config write failed: no config path — persistence unavailable",
         );
     };
-    let _config_write = crate::config::write_lock();
     if let Err(err) = crate::config::update_path(path, |c| {
         c.codex.default_model = shape.model.clone();
         c.codex.fast = shape.fast;
@@ -4187,6 +4213,9 @@ async fn grok_config_endpoint(
     State(state): State<AppState>,
     body: axum::extract::Json<GrokConfigRequest>,
 ) -> Response {
+    // From the read of the shape to the live change: another writer in
+    // between would be undone.
+    let _config_write = crate::config::write_lock();
     let mut shape = state.grok.shape();
     if let Some(model) = body.default_model.as_deref() {
         if !model.trim().is_empty() {
@@ -4214,7 +4243,6 @@ async fn grok_config_endpoint(
             "config write failed: no config path — persistence unavailable",
         );
     };
-    let _config_write = crate::config::write_lock();
     if let Err(err) = crate::config::update_path(path, |c| {
         c.grok.default_model = shape.model.clone();
         c.grok.reasoning_effort = shape.effort.clone();
@@ -4659,6 +4687,201 @@ async fn settings_endpoint(
         .unwrap_or_else(|_| "{\"ok\":true}".into()),
     )
         .into_response()
+}
+
+/// Every setting's stored, default and running value ([`crate::settings`]).
+pub fn settings_page(state: &AppState) -> Result<crate::settings::SettingsPage, String> {
+    // Not between the write of a change and its use.
+    let _config_write = crate::config::write_lock();
+    let stored = match &state.config_path {
+        Some(path) => crate::config::load_path(path).map_err(|e| e.to_string())?,
+        // Nothing is stored: what runs is all there is, and a change is
+        // refused.
+        None => running_config(state, &state.config),
+    };
+    Ok(crate::settings::page(
+        &stored,
+        &running_config(state, &stored),
+        state.config_path.as_ref().map(|p| p.display().to_string()),
+    ))
+}
+
+/// The config the daemon runs on: what it started with, and over that every
+/// setting that has been changed since ([`apply_setting`]).
+fn running_config(state: &AppState, stored: &Config) -> Config {
+    let mut config = state.config.clone();
+    let live = &state.settings_live;
+    let on = |held: &AtomicBool| held.load(Ordering::Relaxed);
+    let params = state.select_params();
+    config.scheduler.mode = params.mode;
+    config.scheduler.seven_day_max = params.seven_day_max;
+    config.scheduler.fable_weekly_max = params.fable_weekly_max;
+    config.scheduler.usage_max_age_secs = params.usage_max_age.as_secs();
+    config.scheduler.save_until =
+        Some(live.save_until.load(Ordering::Relaxed)).filter(|until| *until > 0);
+    let codex = state.codex.shape();
+    config.codex.default_model = codex.model;
+    config.codex.client_model = codex.client_model;
+    config.codex.fast = codex.fast;
+    config.codex.reasoning_effort = codex.effort;
+    let grok = state.grok.shape();
+    config.grok.default_model = grok.model;
+    config.grok.client_model = grok.client_model;
+    config.grok.reasoning_effort = grok.effort;
+    config.routing.enabled = on(&live.routing_enabled);
+    config.raw_io.enabled = on(&live.raw_io_enabled);
+    let theme = if on(&live.tui_theme_new) {
+        crate::config::TuiTheme::New
+    } else {
+        crate::config::TuiTheme::Classic
+    };
+    // A file that names no theme means the default one.
+    config.tui_theme = if stored.tui_theme.unwrap_or_default() == theme {
+        stored.tui_theme
+    } else {
+        Some(theme)
+    };
+    config.tui_effects = on(&live.tui_effects);
+    config.show_fable_weekly = on(&live.show_fable_weekly);
+    config.email_anonymous = on(&state.email_anonymous);
+    config.quota_display = if on(&live.quota_remaining) {
+        crate::config::QuotaDisplay::Remaining
+    } else {
+        crate::config::QuotaDisplay::Used
+    };
+    config
+}
+
+/// Why a setting was not changed.
+#[derive(Debug, thiserror::Error)]
+pub enum SetError {
+    /// The value is not one the setting takes: nothing was written.
+    #[error("{0}")]
+    Refused(String),
+    #[error("the config file was not written: {0}")]
+    Write(String),
+}
+
+/// Change one setting: check it, write it, then use it if it applies at once.
+/// A failed write changes nothing in the running daemon.
+pub fn set_setting(
+    state: &AppState,
+    request: &crate::settings::SetRequest,
+) -> Result<crate::settings::SetAck, SetError> {
+    use crate::settings::{checked, find, value_in, Applies, SetAck};
+    let setting = find(&request.key)
+        .ok_or_else(|| SetError::Refused(format!("{} is not a setting", request.key)))?;
+    // Demo mode drops config writes: a change there could only pretend.
+    if crate::demo::enabled() {
+        return Err(SetError::Refused("read-only in demo mode".into()));
+    }
+    let path = state
+        .config_path
+        .as_ref()
+        .ok_or_else(|| SetError::Write("this daemon has no config file".into()))?;
+    // Held from the read to the live change, as every other writer does.
+    let stored = {
+        let _config_write = crate::config::write_lock();
+        let stored = crate::config::load_path(path).map_err(|e| SetError::Write(e.to_string()))?;
+        let stored = checked(&stored, &request.key, &request.value).map_err(SetError::Refused)?;
+        crate::config::save_path(path, &stored).map_err(|e| SetError::Write(e.to_string()))?;
+        apply_setting(state, setting.key, &stored);
+        stored
+    };
+    tracing::info!(key = setting.key, "setting changed");
+    let json = serde_json::to_value(&stored).unwrap_or_default();
+    Ok(SetAck {
+        key: request.key.clone(),
+        value: value_in(&json, setting.key),
+        applied: setting.applies == Applies::Now,
+    })
+}
+
+/// Hand a setting that applies at once to whatever holds it live. Only the
+/// one that changed: the file may hold hand edits that wait for a restart.
+fn apply_setting(state: &AppState, key: &str, stored: &Config) {
+    let live = &state.settings_live;
+    let flag = |held: &AtomicBool, on: bool| held.store(on, Ordering::Relaxed);
+    match key {
+        "scheduler.mode" => flag(
+            &state.round_robin,
+            stored.scheduler.mode == crate::config::SchedulerMode::RoundRobin,
+        ),
+        "scheduler.seven_day_max" => live
+            .seven_day_max
+            .store(stored.scheduler.seven_day_max.to_bits(), Ordering::Relaxed),
+        "scheduler.fable_weekly_max" => live.fable_weekly_max.store(
+            stored.scheduler.fable_weekly_max.to_bits(),
+            Ordering::Relaxed,
+        ),
+        "scheduler.usage_max_age_secs" => live
+            .usage_max_age_secs
+            .store(stored.scheduler.usage_max_age_secs, Ordering::Relaxed),
+        "scheduler.save_until" => state.apply_save_until(stored.scheduler.save_until),
+        "codex.default_model" | "codex.reasoning_effort" | "codex.fast" | "codex.client_model" => {
+            let new = crate::provider::codex::CodexShape::from_config(&stored.codex);
+            let mut shape = state.codex.shape();
+            match key {
+                "codex.default_model" => shape.model = new.model,
+                "codex.reasoning_effort" => shape.effort = new.effort,
+                "codex.fast" => shape.fast = new.fast,
+                _ => shape.client_model = new.client_model,
+            }
+            state.codex.set_shape(shape);
+        }
+        "grok.default_model" | "grok.reasoning_effort" | "grok.client_model" => {
+            let new = crate::provider::grok::GrokShape::from_config(&stored.grok);
+            let mut shape = state.grok.shape();
+            match key {
+                "grok.default_model" => shape.model = new.model,
+                "grok.reasoning_effort" => shape.effort = new.effort,
+                _ => shape.client_model = new.client_model,
+            }
+            state.grok.set_shape(shape);
+        }
+        "routing.enabled" => flag(&live.routing_enabled, stored.routing.enabled),
+        "raw_io.enabled" => flag(&live.raw_io_enabled, stored.raw_io.enabled),
+        "tui_theme" => flag(
+            &live.tui_theme_new,
+            stored.tui_theme.unwrap_or_default() == crate::config::TuiTheme::New,
+        ),
+        "tui_effects" => flag(&live.tui_effects, stored.tui_effects),
+        "show_fable_weekly" => flag(&live.show_fable_weekly, stored.show_fable_weekly),
+        "email_anonymous" => flag(&state.email_anonymous, stored.email_anonymous),
+        "quota_display" => flag(
+            &live.quota_remaining,
+            stored.quota_display == crate::config::QuotaDisplay::Remaining,
+        ),
+        // Everything else waits for the next start.
+        _ => {}
+    }
+    // The account in use may be over the new ceiling: choose again now, not
+    // at the next tick. `apply_save_until` has done so itself.
+    if key.starts_with("scheduler.") && key != "scheduler.save_until" {
+        state.evaluate_lanes(&state.select_params(), SystemTime::now());
+    }
+}
+
+/// `GET /llmux/settings` — every setting with its stored, default and running
+/// value, for the dashboard's Settings screen.
+async fn settings_page_endpoint(State(state): State<AppState>) -> Response {
+    match settings_page(&state) {
+        Ok(page) => json_ok(&page),
+        Err(err) => relay_error(StatusCode::INTERNAL_SERVER_ERROR, &err),
+    }
+}
+
+/// `POST /llmux/settings/set` `{"key": "codex.fast", "value": true}` — change
+/// one setting; `null` puts its default back.
+async fn settings_set_endpoint(
+    State(state): State<AppState>,
+    body: axum::extract::Json<crate::settings::SetRequest>,
+) -> Response {
+    match set_setting(&state, &body) {
+        Ok(ack) => json_ok(&ack),
+        Err(err @ SetError::Refused(_)) => relay_error(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(err) => relay_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
 }
 
 /// Legacy web registrations have a tilde and a 22-character base64url suffix.
@@ -6791,6 +7014,245 @@ mod tests {
         serde_json::from_slice(&bytes).expect("json")
     }
 
+    // ---- GET /llmux/settings, POST /llmux/settings/set ----
+    #[tokio::test]
+    async fn setting_one_value_writes_it_and_runs_it_or_says_it_waits() {
+        use serde_json::json;
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let state = endpoint_state(&path, vec![oauth_account("keep")]);
+        let set = |key: &str, value: serde_json::Value| {
+            settings_set_endpoint(
+                State(state.clone()),
+                axum::extract::Json(crate::settings::SetRequest {
+                    key: key.into(),
+                    value,
+                }),
+            )
+        };
+
+        // Every setting that applies at once reaches the thing that uses it.
+        for (key, value) in [
+            ("scheduler.mode", json!("round-robin")),
+            ("scheduler.seven_day_max", json!(0.8)),
+            ("scheduler.fable_weekly_max", json!(0.7)),
+            ("scheduler.usage_max_age_secs", json!(120)),
+            ("codex.fast", json!(true)),
+            ("codex.reasoning_effort", json!("low")),
+            ("grok.reasoning_effort", json!("high")),
+            ("routing.enabled", json!(false)),
+            ("raw_io.enabled", json!(false)),
+            ("tui_theme", json!("classic")),
+            ("tui_effects", json!(false)),
+            ("show_fable_weekly", json!(false)),
+            ("email_anonymous", json!(true)),
+            ("quota_display", json!("used")),
+        ] {
+            let response = set(key, value.clone()).await;
+            assert_eq!(response.status(), StatusCode::OK, "{key}");
+            let ack = response_json(response).await;
+            assert_eq!(ack["applied"], true, "{key}");
+            assert_eq!(ack["value"], value, "{key}");
+        }
+        let params = state.select_params();
+        assert_eq!(params.mode, crate::config::SchedulerMode::RoundRobin);
+        assert_eq!((params.seven_day_max, params.fable_weekly_max), (0.8, 0.7));
+        assert_eq!(params.usage_max_age, Duration::from_secs(120));
+        assert!(state.codex.shape().fast);
+        assert_eq!(state.codex.effort().as_deref(), Some("low"));
+        assert_eq!(state.grok.effort().as_deref(), Some("high"));
+        let live = &state.settings_live;
+        for (name, held) in [
+            ("routing", &live.routing_enabled),
+            ("raw-io", &live.raw_io_enabled),
+            ("theme", &live.tui_theme_new),
+            ("effects", &live.tui_effects),
+            ("fable", &live.show_fable_weekly),
+            ("quota", &live.quota_remaining),
+        ] {
+            assert!(!held.load(Ordering::Relaxed), "{name} is live");
+        }
+        assert!(state.email_anonymous.load(Ordering::Relaxed));
+
+        // An edit of the file by hand waits for the restart, also when its
+        // neighbour is changed here.
+        crate::config::update_path(&path, |c| c.codex.default_model = "gpt-6-luna".into())
+            .expect("a hand edit");
+        let before = state.codex.shape().model;
+        assert_eq!(
+            set("codex.fast", json!(false)).await.status(),
+            StatusCode::OK
+        );
+        assert!(!state.codex.shape().fast);
+        assert_eq!(state.codex.shape().model, before);
+        let page = response_json(settings_page_endpoint(State(state.clone())).await).await;
+        let row = |key: &str| {
+            let all = page["settings"].as_array().expect("rows");
+            all.iter().find(|s| s["key"] == key).expect("row").clone()
+        };
+        let model = row("codex.default_model");
+        assert_eq!(model["value"], "gpt-6-luna", "what the file says");
+        assert_eq!(model["running"], before, "what the daemon uses");
+        for key in ["codex.fast", "scheduler.mode", "tui_theme", "quota_display"] {
+            assert_eq!(row(key)["value"], row(key)["running"], "{key}");
+        }
+
+        // One that waits: on disk, not in the running daemon, and the page
+        // says so. The account is still there after all these writes.
+        let ack = response_json(set("proxy.port", json!(4000)).await).await;
+        assert_eq!(ack["applied"], false);
+        let on_disk = crate::config::load_path(&path).expect("reload");
+        assert_eq!(on_disk.proxy.port, 4000);
+        assert_eq!(on_disk.accounts.len(), 1);
+        let page = response_json(settings_page_endpoint(State(state.clone())).await).await;
+        let port = page["settings"]
+            .as_array()
+            .and_then(|all| all.iter().find(|s| s["key"] == "proxy.port"))
+            .expect("port row");
+        assert_eq!(
+            (&port["value"], &port["running"]),
+            (&json!(4000), &json!(3456))
+        );
+
+        // Whatever applies at once is in use when the answer comes.
+        for setting in crate::settings::SETTINGS {
+            if setting.applies != crate::settings::Applies::Now {
+                continue;
+            }
+            let value = crate::settings::tests::another(setting, &state.config);
+            let ack = set(setting.key, value.clone()).await;
+            assert_eq!(ack.status(), StatusCode::OK, "{}", setting.key);
+            let page = settings_page(&state).expect("page");
+            let row = page.settings.iter().find(|s| s.key == setting.key);
+            let row = row.expect("row");
+            assert_eq!(
+                (&row.value, &row.running),
+                (&value, &value),
+                "{}",
+                setting.key
+            );
+        }
+        set("scheduler.seven_day_max", json!(0.8)).await;
+
+        // A refused value changes neither.
+        let response = set("scheduler.seven_day_max", json!(1.4)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.select_params().seven_day_max, 0.8);
+        assert_eq!(
+            set("proxy.api_key", json!("x")).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // `null` puts the default back.
+        let ack = response_json(set("codex.reasoning_effort", json!(null)).await).await;
+        assert!(ack["value"].is_null());
+        assert_eq!(state.codex.effort(), None);
+    }
+
+    /// A daemon without a config file still shows its settings; it cannot
+    /// change them.
+    #[tokio::test]
+    async fn settings_are_shown_without_a_config_file() {
+        let dir = TempDir::new();
+        let mut state = endpoint_state(&dir.path().join("llmux.json"), vec![]);
+        state.config_path = None;
+        let page = settings_page(&state).expect("page");
+        assert_eq!(page.config_path, None);
+        assert!(page.settings.iter().all(|s| s.value == s.running));
+        let request = crate::settings::SetRequest {
+            key: "codex.fast".into(),
+            value: serde_json::json!(true),
+        };
+        assert!(matches!(
+            set_setting(&state, &request),
+            Err(SetError::Write(_))
+        ));
+    }
+
+    /// What the daemon writes with `tracing` is what `/llmux/logs` answers.
+    #[tokio::test]
+    async fn a_traced_line_reaches_the_log_endpoint() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let dir = TempDir::new();
+        let state = endpoint_state(&dir.path().join("llmux.json"), vec![]);
+        let (log_tx, log_rx) = tokio::sync::mpsc::channel(8);
+        let (_events, event_rx) = tokio::sync::mpsc::channel(8);
+        let fold = tokio::spawn(dashboard::fold(state.hub.clone(), event_rx, Some(log_rx)));
+        let layer = crate::logging::ChannelLayer::new(log_tx);
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            tracing::warn!(id = 7, "the provider did not answer");
+        });
+        let mut page = serde_json::Value::Null;
+        for _ in 0..200 {
+            let query = LogsQuery {
+                after: 0,
+                limit: None,
+            };
+            page = response_json(logs_endpoint(State(state.clone()), Query(query)).await).await;
+            if page["next"] == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        fold.abort();
+        assert_eq!(page["lines"][0]["message"], "the provider did not answer");
+        assert_eq!(page["lines"][0]["level"], "WARN");
+        assert_eq!(page["lines"][0]["fields"][0][1], "7");
+    }
+
+    /// The dashboard document is for older readers: it leaves out the two
+    /// lines of every request, `/llmux/logs` has them.
+    #[tokio::test]
+    async fn the_document_leaves_out_the_lines_of_every_request() {
+        let dir = TempDir::new();
+        let state = endpoint_state(&dir.path().join("llmux.json"), vec![]);
+        for message in ["routing: model=a", "login refused", "request finished"] {
+            state.hub.push_log(crate::logging::LogLine {
+                level: tracing::Level::INFO,
+                at: SystemTime::now(),
+                target: "llmux::test".into(),
+                message: message.into(),
+                fields: Vec::new(),
+            });
+        }
+        let told = state.hub.view(SystemTime::now()).logs;
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].message, "login refused");
+        assert_eq!(state.hub.logs_since(0, 10).lines.len(), 3);
+    }
+
+    /// The daemon's log pages by number, so a reader asks only for what is new.
+    #[tokio::test]
+    async fn the_log_endpoint_answers_from_a_line_on() {
+        let dir = TempDir::new();
+        let state = endpoint_state(&dir.path().join("llmux.json"), vec![]);
+        for i in 0..3 {
+            state.hub.push_log(crate::logging::LogLine {
+                level: tracing::Level::WARN,
+                at: SystemTime::now(),
+                target: "llmux::test".into(),
+                message: format!("line {i}"),
+                fields: vec![("id".into(), i.to_string())],
+            });
+        }
+        let ask =
+            |after, limit| logs_endpoint(State(state.clone()), Query(LogsQuery { after, limit }));
+        let page = response_json(ask(0, None).await).await;
+        assert_eq!(page["next"], 3);
+        assert_eq!(page["lines"].as_array().map(Vec::len), Some(3));
+        assert_eq!(page["lines"][2]["fields"][0][1], "2");
+        let first = response_json(ask(0, Some(2)).await).await;
+        assert_eq!(first["next"], 2, "goes on where the page ended");
+        let rest = response_json(ask(2, Some(2)).await).await;
+        assert_eq!(rest["next"], 3);
+        assert_eq!(rest["lines"][0]["message"], "line 2");
+        let page = response_json(ask(2, None).await).await;
+        assert_eq!(page["lines"].as_array().map(Vec::len), Some(1));
+        assert_eq!(page["lines"][0]["message"], "line 2");
+        let page = response_json(ask(3, None).await).await;
+        assert_eq!(page["lines"].as_array().map(Vec::len), Some(0));
+    }
+
     // ---- POST /llmux/save-mode ----
     #[tokio::test]
     async fn save_mode_endpoint_persists_applies_live_and_reports_in_status() {
@@ -6843,6 +7305,41 @@ mod tests {
         let doc = response_json(status(State(state.clone())).await).await;
         assert_eq!(doc["save_mode"]["active"], false);
         assert_eq!(doc["save_mode"]["held"], 0);
+    }
+
+    /// A lower ceiling moves requests off an account that is over it with
+    /// the same call, not at the next tick.
+    #[tokio::test]
+    async fn a_lower_ceiling_moves_the_current_account_off_at_once() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let state = endpoint_state(&path, vec![oauth_account("a"), oauth_account("b")]);
+        let now = SystemTime::now();
+        // `a` is half used and ends tomorrow, so it is used up first.
+        for (name, utilization, days) in [("a", 0.5, 1), ("b", 0.1, 5)] {
+            let usage = crate::scheduler::usage::UsageSnapshot {
+                seven_day: Some(crate::scheduler::headers::WindowReading {
+                    utilization,
+                    resets_at: now + Duration::from_secs(days * 86_400),
+                }),
+                scoped: Vec::new(),
+            };
+            state
+                .pool
+                .record_usage(&AccountId(name.into()), &usage, now);
+        }
+        let current = || {
+            let snapshot = state.pool.snapshot();
+            snapshot.representative_current().map(|c| c.0.clone())
+        };
+        state.evaluate_lanes(&state.select_params(), now);
+        assert_eq!(current(), Some("a".to_string()));
+        let request = crate::settings::SetRequest {
+            key: "scheduler.seven_day_max".into(),
+            value: serde_json::json!(0.4),
+        };
+        set_setting(&state, &request).expect("set");
+        assert_eq!(current(), Some("b".to_string()));
     }
 
     #[tokio::test]
@@ -10685,8 +11182,8 @@ mod tests {
         });
         let mut warnings = Vec::new();
         while let Ok(line) = rx.try_recv() {
-            if line.text.contains("pool loan end not written") {
-                warnings.push(line.text);
+            if line.message.contains("pool loan end not written") {
+                warnings.push(line.text());
             }
         }
         assert_eq!(warnings.len(), 1, "{warnings:?}");
