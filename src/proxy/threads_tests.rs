@@ -140,15 +140,23 @@ fn a_new_thread_carries_the_request_as_it_came() {
     assert_eq!(sent, expected);
 }
 
+/// An attempt that broke off may not have reached the API, so the client's next
+/// one continues the same answer. Only a finished answer ends that.
 #[test]
-fn an_answer_is_continued_once() {
+fn an_answer_is_continued_until_there_is_a_next_one() {
     let threads = after_first_turn();
     assert_eq!(plan(&threads, &second_turn()), continues());
-    assert_eq!(
-        plan(&threads, &second_turn()),
-        Plan::Create { strikes: 0 },
-        "the client's own retry goes out whole"
+    assert_eq!(plan(&threads, &second_turn()), continues());
+    let turn = read(&second_turn()).expect("turn");
+    let answer = Answer::read(ANSWER_EVENTS.as_bytes(), true).expect("answer");
+    threads.record(
+        &turn,
+        &account("acct"),
+        &continues(),
+        answer,
+        Instant::now(),
     );
+    assert_eq!(plan(&threads, &second_turn()), Plan::Create { strikes: 0 });
 }
 
 /// Every change to what the model reads, or to what a thread holds fixed,
@@ -344,15 +352,17 @@ fn refusal(code: &str) -> Vec<u8> {
 
 #[test]
 fn a_thread_that_is_gone_starts_over() {
-    for code in [
-        "thread_not_found",
-        "thread_fingerprint_mismatch",
-        "thread_already_continued",
-        "thread_continue_in_flight",
+    for (code, strikes) in [
+        ("thread_not_found", 1),
+        ("thread_fingerprint_mismatch", 1),
+        // The answer to an earlier attempt got lost on the way: no reason to
+        // give up on threads, however often it happens.
+        ("thread_already_continued", 0),
+        ("thread_continue_in_flight", 0),
     ] {
         assert_eq!(
             after_refusal(&continues(), &refusal(code)),
-            Plan::Create { strikes: 1 },
+            Plan::Create { strikes },
             "{code}"
         );
     }

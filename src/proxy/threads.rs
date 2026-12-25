@@ -268,24 +268,27 @@ impl Threads {
         })
     }
 
-    /// Decide how `turn` goes out on `account`. A thread that will be continued
-    /// is taken out, because an answer can be continued only once: when this
-    /// attempt fails, the next one goes out whole.
+    /// Decide how `turn` goes out on `account`. An answer can be continued only
+    /// once, but it stays known until [`Self::record`]: when this attempt breaks
+    /// off, the client's next one continues it again. The API then goes on, or
+    /// refuses in a few bytes when the first attempt did reach it. Sending the
+    /// whole conversation right away would put megabytes on a line that has just
+    /// failed.
     pub fn plan(&self, turn: &Turn, account: &AccountId, now: Instant) -> Plan {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let usable = |entry: &Entry| {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let usable = |entry: &&Entry| {
             entry.account == *account && now.saturating_duration_since(entry.at) < MAX_AGE
         };
-        let known = turn
-            .before
-            .filter(|key| entries.get(key).is_some_and(usable))
-            .and_then(|key| entries.remove(&key));
-        match known {
+        let known = turn.before.and_then(|key| entries.get(&key));
+        match known.filter(usable) {
             Some(Entry {
                 message_id: Some(after),
                 strikes,
                 ..
-            }) => Plan::Continue { after, strikes },
+            }) => Plan::Continue {
+                after: after.clone(),
+                strikes: *strikes,
+            },
             Some(_) => Plan::Whole,
             None => Plan::Create { strikes: 0 },
         }
@@ -306,6 +309,10 @@ impl Threads {
             Plan::Create { strikes } => (true, *strikes),
             Plan::Continue { .. } => (true, 0),
         };
+        if let Some(before) = &turn.before {
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            entries.remove(before);
+        }
         self.insert(
             turn.after(&answer.content),
             Entry {
@@ -343,18 +350,17 @@ pub fn after_refusal(sent: &Plan, body: &[u8]) -> Plan {
     let Plan::Continue { strikes, .. } = sent else {
         return Plan::Whole;
     };
-    let strikes = strikes + 1;
     let body = serde_json::from_slice::<Value>(body).unwrap_or_default();
-    let starts_over = matches!(
-        body.pointer("/error/details/error_code")
-            .and_then(Value::as_str),
-        Some(
-            "thread_not_found"
-                | "thread_fingerprint_mismatch"
-                | "thread_already_continued"
-                | "thread_continue_in_flight"
-        )
-    );
+    let code = body
+        .pointer("/error/details/error_code")
+        .and_then(Value::as_str);
+    let (starts_over, strikes) = match code {
+        // An earlier attempt reached the API and its answer got lost. That says
+        // something about the line and nothing about the conversation.
+        Some("thread_already_continued" | "thread_continue_in_flight") => (true, *strikes),
+        Some("thread_not_found" | "thread_fingerprint_mismatch") => (true, strikes + 1),
+        _ => (false, strikes + 1),
+    };
     if starts_over && strikes < MAX_STRIKES {
         Plan::Create { strikes }
     } else {

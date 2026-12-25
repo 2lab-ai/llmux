@@ -602,7 +602,8 @@ You do not have to do anything, and Claude Code notices nothing. Price, limits a
   20 Mbit/s. For a 1.2 MB one it was 0.9 s instead of 1.0 s, and 0.8 s instead of 1.7 s. The model's own time does not
   change.
 - **When everything is sent again:** the first turn, after a pause of more than five minutes, after `/compact`, a change of
-  model, effort or tools, an edited history, a switch to another account, and after a daemon restart.
+  model, effort or tools, an edited history, a switch to another account, and after a daemon restart. A turn that broke off on
+  the way is not sent whole, unless the API says that it had arrived.
 - **What the API keeps:** the conversation, in memory and encrypted, for at most an hour after its last use.
 - **If the API refuses a thread,** llmux sends the client's own request before the client sees anything.
 - **Who gets it:** Claude subscription logins on Anthropic's own API. `proxy.claude_threads` can include API keys and other
@@ -616,17 +617,19 @@ The raw viewer shows both: the client's request, and as the upstream request wha
 
 ### Uploads on a slow line
 
-A conversation can be several megabytes, and several agents often send theirs at the same moment. On a slow line, such as a
-phone hotspot, all of them together would arrive too late. llmux lets at most six large requests go up at a time.
+On a slow line, such as a phone hotspot, llmux keeps the uploads small and lets the important ones go first.
 
-- **Who waits:** requests of 256 KB or more when six are on their way to the same upstream, first come, first served. Smaller
-  requests never wait, which includes most turns of a
-  [continued conversation](#claude-conversations-send-only-what-is-new), and neither do safety checks.
-- **What you see:** the answer to a waiting request comes later. After more than a second, `server.log` has a line
-  `large request waited for its turn`, or `client left while its large request waited for its turn`, with the time and the size.
+- **Progress lines of background agents** ("Reading `auth.rs`") carry the agent's last steps instead of its whole conversation. Claude
+  Code asks for one every half minute for each agent, and behind any address but Anthropic's own it sends everything, often more
+  than 5 MB. The line stays the same, comes sooner and reads far fewer tokens. To get no such lines at all, set
+  `CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES=1` for Claude Code.
+- **A turn that broke off** is sent again as new messages only, not as the whole conversation.
+- **When the line is full,** requests of 256 KB or more wait for their turn. llmux sees that from the server taking longer to
+  confirm what it got. On a fast line hardly anybody waits. A conversation that you follow goes before agents in the background, and
+  safety checks never wait. After more than a second, `server.log` has a line `large request waited for its turn on a full line`,
+  or `client left while its large request waited for its turn`, with the time and the size.
 - **When llmux gives up:** 120 seconds after the last sign of life, in either direction (`proxy.forward_idle_timeout_secs`).
   A slow upload that still moves is not cut. The wait for a turn has no limit in llmux, but the client may have one.
-- **An upload that is stuck** for 10 seconds no longer holds up the others.
 
 Claude through the Agent SDK bridge is not part of this.
 

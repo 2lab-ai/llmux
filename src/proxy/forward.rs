@@ -32,10 +32,11 @@ use super::auto_classifier::{Route, Target};
 use super::gemini_project::{self, GeminiProject};
 use super::ingress;
 use super::logging::{error_chain, BODY_LOG_LIMIT};
+use super::progress;
 use super::server::AppState;
 use super::sse::{self, SseTransform as _};
 use super::threads;
-use super::uplink::SendError;
+use super::uplink::{Priority, SendError};
 use crate::config::AccountCredential;
 use crate::provider::{
     anthropic, gemini, responses, responses_request, AnthropicRequest, Provider as _,
@@ -758,13 +759,21 @@ impl ForwardContext {
         );
     }
 
-    /// A tool call waits for the answer, with a deadline of its own.
-    fn is_safety_check(&self) -> bool {
-        self.kind.as_deref() == Some("security")
-            || self
-                .auto_classifier
-                .as_ref()
-                .is_some_and(|r| r.is_monitor())
+    /// Who goes first when the line to the upstream is full.
+    fn priority(&self) -> Priority {
+        let monitor = |route: &Route| route.is_monitor();
+        if self.auto_classifier.as_ref().is_some_and(monitor) {
+            return Priority::Now;
+        }
+        match self.kind.as_deref() {
+            // A tool call waits for this one, with a deadline of its own.
+            Some("security") => Priority::Now,
+            Some(
+                "subagent" | "progress" | "suggest" | "recap" | "summary" | "audit" | "status"
+                | "title",
+            ) => Priority::Later,
+            _ => Priority::First,
+        }
     }
 
     /// Emit the terminal activity event for this request (no stream timing —
@@ -2664,6 +2673,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         let serves_native = ctx.native.as_ref().and_then(ingress::native_group) == Some(served);
         // `Some` when a Claude conversation goes out as a message thread.
         let mut threaded: Option<Threaded> = None;
+        let mut shortened: Option<Shortened> = None;
         let (upstream_req, endpoint) = if let Some(native) = &ctx.native {
             if serves_native {
                 match native_request(state, native, &credential) {
@@ -2834,6 +2844,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             match build_upstream_request(state, ctx, &credential).await {
                 Ok(mut req) => {
                     threaded = Threaded::new(state, ctx, &account, &credential, &mut req);
+                    shortened = Shortened::new(state, ctx, &mut req);
                     (req, state.provider.endpoint().to_string())
                 }
                 Err(err) => {
@@ -2853,9 +2864,12 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // wire, which is exactly the evidence a model-routing incident needs.
         // The anthropic passthrough stays 2-payload (its `normalize_body` is a
         // client-annotation strip, not a routing decision), except on a
-        // message thread, where most of the conversation stays behind.
-        let rewrites_payload =
-            is_translate || served == BackendGroup::OpenRouter || threaded.is_some();
+        // message thread and for a shortened progress request, where most of
+        // the conversation stays behind.
+        let rewrites_payload = is_translate
+            || served == BackendGroup::OpenRouter
+            || threaded.is_some()
+            || shortened.is_some();
         let keep_upstream = rewrites_payload && ctx.raw_io_path(state).is_some();
         let mut upstream_meta = keep_upstream.then(|| UpstreamMeta::of(&endpoint, &upstream_req));
         if ctx.log_enabled {
@@ -2912,11 +2926,19 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 }
                 response
             })
+        } else if let Some(shortened) = shortened {
+            let sent = shortened.send(state, ctx, &endpoint, upstream_req).await;
+            sent.map(|(response, req)| {
+                if keep_upstream {
+                    upstream_meta = Some(UpstreamMeta::of(&endpoint, &req));
+                }
+                response
+            })
         } else {
-            let urgent = ctx.is_safety_check();
+            let priority = ctx.priority();
             state
                 .uplinks
-                .send(&endpoint, &upstream_req, urgent, &mut ctx.dispatched)
+                .send(&endpoint, &upstream_req, priority, &mut ctx.dispatched)
                 .await
         };
 
@@ -4456,10 +4478,10 @@ impl Threaded {
         account: &AccountId,
     ) -> Result<(reqwest::Response, ProviderRequest), SendError> {
         loop {
-            let urgent = ctx.is_safety_check();
+            let priority = ctx.priority();
             let response = state
                 .uplinks
-                .send(endpoint, &req, urgent, &mut ctx.dispatched)
+                .send(endpoint, &req, priority, &mut ctx.dispatched)
                 .await?;
             let status = response.status();
             if status.is_success() {
@@ -4497,6 +4519,55 @@ impl Threaded {
             self.known
                 .record(&self.turn, account, &self.plan, answer, now);
         }
+    }
+}
+
+/// A question about what an agent is doing, cut down to its last steps
+/// ([`progress::shorten`]).
+struct Shortened {
+    /// The request as the client sent it.
+    whole: ProviderRequest,
+}
+
+impl Shortened {
+    /// Shorten `req` when it is such a question. `None` leaves it as it is.
+    fn new(state: &AppState, ctx: &ForwardContext, req: &mut ProviderRequest) -> Option<Self> {
+        // "off" promises every conversation as the client sent it.
+        if state.config.proxy.claude_threads == crate::config::ClaudeThreads::Off
+            || ctx.kind.as_deref() != Some("progress")
+            || ctx.path_query.split('?').next() != Some("/v1/messages")
+        {
+            return None;
+        }
+        let short = progress::shorten(&req.body)?;
+        let whole = req.clone();
+        req.body = short;
+        Some(Self { whole })
+    }
+
+    /// Send the short request, and the client's own when the API refuses it: a
+    /// request that works without llmux must work through it.
+    async fn send(
+        self,
+        state: &AppState,
+        ctx: &mut ForwardContext,
+        endpoint: &str,
+        req: ProviderRequest,
+    ) -> Result<(reqwest::Response, ProviderRequest), SendError> {
+        let priority = ctx.priority();
+        let uplinks = &state.uplinks;
+        let response = uplinks
+            .send(endpoint, &req, priority, &mut ctx.dispatched)
+            .await?;
+        let status = response.status();
+        if !matches!(status.as_u16(), 400 | 404 | 413 | 422) {
+            return Ok((response, req));
+        }
+        tracing::info!(%status, "shortened progress request refused, sending it whole");
+        let response = uplinks
+            .send(endpoint, &self.whole, priority, &mut ctx.dispatched)
+            .await?;
+        Ok((response, self.whole))
     }
 }
 
@@ -6867,11 +6938,18 @@ mod tests {
     }
 
     #[test]
-    fn a_safety_check_does_not_wait_for_large_uploads() {
+    fn people_go_first_and_safety_checks_do_not_wait() {
         let mut ctx = ctx_for_group("m", BackendGroup::Claude);
-        for (kind, urgent) in [("security", true), ("subagent", false), ("progress", false)] {
+        for (kind, priority) in [
+            ("security", Priority::Now),
+            ("user", Priority::First),
+            ("other", Priority::First),
+            ("compact", Priority::First),
+            ("subagent", Priority::Later),
+            ("progress", Priority::Later),
+        ] {
             ctx.kind = Some(kind.into());
-            assert_eq!(ctx.is_safety_check(), urgent, "{kind}");
+            assert_eq!(ctx.priority(), priority, "{kind}");
         }
     }
 
@@ -6886,7 +6964,7 @@ mod tests {
         };
         let err = state
             .uplinks
-            .send("ftp://127.0.0.1", &request, false, &mut None)
+            .send("ftp://127.0.0.1", &request, Priority::Now, &mut None)
             .await
             .expect_err("unsupported scheme");
         assert_eq!(classify_send_error(&err), UpstreamSignal::Transient);

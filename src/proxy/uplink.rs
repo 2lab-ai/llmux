@@ -2,7 +2,7 @@
 //! limit on silence instead of on the upload, and with the reason when a send
 //! fails. Rules and numbers: `.prd/34-slow-line-uploads.md`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::future::Future as _;
@@ -22,9 +22,19 @@ use crate::provider::ProviderRequest;
 /// A request from this size waits for its turn. Smaller ones cost a slow line
 /// little and are often the ones somebody is waiting for.
 const LARGE: usize = 256 << 10;
-/// So many large uploads run at the same time. Each one moves at most 64 KB per
-/// round trip, so fewer would not fill a fast line.
-const AT_ONCE: usize = 6;
+/// So many large uploads may always run. One alone cannot fill a line, because
+/// the server confirms every 64 KB of it.
+const ALWAYS: usize = 2;
+/// So many pieces leave before the server confirms the first one: those 64 KB
+/// and one that hyper takes ahead. The next piece leaves with the confirmation,
+/// so the time between it and the first one is a round trip.
+const UNCONFIRMED: usize = 5;
+/// The line is full when a round trip takes half as long again as on an empty
+/// line and this much more. Another upload would only make all of them slower.
+const FULL: Duration = Duration::from_millis(100);
+/// How long the shortest round trip is good for. The laptop may be on another
+/// line by then.
+const MINUTE: Duration = Duration::from_secs(60);
 /// A request goes out in pieces of this size, one HTTP/2 data frame each.
 const PIECE: usize = 16 << 10;
 /// An upload that has not moved for this long does not hold up the others.
@@ -35,6 +45,25 @@ const LOOK_AGAIN: Duration = Duration::from_millis(50);
 const LONG_WAIT: Duration = Duration::from_secs(1);
 /// How often a request goes out again when the server did not process it.
 const RESENDS: u32 = 2;
+
+/// When a request may go up while the line is full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    /// At once: something with a deadline of its own waits for the answer.
+    Now,
+    /// In the order of arrival: a conversation that somebody follows.
+    First,
+    /// As if it had come [`YIELD`] later: agents in the background.
+    Later,
+}
+
+/// An agent lets conversations pass that somebody follows, but not for ever.
+/// Claude Code gives up after ten minutes.
+const YIELD: Duration = Duration::from_secs(5 * 60);
+
+/// A place in the queue: when the request came or counts as having come, and
+/// its number.
+type Key = (Instant, u64);
 
 /// The way to the upstreams. Holds the only HTTP client without a limit on
 /// silence of its own, so that nothing is sent on it without the limit here.
@@ -54,14 +83,13 @@ impl Uplinks {
         })
     }
 
-    /// Send `req` when it is its turn, or at once when it is `urgent`, and set
-    /// `sent` to that moment. The limit on silence starts again with every piece
+    /// Send `req` when it is its turn and set `sent` to that moment. The limit on silence starts again with every piece
     /// that leaves, and holds for the answer until its last byte.
     pub async fn send(
         &self,
         endpoint: &str,
         req: &ProviderRequest,
-        urgent: bool,
+        priority: Priority,
         sent: &mut Option<std::time::Instant>,
     ) -> Result<reqwest::Response, SendError> {
         let endpoint = endpoint.trim_end_matches('/');
@@ -74,7 +102,8 @@ impl Uplinks {
         let mut resends = 0;
         loop {
             // A request that goes out again has had its turn.
-            let upload = line.start(body.len(), urgent || resends > 0).await;
+            let priority = if resends > 0 { Priority::Now } else { priority };
+            let upload = line.start(body.len(), priority).await;
             *sent = Some(std::time::Instant::now());
             let request = self
                 .client
@@ -103,35 +132,111 @@ struct Line(Mutex<State>);
 #[derive(Default)]
 struct State {
     last_id: u64,
-    waiting: VecDeque<u64>,
+    waiting: BTreeSet<Key>,
     going: HashMap<u64, Going>,
+    shortest: Shortest,
 }
 
 /// An upload that has started.
-#[derive(Clone, Copy)]
 struct Going {
     large: bool,
     left: usize,
     moved: Instant,
+    /// When the last pieces left.
+    pieces: VecDeque<Instant>,
+    /// The last round trip.
+    round_trip: Option<Duration>,
 }
 
 impl State {
-    /// Whether the request `id` can start. Only the first in the queue can.
-    fn may_start(&self, id: u64, now: Instant) -> bool {
-        let moving = |upload: &&Going| {
+    /// The large uploads that are on the line.
+    fn moving(&self, now: Instant) -> impl Iterator<Item = &Going> {
+        self.going.values().filter(move |upload| {
             upload.large && upload.left > 0 && now.saturating_duration_since(upload.moved) < STUCK
+        })
+    }
+
+    /// Whether the request at `place` can start. Only the first in the queue can.
+    fn may_start(&self, place: Key, now: Instant) -> bool {
+        if self.waiting.first() != Some(&place) {
+            return false;
+        }
+        let going = self.moving(now).count();
+        if going < ALWAYS {
+            return true;
+        }
+        let mut known: Vec<Duration> = self
+            .moving(now)
+            .filter_map(|upload| {
+                let quiet = now.saturating_duration_since(upload.moved);
+                Some(upload.round_trip?.max(quiet))
+            })
+            .collect();
+        known.sort_unstable();
+        // First see what the last ones did to the line.
+        let seen = (going - known.len()) * 2 < known.len();
+        let Some(shortest) = self.shortest.get().filter(|_| seen) else {
+            return false;
         };
-        self.waiting.front() == Some(&id) && self.going.values().filter(moving).count() < AT_ONCE
+        // A full line slows every upload, so one that is slow alone says
+        // nothing: hence the median. On a full line a round trip gets longer
+        // with every upload, also with those whose effect is not known yet and
+        // with this one.
+        let median = known[(known.len() - 1) / 2];
+        let expected = median * (going as u32 + 1) / known.len() as u32;
+        expected <= shortest * 3 / 2 + FULL
+    }
+
+    /// A piece of the upload `id` left.
+    fn moved(&mut self, id: u64, bytes: usize, now: Instant) {
+        let almost_empty = self.moving(now).count() <= ALWAYS;
+        let Some(upload) = self.going.get_mut(&id) else {
+            return;
+        };
+        upload.left = upload.left.saturating_sub(bytes);
+        upload.moved = now;
+        if upload.pieces.len() == UNCONFIRMED {
+            if let Some(before) = upload.pieces.pop_front() {
+                let round_trip = now.saturating_duration_since(before);
+                upload.round_trip = Some(round_trip);
+                self.shortest.add(round_trip, now, almost_empty);
+            }
+        }
+        upload.pieces.push_back(now);
+    }
+}
+
+/// The shortest round trip of the last one to two minutes: the line when it is
+/// empty. While many uploads fill it, an old value is better than a new one.
+#[derive(Default)]
+struct Shortest {
+    since: Option<Instant>,
+    current: Option<Duration>,
+    before: Option<Duration>,
+}
+
+impl Shortest {
+    fn add(&mut self, round_trip: Duration, now: Instant, almost_empty: bool) {
+        let age = now.saturating_duration_since(*self.since.get_or_insert(now));
+        if almost_empty && age >= MINUTE {
+            self.before = self.current.take().filter(|_| age < 2 * MINUTE);
+            self.since = Some(now);
+        }
+        self.current = Some(self.current.map_or(round_trip, |best| best.min(round_trip)));
+    }
+
+    fn get(&self) -> Option<Duration> {
+        self.current.into_iter().chain(self.before).min()
     }
 }
 
 impl Line {
     /// Wait for the turn of a request with `size` bytes.
-    async fn start(self: &Arc<Self>, size: usize, urgent: bool) -> Upload {
+    async fn start(self: &Arc<Self>, size: usize, priority: Priority) -> Upload {
         let large = size >= LARGE;
-        if large && !urgent {
-            let mut place = Place::new(self, size);
-            while !lock(&self.0).may_start(place.id, Instant::now()) {
+        if large && priority != Priority::Now {
+            let mut place = Place::new(self, size, priority);
+            while !lock(&self.0).may_start(place.key, Instant::now()) {
                 tokio::time::sleep(LOOK_AGAIN).await;
             }
             place.started = true;
@@ -150,6 +255,8 @@ impl Line {
             large,
             left: size,
             moved: started,
+            pieces: VecDeque::with_capacity(UNCONFIRMED),
+            round_trip: None,
         };
         state.going.insert(id, upload);
         Upload {
@@ -167,23 +274,28 @@ impl Line {
 /// left before that.
 struct Place<'a> {
     line: &'a Line,
-    id: u64,
+    key: Key,
     size: usize,
     since: Instant,
     started: bool,
 }
 
 impl<'a> Place<'a> {
-    fn new(line: &'a Line, size: usize) -> Self {
+    fn new(line: &'a Line, size: usize, priority: Priority) -> Self {
+        let since = Instant::now();
+        let counts_from = match priority {
+            Priority::Later => since + YIELD,
+            Priority::First | Priority::Now => since,
+        };
         let mut state = lock(&line.0);
         state.last_id += 1;
-        let id = state.last_id;
-        state.waiting.push_back(id);
+        let key = (counts_from, state.last_id);
+        state.waiting.insert(key);
         Self {
             line,
-            id,
+            key,
             size,
-            since: Instant::now(),
+            since,
             started: false,
         }
     }
@@ -193,7 +305,7 @@ impl Drop for Place<'_> {
     fn drop(&mut self) {
         let still_waiting = {
             let mut state = lock(&self.line.0);
-            state.waiting.retain(|id| *id != self.id);
+            state.waiting.remove(&self.key);
             state.waiting.len()
         };
         let waited = self.since.elapsed();
@@ -206,7 +318,7 @@ impl Drop for Place<'_> {
                 waited_ms,
                 size_kb,
                 still_waiting,
-                "large request waited for its turn"
+                "large request waited for its turn on a full line"
             );
         } else {
             tracing::warn!(
@@ -228,10 +340,7 @@ struct Slot {
 
 impl Slot {
     fn moved(&self, bytes: usize) {
-        if let Some(upload) = lock(&self.line.0).going.get_mut(&self.id) {
-            upload.left = upload.left.saturating_sub(bytes);
-            upload.moved = Instant::now();
-        }
+        lock(&self.line.0).moved(self.id, bytes, Instant::now());
     }
 }
 

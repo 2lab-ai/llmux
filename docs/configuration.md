@@ -142,7 +142,7 @@ Every subscription belongs to exactly one pool, and every client key walks its o
 | `"subscriptions"` | Claude logins on Anthropic's own API |
 | `"all"` | also API keys on Anthropic's own API. Not for an organization with a zero-data-retention or HIPAA agreement: threads are not part of one |
 | `"any-upstream"` | also on another `upstream`. Only when you know that it supports message threads: a server that ignores them answers without the conversation, and no error shows it |
-| `"off"` | nobody: every conversation goes out whole, byte for byte as the client sent it. Choose it for Enterprise logins of an organization with such an agreement |
+| `"off"` | nobody: every conversation goes out whole, byte for byte as the client sent it, [progress questions](operational-reference.md#uploads-on-a-slow-line) too. Choose it for Enterprise logins of an organization with such an agreement |
 
 ## Limit on silence
 

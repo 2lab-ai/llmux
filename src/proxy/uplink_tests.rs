@@ -26,7 +26,10 @@ fn uplinks(silence: Duration) -> Uplinks {
 }
 
 async fn send(uplinks: &Uplinks, endpoint: &str, size: usize) -> Result<Response, SendError> {
-    uplinks.send(endpoint, &post(size), false, &mut None).await
+    let request = post(size);
+    uplinks
+        .send(endpoint, &request, Priority::First, &mut None)
+        .await
 }
 
 /// Send `count` requests of `size` bytes at the same time.
@@ -304,10 +307,11 @@ async fn large_requests_take_turns_over_http2() {
         }
     });
     let uplinks = Arc::new(uplinks(Duration::from_secs(60)));
-    for send in send_all(&uplinks, &endpoint, AT_ONCE + 4, 300 << 10) {
+    for send in send_all(&uplinks, &endpoint, 10, 300 << 10) {
         send.await.expect("task").expect("answer");
     }
-    assert_eq!(going.1.load(Ordering::SeqCst), AT_ONCE);
+    let most = going.1.load(Ordering::SeqCst);
+    assert!((ALWAYS..=5).contains(&most), "{most} of 10 at once");
 }
 
 #[tokio::test]
@@ -321,16 +325,18 @@ async fn small_and_urgent_requests_pass_the_queue_and_who_left_is_not_in_it() {
         ok(respond, String::new());
     });
     let uplinks = Arc::new(uplinks(Duration::from_secs(60)));
-    let sends = send_all(&uplinks, &endpoint, AT_ONCE + 2, MB);
-    until(&uplinks, &endpoint, (AT_ONCE, 2)).await;
+    let sends = send_all(&uplinks, &endpoint, ALWAYS + 2, MB);
+    until(&uplinks, &endpoint, (ALWAYS, 2)).await;
     let small = send(&uplinks, &endpoint, LARGE - 1).await;
     drop(small.expect("answer"));
     let mut sent = None;
     let urgent = post(2 * MB);
-    let answer = uplinks.send(&endpoint, &urgent, true, &mut sent).await;
+    let answer = uplinks
+        .send(&endpoint, &urgent, Priority::Now, &mut sent)
+        .await;
     drop(answer.expect("answer"));
     assert!(sent.is_some());
-    until(&uplinks, &endpoint, (AT_ONCE, 2)).await;
+    until(&uplinks, &endpoint, (ALWAYS, 2)).await;
     let (listener, other) = listen().await;
     serve(listener, |request, respond| async move {
         read(request, Duration::ZERO).await;
@@ -347,22 +353,100 @@ async fn small_and_urgent_requests_pass_the_queue_and_who_left_is_not_in_it() {
 #[tokio::test]
 async fn the_wait_is_not_part_of_the_time_since_the_request_was_sent() {
     let (listener, endpoint) = listen().await;
-    serve(listener, |request, respond| async move {
-        // 1 MB in 0.6 s.
-        read(request, Duration::from_millis(10)).await;
-        ok(respond, String::new());
+    let (go, wait) = tokio::sync::watch::channel(false);
+    serve(listener, move |request, respond| {
+        let mut wait = wait.clone();
+        async move {
+            let _ = wait.wait_for(|go| *go).await;
+            read(request, Duration::ZERO).await;
+            ok(respond, String::new());
+        }
     });
     let uplinks = Arc::new(uplinks(Duration::from_secs(60)));
-    let before = send_all(&uplinks, &endpoint, AT_ONCE, MB);
-    until(&uplinks, &endpoint, (AT_ONCE, 0)).await;
+    let before = send_all(&uplinks, &endpoint, ALWAYS, MB);
+    until(&uplinks, &endpoint, (ALWAYS, 0)).await;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        go.send(true).expect("server");
+    });
     let (asked, mut sent) = (std::time::Instant::now(), None);
-    let answer = uplinks.send(&endpoint, &post(MB), false, &mut sent).await;
+    let request = post(MB);
+    let answer = uplinks
+        .send(&endpoint, &request, Priority::First, &mut sent)
+        .await;
     drop(answer.expect("answer"));
     let waited = sent.expect("sent") - asked;
-    assert!(waited > Duration::from_millis(200), "{waited:?}");
+    assert!(waited > Duration::from_millis(300), "{waited:?}");
     for send in before {
         send.await.expect("task").expect("answer");
     }
+}
+
+/// Upload `count` requests of 1 MB at once over a line with `rate` bytes per
+/// second and a round trip of 80 ms, in virtual time. Returns the most uploads
+/// at the same time, and when each was through, in seconds.
+async fn upload(count: usize, rate: usize) -> (usize, Vec<f64>) {
+    let line = Arc::new(Line::default());
+    let free = Arc::new(Mutex::new(Instant::now()));
+    let began = Instant::now();
+    let uploads: Vec<_> = (0..count)
+        .map(|_| {
+            let (line, free) = (Arc::clone(&line), Arc::clone(&free));
+            tokio::spawn(async move {
+                let upload = line.start(MB, Priority::First).await;
+                let most = lock(&line.0).going.len();
+                let mut confirmed = VecDeque::new();
+                for _ in 0..MB / PIECE {
+                    if confirmed.len() == UNCONFIRMED {
+                        let first = confirmed.pop_front().expect("a piece");
+                        tokio::time::sleep_until(first).await;
+                    }
+                    upload.slot.moved(PIECE);
+                    let mut free = lock(&free);
+                    let takes = Duration::from_secs_f64(PIECE as f64 / rate as f64);
+                    *free = (*free).max(Instant::now()) + takes;
+                    confirmed.push_back(*free + 80 * MS);
+                }
+                let last = confirmed.pop_back().expect("a piece");
+                tokio::time::sleep_until(last).await;
+                (most, began.elapsed().as_secs_f64())
+            })
+        })
+        .collect();
+    let (mut most, mut through) = (0, Vec::new());
+    for upload in uploads {
+        let (going, at) = upload.await.expect("upload");
+        most = most.max(going);
+        through.push(at);
+    }
+    through.sort_by(f64::total_cmp);
+    (most, through)
+}
+
+#[tokio::test(start_paused = true)]
+async fn large_requests_take_turns_on_a_slow_line() {
+    // 18 MB at 200 KB/s: 92 s. All at once, each of them would take that long.
+    let (most, through) = upload(18, 200 << 10).await;
+    assert!(most <= 4, "{most} at 200 KB/s");
+    assert!(through[1] < 21.0, "{through:?}");
+    assert!(through[8] < 57.0, "{through:?}");
+    assert!(through[17] < 94.0, "no time is lost: {through:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_line_that_stays_full_does_not_let_more_in() {
+    // 4 minutes. The shortest round trip must not become that of a full line.
+    let (most, through) = upload(240, 1 << 20).await;
+    assert!((3..=8).contains(&most), "{most} at 1 MB/s");
+    assert!(through[239] < 242.0, "no time is lost");
+}
+
+#[tokio::test(start_paused = true)]
+async fn nobody_waits_for_long_on_a_fast_line() {
+    // 18 MB at 50 MB/s. A round trip limits each upload to 1.3 s, not the line.
+    let (most, through) = upload(18, 50 << 20).await;
+    assert_eq!(most, 18);
+    assert!(through[17] < 2.0, "{through:?}");
 }
 
 #[tokio::test]
@@ -385,33 +469,106 @@ async fn an_upload_that_goes_on_after_the_answer_keeps_its_place() {
     until(&uplinks, &endpoint, (0, 0)).await;
 }
 
+const MS: Duration = Duration::from_millis(1);
+
+/// A line whose shortest round trip is 80 ms, with uploads that moved just now
+/// and whose last round trip took `round_trips` milliseconds.
+fn line(round_trips: &[Option<u32>], now: Instant) -> State {
+    let mut state = State::default();
+    state.shortest.add(80 * MS, now, true);
+    for (id, round_trip) in round_trips.iter().enumerate() {
+        let upload = Going {
+            large: true,
+            left: MB,
+            moved: now,
+            pieces: VecDeque::new(),
+            round_trip: round_trip.map(|ms| ms * MS),
+        };
+        state.going.insert(id as u64, upload);
+    }
+    state.waiting = BTreeSet::from([(now, 100), (now, 101)]);
+    state
+}
+
+#[test]
+fn a_large_request_starts_while_the_line_is_not_full() {
+    let now = Instant::now();
+    let starts = |round_trips: &[Option<u32>]| line(round_trips, now).may_start((now, 100), now);
+    assert!(starts(&[Some(9000)]), "two may always run");
+    // Full is 1.5 x 80 + 100 = 220 ms. A third one makes 146 ms to 219 ms.
+    assert!(starts(&[Some(146), Some(146)]));
+    assert!(!starts(&[Some(148), Some(148)]), "the line is full");
+    assert!(!starts(&[None, None]), "nothing is known yet");
+    assert!(starts(&[Some(80), Some(80), Some(80), None]));
+    let two_new = [Some(80), Some(80), Some(80), None, None];
+    assert!(!starts(&two_new), "first see what they do");
+    let one_is_slow = [Some(80), Some(9000), Some(80)];
+    assert!(starts(&one_is_slow), "that is not the line");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_lets_conversations_pass_for_five_minutes() {
+    let line = Line::default();
+    let agent = Place::new(&line, MB, Priority::Later);
+    let first = |place: &Place| lock(&line.0).may_start(place.key, Instant::now());
+    assert!(first(&agent));
+    tokio::time::sleep(YIELD - MINUTE).await;
+    let person = Place::new(&line, MB, Priority::First);
+    assert!(first(&person) && !first(&agent));
+    tokio::time::sleep(2 * MINUTE).await;
+    let late = Place::new(&line, MB, Priority::First);
+    assert!(first(&person) && !first(&late));
+    drop(person);
+    assert!(first(&agent) && !first(&late), "not for ever");
+    drop(agent);
+    assert!(first(&late));
+}
+
 #[test]
 fn an_upload_that_is_through_or_stuck_holds_up_nobody() {
     let now = Instant::now();
-    let mut state = State {
-        waiting: VecDeque::from([100, 101]),
-        ..State::default()
-    };
-    let upload = Going {
-        large: true,
-        left: 1,
-        moved: now,
-    };
-    for id in 1..AT_ONCE as u64 {
-        state.going.insert(id, upload);
+    let mut state = line(&[Some(80), Some(80)], now);
+    assert!(
+        !state.may_start((now, 100), now + 281 * MS),
+        "nothing moves"
+    );
+    assert!(!state.may_start((now, 100), now + STUCK - MS));
+    assert!(state.may_start((now, 100), now + STUCK));
+    state = line(&[Some(900), Some(900)], now);
+    assert!(!state.may_start((now, 100), now));
+    state.moved(0, MB, now);
+    assert!(state.may_start((now, 100), now), "one is through");
+}
+
+#[test]
+fn a_round_trip_is_the_time_until_the_first_piece_is_confirmed() {
+    let now = Instant::now();
+    let mut state = line(&[None], now);
+    state.shortest = Shortest::default();
+    for ms in [0, 1, 2, 3, 4] {
+        state.moved(0, PIECE, now + ms * MS);
     }
-    let small = Going {
-        large: false,
-        ..upload
-    };
-    state.going.insert(50, small);
-    assert!(state.may_start(100, now), "one place is free");
-    assert!(!state.may_start(101, now), "not its turn");
-    state.going.insert(60, upload);
-    assert!(!state.may_start(100, now));
-    let later = now + STUCK;
-    assert!(!state.may_start(100, later - Duration::from_millis(1)));
-    assert!(state.may_start(100, later), "they are stuck");
-    state.going.insert(60, Going { left: 0, ..upload });
-    assert!(state.may_start(100, now), "one is through");
+    assert_eq!(state.going[&0].round_trip, None);
+    state.moved(0, PIECE, now + 90 * MS);
+    state.moved(0, PIECE, now + 95 * MS);
+    assert_eq!(state.going[&0].round_trip, Some(94 * MS));
+    assert_eq!(state.shortest.get(), Some(90 * MS));
+    assert_eq!(state.going[&0].left, MB - 7 * PIECE);
+}
+
+#[test]
+fn the_shortest_round_trip_is_of_the_last_two_minutes() {
+    let now = Instant::now();
+    let mut shortest = Shortest::default();
+    assert_eq!(shortest.get(), None);
+    shortest.add(90 * MS, now, true);
+    shortest.add(50 * MS, now + MINUTE / 2, true);
+    shortest.add(70 * MS, now + MINUTE, true);
+    assert_eq!(shortest.get(), Some(50 * MS));
+    shortest.add(80 * MS, now + 2 * MINUTE, true);
+    assert_eq!(shortest.get(), Some(70 * MS));
+    shortest.add(300 * MS, now + 9 * MINUTE, false);
+    assert_eq!(shortest.get(), Some(70 * MS), "a full line says nothing");
+    shortest.add(300 * MS, now + 9 * MINUTE, true);
+    assert_eq!(shortest.get(), Some(300 * MS), "another line");
 }

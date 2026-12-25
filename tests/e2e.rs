@@ -10327,6 +10327,82 @@ async fn a_lost_claude_thread_is_sent_again_whole_and_goes_on() {
     assert_eq!(sent[3]["thread"]["previous_message_id"], "msg_2");
 }
 
+/// An attempt that broke off is no reason to send megabytes: the client's next
+/// one still carries only the new message.
+#[tokio::test]
+async fn a_turn_that_failed_is_continued_by_the_next_attempt() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(claude_answer("msg_1", "one"));
+    let failed = r#"{"type":"error","error":{"type":"api_error","message":"no"}}"#;
+    mock.push(ScriptedResponse::ClientError {
+        status: 500,
+        body: failed.into(),
+    });
+    mock.push(claude_answer("msg_2", "two"));
+    let proxy = threaded_proxy(&mock).await;
+    let client = reqwest::Client::new();
+    let mut chat = ClaudeChat { messages: vec![] };
+    chat.say(&client, &proxy, "first").await;
+    let second = serde_json::json!({"role": "user", "content": "second"});
+    chat.messages.push(second);
+    let body = chat.body().to_string();
+    assert_eq!(post_messages(&client, &proxy, &body).await.status(), 502);
+    assert_eq!(post_messages(&client, &proxy, &body).await.status(), 200);
+    assert_eq!(sent_threads(&mock), ["create", "continue", "continue"]);
+    let sent = sent_bodies(&mock);
+    assert_eq!(sent[2], sent[1]);
+}
+
+/// Claude Code asks what an agent is doing with the agent's whole conversation.
+/// The last steps are enough, unless the API disagrees.
+#[tokio::test]
+async fn a_progress_question_carries_the_last_steps_only() {
+    let mut messages = vec![serde_json::json!({"role": "user", "content": "Fix the build."})];
+    for step in 0..40 {
+        let id = format!("toolu_{step}");
+        messages.push(serde_json::json!({"role": "assistant", "content": [
+            {"type": "tool_use", "id": id, "name": "Read", "input": {"path": format!("{step}.rs")}}
+        ]}));
+        messages.push(serde_json::json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": id, "content": "x".repeat(20_000)}
+        ]}));
+    }
+    messages.push(serde_json::json!({"role": "user", "content":
+        "Describe your most recent action in 3-5 words using present tense (-ing)."}));
+    let body = serde_json::json!({
+        "model": "claude-opus-5-6", "max_tokens": 100, "stream": true,
+        "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+        "messages": messages,
+    });
+    let refused = ScriptedResponse::ClientError {
+        status: 400,
+        body: r#"{"type":"error","error":{"type":"invalid_request_error","message":"no"}}"#.into(),
+    };
+    let mock = MockUpstream::spawn().await;
+    mock.push(claude_answer("msg_1", "Reading 39.rs"));
+    mock.push(refused);
+    mock.push(claude_answer("msg_2", "Reading 39.rs"));
+    let proxy = threaded_proxy(&mock).await;
+    let client = reqwest::Client::new();
+    for _ in 0..2 {
+        let answer = post_messages(&client, &proxy, &body.to_string()).await;
+        assert_eq!(answer.status(), 200);
+        assert!(answer.text().await.expect("text").contains("Reading 39.rs"));
+    }
+    let sent = sent_bodies(&mock);
+    let sizes: Vec<_> = sent.iter().map(|b| b.to_string().len()).collect();
+    assert_eq!(sent.len(), 3);
+    assert!(sizes[0] < 12_000, "{sizes:?}");
+    assert_eq!(sent[1], sent[0]);
+    assert_eq!(sent[2]["messages"], body["messages"], "the client's own");
+    let short = sent[0]["messages"].as_array().expect("messages");
+    assert_eq!(
+        short.last(),
+        body["messages"].as_array().expect("messages").last()
+    );
+    assert_eq!(sent_threads(&mock), ["none", "none", "none"]);
+}
+
 /// llmux changed the request, so a refusal may be its own doing: the client's
 /// own request goes out before the client sees an error.
 #[tokio::test]

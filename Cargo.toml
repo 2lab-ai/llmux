@@ -77,3 +77,5 @@ libc = "0.2"
 [dev-dependencies]
 # HTTP-date Retry-After values in the WebUI login example (already used by hyper).
 httpdate = "1.0.3"
+# Virtual time for the queue on a full line (`proxy::uplink`).
+tokio = { version = "1.52.3", features = ["test-util"] }
