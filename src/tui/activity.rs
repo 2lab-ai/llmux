@@ -2605,11 +2605,8 @@ mod tests {
             "Base directory for this skill: /s/\u{1b}{}",
             "a".repeat(100)
         );
-        for long in ["가".repeat(100), skill] {
-            let title = session_title(&long);
-            assert_eq!(title.chars().count(), 80);
-            assert!(!title.contains('\u{1b}'));
-        }
+        assert_eq!(session_title(&"가".repeat(100)), "가".repeat(80));
+        assert_eq!(session_title(&skill), format!("Skill  {}", "a".repeat(73)));
     }
 
     #[test]

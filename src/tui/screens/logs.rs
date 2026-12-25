@@ -248,28 +248,21 @@ impl Logs {
         }
     }
 
-    /// Whether one of the last lines told of the same failure: a warning
-    /// with the same account and the same error text, written with it.
+    /// Whether the proxy has just told of the same failure itself: `line`
+    /// ends in the account and the error of a warning written with it.
     fn said(&self, line: &LogLine) -> bool {
         if line.message != "proxy error" {
             return false;
         }
         let text = line.text();
-        let same = |l: &LogLine, field| {
-            l.field(field)
-                .is_some_and(|v| !v.is_empty() && text.contains(v))
-        };
-        self.lines.iter().rev().take(8).any(|l| {
-            l.level <= Level::WARN
-                && l.message != line.message
-                && l.message != SAID
-                && same(l, "account")
-                && same(l, "error")
-                && line
-                    .at
-                    .duration_since(l.at)
-                    .is_ok_and(|d| d < Duration::from_millis(50))
-        })
+        let apart = |l: &LogLine| line.at.duration_since(l.at).unwrap_or_default();
+        self.lines
+            .iter()
+            .rev()
+            .take_while(|l| apart(l) < Duration::from_millis(50))
+            .filter(|l| l.level <= Level::WARN)
+            .filter_map(|l| Some(format!(" {}: {}", l.field("account")?, l.field("error")?)))
+            .any(|told| text.ends_with(&told))
     }
 
     fn append(&mut self, mut line: LogLine) {
@@ -951,12 +944,18 @@ mod tests {
         let mut logs = of(&[
             warned("transient", "no answer"),
             noted(1, "claude:a"),
-            noted(1, "claude:b"),
+            noted(1, "claude:ab"),
             noted(9, "claude:a"),
         ]);
         assert_eq!(shown(&logs), ["transient", "proxy error", "proxy error"]);
         logs.set_query("said");
         assert_eq!(shown(&logs), [SAID], "a filter still finds it");
+
+        // However many lines a burst puts between the two.
+        let mut burst = vec![warned("transient", "no answer")];
+        burst.extend((0..20).map(|n| line(1, Level::INFO, "request finished", Some(n))));
+        burst.push(noted(1, "claude:a"));
+        assert_eq!(shown(&of(&burst)), ["transient"]);
 
         // Another warning about the account says nothing of this failure.
         let quota = warned("usage poll failed", "429 Too Many Requests");
