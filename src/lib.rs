@@ -21,6 +21,6 @@ pub mod provider;
 pub mod proxy;
 pub mod routing;
 pub mod scheduler;
-pub(crate) mod session;
+pub mod session;
 pub mod settings;
 pub mod tui;

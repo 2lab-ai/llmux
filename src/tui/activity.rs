@@ -1330,7 +1330,9 @@ fn session_title(text: &str) -> String {
         .strip_prefix("A session-scoped Stop hook is now active")
         .and_then(|rest| rest.split_once("condition:"))
     {
-        text = goal.trim_start().trim_start_matches('"');
+        let goal = goal.trim();
+        let quoted = goal.strip_prefix('"').and_then(|g| g.strip_suffix('"'));
+        text = quoted.unwrap_or(goal.trim_start_matches('"'));
     } else if let Some(rest) = text.strip_prefix("Base directory for this skill:") {
         let line = rest.trim_start().lines().next().unwrap_or("");
         let path = line.split_whitespace().next().unwrap_or("");
@@ -1342,7 +1344,8 @@ fn session_title(text: &str) -> String {
             text = rest.trim_start();
         }
     }
-    text.chars().take(80).collect()
+    // What a client sent: no control character of it is kept.
+    crate::logging::printable(&text.chars().take(80).collect::<String>())
 }
 
 impl ActivityLog {
@@ -2579,8 +2582,13 @@ mod tests {
             ("  Fix the login page", "Fix the login page"),
             (
                 "A session-scoped Stop hook is now active with condition: \"ship it\"",
-                "ship it\"",
+                "ship it",
             ),
+            (
+                "A session-scoped Stop hook is now active with condition: \"ship it\". Go.",
+                "ship it\". Go.",
+            ),
+            ("Fix\u{1b}]52;c;eA==\u{7} it", "Fix ]52;c;eA==  it"),
             (
                 "Base directory for this skill: /home/u/.claude/skills/link\n# Link",
                 "Skill link",

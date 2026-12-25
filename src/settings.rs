@@ -1349,6 +1349,14 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_number_that_is_none_is_refused() {
+        let speed = setting("tui_gradient.speed");
+        for typed in ["nan", "inf", "-inf", "fast"] {
+            assert!(speed.parse(typed).is_err(), "{typed}");
+        }
+    }
+
+    #[test]
     fn a_pair_needs_two_printable_words() {
         let config = Config::default();
         let set = |value| checked(&config, "domain_abbrev", &value);

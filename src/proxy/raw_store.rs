@@ -793,6 +793,51 @@ impl RawStore {
         out
     }
 
+    /// Session-fold rows (metadata only — no bodies are read) from every hot
+    /// partition, newest day first; `on_day` receives each day's rows and
+    /// returns `false` to stop. `live_only` skips imported rows (used while
+    /// the legacy file they came from is still read directly).
+    pub fn for_each_session_rows(
+        &self,
+        live_only: bool,
+        mut on_day: impl FnMut(Vec<crate::session::SessionRow>) -> bool,
+    ) {
+        let mut days = self.hot_days();
+        days.reverse();
+        for day in days {
+            let Ok(conn) = open_readonly(&self.hot_path(&day)) else {
+                continue;
+            };
+            let sql = if live_only {
+                "SELECT ts_ms, id, model, account, duration_ms, user_id, tokens_in, tokens_out
+                   FROM raw_io WHERE parsed = 1 AND src IS NULL"
+            } else {
+                "SELECT ts_ms, id, model, account, duration_ms, user_id, tokens_in, tokens_out
+                   FROM raw_io WHERE parsed = 1"
+            };
+            let Ok(mut stmt) = conn.prepare(sql) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([], |r| {
+                Ok(crate::session::SessionRow {
+                    ts_ms: u64_of(r.get(0)?),
+                    id: u64_of(r.get(1)?),
+                    model: r.get(2)?,
+                    account: r.get(3)?,
+                    duration_ms: r.get::<_, Option<i64>>(4)?.map(u64_of),
+                    user_id: r.get(5)?,
+                    tokens_in: u64_of(r.get(6)?),
+                    tokens_out: u64_of(r.get(7)?),
+                })
+            }) else {
+                continue;
+            };
+            if !on_day(rows.flatten().collect()) {
+                return;
+            }
+        }
+    }
+
     // ---- archives -------------------------------------------------------------
 
     /// `(generation, path)` of every archive of `day`, ascending.
@@ -2198,6 +2243,22 @@ mod tests {
         assert_eq!(store.find(9, T0), Lookup::Found(Box::new(r)));
         assert!(!store.dir("spool").join("current.jsonl").exists());
         assert_eq!(store.status().legacy_files.len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn session_rows_carry_metadata_without_bodies() {
+        let dir = tmp();
+        let store = RawStore::new(&dir.join("raw-io.jsonl"));
+        store.capture(&rec(1, T0, "u1"));
+        let mut rows = Vec::new();
+        store.for_each_session_rows(false, |r| {
+            rows.extend(r);
+            true
+        });
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].user_id.as_deref(), Some("u1"));
+        assert_eq!((rows[0].tokens_in, rows[0].tokens_out), (11, 7));
         let _ = fs::remove_dir_all(dir);
     }
 }

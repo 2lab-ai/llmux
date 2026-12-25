@@ -352,6 +352,7 @@ impl DashboardHub {
         let (lines, next) = self.lock().console.since(from, limit);
         LogPageDoc {
             pid: std::process::id(),
+            started_ms: started_ms(),
             next,
             lines: lines
                 .iter()
@@ -1947,12 +1948,22 @@ impl LogLineDoc {
     }
 }
 
+/// The same number for as long as this process lives.
+fn started_ms() -> u64 {
+    static AT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *AT.get_or_init(crate::proxy::raw_io::now_ms)
+}
+
 /// One page of the daemon's log (`GET /llmux/logs?after=N`): the lines
 /// numbered `after` or later, oldest first, and the number to ask from next.
-/// Another `pid` than last time means the daemon restarted and counts from 0.
+/// Another `pid` or `started_ms` than last time means that the daemon was
+/// restarted and counts from 0.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogPageDoc {
     pub pid: u32,
+    /// When this process first answered: a pid can come back.
+    #[serde(default)]
+    pub started_ms: u64,
     pub next: u64,
     pub lines: Vec<LogLineDoc>,
 }

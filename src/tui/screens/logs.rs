@@ -89,7 +89,8 @@ pub(crate) struct Logs {
     held: bool,
     /// The daemon's own count: ask from here. `None` = nothing read yet.
     pub after: Option<u64>,
-    pid: Option<u32>,
+    /// The process that answered last: its pid and when it started.
+    process: Option<(u32, u64)>,
     pub loading: bool,
     pub trouble: Option<String>,
     opened: bool,
@@ -294,16 +295,16 @@ impl Logs {
     pub(crate) fn page(&mut self, page: LogPageDoc) {
         self.loading = false;
         self.trouble = None;
-        let another = self.pid.is_some_and(|pid| pid != page.pid)
+        let process = (page.pid, page.started_ms);
+        let another = self.process.is_some_and(|last| last != process)
             || self.after.is_some_and(|after| page.next < after);
         if another {
-            // Another process counts from zero: ask it for everything. One
-            // that got the same pid is told by its lower numbers.
-            self.pid = Some(page.pid);
+            // Another process counts from zero: ask it for everything.
+            self.process = Some(process);
             self.after = None;
             return;
         }
-        self.pid = Some(page.pid);
+        self.process = Some(process);
         // The first page can repeat what the file already gave; the ones
         // after it carry new lines only, some of them in the same
         // millisecond as the last.
@@ -708,6 +709,7 @@ mod tests {
     fn page(pid: u32, from: u64, lines: &[LogLine]) -> LogPageDoc {
         LogPageDoc {
             pid,
+            started_ms: 7,
             next: from + lines.len() as u64,
             lines: lines
                 .iter()
@@ -884,16 +886,19 @@ mod tests {
     /// when it got the old one's pid.
     #[test]
     fn a_restarted_daemon_is_read_from_its_start() {
-        for pid in [1, 2] {
+        let old = [
+            line(1, Level::WARN, "a", None),
+            line(2, Level::WARN, "b", None),
+        ];
+        for (pid, started_ms) in [(2, 7), (1, 8)] {
             let mut logs = Logs::default();
-            let old = [
-                line(1, Level::WARN, "a", None),
-                line(2, Level::WARN, "b", None),
-            ];
             logs.page(page(1, 0, &old));
             assert_eq!(logs.after, Some(2));
-            logs.page(page(pid, 0, &old[..1]));
-            assert_eq!(logs.after, None, "pid {pid}");
+            logs.page(LogPageDoc {
+                started_ms,
+                ..page(pid, 2, &old)
+            });
+            assert_eq!(logs.after, None, "{pid} {started_ms}");
         }
     }
 
