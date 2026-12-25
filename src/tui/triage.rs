@@ -134,8 +134,9 @@ pub(crate) fn health_verdict(view: &DashboardView, now: SystemTime) -> Vec<Condi
         } else if h.s5xx >= STORM_MIN_EVENTS
             || (h.errors >= ERROR_STORM_MIN && h.errors * 2 >= h.requests)
         {
-            // Whose fault it is, is not said: a 502 is also what a client
-            // gets when this computer could not reach the provider.
+            // Many server errors are news whatever their share. Whose fault
+            // it is, is not said: a 502 is also what a client gets when this
+            // computer could not reach the provider.
             let text = format!(
                 "{} of {} requests failed in 5 minutes",
                 h.errors, h.requests

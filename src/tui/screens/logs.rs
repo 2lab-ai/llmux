@@ -249,17 +249,22 @@ impl Logs {
     }
 
     /// Whether one of the last lines told of the same failure: a warning
-    /// about the account that `line` names, written with it.
+    /// with the same account and the same error text, written with it.
     fn said(&self, line: &LogLine) -> bool {
         if line.message != "proxy error" {
             return false;
         }
         let text = line.text();
+        let same = |l: &LogLine, field| {
+            l.field(field)
+                .is_some_and(|v| !v.is_empty() && text.contains(v))
+        };
         self.lines.iter().rev().take(8).any(|l| {
             l.level <= Level::WARN
                 && l.message != line.message
                 && l.message != SAID
-                && l.field("account").is_some_and(|a| text.contains(a))
+                && same(l, "account")
+                && same(l, "error")
                 && line
                     .at
                     .duration_since(l.at)
@@ -928,31 +933,34 @@ mod tests {
             line.fields.push((name.into(), value.into()));
             line
         };
-        let told = |secs| {
-            with(
-                line(secs, Level::WARN, "transient", None),
-                "account",
-                "claude:a",
-            )
+        let warned = |message: &str, error: &str| {
+            let line = with(line(1, Level::WARN, message, None), "account", "claude:a");
+            with(line, "error", error)
         };
         let noted = |secs, who: &str| {
             let text = format!("transient error on {who}: no answer");
             with(line(secs, Level::WARN, "proxy error", None), "error", &text)
         };
-        let mut logs = Logs::default();
-        logs.page(page(
-            1,
-            0,
-            &[
-                told(1),
-                noted(1, "claude:a"),
-                noted(1, "claude:b"),
-                noted(9, "claude:a"),
-            ],
-        ));
+        let of = |lines: &[LogLine]| {
+            let mut logs = Logs::default();
+            logs.page(page(1, 0, lines));
+            logs
+        };
+        let mut logs = of(&[
+            warned("transient", "no answer"),
+            noted(1, "claude:a"),
+            noted(1, "claude:b"),
+            noted(9, "claude:a"),
+        ]);
         assert_eq!(shown(&logs), ["transient", "proxy error", "proxy error"]);
         logs.set_query("said");
         assert_eq!(shown(&logs), [SAID], "a filter still finds it");
+
+        // Another warning about the account says nothing of this failure.
+        let quota = warned("usage poll failed", "429 Too Many Requests");
+        let low = with(line(1, Level::WARN, "low", None), "account", "claude:a");
+        let logs = of(&[quota, low, noted(1, "claude:a")]);
+        assert_eq!(shown(&logs), ["usage poll failed", "low", "proxy error"]);
     }
 
     /// Lines the daemon dropped before they were asked for leave a row.
