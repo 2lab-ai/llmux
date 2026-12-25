@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crossterm::event::KeyCode;
 use ratatui::layout::Rect;
@@ -32,7 +32,10 @@ const KEEP: usize = 50_000;
 const TAIL: u64 = 4 << 20;
 /// Lines written for every request: folded until asked for. The Requests
 /// screen says the same, better.
-const ROUTINE: [&str; 2] = ["routing:", "request finished"];
+const ROUTINE: [&str; 4] = ["routing:", "request finished", "compatibility:", SAID];
+/// The second line of one failure: the dashboard notes what the proxy has
+/// logged itself a moment before.
+const SAID: &str = "proxy error, said above";
 
 /// Lines that say the same thing: where from, and the words before the first
 /// value.
@@ -191,12 +194,15 @@ impl Logs {
     }
 
     fn shows(&self, line: &LogLine) -> bool {
-        if !self.filter.is_empty() {
-            // A filter looks through folded kinds too.
+        // What is asked for by name is looked for in folded kinds too. A
+        // level names none: "warnings" are those that are not routine.
+        let named = |word: &str| !word.starts_with("level:");
+        if self.query.split_whitespace().any(named) {
             return self.filter.passes(|field, value| holds(line, field, value));
         }
         let kind = kind_of(line);
         !self.kinds.get(&kind).is_some_and(|t| folded(&kind, t))
+            && self.filter.passes(|field, value| holds(line, field, value))
     }
 
     fn follow(&mut self) {
@@ -242,7 +248,29 @@ impl Logs {
         }
     }
 
-    fn append(&mut self, line: LogLine) {
+    /// Whether one of the last lines told of the same failure: a warning
+    /// about the account that `line` names, written with it.
+    fn said(&self, line: &LogLine) -> bool {
+        if line.message != "proxy error" {
+            return false;
+        }
+        let text = line.text();
+        self.lines.iter().rev().take(8).any(|l| {
+            l.level <= Level::WARN
+                && l.message != line.message
+                && l.message != SAID
+                && l.field("account").is_some_and(|a| text.contains(a))
+                && line
+                    .at
+                    .duration_since(l.at)
+                    .is_ok_and(|d| d < Duration::from_millis(50))
+        })
+    }
+
+    fn append(&mut self, mut line: LogLine) {
+        if self.said(&line) {
+            line.message = SAID.into();
+        }
         let kind = kind_of(&line);
         let level = line.level;
         let tally = self.kinds.entry(kind).or_default();
@@ -787,6 +815,25 @@ mod tests {
         assert_eq!(shown(&logs), vec!["account switched"]);
     }
 
+    /// Codex requests of Claude Code each write a warning about what was
+    /// left out: `w` shows the warnings between them.
+    #[test]
+    fn a_level_alone_does_not_unfold_routine_warnings() {
+        let mut logs = Logs::default();
+        let text = "compatibility: serving a lossy request";
+        let lines = [
+            line(1, Level::WARN, text, Some(1)),
+            line(2, Level::WARN, "poll failed", None),
+            line(3, Level::INFO, "account switched", None),
+        ];
+        logs.page(page(1, 0, &lines));
+        assert_eq!(shown(&logs), ["poll failed", "account switched"]);
+        logs.set_query("level:warn");
+        assert_eq!(shown(&logs), ["poll failed"]);
+        logs.set_query("level:warn lossy");
+        assert_eq!(shown(&logs), [text]);
+    }
+
     #[test]
     fn it_follows_the_newest_line_until_moved_away() {
         let mut logs = busy();
@@ -866,11 +913,46 @@ mod tests {
         other
             .fields
             .push(("error".into(), "529 from claude:b: Overloaded".into()));
-        logs.page(page(1, 0, &[failed, words, other]));
-        logs.cursor.at = 1;
+        logs.page(page(1, 0, &[words, failed, other]));
+        assert_eq!(logs.len(), 3);
+        logs.cursor.at = 0;
         assert_eq!(logs.request(), Some(7));
         logs.cursor.at = 2;
         assert_eq!(logs.request(), None, "another account's");
+    }
+
+    /// One failure is one row, and a failure told of only once is kept.
+    #[test]
+    fn a_failure_that_was_just_told_is_folded() {
+        let with = |mut line: LogLine, name: &str, value: &str| {
+            line.fields.push((name.into(), value.into()));
+            line
+        };
+        let told = |secs| {
+            with(
+                line(secs, Level::WARN, "transient", None),
+                "account",
+                "claude:a",
+            )
+        };
+        let noted = |secs, who: &str| {
+            let text = format!("transient error on {who}: no answer");
+            with(line(secs, Level::WARN, "proxy error", None), "error", &text)
+        };
+        let mut logs = Logs::default();
+        logs.page(page(
+            1,
+            0,
+            &[
+                told(1),
+                noted(1, "claude:a"),
+                noted(1, "claude:b"),
+                noted(9, "claude:a"),
+            ],
+        ));
+        assert_eq!(shown(&logs), ["transient", "proxy error", "proxy error"]);
+        logs.set_query("said");
+        assert_eq!(shown(&logs), [SAID], "a filter still finds it");
     }
 
     /// Lines the daemon dropped before they were asked for leave a row.
