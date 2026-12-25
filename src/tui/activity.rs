@@ -1325,6 +1325,7 @@ pub(crate) struct ClientUsage {
 /// with words of its own, the same every time: what follows them tells one
 /// conversation from another.
 fn session_title(text: &str) -> String {
+    let skill;
     let mut text = text.trim_start();
     if let Some((_, goal)) = text
         .strip_prefix("A session-scoped Stop hook is now active")
@@ -1336,7 +1337,8 @@ fn session_title(text: &str) -> String {
     } else if let Some(rest) = text.strip_prefix("Base directory for this skill:") {
         let line = rest.trim_start().lines().next().unwrap_or("");
         let path = line.split_whitespace().next().unwrap_or("");
-        return format!("Skill {}", path.rsplit('/').next().unwrap_or(path));
+        skill = format!("Skill {}", path.rsplit('/').next().unwrap_or(path));
+        text = &skill;
     }
     // `<task> Build …`: the tag is not the title.
     if let Some((tag, rest)) = text.strip_prefix('<').and_then(|t| t.split_once('>')) {
@@ -2599,7 +2601,15 @@ mod tests {
         ] {
             assert_eq!(session_title(text), title, "{text}");
         }
-        assert_eq!(session_title(&"가".repeat(100)).chars().count(), 80);
+        let skill = format!(
+            "Base directory for this skill: /s/\u{1b}{}",
+            "a".repeat(100)
+        );
+        for long in ["가".repeat(100), skill] {
+            let title = session_title(&long);
+            assert_eq!(title.chars().count(), 80);
+            assert!(!title.contains('\u{1b}'));
+        }
     }
 
     #[test]
