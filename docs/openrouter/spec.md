@@ -139,7 +139,7 @@ of the Messages payload is untouched.
 `OpenRouterProvider` implements `Provider`:
 - `name()` = `"openrouter"`, `endpoint()` = `config.openrouter.upstream`
   (default **`https://openrouter.ai/api`** — the host root BEFORE `/v1`, because
-  `forward.rs::send_upstream` appends the client's verbatim path `/v1/messages`,
+  `uplink.rs::Uplinks::send` appends the client's verbatim path `/v1/messages`,
   composing `https://openrouter.ai/api/v1/messages`. Setting `…/api/v1` here
   yields `…/api/v1/v1/messages`, which live-probes 404 against the correct
   URL's 401 — pinned by a unit test).

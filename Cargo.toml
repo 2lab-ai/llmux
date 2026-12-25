@@ -24,6 +24,11 @@ crossterm = { version = "0.29.0", features = ["event-stream"] }
 dirs = "6.0.0"
 getrandom = "0.3.4"
 http = "1.4.2"
+# The request body that reports what was uploaded (`proxy::uplink`), and the
+# errors that say a server did not process a request. Both are in the tree
+# through reqwest.
+http-body = "1.0.1"
+h2 = "0.4.18"
 # Re-exported by axum::body::to_bytes' error source; we downcast to its
 # LengthLimitError to map an over-cap request body to 413 (already in the
 # tree transitively via axum/reqwest).
@@ -72,3 +77,5 @@ libc = "0.2"
 [dev-dependencies]
 # HTTP-date Retry-After values in the WebUI login example (already used by hyper).
 httpdate = "1.0.3"
+# Virtual time for the queue on a full line (`proxy::uplink`).
+tokio = { version = "1.52.3", features = ["test-util"] }

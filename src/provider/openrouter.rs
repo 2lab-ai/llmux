@@ -344,7 +344,7 @@ impl Provider for OpenRouterProvider {
 mod tests {
     /// The config default + the client's verbatim path must compose to the
     /// REAL OpenRouter Messages endpoint. This is a silent-total-failure
-    /// guard, not a style check: `forward.rs::send_upstream` builds the URL as
+    /// guard, not a style check: `uplink.rs::Uplinks::send` builds the URL as
     /// `format!("{endpoint}{path}")` with `path` = the client's `/v1/messages`,
     /// so an `endpoint` of `…/api/v1` composes `…/api/v1/v1/messages`. Live
     /// probes 2026-08-21: the wrong URL → 404, the right one → 401 (auth, i.e.
