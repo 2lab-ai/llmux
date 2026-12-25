@@ -62,6 +62,10 @@ pub const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "proxy-authenticate",
 ];
 
+/// How the event of a request that got no answer begins. The proxy logs it
+/// itself, with the request's number: the dashboard does not log it again.
+pub(crate) const NO_ANSWER: &str = "transient error on";
+
 /// 429s with `retry-after` at or under this wait on the SAME account.
 const SAME_ACCOUNT_WAIT_MAX: Duration = Duration::from_secs(5);
 
@@ -2918,7 +2922,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     ctx.flush_log(state);
                     state.emit(ActivityEvent::Error {
                         context: Some("upstream".into()),
-                        message: format!("transient error on {account}: {err}"),
+                        message: format!("{NO_ANSWER} {account}: {err}"),
                     });
                     ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
                     return transient_response(&err.to_string());
