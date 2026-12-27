@@ -15,7 +15,7 @@ from the same catalog-driven `/model` picker and short aliases they use today:
 
 | Typed | Resolves to (catalog row) | Upstream model |
 |---|---|---|
-| `gemini` | `gemini-3.8-flash-high[1m]` | `gemini-3.8-flash-high` |
+| `gemini` | `gemini-helium-high` | `gemini-helium-high` (was `gemini-3.8-flash-high` until 2026-12-27) |
 | `argon` | `gemini-4-argon-high` | `gemini-4-argon-high` (was `gemini-4-argon` until 2026-11-21) |
 | `gemini-3.8-flash-high` / `-medium` / `-low` (± `[1m]`) | same id | id without `[1m]` |
 | `gemini-4-argon-high` / `-medium` / `-low` | same id | same id |
@@ -159,7 +159,7 @@ predate this decision and are kept as the design record.
 ### R3. Provider (Messages ↔ Antigravity)
 
 `src/provider/gemini.rs`, `GeminiProvider { base_url, shape: RwLock<GeminiShape>,
-signatures: SignatureCache }`, `GeminiShape { model (default "gemini-3.8-flash-high"),
+signatures: SignatureCache }`, `GeminiShape { model (default "gemini-helium-high"),
 client_model, user_agent }`.
 
 - **Model resolution** (`resolve_model`): trim; strip one trailing `[1m]`
@@ -172,7 +172,7 @@ client_model, user_agent }`.
     Hydrogen, Helium), else `high`;
     unset, `high` or anything else → `high`;
   - an alias resolves through the catalog (`GEMINI_MODELS`) to the row that owns it, a
-    fixed id that already names its level: `gemini` → `gemini-3.8-flash-high`, `argon` /
+    fixed id that already names its level: `gemini` → `gemini-helium-high`, `argon` /
     `neon` / `carbon` / `hydrogen` / `helium` → their model's `-high` row; the effort does not move
     it;
   - any other `gemini-*` id passes verbatim — one that already carries a level suffix
@@ -313,7 +313,7 @@ Implements `SseTransform` plus the accessor set `relay_translate` uses
 
 - Catalog rows (group `gemini`; 20 since the 2026-11-21 reshape, 24 since 2026-12-22):
   - 3.8 Flash, empty effort menu — the level is in the id: `gemini-3.8-flash-high[1m]`
-    (aliases `gemini`, `gemini-3.8-flash`), `gemini-3.8-flash-high`,
+    (alias `gemini-3.8-flash`), `gemini-3.8-flash-high`,
     `gemini-3.8-flash-medium[1m]`, `gemini-3.8-flash-medium`, `gemini-3.8-flash-low[1m]`,
     `gemini-3.8-flash-low`.
   - Gemini 4, one row per thinking-level id, empty effort menu — the level is in the id,
@@ -321,15 +321,16 @@ Implements `SseTransform` plus the accessor set `relay_translate` uses
     `neon`), `-xhigh`, `-medium`, `-low`; `gemini-4-hydrogen-high` (alias `hydrogen`),
     `-xhigh`, `-medium`, `-low`; `gemini-4-argon-high` (alias `argon`), `-medium`, `-low`;
     `gemini-4-carbon-high` (alias `carbon`), `-medium`, `-low`; and since 2026-12-22
-    `gemini-helium-high` (alias `helium`), `-xhigh`, `-medium`, `-low`. Each family's rows
+    `gemini-helium-high` (aliases `helium` and, since 2026-12-27, `gemini`), `-xhigh`,
+    `-medium`, `-low`. Each family's rows
     are exactly its `FAMILIES` levels (catalog test). No `[1m]` twins.
   - Context 1,048,576 on every row except the Neon and Helium rows, 524,288 (Antigravity:
-    "Up to 512K tokens" for both). The Flash aliases live on the `[1m]` row (operator rule 2026-09-10);
+    "Up to 512K tokens" for both). The Flash alias lives on the `[1m]` row (operator rule 2026-09-10);
     a Gemini 4 alias is its model's `-high` row.
 - Pricing: `GEMINI_3_8_FLASH {0.75, 3.75, 0.075, 0}`, `GEMINI_4_ARGON {2.0, 10.0, 0.10,
   0}`, `GEMINI_4_CARBON` (Argon's card), `GEMINI_4_HYDROGEN {1.50, 7.50, 0.075, 0}`,
   `GEMINI_4_NEON {3.0, 15.0, 0.15, 0}`, `GEMINI_HELIUM {1.50, 7.50, 0.075, 0}` (2026-12-22)
-  — each on its bare id, its bare alias and its `<family>-` prefix; the Gemini 4 rows,
+  — each on its bare id, its bare alias (`gemini` with Helium's since 2026-12-27) and its `<family>-` prefix; the Gemini 4 rows,
   Helium included (inferred), add a 1.25x cache-write rate from 2027-01-12 — + `group == "gemini"` fallback → flash. API-list-price-equivalent
   estimates.
 - Surfaces: `/llmux/status` and `llmux status` group `gemini`, TUI group block + label,

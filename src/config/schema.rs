@@ -983,7 +983,9 @@ pub struct GeminiConfig {
     #[serde(default = "default_gemini_upstream")]
     pub upstream: String,
     /// Model id the gemini provider requests upstream when the client's
-    /// requested model is not gemini-shaped (empty-group fallback).
+    /// requested model is not gemini-shaped (empty-group fallback). Default
+    /// [`DEFAULT_GEMINI_MODEL`]; the pre-2026-12-27 default is migrated at
+    /// load.
     #[serde(default = "default_gemini_model")]
     pub default_model: String,
     /// When set, llmux reports THIS model name to the client instead of the
@@ -1761,10 +1763,19 @@ fn default_gemini_upstream() -> String {
     "https://daily-cloudcode-pa.googleapis.com".to_string()
 }
 
-/// Default gemini model id — the backend's `defaultAgentModelId`
-/// (`fetchAvailableModels`, live 2026-10-15).
+/// Default gemini model id, the row the `gemini` alias names: Antigravity's
+/// default model for Free, Google AI Plus and Pro trial accounts, on every
+/// plan (https://antigravity.google/docs/models, read 2026-12-27; #348).
+pub(crate) const DEFAULT_GEMINI_MODEL: &str = "gemini-helium-high";
+
+/// The default until 2026-12-27. Every config written before then serialized
+/// it, and Antigravity now serves Gemini 3.8 Flash on Enterprise plans only,
+/// so `crate::config::load_path` moves a persisted value EXACTLY equal to it
+/// to [`DEFAULT_GEMINI_MODEL`].
+pub(crate) const LEGACY_GEMINI_MODEL: &str = "gemini-3.8-flash-high";
+
 fn default_gemini_model() -> String {
-    "gemini-3.8-flash-high".to_string()
+    DEFAULT_GEMINI_MODEL.to_string()
 }
 
 /// Default gemini `User-Agent`: the Antigravity hub identity at the public

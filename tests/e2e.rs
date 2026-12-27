@@ -4347,6 +4347,20 @@ async fn gemini_messages_ingress_streams_text_for_alias_and_window_ids() {
             "gemini-3.8-flash-high",
             "gemini-3.8-flash-high[1m]",
         ),
+        // `gemini` names Helium High since 2026-12-27 (#348), in either
+        // spelling: there is no `[1m]` twin to stamp.
+        (
+            "gemini",
+            Some("low"),
+            "gemini-helium-high",
+            "gemini-helium-high",
+        ),
+        (
+            "gemini[1m]",
+            None,
+            "gemini-helium-high",
+            "gemini-helium-high",
+        ),
     ] {
         let mock = MockUpstream::spawn().await;
         let proxy = Proxy::spawn_config(gemini_only_config(&mock)).await;
@@ -4694,18 +4708,10 @@ async fn gemini_tool_round_trip_replays_the_streamed_signature() {
 
     let seen = gemini_requests(&mock);
     assert_eq!(seen.len(), 2);
-    let first = assert_gemini_stream_call(
-        &seen[0],
-        "gemini-3.8-flash-high",
-        "proj-1",
-        "Bearer at-gemini",
-    );
-    let second = assert_gemini_stream_call(
-        &seen[1],
-        "gemini-3.8-flash-high",
-        "proj-1",
-        "Bearer at-gemini",
-    );
+    let first =
+        assert_gemini_stream_call(&seen[0], "gemini-helium-high", "proj-1", "Bearer at-gemini");
+    let second =
+        assert_gemini_stream_call(&seen[1], "gemini-helium-high", "proj-1", "Bearer at-gemini");
     assert_eq!(
         first["request"]["sessionId"], second["request"]["sessionId"],
         "same conversation, same session"
@@ -4829,12 +4835,8 @@ async fn gemini_responses_tool_round_trip_replays_the_streamed_signature() {
 
     let seen = gemini_requests(&mock);
     assert_eq!(seen.len(), 2);
-    let second = assert_gemini_stream_call(
-        &seen[1],
-        "gemini-3.8-flash-high",
-        "proj-1",
-        "Bearer at-gemini",
-    );
+    let second =
+        assert_gemini_stream_call(&seen[1], "gemini-helium-high", "proj-1", "Bearer at-gemini");
     let call_part = second["request"]["contents"]
         .as_array()
         .expect("contents")
@@ -5069,7 +5071,7 @@ async fn gemini_empty_project_refreshes_then_resolves_and_persists_once() {
     assert_eq!(streams.len(), 1);
     assert_gemini_stream_call(
         streams[0],
-        "gemini-3.8-flash-high",
+        "gemini-helium-high",
         "proj-lazy",
         "Bearer at-refreshed",
     );
