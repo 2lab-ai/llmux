@@ -189,3 +189,73 @@ async fn messages_replays_results_in_order_but_never_crosses_reasoning_between_p
         assert_eq!(mock.token_hits(), 0);
     }
 }
+
+/// A backend says only at the end of a message whether it was a comment on the way
+/// or the final answer. By then the text is with Claude Code. The label it got at
+/// the start is enough for the backend to have the phase back on the next turn.
+#[tokio::test]
+async fn a_phase_that_comes_after_the_text_is_back_on_the_next_turn() {
+    const TEXT: &str = "Reading the samples.";
+    let message = |more: Value| {
+        let mut item = json!({"id":"msg_1","type":"message","role":"assistant","content":[]});
+        item.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        item
+    };
+    let whole = message(json!({"phase":"commentary","status":"completed",
+        "content":[{"type":"output_text","text":TEXT}]}));
+    let turn: String = [
+        json!({"type":"response.created","response":{"id":"r1","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":message(json!({}))}),
+        json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":0,
+            "content_index":0,"delta":TEXT}),
+        json!({"type":"response.output_item.done","output_index":0,"item":whole}),
+        json!({"type":"response.completed","response":{"id":"r1","status":"completed",
+            "output":[whole],"usage":{"input_tokens":9,"output_tokens":4}}}),
+    ]
+    .iter()
+    .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+    .collect();
+    for model in MODELS {
+        let mock = MockUpstream::spawn().await;
+        mock.push(ScriptedResponse::sse_plain(&turn, 32));
+        mock.push(ScriptedResponse::sse_plain(&turn, 32));
+        let accounts = vec![codex_account("cx", "at-codex"), grok_routing_account(&mock)];
+        let mut config = routing_config(&mock, accounts, "error");
+        config.grok.upstream = mock.base_url();
+        let proxy = Proxy::spawn_config(config).await;
+        let client = reqwest::Client::new();
+        let mut messages = json!([{"role":"user","content":TASK}]);
+        let ask = |messages: &Value| {
+            let body = json!({"model":model,"stream":true,"max_tokens":64,"messages":messages,
+                "tools":[{"name":"Read","input_schema":read_schema()}],
+                "metadata":{"user_id":r#"{"device_id":"d","session_id":"s"}"#}});
+            client
+                .post(proxy.url("/v1/messages"))
+                .header("x-api-key", E2E_ADMIN_KEY)
+                .header("user-agent", "claude-cli/2.1.358 (external, cli)")
+                .json(&body)
+                .send()
+        };
+        let first = ask(&messages).await.unwrap().text().await.unwrap();
+        let events = parse_anthropic_sse(&first);
+        let (_, start) = events
+            .iter()
+            .find(|(kind, _)| kind == "content_block_start")
+            .expect("a text block");
+        let mut block = start["content_block"].clone();
+        assert!(block["llmux_phase"].as_str().unwrap().starts_with("ref:"));
+        block["text"] = json!(TEXT);
+        messages.as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":[block]}),
+            json!({"role":"user","content":"Go on."}),
+        ]);
+        ask(&messages).await.unwrap().bytes().await.unwrap();
+        let wire: Value = serde_json::from_slice(&mock.seen()[1].body).unwrap();
+        let answer = &wire["input"][1];
+        assert_eq!(answer["content"][0]["text"], TEXT, "{model}: {wire}");
+        assert_eq!(answer["phase"], "commentary", "{model}: {wire}");
+        assert!(!wire.to_string().contains("ref:"));
+    }
+}

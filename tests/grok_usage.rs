@@ -220,6 +220,7 @@ impl Proxy {
         state.config_path = Some(config_path);
         state.activity_log_path = Some(tmp.path().join("activity.jsonl"));
         state.raw_io_path = Some(tmp.path().join("raw-io.jsonl"));
+        state.codex_trace_path = None;
         state.usage_control_state_path = Some(tmp.path().join("usage-resets.json"));
 
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();

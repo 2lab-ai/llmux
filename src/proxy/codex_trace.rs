@@ -17,6 +17,7 @@
 //! state directory can't be resolved the whole trace is silently skipped.
 
 use std::io::Write as _;
+use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
@@ -35,9 +36,9 @@ const MAX_TOOLS: usize = 40;
 /// known. Cheap to build; never fails.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CodexTrace {
-    /// Whether tracing is enabled — when `false`, [`Self::write`] is a no-op so
-    /// callers don't have to branch.
-    enabled: bool,
+    /// Where the line goes. `None` makes [`Self::write`] a no-op, so callers
+    /// don't have to branch.
+    file: Option<PathBuf>,
     id: u64,
     path: String,
     model: Option<String>,
@@ -56,18 +57,18 @@ pub(crate) struct CodexTrace {
 }
 
 impl CodexTrace {
-    /// Build the input trace from the inbound Anthropic request body. `enabled`
-    /// is `config.codex.trace`; when `false` the returned value is inert.
+    /// Build the input trace from the inbound Anthropic request body. Without a
+    /// `file` (`config.codex.trace` is off) the returned value is inert.
     /// `model` is the model the request will be served as. Never panics: an
     /// unparseable body yields zeroed estimates and empty previews.
     pub(crate) fn from_request(
-        enabled: bool,
+        file: Option<PathBuf>,
         id: u64,
         path: &str,
         model: Option<String>,
         body: &[u8],
     ) -> Self {
-        if !enabled {
+        if file.is_none() {
             return Self::default();
         }
         let parsed: Option<Value> = serde_json::from_slice(body).ok();
@@ -93,7 +94,7 @@ impl CodexTrace {
         };
 
         Self {
-            enabled,
+            file,
             id,
             path: path.to_string(),
             model,
@@ -176,13 +177,10 @@ impl CodexTrace {
     }
 
     /// Assemble the full line (input breakdown + outcome) and append it,
-    /// best-effort. A disabled trace, a missing state dir, or any IO error is
-    /// swallowed — the request path is never affected.
+    /// best-effort. A disabled trace or any IO error is swallowed — the request
+    /// path is never affected.
     fn write(&self, outcome: Value, upstream_events: u64, duration_ms: u128) {
-        if !self.enabled {
-            return;
-        }
-        let Some(path) = crate::cli::daemon::codex_trace_path() else {
+        let Some(path) = &self.file else {
             return;
         };
         let line = self.line(outcome, upstream_events, duration_ms);
@@ -193,7 +191,7 @@ impl CodexTrace {
         let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&path)
+            .open(path)
         else {
             return;
         };
@@ -305,7 +303,7 @@ mod tests {
     #[test]
     fn from_request_breaks_down_input_per_section() {
         let t = CodexTrace::from_request(
-            true,
+            Some("unused".into()),
             7,
             "/v1/messages",
             Some("gpt-5.5".into()),
@@ -331,7 +329,7 @@ mod tests {
         // is preserved verbatim into the emitted line.
         let activity_id = 1; // first request, 1-based (see server::next_request_id)
         let t = CodexTrace::from_request(
-            true,
+            Some("unused".into()),
             activity_id,
             "/v1/messages",
             Some("gpt-5.5".into()),
@@ -355,7 +353,7 @@ mod tests {
         })
         .to_string()
         .into_bytes();
-        let t = CodexTrace::from_request(true, 1, "/v1/messages", None, &body);
+        let t = CodexTrace::from_request(Some("unused".into()), 1, "/v1/messages", None, &body);
         assert_eq!(t.tools.len(), 2);
         assert_eq!(t.tools[0]["name"], json!("slack_post_message"));
         assert_eq!(t.tools[1]["name"], json!("read"));
@@ -382,7 +380,7 @@ mod tests {
             .map(|i| json!({"name": format!("tool_{i:03}"), "description": "x".repeat(i + 1)}))
             .collect();
         let body = json!({ "tools": tools }).to_string().into_bytes();
-        let t = CodexTrace::from_request(true, 1, "/v1/messages", None, &body);
+        let t = CodexTrace::from_request(Some("unused".into()), 1, "/v1/messages", None, &body);
         assert_eq!(t.tools.len(), MAX_TOOLS + 1, "MAX_TOOLS rows + 1 roll-up");
         let last = t.tools.last().expect("roll-up row");
         assert_eq!(last["name"], json!("…(+5 more)"));
@@ -399,13 +397,14 @@ mod tests {
     #[test]
     fn tools_breakdown_empty_when_no_tools() {
         let body = json!({"messages": []}).to_string().into_bytes();
-        let t = CodexTrace::from_request(true, 1, "/v1/messages", None, &body);
+        let t = CodexTrace::from_request(Some("unused".into()), 1, "/v1/messages", None, &body);
         assert!(t.tools.is_empty(), "no tools[] ⇒ empty breakdown");
     }
 
     #[test]
     fn from_request_tolerates_unparseable_body() {
-        let t = CodexTrace::from_request(true, 1, "/v1/messages", None, b"not json{");
+        let t =
+            CodexTrace::from_request(Some("unused".into()), 1, "/v1/messages", None, b"not json{");
         assert_eq!(t.system_tokens_est, 0);
         assert_eq!(t.tools_count, 0);
         assert_eq!(t.messages_count, 0);
@@ -421,7 +420,7 @@ mod tests {
             {"type":"tool_use", "name":"read", "id":"1", "input":{(key):42}}
         ]}]});
         let trace = CodexTrace::from_request(
-            true,
+            Some("unused".into()),
             1,
             "/v1/messages",
             None,
@@ -443,7 +442,7 @@ mod tests {
 
     #[test]
     fn disabled_trace_writes_nothing_and_never_panics() {
-        let t = CodexTrace::from_request(false, 1, "/v1/messages", None, &sample_body());
+        let t = CodexTrace::from_request(None, 1, "/v1/messages", None, &sample_body());
         assert!(t.tools.is_empty() && t.messages_preview.is_empty() && t.system_preview.is_empty());
         // Must not touch the filesystem or panic regardless of outcome.
         t.write_completed(Some(&json!({"input_tokens": 10})), 3, 42);

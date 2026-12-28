@@ -857,6 +857,7 @@ impl Proxy {
         state.config_path = Some(config_path);
         state.activity_log_path = Some(dir.join("activity.jsonl"));
         state.raw_io_path = Some(dir.join("raw-io.jsonl"));
+        state.codex_trace_path = None;
         state.usage_control_state_path = Some(dir.join("usage-resets.json"));
         let events = state.events.clone().expect("event sender");
 

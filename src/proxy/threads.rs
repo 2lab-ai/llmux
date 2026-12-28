@@ -405,8 +405,8 @@ pub struct Answer {
 }
 
 impl Answer {
-    /// From a whole response body, streamed or not. `None` when the answer is
-    /// incomplete or must not be continued.
+    /// From a response body, streamed or not. `None` for an error, for an answer
+    /// without its end, and for one that must not be continued.
     pub fn read(body: &[u8], streamed: bool) -> Option<Self> {
         if streamed {
             Self::from_events(body)

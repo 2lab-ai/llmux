@@ -1412,8 +1412,8 @@ pub trait SseTransform: Send {
 /// the passthrough pump.
 ///
 /// `finish` receives the transform's usage, THREE independent observe-only
-/// buffers, the upstream error if one aborted the stream, the finished
-/// transform, and whether the client disconnected:
+/// buffers, the upstream error if one cut the answer short, the finished
+/// transform, and the timing, which knows whether the client disconnected:
 /// - `captured` — the first `capture_limit` emitted bytes (short debug log
 ///   excerpt).
 /// - `raw_captured` — the first `raw_capture_limit` emitted bytes (raw-io
@@ -1441,9 +1441,8 @@ where
     T: SseTransform + 'static,
     E: FnMut(&str) + Send + 'static,
     // `finish` also receives the finished transform (for converter-level detail
-    // like the codex trace's raw usage / event count) and whether the relay
-    // ended because the CLIENT disconnected (vs. upstream completing).
-    F: FnOnce(StreamUsage, Vec<u8>, RawCapture, RawCapture, Option<String>, &T, bool, StreamTiming)
+    // like the codex trace's raw usage / event count).
+    F: FnOnce(StreamUsage, Vec<u8>, RawCapture, RawCapture, Option<String>, &T, StreamTiming)
         + Send
         + 'static,
 {
@@ -1456,7 +1455,6 @@ where
         let mut error: Option<String> = None;
         let mut timing = StreamTiming::default();
         let mut stream = Box::pin(upstream.bytes_stream());
-        let mut client_gone = false;
         'pump: loop {
             let next = stream.next().await;
             let (chunk, eof) = match next {
@@ -1483,7 +1481,6 @@ where
                 timing.on_payload(&out);
                 let bytes = Bytes::from(out);
                 if tx.send(Ok(bytes.clone())).await.is_err() {
-                    client_gone = true;
                     timing.client_gone = true;
                     break 'pump;
                 }
@@ -1496,23 +1493,19 @@ where
         }
         timing.on_stream_end();
         let tail = Bytes::from(transform.on_end());
-        if !tail.is_empty() && !client_gone {
+        if !tail.is_empty() && !timing.client_gone {
             if tx.send(Ok(tail.clone())).await.is_ok() {
                 timing.on_payload(&tail);
                 capture(&mut captured, &tail, capture_limit);
                 raw_captured.push(&tail);
             } else {
-                client_gone = true;
                 timing.client_gone = true;
             }
         }
-        // An HTTP body error can discard an SSE failure still queued in
-        // hyper. The finish callback always gets the actual transport error.
-        if let Some(err) = &error {
-            if !client_gone && !timing.saw_error_event {
-                let _ = tx.send(Err(std::io::Error::other(err.clone()))).await;
-            }
-        }
+        // An answer is whole with its last event, whatever the connection does
+        // after that. Before it, the transform has just ended with an error
+        // event: a broken body on top could overtake that event in hyper.
+        let error = error.filter(|_| timing.saw_error_event);
         finish(
             transform.usage(),
             captured,
@@ -1520,7 +1513,6 @@ where
             upstream_captured,
             error,
             &transform,
-            client_gone,
             timing,
         );
     });
@@ -1695,6 +1687,33 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Not every relayed stream comes through [`crate::proxy::uplink`] with its own
+    /// limit: the Agent SDK's does not.
+    #[tokio::test]
+    async fn a_stream_that_goes_silent_is_given_up() {
+        let silent = tokio_stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b": hi\n\n"))])
+            .chain(tokio_stream::pending());
+        let response = http::Response::new(reqwest::Body::wrap_stream(silent));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let body = passthrough_body(
+            response.into(),
+            64,
+            64,
+            Duration::from_millis(50),
+            |_: &str| {},
+            move |_, bytes, _, error, _| {
+                let _ = tx.send((bytes, error));
+            },
+        );
+        assert!(axum::body::to_bytes(body, 64).await.is_err(), "not an end");
+        let (bytes, error) = rx.await.expect("the relay ends");
+        assert_eq!(bytes, b": hi\n\n");
+        assert_eq!(
+            error.as_deref(),
+            Some("upstream idle timeout: no bytes for 0.05s")
+        );
+    }
 
     const MESSAGE_START: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}";
     const MESSAGE_DELTA: &str =
@@ -2061,11 +2080,13 @@ mod tests {
         use crate::provider::responses::ResponsesSseConverter;
         let start = b"data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"r\"}}\n\n";
         let end = br#"data: {"type":"response.completed","sequence_number":1,"response":{"id":"r","status":"completed","output":[{"type":"function_call","call_id":"cut","name":"read","status":"completed","arguments":"{\"note\":\"X\"}"}],"usage":{"input_tokens":23,"output_tokens":7}}}"#;
-        for (reset, invalid, separator) in [
-            (true, false, ""),
-            (false, true, "\n\n"),
-            (false, false, "\r"),
-            (false, false, "\r\r"),
+        for (reset, invalid, separator, valid) in [
+            (true, false, "", false),
+            (false, true, "\n\n", false),
+            (false, false, "\r", false),
+            (false, false, "\r\r", true),
+            // The answer was whole before the connection broke.
+            (true, false, "\n\n", true),
         ] {
             let mut wire = [start.as_slice(), end.as_slice(), separator.as_bytes()].concat();
             if invalid {
@@ -2089,17 +2110,17 @@ mod tests {
                 8192,
                 0,
                 |_: &str| {},
-                move |usage, bytes, _, _, _, converter, _, _| {
-                    let _ = tx.send((usage, bytes, converter.error_message().is_some()));
+                move |usage, bytes, _, _, error, converter, _| {
+                    let _ = tx.send((usage, bytes, error, converter.error_message().is_some()));
                 },
             );
             let delivered = axum::body::to_bytes(body, 8192)
                 .await
                 .expect("do not hide the SSE failure behind a broken HTTP body");
-            let (usage, bytes, failed) = rx.await.unwrap();
+            let (usage, bytes, error, failed) = rx.await.unwrap();
             assert_eq!(delivered.as_ref(), bytes);
+            assert_eq!(error.is_some(), reset && !valid, "{error:?}");
             let text = std::str::from_utf8(&bytes).unwrap();
-            let valid = separator == "\r\r";
             assert_eq!(text.contains("\"cut\""), valid, "{text}");
             assert_eq!(text.matches("event: error").count(), usize::from(!valid));
             assert_eq!(failed, !valid);

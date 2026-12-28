@@ -50,6 +50,8 @@ pub enum ScriptedResponse {
     /// idle-timeout hang (issue #29) — the proxy must abort on its own idle
     /// deadline rather than wait on this forever.
     SseThenStall { prefix: String },
+    /// 200 SSE whose connection breaks after `prefix`.
+    SseThenCut { prefix: String },
     /// 429 with this `retry-after` (seconds), when `Some`.
     RateLimited { retry_after: Option<u64> },
     /// 401 (expired/invalid token).
@@ -374,6 +376,7 @@ async fn catch_all(
                 .body(axum::body::Body::from_stream(stream))
                 .expect("sse-then-stall response")
         }
+        ScriptedResponse::SseThenCut { prefix } => cut_after(200, "text/event-stream", prefix),
         ScriptedResponse::RateLimited { retry_after } => {
             let mut builder = http::Response::builder()
                 .status(429)
@@ -401,24 +404,28 @@ async fn catch_all(
             .body(axum::body::Body::from(body))
             .expect("4xx response"),
         ScriptedResponse::ClientErrorCut { status } => {
-            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
-            tokio::spawn(async move {
-                let _ = tx
-                    .send(Ok(Bytes::from_static(b"{\"type\":\"error\"")))
-                    .await;
-                // The status and the first bytes must be on their way before
-                // the connection breaks.
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let _ = tx.send(Err(std::io::Error::other("cut"))).await;
-            });
-            let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-            http::Response::builder()
-                .status(status)
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from_stream(stream))
-                .expect("cut 4xx response")
+            let start = "{\"type\":\"error\"";
+            cut_after(status, "application/json", start.into())
         }
     }
+}
+
+/// An answer whose connection breaks after `start`.
+fn cut_after(status: u16, content_type: &str, start: String) -> axum::response::Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+    tokio::spawn(async move {
+        let _ = tx.send(Ok(Bytes::from(start))).await;
+        // The status and the first bytes must be on their way before the
+        // connection breaks.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = tx.send(Err(std::io::Error::other("cut"))).await;
+    });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    http::Response::builder()
+        .status(status)
+        .header("content-type", content_type)
+        .body(axum::body::Body::from_stream(stream))
+        .expect("cut response")
 }
 
 async fn token_endpoint(

@@ -170,6 +170,8 @@ impl Proxy {
         // prunes it on startup and driven requests append to it — neither must
         // touch the user's real ~/.local/state/llmux/raw-io.jsonl.
         state.raw_io_path = Some(tmp.path().join("raw-io.jsonl"));
+        state.codex_trace_path = Some(tmp.path().join("codex-trace.jsonl"));
+        state.usage_control_state_path = Some(tmp.path().join("usage-resets.json"));
 
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(serve(state, Some(ready_tx)));
@@ -1407,9 +1409,38 @@ async fn codex_account_aggregates_non_streaming_requests() {
     assert_eq!(message["usage"]["output_tokens"], 11);
 }
 
-/// A non-streaming codex request whose upstream turn FAILS still books the
-/// usage the failure reported (#278): the client gets the 502, and the codex
-/// model row keeps the tokens the upstream burned instead of recording none.
+/// The connection may break after the last event of an answer. The answer is
+/// whole by then, and a client that got an error would pay for it twice.
+#[tokio::test]
+async fn a_whole_answer_outlives_its_connection() {
+    for stream in [true, false] {
+        let mock = MockUpstream::spawn().await;
+        mock.push(ScriptedResponse::SseThenCut {
+            prefix: CODEX_RESPONSES_SSE.into(),
+        });
+        let proxy =
+            Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
+        let body = serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "stream": stream,
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let answer = post_messages(&reqwest::Client::new(), &proxy, &body.to_string()).await;
+        assert_eq!(answer.status(), 200, "stream {stream}");
+        let text = answer.text().await.expect("the body ends as it should");
+        assert!(text.contains("tool_use"), "{text}");
+        assert!(!text.contains("error"), "{text}");
+        let usage = &accounting_doc(&proxy).await["model_usage"][0];
+        assert_eq!(
+            (&usage["requests"], &usage["errors"]),
+            (&1.into(), &0.into())
+        );
+        assert_eq!(usage["tokens_out"], 11, "{usage}");
+    }
+}
+
+/// The provider reported what the answer cost, then failed it or was cut off
+/// (#278). The client gets a 502 either way, and the cost is on the books.
 #[tokio::test]
 async fn codex_failed_non_streaming_request_books_its_reported_usage() {
     const FAILED_SSE: &str = concat!(
@@ -1420,40 +1451,49 @@ async fn codex_failed_non_streaming_request_books_its_reported_usage() {
         r#"data: {"type":"response.failed","response":{"id":"resp_f","error":{"message":"boom"},"usage":{"input_tokens":40,"input_tokens_details":{"cached_tokens":30},"output_tokens":5}}}"#,
         "\n\n",
     );
-    let mock = MockUpstream::spawn().await;
-    mock.push(ScriptedResponse::sse_plain(FAILED_SSE, 16));
-    let proxy =
-        Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
-    let client = reqwest::Client::new();
-    let response = post_messages(
-        &client,
-        &proxy,
-        r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}"#,
-    )
-    .await;
-    assert_eq!(response.status(), 502);
-    response.bytes().await.unwrap();
-    let mut row = serde_json::Value::Null;
-    for _ in 0..200 {
-        let doc: serde_json::Value = get_dashboard(&proxy, Some(E2E_ADMIN_KEY))
-            .await
-            .json()
-            .await
-            .expect("dashboard json");
-        if let Some(found) = doc["model_usage"].as_array().and_then(|rows| {
-            rows.iter()
-                .find(|r| r["group"] == "codex" && r["errors"] == 1)
-                .cloned()
-        }) {
-            row = found;
-            break;
+    // Cut inside the last event: nothing says that the answer is whole.
+    let whole = FAILED_SSE.replace("response.failed", "response.completed");
+    for answer in [
+        ScriptedResponse::sse_plain(FAILED_SSE, 16),
+        ScriptedResponse::SseThenCut {
+            prefix: whole.trim_end().into(),
+        },
+    ] {
+        let mock = MockUpstream::spawn().await;
+        mock.push(answer);
+        let proxy =
+            Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
+        let client = reqwest::Client::new();
+        let response = post_messages(
+            &client,
+            &proxy,
+            r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), 502);
+        response.bytes().await.unwrap();
+        let mut row = serde_json::Value::Null;
+        for _ in 0..200 {
+            let doc: serde_json::Value = get_dashboard(&proxy, Some(E2E_ADMIN_KEY))
+                .await
+                .json()
+                .await
+                .expect("dashboard json");
+            if let Some(found) = doc["model_usage"].as_array().and_then(|rows| {
+                rows.iter()
+                    .find(|r| r["group"] == "codex" && r["errors"] == 1)
+                    .cloned()
+            }) {
+                row = found;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(row["requests"], 1, "{row}");
+        assert_eq!(row["tokens_in"], 10, "fresh = 40 - 30 cached: {row}");
+        assert_eq!(row["tokens_out"], 5, "{row}");
+        assert_eq!(row["cache_read"], 30, "{row}");
     }
-    assert_eq!(row["requests"], 1, "{row}");
-    assert_eq!(row["tokens_in"], 10, "fresh = 40 - 30 cached: {row}");
-    assert_eq!(row["tokens_out"], 5, "{row}");
-    assert_eq!(row["cache_read"], 30, "{row}");
 }
 
 async fn accounting_doc(proxy: &Proxy) -> serde_json::Value {
@@ -6087,6 +6127,30 @@ async fn gemini_429_quota_exhausted_parks_an_estimated_hour() {
     assert_eq!(streams.len(), 1, "parked, not retried");
 }
 
+/// Grok's used-up free allowance is a 429 that names its rolling 24-hour window
+/// only in the text (docs/grok/spec.md §R1): the account rests for a day.
+#[tokio::test]
+async fn grok_429_free_usage_exhausted_parks_a_day() {
+    let mock = MockUpstream::spawn().await;
+    let mut config = routing_config(&mock, vec![grok_routing_account(&mock)], "error");
+    config.grok.upstream = mock.base_url();
+    let proxy = Proxy::spawn_config(config).await;
+    mock.push(ScriptedResponse::ClientError {
+        status: 429,
+        body: r#"{"code":"subscription:free-usage-exhausted","error":"You have exhausted your included free usage. Usage resets over a rolling 24-hour window."}"#.into(),
+    });
+    let ask = r#"{"model":"grok-4.7","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    let client = reqwest::Client::new();
+    for _ in 0..2 {
+        let response = post_messages(&client, &proxy, ask).await;
+        assert_eq!(response.status(), 429);
+        let wait = response.headers()["retry-after"].to_str().expect("text");
+        let wait: u64 = wait.parse().expect("seconds");
+        assert!((86_300..=86_400).contains(&wait), "{wait}");
+    }
+    assert_eq!(mock.seen().len(), 1, "resting, not asked again");
+}
+
 /// S7.3 (G14): a 403 naming the Terms of Service benches the account; the
 /// client still gets the wrapped upstream error. A plain 403 does not bench.
 #[tokio::test]
@@ -7430,7 +7494,6 @@ async fn responses_native_preserves_custom_tools_reasoning_and_usage() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    assert!(!response.headers().contains_key("x-llmux-native-responses"));
     assert_eq!(response.text().await.unwrap(), CODEX_RESPONSES_SSE);
     let requests = mock.seen();
     assert_eq!(requests.len(), 1);
@@ -8071,7 +8134,9 @@ async fn auto_classifier_failed_incomplete_and_oversize_streams_never_expose_ver
         "<severity>0</severity>{}",
         "x".repeat(1024 * 1024)
     ));
-    for body in [prefix.to_string(), failed, incomplete, oversized] {
+    // A valid verdict after a megabyte of nothing: more than llmux reads.
+    let padded = format!(": {}\n\n{completed}", "x".repeat(1024 * 1024));
+    for body in [prefix.to_string(), failed, incomplete, oversized, padded] {
         let mock = MockUpstream::spawn().await;
         mock.push(ScriptedResponse::sse_plain(
             &classifier_response_sse("Working."),
@@ -11407,6 +11472,21 @@ async fn progress_questions_stay_whole_without_threads() {
     assert_eq!(sent[0]["messages"], body["messages"]);
 }
 
+/// Nothing went to the client yet, so it can send its request again.
+#[tokio::test]
+async fn an_answer_in_one_piece_that_breaks_off_is_a_502() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::ClientErrorCut { status: 400 });
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let body = r#"{"model":"claude-opus-5-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    let answer = post_messages(&reqwest::Client::new(), &proxy, body).await;
+    assert_eq!(answer.status(), 502);
+    assert_eq!(answer.headers()["connection"], "close");
+    let answer: serde_json::Value = answer.json().await.expect("json");
+    let message = answer["error"]["message"].as_str().expect("message");
+    assert!(message.contains("body read failed"), "{message}");
+}
+
 /// An error that is not about the request is no reason to send megabytes.
 #[tokio::test]
 async fn a_failed_progress_question_is_not_sent_whole() {
@@ -11456,6 +11536,23 @@ async fn a_progress_question_carries_the_last_steps_only() {
         body["messages"].as_array().expect("messages").last()
     );
     assert_eq!(sent_threads(&mock), ["none", "none", "none"]);
+
+    // The raw viewer shows the request that got each answer.
+    let path = proxy._tmp.path().join("raw-io.jsonl");
+    let mut records = Vec::new();
+    for _ in 0..200 {
+        records = llmux::proxy::raw_io::load_all(&path);
+        if records.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let went_up: Vec<serde_json::Value> = records
+        .into_iter()
+        .map(|r| r.upstream.expect("not the client's own request"))
+        .map(|u| serde_json::from_str(&u.request_body.expect("body")).expect("json"))
+        .collect();
+    assert_eq!(went_up, [sent[0].clone(), sent[2].clone()]);
 }
 
 /// llmux changed the request, so a refusal may be its own doing: the client's

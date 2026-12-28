@@ -37,7 +37,7 @@ pub enum Task {
 
 impl Task {
     /// Fixed short-output tasks: they always run at low effort.
-    fn is_utility(self) -> bool {
+    pub fn is_utility(self) -> bool {
         !matches!(self, Self::Helper)
     }
 }

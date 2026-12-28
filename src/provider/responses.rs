@@ -1813,15 +1813,15 @@ impl SseTransform for ResponsesSseConverter {
         let mut out = Vec::new();
         if !self.finished {
             // Never-started covers a 2xx whose body was not SSE at all
-            // (e.g. a plain JSON document): relay_codex trusts every 2xx to
+            // (e.g. a plain JSON document): the relay trusts every 2xx to
             // be a stream, so the converter must terminate it with a clean
             // Anthropic error event rather than ending silently.
             let message = if self.started {
-                "upstream stream ended before response.completed"
+                "upstream stream ended before response.completed".to_string()
             } else {
-                "codex upstream returned no SSE events"
+                format!("{} upstream returned no SSE events", self.tag)
             };
-            self.fail(&mut out, message);
+            self.fail(&mut out, &message);
         }
         out
     }
