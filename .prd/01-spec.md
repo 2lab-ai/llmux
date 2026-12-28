@@ -112,7 +112,7 @@ The daemon remains the authority for subscription and scheduler writes.
   atomic read-merge-write so server and CLI may write concurrently.
 - Token refresh (Claude OAuth, Codex, Grok, Gemini):
   - Request-time refresh when near expiry or after one 401.
-  - One refresh per credential at a time; it runs to the config write even if the client that
+  - One refresh per refresh token at a time; it runs to the config write even if the client that
     needed it is gone.
   - Background daemon refresh when remaining lifetime drops below `scheduler.refresh_ahead_secs`
     (default 7h), so idle subscriptions do not silently expire.

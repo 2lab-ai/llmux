@@ -143,8 +143,10 @@ struct Shared {
     usage: Mutex<HashMap<String, String>>,
     token_hits: AtomicUsize,
     token_delay: Mutex<Duration>,
-    /// `refresh_token` → status the token endpoint refuses it with.
-    token_failures: Mutex<HashMap<String, u16>>,
+    /// While true, the token endpoint takes grants and answers none.
+    token_hold: tokio::sync::watch::Sender<bool>,
+    /// The refresh token the token endpoint answers with a 503.
+    token_outage: Mutex<Option<String>>,
     /// Answer of the catch-all route once the script is empty.
     default_response: Mutex<Option<ScriptedResponse>>,
 }
@@ -223,13 +225,14 @@ impl MockUpstream {
         *self.shared.token_delay.lock().expect("delay lock") = delay;
     }
 
-    /// Make the token endpoint refuse every grant of `refresh_token`.
-    pub fn fail_refresh(&self, refresh_token: &str, status: u16) {
-        self.shared
-            .token_failures
-            .lock()
-            .expect("token failures lock")
-            .insert(refresh_token.to_string(), status);
+    /// Hold back the answers of the token endpoint, or let them go.
+    pub fn hold_tokens(&self, hold: bool) {
+        self.shared.token_hold.send_replace(hold);
+    }
+
+    /// Answer every grant of `refresh_token` with a 503.
+    pub fn fail_refresh(&self, refresh_token: &str) {
+        *self.shared.token_outage.lock().expect("outage lock") = Some(refresh_token.to_string());
     }
 
     /// Answer every request after the script with this, not
@@ -483,23 +486,15 @@ async fn token_endpoint(
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
+    let mut hold = shared.token_hold.subscribe();
+    let _ = hold.wait_for(|hold| !*hold).await;
     // JSON (Claude) and form (the others) both carry the token verbatim.
-    let sent = String::from_utf8_lossy(&body);
-    let refused = {
-        let failures = shared.token_failures.lock().expect("token failures lock");
-        failures
-            .iter()
-            .find(|(token, _)| sent.contains(token.as_str()))
-            .map(|(_, status)| *status)
-    };
-    if let Some(status) = refused {
+    let outage = shared.token_outage.lock().expect("outage lock").clone();
+    if outage.is_some_and(|token| String::from_utf8_lossy(&body).contains(&token)) {
         return http::Response::builder()
-            .status(status)
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(
-                r#"{"error":"temporarily_unavailable"}"#,
-            ))
-            .expect("token refusal");
+            .status(503)
+            .body(axum::body::Body::empty())
+            .expect("token outage");
     }
     http::Response::builder()
         .status(200)

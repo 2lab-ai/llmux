@@ -1524,6 +1524,80 @@ impl AccountCredential {
             _ => None,
         }
     }
+
+    /// The token a refresh spends, of every kind that refreshes. An API key is
+    /// a long-lived secret and has none; the same goes for an OpenRouter key.
+    pub fn refresh_token(&self) -> Option<&str> {
+        match self {
+            Self::Oauth { refresh_token, .. }
+            | Self::Codex { refresh_token, .. }
+            | Self::Grok { refresh_token, .. }
+            | Self::Gemini { refresh_token, .. } => Some(refresh_token),
+            Self::Apikey { .. } | Self::OpenRouter { .. } => None,
+        }
+    }
+
+    /// Take over the tokens of a refresh; everything else stays. A provider
+    /// that sends no new refresh token wants the old one kept. Returns `false`
+    /// for a kind that has no tokens to renew.
+    pub fn renew(
+        &mut self,
+        access_token: &str,
+        refresh_token: Option<&str>,
+        expires_at_ms: u64,
+        refreshed_at_ms: u64,
+        login_expires_at_ms: Option<u64>,
+    ) -> bool {
+        // A refresh reports the same sign-in's end and can never extend it:
+        // keep the earliest known end (a slow response computes a slightly
+        // later one), and keep the known one when a response omits it.
+        if let Self::Oauth {
+            login_expires_at_ms: login,
+            ..
+        } = self
+        {
+            *login = crate::auth::oauth::earliest_login_end(*login, login_expires_at_ms);
+        }
+        match self {
+            Self::Oauth {
+                access_token: at,
+                refresh_token: rt,
+                expires_at_ms: exp,
+                last_refresh_ms: lr,
+                ..
+            }
+            | Self::Codex {
+                access_token: at,
+                refresh_token: rt,
+                expires_at_ms: exp,
+                last_refresh_ms: lr,
+                ..
+            }
+            | Self::Grok {
+                access_token: at,
+                refresh_token: rt,
+                expires_at_ms: exp,
+                last_refresh_ms: lr,
+                ..
+            }
+            | Self::Gemini {
+                access_token: at,
+                refresh_token: rt,
+                expires_at_ms: exp,
+                last_refresh_ms: lr,
+                ..
+            } => {
+                *at = access_token.to_string();
+                if let Some(new_rt) = refresh_token {
+                    *rt = new_rt.to_string();
+                }
+                *exp = expires_at_ms;
+                *lr = Some(refreshed_at_ms);
+                true
+            }
+            Self::Apikey { .. } | Self::OpenRouter { .. } => false,
+        }
+    }
 }
 
 /// Result of [`Config::upsert_account`].
@@ -1639,8 +1713,8 @@ impl Config {
 
     /// [`Self::update_oauth_tokens`] gated on the credential CURRENTLY stored
     /// for `ident`: the tokens land only if `still_matches` accepts what is on
-    /// disk. Callers pass "is this still the credential my refresh started
-    /// from?" (a `credential_digest` comparison), and because the check runs
+    /// disk. Callers pass "does it still have the refresh token my refresh
+    /// spent?", and because the check runs
     /// INSIDE the `config::update_path` read-merge-write closure, a re-login
     /// that lands between the pool CAS and this write cannot be overwritten —
     /// the disk half of `docs/keys-history/relogin-trace.md` B3. Returns
@@ -1667,54 +1741,13 @@ impl Config {
         if !still_matches(&self.accounts[idx].credential) {
             return false;
         }
-        if let AccountCredential::Oauth {
-            login_expires_at_ms: login,
-            ..
-        } = &mut self.accounts[idx].credential
-        {
-            *login = crate::auth::oauth::earliest_login_end(*login, login_expires_at_ms);
-        }
-        match &mut self.accounts[idx].credential {
-            AccountCredential::Oauth {
-                access_token: at,
-                refresh_token: rt,
-                expires_at_ms: exp,
-                last_refresh_ms: lr,
-                ..
-            }
-            | AccountCredential::Codex {
-                access_token: at,
-                refresh_token: rt,
-                expires_at_ms: exp,
-                last_refresh_ms: lr,
-                ..
-            }
-            | AccountCredential::Grok {
-                access_token: at,
-                refresh_token: rt,
-                expires_at_ms: exp,
-                last_refresh_ms: lr,
-                ..
-            }
-            | AccountCredential::Gemini {
-                access_token: at,
-                refresh_token: rt,
-                expires_at_ms: exp,
-                last_refresh_ms: lr,
-                ..
-            } => {
-                *at = access_token.to_string();
-                if let Some(new_rt) = refresh_token {
-                    *rt = new_rt.to_string();
-                }
-                *exp = expires_at_ms;
-                *lr = Some(refreshed_at_ms);
-                true
-            }
-            // Nothing to rotate: an anthropic API key and an OpenRouter key
-            // are long-lived secrets, not access/refresh pairs.
-            AccountCredential::Apikey { .. } | AccountCredential::OpenRouter { .. } => false,
-        }
+        self.accounts[idx].credential.renew(
+            access_token,
+            refresh_token,
+            expires_at_ms,
+            refreshed_at_ms,
+            login_expires_at_ms,
+        )
     }
 }
 

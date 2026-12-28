@@ -152,18 +152,21 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 /// Send a turn and hang up while the token endpoint is still working on it.
 async fn hang_up_during_the_refresh(mock: &MockUpstream, proxy: &Proxy, body: String) {
-    let url = proxy.url("/v1/messages");
-    let request = tokio::spawn(async move {
-        let _ = reqwest::Client::new()
-            .post(url)
-            .header("content-type", "application/json")
-            .header("x-api-key", "client-supplied-key")
-            .body(body)
-            .send()
-            .await;
-    });
-    until("the token grant is sent", || mock.token_hits() == 1).await;
-    request.abort();
+    let client = reqwest::Client::new();
+    tokio::select! {
+        _ = post_messages(&client, proxy, &body) => panic!("answered without the token"),
+        () = until("the token grant is sent", || mock.token_hits() == 1) => {}
+    }
+}
+
+/// What the providers were asked to answer, as (path, bearer). The usage reads
+/// of the background poller are GETs, or go to a path of their own.
+fn turns(mock: &MockUpstream) -> Vec<(String, String)> {
+    mock.seen()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path != GEMINI_QUOTA_PATH)
+        .map(|r| (r.path, r.authorization.unwrap_or_default()))
+        .collect()
 }
 
 /// The provider retires the old refresh token when it answers. A client that
@@ -199,11 +202,15 @@ async fn a_client_that_hangs_up_during_a_refresh_does_not_lose_the_new_tokens() 
 #[tokio::test]
 async fn shutdown_waits_for_a_refresh_whose_client_is_gone() {
     let mock = MockUpstream::spawn().await;
-    mock.set_token_delay(Duration::from_millis(1_000));
+    mock.hold_tokens(true);
     let account = Kind::Grok.account(&mock, "a", about_to_expire());
-    let proxy = Proxy::spawn_config(config(&mock, vec![account])).await;
+    let mut proxy = Proxy::spawn_config(config(&mock, vec![account])).await;
 
     hang_up_during_the_refresh(&mock, &proxy, Kind::Grok.request()).await;
+    until("the request is gone", || {
+        proxy.pool.snapshot().accounts[0].in_flight == 0
+    })
+    .await;
     let stopped = reqwest::Client::new()
         .post(proxy.url("/llmux/shutdown"))
         .header("x-api-key", E2E_ADMIN_KEY)
@@ -213,19 +220,17 @@ async fn shutdown_waits_for_a_refresh_whose_client_is_gone() {
     assert_eq!(stopped.status(), 200);
     drop(stopped);
 
-    let Proxy {
-        served,
-        config_path,
-        _tmp,
-        ..
-    } = proxy;
-    tokio::time::timeout(Duration::from_secs(20), served)
+    // No connection is open, so nothing but the refresh holds the daemon.
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut proxy.served).await;
+    assert!(early.is_err(), "the daemon left the refresh behind");
+    assert_eq!(on_disk(&proxy, "a").1, "rt-a");
+    mock.hold_tokens(false);
+    tokio::time::timeout(Duration::from_secs(20), &mut proxy.served)
         .await
         .expect("the daemon exits")
         .expect("serve does not panic")
         .expect("serve ends cleanly");
-    let saved = config::load_path(&config_path).expect("config");
-    assert_eq!(tokens(&saved.accounts[0].credential), refreshed());
+    assert_eq!(on_disk(&proxy, "a"), refreshed());
 }
 
 /// docs/grok/trace.md T3 §5: a 401 refreshes the token once and retries. The
@@ -247,10 +252,8 @@ async fn grok_401_refreshes_once_and_retries() {
         .contains("message_stop"));
 
     assert_eq!(mock.token_hits(), 1, "exactly one refresh");
-    let seen = mock.seen();
-    let turns: Vec<_> = seen.iter().filter(|r| r.path == "/responses").collect();
-    let bearers: Vec<_> = turns.iter().map(|r| r.authorization.as_deref()).collect();
-    assert_eq!(bearers, [Some("Bearer at-a"), Some("Bearer at-refreshed")]);
+    let bearers: Vec<_> = turns(&mock).into_iter().map(|(_, bearer)| bearer).collect();
+    assert_eq!(bearers, ["Bearer at-a", "Bearer at-refreshed"]);
     assert!(proxy.pool.snapshot().accounts[0].healthy, "never benched");
     assert_eq!(on_disk(&proxy, "a"), refreshed());
 }
@@ -292,6 +295,14 @@ async fn concurrent_requests_spend_a_refresh_token_once() {
             assert_eq!(response.status(), 200, "{kind:?}");
         }
         assert_eq!(mock.token_hits(), 1, "{kind:?}: one grant for all requests");
+        let turns = turns(&mock);
+        assert_eq!(turns.len(), 4, "{kind:?}: {turns:?}");
+        assert!(
+            turns
+                .iter()
+                .all(|(_, bearer)| bearer == "Bearer at-refreshed"),
+            "{kind:?}: {turns:?}"
+        );
         assert_eq!(on_disk(&proxy, "a"), refreshed(), "{kind:?}");
     }
 }
@@ -325,7 +336,7 @@ async fn requests_share_a_failed_refresh_for_a_while() {
     const TRIES: usize = 3;
     for kind in KINDS {
         let mock = MockUpstream::spawn().await;
-        mock.fail_refresh("rt-a", 503);
+        mock.fail_refresh("rt-a");
         mock.set_default(kind.answer());
         let account = kind.account(&mock, "a", about_to_expire());
         let proxy = Proxy::spawn_config(config(&mock, vec![account])).await;
@@ -345,7 +356,7 @@ async fn requests_share_a_failed_refresh_for_a_while() {
 async fn a_failing_account_does_not_take_every_background_refresh() {
     for kind in KINDS {
         let mock = MockUpstream::spawn().await;
-        mock.fail_refresh("rt-broken", 503);
+        mock.fail_refresh("rt-broken");
         let soon = epoch_ms_now() + 5 * 60_000;
         let mut config = config(
             &mock,

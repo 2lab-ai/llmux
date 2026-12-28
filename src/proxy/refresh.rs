@@ -28,8 +28,8 @@ const FAILURE_REUSE_WINDOW: Duration = Duration::from_secs(60);
 const RETRY_WAIT_FIRST: Duration = Duration::from_secs(15 * 60);
 const RETRY_WAIT_MAX: Duration = Duration::from_secs(2 * 60 * 60);
 
-/// One refresh per credential at a time, for every provider: the first caller
-/// starts a job, later ones wait for the same outcome. The job covers the
+/// One refresh per refresh token at a time, for every provider: the first
+/// caller starts a job, later ones wait for the same outcome. The job covers the
 /// token grant, the pool update and the config write, and runs to its end
 /// even if every caller is gone.
 #[derive(Default)]
@@ -49,16 +49,19 @@ struct Jobs {
     list: Vec<Job>,
 }
 
-/// Identified by the fingerprint, which holds a digest and never the token.
+/// No `Debug`: it holds the token.
 struct Job {
     account: AccountId,
-    credential: AccountFingerprint,
+    /// The refresh token it spends, and not the whole credential: an account
+    /// that changes in another way while the job runs still has this one, and
+    /// a second grant would get the login revoked.
+    refresh_token: String,
     done: watch::Receiver<Option<Done>>,
     task: AbortHandle,
 }
 
 struct Done {
-    at: Instant,
+    at: tokio::time::Instant,
     outcome: RefreshOutcome,
 }
 
@@ -99,13 +102,13 @@ impl RefreshCoalescer {
         url.unwrap_or(crate::auth::oauth::TOKEN_URL)
     }
 
-    /// The outcome of refreshing `credential`: of the job that is already
-    /// running for it, or of the one `start` begins now. Dropping this future
-    /// stops the waiting, not the job.
+    /// The outcome of spending `refresh_token`: of the job that is already
+    /// doing it, or of the one `start` begins now. Dropping this future stops
+    /// the waiting, not the job.
     pub(crate) async fn run<F>(
         &self,
         account: &AccountId,
-        credential: &AccountFingerprint,
+        refresh_token: &str,
         start: impl FnOnce() -> F,
     ) -> RefreshOutcome
     where
@@ -117,7 +120,7 @@ impl RefreshCoalescer {
             let known = jobs
                 .list
                 .iter()
-                .find(|job| job.account == *account && job.credential == *credential);
+                .find(|job| job.account == *account && job.refresh_token == refresh_token);
             if let Some(job) = known {
                 job.done.clone()
             } else if jobs.closed {
@@ -127,12 +130,12 @@ impl RefreshCoalescer {
                 let work = start();
                 let task = tokio::spawn(async move {
                     let outcome = work.await;
-                    let at = Instant::now();
+                    let at = tokio::time::Instant::now();
                     sender.send_replace(Some(Done { at, outcome }));
                 });
                 jobs.list.push(Job {
                     account: account.clone(),
-                    credential: credential.clone(),
+                    refresh_token: refresh_token.to_string(),
                     done: done.clone(),
                     task: task.abort_handle(),
                 });
@@ -183,7 +186,7 @@ pub struct RefreshRetries {
 struct Retry {
     /// The failures are this credential's. Any other one starts fresh.
     credential: AccountFingerprint,
-    failures: u32,
+    wait: Duration,
     not_before: Instant,
 }
 
@@ -207,18 +210,17 @@ impl RefreshRetries {
         now: Instant,
     ) -> Duration {
         let mut waiting = self.waiting();
-        let before = waiting
+        let wait = waiting
             .get(account)
             .filter(|retry| retry.credential == *credential)
-            .map_or(0, |retry| retry.failures);
-        let wait = RETRY_WAIT_FIRST
-            .saturating_mul(2u32.saturating_pow(before))
-            .min(RETRY_WAIT_MAX);
+            .map_or(RETRY_WAIT_FIRST, |retry| {
+                (retry.wait * 2).min(RETRY_WAIT_MAX)
+            });
         waiting.insert(
             account.clone(),
             Retry {
                 credential: credential.clone(),
-                failures: before.saturating_add(1),
+                wait,
                 not_before: now + wait,
             },
         );
@@ -252,13 +254,13 @@ mod tests {
     /// Runs `outcome` after 50 ms and counts how often it was started.
     async fn refresh(
         refresher: &RefreshCoalescer,
-        digest: &str,
+        token: &str,
         starts: &Arc<AtomicUsize>,
         outcome: RefreshOutcome,
     ) -> RefreshOutcome {
         let starts = Arc::clone(starts);
         refresher
-            .run(&account(), &credential(digest), || async move {
+            .run(&account(), token, || async move {
                 starts.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 outcome
@@ -271,7 +273,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn callers_with_one_credential_share_one_job() {
+    async fn callers_with_one_token_share_one_job() {
         let refresher = RefreshCoalescer::new();
         let starts = Arc::default();
         let (a, b, other) = tokio::join!(
@@ -285,9 +287,9 @@ mod tests {
         assert_eq!(starts.load(Ordering::SeqCst), 2);
     }
 
-    /// A failure answers the next caller too; a success does not, because it
-    /// belongs to a credential the pool no longer has.
-    #[tokio::test]
+    /// A failure answers the callers of the next minute too; a success does
+    /// not, because it belongs to a credential the pool no longer has.
+    #[tokio::test(start_paused = true)]
     async fn only_a_failure_is_reused_after_the_job() {
         let refresher = RefreshCoalescer::new();
         let starts = Arc::default();
@@ -296,10 +298,17 @@ mod tests {
             assert!(matches!(failed, RefreshOutcome::Failed { status: Some(s) } if s == 503));
         }
         assert_eq!(starts.load(Ordering::SeqCst), 1);
+        tokio::time::advance(FAILURE_REUSE_WINDOW).await;
+        refresh(&refresher, "bad", &starts, OUTAGE).await;
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            2,
+            "a minute later it is tried"
+        );
         for _ in 0..2 {
             refresh(&refresher, "good", &starts, RefreshOutcome::Superseded).await;
         }
-        assert_eq!(starts.load(Ordering::SeqCst), 3);
+        assert_eq!(starts.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]
@@ -316,7 +325,7 @@ mod tests {
                     ended.fetch_add(1, Ordering::SeqCst);
                     RefreshOutcome::Superseded
                 };
-                refresher.run(&account(), &credential("one"), job).await
+                refresher.run(&account(), "one", job).await
             })
         };
         running.await.expect("the job runs");
@@ -344,7 +353,7 @@ mod tests {
                     ended.fetch_add(1, Ordering::SeqCst);
                     RefreshOutcome::Superseded
                 };
-                refresher.run(&account(), &credential("one"), job).await
+                refresher.run(&account(), "one", job).await
             })
         };
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -361,7 +370,7 @@ mod tests {
     async fn a_job_that_panics_fails_its_callers_and_blocks_nobody() {
         let refresher = RefreshCoalescer::new();
         let died = refresher
-            .run(&account(), &credential("one"), || async { panic!("test") })
+            .run(&account(), "one", || async { panic!("test") })
             .await;
         assert!(matches!(died, RefreshOutcome::Failed { status: None }));
         let starts = Arc::default();

@@ -113,7 +113,7 @@ and renders the same ratatui layout without binding the proxy port.
   credential clone for the request lifetime.
 - A token refresh is one job of the daemon, for every provider that has one
   (`proxy/refresh.rs`, `RefreshCoalescer`): token grant, pool update, config write. Callers with
-  the same credential wait for the same job, and dropping a caller does not stop it. A provider
+  the same refresh token wait for the same job, and dropping a caller does not stop it. A provider
   retires the old refresh token when it answers, so a job cut short loses the login.
   `serve` returns only after the running jobs end (`REFRESH_SETTLE_TIMEOUT`).
 - The background pass refreshes one account per tick, the soonest to expire. An account that
