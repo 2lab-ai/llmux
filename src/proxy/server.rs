@@ -7566,7 +7566,7 @@ mod tests {
         }
         // 2026-12-22: `opus` / `sonnet` moved to the 5.6 `[1m]` rows; the 5.5
         // rows keep their version aliases. `helium` is Gemini Helium's High
-        // row, 512K like Neon.
+        // row, 512K like Neon; `gemini` joined it on 2026-12-27 (#348).
         assert_eq!(
             by_id("claude-opus-5-6[1m]")["aliases"],
             serde_json::json!(["opus", "opus-5-6"])
@@ -7582,7 +7582,7 @@ mod tests {
         assert_eq!(by_id("claude-sonnet-5-6")["max_context"], 1_000_000);
         assert_eq!(
             by_id("gemini-helium-high")["aliases"],
-            serde_json::json!(["helium"])
+            serde_json::json!(["gemini", "helium"])
         );
         assert_eq!(by_id("gemini-helium-low")["max_context"], 524_288);
         // The four dead openrouter rows are retired (#243), and two more on
