@@ -11027,6 +11027,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A key that does not fit into a header: the request is refused before it
+    /// leaves, and its row in the activity list ends, whatever the client speaks.
+    #[tokio::test]
+    async fn a_request_that_cannot_be_signed_ends_its_activity_row() {
+        let api_key = "sk\nbroken".to_string();
+        let claude = AccountCredential::Apikey {
+            api_key: api_key.clone(),
+        };
+        let openrouter = AccountCredential::OpenRouter {
+            api_key,
+            label: "or".into(),
+        };
+        let responses = r#"{"model":"or-free","input":"hi"}"#;
+        for (credential, path, body) in [
+            (claude, "/v1/messages", OPUS),
+            (openrouter.clone(), "/v1/messages", r#"{"model":"or-free"}"#),
+            (openrouter, "/v1/responses", responses),
+        ] {
+            let account = AccountConfig {
+                name: "a".into(),
+                credential,
+            };
+            let mut state = test_state("http://127.0.0.1:9", vec![account]);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+            state.events = Some(tx);
+            let mut request = client_request(body);
+            *request.uri_mut() = path.parse().expect("uri");
+            let response = forward(&state, request).await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{path} {body}");
+            let mut ended = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if let ActivityEvent::RequestFinished {
+                    account, status, ..
+                } = event
+                {
+                    ended.push((account, status));
+                }
+            }
+            assert_eq!(ended, [(Some("a".to_string()), 502)], "{path} {body}");
+        }
+    }
+
     /// Trace T1 3c "all lanes failed": one answer from the walked lanes.
     #[test]
     fn a_failed_walk_combines_its_lanes_into_one_answer() {

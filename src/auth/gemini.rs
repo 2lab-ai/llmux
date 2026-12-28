@@ -202,16 +202,13 @@ pub async fn refresh_gemini(
         |status, body| status == StatusCode::BAD_REQUEST || refresh::is_dead(status, body),
     )
     .await
-    .map_err(|err| match err {
-        AuthError::RefreshPermanent { status, body } => AuthError::RefreshPermanent {
-            status,
-            body: capped(body),
-        },
-        AuthError::TokenEndpoint { status, body } => AuthError::TokenEndpoint {
-            status,
-            body: capped(body),
-        },
-        other => other,
+    .map_err(|mut err| {
+        if let AuthError::RefreshPermanent { body, .. } | AuthError::TokenEndpoint { body, .. } =
+            &mut err
+        {
+            *body = capped(std::mem::take(body));
+        }
+        err
     })?;
     parse_token_response(&text)
 }
@@ -1051,7 +1048,8 @@ mod tests {
 
     #[tokio::test]
     async fn g6_a_refused_refresh_keeps_only_the_start_of_a_long_answer() {
-        let page: &'static str = Box::leak("<html>".repeat(ERROR_BODY_CAP).into_boxed_str());
+        let page = format!("start{}end", "-".repeat(ERROR_BODY_CAP));
+        let page: &'static str = Box::leak(page.into_boxed_str());
         for status in [400, 403] {
             let (addr, _) = mock_server(routes(vec![("/token", vec![(status, page)])])).await;
             let url = format!("http://{addr}/token");
@@ -1063,6 +1061,8 @@ mod tests {
             else {
                 panic!("{status}: {err}");
             };
+            assert!(body.starts_with("start-"), "{status}: {body}");
+            assert!(!body.contains("end"), "{status}");
             assert!(body.len() <= ERROR_BODY_CAP + '…'.len_utf8(), "{status}");
         }
     }

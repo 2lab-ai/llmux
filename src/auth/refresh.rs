@@ -44,7 +44,10 @@ pub(super) async fn send(
             Err(err) => AuthError::Network(err.to_string()),
         };
         match waits.next() {
-            Some(wait) => tokio::time::sleep(*wait).await,
+            Some(wait) => {
+                drop(failure); // it can hold a whole error page
+                tokio::time::sleep(*wait).await;
+            }
             None => return Err(failure),
         }
     }

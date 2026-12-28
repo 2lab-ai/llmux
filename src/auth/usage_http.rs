@@ -99,36 +99,47 @@ mod tests {
         }
     }
 
-    /// A server that answers every request with `status` and `body`.
-    async fn answering(status: u16, body: &'static str) -> String {
-        let answer = move || async move { (http::StatusCode::from_u16(status).unwrap(), body) };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(
-            async move { axum::serve(listener, axum::Router::new().fallback(answer)).await },
-        );
-        url
-    }
-
     #[tokio::test]
     async fn only_a_successful_answer_is_a_document() {
+        let answers = axum::Router::new()
+            .route("/ok", axum::routing::get(|| async { "{}" }))
+            .fallback(|| async { (http::StatusCode::FORBIDDEN, "{}") });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, answers).await });
+
         let client = reqwest::Client::new();
-        let body = read(client.get(answering(200, "{}").await)).await;
+        let body = read(client.get(format!("{url}/ok"))).await;
         assert!(matches!(body, Ok(body) if &body[..] == b"{}"));
         // A document next to an error status is not a reading.
-        let refused = read(client.get(answering(403, "{}").await)).await;
+        let refused = read(client.get(url)).await;
         assert!(matches!(refused, Err(NoBody::Status(status)) if status == 403));
     }
 
     #[tokio::test]
     async fn a_failed_request_names_its_class_and_not_its_address() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed = format!("http://{}/secret", listener.local_addr().unwrap());
-        drop(listener);
-        let failed = read(reqwest::Client::new().get(closed)).await;
-        assert!(matches!(
-            failed,
-            Err(NoBody::Transport("could not connect to the upstream"))
-        ));
+        // An answer that breaks off before the length it announced.
+        let breaks_off = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cut = breaks_off.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (mut stream, _) = breaks_off.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 1024]).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n{}")
+                .await;
+        });
+        for (address, class) in [
+            // A privileged port: no test beside this one can listen on it.
+            ("127.0.0.1:1", "could not connect to the upstream"),
+            (cut.as_str(), "upstream response could not be read"),
+        ] {
+            let request = reqwest::Client::new().get(format!("http://{address}/secret"));
+            let failed = read(request).await;
+            assert!(
+                matches!(failed, Err(NoBody::Transport(why)) if why == class),
+                "{class}"
+            );
+        }
     }
 }
