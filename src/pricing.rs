@@ -3874,12 +3874,13 @@ mod tests {
             );
         }
         // Gemini 4 Hydrogen's token rates are flat: no Flash 2027 rise (its
-        // only dated change, 2027-01-12, adds the cache-write charge).
-        for day in [NOV_11, RateDay::ymd(2026, 12, 1), RateDay::ymd(2027, 1, 1)] {
-            approx(
-                cost_on("gemini", "gemini-4-hydrogen", day),
-                1.50 + 7.50 + 0.075,
-            );
+        // only dated change, 2027-01-12, adds the cache-write charge). Helium
+        // carries the same card, and `gemini` names Helium since 2026-12-27
+        // (#348): billed as Flash it would follow the dated card above.
+        for model in ["gemini-4-hydrogen", "helium", "gemini", "gemini[1m]"] {
+            for day in [NOV_11, RateDay::ymd(2026, 12, 1), RateDay::ymd(2027, 1, 1)] {
+                approx(cost_on("gemini", model, day), 1.50 + 7.50 + 0.075);
+            }
         }
         // The gemini group fallback is Flash, dated changes included.
         approx(
@@ -3958,6 +3959,12 @@ mod tests {
             // the 2027-01-12 change applies (inferred; see GEMINI_HELIUM).
             (
                 ["gemini-helium", "helium", "gemini-helium-xhigh"],
+                1.875,
+                1.50 + 7.50 + 0.075,
+            ),
+            // The `gemini` alias is Helium since 2026-12-27 (#348).
+            (
+                ["gemini", "gemini[1m]", "helium[1m]"],
                 1.875,
                 1.50 + 7.50 + 0.075,
             ),
