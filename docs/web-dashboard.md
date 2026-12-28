@@ -345,7 +345,11 @@ will compact the conversation.
   can record `context_model` for lookup without changing the served `model`
   used for totals. Without that hint, only the recorded ID or alias is available.
   For example, 300k on Grok 4.7 is 60%, including its `-build` and `-build-fast`
-  names. [Why this may differ from Claude Code](faq.md#why-does-the-dashboard-show-60-when-claude-code-shows-more-room).
+  names. A Claude Code session on a Codex model counts to the row's
+  `codex_context_window`, 872,000: 300k is 34% on `gpt-6.2-sol` and on
+  `gpt-6.2-sol[1m]`. That holds however Claude Code was started, because the ChatGPT
+  backend [refuses about 936k](models.md#the-codex-1m-rows) from any client, and no
+  such conversation reaches the 1M of the paid API. [Why this may differ from Claude Code](faq.md#why-does-the-dashboard-show-60-when-claude-code-shows-more-room).
 - **Codex picker**: a validated `codex_context_window` on a Responses activity
   row takes precedence even after a catalog change. It reflects local cache limits
   and supported [launcher overrides](models.md#codex-model-picker). For example,

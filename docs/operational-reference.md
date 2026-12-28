@@ -312,6 +312,7 @@ The table below compares earlier stable releases through v0.2.27 with preview.
 | Subscription pools: a subscription lent to one key or a named pool, each key's pool order, `llmux pool …` / `llmux key pools`, `/llmux/pools*`, `pool` / `pool_label` / `pool_until` / `current_by_lane` in `/llmux/status` and `/llmux/dashboard`, the Accounts screen's `only for` column and pool picker (`d`), `GET /llmux/keys`, `activity.jsonl` and raw-io ([Subscription pools](#subscription-pools)) | no | no | no | yes |
 | A key holder's own view: `GET /llmux/me` for any live client key, `llmux me` ([Your own pools](#your-own-pools-llmux-me)) | no | no | no | yes |
 | Dashboard themes: `tui_theme` `new` (dark violet, the default) and `classic` (the terminal's own colours), in the config, on the Settings screen and in the web console ([TUI theme](configuration.md#tui-theme)) | no | no | no | yes |
+| Under `llmux run`, Claude Code compacts where a codex, grok or openrouter model really ends and shows that window in `/context`, instead of 1M for all ([models](models.md#where-claude-code-compacts)) | no | no | no | yes |
 
 macOS Islands v0.2.24 predates authenticated loopback control. Upgrade the app and CLI together with `llmux update`.
 
@@ -1027,7 +1028,7 @@ For account *selection*, the model string's only job is to choose the group. Any
 
 ### Context-window display for Codex models
 
-Claude Code computes the window locally from the submitted id. Older versions assumed 200,000 tokens for an unknown id; since 2.1.323 the default assumption is 1,000,000. Neither the Messages response nor the web dashboard sets Claude Code's compaction threshold. See the [Claude Code 2.1.347 check](faq.md#why-does-the-dashboard-show-60-when-claude-code-shows-more-room).
+Claude Code computes the window locally from the submitted id. Older versions assumed 200,000 tokens for an unknown id; since 2.1.323 the default assumption is 1,000,000. `llmux run` names the real window of each codex, grok and openrouter model at the start, which sets `/context` and the point where Claude Code compacts ([measurements and limits](models.md#where-claude-code-compacts)). Neither the Messages response nor the web dashboard does.
 
 `llmux run --codex` instead injects a [temporary Codex catalog](models.md#codex-model-picker). For the current GPT-5.6 and GPT-6 rows, base defaults are 272,000 or 500,000 and the native maximum is 872,000. The `[1m]` rows select up to that maximum, not a million tokens.
 

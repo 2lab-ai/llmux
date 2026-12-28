@@ -76,12 +76,24 @@ test('the client label follows the protocol but raw Responses uses the public ca
   assert.equal(via('open_ai').context.pct, 0.75);
   assert.ok(!via('open_ai').flags.some(f => f.id === 'context'));
   assert.equal(via('open_ai').kind, 'Codex');
-  assert.equal(via('anthropic').context.window, 1000000);
+  assert.equal(via('anthropic').context.window, 872000);
   assert.equal(via('anthropic').kind, 'Claude Code');
+  const grok = card(row(1, 'grok-4.7', 300000, { group: 'grok', endpoint: 'anthropic' }));
+  assert.equal(grok.context.window, 500000);
   assert.equal(via('google').kind, 'Antigravity');
   const alternate = card(row(1, 'grok', 100000, { group: 'grok', endpoint: 'open_ai' }));
   assert.equal(alternate.kind, 'Codex');
   assert.equal(alternate.context.window, 500000);
+});
+
+test('Claude Code on a Codex model is full where the backend refuses more, however it was started', () => {
+  // Without the settings document of `llmux run` the client assumes 1M; the backend still ends there.
+  for (const context_model of ['gpt-6.3-astra', 'gpt-6.3-astra[1m]', 'astra']) {
+    const at = input => card(row(1, 'gpt-6.3-astra', input, { group: 'codex', context_model, endpoint: 'anthropic' }));
+    assert.equal(at(300000).context.window, 872000, context_model);
+    const last = at(910000); // the largest prompt that was accepted
+    assert.ok(last.context.pct > 1 && last.flags.some(f => f.id === 'context'), context_model);
+  }
 });
 
 async function replay(t, ix, turn, kind = 'user') {
@@ -126,7 +138,7 @@ test('only the measured picker turn carries its effective cached window, live an
   }
   assert.equal(card(picker, { ...picker, id: 2, codex_context_window: undefined }).context.window, 1000000);
   assert.equal(card({ ...picker, codex_context_window: 872000 }).context.window, 872000);
-  assert.equal(card({ ...picker, endpoint: 'anthropic' }).context.window, 1000000);
+  assert.equal(card({ ...picker, endpoint: 'anthropic' }).context.window, 872000);
   const opus = card(row(1, 'claude-opus-4-6', 500000, { context_model: 'claude-opus-4-6[1m]' }));
   assert.equal(opus.context.pct, 0.5);
   assert.equal(opus.model, 'claude-opus-4-6');
@@ -138,7 +150,7 @@ test('only managed base rows use an explicit Codex window above the base default
   assert.equal(base(500000).context.pct, 0.6);
   assert.ok(!base(500000).flags.some(f => f.id === 'context'));
   assert.equal(base(undefined).context.window, 272000);
-  assert.equal(base(500000, 'anthropic').context.window, 272000);
+  assert.equal(base(500000, 'anthropic').context.window, 872000);
   assert.equal(base(872000).context.window, 872000);
   assert.equal(base('500000').context, null);
   assert.equal(base(Number.MAX_SAFE_INTEGER + 1).context, null);

@@ -70,14 +70,13 @@ fn codex_catalog(models: &[CatalogRow], cached: Option<&serde_json::Value>) -> s
             "truncation_policy":{"mode":"bytes","limit":10000},"experimental_supported_tools":[],
             "tool_mode":"direct","supports_search_tool":false,"use_responses_lite":false
         }));
-        let mut picker = row.clone();
-        picker.max_context = window;
+        let mut name = row.name.clone();
         if row.group == "codex" && row.id != base_id && window != row.max_context {
-            picker.name = row.name.replace("[1M]", "[extended]");
+            name = name.replace("[1M]", "[extended]");
         }
         entry["slug"] = json!(row.id);
-        entry["display_name"] = json!(picker.name);
-        entry["description"] = json!(row_description(&picker));
+        entry["display_name"] = json!(name);
+        entry["description"] = json!(row_description(row, window));
         entry["priority"] = json!(priority);
         entry["visibility"] = json!("list");
         entry["supported_in_api"] = json!(true);

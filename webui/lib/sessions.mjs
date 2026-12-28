@@ -217,7 +217,11 @@ export class SessionIndex {
     if (row?.max_context == null && ['grok-4.7-build', 'grok-4.7-build-fast'].includes(served)) {
       row = this.models.get('grok-4.7');
     }
-    const win = row?.max_context;
+    // Through the Messages API a Codex model is full where the ChatGPT backend refuses
+    // more, however the client was started and whatever window it assumes: 910k tokens
+    // were accepted, 936k refused (docs/models.md). The row's own window is no limit
+    // there: it is a default of the Codex CLI, or the 1M of the paid API.
+    const win = (endpoint === 'anthropic' && row?.codex_context_window) || row?.max_context;
     return Number.isSafeInteger(win) && win > 0 ? win : null;
   }
 

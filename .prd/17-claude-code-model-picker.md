@@ -136,3 +136,5 @@ implemented contract, not a future target.
 - Merging llmux rows into a user-supplied `--settings` document.
 
 **Drift note 2026-10-08.** The `/v1/models` non-goal is superseded: `GET /v1/models` now serves an OpenAI-shaped list locally for the Codex frontend, while `/llmux/models` remains the metadata catalog the picker injection reads (see `docs/models.md#endpoints`). The picker is a typing convenience only; per-agent model selection (`.claude/agents/*.md` `model:` ids, routed per request) does not depend on it and is documented in `docs/multi-model-agents.md`. The dated picker evidence above is preserved as recorded.
+
+**Drift note 2026-12-28.** The document also carries `modelSettings`: where Claude Code compacts on each codex, grok and openrouter model. `ctx` in a row's description names the same window, which for codex is what Codex serves and not `max_context`. See `docs/models.md#where-claude-code-compacts`.
