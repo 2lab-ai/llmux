@@ -1830,20 +1830,19 @@ mod tests {
                 let body = json!({"model":model, "output_config":config,
                     "messages":[{"role":"user","content":"hi"}]});
                 let (upstream, _) = translate_request(&body, "s").unwrap();
+                assert_eq!(upstream["model"], model);
                 assert_eq!(upstream["text"]["verbosity"], "low", "{model}");
                 assert_eq!(
                     upstream["text"].get("format").is_some(),
                     config.get("format").is_some()
                 );
-                // Only what is set, and no field when nothing is.
-                let mut reasoning = json!({"effort": config["effort"], "context": context});
-                reasoning
-                    .as_object_mut()
-                    .unwrap()
-                    .retain(|_, value| !value.is_null());
+                let mut reasoning = config.get("effort").map(|e| json!({"effort": e}));
+                if let Some(context) = context {
+                    reasoning.get_or_insert_with(|| json!({}))["context"] = json!(context);
+                }
                 assert_eq!(
                     upstream.get("reasoning"),
-                    (reasoning != json!({})).then_some(&reasoning),
+                    reasoning.as_ref(),
                     "{model} {config}"
                 );
             }
