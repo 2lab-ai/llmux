@@ -4479,7 +4479,8 @@ mod tests {
                 );
             }
             // Pricing the mixed total flat would understate it.
-            assert!(cost_usd(group, model, &total, &empty()) < sum);
+            let flat = class_cost(group, model, PriceClass::STANDARD, &total, &empty());
+            assert!(flat.expect("priced") < sum);
         }
         // No split: bit for bit the standard price of the total.
         let t = prompt(123_457, 5_555, 777);

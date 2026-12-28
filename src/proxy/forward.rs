@@ -8045,10 +8045,7 @@ mod tests {
             .find(|acct| acct.id.0 == "a")
             .expect("a");
         assert!(a.cooldown_until.is_some(), "a parked by record_429");
-        assert_eq!(
-            snapshot.current_in(&Lane::shared(None), select::RequestScope::NonFable),
-            Some(&AccountId("b".into()))
-        );
+        assert_eq!(state.pool.shared_current(), Some(AccountId("b".into())));
     }
 
     // ---- issue #392: 5.6 reasoning is read where it was produced ----
@@ -8128,13 +8125,7 @@ mod tests {
         state
             .pool
             .evaluate(None, &state.select_params(), SystemTime::now());
-        assert_eq!(
-            state
-                .pool
-                .snapshot()
-                .current_in(&Lane::shared(None), select::RequestScope::NonFable),
-            Some(&AccountId(to.into()))
-        );
+        assert_eq!(state.pool.shared_current(), Some(AccountId(to.into())));
     }
 
     fn unpark(state: &AppState, account: &str) {
@@ -8170,8 +8161,8 @@ mod tests {
 
             let snapshot = state.pool.snapshot();
             assert_eq!(
-                snapshot.current_in(&Lane::shared(None), select::RequestScope::NonFable),
-                Some(&AccountId("b".into())),
+                state.pool.shared_current(),
+                Some(AccountId("b".into())),
                 "a kept conversation never moves the current account"
             );
             assert!(
@@ -8498,10 +8489,7 @@ mod tests {
             snapshot.accounts[0].cooldown_until.is_none(),
             "short wait does not park"
         );
-        assert_eq!(
-            snapshot.current_in(&Lane::shared(None), select::RequestScope::NonFable),
-            Some(&AccountId("a".into()))
-        );
+        assert_eq!(state.pool.shared_current(), Some(AccountId("a".into())));
     }
 
     #[tokio::test]
@@ -8625,10 +8613,7 @@ mod tests {
             ),
             "! 401 token rejected"
         );
-        assert_eq!(
-            snapshot.current_in(&Lane::shared(None), select::RequestScope::NonFable),
-            Some(&AccountId("b".into()))
-        );
+        assert_eq!(state.pool.shared_current(), Some(AccountId("b".into())));
     }
 
     /// An API key is never refreshed: its 401 benches it as `key rejected`,
@@ -9543,11 +9528,8 @@ mod tests {
         // `test_state` ran one evaluate over cold/healthy accounts → stable id
         // order makes "a" the sticky current.
         assert_eq!(
-            state
-                .pool
-                .snapshot()
-                .current_in(&Lane::shared(None), select::RequestScope::NonFable),
-            Some(&AccountId("a".into())),
+            state.pool.shared_current(),
+            Some(AccountId("a".into())),
             "a is the sticky current"
         );
 

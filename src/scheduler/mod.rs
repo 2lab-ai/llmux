@@ -1613,6 +1613,15 @@ impl AccountPool {
         })
     }
 
+    /// The account that serves the shared pool now, for a request that is not
+    /// for Fable.
+    #[cfg(test)]
+    pub(crate) fn shared_current(&self) -> Option<AccountId> {
+        self.snapshot()
+            .current_in(&Lane::shared(None), select::RequestScope::NonFable)
+            .cloned()
+    }
+
     /// [`Self::evaluate_in`] for a shared lane and a request that is not for Fable.
     #[cfg(test)]
     pub fn evaluate(
@@ -2537,7 +2546,7 @@ mod tests {
             Decision::Stay,
             "resume must NOT re-grab the account through a stale pin"
         );
-        assert_eq!(snap_legacy(&pool), Some(id("a")));
+        assert_eq!(pool.shared_current(), Some(id("a")));
     }
 
     /// Issue #122: the pin lapses after MANUAL_PIN_DURATION — automatic
@@ -3246,12 +3255,6 @@ mod tests {
         state.current.get(&LaneSlot::shared(LEGACY_GROUP)).cloned()
     }
 
-    fn snap_legacy(pool: &AccountPool) -> Option<AccountId> {
-        pool.snapshot()
-            .current_in(&Lane::shared(None), select::RequestScope::NonFable)
-            .cloned()
-    }
-
     #[test]
     fn commit_switch_cas_aborts_on_changed_current() {
         let mut state = PoolState::from_accounts(&[oauth_account("a"), oauth_account("b")]);
@@ -3406,7 +3409,7 @@ mod tests {
         let pool = AccountPool::new(&[oauth_account("a")]);
         let decision = pool.evaluate(None, &params(), now());
         assert_eq!(decision, Decision::Switch { to: id("a") });
-        assert_eq!(snap_legacy(&pool), Some(id("a")));
+        assert_eq!(pool.shared_current(), Some(id("a")));
     }
 
     #[test]
@@ -3423,7 +3426,7 @@ mod tests {
             pool.evaluate(None, &params(), now()),
             Decision::Switch { to: id("b") }
         );
-        assert_eq!(snap_legacy(&pool), Some(id("b")));
+        assert_eq!(pool.shared_current(), Some(id("b")));
     }
 
     #[test]
@@ -3440,7 +3443,7 @@ mod tests {
                 retry_after: Some(Duration::from_secs(2)),
             }
         );
-        assert!(snap_legacy(&pool).is_none());
+        assert!(pool.shared_current().is_none());
         assert!(pool
             .lease_in(
                 &Lane::shared(None),
@@ -3459,12 +3462,12 @@ mod tests {
     fn switch_to_eligible_target_commits_and_refuses_ineligible() {
         let pool = AccountPool::new(&[oauth_account("a"), oauth_account("b")]);
         pool.evaluate(None, &params(), now());
-        assert_eq!(snap_legacy(&pool), Some(id("a")));
+        assert_eq!(pool.shared_current(), Some(id("a")));
 
         // Eligible target: manual switch commits.
         pool.switch_to_checked(&id("b"), None, &params(), now())
             .unwrap();
-        assert_eq!(snap_legacy(&pool), Some(id("b")));
+        assert_eq!(pool.shared_current(), Some(id("b")));
 
         // Ineligible target (parked by a 429): refused, current unchanged.
         pool.record_429(&id("a"), Some(Duration::from_secs(60)), now());
@@ -3478,7 +3481,7 @@ mod tests {
                 reason: IneligibleReason::CoolingDown,
             }
         );
-        assert_eq!(snap_legacy(&pool), Some(id("b")));
+        assert_eq!(pool.shared_current(), Some(id("b")));
 
         // Unknown target: refused.
         let err = pool
@@ -3502,7 +3505,7 @@ mod tests {
 
         pool.switch_to_checked(&id("b"), None, &params(), now())
             .unwrap();
-        assert_eq!(snap_legacy(&pool), Some(id("b")));
+        assert_eq!(pool.shared_current(), Some(id("b")));
         assert_eq!(
             pool.snapshot().accounts[0].in_flight,
             1,
@@ -3541,7 +3544,7 @@ mod tests {
         );
         pool.record_429(&id("a"), Some(Duration::from_secs(60)), now());
         pool.evaluate(None, &params(), now());
-        assert_eq!(snap_legacy(&pool), Some(id("b")));
+        assert_eq!(pool.shared_current(), Some(id("b")));
         match lease.credential() {
             AccountCredential::Oauth { access_token, .. } => {
                 assert_eq!(access_token, "at-a", "lease keeps the credential clone");
@@ -3602,18 +3605,13 @@ mod tests {
     fn reload_preserves_state_and_clears_removed_current() {
         let pool = AccountPool::new(&[oauth_account("a"), oauth_account("b")]);
         pool.evaluate(None, &params(), now());
-        assert_eq!(snap_legacy(&pool), Some(id("a")));
+        assert_eq!(pool.shared_current(), Some(id("a")));
         pool.record_429(&id("b"), Some(Duration::from_secs(60)), now());
 
         // Drop a, keep b (cooldown must survive), add c.
         pool.reload_accounts(&[oauth_account("b"), oauth_account("c")]);
         let snapshot = pool.snapshot();
-        assert!(
-            snapshot
-                .current_in(&Lane::shared(None), select::RequestScope::NonFable)
-                .is_none(),
-            "removed current is cleared"
-        );
+        assert_eq!(pool.shared_current(), None, "removed current is cleared");
         let b = snapshot.accounts.iter().find(|a| a.id == id("b")).unwrap();
         assert!(b.cooldown_until.is_some(), "surviving account keeps state");
         assert!(snapshot.accounts.iter().any(|a| a.id == id("c")));
@@ -4555,17 +4553,9 @@ mod tests {
     fn apply_pools_keeps_a_legacy_slot_holding_another_group() {
         let pool = AccountPool::new(&[codex_account("cx")]);
         pool.evaluate(None, &params(), now());
-        assert_eq!(
-            pool.snapshot()
-                .current_in(&Lane::shared(None), select::RequestScope::NonFable),
-            Some(&id("cx"))
-        );
+        assert_eq!(pool.shared_current(), Some(id("cx")));
         pool.apply_pools(&BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new());
-        assert_eq!(
-            pool.snapshot()
-                .current_in(&Lane::shared(None), select::RequestScope::NonFable),
-            Some(&id("cx"))
-        );
+        assert_eq!(pool.shared_current(), Some(id("cx")));
     }
 
     // ---- read surfaces (`.prd/28` W18) ----
