@@ -275,7 +275,7 @@ pub const SETTINGS: &[Setting] = &[
         "Codex",
         "Report the model as",
         Kind::Text,
-        "Name shown to Claude Code, which sizes its context window by it.",
+        "Name each answer to Claude Code carries. Its context window stays the same.",
     )
     .or("the real model"),
     restart(
@@ -314,7 +314,7 @@ pub const SETTINGS: &[Setting] = &[
         "Grok",
         "Report the model as",
         Kind::Text,
-        "Name shown to Claude Code, which sizes its context window by it.",
+        "Name each answer to Claude Code carries. Its context window stays the same.",
     )
     .or("the real model"),
     restart(
@@ -345,7 +345,7 @@ pub const SETTINGS: &[Setting] = &[
         "Gemini",
         "Report the model as",
         Kind::Text,
-        "Name shown to Claude Code, which sizes its context window by it.",
+        "Name in the answer to a request that names no model.",
     )
     .or("the real model"),
     restart(

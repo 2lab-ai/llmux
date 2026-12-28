@@ -419,9 +419,8 @@ impl GeminiProvider {
     /// row that owns it (`gemini` → `gemini-helium-high`, `argon` →
     /// `gemini-4-argon-high`), a bare family id its effort variant's row
     /// (`gemini-3.8-flash` → `gemini-3.8-flash-<level>[1m]`, `gemini-4-neon`
-    /// → `gemini-4-neon-<level>`), any other id is the client's own spelling
-    /// (so the client keeps its `[1m]` window), and a model-less request gets
-    /// `shape.client_model`, else the upstream id.
+    /// → `gemini-4-neon-<level>`), any other id is the client's own spelling,
+    /// and a model-less request gets `shape.client_model`, else the upstream id.
     pub fn client_model_stamp(&self, anthropic_body: &Value) -> String {
         client_facing_model(
             requested_model(anthropic_body).unwrap_or(""),
