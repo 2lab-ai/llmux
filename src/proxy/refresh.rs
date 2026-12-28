@@ -325,6 +325,29 @@ mod tests {
         assert_eq!(starts.load(Ordering::SeqCst), 2);
     }
 
+    /// The outcome of one account is never another one's, whatever the tokens.
+    #[tokio::test]
+    async fn accounts_do_not_share_a_job() {
+        let refresher = RefreshCoalescer::new();
+        let refresh = |name: &str, outcome: RefreshOutcome| {
+            let (refresher, account) = (&refresher, AccountId(name.into()));
+            async move {
+                let job = || {
+                    let outcome = outcome.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        outcome
+                    }
+                };
+                let credential = credential("same");
+                refresher.run(&account, "token", &credential, job).await
+            }
+        };
+        let (a, b) = tokio::join!(refresh("a", refreshed()), refresh("b", OUTAGE));
+        assert!(matches!(a, RefreshOutcome::Refreshed(_)));
+        assert!(matches!(b, RefreshOutcome::Failed { .. }));
+    }
+
     /// Two callers have the same refresh token and otherwise not the same
     /// credential. They never spend it at the same time. New tokens are good
     /// for both; a failure, or a job that found its own credential retired and
