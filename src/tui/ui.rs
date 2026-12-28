@@ -4275,20 +4275,17 @@ mod tests {
             r#"{{"model":"claude-opus-4-8","messages":[{{"role":"user","content":"{}"}}],"stream":true}}"#,
             "ab".repeat(len / 2)
         );
-        let record = crate::proxy::raw_io::RawIoRecord::new(
-            7,
-            0,
-            Some("claude".into()),
-            None,
-            None,
-            Some(200),
-            body.as_bytes(),
-            br#"{"id":"msg_1","type":"message"}"#,
-            16 << 20,
-            Some(vec![("content-type".into(), "application/json".into())]),
-            None,
-            None,
-        );
+        let record = crate::proxy::raw_io::RawIoRecord {
+            group: Some("claude".into()),
+            status: Some(200),
+            request_headers: Some(vec![("content-type".into(), "application/json".into())]),
+            ..crate::proxy::raw_io::RawIoRecord::of(
+                7,
+                0,
+                &body,
+                r#"{"id":"msg_1","type":"message"}"#,
+            )
+        };
         let general = RawGeneral {
             lines: vec![
                 raw_section("general"),
@@ -4453,20 +4450,17 @@ mod tests {
             path: "/v1/messages".into(),
             base_url: "http://localhost:3456".into(),
         };
-        let mut record = crate::proxy::raw_io::RawIoRecord::new(
-            7,
-            0,
-            Some("codex".into()),
-            None,
-            None,
-            Some(200),
-            br#"{"model":"claude"}"#,
-            b"event: message_start\n\n",
-            1 << 20,
-            Some(vec![("content-type".into(), "application/json".into())]),
-            None,
-            None,
-        );
+        let mut record = crate::proxy::raw_io::RawIoRecord {
+            group: Some("codex".into()),
+            status: Some(200),
+            request_headers: Some(vec![("content-type".into(), "application/json".into())]),
+            ..crate::proxy::raw_io::RawIoRecord::of(
+                7,
+                0,
+                r#"{"model":"claude"}"#,
+                "event: message_start\n\n",
+            )
+        };
         // No upstream half → the classic 2 tabs, both carrying the client curl.
         let two = raw_content_from_record(general(), &record);
         assert_eq!(

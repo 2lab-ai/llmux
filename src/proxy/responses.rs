@@ -2,14 +2,19 @@
 //! Native Codex payloads stay native; only Claude/other Messages backends translate.
 use std::collections::{BTreeMap, HashSet};
 
-use axum::{body::Body, response::Response};
+use axum::{
+    body::Body,
+    response::{IntoResponse as _, Response},
+};
 use bytes::Bytes;
 use http::{header, StatusCode};
 use serde_json::{json, Value};
 use tokio_stream::StreamExt;
 
+use super::forward::redacted_header_pairs;
 use super::ingress::{MessageTools, ToolUpdate, Translated};
-use super::sse::{EventBuffer, ResponseBoundary};
+use super::raw_io::Exchange;
+use super::sse::{EventBuffer, RawCapture, ResponseBoundary};
 use crate::provider::responses::CompatibilityReport;
 use crate::provider::responses_request::{known_phase, replay_phase, ResponsesFlavor, PHASE_FIELD};
 use crate::routing::BackendGroup;
@@ -172,24 +177,13 @@ fn error_code(message: &str) -> Option<&'static str> {
         .then_some("context_length_exceeded")
 }
 
-fn error_body(message: &str, code: Option<&str>) -> String {
+pub(super) fn error_body(message: &str, code: Option<&str>) -> Value {
     let code = code.or_else(|| error_code(message));
     json!({"error":{"type":"invalid_request_error","message":message,"code":code,"param":null}})
-        .to_string()
 }
 
 pub fn error(status: StatusCode, message: &str) -> Response {
-    error_reply(status, error_body(message, None))
-}
-
-fn error_reply(status: StatusCode, body: String) -> Response {
-    let mut r = Response::new(Body::from(body));
-    *r.status_mut() = status;
-    r.headers_mut().insert(
-        header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json"),
-    );
-    r
+    (status, axum::Json(error_body(message, None))).into_response()
 }
 
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -1228,83 +1222,13 @@ impl Converter {
     }
 }
 
-/// Per-request capture at the actual client protocol boundary. The upstream
-/// leg is the SDK transport (Messages SSE) or native provider Responses SSE.
-pub struct Capture {
-    pub path: std::path::PathBuf,
-    pub id: u64,
-    pub group: Option<String>,
-    pub model: Option<String>,
-    pub account: Option<String>,
-    /// Pool of the lane `account` was leased from (`.prd/28`).
-    pub pool: Option<String>,
-    pub started: std::time::Instant,
-    pub request: Bytes,
-    pub request_headers: Vec<(String, String)>,
-    pub max_body: usize,
-    pub upstream: Option<super::raw_io::UpstreamRaw>,
-}
-impl Capture {
-    pub(crate) fn finish(
-        self,
-        status: StatusCode,
-        upstream: &super::sse::RawCapture,
-        output: &super::sse::RawCapture,
-        headers: &http::HeaderMap,
-    ) {
-        let mut upstream_meta = self.upstream;
-        if let Some(meta) = &mut upstream_meta {
-            meta.response_body = Some(super::raw_io::bounded_body_streamed(
-                upstream.bytes(),
-                upstream.total(),
-            ));
-        }
-        super::raw_io::capture_streamed(
-            Some(&self.path),
-            self.id,
-            self.group,
-            self.model,
-            self.account,
-            self.pool,
-            Some(status.as_u16()),
-            Some(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-            &self.request,
-            output.bytes(),
-            output.total(),
-            self.max_body,
-            Some(self.request_headers),
-            Some(super::forward::redacted_header_pairs(headers)),
-            upstream_meta,
-        );
-    }
-}
-
 /// The relay owns measurements and the lease. This adapter reports a failed
 /// conversion separately, without inferring usage from the public envelope.
-pub async fn adapt(mut response: Response, request: Value, capture: Option<Capture>) -> Response {
-    if !response.status().is_success() {
-        let status = response.status();
-        let headers = response.headers().clone();
-        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .unwrap_or_default();
-        let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        let detail = super::ingress::error_message(&v).unwrap_or("llmux upstream failure");
-        let detail = super::logging::mask_credentials(detail);
-        let body = error_body(&detail, v.pointer("/error/code").and_then(Value::as_str));
-        let mut out = error_reply(status, body.clone());
-        if let Some(capture) = capture {
-            let mut raw = super::sse::RawCapture::new(capture.max_body);
-            raw.push(&bytes);
-            let mut output = super::sse::RawCapture::new(capture.max_body);
-            output.push(body.as_bytes());
-            capture.finish(status, &raw, &output, out.headers());
-        }
-        if let Some(retry) = headers.get(header::RETRY_AFTER) {
-            out.headers_mut().insert(header::RETRY_AFTER, retry.clone());
-        }
-        return out;
-    }
+pub(crate) async fn adapt(
+    mut response: Response,
+    request: Value,
+    exchange: Option<Exchange>,
+) -> Response {
     let mut headers = response.headers().clone();
     headers.remove(header::CONTENT_LENGTH);
     let streaming = request["stream"].as_bool().unwrap_or(false);
@@ -1315,8 +1239,8 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
         .remove::<super::forward::ReturnActivity>();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let mut stream = response.into_body().into_data_stream();
-    let mut capture_headers = headers.clone();
-    capture_headers.insert(
+    let mut sent_headers = headers.clone();
+    sent_headers.insert(
         header::CONTENT_TYPE,
         http::HeaderValue::from_static(if streaming {
             "text/event-stream"
@@ -1325,9 +1249,9 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
         }),
     );
     let task = tokio::spawn(async move {
-        let capture_limit = capture.as_ref().map(|c| c.max_body).unwrap_or(0);
-        let mut upstream_capture = super::sse::RawCapture::new(capture_limit);
-        let mut output_capture = super::sse::RawCapture::new(capture_limit);
+        let kept = exchange.as_ref().map_or(0, |e| e.max_body);
+        let mut received = RawCapture::new(kept);
+        let mut delivered = RawCapture::new(kept);
         let mut buffer = EventBuffer::default();
         let mut converter = Converter::new(&request, served);
         let mut terminal = None;
@@ -1337,7 +1261,7 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
             let next = tokio::select! { _=tx.closed()=>break, next=stream.next()=>next };
             let (chunk, eof, reset) = match next {
                 Some(Ok(chunk)) => {
-                    upstream_capture.push(&chunk);
+                    received.push(&chunk);
                     (chunk, false, false)
                 }
                 Some(Err(_)) => (Bytes::new(), true, true),
@@ -1411,7 +1335,7 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
                 }
             }
             if streaming && !out.is_empty() {
-                output_capture.push(&out);
+                delivered.push(&out);
                 if tx.send(Ok(Bytes::from(out))).await.is_err() {
                     break;
                 }
@@ -1443,7 +1367,7 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
             if !converter.done && !tx.is_closed() {
                 let mut out = Vec::new();
                 converter.cut_off(&mut out, CUT_OFF);
-                output_capture.push(&out);
+                delivered.push(&out);
                 let _ = tx.send(Ok(Bytes::from(out))).await;
             }
         } else {
@@ -1458,20 +1382,17 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
                 json!({"error":error})
             });
             let data = result.to_string();
-            output_capture.push(data.as_bytes());
+            delivered.push(data.as_bytes());
             let _ = tx.send(Ok(Bytes::from(data))).await;
         }
-        if let Some(capture) = capture {
-            capture.finish(
-                if !streaming && failed {
-                    StatusCode::BAD_GATEWAY
-                } else {
-                    StatusCode::OK
-                },
-                &upstream_capture,
-                &output_capture,
-                &capture_headers,
-            );
+        if let Some(exchange) = exchange {
+            let status = if !streaming && failed {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::OK
+            };
+            let sent = redacted_header_pairs(&sent_headers);
+            exchange.finish(status, sent, &delivered, &received);
         }
     });
     let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
@@ -1940,30 +1861,6 @@ mod tests {
             assert!(body.contains("malformed custom tool input"), "{body}");
             let endings = body.matches("event: response.failed").count();
             assert_eq!(endings, usize::from(stream), "{body}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_refused_request_keeps_its_code() {
-        for (error, code) in [
-            (
-                json!({"code":"context_length_exceeded","message":"Too big."}),
-                json!("context_length_exceeded"),
-            ),
-            (
-                json!({"message":"Prompt is too long."}),
-                json!("context_length_exceeded"),
-            ),
-            (json!({"message":"Bad tool."}), Value::Null),
-        ] {
-            let mut refusal = Response::new(Body::from(json!({"error":error}).to_string()));
-            *refusal.status_mut() = StatusCode::BAD_REQUEST;
-            let out = adapt(refusal, json!({"model":"m"}), None).await;
-            assert_eq!(out.status(), StatusCode::BAD_REQUEST);
-            let bytes = axum::body::to_bytes(out.into_body(), 4096).await.unwrap();
-            let body: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(body["error"]["message"], error["message"]);
-            assert_eq!(body["error"]["code"], code);
         }
     }
 

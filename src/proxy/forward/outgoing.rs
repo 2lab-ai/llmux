@@ -33,8 +33,8 @@ pub(super) fn messages_of(
     // A legacy retry can switch providers. Only this lease's translation,
     // report and capture hints belong to the attempt we are about to send.
     ctx.served_by = Some(served);
-    ctx.native_account = None;
-    ctx.native_upstream = None;
+    ctx.sent_to = None;
+    ctx.upstream = None;
     ctx.gemini_converter = None;
     ctx.compatibility = None;
     match translate(state, ctx, served, grok_shape) {
@@ -280,7 +280,8 @@ impl Outgoing {
         credential: &AccountCredential,
         switches: usize,
     ) -> Result<Answered, Box<Response>> {
-        let keep_upstream = self.is_rewritten() && ctx.raw_io_path(state).is_some();
+        let kept =
+            ctx.raw_io_path(state).is_some() && (ctx.native.is_some() || self.is_rewritten());
         let Self {
             endpoint,
             req,
@@ -289,7 +290,6 @@ impl Outgoing {
             shortened,
             ..
         } = self;
-        let mut upstream = keep_upstream.then(|| UpstreamMeta::of(&endpoint, &req));
         if ctx.log_enabled {
             ctx.log(format!(
                 "=== REQUEST (account: {account}, switches: {switches}) ===\n{} {}{}\n{}",
@@ -299,14 +299,8 @@ impl Outgoing {
                 format_headers(&req.headers)
             ));
         }
-        if ctx.native.is_some() {
-            ctx.native_account = Some(account.0.clone());
-            ctx.native_upstream = Some(UpstreamMeta::of(&endpoint, &req).into_raw(
-                state.config.raw_io.max_body_bytes,
-                None,
-                None,
-            ));
-        }
+        ctx.sent_to = Some(account.clone());
+        ctx.upstream = kept.then(|| upstream_leg(&endpoint, &req));
         ctx.dispatched = Some(std::time::Instant::now());
         let mut account_rejected = false;
         // The answer, and the request that got it when that is not `req`.
@@ -342,15 +336,17 @@ impl Outgoing {
         };
         match sent {
             Ok((response, resent)) => {
-                if let Some(req) = resent.filter(|_| keep_upstream) {
-                    upstream = Some(UpstreamMeta::of(&endpoint, &req));
+                if let Some(req) = resent.filter(|_| kept) {
+                    ctx.upstream = Some(upstream_leg(&endpoint, &req));
+                }
+                if let Some(leg) = &mut ctx.upstream {
+                    leg.response_headers = Some(redacted_header_pairs(response.headers()));
                 }
                 Ok(Answered {
                     response,
                     account_rejected,
                     converts,
                     threaded,
-                    upstream,
                 })
             }
             // No answer is no verdict on the account: it stays in the pool, and
@@ -377,8 +373,16 @@ pub(super) struct Answered {
     pub account_rejected: bool,
     pub converts: Option<bool>,
     pub threaded: Option<Threaded>,
-    /// The request that got the answer, when the raw viewer needs it.
-    pub upstream: Option<UpstreamMeta>,
+}
+
+/// `req` for the raw record, its credentials hidden.
+fn upstream_leg(endpoint: &str, req: &ProviderRequest) -> UpstreamLeg {
+    UpstreamLeg {
+        url: format!("{}{}", endpoint.trim_end_matches('/'), req.path),
+        request_headers: redacted_header_pairs(&req.headers),
+        request: req.body.clone(),
+        response_headers: None,
+    }
 }
 
 /// A Messages request of llmux's own making: never at the client's own path

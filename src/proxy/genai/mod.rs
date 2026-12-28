@@ -21,9 +21,9 @@ pub(crate) mod discovery;
 pub(crate) mod request;
 pub(crate) mod response;
 
-use axum::{body::Body, response::Response};
+use axum::response::{IntoResponse as _, Response};
 use bytes::Bytes;
-use http::{header, StatusCode};
+use http::StatusCode;
 use serde_json::{json, Value};
 
 /// The Gemini API model methods this ingress serves.
@@ -274,15 +274,8 @@ pub(crate) fn error_object(status: StatusCode, message: &str) -> Value {
 
 /// A Google-shaped error response: `{"error":{"code","message","status"}}`.
 pub(crate) fn error(status: StatusCode, message: &str) -> Response {
-    let mut response = Response::new(Body::from(
-        json!({"error": error_object(status, message)}).to_string(),
-    ));
-    *response.status_mut() = status;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json"),
-    );
-    response
+    let body = json!({"error": error_object(status, message)});
+    (status, axum::Json(body)).into_response()
 }
 
 /// `:countTokens`, answered locally: about four bytes of JSON text per token
@@ -299,14 +292,7 @@ pub(crate) fn count_tokens(body: &[u8]) -> Response {
         .filter_map(|key| request.get(*key))
         .map(|part| part.to_string().len())
         .sum();
-    let mut response = Response::new(Body::from(
-        json!({"totalTokens": bytes.div_ceil(4)}).to_string(),
-    ));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json"),
-    );
-    response
+    axum::Json(json!({"totalTokens": bytes.div_ceil(4)})).into_response()
 }
 
 #[cfg(test)]

@@ -13,8 +13,8 @@
 //! The leased backend selects the protocol for the whole response. Frames
 //! go out as `data: <json>\r\n\r\n` (the
 //! public API's framing); `generateContent` folds them into one response
-//! ([`Aggregate`]). Non-2xx answers become Google errors (`retry-after`
-//! kept); a stream that fails mid-way ends in an `{"error":…}` frame.
+//! ([`Aggregate`]). A stream that fails mid-way ends in an `{"error":…}` frame;
+//! an answer that is an error from its start is `ingress::adapt`'s own.
 
 use axum::{body::Body, response::Response};
 use bytes::Bytes;
@@ -22,9 +22,13 @@ use http::{header, StatusCode};
 use serde_json::{json, Value};
 use tokio_stream::StreamExt;
 
-use super::super::sse::{event_data, EventBuffer, SseTransform, StreamUsage, Unconfirmed};
-use super::{error, error_object, Method};
-use crate::proxy::ingress::{error_message, Capture, MessageTools, ToolUpdate};
+use super::super::sse::{
+    event_data, EventBuffer, RawCapture, SseTransform, StreamUsage, Unconfirmed,
+};
+use super::{error_object, Method};
+use crate::proxy::forward::redacted_header_pairs;
+use crate::proxy::ingress::{MessageTools, ToolUpdate};
+use crate::proxy::raw_io::Exchange;
 
 /// One genai SSE frame.
 fn frame(value: &Value) -> Vec<u8> {
@@ -424,17 +428,14 @@ impl Aggregate {
     }
 }
 
-/// Convert the shared loop's response for a genai request of `method` back to
-/// the Gemini API, capturing both sides at this boundary when `capture` is set.
+/// Convert the shared loop's answer to a genai request of `method` back to the
+/// Gemini API.
 pub(crate) async fn adapt(
     mut response: Response,
     model: String,
     method: Method,
-    capture: Option<Capture>,
+    exchange: Option<Exchange>,
 ) -> Response {
-    if !response.status().is_success() {
-        return adapt_error(response, capture).await;
-    }
     let native = response.extensions().get::<crate::routing::BackendGroup>()
         == Some(&crate::routing::BackendGroup::Gemini);
     let delivery = response
@@ -454,11 +455,11 @@ pub(crate) async fn adapt(
     );
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let mut stream = response.into_body().into_data_stream();
-    let capture_headers = headers.clone();
+    let sent_headers = headers.clone();
     let task = tokio::spawn(async move {
-        let limit = capture.as_ref().map(|c| c.max_body).unwrap_or(0);
-        let mut upstream_capture = super::super::sse::RawCapture::new(limit);
-        let mut output_capture = super::super::sse::RawCapture::new(limit);
+        let kept = exchange.as_ref().map_or(0, |e| e.max_body);
+        let mut received = RawCapture::new(kept);
+        let mut delivered = RawCapture::new(kept);
         let mut buffer = EventBuffer::default();
         let mut converter = FromMessages::new(&model);
         let mut aggregate = Aggregate::default();
@@ -471,7 +472,7 @@ pub(crate) async fn adapt(
                 Some(Ok(chunk)) => (chunk, false),
                 _ => (Bytes::new(), true),
             };
-            upstream_capture.push(&chunk);
+            received.push(&chunk);
             let mut frames = Vec::new();
             for record in buffer.frames(&chunk, eof) {
                 if failed || !record.complete || (terminal && !native) {
@@ -514,7 +515,7 @@ pub(crate) async fn adapt(
                 }
             }
             if !out.is_empty() {
-                output_capture.push(&out);
+                delivered.push(&out);
                 if tx.send(Ok(Bytes::from(out))).await.is_err() {
                     break;
                 }
@@ -534,7 +535,7 @@ pub(crate) async fn adapt(
                 converter.flush_held(&mut remaining, |_| false);
                 remaining.push(failure);
                 let out: Vec<_> = remaining.iter().flat_map(frame).collect();
-                output_capture.push(&out);
+                delivered.push(&out);
                 let _ = tx.send(Ok(Bytes::from(out))).await;
             } else {
                 aggregate.push(&failure);
@@ -554,14 +555,15 @@ pub(crate) async fn adapt(
                 }
             };
             let data = body.to_string();
-            output_capture.push(data.as_bytes());
+            delivered.push(data.as_bytes());
             let _ = tx.send(Ok(Bytes::from(data))).await;
         }
         if let Some(delivery) = delivery.filter(|_| failed) {
             delivery.failed(status);
         }
-        if let Some(capture) = capture {
-            capture.finish(status, &upstream_capture, &output_capture, &capture_headers);
+        if let Some(exchange) = exchange {
+            let sent = redacted_header_pairs(&sent_headers);
+            exchange.finish(status, sent, &delivered, &received);
         }
         status
     });
@@ -578,45 +580,6 @@ pub(crate) async fn adapt(
     let mut out = Response::new(Body::from(data));
     *out.headers_mut() = headers;
     *out.status_mut() = status;
-    out
-}
-
-/// A non-2xx answer as a Google error: the message the answer carried
-/// (credentials masked), the same status, `retry-after` kept.
-async fn adapt_error(response: Response, capture: Option<Capture>) -> Response {
-    let status = response.status();
-    let headers = response.headers().clone();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap_or_default();
-    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let detail = error_message(&value)
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            let text = String::from_utf8_lossy(&bytes);
-            let text = text.trim();
-            if text.is_empty() {
-                format!("llmux upstream failure ({status})")
-            } else {
-                text.chars().take(2000).collect()
-            }
-        });
-    let detail = super::super::logging::mask_credentials(&detail);
-    let mut out = error(status, &detail);
-    if let Some(retry) = headers.get(header::RETRY_AFTER) {
-        out.headers_mut().insert(header::RETRY_AFTER, retry.clone());
-    }
-    if let Some(capture) = capture {
-        let mut upstream = super::super::sse::RawCapture::new(capture.max_body);
-        upstream.push(&bytes);
-        let mut output = super::super::sse::RawCapture::new(capture.max_body);
-        output.push(
-            json!({"error": error_object(status, &detail)})
-                .to_string()
-                .as_bytes(),
-        );
-        capture.finish(status, &upstream, &output, out.headers());
-    }
     out
 }
 
@@ -1166,26 +1129,6 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("malformed"));
-    }
-
-    #[tokio::test]
-    async fn non_2xx_becomes_a_google_error_with_retry_after() {
-        let mut response = Response::new(Body::from(
-            json!({"type":"error","error":{"type":"rate_limit_error","message":"slow down"}})
-                .to_string(),
-        ));
-        *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, http::HeaderValue::from_static("7"));
-        let out = adapt(response, "m".into(), Method::StreamGenerateContent, None).await;
-        assert_eq!(out.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(out.headers()[header::RETRY_AFTER], "7");
-        let body: Value = serde_json::from_str(&body_of(out).await).unwrap();
-        assert_eq!(
-            body,
-            json!({"error": {"code": 429, "message": "slow down", "status": "RESOURCE_EXHAUSTED"}})
-        );
     }
 
     /// Native gemini frames (already unwrapped by `NativeStream`) are relayed

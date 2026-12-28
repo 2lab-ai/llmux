@@ -6697,20 +6697,7 @@ mod tests {
     fn raw_viewer_scrollbar_drags_and_tabs_click_where_drawn() {
         let mut app = remote_app();
         let body = format!(r#"{{"content":"{}"}}"#, "ab".repeat(600));
-        let record = crate::proxy::raw_io::RawIoRecord::new(
-            7,
-            0,
-            None,
-            None,
-            None,
-            Some(200),
-            body.as_bytes(),
-            b"{}",
-            1 << 20,
-            None,
-            None,
-            None,
-        );
+        let record = crate::proxy::raw_io::RawIoRecord::of(7, 0, &body, "{}");
         let content = ui::raw_content_from_record(
             ui::RawGeneral {
                 lines: Vec::new(),
@@ -7289,20 +7276,7 @@ mod tests {
         let mut app = remote_app();
         // Ready content: a plain (no-upstream) record renders the classic
         // 2 tabs; the upstream pair appears only on translated exchanges.
-        let record = crate::proxy::raw_io::RawIoRecord::new(
-            7,
-            0,
-            None,
-            None,
-            None,
-            Some(200),
-            b"{}",
-            b"{}",
-            1024,
-            None,
-            None,
-            None,
-        );
+        let record = crate::proxy::raw_io::RawIoRecord::of(7, 0, "{}", "{}");
         let content = ui::raw_content_from_record(
             ui::RawGeneral {
                 lines: Vec::new(),
