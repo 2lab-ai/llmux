@@ -449,8 +449,11 @@ fn an_answer_reads_the_same_streamed_or_whole() {
 
 #[test]
 fn answers_that_must_not_be_continued_are_not_remembered() {
-    let cut = &ANSWER_EVENTS[..ANSWER_EVENTS.len() - 60];
-    assert!(Answer::read(cut.as_bytes(), true).is_none(), "cut short");
+    let last = ANSWER_EVENTS.find("event: message_stop").expect("event");
+    for end in [ANSWER_EVENTS.len() - 1, last, last - 10] {
+        let cut = &ANSWER_EVENTS.as_bytes()[..end];
+        assert!(Answer::read(cut, true).is_none(), "cut short at {end}");
+    }
     for reason in ["refusal", "pause_turn", "schema_enforcement_failed", "new"] {
         let events = ANSWER_EVENTS.replace(
             "\"tool_use\"},\"usage\"",
