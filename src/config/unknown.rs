@@ -64,8 +64,9 @@ fn merge(file: &Value, known: &Value, saved: &mut Value) -> bool {
         (Value::Array(file), Value::Array(known), Value::Array(saved)) => {
             for saved in saved {
                 let same = identity(saved).and_then(|id| {
-                    let mut entries = file.iter().zip(known);
-                    entries.find(|(_, known)| identity(known) == Some(id))
+                    file.iter()
+                        .zip(known)
+                        .find(|(_, known)| identity(known) == Some(id))
                 });
                 if let Some((file, known)) = same {
                     found |= merge(file, known, saved);
@@ -134,6 +135,21 @@ mod tests {
         assert!(keys[0].get("color").is_none(), "{keys}");
         assert_eq!(keys[1]["color"], "blue");
         assert_eq!(keys[1]["retired_digests"][0]["why"], "leak");
+    }
+
+    /// The same one level down: a retired secret has no name, only its digest.
+    #[test]
+    fn a_retired_secret_keeps_its_unknown_keys_when_an_older_one_goes() {
+        let retired =
+            |digest: &str, why: &str| json!({"digest": digest, "retired_at_ms": 1, "why": why});
+        let secrets = json!([retired("sha256:1", "leak"), retired("sha256:2", "routine")]);
+        let file = json!({"client_keys": [key("k-1", json!({"retired_digests": secrets}))]});
+        let saved = save(&file, |c| {
+            c.client_keys[0].retired_digests.remove(0);
+        })
+        .expect("unknown keys");
+        let left = &saved["client_keys"][0]["retired_digests"];
+        assert_eq!(*left, json!([retired("sha256:2", "routine")]));
     }
 
     /// Accounts have no id: the name is what stays when a login replaces the

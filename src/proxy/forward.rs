@@ -6397,6 +6397,29 @@ mod tests {
         }
     }
 
+    /// Both ends drop the handler. A hang-up is nobody's failure, a panic is.
+    #[test]
+    fn a_dropped_request_ends_once_and_a_panic_ends_it_as_an_error() {
+        for (panics, expected) in [(false, 499), (true, 500)] {
+            let mut state = test_state("http://127.0.0.1:9", vec![oauth_account("a", "at-a")]);
+            let (events, mut ended) = tokio::sync::mpsc::channel(4);
+            state.events = Some(events);
+            let handler = std::panic::AssertUnwindSafe(|| {
+                let _open = OpenRequest {
+                    state: &state,
+                    ctx: ctx_for_group("claude-sonnet-4-5", BackendGroup::Claude),
+                };
+                assert!(!panics, "the handler breaks");
+            });
+            assert_eq!(std::panic::catch_unwind(handler).is_err(), panics);
+            let Ok(ActivityEvent::RequestFinished { status, .. }) = ended.try_recv() else {
+                panic!("the request has no end");
+            };
+            assert_eq!(status, expected);
+            assert!(ended.try_recv().is_err(), "one end");
+        }
+    }
+
     #[test]
     fn relay_capture_keeps_original_input_and_served_attribution_separate() {
         let mut state = test_state("http://127.0.0.1:9", vec![]);

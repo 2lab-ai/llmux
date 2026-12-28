@@ -166,9 +166,15 @@ async fn a_streamed_request_ends_with_its_stream() {
     let proxy = Proxy::spawn_config(config).await;
     let turn =
         r#"{"model":"gpt-5.6-sol","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
-    let mut reply = post_messages(&reqwest::Client::new(), &proxy, turn).await;
+    // The mock holds the rest back, so a proxy that waits for it would hang.
+    let limit = Duration::from_secs(20);
+    let client = reqwest::Client::new();
+    let reply = tokio::time::timeout(limit, post_messages(&client, &proxy, turn)).await;
+    let mut reply = reply.expect("the headers arrive before the rest of the stream");
     assert_eq!(reply.status(), 200);
-    assert!(reply.chunk().await.expect("chunk").is_some());
+    let first = tokio::time::timeout(limit, reply.chunk()).await;
+    let first = first.expect("the first part arrives before the rest of the stream");
+    assert!(first.expect("chunk").is_some());
     let doc = dashboard(&proxy).await;
     assert_eq!(in_progress(&doc), 1, "still streaming: {}", doc["activity"]);
 
