@@ -4,14 +4,6 @@ import Foundation
 /// an alternate source of display truth: every value below comes from
 /// `SharedUiState` after privacy and receipt normalization in Rust.
 extension SharedUiState {
-    var connectionState: IslandUsageModel.Connection {
-        switch lifecycle {
-        case "ready": .online
-        case "offline", "fatal": .offline(connection.error ?? "llmux not reachable")
-        default: .connecting
-        }
-    }
-
     var dashboardProjection: LlmuxDashboard {
         let nowMs = connection.lastSuccessMs ?? UInt64(Date().timeIntervalSince1970 * 1_000)
         let healthByID = Dictionary(uniqueKeysWithValues: statistics.health.map { ($0.id, $0) })
@@ -67,64 +59,7 @@ extension SharedUiState {
     }
 }
 
-extension SharedAccountTile {
-    var usageTile: UsageAccountTile {
-        let seven = gauge(.sevenDay)
-        let fable = gauge(.fableWeekly)
-        let email = displayName.contains("@") ? displayName : nil
-        return UsageAccountTile(
-            id: id,
-            provider: provider.usageProvider,
-            accountId: id,
-            label: displayName,
-            email: email,
-            tier: nil,
-            claudeIsTeam: nil,
-            tokenRefresh: tokenExpiry.map {
-                TokenRefreshInfo(
-                    expiresAt: Date(timeIntervalSince1970: Double($0.expiresAtMs) / 1_000),
-                    lifetimeSeconds: 8 * 3_600
-                )
-            },
-            info: CLIUsageInfo(
-                name: displayName,
-                available: healthy,
-                error: !healthy,
-                sevenDayPercent: seven.map { $0.usedFraction * 100 },
-                sevenDayReset: seven?.resetDate,
-                model: nil,
-                plan: nil,
-                buckets: nil,
-                fableWeeklyPercent: fable.map { $0.usedFraction * 100 },
-                fableWeeklyReset: fable?.resetDate,
-                fableWeeklySeverity: warningLevel,
-                fableWeeklyIsActive: fable != nil,
-                fableWeeklyConstraining: fable?.constraining
-            ),
-            errorMessage: healthy ? nil : (blockedReason ?? status),
-            issue: nil,
-            current: current,
-            paused: paused,
-            healthy: healthy,
-            status: status,
-            inFlight: Int(inFlight),
-            pool: pool,
-            poolLabel: poolLabel,
-            poolUntil: poolUntilMs.map { Date(timeIntervalSince1970: Double($0) / 1_000) }
-        )
-    }
-}
-
 extension SharedProvider {
-    var usageProvider: UsageProvider {
-        switch self {
-        case .codex: .codex
-        case .grok: .grok
-        case .gemini: .gemini
-        case .claude, .api, .unknown: .claude
-        }
-    }
-
     var daemonKind: String {
         switch self {
         case .claude: "oauth"
@@ -138,8 +73,6 @@ extension SharedProvider {
 }
 
 extension SharedGauge {
-    var resetDate: Date? { resetsAt.map { Date(timeIntervalSince1970: Double($0) / 1_000) } }
-
     func dashboardWindow(nowMs: UInt64) -> LlmuxDashboardWindow? {
         guard available else { return nil }
         return LlmuxDashboardWindow(
@@ -169,7 +102,7 @@ extension SharedOverview {
         LlmuxDashboardTotals(
             requests: requests, ok: ok, errors: errors,
             tokensIn: tokensIn, tokensOut: tokensOut,
-            rpm5m: rpm5m, inFlight: inFlight, costUsd: costUsd
+            rpm5m: rpm5m, inFlight: inFlight, costUsd: costUsd, priced: priced, groupRate: groupRate
         )
     }
 }
@@ -182,7 +115,7 @@ extension SharedModelStatistics {
             cacheCreation: cacheCreation, lastUsedMs: lastUsedMs, inFlight: inFlight,
             accounts: accounts.map(\.dashboardProjection),
             efforts: efforts.map(\.dashboardProjection),
-            endpoints: endpoints.map(\.dashboardProjection), costUsd: costUsd
+            endpoints: endpoints.map(\.dashboardProjection), costUsd: costUsd, priced: priced, groupRate: groupRate
         )
     }
 }
@@ -207,7 +140,7 @@ extension SharedClientStatistics {
         LlmuxDashboardClientUsage(
             client: client, requests: requests, ok: ok, errors: errors,
             tokensIn: tokensIn, tokensOut: tokensOut,
-            costUsd: costUsd, lastSeenMs: lastSeenMs
+            costUsd: costUsd, priced: priced, groupRate: groupRate, lastSeenMs: lastSeenMs
         )
     }
 }
@@ -247,7 +180,7 @@ extension SharedActivityReceipt {
             return LlmuxDashboardCompleted(
                 kind: "note", atMs: occurredAtMs,
                 method: nil, path: nil, account: nil, status: nil, durationMs: nil,
-                tokens: nil, costUsd: nil, group: nil, model: nil, effort: nil,
+                tokens: nil, costUsd: nil, priced: nil, groupRate: nil, group: nil, model: nil, effort: nil,
                 tenant: tenant, clientName: clientName,
                 text: message, error: error
             )
@@ -261,7 +194,8 @@ extension SharedActivityReceipt {
             method: method, path: path, account: accountDisplay, status: status,
             durationMs: durationMs,
             tokens: tokens.map { .init(input: $0.input, output: $0.output) },
-            costUsd: costUsd, group: provider?.rawValue, model: model, effort: effort,
+            costUsd: costUsd, priced: priced, groupRate: groupRate,
+            group: provider?.rawValue, model: model, effort: effort,
             tenant: tenant, clientName: clientName,
             text: nil, error: error
         )
@@ -312,13 +246,15 @@ extension LlmuxDashboardModelUsage {
         group: String, model: String, requests: UInt64, ok: UInt64, errors: UInt64,
         tokensIn: UInt64, tokensOut: UInt64, cacheRead: UInt64?, cacheCreation: UInt64?,
         lastUsedMs: UInt64, inFlight: Int, accounts: [LlmuxDashboardModelAccount],
-        efforts: [LlmuxDashboardModelCount], endpoints: [LlmuxDashboardModelCount], costUsd: Double?
+        efforts: [LlmuxDashboardModelCount], endpoints: [LlmuxDashboardModelCount], costUsd: Double?,
+        priced: Bool?, groupRate: Bool?
     ) {
         self.group = group; self.model = model; self.requests = requests; self.ok = ok
         self.errors = errors; self.tokensIn = tokensIn; self.tokensOut = tokensOut
         self.cacheRead = cacheRead; self.cacheCreation = cacheCreation; self.lastUsedMs = lastUsedMs
         self.inFlight = inFlight; self.accounts = accounts; self.efforts = efforts
         self.endpoints = endpoints; self.costUsd = costUsd
+        self.priced = priced; self.groupRate = groupRate
     }
 }
 

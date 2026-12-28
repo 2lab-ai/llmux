@@ -344,12 +344,12 @@ fn today_line(look: &Look) -> Line<'static> {
         Span::raw(" "),
         bold("Today"),
         Span::raw("  "),
-        bold(today.money()),
+        bold(today.cost.text()),
         muted(format!(
             "  {} requests  {} tokens  yesterday {}",
             kit::count(today.requests),
             format::human_count(today.tokens()),
-            yesterday.money()
+            yesterday.cost.text()
         )),
     ])
 }
@@ -368,8 +368,8 @@ fn draw_today(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainChrome)
         Line::from(vec![
             bold("Today"),
             Span::raw("  "),
-            bold(today.money()),
-            muted(format!("  yesterday {}", yesterday.money())),
+            bold(today.cost.text()),
+            muted(format!("  yesterday {}", yesterday.cost.text())),
         ]),
     );
     kit::put(
@@ -395,7 +395,7 @@ fn draw_today(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainChrome)
         };
         models.push((r.group.clone(), r.model.clone(), bucket.sum()));
     }
-    models.sort_by(|a, b| b.2.usd.total_cmp(&a.2.usd));
+    models.sort_by(|a, b| b.2.cost.usd.total_cmp(&a.2.cost.usd));
     // The models get at most half; the hours the rest.
     let list = (models.len() as u16)
         .min(6)
@@ -409,14 +409,14 @@ fn draw_today(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainChrome)
         draw_hours(frame, chart, look);
     }
     let rows = kit::below(area, area.height - list);
-    let most = models.first().map_or(0.0, |m| m.2.usd);
+    let most = models.first().map_or(0.0, |m| m.2.cost.usd);
     for (y, (group, model, sum)) in models.iter().take(usize::from(list)).enumerate() {
         let line = kit::row(rows, y as u16);
         let name = look.model(Some(group), Some(model), None);
         kit::put(frame.buffer_mut(), Rect { width: 20, ..line }, name);
         let color = ui::group_color(Some(group)).fg.unwrap_or(REST);
         let width = line.width.saturating_sub(20 + 10 + 10);
-        let share = if most > 0.0 { sum.usd / most } else { 0.0 };
+        let share = if most > 0.0 { sum.cost.usd / most } else { 0.0 };
         let bar = kit::bar_spans(
             Bar {
                 share,
@@ -443,7 +443,7 @@ fn draw_today(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainChrome)
             frame.buffer_mut(),
             numbers,
             Line::from(vec![
-                Span::raw(sum.money()),
+                Span::raw(sum.cost.text()),
                 muted(format!("{:>8}", format::human_count(sum.requests))),
             ]),
         );
@@ -463,19 +463,17 @@ fn draw_hours(frame: &mut Frame, area: Rect, look: &Look) {
             crate::routing::BackendGroup::ALL
                 .iter()
                 .map(|g| {
-                    let usd = b
-                        .rows
-                        .iter()
-                        .filter(|r| r.group == g.as_str() && r.priced && r.cost_usd > 0.0)
-                        .map(|r| r.cost_usd)
-                        .sum::<f64>();
+                    let mut cost = kit::Cost::default();
+                    for r in b.rows.iter().filter(|r| r.group == g.as_str()) {
+                        cost.add(r.cost_usd, r.priced, r.group_rate);
+                    }
                     let color = ui::group_color(Some(g.as_str())).fg;
-                    (usd, color.unwrap_or(REST))
+                    (cost.usd, color.unwrap_or(REST))
                 })
                 .collect()
         })
         .collect();
-    let max = hours.iter().map(|b| b.sum().usd).fold(0.0, f64::max);
+    let max = hours.iter().map(|b| b.sum().cost.usd).fold(0.0, f64::max);
     if max <= 0.0 {
         return;
     }

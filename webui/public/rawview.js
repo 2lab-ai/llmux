@@ -174,7 +174,7 @@
       ${f('model', [rec.group ? E(rec.group) : '', rec.model ? X.mark(rec.model, rec.group) + E(rec.model) : ''].filter(Boolean).join(' ') + E((r.effort ? ' · effort ' + r.effort : '') + (r.fast ? ' · fast' : '')))}
       ${f('account', E(rec.account || '?'))}
       ${r.msg_kind ? f('kind', E(r.msg_kind)) : ''}
-      ${r.tokens ? f('tokens', E(`in ${X.n(r.tokens.input)} · out ${X.n(r.tokens.output)} · cache read ${X.n(r.tokens.cache_read)} · cache write ${X.n(r.tokens.cache_creation)}`)) : ''}
+      ${r.tokens ? f('tokens', E(`in ${X.n(X.count(r.tokens, 'input'))} · out ${X.n(X.count(r.tokens, 'output'))} · cache read ${X.n(r.tokens.cache_read)} · cache write ${X.n(r.tokens.cache_creation)}`)) : ''}
     </dl>`;
   }
 

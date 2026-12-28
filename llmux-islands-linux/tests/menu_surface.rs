@@ -43,9 +43,9 @@ fn additive_values_are_tolerated_and_render_as_unavailable() {
     let qml = read("qml/Menu.qml");
 
     for helper in [
-        "function arrayOrEmpty",
-        "function objectOrEmpty",
-        "function hasOwn",
+        "IslandValues.arrayOrEmpty(",
+        "IslandValues.objectOrEmpty(",
+        "IslandValues.hasOwn(",
         "function optionalText",
         "function optionId",
         "function optionLabel",

@@ -91,7 +91,7 @@ A row shows the account's plan, its state, its quota, its reset credits and the 
 
 ### Requests
 
-One row per request, running ones on top. The number at the left edge is the status of a failed one. The selected request is explained beside the list, with why it failed, its timing and what each kind of token cost; `Enter` opens the recorded request and answer ([viewer](#raw-requestresponse-viewer)); nothing is recorded for a request that failed before the provider answered.
+One row per request, running ones on top. The number at the left edge is the status of a failed one. The selected request is explained beside the list, with why it failed, its timing and what each kind of token cost (only the total when a [configured price](configuration.md#reference-price-overrides-pricing) makes the parts not add up to it); `Enter` opens the recorded request and answer ([viewer](#raw-requestresponse-viewer)); nothing is recorded for a request that failed before the provider answered.
 
 ![Requests: the list, and the selected request with its timing and what its tokens cost](../screenshots/llmux-dashboard-requests.png)
 
@@ -113,7 +113,17 @@ The list starts with what the daemon keeps in memory and reads further back from
 
 A chart of the last days with a table of the same numbers under it. `m` switches between cost, tokens and requests, `g` between hours, days and months, `s` between model, provider, account and client key. `←` `→` pick one bar, and the table then shows that hour, day or month.
 
-Costs are what the tokens would cost at the providers' API prices, sub-inferences and web searches included. They are an estimate, not your bill; a model without a known price shows no cost, never `$0`. Hours and days are the daemon machine's local time. The daemon keeps 72 hours, 180 days and all months.
+Costs are what the tokens would cost at the providers' API prices, sub-inferences and web searches included. They are an estimate, not your bill. A mark says how good a number is:
+
+| You see | It means |
+|---|---|
+| `$0` | It cost nothing: counting tokens, a request refused before a model ran, or a price set to zero. |
+| `$12.40+` | At least this. The provider did not report some of the tokens, or some of it has no known price. |
+| `~$12.40` | Some of it ran on a model without a price of its own and is counted at the price of its family or provider. |
+| `no price` | None of it has a known price. |
+| `900+` or `—` tokens | Some of the requests did not report this count, or none did. |
+
+Hours and days are the daemon machine's local time. The daemon keeps 72 hours, 180 days and all months.
 
 The client-key table has its own windows and model filter ([Keys usage](#keys-usage-windows-model-filter-durable-history)).
 
@@ -123,7 +133,7 @@ One row per provider and model that answered at least ten requests: output token
 
 - **tok/s** is output tokens over the whole duration of the requests, waiting included. The request's own page on the Requests screen also gives the speed once output began, when enough of the time lies after the first output to say so.
 - **first byte** is measured from when the serving attempt was sent to the provider: the time llmux spent choosing an account, renewing a login or waiting out a limit is not in it.
-- **failed** counts an answer that broke off in the middle as failed, although the client already had a `200`.
+- **failed** counts an answer that broke off or ended in an error as failed, although the client already had a `200`. An error notice that a complete answer follows does not count.
 - A day without requests is a dot, never a zero.
 - Codex fast mode is measured apart from the normal speed of the same model.
 
@@ -378,6 +388,11 @@ llmux run --codex -- exec -m haiku 'Run the tests'
 Local readiness/version handling and `--force` match the Claude launcher; remote
 mode targets the configured daemon without starting or restarting a local one.
 Arguments after `--`, working directory and exit/signal status pass through.
+When the launcher injects a picker, it sets `x-llmux-codex-windows` on the session-only
+llmux provider. The header lists curated picker ids and windows, including bounded overrides
+from [Codex settings](models.md#codex-model-picker), not credentials, profile names or
+prompts. The daemon uses the matching entry for [session estimates](web-dashboard.md#numbers)
+only and does not forward it upstream. No injected picker means no launcher hint.
 Claude-through-Codex needs Node.js 18+ and npm on the daemon host; the pinned SDK
 installs lazily from embedded assets. Caller tools execute in Codex. See the
 [frontend guide](codex-frontend/README.md), [model picker](models.md#codex-model-picker)
@@ -531,9 +546,10 @@ accounts for every observed completion.
   `0700`. It holds request METADATA only — when, tenant, group, model,
   status, token counts — never prompts, responses, or credentials.
 - **Legacy history.** On startup the daemon imports the existing
-  `activity.jsonl` prefix once (transactional byte offset + per-request
-  identity), so a restart neither re-imports nor double-counts, and requests
-  that land while the import runs are recorded exactly once. The JSONL log is
+  `activity.jsonl` prefix in chunks. The first upgrade to coverage tracking
+  checks that prefix again, even if an older daemon reached the end. It saves
+  a separate offset and source identity with each chunk. Restarts resume the
+  check without duplicating requests. The JSONL log is
   NOT deleted or replaced — the Requests, Speed and Usage screens keep
   using it. Rotation is detected by the source's file id AND its
   head bytes, so a replaced or truncated-and-refilled log is re-read instead of
@@ -592,6 +608,33 @@ accounts for every observed completion.
   prices everything); and it rewrites `schema_version` back to `3` (the next
   current daemon sets it to `4` again). A day it archives in the format-3 line
   shape is exported again by a current binary.
+- **Price coverage.** The dashboard `client_usage`, `tenant_usage` and tenant
+  model cells, and the filtered keys endpoint, return `cost_usd` and `priced`.
+  If `priced` is false, the amount is only a subtotal. For example, a $4
+  input-only row and a $1 output-only row total `$5.00+`, not a complete $5:
+  each request still lacks a measurement. Selecting a model recomputes
+  coverage over just its rows. Free token counting needs no inference rate.
+  `missing.input` and `missing.output` on each key and model identify gaps
+  independently of the dollar amount. In the client-key table a missing output
+  reads `—`; if a second request contributes 10 output tokens it reads `10+`.
+  New v4 rows record gaps such as `"missing":{"output":true}` and mark a
+  measured zero on either side with `"explicit_zeros":true` in `price_class`
+  when neither counter is missing. Older readers ignore these fields. Invalid
+  price metadata fails the query rather than silently substituting standard rates.
+- **Older zeros.** Earlier daemons substituted zero for each absent counter.
+  On an inference without coverage markers, zero input and zero output are
+  each unconfirmed. A record of 10,000 input and zero output keeps its input
+  charge as a subtotal, even if another request has measured output. Cache
+  charges and searches also keep their value but do not prove a zero was
+  measured. The importer can recover a free count, a rejection before
+  routing or missing usage from matching activity. It checks the event key,
+  timestamp, tenant, provider, model, status, counters, request count and
+  original class. It changes only coverage metadata on matching rows.
+  A `missing` flag anywhere in a saved request identifies a writer that
+  tracked each side, including sub-inferences. A price alone does not.
+  Earlier builds also left some real zeros unmarked. Without evidence,
+  those zeros stay unconfirmed, including in SQLite without the original log.
+  The counters and any saved request quote remain unchanged.
 - **Coverage caveat.** Rows come from the same best-effort activity-event
   stream the dashboard folds (`try_send`, dropped on a full channel). This is
   faithful metering of observed completions, not an independent billing
@@ -799,6 +842,9 @@ The dashboard shows requests on its [Requests screen](#requests).
 - **client**: who sent it, by the name of its client key; `local` without one. Blank for history written before keys existed.
 - **kind**: what the request was, read once from its body: `user`, `count` (count_tokens), `security`, `compact`, `summary`, `title`, `suggest`, `audit`, `subagent`, `sdk`, `progress` (the 3-5 word line Claude Code asks for every half minute per background agent), and two pings of the harness, `quota` (Claude Code's rate-limit probe, a bare `"quota"` turn with `max_tokens: 1`) and `recap` ("The user stepped away…"). See [system-prompts/families.md](system-prompts/families.md) for the wire fingerprints. A run of `count` requests is one row.
 - **conversation**: the title Claude Code gave it, or the first thing the user typed.
+- **cost**: worked out once by the daemon, when the request ends, with the configured prices, and kept in `activity.jsonl`. A later price change does not alter it. The sums per model, day and client key are worked out again from the stored tokens at the current prices, so after such a change they can differ from the sum of the requests.
+
+In the documents of `GET /llmux/dashboard` and `GET /llmux/keys/usage`, `cost_usd` is the known part of a cost, `priced: false` says that it is not all of it, and `group_rate: true` that some of it is an estimate. `tokens.missing` names the counts a provider did not report. `price_class.non_inference` marks a request that ran no model.
 
 A request served from a [pool](#subscription-pools) records it as `pool` on its `activity.jsonl` line and raw-io record.
 
@@ -954,14 +1000,11 @@ For account *selection*, the model string's only job is to choose the group. Any
 
 ### Context-window display for Codex models
 
-When you route to the Codex group with a bare codex id such as `gpt-6.2-sol`, Claude Code's **remaining context** indicator is wrong because the client computes the window from the **model-name string**. llmux can route and stream the request, but it cannot set Claude Code's local context-window table:
+Claude Code computes the window locally from the submitted id. Older versions assumed 200,000 tokens for an unknown id; since 2.1.323 the default assumption is 1,000,000. Neither the Messages response nor the web dashboard sets Claude Code's compaction threshold. See the [Claude Code 2.1.347 check](faq.md#why-does-the-dashboard-show-60-when-claude-code-shows-more-room).
 
-- Claude Code derives the context **window** from the model name, client-side.
-- A bare codex id can fall back to a **200,000** token window in Claude Code.
-- The Codex backend window is larger, and the `[1m]` spelling (`gpt-6.2-sol[1m]`) makes Claude Code display a **1,000,000** token window.
-- No `/v1/messages` response field or endpoint lets the proxy set the client's context window.
+`llmux run --codex` instead injects a [temporary Codex catalog](models.md#codex-model-picker). For the current GPT-5.6 and GPT-6 rows, base defaults are 272,000 or 500,000 and the native maximum is 872,000. The `[1m]` rows select up to that maximum, not a million tokens.
 
-Use the `[1m]` suffix when you want Claude Code to display a 1M window:
+To select the extended catalog row in Claude Code:
 
 ```text
 /model gpt-6.2-sol[1m]
@@ -1000,7 +1043,7 @@ These are **subscription gateways**, not the public OpenAI or xAI API: Codex use
 | Prior assistant `thinking` / `redacted_thinking` | A block llmux signed `llmux-rs1:codex:` (Codex's own reasoning) is replayed as a `reasoning` item in place; any other is omitted with matching omission/warning names, and strict mode returns 400 | Same, for `llmux-rs1:grok:` |
 | Top-level `thinking` configuration | Validate shape, then omit with `thinking_config` omission/warning; strict mode returns 400 | Same |
 | Other generation controls | Non-null `temperature`/`top_p`/`top_k` or nonempty `stop_sequences`: local 400; scoped monitor/title exceptions below | Same, without the scoped exceptions |
-| Text/tool-only `count_tokens` | Local heuristic, including serialized tool schemas/property names; `X-Llmux-Token-Count: estimate` | Same |
+| Text/tool-only `count_tokens` | Local `o200k_base` estimate of translated text and schemas; `X-Llmux-Token-Count: estimate` | Same |
 | Image `count_tokens` (top-level or nested) | Local HTTP 400: no reliable image-token estimate | Same |
 | `prompt_cache_key` / `session-id` | One key per shared prefix (hash of the translated tools, else the instructions), so requests that can reuse one cached prefix share a route | `prompt_cache_key` omitted |
 
@@ -1052,7 +1095,17 @@ See [provider contract and dated tests](provider-compatibility.md#claude-code-au
 
 **Reasoning continuity (since 2026-11-10).** When the client asks for thinking, each response's encrypted reasoning comes back as a `thinking` block whose `signature` is `llmux-rs1:<codex|grok>:<ciphertext>`; the client sends it back and llmux replays it to the same provider as a `reasoning` item, so the model keeps its reasoning across tool calls (live probe: the same private codeword on every replay, a different one each time without). Anthropic signatures and the other provider's ciphertext are still omitted, and a switch back to Claude strips `llmux-rs1:` blocks. Replayed reasoning counts as input tokens. Returned reasoning summaries are not a continuity mechanism. Thinking blocks in other roles are rejected. Grok's process-wide cache key is removed because the public reference describes routing through `x-grok-conv-id`, not because a cross-session data leak was established. Upstream text is relayed verbatim, including literal XML or artifact-looking text; there is no heuristic output scrub. Reported output usage retains the upstream total including reasoning, without subtracting reasoning or clamping it to the requested limit.
 
-**Counting is an estimate, not upstream usage.** For validated text/tool-only input, the heuristic sums string characters under system/messages and compact serialized tool JSON (including keys), divides by four, and floors the result at one. It is not a model tokenizer. Malformed JSON/structures and image requests return 400 instead of a plausible-looking count; Codex/Grok counting uses no upstream call or credential refresh. The estimate marker does not apply a new contract to OpenRouter's existing local count path.
+**Counting is an estimate, not upstream usage.** Codex and Grok count the translated
+instructions, roles, text, calls, arguments, results, tool definitions and structured output
+format with a bundled `o200k_base` vocabulary. Codex estimates message and call
+framing instead of counting the text of random call IDs. Grok counts fields only.
+A valid count is at least one. It uses no network request or credential refresh.
+Nested schemas, private framing and the token cost of
+replayed opaque reasoning can make measured usage differ. Only the response measurements
+feed the active window and pricing. Malformed input, images and audio return 400. If a
+local counting worker fails the proxy returns 502, not a fabricated `1`. Gemini and
+OpenRouter retain their earlier heuristic. Diagnostic trace sections still describe the
+source request in characters divided by four; they are not the client preflight total.
 
 ### Compatibility evidence and scope
 

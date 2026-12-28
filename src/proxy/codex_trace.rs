@@ -31,7 +31,7 @@ const MAX_TOOLS: usize = 40;
 /// The input half of a trace line, built once when a codex request is dispatched
 /// (the request body is available then) and held until the terminal outcome is
 /// known. Cheap to build; never fails.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct CodexTrace {
     /// Whether tracing is enabled — when `false`, [`Self::write`] is a no-op so
     /// callers don't have to branch.
@@ -65,6 +65,9 @@ impl CodexTrace {
         model: Option<String>,
         body: &[u8],
     ) -> Self {
+        if !enabled {
+            return Self::default();
+        }
         let parsed: Option<Value> = serde_json::from_slice(body).ok();
         let body = parsed.as_ref();
 
@@ -93,7 +96,9 @@ impl CodexTrace {
             path: path.to_string(),
             model,
             system_tokens_est: est(system),
-            tools_tokens_est: est(tools),
+            tools_tokens_est: tools
+                .map(crate::provider::responses::estimate_json_tokens)
+                .unwrap_or(0),
             messages_tokens_est: est_messages(messages),
             tools_count: array_len(tools),
             tools: tools_breakdown(tools),
@@ -196,8 +201,8 @@ impl CodexTrace {
 
 /// Per-tool `{name, tokens_est}` for the trace input, descending by
 /// `tokens_est`. `tokens_est` is the same chars/4 estimate used for the
-/// `tools_tokens_est` total ([`estimate_section_tokens`]) applied to each
-/// tool's full JSON, so the parts reconcile with the total. Beyond
+/// `tools_tokens_est` total, applied to each tool's compact JSON. Individual
+/// rows exclude the enclosing array punctuation and round down. Beyond
 /// [`MAX_TOOLS`] entries the tail is folded into one `…(+N more)` row whose
 /// `tokens_est` is the sum of the omitted tools. Best-effort: a non-array or a
 /// nameless tool degrades gracefully (`name: "?"`), never panics.
@@ -213,7 +218,7 @@ fn tools_breakdown(tools: Option<&Value>) -> Vec<Value> {
                 .and_then(Value::as_str)
                 .unwrap_or("?")
                 .to_string();
-            let tokens_est = crate::provider::codex::estimate_section_tokens(tool);
+            let tokens_est = crate::provider::responses::estimate_json_tokens(tool);
             (name, tokens_est)
         })
         .collect();
@@ -374,14 +379,13 @@ mod tests {
         let bottom = t.tools[1]["tokens_est"].as_u64().expect("u64");
         assert!(top > bottom, "sorted descending by tokens_est");
         assert!(top > 0, "tokens_est is the chars/4 estimate, non-zero");
-        // Per-tool estimates reconcile with the section total to within the
-        // per-tool flooring remainder: each tool floors chars/4 independently,
-        // so the sum can trail the once-floored total by up to (tools_count-1).
-        let parts_sum = top + bottom;
-        assert!(
-            parts_sum <= t.tools_tokens_est && t.tools_tokens_est - parts_sum < t.tools_count,
-            "parts ({parts_sum}) reconcile with total ({}) within flooring slack",
+        // Individual rows omit array punctuation and each floors separately.
+        let tools = &serde_json::from_slice::<Value>(&body).unwrap()["tools"];
+        assert_eq!(top, tools[0].to_string().chars().count() as u64 / 4);
+        assert_eq!(bottom, tools[1].to_string().chars().count() as u64 / 4);
+        assert_eq!(
             t.tools_tokens_est,
+            tools.to_string().chars().count() as u64 / 4
         );
     }
 
@@ -425,8 +429,38 @@ mod tests {
     }
 
     #[test]
+    fn trace_matches_the_source_heuristic_for_non_string_arguments() {
+        let key = "long_property_name".repeat(40);
+        let tool =
+            json!({"name":"read", "input_schema":{"properties":{(key.clone()):{"type":"number"}}}});
+        let request = json!({"tools":[tool], "messages":[{"role":"assistant","content":[
+            {"type":"tool_use", "name":"read", "id":"1", "input":{(key):42}}
+        ]}]});
+        let trace = CodexTrace::from_request(
+            true,
+            1,
+            "/v1/messages",
+            None,
+            request.to_string().as_bytes(),
+        );
+        assert_eq!(
+            trace.tools_tokens_est,
+            request["tools"].to_string().chars().count() as u64 / 4
+        );
+        assert_eq!(
+            trace.tools[0]["tokens_est"],
+            tool.to_string().chars().count() as u64 / 4
+        );
+        assert!(trace.messages_tokens_est >= 180);
+        let sum = trace.tools_tokens_est + trace.messages_tokens_est;
+        let full = crate::provider::responses::estimate_input_tokens(&request);
+        assert!((sum..=sum + 1).contains(&full));
+    }
+
+    #[test]
     fn disabled_trace_writes_nothing_and_never_panics() {
         let t = CodexTrace::from_request(false, 1, "/v1/messages", None, &sample_body());
+        assert!(t.tools.is_empty() && t.messages_preview.is_empty() && t.system_preview.is_empty());
         // Must not touch the filesystem or panic regardless of outcome.
         t.write_completed(Some(&json!({"input_tokens": 10})), 3, 42);
         t.write_error("boom", 0, 1);

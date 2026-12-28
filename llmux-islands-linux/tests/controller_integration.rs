@@ -85,6 +85,43 @@ fn fixture_is_a_dashboard_doc_projected_to_canonical_ui_state_without_secrets() 
 }
 
 #[test]
+fn dashboard_refresh_replaces_client_price_completeness_in_qml_state() {
+    let mut controller = ControllerModel::new(Default::default());
+    for (cost, priced) in [
+        (0.0, Some(true)),
+        (0.0, Some(false)),
+        (0.001, Some(false)),
+        (0.001, None),
+    ] {
+        let effects = controller.apply(Action::RefreshRequested {
+            source: RefreshSource::Poll,
+        });
+        let [Effect::FetchDashboard { request_id }] = effects.as_slice() else {
+            panic!("expected one dashboard fetch");
+        };
+        let mut dashboard: Value = serde_json::from_str(llmux_islands_linux::DASHBOARD_FIXTURE)
+            .expect("dashboard fixture");
+        dashboard["client_usage"] = serde_json::json!([{
+            "client": "test", "requests": 1, "ok": 1, "errors": 0,
+            "tokens_in": 2, "tokens_out": 1, "cost_usd": cost
+        }]);
+        if let Some(flag) = priced {
+            dashboard["client_usage"][0]["priced"] = Value::Bool(flag);
+        }
+        controller.apply(Action::DashboardReceived {
+            request_id: request_id.clone(),
+            document: serde_json::from_value(dashboard).expect("dashboard document"),
+            received_at_ms: 1_000,
+        });
+        let state_json = controller.state_json().expect("serialize UiState");
+        let state: Value = serde_json::from_str(&state_json).expect("UiState JSON");
+        let client = &state["statistics"]["clients"][0];
+        assert_eq!(client["cost_usd"], cost);
+        assert_eq!(client.get("priced"), priced.map(Value::Bool).as_ref());
+    }
+}
+
+#[test]
 fn app_started_ensures_only_loopback_then_fetches_the_dashboard() {
     let mut local = model();
     assert!(matches!(

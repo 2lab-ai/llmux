@@ -24,9 +24,9 @@ use sha2::{Digest as _, Sha256};
 
 use super::responses::{self, unavailable_safeguard_results};
 use super::responses_request::{system_message_text, without_billing_header, CompatibilityReport};
-use super::{ProviderError, ProviderRequest};
+use super::{strip_client_context_suffix, ProviderError, ProviderRequest, CLIENT_CONTEXT_SUFFIX};
 use crate::config::{AccountCredential, GeminiConfig};
-use crate::proxy::sse::{SseTransform, StreamUsage};
+use crate::proxy::sse::{event_data, event_json, SseTransform, StreamUsage, Unconfirmed};
 
 /// Request path appended to the Cloud Code base URL (`config.gemini.upstream`).
 pub const GEMINI_STREAM_PATH: &str = "/v1internal:streamGenerateContent?alt=sse";
@@ -87,10 +87,6 @@ pub(crate) fn family_levels(id: &str) -> Option<&'static [&'static str]> {
         .find(|(family, _)| *family == id)
         .map(|&(_, levels)| levels)
 }
-
-/// The client-side context-window suffix (`gemini-3.8-flash-high[1m]`), the same
-/// display metadata grok and codex strip; upstream never sees it.
-const CLIENT_CONTEXT_SUFFIX: &str = "[1m]";
 
 /// `sessionId` is a non-negative i64 rendered with a leading `-` (reference
 /// parity: CLIProxyAPI `generateStableSessionID`).
@@ -718,21 +714,6 @@ fn requested_effort(body: &Value) -> Option<&str> {
     body.get("output_config")
         .and_then(|config| config.get("effort"))
         .and_then(Value::as_str)
-}
-
-/// One trailing [`CLIENT_CONTEXT_SUFFIX`] off `model` (case-insensitively,
-/// after trimming), or `model` unchanged.
-fn strip_client_context_suffix(model: &str) -> &str {
-    let model = model.trim();
-    match model.len().checked_sub(CLIENT_CONTEXT_SUFFIX.len()) {
-        Some(cut)
-            if model.is_char_boundary(cut)
-                && model[cut..].eq_ignore_ascii_case(CLIENT_CONTEXT_SUFFIX) =>
-        {
-            &model[..cut]
-        }
-        _ => model,
-    }
 }
 
 /// The level of `levels` a client effort selects: `none|minimal|low` →
@@ -1554,8 +1535,7 @@ impl Block {
 /// is open and it is always the last one: consecutive same-kind text parts
 /// extend it, anything else closes it. The terminal `message_delta` is
 /// emitted at [`SseTransform::on_end`], not at `finishReason`, because
-/// `usageMetadata` may arrive on several events and the LAST is
-/// authoritative.
+/// `usageMetadata` may arrive on several events. The last numeric snapshot wins.
 #[derive(Debug)]
 pub struct GeminiSseConverter {
     /// Upstream model id (internal use; the stamp prefers `client_model`).
@@ -1577,6 +1557,7 @@ pub struct GeminiSseConverter {
     finish_message: Option<String>,
     stop_reason: Option<String>,
     error: Option<String>,
+    pub(crate) endpoint: crate::tui::Endpoint,
     /// `input_tokens` is the FRESH prompt count (prompt − cached), matching
     /// Anthropic's convention.
     usage: StreamUsage,
@@ -1609,6 +1590,7 @@ impl GeminiSseConverter {
             finish_message: None,
             stop_reason: None,
             error: None,
+            endpoint: crate::tui::Endpoint::Anthropic,
             usage: StreamUsage::default(),
             raw_usage: None,
             events_seen: 0,
@@ -1678,7 +1660,7 @@ impl GeminiSseConverter {
                     "content": [],
                     "stop_reason": null,
                     "stop_sequence": null,
-                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                    "usage": StreamUsage::default().message_usage(self.endpoint),
                 },
             }),
         );
@@ -1829,46 +1811,14 @@ impl GeminiSseConverter {
         self.close_open(out);
     }
 
-    /// Fold one `usageMetadata` (the last one wins). An absent
-    /// `cachedContentTokenCount` is a real zero (proto3 JSON omits zeros).
-    fn record_usage(&mut self, usage: &Value) {
-        let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-        let prompt = count("promptTokenCount");
-        let cached = count("cachedContentTokenCount");
-        if cached > prompt {
-            tracing::warn!(
-                provider = "gemini",
-                cached_tokens = cached,
-                prompt_tokens = prompt,
-                "malformed upstream usage (cachedContentTokenCount > promptTokenCount); clamping"
-            );
-        }
-        let cached = cached.min(prompt);
-        self.raw_usage = Some(usage.clone());
-        self.usage = StreamUsage {
-            input_tokens: prompt - cached,
-            output_tokens: count("candidatesTokenCount")
-                .saturating_add(count("thoughtsTokenCount")),
-            cache_read_input_tokens: Some(cached),
-            cache_creation_input_tokens: None,
-            cache_creation_extended: None,
-            web_search_requests: None,
-            sub_usage: Vec::new(),
-            served_model: None,
-            unbilled_refusal: false,
-            served_fast: None,
-            us_inference: false,
-            sub_speeds: Vec::new(),
-        };
-    }
-
     fn usage_json(&self) -> Value {
-        json!({
-            "input_tokens": self.usage.input_tokens,
-            "cache_read_input_tokens": self.usage.cache_read_input_tokens.unwrap_or(0),
-            "cache_creation_input_tokens": self.usage.cache_creation_input_tokens.unwrap_or(0),
-            "output_tokens": self.usage.output_tokens,
-        })
+        let mut usage = self.usage.message_usage(self.endpoint);
+        // Cloud Code reports no cache-write field. Keep the existing wire
+        // zero for a measured snapshot, not for an unmetered response.
+        if self.usage.input_tokens.is_some() && self.usage.cache_creation_input_tokens.is_none() {
+            usage["cache_creation_input_tokens"] = 0.into();
+        }
+        usage
     }
 
     fn fail(&mut self, out: &mut Vec<u8>, message: &str) {
@@ -1971,20 +1921,30 @@ impl GeminiSseConverter {
     }
 }
 
-/// Concatenated `data:` payload of one SSE event.
-fn event_data(event: &str) -> Option<String> {
-    let lines: Vec<&str> = event
-        .lines()
-        .filter_map(|line| {
-            line.strip_prefix("data: ")
-                .or_else(|| line.strip_prefix("data:"))
+/// A clean Cloud Code tail can carry text or late usage. A functionCall
+/// needs a complete frame before either adapter publishes or caches it.
+pub(crate) fn accept_cloud_tail(
+    event: &str,
+    reason: Unconfirmed,
+    usage: &mut StreamUsage,
+    raw_usage: &mut Option<Value>,
+) -> bool {
+    let Some(value) = event_json(event) else {
+        return reason == Unconfirmed::Eof;
+    };
+    let response = value.get("response").unwrap_or(&value);
+    let has_call = response["candidates"].as_array().is_some_and(|items| {
+        items.iter().any(|candidate| {
+            candidate["content"]["parts"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part.get("functionCall").is_some()))
         })
-        .collect();
-    if lines.is_empty() {
-        None
-    } else {
-        Some(lines.join("\n"))
+    });
+    if reason == Unconfirmed::Eof && !has_call {
+        return true;
     }
+    usage.observe_gemini(response, raw_usage);
+    false
 }
 
 /// Human-readable message of an upstream `error` value (Google RPC object
@@ -2026,9 +1986,7 @@ impl SseTransform for GeminiSseConverter {
         // the bare shape too.
         let response = value.get("response").unwrap_or(&value);
         self.ensure_started(&mut out, response);
-        if let Some(usage) = response.get("usageMetadata") {
-            self.record_usage(usage);
-        }
+        self.usage.observe_gemini(response, &mut self.raw_usage);
         if let Some(reason) = response
             .get("promptFeedback")
             .and_then(|feedback| feedback.get("blockReason"))
@@ -2089,6 +2047,18 @@ impl SseTransform for GeminiSseConverter {
                 .and_then(Value::as_str)
                 .map(str::to_string);
         }
+        out
+    }
+
+    fn on_unconfirmed(&mut self, event: &str, reason: Unconfirmed) -> Vec<u8> {
+        if self.finished {
+            return Vec::new();
+        }
+        if accept_cloud_tail(event, reason, &mut self.usage, &mut self.raw_usage) {
+            return self.on_event(event);
+        }
+        let mut out = Vec::new();
+        self.fail(&mut out, "invalid or interrupted Cloud Code record");
         out
     }
 
@@ -3202,8 +3172,8 @@ mod tests {
         assert_eq!(
             converter.usage(),
             StreamUsage {
-                input_tokens: 60,
-                output_tokens: 12,
+                input_tokens: Some(60),
+                output_tokens: Some(12),
                 cache_read_input_tokens: Some(40),
                 cache_creation_input_tokens: None,
                 cache_creation_extended: None,
@@ -3247,6 +3217,32 @@ mod tests {
     }
 
     #[test]
+    fn absent_gemini_usage_does_not_become_a_measured_zero_in_messages() {
+        for meta in [None, Some(json!({})), Some(usage_meta(0, None, 0, 0))] {
+            let mut converter = GeminiSseConverter::with_model("m".into());
+            let events = run(
+                &mut converter,
+                &[chunk(json!([{"text":"a"}]), Some("STOP"), meta.clone())],
+            );
+            let placeholder = json!({"input_tokens":0,"output_tokens":0});
+            assert_eq!(
+                find(&events, "message_start")["message"]["usage"],
+                placeholder
+            );
+            let measured = meta.is_some_and(|m| m["promptTokenCount"].is_number());
+            assert_eq!(converter.usage().input_tokens, measured.then_some(0));
+            assert_eq!(converter.usage().output_tokens, measured.then_some(0));
+            let expected = if measured {
+                json!({"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0})
+            } else {
+                placeholder
+            };
+            assert_eq!(find(&events, "message_delta")["usage"], expected);
+            assert_eq!(converter.into_message_json().unwrap()["usage"], expected);
+        }
+    }
+
+    #[test]
     fn g4_last_usage_metadata_wins_even_after_finish_reason() {
         let mut converter = GeminiSseConverter::with_model("m".into());
         let events = run(
@@ -3281,7 +3277,7 @@ mod tests {
             )],
         );
         assert_eq!(plain.usage().cache_read_input_tokens, Some(0));
-        assert_eq!(plain.usage().input_tokens, 9);
+        assert_eq!(plain.usage().input_tokens, Some(9));
     }
 
     #[test]

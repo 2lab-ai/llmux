@@ -883,6 +883,7 @@ impl Proxy {
                 status,
                 duration: Duration::from_millis(5),
                 tokens: Some(TokenCounts {
+                    missing: Default::default(),
                     input: 100,
                     output: 200,
                     cache_read: Some(10),
@@ -892,6 +893,9 @@ impl Proxy {
                 }),
                 group: Some("claude".into()),
                 model: Some(model.into()),
+                context_model: None,
+                codex_context_window: None,
+                codex_session_id: None,
                 effort: None,
                 fast: Some(false),
                 ttfb_ms: None,
@@ -987,6 +991,8 @@ async fn finished_requests_become_queryable_tenant_rows() {
     assert_eq!(tenant["ok"], 1);
     assert_eq!(tenant["errors"], 1);
     assert_eq!(tenant["tokens_in"], 200);
+    assert_eq!(tenant["priced"], true);
+    assert_eq!(tenant["models"][0]["priced"], true);
     assert_eq!(
         body["available_models"],
         serde_json::json!(["claude-sonnet-4-5"]),
@@ -1062,6 +1068,179 @@ async fn the_endpoint_filters_by_window_and_model() {
     assert_eq!(body["models"], serde_json::json!(["model-a"]));
     assert_eq!(body["tenants"][0]["requests"], 1, "{body}");
     assert_eq!(body["tenants"][0]["models"][0]["model"], "model-a");
+}
+
+/// Complementary partial measurements cannot fill each other's gaps. The
+/// model filter must re-evaluate coverage, not reuse the whole key's flag.
+#[tokio::test]
+async fn rolling_prices_survive_import_restart_and_model_filters() {
+    let tmp = TempDir::new();
+    let proxy = Proxy::spawn_in(tmp.path(), |dir| {
+        let jsonl = dir.join("activity.jsonl");
+        for (id, model, tokens) in [
+            (
+                1,
+                "claude-opus-5-5",
+                serde_json::json!({"input":1_000_000,"output":0,"missing":{"output":true}}),
+            ),
+            (
+                2,
+                "claude-opus-5-5",
+                serde_json::json!({"input":0,"output":50_000,"missing":{"input":true}}),
+            ),
+            (3, "vendor/counter", serde_json::Value::Null),
+            (
+                4,
+                "vendor/unknown",
+                serde_json::json!({"input":0,"output":0}),
+            ),
+        ] {
+            let mut line: serde_json::Value = serde_json::from_str(&jsonl_line(
+                1_700_000_000_000 + id,
+                id,
+                "k-alpha",
+                model,
+                200,
+            ))
+            .unwrap();
+            line["tokens"] = tokens;
+            if id >= 3 {
+                line["group"] = "openrouter".into();
+            }
+            if id == 3 {
+                line["path"] = "/v1/messages/count_tokens?beta=true".into();
+            } else if id == 4 {
+                line["explicit_zeros"] = true.into();
+            }
+            append(&jsonl, &(line.to_string() + "\n"));
+        }
+    })
+    .await;
+    let before = wait_for_usage(&proxy, "", |b| b["rows"] == 4, "mixed activity imported").await;
+    let key = &before["tenants"][0];
+    assert_eq!(key["cost_usd"], 5.0);
+    assert_eq!(key["priced"], false);
+    let gaps = serde_json::json!({"input":true, "output":true});
+    assert_eq!(key["missing"], gaps);
+    drop(proxy);
+    let restarted = Proxy::spawn_in(tmp.path(), |_| {}).await;
+    let after = wait_for_usage(&restarted, "", |b| b["rows"] == 4, "mixed history restored").await;
+    assert_eq!(after["tenants"], before["tenants"]);
+    for (filter, rows, cost, priced) in [
+        ("claude-opus-5-5", 2, 5.0, false),
+        ("vendor%2Fcounter", 1, 0.0, true),
+        ("vendor%2Funknown", 1, 0.0, false),
+    ] {
+        let (status, data) =
+            get_usage(&restarted, &format!("?models={filter}"), Some(ADMIN_KEY)).await;
+        assert_eq!(status, 200);
+        assert_eq!(data["rows"], rows, "{data}");
+        let key = &data["tenants"][0];
+        for row in [key, &key["models"][0]] {
+            assert_eq!(row["cost_usd"], cost, "{row}");
+            assert_eq!(row["priced"], priced, "{row}");
+            if rows == 2 {
+                assert_eq!(row["missing"], gaps, "{row}");
+            } else {
+                assert!(
+                    row.get("missing").is_none(),
+                    "a missing rate is not a missing count: {row}"
+                );
+            }
+        }
+    }
+}
+
+/// Start with a pre-coverage v4 file, not a round trip through today's writer.
+#[tokio::test]
+async fn v4_upgrade_keeps_uncertain_zeros_in_filtered_and_mixed_key_prices() {
+    let tmp = TempDir::new();
+    let dir = tmp.path().join("llmux");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("usage.sqlite3");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            r#"CREATE TABLE usage (
+            event_key TEXT PRIMARY KEY, ts_ms INTEGER NOT NULL, tenant TEXT NOT NULL,
+            grp TEXT, model TEXT, status INTEGER NOT NULL,
+            tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
+            cache_read INTEGER NOT NULL DEFAULT 0, cache_creation INTEGER NOT NULL DEFAULT 0,
+            requests INTEGER NOT NULL DEFAULT 1, cache_creation_extended INTEGER NOT NULL DEFAULT 0,
+            web_search_requests INTEGER NOT NULL DEFAULT 0, price_class TEXT NOT NULL DEFAULT '');
+        CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+        INSERT INTO meta VALUES ('schema_version','4');
+        INSERT INTO usage (event_key,ts_ms,tenant,grp,model,status,tokens_in,tokens_out,price_class) VALUES
+            ('1000:1',1000,'k-alpha','claude','claude-opus-5-5',502,0,0,''),
+            ('1001:2',1001,'k-alpha','claude','claude-opus-5-5',200,1000000,0,''),
+            ('1002:3',1002,'k-alpha','claude','claude-haiku-5-5',200,0,0,'{"fast":true}'),
+            ('1003:4',1003,'k-alpha','claude','refusal',200,0,0,'{"unbilled":true}'),
+            ('1004:5',1004,'k-alpha','claude','positive',200,2,1,''),
+            ('1006:7',1006,'k-alpha','claude','input-only',200,2,0,'');"#,
+        )
+        .unwrap();
+    // Missing source: a 502 placeholder alone must not certify a free inference.
+    let db = UsageDb::open(&path).unwrap();
+    let first = db.query(&UsageQuery::new(UsageWindow::All, 1000)).unwrap();
+    let doc =
+        llmux::key_usage::usage_doc(first, &[], &Default::default(), Default::default(), 1000);
+    assert_eq!(
+        (doc.tenants[0].cost_usd, doc.tenants[0].priced),
+        (0.0, false)
+    );
+    assert!(db
+        .insert(&row(1005, 6, "k-alpha", Some("measured")).with_tokens(0, 0, 0, 0))
+        .unwrap());
+    drop(db);
+    for replay in [false, true] {
+        let proxy = Proxy::spawn_in(tmp.path(), |root| {
+            if replay {
+                let mut old: serde_json::Value =
+                    serde_json::from_str(&jsonl_line(1000, 1, "k-alpha", "claude-opus-5-5", 502))
+                        .unwrap();
+                old["tokens"] = serde_json::Value::Null;
+                append(&root.join("activity.jsonl"), &(old.to_string() + "\n"));
+            }
+        })
+        .await;
+        for (filter, requests, priced) in [
+            ("", 7, false),
+            ("input-only", 1, false),
+            ("claude-opus-5-5", 2, false),
+            ("claude-haiku-5-5", 1, false),
+            ("measured", 1, true),
+            ("refusal", 1, true),
+            ("positive", 1, true),
+        ] {
+            let (status, body) = get_usage(
+                &proxy,
+                &format!("?window=all&models={filter}"),
+                Some(ADMIN_KEY),
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["rows"], requests, "{body}");
+            let key = &body["tenants"][0];
+            assert_eq!(key["priced"], priced, "{body}");
+            assert_eq!(key.get("missing").is_none(), priced, "{key}");
+            if !filter.is_empty() {
+                let cell = &key["models"][0];
+                assert_eq!(cell["priced"], priced, "{cell}");
+                assert_eq!(cell["missing"], key["missing"]);
+            }
+            if filter == "input-only" {
+                assert_eq!(key["missing"], serde_json::json!({"output":true}));
+            }
+            if requests == 2 {
+                assert_eq!(key["cost_usd"], 4.0);
+                assert_eq!(key["tokens_in"], 1_000_000);
+                assert_eq!(
+                    key["missing"],
+                    serde_json::json!({"input":true,"output":true})
+                );
+            }
+        }
+    }
 }
 
 /// K-4: a legacy `activity.jsonl` is imported into the durable store once, and

@@ -1,6 +1,6 @@
 # llmux — Spec
 
-Multi-account, multi-provider LLM proxy for Claude Code and Codex CLI, implemented in Rust with a quota-expiry-aware scheduler, a persistent daemon, and terminal/native dashboards. Incoming Anthropic Messages and OpenAI Responses share account routing; Claude models on the Responses frontend use the official Claude Agent SDK.
+llmux routes Claude Code (Messages), Codex CLI (Responses) and Antigravity (Gemini API) through one account scheduler. The Rust daemon keeps the caller's protocol distinct from the backend. Claude models on the Responses and Gemini API frontends use the official Claude Agent SDK.
 
 Historical note: proxy/OAuth mechanics began from [KarpelesLab/teamclaude](https://github.com/KarpelesLab/teamclaude) (MIT), while the current shipped implementation is Rust.
 
@@ -38,8 +38,8 @@ only a foreground process.
 6. **Provider abstraction with a working Codex provider** — incoming Anthropic Messages keeps the native
    Claude path; OpenAI Codex (ChatGPT subscription via `llmux login --codex` or
    `~/.codex/auth.json`) is selected by the request's `model` under default model→group routing,
-   with a config-driven upstream model (`codex.default_model`, default `gpt-5.6-sol`). Gemini/local
-   remain compile-checked stubs.
+   with a config-driven fallback (`codex.default_model`, default `gpt-5.6-sol`). Grok,
+   OpenRouter and Gemini have separate subscription or API transports.
 7. **brew-installable stable + preview** — `brew install 2lab-ai/tap/llmux` (stable) and
    `brew install 2lab-ai/tap/llmux-preview` (rolling preview).
 
@@ -66,8 +66,9 @@ The daemon remains the authority for subscription and scheduler writes.
   lowered effort. The session's warmup, or proven launcher context for exact startup
   quota/title requests, supplies the main provider before the first main turn. This is
   harness compatibility, not arbitrary task-content routing.
-- No production Gemini/local backends. Stub providers only.
-- Codex/Grok support the bounded PNG/JPEG base64 and client-tool subset in FR4, not arbitrary
+- No local-model backend. The Gemini API client and the Gemini Cloud Code backend are
+  supported; Claude Code requests for that backend are refused locally.
+- Codex/Grok support the bounded inline images and client tools in FR4, not arbitrary
   multimodal Messages parity. URL images, unknown blocks, and unsupported media return local 400.
 - No ciphertext replay cache for Messages translation, exact local image token counting, or
   guaranteed Anthropic-equivalent generation/billing cap on subscription Responses gateways.
@@ -174,8 +175,9 @@ caller tools execute in Codex. Supported controls and explicit refusals are defi
 
 #### Messages-to-Responses compatibility — Codex and Grok
 
-- Both adapters preserve PNG/JPEG base64 images in user content and nested user tool results,
-  with text/image order. Validate MIME, nonempty base64, decoded size ≤20 MiB, roles, and tool
+- Both adapters preserve PNG/JPEG/WebP in user content and nested user tool results.
+  Codex also accepts GIF; Grok converts single-frame GIFs to PNG. Preserve
+  text/image order. Validate MIME, nonempty base64, decoded size ≤20 MiB, roles, and tool
   structure. URL images are never downloaded; unsupported/unknown content returns local 400,
   not silent loss or implicit provider fallback. Failed tool results retain an error marker.
 - Tool choices map `auto`/`any`/`none` to `auto`/`required`/`none`; `tool{name}` maps to a flat
@@ -194,25 +196,27 @@ caller tools execute in Codex. Supported controls and explicit refusals are defi
   then omitted with omission/warning `thinking_config` (strict: 400). Neither its `budget_tokens`
   nor disabled reasoning is enforced. Counts produce no inference-only omission warnings.
   This covers known controls only, not every present or future Anthropic field.
-- Prior assistant `thinking`/`redacted_thinking` are omitted with matching issues, preserving
-  the remaining transcript. No reasoning continuity, signature-to-ciphertext conversion, or
-  replay cache is promised; those blocks on other roles return 400.
+- If thinking was requested, the client can return each gateway's encrypted reasoning in
+  a provider-labelled `thinking.signature`. Replay only to the same provider, in place.
+  Omit other `thinking` and `redacted_thinking` blocks with diagnostics. Refuse either on
+  non-assistant roles. See [prior reasoning](../docs/responses-compatibility/spec.md#r4--prior-reasoning).
 - Default `X-Llmux-Compatibility: compat` (also absent header) permits only these enumerated
   losses. `X-Llmux-Omitted-Fields` lists actual omissions;
   `X-Llmux-Compatibility-Warnings` also includes Grok's `max_tokens_semantics`. A structured
   WARN records provider/fields/request id. These are machine-readable diagnostics, not proof
   of a client-visible warning. `X-Llmux-Compatibility: strict` rejects any issue before
   upstream calls or credential refresh; invalid policy values return 400.
-- Text/tool-only `count_tokens` validates input and includes serialized tool schemas/keys in
-  a chars/4 heuristic, floor one, marked `X-Llmux-Token-Count: estimate`. Malformed or image
-  counts return 400. Codex/Grok count locally without network/refresh; OpenRouter is unchanged.
+- Text/tool-only `count_tokens` uses the translated Codex/Grok prompt, including tool and
+  output schemas. It returns a local `o200k_base` estimate, minimum one, marked
+  `X-Llmux-Token-Count: estimate`. Malformed input, audio and images return 400. No network
+  call or credential refresh. Gemini and OpenRouter retain their legacy estimates.
 - Upstream incomplete output-limit termination maps to `stop_reason: max_tokens` with partial
   text and usage intact; other incomplete reasons become SSE error / aggregate HTTP 502.
   Truncated tool arguments must never become an executable repaired `{}` call. Valid upstream
   text, reasoning summaries, and tool calls are not heuristically scrubbed or reclassified.
-- Grok omits the process-wide `prompt_cache_key`: official public documentation describes
-  routing scope, which is unproven for a shared process key. This is not a confirmed data-leak
-  finding. Codex retains its existing key policy.
+- Grok omits `prompt_cache_key`: routing scope on its gateway is unverified. Translated
+  Codex requests key on the shared tool or instruction prefix. Native Codex requests
+  keep the caller's cache key. See `tests/e2e/coding_turns.rs` for the two-turn checks.
 
 Normative detail, official source pins, and bounded synthetic gateway receipts (`gpt-5.6-sol` /
 `grok-4.6`, 2026-09-11): [operational compatibility reference](../docs/operational-reference.md#codex--grok-compatibility-contract).

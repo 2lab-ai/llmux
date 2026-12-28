@@ -54,17 +54,17 @@ Basic.Page {
     signal dispatchRequested(string action, string payloadJson)
 
     readonly property string unavailableText: qsTr("Unavailable")
-    readonly property var settings: objectOrEmpty(uiState.settings)
-    readonly property var connection: objectOrEmpty(uiState.connection)
-    readonly property var operation: objectOrEmpty(uiState.operation)
-    readonly property var windowState: objectOrEmpty(uiState.window)
-    readonly property var screens: arrayOrEmpty(settings.screens)
-    readonly property var sounds: arrayOrEmpty(settings.sounds)
-    readonly property var events: arrayOrEmpty(settings.events)
-    readonly property var autostart: objectOrEmpty(settings.autostart)
-    readonly property var maintenance: objectOrEmpty(settings.maintenance)
-    readonly property var capabilities: objectOrEmpty(settings.capabilities)
-    readonly property var verificationReceipts: arrayOrEmpty(uiState.verification_receipts)
+    readonly property var settings: IslandValues.objectOrEmpty(uiState.settings)
+    readonly property var connection: IslandValues.objectOrEmpty(uiState.connection)
+    readonly property var operation: IslandValues.objectOrEmpty(uiState.operation)
+    readonly property var windowState: IslandValues.objectOrEmpty(uiState.window)
+    readonly property var screens: IslandValues.arrayOrEmpty(settings.screens)
+    readonly property var sounds: IslandValues.arrayOrEmpty(settings.sounds)
+    readonly property var events: IslandValues.arrayOrEmpty(settings.events)
+    readonly property var autostart: IslandValues.objectOrEmpty(settings.autostart)
+    readonly property var maintenance: IslandValues.objectOrEmpty(settings.maintenance)
+    readonly property var capabilities: IslandValues.objectOrEmpty(settings.capabilities)
+    readonly property var verificationReceipts: IslandValues.arrayOrEmpty(uiState.verification_receipts)
     readonly property var menuReceiptItems: receiptsForMenu(verificationReceipts)
     readonly property var visibleMenuReceiptItems: advancedVisible
         ? menuReceiptItems : failedReceipts(menuReceiptItems)
@@ -85,39 +85,6 @@ Basic.Page {
 
     title: qsTr("Menu")
 
-    function arrayLikeLength(value) {
-        if (Array.isArray(value))
-            return value.length
-        if (value === null || value === undefined || typeof value !== "object")
-            return -1
-        var length = Number(value.length)
-        return isFinite(length) && length >= 0 && Math.floor(length) === length
-                ? length : -1
-    }
-
-    function arrayOrEmpty(value) {
-        var length = arrayLikeLength(value)
-        if (length < 0)
-            return []
-        if (Array.isArray(value))
-            return value
-        var result = []
-        for (var index = 0; index < length; index += 1)
-            result.push(value[index])
-        return result
-    }
-
-    function objectOrEmpty(value) {
-        return value !== null && value !== undefined
-            && typeof value === "object" && arrayLikeLength(value) < 0 ? value : {}
-    }
-
-    function hasOwn(value, key) {
-        return value !== null
-            && typeof value === "object"
-            && Object.prototype.hasOwnProperty.call(value, key)
-    }
-
     function hasValue(value) {
         return value !== undefined && value !== null && String(value).length > 0
     }
@@ -132,7 +99,7 @@ Basic.Page {
     }
 
     function optionId(option, index) {
-        var item = objectOrEmpty(option)
+        var item = IslandValues.objectOrEmpty(option)
         if (hasValue(item.id))
             return String(item.id)
         if (hasValue(item.key))
@@ -143,7 +110,7 @@ Basic.Page {
     }
 
     function optionLabel(option, index) {
-        var item = objectOrEmpty(option)
+        var item = IslandValues.objectOrEmpty(option)
         if (hasValue(item.label))
             return String(item.label)
         if (hasValue(item.name))
@@ -155,7 +122,7 @@ Basic.Page {
     function selectedOptionIndex(options, explicitId) {
         var selectedId = optionalText(explicitId)
         for (var index = 0; index < options.length; index += 1) {
-            var option = objectOrEmpty(options[index])
+            var option = IslandValues.objectOrEmpty(options[index])
             if (selectedId.length > 0 && optionId(option, index) === selectedId)
                 return index
             if (selectedId.length === 0 && option.selected === true)
@@ -339,7 +306,7 @@ Basic.Page {
         var supported = ["settings", "event", "maintenance", "autostart"]
         var result = []
         for (var index = 0; index < receipts.length; index += 1) {
-            var receipt = objectOrEmpty(receipts[index])
+            var receipt = IslandValues.objectOrEmpty(receipts[index])
             if (supported.indexOf(optionalText(receipt.operation)) >= 0)
                 result.push(receipt)
         }
@@ -348,7 +315,7 @@ Basic.Page {
 
     function failedReceipts(receipts) {
         return receipts.filter(function(receiptValue) {
-            return objectOrEmpty(receiptValue).outcome === "failed"
+            return IslandValues.objectOrEmpty(receiptValue).outcome === "failed"
         })
     }
 
@@ -376,10 +343,10 @@ Basic.Page {
     }
 
     function capabilityExplanation(name) {
-        var capability = objectOrEmpty(capabilities[name])
+        var capability = IslandValues.objectOrEmpty(capabilities[name])
         if (hasValue(capability.reason))
             return String(capability.reason)
-        if (hasOwn(capability, "available"))
+        if (IslandValues.hasOwn(capability, "available"))
             return capability.available ? qsTr("Available") : qsTr("Unavailable on this session")
         return unavailableText
     }
@@ -968,7 +935,7 @@ Basic.Page {
                         delegate: ColumnLayout {
                             id: eventCard
                             required property var modelData
-                            readonly property var event: menuPage.objectOrEmpty(modelData)
+                            readonly property var event: IslandValues.objectOrEmpty(modelData)
                             Layout.fillWidth: true
                             spacing: IslandTheme.spaceXs
 
@@ -1039,7 +1006,7 @@ Basic.Page {
                 text: qsTr("Launch at Login")
                 Accessible.name: qsTr("Launch Islands at login")
                 symbol: "power"
-                toggle: menuPage.hasOwn(menuPage.autostart, "enabled")
+                toggle: IslandValues.hasOwn(menuPage.autostart, "enabled")
                 value: toggle ? "" : menuPage.unavailableText
                 isOn: menuPage.autostart.enabled === true
                 enabled: toggle && menuPage.autostart.available !== false
@@ -1121,7 +1088,7 @@ Basic.Page {
                         delegate: RowLayout {
                             id: receiptRow
                             required property var modelData
-                            readonly property var receipt: menuPage.objectOrEmpty(modelData)
+                            readonly property var receipt: IslandValues.objectOrEmpty(modelData)
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
                             spacing: IslandTheme.spaceSm
@@ -1271,7 +1238,7 @@ Basic.Page {
         }
 
         function openForEdit(event) {
-            var draft = menuPage.objectOrEmpty(event)
+            var draft = IslandValues.objectOrEmpty(event)
             editingExisting = true
             originalId = menuPage.optionalText(draft.id)
             eventIdField.text = menuPage.optionalText(draft.id)

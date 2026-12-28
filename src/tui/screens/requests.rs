@@ -14,7 +14,7 @@ use ratatui::Frame;
 
 use super::feed::{Feed, Item};
 use super::filter::{self, Filter};
-use super::kit::{self, bold, colored, muted, Col, Columns, Cursor};
+use super::kit::{self, bold, colored, muted, Col, Columns, Cost, Cursor};
 use super::Look;
 use crate::tui::activity::{CompletedBody, InFlight};
 use crate::tui::event::{Endpoint, TokenCounts};
@@ -51,7 +51,7 @@ pub(crate) struct Session {
     pub last: SystemTime,
     pub requests: usize,
     pub failed: usize,
-    pub usd: f64,
+    pub cost: Cost,
     pub tokens: TokenCounts,
     pub models: BTreeSet<(Option<String>, String)>,
     pub accounts: BTreeSet<String>,
@@ -244,7 +244,7 @@ impl Requests {
                         last: item.entry.at,
                         requests: 0,
                         failed: 0,
-                        usd: 0.0,
+                        cost: Cost::default(),
                         tokens: TokenCounts::default(),
                         models: BTreeSet::new(),
                         accounts: BTreeSet::new(),
@@ -257,17 +257,11 @@ impl Requests {
             session.last = session.last.max(item.entry.at);
             session.requests += 1;
             session.failed += usize::from(item.failed());
-            session.usd += item.usd.unwrap_or(0.0);
+            if let Some(cost) = item.cost {
+                session.cost.merge(cost);
+            }
             if let Some(t) = tokens {
-                session.tokens.input = session.tokens.input.saturating_add(t.input);
-                session.tokens.output = session.tokens.output.saturating_add(t.output);
-                let add = |a: Option<u64>, b: Option<u64>| {
-                    a.or(b)
-                        .map(|_| a.unwrap_or(0).saturating_add(b.unwrap_or(0)))
-                };
-                session.tokens.cache_read = add(session.tokens.cache_read, t.cache_read);
-                session.tokens.cache_creation =
-                    add(session.tokens.cache_creation, t.cache_creation);
+                session.tokens = session.tokens.saturating_add(*t);
             }
             if let Some(model) = model {
                 if !session.models.iter().any(|(_, m)| m == model) {
@@ -482,8 +476,9 @@ fn holds(feed: &Feed, item: &Item, field: Option<&'static str>, value: &str) -> 
             filter::compares(value, total, filter::amount).unwrap_or(false)
         }
         Some("cost") => item
-            .usd
-            .is_some_and(|usd| filter::compares(value, usd, filter::amount).unwrap_or(false)),
+            .cost
+            .filter(|cost| !cost.unknown())
+            .is_some_and(|c| filter::compares(value, c.usd, filter::amount).unwrap_or(false)),
         Some("via") => via(*endpoint).to_lowercase().contains(value),
         Some(_) => false,
     }
@@ -526,11 +521,11 @@ fn table(width: u16, clients: bool) -> Columns {
     cols[RATE] = Col::right("tok/s", 5, 9);
     cols[IN] = Col::right("in", 6, 6);
     cols[OUT] = Col::right("out", 6, 7);
-    cols[COST] = Col::right("cost", 7, 3);
+    cols[COST] = Col::right("cost", 9, 3);
     cols[ACCOUNT] = Col::left("account", if width >= 170 { 18 } else { 12 }, 5);
     cols[CLIENT] = Col::left("client", client, 8);
     cols[KIND] = Col::left("kind", 8, 4);
-    cols[SESSION] = Col::left("conversation", if width >= 170 { 30 } else { 20 }, 2);
+    cols[SESSION] = Col::left("conversation", if width >= 170 { 28 } else { 18 }, 2);
     cols[TEXT] = Col::left("request", 0, 0);
     Columns::fit(cols, width, 18)
 }
@@ -613,17 +608,17 @@ fn cells(look: &Look, item: &Item, len: usize, above: Option<&str>) -> Vec<Line<
         if let Some(rate) = ui::e2e_tps(Some(t), *duration) {
             row[RATE] = Line::from(muted(format!("{rate:.0}")));
         }
-        row[IN] = Line::from(format::human_count(read_in(t)));
-        row[OUT] = Line::from(format::human_count(t.output));
+        row[IN] = Line::from(kit::tokens(read_in(t), t.missing.input));
+        row[OUT] = Line::from(kit::tokens(t.output, t.missing.output));
     }
-    if let Some(usd) = item.usd {
-        row[COST] = Line::from(if usd >= 1.0 {
+    if let Some(cost) = item.cost {
+        row[COST] = Line::from(if cost.usd >= 1.0 {
             Span::styled(
-                kit::money(usd),
+                cost.text(),
                 Style::new().fg(THEME.warn).add_modifier(Modifier::BOLD),
             )
         } else {
-            Span::raw(kit::money(usd))
+            Span::raw(cost.text())
         });
     }
     row[ACCOUNT] = Line::from(
@@ -954,7 +949,7 @@ fn draw_sessions(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainChro
             Col::left("conversation", 0, 0),
             Col::right("requests", 8, 1),
             Col::right("failed", 6, 3),
-            Col::right("cost", 8, 0),
+            Col::right("cost", 10, 0),
             Col::right("in", 6, 5),
             Col::right("out", 6, 4),
             Col::right("cached", 6, 8),
@@ -1005,9 +1000,9 @@ fn draw_sessions(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainChro
                 } else {
                     Span::raw("")
                 }),
-                Line::from(kit::money(s.usd)),
-                Line::from(format::human_count(read)),
-                Line::from(format::human_count(s.tokens.output)),
+                Line::from(s.cost.text()),
+                Line::from(kit::tokens(read, s.tokens.missing.input)),
+                Line::from(kit::tokens(s.tokens.output, s.tokens.missing.output)),
                 Line::from(muted(if read > 0 {
                     format::percent(cached as f64 / read as f64)
                 } else {
@@ -1057,6 +1052,9 @@ fn facts(look: &Look, number: i64, item: &Item, width: u16) -> Vec<Line<'static>
         tokens,
         group,
         model,
+        context_model: _,
+        codex_context_window: _,
+        codex_session_id: _,
         effort,
         fast,
         ttfb_ms,
@@ -1070,6 +1068,7 @@ fn facts(look: &Look, number: i64, item: &Item, width: u16) -> Vec<Line<'static>
         client_name,
         sub_usage,
         price_class,
+        price: _,
     } = &item.entry.body
     else {
         let CompletedBody::Note { text, .. } = &item.entry.body else {
@@ -1159,15 +1158,15 @@ fn facts(look: &Look, number: i64, item: &Item, width: u16) -> Vec<Line<'static>
         lines.extend(plain("speed", value));
     }
 
-    if let Some(t) = tokens {
+    if let Some(cost) = item.cost {
         lines.push(Line::default());
         lines.extend(bill(
-            t,
+            tokens.as_ref(),
             sub_usage,
             group.as_deref().unwrap_or(""),
             model.as_deref().unwrap_or(""),
             *price_class,
-            item.usd,
+            cost,
         ));
     }
     if let Some(excerpt) = excerpt.as_deref() {
@@ -1216,92 +1215,89 @@ fn why(look: &Look, number: i64, item: &Item) -> Option<String> {
         })
 }
 
-/// The tokens of a request and what each part costs at API prices.
+/// The tokens of a request and what each part costs at API prices. The daemon
+/// sends one total, so the parts are priced here at the built-in rates and
+/// shown only when they add up to it: with a configured price they do not.
 fn bill(
-    t: &TokenCounts,
+    tokens: Option<&TokenCounts>,
     subs: &[crate::tui::SubUsage],
     group: &str,
     model: &str,
     class: crate::pricing::PriceClass,
-    total: Option<f64>,
+    total: Cost,
 ) -> Vec<Line<'static>> {
     let none = std::collections::HashMap::new();
-    let price = |part: TokenCounts| crate::pricing::class_cost(group, model, class, &part, &none);
-    let row = |label: &str, n: String, usd: Option<f64>| {
-        Line::from(vec![
-            muted(format!("{label:<13}")),
-            Span::raw(format!("{n:>9}")),
-            Span::raw(format!("{:>10}", usd.map(kit::money).unwrap_or_default())),
-        ])
-    };
-    let count = |n: u64| kit::count(n);
-    let mut lines = vec![row(
-        "new input",
-        count(t.input),
-        price(TokenCounts {
-            input: t.input,
-            ..Default::default()
-        }),
-    )];
-    if let Some(n) = t.cache_read {
-        lines.push(row(
-            "from cache",
-            count(n),
-            price(TokenCounts {
-                cache_read: Some(n),
-                ..Default::default()
-            }),
-        ));
-    }
-    if let Some(n) = t.cache_creation {
-        lines.push(row(
-            "into cache",
-            count(n),
-            price(TokenCounts {
-                cache_creation: Some(n),
-                cache_creation_extended: t.cache_creation_extended,
-                ..Default::default()
-            }),
-        ));
-        if let Some(long) = t.cache_creation_extended.filter(|n| *n > 0) {
-            lines.push(Line::from(muted(format!(
-                "{:<13}{:>9} of it kept longer",
-                "",
-                count(long)
-            ))));
+    let mut parts: Vec<(&str, String, Option<f64>, Option<String>)> = Vec::new();
+    if let Some(t) = tokens {
+        let mut part = |label, n: Option<u64>, part: TokenCounts, note| {
+            let count = n.map_or_else(|| "unknown".into(), kit::count);
+            let usd = crate::pricing::class_cost(group, model, class, &part, &none);
+            parts.push((label, count, usd.filter(|_| n.is_some()), note));
+        };
+        let own = TokenCounts::default;
+        part(
+            "new input",
+            (!t.missing.input).then_some(t.input),
+            TokenCounts {
+                input: t.input,
+                ..own()
+            },
+            None,
+        );
+        if t.cache_read.is_some() {
+            let read = TokenCounts {
+                cache_read: t.cache_read,
+                ..own()
+            };
+            part("from cache", t.cache_read, read, None);
         }
-    }
-    lines.push(row(
-        "output",
-        count(t.output),
-        price(TokenCounts {
-            output: t.output,
-            ..Default::default()
-        }),
-    ));
-    if let Some(n) = t.web_search_requests.filter(|n| *n > 0) {
-        lines.push(row(
-            "web searches",
-            count(n),
-            price(TokenCounts {
-                web_search_requests: Some(n),
-                ..Default::default()
-            }),
-        ));
+        if t.cache_creation.is_some() {
+            let written = TokenCounts {
+                cache_creation: t.cache_creation,
+                cache_creation_extended: t.cache_creation_extended,
+                ..own()
+            };
+            let long = t.cache_creation_extended.filter(|n| *n > 0);
+            let note = long.map(|n| format!("{:>9} of it kept longer", kit::count(n)));
+            part("into cache", t.cache_creation, written, note);
+        }
+        part(
+            "output",
+            (!t.missing.output).then_some(t.output),
+            TokenCounts {
+                output: t.output,
+                ..own()
+            },
+            None,
+        );
+        if t.web_search_requests.is_some_and(|n| n > 0) {
+            let searches = TokenCounts {
+                web_search_requests: t.web_search_requests,
+                ..own()
+            };
+            part("web searches", t.web_search_requests, searches, None);
+        }
     }
     for sub in subs {
         let name = sub.model.as_deref().unwrap_or(model);
         let usd = crate::pricing::class_cost(group, name, sub.price_class, &sub.tokens, &none);
-        lines.push(row("inside it", count(sub.tokens.total()), usd));
-        lines.push(Line::from(muted(format!("{:<13}{name}", ""))));
+        let count = kit::count(sub.tokens.total());
+        parts.push(("inside it", count, usd, Some(name.to_string())));
+    }
+    let sum: f64 = parts.iter().filter_map(|(_, _, usd, _)| *usd).sum();
+    let adds_up = (sum - total.usd).abs() <= 1e-9 * total.usd.max(1.0);
+    let mut lines = Vec::new();
+    for (label, count, usd, note) in parts {
+        let usd = usd.filter(|_| adds_up).map(kit::money).unwrap_or_default();
+        lines.push(Line::from(vec![
+            muted(format!("{label:<13}")),
+            Span::raw(format!("{count:>9}{usd:>10}")),
+        ]));
+        lines.extend(note.map(|note| Line::from(muted(format!("{:<13}{note}", "")))));
     }
     let mut last = vec![
-        muted(format!("{:<13}", "at API prices")),
-        Span::raw(" ".repeat(9)),
-        bold(format!(
-            "{:>10}",
-            total.map_or_else(|| "no price".into(), kit::money)
-        )),
+        muted(format!("{:<22}", "at API prices")),
+        bold(format!("{:>10}", total.text())),
     ];
     if !class.is_standard() {
         last.push(muted(format!("  {} rates", class.label())));
@@ -1467,7 +1463,7 @@ mod tests {
             a.last.duration_since(a.first).ok(),
             Some(Duration::from_secs(3))
         );
-        assert!(a.usd > 0.0 && a.tokens.output == 3 * 640);
+        assert!(a.cost.usd > 0.0 && a.tokens.output == 3 * 640);
         requests.key(KeyCode::Down, &feed);
         requests.key(KeyCode::Enter, &feed);
         assert_eq!(requests.query(), "session:bbbb");
@@ -1509,6 +1505,22 @@ mod tests {
         requests.read_back(&feed, &numbers);
         assert_eq!(times(&feed, &requests), vec![9, 8]);
         assert_eq!(requests.key(KeyCode::End, &feed), None, "nothing older");
+    }
+
+    /// Beside the details on a 200-cell terminal, and full width there.
+    #[test]
+    fn the_token_columns_fit_beside_a_marked_cost() {
+        let shown = |width, column| table(width, false).slot(column).is_some();
+        assert!(shown(131, IN) && shown(131, COST));
+        assert!([RATE, IN, OUT, COST, SESSION]
+            .iter()
+            .all(|c| shown(199, *c)));
+        let dearest = Cost {
+            usd: 12_345.0,
+            partial: true,
+            estimate: true,
+        };
+        assert!(dearest.text().len() <= 9, "{}", dearest.text());
     }
 
     #[test]
