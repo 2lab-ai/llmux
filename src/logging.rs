@@ -69,6 +69,7 @@ impl LogLine {
         let mut parts = raw.split(FIELD);
         let head = strip_ansi(parts.next()?);
         let (stamp, rest) = head.trim_start().split_once(' ')?;
+        // tracing writes these from Unix time: always padded, never a second 60.
         let at = crate::calendar::parse_rfc3339(stamp)?;
         let (level, rest) = rest.trim_start().split_once(' ')?;
         let level = level.parse::<Level>().ok()?;

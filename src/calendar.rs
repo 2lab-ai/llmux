@@ -7,12 +7,9 @@ use std::time::{Duration, SystemTime};
 
 /// Seconds → (days, hours, minutes, seconds).
 pub(crate) const fn split_secs(secs: u64) -> (u64, u64, u64, u64) {
-    (
-        secs / 86_400,
-        secs % 86_400 / 3_600,
-        secs % 3_600 / 60,
-        secs % 60,
-    )
+    let mins = secs / 60;
+    let hours = mins / 60;
+    (hours / 24, hours % 24, mins % 60, secs % 60)
 }
 
 /// Days since the epoch → (year, month, day).

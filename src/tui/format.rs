@@ -167,11 +167,7 @@ pub(crate) fn absolute_label(at: SystemTime, now: SystemTime, offset_secs: i64) 
 /// zero-padded clock, at the given UTC `offset_secs`. Pure (offset injected)
 /// so the label is unit-testable without the machine's zone.
 pub(crate) fn month_day_hm(at: SystemTime, offset_secs: i64) -> String {
-    format!(
-        "{} {}",
-        month_day(at, offset_secs),
-        clock_hm(at, offset_secs)
-    )
+    month_day(at, offset_secs) + " " + &clock_hm(at, offset_secs)
 }
 
 /// Local civil day (whole days since the epoch of the offset-shifted clock)
