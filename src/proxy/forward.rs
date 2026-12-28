@@ -9692,6 +9692,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What a backend cannot take is refused before the request gets this far.
+    /// Should the builder find it all the same, it is still the client's 400, and
+    /// any other failure llmux's own 502.
+    #[test]
+    fn a_request_that_cannot_be_built_says_whose_fault_it_is() {
+        let state = test_state("http://127.0.0.1:9", vec![]);
+        let codex = codex_account("a", "at-a").credential;
+        let hi = serde_json::json!([{"role": "user", "content": "hi"}]);
+        for (credential, messages, status) in [
+            (&codex, "no list".into(), StatusCode::BAD_REQUEST),
+            (&oauth_credential("at-a"), hi, StatusCode::BAD_GATEWAY),
+        ] {
+            let mut ctx = ctx_for_group("gpt-6.2-sol", BackendGroup::Codex);
+            let body = serde_json::json!({"model": "gpt-6.2-sol", "messages": messages});
+            let built = Outgoing::build(
+                &state,
+                &mut ctx,
+                BackendGroup::Codex,
+                &AccountId("a".into()),
+                credential,
+                Some(body),
+                None,
+            );
+            assert_eq!(built.err().map(|answer| answer.status()), Some(status));
+        }
+    }
+
     /// A key that does not fit into a header: the request is refused before it
     /// leaves, and its row in the activity list ends, whatever the client speaks.
     #[tokio::test]
@@ -9709,6 +9736,12 @@ mod tests {
             (claude, "/v1/messages", OPUS),
             (openrouter.clone(), "/v1/messages", r#"{"model":"or-free"}"#),
             (openrouter, "/v1/responses", responses),
+            // The Codex CLI on its own backend: nobody translates its request.
+            (
+                codex_account("a", "at\nbroken").credential,
+                "/v1/responses",
+                r#"{"model":"gpt-6.2-sol","input":"hi"}"#,
+            ),
         ] {
             let account = AccountConfig {
                 name: "a".into(),
@@ -9721,6 +9754,8 @@ mod tests {
             *request.uri_mut() = path.parse().expect("uri");
             let response = forward(&state, request).await;
             assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{path} {body}");
+            let answer = String::from_utf8(response_body(response).await).expect("text");
+            assert!(answer.contains("request rewrite failed"), "{answer}");
             let mut ended = Vec::new();
             while let Ok(event) = rx.try_recv() {
                 if let ActivityEvent::RequestFinished {
