@@ -1807,14 +1807,21 @@ mod tests {
     #[test]
     fn translated_turns_ask_for_what_the_native_client_asks_for() {
         let schema = json!({"type":"json_schema","schema":{"type":"object","properties":{}}});
-        for (model, context) in [
-            ("gpt-6.3-astra", Some("all_turns")),
-            ("gpt-6.2-sol", Some("all_turns")),
-            ("gpt-6.1-terra", Some("all_turns")),
-            ("gpt-6-luna", Some("all_turns")),
-            ("gpt-5.6-sol", Some("all_turns")),
-            ("gpt-5.5", None),
-        ] {
+        let every_turn = [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6-sol",
+            "gpt-6-astra",
+            "gpt-6-luna",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+        ]
+        .map(|model| (model, Some("all_turns")));
+        for (model, context) in every_turn.into_iter().chain([("gpt-5.5", None)]) {
             for config in [
                 json!({}),
                 json!({"format": schema}),
@@ -1828,13 +1835,15 @@ mod tests {
                     upstream["text"].get("format").is_some(),
                     config.get("format").is_some()
                 );
-                // The effort and the context: both, one of them, or no field at all.
-                let mut reasoning = serde_json::Map::new();
-                reasoning.extend(config.get("effort").map(|e| ("effort".into(), e.clone())));
-                reasoning.extend(context.map(|c| ("context".into(), json!(c))));
+                // Only what is set, and no field when nothing is.
+                let mut reasoning = json!({"effort": config["effort"], "context": context});
+                reasoning
+                    .as_object_mut()
+                    .unwrap()
+                    .retain(|_, value| !value.is_null());
                 assert_eq!(
-                    upstream.get("reasoning").and_then(Value::as_object),
-                    (!reasoning.is_empty()).then_some(&reasoning),
+                    upstream.get("reasoning"),
+                    (reasoning != json!({})).then_some(&reasoning),
                     "{model} {config}"
                 );
             }
