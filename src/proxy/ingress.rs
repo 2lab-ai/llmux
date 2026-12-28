@@ -418,7 +418,8 @@ pub(crate) async fn adapt(
 
 /// An answer that is an error, in the envelope of the client's protocol: what the
 /// upstream said (credentials masked), the same status, `retry-after` kept. A page
-/// that is no JSON is quoted, as a Messages client gets to read it too.
+/// that is no JSON is quoted, as a Messages client gets to read it too. JSON
+/// without a message is not: it can be anything.
 async fn adapt_error(
     response: Response,
     native: &NativeInput,
@@ -429,18 +430,22 @@ async fn adapt_error(
     let received = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
         .unwrap_or_default();
-    let value: Value = serde_json::from_slice(&received).unwrap_or_default();
-    let text = String::from_utf8_lossy(&received);
-    let detail = match error_message(&value) {
-        Some(message) => message.to_string(),
-        None if text.trim().is_empty() => format!("llmux upstream failure ({status})"),
-        None => text.trim().chars().take(2000).collect(),
+    let page = serde_json::from_slice::<Value>(&received).map_err(|_| {
+        let page = String::from_utf8_lossy(&received);
+        page.trim().chars().take(2000).collect::<String>()
+    });
+    let detail = match &page {
+        Ok(value) => error_message(value).unwrap_or_default(),
+        Err(text) => text,
     };
-    let detail = super::logging::mask_credentials(&detail);
+    let detail = match detail {
+        "" => format!("llmux upstream failure ({status})"),
+        detail => super::logging::mask_credentials(detail),
+    };
     let body = match native {
         NativeInput::Responses(_) => {
-            let code = value.pointer("/error/code").and_then(Value::as_str);
-            responses::error_body(&detail, code)
+            let value = page.as_ref().ok();
+            responses::error_body(&detail, value.and_then(|v| v["error"]["code"].as_str()))
         }
         NativeInput::GenAi { .. } => {
             serde_json::json!({"error": genai::error_object(status, &detail)})
@@ -945,6 +950,11 @@ mod tests {
                 String::new(),
                 "llmux upstream failure (429 Too Many Requests)",
                 Value::Null,
+            ),
+            (
+                json!({"error":{"code":"rate_limited","debug":{"host":"internal"}}}).to_string(),
+                "llmux upstream failure (429 Too Many Requests)",
+                json!("rate_limited"),
             ),
         ]
         .into_iter()

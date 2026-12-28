@@ -7818,14 +7818,10 @@ mod tests {
     #[tokio::test]
     async fn a_client_that_leaves_ends_its_row_and_fails_nobody() {
         use tokio_stream::StreamExt as _;
-        let delta = |i| {
-            let event = serde_json::json!({"type": "response.output_text.delta",
-                "delta": format!("chunk {i}")});
-            format!("event: response.output_text.delta\ndata: {event}\n\n")
-        };
+        const DELTA: &str = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"chunk\"}\n\n";
         let shared = MockShared::default();
         let long = Scripted::OkSseOwned {
-            body: (0..64).map(delta).collect(),
+            body: DELTA.repeat(64),
         };
         shared.script.lock().expect("lock").push_back(long);
         let mut state = two_codex_accounts(&shared).await;

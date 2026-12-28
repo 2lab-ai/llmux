@@ -144,12 +144,30 @@ pub struct UpstreamRaw {
 pub type HeaderPairs = Vec<(String, String)>;
 
 /// A body as a record takes it: its first bytes, and how many there were.
-pub(crate) struct Body<'a> {
-    kept: &'a [u8],
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) struct Body<B> {
+    kept: B,
     total: usize,
 }
 
-impl<'a> From<&'a [u8]> for Body<'a> {
+/// A request body until its answer is there.
+pub(crate) type KeptBody = Body<Bytes>;
+
+impl KeptBody {
+    /// Shares the memory of a body that fits into the record. Of a bigger one only
+    /// the start is kept, so that no long stream pins megabytes for a small record.
+    pub fn of(body: &Bytes, limit: usize) -> Self {
+        let total = body.len();
+        let kept = if total > limit {
+            Bytes::copy_from_slice(&body[..limit])
+        } else {
+            body.clone()
+        };
+        Self { kept, total }
+    }
+}
+
+impl<'a> From<&'a [u8]> for Body<&'a [u8]> {
     fn from(whole: &'a [u8]) -> Self {
         Self {
             kept: whole,
@@ -158,7 +176,7 @@ impl<'a> From<&'a [u8]> for Body<'a> {
     }
 }
 
-impl<'a> From<&'a RawCapture> for Body<'a> {
+impl<'a> From<&'a RawCapture> for Body<&'a [u8]> {
     fn from(tee: &'a RawCapture) -> Self {
         Self {
             kept: tee.bytes(),
@@ -167,13 +185,14 @@ impl<'a> From<&'a RawCapture> for Body<'a> {
     }
 }
 
-impl Body<'_> {
+impl<B: AsRef<[u8]>> Body<B> {
     /// The body as text of at most `limit` bytes, with a `…[truncated N bytes]`
     /// mark where something is missing. Bytes that are not UTF-8 are replaced, and
     /// each replacement counts as the three bytes it takes. No cut leaves half a
     /// character.
-    fn text(self, limit: usize) -> String {
-        let kept = &self.kept[..self.kept.len().min(limit)];
+    fn text(&self, limit: usize) -> String {
+        let kept = self.kept.as_ref();
+        let kept = &kept[..kept.len().min(limit)];
         let mut text = String::with_capacity(kept.len());
         let mut taken = 0;
         for chunk in kept.utf8_chunks() {
@@ -181,8 +200,9 @@ impl Body<'_> {
             let room = valid.floor_char_boundary(limit - text.len());
             text.push_str(&valid[..room]);
             taken += room;
-            // Only the last chunk can be the start of a character.
+            // The start of a character at the very end: the cut went through it.
             let half = kept.len() < self.total
+                && taken + invalid.len() == kept.len()
                 && std::str::from_utf8(invalid).is_err_and(|err| err.error_len().is_none());
             let mark = char::REPLACEMENT_CHARACTER;
             if room < valid.len() || half || text.len() + mark.len_utf8() > limit {
@@ -196,35 +216,6 @@ impl Body<'_> {
         match self.total - taken {
             0 => text,
             dropped => format!("{text}…[truncated {dropped} bytes]"),
-        }
-    }
-}
-
-/// A request body until its answer is there: shared while it fits into the record,
-/// else its first bytes, so that no long stream pins megabytes for a small record.
-#[cfg_attr(test, derive(Debug, PartialEq))]
-pub(crate) struct KeptBody {
-    bytes: Bytes,
-    total: usize,
-}
-
-impl KeptBody {
-    pub fn of(body: &Bytes, limit: usize) -> Self {
-        let total = body.len();
-        let bytes = if total > limit {
-            Bytes::copy_from_slice(&body[..limit])
-        } else {
-            body.clone()
-        };
-        Self { bytes, total }
-    }
-}
-
-impl<'a> From<&'a KeptBody> for Body<'a> {
-    fn from(body: &'a KeptBody) -> Self {
-        Self {
-            kept: &body.bytes,
-            total: body.total,
         }
     }
 }
@@ -267,10 +258,10 @@ impl Exchange {
         self,
         status: StatusCode,
         headers: HeaderPairs,
-        delivered: impl Into<Body<'a>>,
-        received: impl Into<Body<'a>>,
+        delivered: impl Into<Body<&'a [u8]>>,
+        received: impl Into<Body<&'a [u8]>>,
     ) {
-        let text = |body: Body<'_>| body.text(self.max_body);
+        let max = self.max_body;
         let duration = self.started.elapsed();
         let record = RawIoRecord {
             v: RECORD_VERSION,
@@ -282,15 +273,15 @@ impl Exchange {
             pool: self.pool,
             status: Some(status.as_u16()),
             duration_ms: Some(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
-            request_body: text((&self.request).into()),
-            response_body: text(delivered.into()),
+            request_body: self.request.text(max),
+            response_body: delivered.into().text(max),
             request_headers: Some(self.request_headers),
             response_headers: Some(headers),
             upstream: self.upstream.map(|leg| UpstreamRaw {
                 url: Some(leg.url),
-                request_body: Some(text((&leg.request).into())),
+                request_body: Some(leg.request.text(max)),
                 request_headers: Some(leg.request_headers),
-                response_body: Some(text(received.into())),
+                response_body: Some(received.into().text(max)),
                 response_headers: leg.response_headers,
             }),
         };
@@ -485,6 +476,7 @@ impl RawIoRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::raw_store::store_for;
 
     fn rec(id: u64, ts_ms: u64) -> RawIoRecord {
         RawIoRecord {
@@ -501,10 +493,6 @@ mod tests {
                 r#"{"id":"msg_1"}"#,
             )
         }
-    }
-
-    fn append(path: &std::path::Path, record: &RawIoRecord) {
-        super::super::raw_store::store_for(path).capture(record);
     }
 
     const MS_PER_DAY: u64 = 86_400_000;
@@ -534,7 +522,7 @@ mod tests {
     fn record_round_trips_through_json_with_fields_intact() {
         let path = tmp_path("roundtrip");
         let record = rec(7, 1_700_000_000_000);
-        append(&path, &record);
+        store_for(&path).capture(&record);
 
         let parsed = stored_lines(&path)
             .pop()
@@ -561,14 +549,14 @@ mod tests {
             response_body: Some("event: response.completed\n\n".into()),
             response_headers: Some(vec![("x-request-id".into(), "req_9".into())]),
         });
-        append(&path, &record);
+        store_for(&path).capture(&record);
         let line = stored_lines(&path).pop().expect("written");
         let parsed: RawIoRecord = serde_json::from_str(line.trim()).expect("parseable");
         assert_eq!(parsed, record, "upstream half survives the round-trip");
         // …while a passthrough record (upstream: None) serializes WITHOUT the
         // key at all (additive schema), and a pre-UI-8 line parses to None.
         let path = tmp_path("upstream-none");
-        append(&path, &rec(1, 1));
+        store_for(&path).capture(&rec(1, 1));
         let line = stored_lines(&path).pop().expect("written");
         assert!(!line.contains("\"upstream\""), "absent, not null: {line}");
         let old: RawIoRecord = serde_json::from_str(line.trim()).expect("parseable");
@@ -586,6 +574,8 @@ mod tests {
             ("x€€", 7, "x€€"),
             ("x€€", 6, "x€…[truncated 3 bytes]"),
             ("x€€", 2, "x…[truncated 6 bytes]"),
+            // A mark for the lost character would fit, but it was not broken.
+            ("x😀y", 4, "x…[truncated 5 bytes]"),
         ] {
             assert_eq!(stored_text(body.as_bytes(), limit), stored);
         }
@@ -595,6 +585,8 @@ mod tests {
             (&b"a\xffb"[..], 32, "a\u{fffd}b"),
             (b"\xff\xff\xff", 6, "\u{fffd}\u{fffd}…[truncated 1 bytes]"),
             (b"a\xffx\xe2\x82\xacz", 5, "a\u{fffd}x…[truncated 4 bytes]"),
+            // This looks like the start of a character, but no cut made it.
+            (b"a\xc2bcdef", 5, "a\u{fffd}b…[truncated 4 bytes]"),
             // Half a character that nobody cut came like this.
             (b"a\xe2\x82", 32, "a\u{fffd}"),
         ] {
@@ -606,8 +598,8 @@ mod tests {
     fn stored_text(body: &[u8], limit: usize) -> String {
         let whole = Body::from(body).text(limit);
         let kept = KeptBody::of(&Bytes::copy_from_slice(body), limit);
-        assert!(kept.bytes.len() <= limit, "no more than the record needs");
-        assert_eq!(Body::from(&kept).text(limit), whole, "kept");
+        assert!(kept.kept.len() <= limit, "no more than the record needs");
+        assert_eq!(kept.text(limit), whole, "kept");
         let mut tee = RawCapture::new(limit);
         for chunk in body.chunks(2) {
             tee.push(chunk);
@@ -651,7 +643,7 @@ mod tests {
             &b"refused"[..],
         );
 
-        let stored = super::super::raw_store::store_for(&path).load_hot_records();
+        let stored = store_for(&path).load_hot_records();
         let one = stored.iter().find(|r| r.id == 1).expect("stored");
         assert_eq!(one.group.as_deref(), Some("codex"));
         assert_eq!(one.model.as_deref(), Some("gpt-6.2-sol"));
@@ -689,9 +681,9 @@ mod tests {
         // Two daemon runs reuse id 5: an old run at day 1 and a fresh run at
         // day 2. Another id sits between them.
         let day = MS_PER_DAY;
-        append(&path, &rec(5, day));
-        append(&path, &rec(9, day + 500_000));
-        append(&path, &rec(5, 2 * day));
+        store_for(&path).capture(&rec(5, day));
+        store_for(&path).capture(&rec(9, day + 500_000));
+        store_for(&path).capture(&rec(5, 2 * day));
 
         // Looked up near its own completion time, each run's record wins.
         let new = find_record(Some(&path), 5, 2 * day + 1_000).expect("newest id-5");
@@ -715,8 +707,8 @@ mod tests {
         let path = tmp_path("find-closest");
         let t_old = 100 * MS_PER_DAY; // "12:00" — pre-restart run
         let t_new = t_old + 120_000; // "12:02" — post-restart run, same id
-        append(&path, &rec(1, t_old));
-        append(&path, &rec(1, t_new));
+        store_for(&path).capture(&rec(1, t_old));
+        store_for(&path).capture(&rec(1, t_new));
 
         let old = find_record(Some(&path), 1, t_old + 500).expect("old entry resolves");
         assert_eq!(old.ts_ms, t_old, "12:00 activity gets the 12:00 raw record");
@@ -731,7 +723,7 @@ mod tests {
     #[test]
     fn find_record_misses_unknown_id_or_out_of_window() {
         let path = tmp_path("find-miss");
-        append(&path, &rec(5, MS_PER_DAY));
+        store_for(&path).capture(&rec(5, MS_PER_DAY));
         // Unknown id.
         assert!(find_record(Some(&path), 6, MS_PER_DAY).is_none());
         // Same id, completion time far outside the ±5 min window.
