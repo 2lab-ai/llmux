@@ -142,7 +142,7 @@ final class IslandUsageModel: ObservableObject {
             await executeCoreEffects(transition.effects, runtime: runtime, client: activeClient)
         } catch {
             connection = .offline(Self.safeErrorMessage(error))
-            updateGlance(records: [], offline: true)
+            updateGlance(records: nil)
         }
     }
 
@@ -215,7 +215,7 @@ final class IslandUsageModel: ObservableObject {
             await executeCoreEffects(transition.effects, runtime: runtime, client: activeClient)
         } catch {
             connection = .offline(Self.safeErrorMessage(error))
-            updateGlance(records: [], offline: true)
+            updateGlance(records: nil)
         }
     }
 
@@ -502,15 +502,15 @@ final class IslandUsageModel: ObservableObject {
             if let http = error as? LlmuxError, http.deniesAccess, (try? client.isRemoteEndpoint()) == true {
                 clearConnectionState()
                 connection = .offline(http.localizedDescription)
-                updateGlance(records: [], offline: true)
+                updateGlance(records: nil)
                 return
             }
             apply(failed.state)
-            updateGlance(records: [], offline: true)
+            updateGlance(records: nil)
             await executeCoreEffects(failed.effects, runtime: runtime, client: client)
         } catch {
             connection = .offline(Self.safeErrorMessage(error))
-            updateGlance(records: [], offline: true)
+            updateGlance(records: nil)
         }
     }
 
@@ -551,20 +551,20 @@ final class IslandUsageModel: ObservableObject {
         // The projection keeps `usage.accounts` order, so index i is the same
         // account in both; its id is unique even when names are masked.
         let ids = state.usage.accounts.map(\.id)
-        updateGlance(records: records, offline: false, identity: { index, name in
+        updateGlance(records: records, identity: { index, name in
             ids.indices.contains(index) ? ids[index] : name
         })
     }
 
     /// Take the closed label's offline state and the attention rows from one
-    /// Rust-accepted poll or an offline failure. Demo mode maps account names onto the same stable fakes the
-    /// tiles use, so an attention row never leaks a real email into a recording.
+    /// Rust-accepted poll, or from none (`nil`) when the daemon did not answer.
+    /// Demo mode maps account names onto the same stable fakes the tiles use,
+    /// so an attention row never leaks a real email into a recording.
     private func updateGlance(
-        records: [LlmuxAccountRecord],
-        offline: Bool,
+        records: [LlmuxAccountRecord]?,
         identity: @escaping (Int, String) -> String = { _, name in name }
     ) {
-        isOffline = offline
+        isOffline = records == nil
         attention = GlanceResolver.resolve(
             records: records,
             displayName: { index, name in
@@ -573,7 +573,7 @@ final class IslandUsageModel: ObservableObject {
             identity: identity
         )
         // Only an online poll can say a condition cleared (AttentionTriage).
-        if attentionTriage.observe(attention, online: !offline) {
+        if attentionTriage.observe(attention, online: !isOffline) {
             attentionTriage.save()
         }
     }

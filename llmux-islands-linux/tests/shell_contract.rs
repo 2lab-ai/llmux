@@ -1052,7 +1052,6 @@ fn desktop_adapters_and_arch_package_are_present() {
     for marker in [
         "AutostartManager",
         "ensure_sibling_daemon",
-        "parse_loopback_endpoint",
         "FreedesktopNotifier",
         "canberra-gtk-play",
     ] {

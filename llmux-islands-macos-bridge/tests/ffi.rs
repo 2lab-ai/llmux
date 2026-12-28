@@ -128,7 +128,7 @@ fn fetch_request_id(effects: &Value) -> String {
 
 #[test]
 fn first_dispatch_is_decodable_and_dashboard_is_request_correlated() {
-    assert_eq!(llmux_islands_bridge_abi_version(), 1);
+    assert_eq!(llmux_islands_bridge_abi_version(), 2);
     let handle = new_bridge(&json!({
         "connection": {
             "endpoint_display": "https://user:must-not-leak@example.com/?api_key=hidden",

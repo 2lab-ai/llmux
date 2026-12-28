@@ -22,7 +22,7 @@ final class GlanceAttentionTests: XCTestCase {
         )
     }
 
-    private func resolve(_ records: [LlmuxAccountRecord]) -> [GlanceAttention] {
+    private func resolve(_ records: [LlmuxAccountRecord]?) -> [GlanceAttention] {
         GlanceResolver.resolve(records: records)
     }
 
@@ -30,6 +30,11 @@ final class GlanceAttentionTests: XCTestCase {
 
     func testHealthyIsCompletelyQuiet() {
         XCTAssertTrue(resolve([record("a", sevenDay: 0.10)]).isEmpty)
+    }
+
+    func testAPollWithoutAnAnswerHasNoRowsUntilTheNextAnswer() {
+        let answer = [record("broken", status: "auth_failed")]
+        XCTAssertEqual([answer, nil, answer].map { resolve($0).count }, [1, 0, 1])
     }
 
     func testAuthComesBeforeLimitBeforeLowQuotaBeforeDegraded() {

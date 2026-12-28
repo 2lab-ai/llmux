@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define LLMUX_ISLANDS_BRIDGE_ABI_VERSION 1u
+#define LLMUX_ISLANDS_BRIDGE_ABI_VERSION 2u
 
 typedef struct LlmuxIslandsBridge LlmuxIslandsBridge;
 

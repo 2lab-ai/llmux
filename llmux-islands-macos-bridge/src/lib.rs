@@ -20,7 +20,7 @@ use llmux_islands_core::{
 };
 use serde::{Deserialize, Serialize};
 
-const ABI_VERSION: u32 = 1;
+const ABI_VERSION: u32 = 2;
 const MAX_OPTIONS_BYTES: usize = 64 * 1024;
 const MAX_ACTION_BYTES: usize = 256 * 1024;
 const MAX_DASHBOARD_BYTES: usize = 32 * 1024 * 1024;
