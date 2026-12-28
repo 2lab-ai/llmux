@@ -1594,10 +1594,16 @@ fn convert_tools(tools: &Value) -> Result<Tools, ProviderError> {
         .as_array()
         .ok_or_else(|| invalid("tools", "expected an array"))?;
     let mut functions = Tools::default();
+    let mut searched_upstream = false;
     for (index, tool) in tools.iter().enumerate() {
         let path = format!("tools[{index}]");
         if !tool.is_object() {
             return Err(invalid(&path, "expected an object"));
+        }
+        let kind = tool["type"].as_str().unwrap_or_default();
+        if kind.starts_with("tool_search_tool_") {
+            searched_upstream = true;
+            continue;
         }
         let name = tool
             .get("name")
@@ -1637,6 +1643,11 @@ fn convert_tools(tools: &Value) -> Result<Tools, ProviderError> {
             &mut functions.ready
         };
         group.push(Value::Object(function));
+    }
+    // Anthropic's own search has no counterpart here, and nothing else would
+    // load the deferred tools: the model gets them all.
+    if searched_upstream {
+        functions.ready.append(&mut functions.deferred);
     }
     Ok(functions)
 }
@@ -2543,6 +2554,18 @@ mod tests {
             assert_eq!(names(&upstream["tools"]), tools);
             let input = upstream["input"].as_array().unwrap();
             assert!(input.iter().all(|item| item["type"] != "additional_tools"));
+        }
+    }
+
+    /// A client can leave the search to Anthropic's servers instead.
+    #[test]
+    fn deferred_tools_are_all_sent_when_only_anthropic_could_search_them() {
+        for flavor in [Codex, Grok] {
+            let mut body = tool_search_request(1);
+            let search = json!({"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"});
+            body["tools"][1] = search;
+            let sent = names(&build(&body, flavor)["tools"]).join(" ");
+            assert_eq!(sent, "Bash DeferredToolPlaceholder");
         }
     }
 

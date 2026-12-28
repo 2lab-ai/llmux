@@ -195,6 +195,10 @@ goes upstream from the reference on, once:
 
 The result reads `Loaded: <name>`. A reference to a tool that is not in `tools` is a 400, and
 a deferred tool that nothing refers to is not sent (Claude Code adds such a placeholder).
+With Anthropic's server-side search (`tool_search_tool_*`) in `tools`, every tool is sent from
+the start: nothing here could run that search.
+After a compaction no reference is left. Claude Code then tells the model to load the tool
+again (2.1.358, local mock, 2026-12-28).
 
 Before, llmux refused the reference with a 400. Claude Code 2.1.358 tried again a few times, then
 turned its tool search off for the session: it put every tool in `tools` and rewrote the first
