@@ -3,6 +3,7 @@
 
 pub mod migrate;
 pub mod schema;
+mod unknown;
 
 use std::fs;
 use std::io::Write as _;
@@ -337,7 +338,8 @@ pub fn save(config: &Config) -> Result<(), ConfigError> {
     save_path(&config_path()?, config)
 }
 
-/// [`save`] against an explicit path.
+/// [`save`] against an explicit path. Keys of the file that this version does
+/// not know stay in it ([`unknown`]).
 pub fn save_path(path: &Path, config: &Config) -> Result<(), ConfigError> {
     config
         .claude_code
@@ -366,7 +368,13 @@ pub fn save_path(path: &Path, config: &Config) -> Result<(), ConfigError> {
         ulid::Ulid::new()
     ));
 
-    let mut data = serde_json::to_vec_pretty(config)?;
+    let kept = fs::read_to_string(path)
+        .ok()
+        .and_then(|file| unknown::keep(&file, config));
+    let mut data = match &kept {
+        Some(merged) => serde_json::to_vec_pretty(merged)?,
+        None => serde_json::to_vec_pretty(config)?,
+    };
     data.push(b'\n');
 
     let result = write_tmp_and_rename(&tmp, path, &data);

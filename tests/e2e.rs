@@ -7398,6 +7398,10 @@ async fn compatibility_grok_strict_mode_rejects_thinking_config() {
     compat_strict_rejects_thinking_config(CompatFlavor::Grok).await;
 }
 
+#[path = "e2e/config_file.rs"]
+mod config_file;
+#[path = "e2e/hang_up.rs"]
+mod hang_up;
 #[path = "e2e/translated_controls.rs"]
 mod translated_controls;
 

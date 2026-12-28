@@ -4,7 +4,7 @@
 
 llmux stores local configuration at `~/.config/llmux.json` by default. It respects `$XDG_CONFIG_HOME`, and `$LLMUX_CONFIG` can point at a different file.
 
-The config file is written with mode `0600`. Updates use atomic read-merge-write so the daemon and CLI can safely change different parts of the config while llmux is running.
+The config file is written with mode `0600`. Updates use atomic read-merge-write so the daemon and CLI can safely change different parts of the config while llmux is running. A stable and a preview version can share the file: each keeps the keys it does not know when it saves (the keys of the file are then in alphabetical order). The exceptions are the `claude_code` and `agy` sections, where a version refuses to load a key it does not know.
 
 ### Files beside the config
 

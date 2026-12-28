@@ -303,15 +303,17 @@ test('request filters distinguish inflight, failures, empty results and each ing
   const doc = { activity: { in_flight: [{ id: 1, started_at_ms: 100, model: 'Gpt', endpoint: 'google' }],
     completed: [{ id: 2, status: 200, duration_ms: 20, at_ms: 50, endpoint: 'open_ai', tokens: { output: 50 } },
       { id: 3, status: 401, at_ms: 80, duration_ms: 1000, account: 'codex:a', tokens: { output: 10 } },
-      { id: 4, status: 200, aborted: true, at_ms: 70, duration_ms: 40 }] } };
+      { id: 4, status: 200, aborted: true, at_ms: 70, duration_ms: 40 },
+      { id: 5, status: 499, at_ms: 40, duration_ms: 40 }] } }; // the client hung up: over, not failed
   const ids = opts => activityRows(doc, opts).map(r => r.id);
-  assert.deepEqual(ids({}), [1, 3, 4, 2]);
-  assert.deepEqual(ids({ sort: 'output' }), [2, 3, 1, 4]);
+  assert.deepEqual(ids({}), [1, 3, 4, 2, 5]);
+  assert.deepEqual(ids({ status: 'done' }), [2, 5]);
+  assert.deepEqual(ids({ sort: 'output' }), [2, 3, 1, 4, 5]);
   assert.deepEqual(ids({ status: 'failed' }), [3, 4]);
   assert.deepEqual(ids({ status: 'running', q: 'GPT' }), [1]);
   assert.deepEqual(ids({ q: 'nope' }), []);
   assert.deepEqual(ids({ q: 'CODEX:' }), [3]);
-  assert.deepEqual(activityRows(doc, {}).map(requestOrigin), ['Google', 'Anthropic', 'Anthropic', 'OpenAI']);
+  assert.deepEqual(activityRows(doc, {}).map(requestOrigin), ['Google', 'Anthropic', 'Anthropic', 'OpenAI', 'Anthropic']);
   assert.equal(sessionIdOf({ user_id: JSON.stringify({ session_id: sid }) }), sid);
   assert.equal(sessionIdOf({ user_id: 'not valid' }), null);
   assert.equal(sessionIdOf({ user_id: '{"session_id":"../api"}' }), null);
@@ -418,7 +420,7 @@ test('the board says when a cost uses a default rate, to administrators only', (
 function requestRenderer() {
   // Exercise the actual row renderer without loading the browser-only icon bundle.
   const source = readFileSync(new URL('../public/activity.js', import.meta.url), 'utf8');
-  const context = { window:{}, icon:() => '', requestOrigin, sessionIdOf };
+  const context = { window:{}, icon:() => '', requestOrigin, requestState: shell.requestState, sessionIdOf };
   runInNewContext(readFileSync(new URL('../public/core.js', import.meta.url), 'utf8'), context);
   return runInNewContext(source.replace(/^import .*;$/gm, '').replace(/^export /gm, '') + '\n({requestRow, copyText})', context);
 }

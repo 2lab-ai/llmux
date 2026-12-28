@@ -296,6 +296,15 @@ test('request pages walk older by cursor without repeats or gaps while new reque
   assert.equal(requestPage(live, { limit: 9999 }).limit, 200);
 });
 
+test('a request its client left is no error of the session', () => {
+  const ix = new SessionIndex();
+  const now = Date.now();
+  const sid = '33333333-3333-4333-8333-333333333333';
+  [200, 499, 502].forEach((status, i) => ix.addRow({ id: i, at_ms: now - 1000 + i, tenant: 'local',
+    user_id: JSON.stringify({ session_id: sid }), msg_kind: 'user', model: 'm', status }));
+  assert.equal(ix.card(ix.get(sid)).errors, 1);
+});
+
 test('a session keeps its newest 4000 requests and counts the older ones it let go', () => {
   const ix = new SessionIndex();
   const sid = '33333333-3333-3333-3333-333333333333';

@@ -59,6 +59,8 @@ pub enum ScriptedResponse {
     ClientError { status: u16, body: String },
     /// A client error whose connection breaks inside the body.
     ClientErrorCut { status: u16 },
+    /// Takes the request and never answers, not even with headers.
+    Silent,
 }
 
 impl ScriptedResponse {
@@ -400,6 +402,7 @@ async fn catch_all(
             .header("x-request-id", "req_mock_4xx")
             .body(axum::body::Body::from(body))
             .expect("4xx response"),
+        ScriptedResponse::Silent => std::future::pending().await,
         ScriptedResponse::ClientErrorCut { status } => {
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
             tokio::spawn(async move {

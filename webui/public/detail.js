@@ -429,7 +429,7 @@ export function createDetail(ctx, onClose, hostName) {
   const runOf = (r) => ({
     id: `${r.id}:${r.at_ms}`,
     title: `${KIND_LABEL[r.msg_kind] || r.msg_kind || '요청'} · ${modelShort(r.model)}${r.effort ? ' · ' + r.effort : ''} · #${r.id}`,
-    status: r.status >= 400 || r.aborted ? 'failed' : 'done',
+    status: r.aborted || (r.status >= 400 && r.status !== 499) ? 'failed' : 'done', // 499: the client hung up
     startedAt: r.at_ms - (r.duration_ms || 0), endedAt: r.at_ms, durationMs: r.duration_ms,
     tokens: r.tokens ? { input: X.count(r.tokens, 'input'), output: X.count(r.tokens, 'output'), cacheRead: r.tokens.cache_read, cacheWrite: r.tokens.cache_creation } : undefined,
     costUsd: r.costIncomplete && !r.cost ? undefined : r.cost, approx: r.costIncomplete || r.cost_usd == null || !!r.group_rate,

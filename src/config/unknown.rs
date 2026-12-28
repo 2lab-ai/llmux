@@ -1,0 +1,148 @@
+//! The keys of `llmux.json` this version does not know.
+//!
+//! llmux versions share the file (a stable daemon, a preview CLI), and a save
+//! writes all of it from [`Config`], which holds only what this version can
+//! read. What it cannot read is taken over from the file, or the older version
+//! would delete the settings of the newer one.
+
+use serde::Deserialize as _;
+use serde_json::Value;
+
+use super::Config;
+
+/// Keys llmux itself retired: no version reads them any more, so the next
+/// save drops them.
+const RETIRED: [&str; 2] = ["event", "five_hour_max"];
+
+/// `config` as JSON, with the unknown keys of `file` at the places they had.
+/// `None` when it has none: then `config` is written as it is.
+pub(super) fn keep(file: &str, config: &Config) -> Option<Value> {
+    let file: Value = serde_json::from_str(file).ok()?;
+    // What this version reads from the file and would write back. A key that
+    // is missing here is unknown, or at its default and means nothing.
+    let known = serde_json::to_value(Config::deserialize(&file).ok()?).ok()?;
+    let mut saved = serde_json::to_value(config).ok()?;
+    merge(&file, &known, &mut saved).then_some(saved)
+}
+
+/// Copy into `saved` what `file` has and `known` lacks; returns whether there
+/// was anything. What `known` has and `saved` lacks was removed on purpose: it
+/// stays away, with the unknown keys inside it.
+fn merge(file: &Value, known: &Value, saved: &mut Value) -> bool {
+    let mut found = false;
+    match (file, known, saved) {
+        (Value::Object(file), Value::Object(known), Value::Object(saved)) => {
+            for (key, value) in file {
+                match (known.get(key), saved.get_mut(key)) {
+                    (Some(known), Some(saved)) => found |= merge(value, known, saved),
+                    (None, None) if !RETIRED.contains(&key.as_str()) => {
+                        saved.insert(key.clone(), value.clone());
+                        found = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Entries move when another one is added or removed, so each saved
+        // entry takes from the one of the file with the same identity.
+        (Value::Array(file), Value::Array(known), Value::Array(saved)) => {
+            for saved in saved {
+                let Some(id) = identity(saved).map(str::to_string) else {
+                    continue;
+                };
+                let mut pairs = file.iter().zip(known);
+                if let Some((file, known)) = pairs.find(|(_, k)| identity(k) == Some(&id)) {
+                    found |= merge(file, known, saved);
+                }
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
+/// What names an entry of a list: `id` for client keys and event banners,
+/// `name` for accounts, `digest` for retired secrets.
+fn identity(entry: &Value) -> Option<&str> {
+    ["id", "name", "digest"]
+        .iter()
+        .find_map(|key| entry.get(key))
+        .and_then(Value::as_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// `file` loaded, changed and saved by this version.
+    fn save(file: &Value, change: impl FnOnce(&mut Config)) -> Option<Value> {
+        let mut config = Config::deserialize(file).expect("loads");
+        change(&mut config);
+        keep(&file.to_string(), &config)
+    }
+
+    fn key(id: &str, extra: Value) -> Value {
+        let mut key = json!({"id": id, "name": "same name", "key_prefix": "lmk-x",
+            "key_digest": "sha256:0", "created_at_ms": 1});
+        for (name, value) in extra.as_object().expect("object") {
+            key[name] = value.clone();
+        }
+        key
+    }
+
+    #[test]
+    fn a_file_without_unknown_keys_is_written_as_before() {
+        let file = serde_json::to_value(Config::default()).expect("json");
+        assert_eq!(save(&file, |c| c.email_anonymous = true), None);
+        // A known key at its default is not an unknown one with a value.
+        let file = json!({"accounts": [], "scheduler": {}});
+        assert_eq!(save(&file, |_| {}), None);
+    }
+
+    /// Each entry keeps its own, also when the list got shorter and the
+    /// entries share a display name.
+    #[test]
+    fn list_entries_keep_their_unknown_keys_when_others_are_removed() {
+        let file = json!({"client_keys": [
+            key("k-1", json!({"color": "red"})),
+            key("k-2", json!({})),
+            key("k-3", json!({"color": "blue",
+                "retired_digests": [{"digest": "sha256:9", "retired_at_ms": 1, "why": "leak"}]})),
+        ]});
+        let saved = save(&file, |c| drop(c.client_keys.remove(0))).expect("unknown keys");
+        let keys = &saved["client_keys"];
+        assert_eq!(keys.as_array().map(Vec::len), Some(2));
+        assert!(keys[0].get("color").is_none(), "{keys}");
+        assert_eq!(keys[1]["color"], "blue");
+        assert_eq!(keys[1]["retired_digests"][0]["why"], "leak");
+    }
+
+    /// Keeping what is unknown must not bring back what was removed.
+    #[test]
+    fn a_removed_setting_stays_removed_with_everything_in_it() {
+        let file = json!({
+            "account_limits": {"a": {"seven_day_max": 0.5, "new": 1}, "b": {"new": 2}},
+            "scheduler": {"save_until": 1_800_000_000u64, "new": 3},
+            "remote": {"url": "https://example.com"},
+        });
+        let saved = save(&file, |c| {
+            c.account_limits.remove("a");
+            c.scheduler.save_until = None;
+        })
+        .expect("unknown keys");
+        assert_eq!(saved["account_limits"], json!({"b": {"new": 2}}));
+        assert!(saved["scheduler"].get("save_until").is_none());
+        assert_eq!(saved["scheduler"]["new"], 3);
+    }
+
+    #[test]
+    fn a_retired_key_goes_with_the_next_save() {
+        let file = json!({"event": {"id": "x"}, "scheduler": {"five_hour_max": 0.5}, "new": 1});
+        let saved = save(&file, |_| {}).expect("one unknown key");
+        assert_eq!(saved["new"], 1);
+        assert!(saved.get("event").is_none());
+        assert!(saved["scheduler"].get("five_hour_max").is_none());
+    }
+}

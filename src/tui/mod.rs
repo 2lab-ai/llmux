@@ -31,7 +31,9 @@ pub(crate) mod triage;
 mod ui;
 pub(crate) mod view;
 
-pub use event::{ActivityEvent, Endpoint, MissingCounts, SubUsage, TokenCounts};
+pub use event::{
+    ActivityEvent, Endpoint, MissingCounts, SubUsage, TokenCounts, CLIENT_CLOSED_REQUEST,
+};
 
 /// Bound for the proxy→dashboard activity channel (`try_send` +
 /// drop-on-full on the sender side, so a stalled dashboard never

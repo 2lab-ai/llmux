@@ -91,7 +91,7 @@ A row shows the account's plan, its state, its quota, its reset credits and the 
 
 ### Requests
 
-One row per request, running ones on top. The number at the left edge is the status of a failed one. The selected request is explained beside the list, with why it failed, its timing and what each kind of token cost (only the total when a [configured price](configuration.md#reference-price-overrides-pricing) makes the parts not add up to it); `Enter` opens the recorded request and answer ([viewer](#raw-requestresponse-viewer)); nothing is recorded for a request that failed before the provider answered.
+One row per request, running ones on top. The number at the left edge is the status of a failed one; `cut` marks one whose client hung up before it got an answer (recorded as status 499, not counted as a failure in the header or by `status:err`). The selected request is explained beside the list, with why it failed, its timing and what each kind of token cost (only the total when a [configured price](configuration.md#reference-price-overrides-pricing) makes the parts not add up to it); `Enter` opens the recorded request and answer ([viewer](#raw-requestresponse-viewer)); nothing is recorded for a request that failed before the provider answered.
 
 ![Requests: the list, and the selected request with its timing and what its tokens cost](../screenshots/llmux-dashboard-requests.png)
 

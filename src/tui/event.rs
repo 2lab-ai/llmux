@@ -206,6 +206,16 @@ impl SubUsage {
     }
 }
 
+/// The recorded status of a request whose client hung up before it got an
+/// answer. Nobody received it; the number is nginx's "client closed request".
+pub const CLIENT_CLOSED_REQUEST: u16 = 499;
+
+/// Whether a request with this status failed. One whose client hung up did
+/// not: that says nothing about the providers.
+pub(crate) fn is_failure(status: u16) -> bool {
+    status >= 400 && status != CLIENT_CLOSED_REQUEST
+}
+
 /// One observable proxy/scheduler happening, rendered into the activity log.
 ///
 /// `id` correlates the started → routed → finished lifecycle of a single

@@ -203,12 +203,15 @@ export function sessionIdOf(row) {
   return validUuid(sid) ? sid : null;
 }
 
+/** 499: the client hung up before it got an answer. Nothing failed. */
+export const requestState = r => r.live ? 'running' : r.aborted || (r.status >= 400 && r.status !== 499) ? 'failed' : 'done';
+
 export function activityRows(doc, filters) {
   const q = filters.q?.trim().normalize().toLowerCase();
   const rows = [];
   for (const [items, live] of [[doc.activity.in_flight, true], [doc.activity.completed, false]]) {
     for (const r of items) {
-      const status = live ? 'running' : r.aborted || r.status >= 400 ? 'failed' : 'done';
+      const status = requestState({ ...r, live });
       if (filters.status && filters.status !== status) continue;
       if (q && !matches([r.id, r.model, r.account, r.msg_kind, r.kind, r.client_name, r.tenant, r.status,
         r.path, requestOrigin(r)], q)) continue;
