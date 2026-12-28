@@ -258,6 +258,7 @@ pub struct Route {
 }
 
 impl Route {
+    #[cfg(test)]
     pub fn new(original: &Value) -> Result<Self, &'static str> {
         Self::monitor(original, Target::codex("luna", Some("medium".into())))
     }

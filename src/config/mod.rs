@@ -331,13 +331,8 @@ pub fn load_or_init_path(path: &Path) -> Result<Config, ConfigError> {
     Ok(config)
 }
 
-/// Atomically persist `config` (write temp file mode 0600 in the same
-/// directory, fsync, then rename over the target).
-pub fn save(config: &Config) -> Result<(), ConfigError> {
-    save_path(&config_path()?, config)
-}
-
-/// [`save`] against an explicit path.
+/// Atomically persist `config`: write a temp file (mode 0600) in the same
+/// directory, fsync, then rename it over `path`.
 pub fn save_path(path: &Path, config: &Config) -> Result<(), ConfigError> {
     config
         .claude_code
@@ -2087,7 +2082,6 @@ mod tests {
         for (name, theme) in [("classic", TuiTheme::Classic), ("new", TuiTheme::New)] {
             let config = load(&format!(r#"{{ "tui_theme": "{name}" }}"#)).expect(name);
             assert_eq!(config.tui_theme, Some(theme));
-            assert_eq!(theme.as_str(), name);
             let raw = after_a_write();
             assert!(raw.contains(&format!(r#""tui_theme": "{name}""#)), "{raw}");
         }

@@ -164,8 +164,8 @@ pub fn eligibility(
 ///
 /// `eligibility` is the public, non-degraded-cooldown form (`heuristic_degraded
 /// = false`) used everywhere display/status care about the real cooldown; the
-/// selection path ([`pick`], `commit_switch`, `lease_for`) calls this directly
-/// with the degraded flag when [`heuristic_degraded_mode`] holds.
+/// selection path ([`pick`], `commit_switch_in`, `lease_in`) calls this directly
+/// with the degraded flag when [`heuristic_degraded_mode_in`] holds.
 pub fn gate(
     account: &AccountSnapshot,
     params: &SelectParams,
@@ -220,7 +220,7 @@ pub fn gate(
 /// Scope-aware eligibility gate (fable-usage W2, the core U8 mechanism). Layers
 /// the Fable-scope checks ON TOP of the account-wide [`gate`], so:
 ///
-/// - The account-wide gate runs first and unchanged: no AccountWide cooldown,
+/// - The account-wide gate runs first and unchanged: no account-wide cooldown,
 ///   auth-healthy, under the 7d ceiling, not stale.
 /// - THEN, for a [`RequestScope::Fable`] request ONLY, the account is also
 ///   refused if it holds a live Fable-scoped cooldown ([`IneligibleReason::
@@ -405,19 +405,8 @@ pub fn headers_only_mode_in(
 /// this mode the heuristic cooldown gate is dropped. RetryAfter parks,
 /// AuthUnhealthy, and real-quota (7d over threshold) STILL gate.
 ///
-/// `group` scopes the decision exactly like [`headers_only_mode`]: a heuristic
-/// lockout in one backend group must not flip another group into degraded mode.
-pub fn heuristic_degraded_mode(
-    snapshot: &PoolSnapshot,
-    params: &SelectParams,
-    group: Option<BackendGroup>,
-    now: SystemTime,
-) -> bool {
-    heuristic_degraded_mode_in(snapshot, params, &Lane::shared(group), now)
-}
-
-/// Lane-aware [`heuristic_degraded_mode`]: a heuristic lockout in one lane
-/// must not flip another lane into degraded mode.
+/// `lane` scopes the decision exactly like [`headers_only_mode_in`]: a heuristic
+/// lockout in one lane must not flip another into degraded mode.
 pub fn heuristic_degraded_mode_in(
     snapshot: &PoolSnapshot,
     params: &SelectParams,
@@ -449,7 +438,7 @@ pub fn heuristic_degraded_mode_in(
     !any_eligible && any_heuristic_only
 }
 
-/// Count of in-group accounts this request could lease IF the transient
+/// Count of `lane`'s accounts this request could lease IF the transient
 /// heuristic cooldowns were ignored — i.e. how many accounts a retry-after-less
 /// 429 burst can sweep before the pool is genuinely out of candidates. Counts
 /// via [`gate_scoped`] with `heuristic_degraded = true`, so paused / auth-dead /
@@ -457,23 +446,12 @@ pub fn heuristic_degraded_mode_in(
 /// still gate in degraded mode) — only the Heuristic cooldown is looked through.
 ///
 /// The forward loop uses this to detect "I have now 429-swept every candidate in
-/// this request" and pace instead of hammer: [`heuristic_degraded_mode`] keeps
+/// this request" and pace instead of hammer: [`heuristic_degraded_mode_in`] keeps
 /// handing out leases THROUGH the heuristic cooldown gate, so for a non-Fable
 /// burst the pool never reaches `Exhausted` and the #83 grace-park budget path is
 /// unreachable (2026-07-13T23:01Z incident: one opus-4-8 request swept 8 accounts
 /// 13× in ~8s and 502'd the client while the upstream burst cleared ~20-30s
 /// later). `headers_only` mirrors what the degraded selection path sees.
-pub fn degraded_candidate_count(
-    snapshot: &PoolSnapshot,
-    params: &SelectParams,
-    group: Option<BackendGroup>,
-    scope: RequestScope,
-    now: SystemTime,
-) -> usize {
-    degraded_candidate_count_in(snapshot, params, &Lane::shared(group), scope, now)
-}
-
-/// Lane-aware [`degraded_candidate_count`]: counts `lane`'s members only.
 pub fn degraded_candidate_count_in(
     snapshot: &PoolSnapshot,
     params: &SelectParams,
@@ -519,48 +497,39 @@ pub fn lane_mode(
         .unwrap_or(params.mode)
 }
 
-/// THE selection algorithm (FR3): gate, then rank eligible accounts by
-/// soonest 7d `resets_at` (use-it-or-lose-it), then stable id order.
-///
-/// Stickiness contract: if the group's `current` is still eligible this
-/// returns `Stay` even when another account would rank higher. A missing 7d
-/// window means a cold account (utilization 0, immediately eligible).
-///
-/// `group` scopes selection to one backend group when `Some` (routing on):
-/// only same-group accounts are eligible, stickiness keys off that group's
-/// current slot, and the codex `tier`-last rank rule becomes a no-op (every
-/// candidate is already in-group). `None` (routing off) keeps the legacy
-/// behavior: all accounts considered, the single legacy current slot, codex
-/// kept as the cross-group overflow tier.
+/// [`pick_in`] for a shared lane and a request that is not for Fable.
+#[cfg(test)]
 pub fn pick(
     snapshot: &PoolSnapshot,
     params: &SelectParams,
     group: Option<BackendGroup>,
     now: SystemTime,
 ) -> Decision {
-    pick_scoped(snapshot, params, group, now, RequestScope::NonFable)
+    pick_in(
+        snapshot,
+        params,
+        &Lane::shared(group),
+        now,
+        RequestScope::NonFable,
+    )
 }
 
-/// Scope-aware [`pick`] (fable-usage W2): identical selection, but the
-/// eligibility filter and the stickiness re-check use [`gate_scoped`] with the
-/// request's [`RequestScope`], so a Fable request excludes Fable-cooling /
-/// Fable-critical accounts (and switches off a Fable-dead sticky current) while
-/// non-Fable selection is unchanged. `RequestScope::NonFable` reproduces the
-/// pre-W2 [`pick`] exactly.
-pub fn pick_scoped(
-    snapshot: &PoolSnapshot,
-    params: &SelectParams,
-    group: Option<BackendGroup>,
-    now: SystemTime,
-    scope: RequestScope,
-) -> Decision {
-    pick_in(snapshot, params, &Lane::shared(group), now, scope)
-}
-
-/// Lane-aware [`pick_scoped`]: only `lane`'s members are candidates,
-/// stickiness and the manual pin key off the lane's own slot, and the mode is
-/// [`lane_mode`] for the lane's pool. The codex tier rule still reads the
-/// lane's group.
+/// THE selection algorithm (FR3): gate, then rank eligible accounts by
+/// soonest 7d `resets_at` (use-it-or-lose-it), then stable id order.
+///
+/// Stickiness contract: if the lane's current account is still eligible this
+/// returns `Stay` even when another account would rank higher. A missing 7d
+/// window means a cold account (utilization 0, immediately eligible).
+///
+/// Only `lane`'s members are candidates, stickiness and the manual pin key off
+/// the lane's own slot, and the mode is [`lane_mode`] for the lane's pool. In a
+/// lane with a group the codex `tier`-last rank rule is a no-op. A lane without
+/// one (routing off) considers all accounts, with codex kept as the overflow
+/// tier.
+///
+/// `scope` picks the gate ([`gate_scoped`]): a Fable request excludes
+/// Fable-cooling / Fable-critical accounts and switches off a Fable-dead sticky
+/// current. Other requests ignore both.
 pub fn pick_in(
     snapshot: &PoolSnapshot,
     params: &SelectParams,
@@ -816,51 +785,6 @@ pub fn kept_account<'a>(
     })
 }
 
-/// THE next-in-line account for a scope: the one `pick` would switch to if the
-/// scope's current became ineligible — the best eligible candidate that is NOT
-/// the current slot. `None` when the scope has no other eligible account. Pure,
-/// reusing the same `eligibility` gate + `rank` comparator as [`pick`], so the
-/// displayed "next" can never disagree with the selector. With `group` `Some`
-/// the search is scoped to that backend group (per-group `next` lines).
-pub fn next_in_line(
-    snapshot: &PoolSnapshot,
-    params: &SelectParams,
-    now: SystemTime,
-    group: Option<BackendGroup>,
-) -> Option<AccountId> {
-    next_in_line_in(snapshot, params, now, &Lane::shared(group))
-}
-
-/// Lane-aware [`next_in_line`]: the next account among `lane`'s members.
-pub fn next_in_line_in(
-    snapshot: &PoolSnapshot,
-    params: &SelectParams,
-    now: SystemTime,
-    lane: &Lane,
-) -> Option<AccountId> {
-    let headers_only = headers_only_mode_in(snapshot, params, lane, now);
-    // The per-group "next" line is a display reader over the non-Fable current.
-    let current = snapshot.current_in(lane, RequestScope::NonFable);
-    if lane_mode(snapshot, params, &lane.pool) == crate::config::SchedulerMode::RoundRobin {
-        let eligible: Vec<&AccountSnapshot> = snapshot
-            .accounts
-            .iter()
-            .filter(|a| in_lane(a, lane))
-            .filter(|a| Some(&a.id) != current)
-            .filter(|a| eligibility(a, params, now, headers_only).is_none())
-            .collect();
-        return round_robin_next(snapshot, &eligible, current).map(|a| a.id.clone());
-    }
-    snapshot
-        .accounts
-        .iter()
-        .filter(|a| in_lane(a, lane))
-        .filter(|a| Some(&a.id) != current)
-        .filter(|a| eligibility(a, params, now, headers_only).is_none())
-        .min_by(|a, b| rank(a, b, params, lane.group, now))
-        .map(|a| a.id.clone())
-}
-
 /// The weekly window length — the horizon over which 7d-reset perishability
 /// ramps. An account whose 7d window resets a full `SEVEN_DAY_PERIOD` from now
 /// (a just-started window) is maximally non-perishable (urgency 1.0); one whose
@@ -1052,7 +976,18 @@ fn live_reset(window: &Option<super::window::QuotaWindow>, now: SystemTime) -> O
     window.filter(|w| !w.is_expired(now)).map(|w| w.resets_at)
 }
 
-/// THE display order (B1): indices into `snapshot.accounts`, sorted by the
+/// [`selection_order_where`] over all accounts.
+#[cfg(test)]
+pub fn selection_order(
+    snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    now: SystemTime,
+) -> Vec<usize> {
+    selection_order_where(snapshot, params, now, |_| true)
+}
+
+/// THE display order (B1) of the accounts `keep` admits: indices into
+/// `snapshot.accounts`, sorted by the
 /// scheduler's actual preference —
 ///
 /// 1. the currently selected account first (even if it just became
@@ -1064,17 +999,9 @@ fn live_reset(window: &Option<super::window::QuotaWindow>, now: SystemTime) -> O
 /// Pure over the same inputs as [`pick`] and reusing the same `eligibility`
 /// gate + `rank` comparator, so the TUI / status output can never disagree
 /// with the selector.
-pub fn selection_order(
-    snapshot: &PoolSnapshot,
-    params: &SelectParams,
-    now: SystemTime,
-) -> Vec<usize> {
-    selection_order_where(snapshot, params, now, |_| true)
-}
-
-/// [`selection_order`] over the accounts `keep` admits, by the same rules
-/// (current first, eligible by rank or the round-robin rotation over the
-/// whole roster, ineligible last in roster order).
+///
+/// In round-robin mode the eligible accounts follow the rotation over the whole
+/// roster instead of the rank.
 fn selection_order_where(
     snapshot: &PoolSnapshot,
     params: &SelectParams,
@@ -1125,47 +1052,12 @@ fn selection_order_where(
         .collect()
 }
 
-/// THE per-group display order: [`selection_order`] restricted to ONE
-/// [`BackendGroup`] and scoped to that group throughout —
-///
-/// 1. the account the scheduler would serve for this group RIGHT NOW,
-/// 2. then the group's other eligible accounts in the order the scheduler
-///    would take them next (round-robin: group-roster order after the head,
-///    wrapping),
-/// 3. then the group's ineligible accounts, last, in stable config order.
-///
-/// Parity contract: the head is not re-derived from a display rule, it is
-/// [`pick_scoped`]'s own decision for the group ([`Decision::Stay`] → the
-/// group's current slot, [`Decision::Switch`] → the target,
-/// [`Decision::Exhausted`] → no head at all), and the tail reuses the gate flags
-/// ([`headers_only_mode`] + [`heuristic_degraded_mode`], both scoped to this
-/// group) and the SAME comparator (`ranked`) the selector ran. So the table
-/// cannot disagree with the daemon in any regime the display used to miss:
-/// an ineligible current (auth-broken / exhausted) is abandoned into the tail
-/// exactly as the selector abandons it, heuristic-degraded mode orders by
-/// soonest-freed cooldown, a clearly-better challenger (SWITCH_MARGIN) heads
-/// the list, and a live manual pin (issue #122) heads it even when the pinned
-/// account fails the display gate.
-///
-/// The display is a reader over the non-Fable lane ([`RequestScope::NonFable`]),
-/// like every other status surface. Returned indices point into
-/// `snapshot.accounts` (not into the group's member list), so a caller can
-/// concatenate the groups into one display order. Pure — no IO, no clock.
-pub fn group_selection_order(
-    snapshot: &PoolSnapshot,
-    params: &SelectParams,
-    group: BackendGroup,
-    now: SystemTime,
-) -> Vec<usize> {
-    lane_selection_order(snapshot, params, &Lane::shared(Some(group)), now)
-}
-
 /// The `accounts` order of `/llmux/status` and the dashboard document
-/// (`.prd/28` scenario 8): the `shared` members in [`selection_order`]'s
+/// (`.prd/28` scenario 8): the `shared` members in [`selection_order_where`]'s
 /// order, then one block per other lane of [`PoolSnapshot::lanes`] that has
 /// members, each [`lane_selection_order`] for that lane (headed by
 /// [`pick_in`]'s own decision, in that lane's mode). With no account outside
-/// `shared` this is exactly [`selection_order`], so a setup without pools
+/// `shared` this is exactly that order, so a setup without pools
 /// lists its accounts as it always did.
 pub fn accounts_order(
     snapshot: &PoolSnapshot,
@@ -1206,8 +1098,31 @@ pub fn lanes_selection_order(
         .collect()
 }
 
-/// Lane-aware [`group_selection_order`]: the same order over `lane`'s members,
-/// headed by [`pick_in`]'s own decision for the lane.
+/// THE display order of one lane's accounts —
+///
+/// 1. the account the scheduler would serve for this lane RIGHT NOW,
+/// 2. then the lane's other eligible accounts in the order the scheduler
+///    would take them next (round-robin: roster order after the head,
+///    wrapping),
+/// 3. then the lane's ineligible accounts, last, in stable config order.
+///
+/// Parity contract: the head is not re-derived from a display rule, it is
+/// [`pick_in`]'s own decision for the lane ([`Decision::Stay`] → the
+/// lane's current slot, [`Decision::Switch`] → the target,
+/// [`Decision::Exhausted`] → no head at all), and the tail reuses the gate flags
+/// ([`headers_only_mode_in`] + [`heuristic_degraded_mode_in`], both scoped to this
+/// lane) and the SAME comparator (`ranked`) the selector ran. So the table
+/// cannot disagree with the daemon in any regime the display used to miss:
+/// an ineligible current (auth-broken / exhausted) is abandoned into the tail
+/// exactly as the selector abandons it, heuristic-degraded mode orders by
+/// soonest-freed cooldown, a clearly-better challenger (SWITCH_MARGIN) heads
+/// the list, and a live manual pin (issue #122) heads it even when the pinned
+/// account fails the display gate.
+///
+/// The display is a reader over the non-Fable slot ([`RequestScope::NonFable`]),
+/// like every other status surface. Returned indices point into
+/// `snapshot.accounts` (not into the lane's member list), so a caller can
+/// concatenate the lanes into one display order. Pure — no IO, no clock.
 pub fn lane_selection_order(
     snapshot: &PoolSnapshot,
     params: &SelectParams,
@@ -1462,7 +1377,7 @@ pub enum ExhaustionKind {
     WindowBlocked,
 }
 
-/// Classify WHY the (group, scope) pool is exhausted right now, plus how many
+/// Classify WHY `lane` is exhausted for `scope` right now, plus how many
 /// accounts the answer speaks for (the honest count for the client-facing
 /// message — never the whole multi-group pool size).
 ///
@@ -1470,19 +1385,8 @@ pub enum ExhaustionKind {
 ///   transiently parked; if at least one such account exists the pool is
 ///   [`ExhaustionKind::CooldownBlocked`] (it recovers when the soonest park
 ///   lapses, regardless of how the rest is gated).
-/// - Otherwise [`ExhaustionKind::WindowBlocked`], counting every in-group
-///   account.
-pub fn classify_exhaustion(
-    snapshot: &PoolSnapshot,
-    params: &SelectParams,
-    group: Option<BackendGroup>,
-    scope: RequestScope,
-    now: SystemTime,
-) -> (ExhaustionKind, usize) {
-    classify_exhaustion_in(snapshot, params, &Lane::shared(group), scope, now)
-}
-
-/// Lane-aware [`classify_exhaustion`]: classifies and counts `lane`'s members.
+/// - Otherwise [`ExhaustionKind::WindowBlocked`], counting every account of the
+///   lane.
 pub fn classify_exhaustion_in(
     snapshot: &PoolSnapshot,
     params: &SelectParams,
@@ -1515,9 +1419,7 @@ pub fn classify_exhaustion_in(
                     .scoped_cooldowns
                     .iter()
                     .filter(|c| match scope {
-                        RequestScope::Fable => {
-                            c.scope.matches_label(crate::routing::FABLE_SCOPE_LABEL)
-                        }
+                        RequestScope::Fable => c.parks(crate::routing::FABLE_SCOPE_LABEL),
                         _ => false,
                     })
                     .filter_map(|c| c.until.duration_since(now).ok())
@@ -1555,9 +1457,7 @@ pub fn classify_exhaustion_in(
 mod tests {
     use super::*;
     use crate::scheduler::window::{LimitSeverity, QuotaWindow, ScopedQuotaWindow, WindowSource};
-    use crate::scheduler::{
-        Cooldown429Reason, CooldownScope, CooldownSource, LaneSlot, ModelScopedCooldown,
-    };
+    use crate::scheduler::{Cooldown429Reason, CooldownSource, LaneSlot, ModelScopedCooldown};
 
     const HOUR: u64 = 3600;
     const NOW_SECS: u64 = 1_000_000;
@@ -2343,44 +2243,6 @@ mod tests {
         }
     }
 
-    // ---- next_in_line (per-group) ----
-
-    #[test]
-    fn next_in_line_returns_best_eligible_non_current_in_group() {
-        let snap = pool(vec![account("a"), account("b")], Some("a"));
-        assert_eq!(
-            next_in_line(&snap, &params(), now(), Some(BackendGroup::Claude)),
-            Some(id("b"))
-        );
-    }
-
-    #[test]
-    fn next_in_line_is_none_when_group_has_only_its_current() {
-        let snap = pool_groups(vec![codex_account("c")], &[(BackendGroup::Codex, "c")]);
-        assert_eq!(
-            next_in_line(&snap, &params(), now(), Some(BackendGroup::Codex)),
-            None
-        );
-    }
-
-    #[test]
-    fn next_in_line_is_scoped_to_its_own_group() {
-        // claude a(current)+b, codex c(current). Claude's next is b (never the
-        // codex account); codex has no other account so its next is none.
-        let snap = pool_groups(
-            vec![account("a"), account("b"), codex_account("c")],
-            &[(BackendGroup::Claude, "a"), (BackendGroup::Codex, "c")],
-        );
-        assert_eq!(
-            next_in_line(&snap, &params(), now(), Some(BackendGroup::Claude)),
-            Some(id("b"))
-        );
-        assert_eq!(
-            next_in_line(&snap, &params(), now(), Some(BackendGroup::Codex)),
-            None
-        );
-    }
-
     #[test]
     fn codex_ranks_after_cold_anthropic_accounts() {
         // "aaa" would beat "zzz" on the id tiebreak — the codex tier must
@@ -2683,7 +2545,12 @@ mod tests {
         let a = parked("a", CooldownSource::Heuristic, 8);
         let b = parked("b", CooldownSource::Heuristic, 3); // frees soonest
         let snapshot = pool(vec![a, b], None);
-        assert!(heuristic_degraded_mode(&snapshot, &params(), None, now()));
+        assert!(heuristic_degraded_mode_in(
+            &snapshot,
+            &params(),
+            &Lane::shared(None),
+            now()
+        ));
         assert_eq!(
             pick(&snapshot, &params(), None, now()),
             Decision::Switch { to: id("b") },
@@ -2698,7 +2565,12 @@ mod tests {
         let a = parked("a", CooldownSource::Heuristic, 8);
         let b = account("b");
         let snapshot = pool(vec![a, b], None);
-        assert!(!heuristic_degraded_mode(&snapshot, &params(), None, now()));
+        assert!(!heuristic_degraded_mode_in(
+            &snapshot,
+            &params(),
+            &Lane::shared(None),
+            now()
+        ));
         assert_eq!(
             pick(&snapshot, &params(), None, now()),
             Decision::Switch { to: id("b") }
@@ -2712,7 +2584,12 @@ mod tests {
         let a = parked("a", CooldownSource::RetryAfter, 120);
         let b = parked("b", CooldownSource::RetryAfter, 120);
         let snapshot = pool(vec![a, b], None);
-        assert!(!heuristic_degraded_mode(&snapshot, &params(), None, now()));
+        assert!(!heuristic_degraded_mode_in(
+            &snapshot,
+            &params(),
+            &Lane::shared(None),
+            now()
+        ));
         assert!(
             matches!(
                 pick(&snapshot, &params(), None, now()),
@@ -2730,7 +2607,12 @@ mod tests {
         let mut dead = account("b");
         dead.healthy = false;
         let snapshot = pool(vec![a, dead], None);
-        assert!(heuristic_degraded_mode(&snapshot, &params(), None, now()));
+        assert!(heuristic_degraded_mode_in(
+            &snapshot,
+            &params(),
+            &Lane::shared(None),
+            now()
+        ));
         assert_eq!(
             pick(&snapshot, &params(), None, now()),
             Decision::Switch { to: id("a") },
@@ -2748,7 +2630,7 @@ mod tests {
         over.seven_day = Some(window(0.995, HOUR)); // over 0.99 even if unparked
         let snapshot = pool(vec![over], None);
         assert!(
-            !heuristic_degraded_mode(&snapshot, &params(), None, now()),
+            !heuristic_degraded_mode_in(&snapshot, &params(), &Lane::shared(None), now()),
             "a real-quota-over account is not merely heuristic-blocked"
         );
         assert!(matches!(
@@ -2765,7 +2647,12 @@ mod tests {
         let a = parked("a", CooldownSource::Heuristic, 8);
         let b = parked("b", CooldownSource::RetryAfter, 2);
         let snapshot = pool(vec![a, b], None);
-        assert!(heuristic_degraded_mode(&snapshot, &params(), None, now()));
+        assert!(heuristic_degraded_mode_in(
+            &snapshot,
+            &params(),
+            &Lane::shared(None),
+            now()
+        ));
         assert_eq!(
             pick(&snapshot, &params(), None, now()),
             Decision::Switch { to: id("a") }
@@ -2780,10 +2667,10 @@ mod tests {
         let claude = parked("claude", CooldownSource::Heuristic, 5);
         let codex = codex_account("codex");
         let snapshot = pool_groups(vec![claude, codex], &[]);
-        assert!(heuristic_degraded_mode(
+        assert!(heuristic_degraded_mode_in(
             &snapshot,
             &params(),
-            Some(BackendGroup::Claude),
+            &Lane::shared(Some(BackendGroup::Claude)),
             now()
         ));
         assert_eq!(
@@ -2791,10 +2678,10 @@ mod tests {
             Decision::Switch { to: id("claude") }
         );
         // The codex group is not in degraded mode (its account is usable).
-        assert!(!heuristic_degraded_mode(
+        assert!(!heuristic_degraded_mode_in(
             &snapshot,
             &params(),
-            Some(BackendGroup::Codex),
+            &Lane::shared(Some(BackendGroup::Codex)),
             now()
         ));
     }
@@ -3131,8 +3018,6 @@ mod tests {
             Decision::Switch { to: id("ai3") },
             "must switch off ai2 to ai3 (soonest reset), NOT stay or pick dev1"
         );
-        // The displayed "next" agrees with the selector.
-        assert_eq!(next_in_line(&snap, &params(), now(), None), Some(id("ai3")));
         // Full ranked order: current first, then perishable-first.
         let order: Vec<String> = selection_order(&snap, &params(), now())
             .into_iter()
@@ -3254,23 +3139,19 @@ mod tests {
     }
 
     #[test]
-    fn pick_next_and_order_agree_with_no_current() {
-        // With no current slot, pick's target, next_in_line, and the head of
-        // selection_order must all be the same account.
+    fn pick_and_order_agree_with_no_current() {
+        // With no current slot, pick's target and the head of selection_order
+        // must be the same account.
         let snap = pool(diverse_fleet(), None);
         let Decision::Switch { to } = pick(&snap, &params(), None, now()) else {
             panic!("expected an initial switch");
         };
-        assert_eq!(
-            next_in_line(&snap, &params(), now(), None),
-            Some(to.clone())
-        );
         let head = selection_order(&snap, &params(), now())[0];
         assert_eq!(snap.accounts[head].id, to);
     }
 
     /// Parity for the per-group order the accounts table renders: for EVERY
-    /// group the head of `group_selection_order` is the account `pick` would
+    /// group the head of `lane_selection_order` is the account `pick` would
     /// serve for that group — with no current (pick switches) and with a
     /// current it is content to keep (pick stays).
     #[test]
@@ -3290,7 +3171,7 @@ mod tests {
         // group has an empty order and pick reports exhaustion.
         let snap = pool_groups(fleet.clone(), &[]);
         for &group in BackendGroup::ALL {
-            let order = group_selection_order(&snap, &params(), group, now());
+            let order = lane_selection_order(&snap, &params(), &Lane::shared(Some(group)), now());
             match pick(&snap, &params(), Some(group), now()) {
                 Decision::Switch { to } => {
                     assert_eq!(snap.accounts[order[0]].id, to, "group {group:?}");
@@ -3322,7 +3203,7 @@ mod tests {
                 Decision::Stay,
                 "group {group:?}"
             );
-            let order = group_selection_order(&snap, &params(), group, now());
+            let order = lane_selection_order(&snap, &params(), &Lane::shared(Some(group)), now());
             assert_eq!(snap.accounts[order[0]].id.0, expected, "group {group:?}");
         }
     }
@@ -3387,8 +3268,8 @@ mod tests {
         );
     }
 
-    /// Assert the parity contract of [`group_selection_order`] for one
-    /// snapshot: the head IS `pick_scoped`'s literal decision for the group,
+    /// Assert the parity contract of [`lane_selection_order`] for one
+    /// snapshot: the head IS `pick_in`'s literal decision for the group,
     /// and the order is a permutation of the group's members (nothing dropped,
     /// nothing duplicated). Returns the ordered ids for the caller's own
     /// assertions.
@@ -3398,7 +3279,7 @@ mod tests {
         group: BackendGroup,
         label: &str,
     ) -> Vec<String> {
-        let order = group_selection_order(snap, p, group, now());
+        let order = lane_selection_order(snap, p, &Lane::shared(Some(group)), now());
         let mut seen = order.clone();
         seen.sort_unstable();
         seen.dedup();
@@ -3406,7 +3287,13 @@ mod tests {
             .filter(|&i| snap.accounts[i].group == group)
             .collect();
         assert_eq!(seen, members, "{label}: exactly the group's members, once");
-        match pick_scoped(snap, p, Some(group), now(), RequestScope::NonFable) {
+        match pick_in(
+            snap,
+            p,
+            &Lane::shared(Some(group)),
+            now(),
+            RequestScope::NonFable,
+        ) {
             Decision::Stay => assert_eq!(
                 Some(&snap.accounts[order[0]].id),
                 snap.current.get(&LaneSlot::shared(group)),
@@ -3418,7 +3305,8 @@ mod tests {
             ),
             Decision::Exhausted { .. } => {
                 let headers_only = headers_only_mode(snap, p, Some(group), now());
-                let degraded = heuristic_degraded_mode(snap, p, Some(group), now());
+                let degraded =
+                    heuristic_degraded_mode_in(snap, p, &Lane::shared(Some(group)), now());
                 assert!(
                     order.iter().all(|&i| gate_scoped(
                         &snap.accounts[i],
@@ -3439,7 +3327,7 @@ mod tests {
             .collect()
     }
 
-    /// The parity contract in EVERY regime `pick_scoped` has — the display
+    /// The parity contract in EVERY regime `pick_in` has — the display
     /// used to re-derive the head with its own rule (current first, gated on
     /// `eligibility` only) and disagreed with the selector whenever the
     /// current was ineligible, a challenger was clearly better, the group was
@@ -3513,10 +3401,10 @@ mod tests {
             vec![parked("p300", 300), parked("p60", 60), parked("p120", 120)],
             &[(claude, "p300")],
         );
-        assert!(heuristic_degraded_mode(
+        assert!(heuristic_degraded_mode_in(
             &snap,
             &params(),
-            Some(claude),
+            &Lane::shared(Some(claude)),
             now()
         ));
         assert_eq!(
@@ -3565,10 +3453,11 @@ mod tests {
             account("c-c"),
         ];
         let snap = pool_groups(fleet, &[(BackendGroup::Claude, "c-b")]);
-        let ids: Vec<&str> = group_selection_order(&snap, &p, BackendGroup::Claude, now())
-            .into_iter()
-            .map(|i| snap.accounts[i].id.0.as_str())
-            .collect();
+        let ids: Vec<&str> =
+            lane_selection_order(&snap, &p, &Lane::shared(Some(BackendGroup::Claude)), now())
+                .into_iter()
+                .map(|i| snap.accounts[i].id.0.as_str())
+                .collect();
         assert_eq!(ids, vec!["c-b", "c-c", "c-a"], "rotation wraps in-group");
     }
 
@@ -3685,7 +3574,7 @@ mod tests {
     fn fable_cooling(id_: &str, free_in: u64) -> AccountSnapshot {
         let mut a = account(id_);
         a.scoped_cooldowns = vec![ModelScopedCooldown {
-            scope: CooldownScope::ModelScoped("Fable".into()),
+            label: "Fable".into(),
             until: at(NOW_SECS + free_in),
             set_at: at(NOW_SECS),
             reason: Cooldown429Reason::FableSuspectSnapshotMismatch,
@@ -3807,12 +3696,24 @@ mod tests {
         let b = account("b");
         let snap = pool(vec![a, b], Some("a"));
         assert_eq!(
-            pick_scoped(&snap, &params(), None, now(), RequestScope::NonFable),
+            pick_in(
+                &snap,
+                &params(),
+                &Lane::shared(None),
+                now(),
+                RequestScope::NonFable
+            ),
             Decision::Stay,
             "non-Fable stays on the sticky current"
         );
         assert_eq!(
-            pick_scoped(&snap, &params(), None, now(), RequestScope::Fable),
+            pick_in(
+                &snap,
+                &params(),
+                &Lane::shared(None),
+                now(),
+                RequestScope::Fable
+            ),
             Decision::Switch { to: id("b") },
             "Fable switches off the Fable-dead current"
         );
@@ -3825,11 +3726,23 @@ mod tests {
         let a = fable_critical("a");
         let snap = pool(vec![a], None);
         assert!(matches!(
-            pick_scoped(&snap, &params(), None, now(), RequestScope::Fable),
+            pick_in(
+                &snap,
+                &params(),
+                &Lane::shared(None),
+                now(),
+                RequestScope::Fable
+            ),
             Decision::Exhausted { .. }
         ));
         assert_eq!(
-            pick_scoped(&snap, &params(), None, now(), RequestScope::NonFable),
+            pick_in(
+                &snap,
+                &params(),
+                &Lane::shared(None),
+                now(),
+                RequestScope::NonFable
+            ),
             Decision::Switch { to: id("a") },
             "non-Fable capacity is untouched"
         );
@@ -3860,12 +3773,24 @@ mod tests {
         snap.fable_current
             .insert(LaneSlot::shared(BackendGroup::Claude), id("far"));
         assert_eq!(
-            pick_scoped(&snap, &params(), None, now(), RequestScope::Fable),
+            pick_in(
+                &snap,
+                &params(),
+                &Lane::shared(None),
+                now(),
+                RequestScope::Fable
+            ),
             Decision::Switch { to: id("soon") },
             "a full bucket resetting in 3h outranks a camped 93% bucket at 1d14h"
         );
         assert_eq!(
-            pick_scoped(&snap, &params(), None, now(), RequestScope::NonFable),
+            pick_in(
+                &snap,
+                &params(),
+                &Lane::shared(None),
+                now(),
+                RequestScope::NonFable
+            ),
             Decision::Stay,
             "the main lane is untouched by fable perishability"
         );
@@ -3881,7 +3806,13 @@ mod tests {
         let b = account("b");
         let snap = pool(vec![a, b], Some("b"));
         assert_eq!(
-            pick_scoped(&snap, &params(), None, now(), RequestScope::Fable),
+            pick_in(
+                &snap,
+                &params(),
+                &Lane::shared(None),
+                now(),
+                RequestScope::Fable
+            ),
             Decision::Switch { to: id("b") },
             "empty fable slot seeds from the account current, not the ranker's pick"
         );
@@ -3890,7 +3821,13 @@ mod tests {
         snap.fable_current
             .insert(LaneSlot::shared(BackendGroup::Claude), id("b"));
         assert_eq!(
-            pick_scoped(&snap, &params(), None, now(), RequestScope::Fable),
+            pick_in(
+                &snap,
+                &params(),
+                &Lane::shared(None),
+                now(),
+                RequestScope::Fable
+            ),
             Decision::Stay
         );
     }
@@ -3908,7 +3845,13 @@ mod tests {
         snap.fable_current
             .insert(LaneSlot::shared(BackendGroup::Claude), id("anchor"));
         assert_eq!(
-            pick_scoped(&snap, &params(), None, now(), RequestScope::Fable),
+            pick_in(
+                &snap,
+                &params(),
+                &Lane::shared(None),
+                now(),
+                RequestScope::Fable
+            ),
             Decision::Stay,
             "cold is held by anchoring, never hunted"
         );
@@ -3920,7 +3863,13 @@ mod tests {
         snap.fable_current
             .insert(LaneSlot::shared(BackendGroup::Claude), id("anchor"));
         assert_eq!(
-            pick_scoped(&snap, &params(), None, now(), RequestScope::Fable),
+            pick_in(
+                &snap,
+                &params(),
+                &Lane::shared(None),
+                now(),
+                RequestScope::Fable
+            ),
             Decision::Switch { to: id("soon") }
         );
     }
@@ -3937,7 +3886,13 @@ mod tests {
         snap.fable_current
             .insert(LaneSlot::shared(BackendGroup::Claude), id("a"));
         assert_eq!(
-            pick_scoped(&snap, &params(), None, now(), RequestScope::Fable),
+            pick_in(
+                &snap,
+                &params(),
+                &Lane::shared(None),
+                now(),
+                RequestScope::Fable
+            ),
             Decision::Switch { to: id("b") },
             "a paused fable sticky current is abandoned at the next evaluation"
         );
@@ -3978,8 +3933,13 @@ mod tests {
         let mut b = fable_cooling("b", 5);
         b.seven_day = Some(window(0.10, 2 * HOUR));
         let snap = pool(vec![a, b], Some("a"));
-        let (kind, eligible) =
-            classify_exhaustion(&snap, &params(), None, RequestScope::Fable, now());
+        let (kind, eligible) = classify_exhaustion_in(
+            &snap,
+            &params(),
+            &Lane::shared(None),
+            RequestScope::Fable,
+            now(),
+        );
         assert_eq!(eligible, 2);
         match kind {
             ExhaustionKind::CooldownBlocked {
@@ -4000,8 +3960,13 @@ mod tests {
         let mut b = account("b");
         b.seven_day = Some(window(1.0, 24 * HOUR));
         let snap = pool(vec![a, b], Some("a"));
-        let (kind, eligible) =
-            classify_exhaustion(&snap, &params(), None, RequestScope::NonFable, now());
+        let (kind, eligible) = classify_exhaustion_in(
+            &snap,
+            &params(),
+            &Lane::shared(None),
+            RequestScope::NonFable,
+            now(),
+        );
         assert_eq!(kind, ExhaustionKind::WindowBlocked);
         assert_eq!(
             eligible, 2,
@@ -4017,8 +3982,13 @@ mod tests {
         let cooled = fable_cooling("a", 8);
         let capped = fable_critical("b");
         let snap = pool(vec![cooled, capped], Some("a"));
-        let (kind, eligible) =
-            classify_exhaustion(&snap, &params(), None, RequestScope::Fable, now());
+        let (kind, eligible) = classify_exhaustion_in(
+            &snap,
+            &params(),
+            &Lane::shared(None),
+            RequestScope::Fable,
+            now(),
+        );
         assert_eq!(eligible, 1);
         match kind {
             ExhaustionKind::CooldownBlocked {
@@ -4041,8 +4011,13 @@ mod tests {
         a.cooldown_until = Some(at(NOW_SECS + 1800));
         a.cooldown_source = Some(CooldownSource::RetryAfter);
         let snap = pool(vec![a], Some("a"));
-        let (kind, eligible) =
-            classify_exhaustion(&snap, &params(), None, RequestScope::NonFable, now());
+        let (kind, eligible) = classify_exhaustion_in(
+            &snap,
+            &params(),
+            &Lane::shared(None),
+            RequestScope::NonFable,
+            now(),
+        );
         assert_eq!(eligible, 1);
         match kind {
             ExhaustionKind::CooldownBlocked {
@@ -4148,7 +4123,13 @@ mod tests {
         let group = Some(BackendGroup::Claude);
         let key = Lane::new(group, PoolId("key:k-1".into()));
         assert_eq!(
-            classify_exhaustion(&snap, &params(), group, RequestScope::NonFable, now()),
+            classify_exhaustion_in(
+                &snap,
+                &params(),
+                &Lane::shared(group),
+                RequestScope::NonFable,
+                now()
+            ),
             (ExhaustionKind::WindowBlocked, 2),
             "the shared lane counts its own two members"
         );
@@ -4163,7 +4144,13 @@ mod tests {
             )
         );
         assert_eq!(
-            degraded_candidate_count(&snap, &params(), group, RequestScope::NonFable, now()),
+            degraded_candidate_count_in(
+                &snap,
+                &params(),
+                &Lane::shared(group),
+                RequestScope::NonFable,
+                now()
+            ),
             2
         );
         assert_eq!(

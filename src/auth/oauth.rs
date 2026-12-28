@@ -454,16 +454,6 @@ pub(crate) fn open_browser(url: &str) {
         .spawn();
 }
 
-/// Exchange an authorization code for tokens (PKCE verifier included).
-pub async fn exchange_code(
-    client: &reqwest::Client,
-    code: &str,
-    pkce: &PkcePair,
-    redirect_uri: &str,
-) -> Result<OAuthTokens, AuthError> {
-    exchange_code_with_state(client, TOKEN_URL, code, None, pkce, redirect_uri).await
-}
-
 /// Code exchange with an injectable endpoint (tests) and optional `state`
 /// echo (teamclaude includes it; `login_interactive` always has one).
 pub async fn exchange_code_with_state(
@@ -499,15 +489,6 @@ pub async fn exchange_code_with_state(
     let text = response.text().await?;
     let parsed: TokenResponse = serde_json::from_str(&text)?;
     Ok(parsed.into_tokens())
-}
-
-/// One token refresh against [`TOKEN_URL`]. Coalescing is the caller's job —
-/// see [`RefreshCoalescer`].
-pub async fn refresh(
-    client: &reqwest::Client,
-    refresh_token: &str,
-) -> Result<OAuthTokens, AuthError> {
-    refresh_at(client, TOKEN_URL, refresh_token).await
 }
 
 /// Refresh with an injectable endpoint (tests hit a local mock).

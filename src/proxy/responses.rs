@@ -288,7 +288,8 @@ fn push_message(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
     }
 }
 
-/// The public Messages helper retains the Claude SDK mapping.
+/// The Messages body of [`translate`] for the Claude SDK.
+#[cfg(test)]
 pub fn messages_request(v: &Value) -> Result<Value, String> {
     translate(v, BackendGroup::Claude).map(|t| t.body)
 }

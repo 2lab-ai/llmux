@@ -265,6 +265,7 @@ impl DashboardHub {
 
     /// Fold one proxy/scheduler event: last-switch + poller-health pane
     /// state, then the activity log itself.
+    #[cfg(test)]
     pub fn apply_event(&self, mut event: ActivityEvent, now: SystemTime) {
         let quote = self.quote(&mut event, now);
         self.apply_classified(event, now, quote);
@@ -3535,7 +3536,12 @@ mod tests {
             .flat_map(|&g| {
                 names(
                     &live,
-                    select::group_selection_order(&live, &params(), g, now()),
+                    select::lane_selection_order(
+                        &live,
+                        &params(),
+                        &crate::scheduler::Lane::shared(Some(g)),
+                        now(),
+                    ),
                 )
             })
             .collect();

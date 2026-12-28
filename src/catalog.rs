@@ -677,11 +677,9 @@ pub(crate) fn is_gemini_row(id: &str) -> bool {
 }
 
 /// The default OpenRouter pin — the wire slug the bare `or` alias resolves to.
-/// SSOT for BOTH `config::schema::default_openrouter_model` (what a fresh
-/// config writes) and `provider::openrouter::OPENROUTER_DEFAULT_MODEL` (what
-/// the provider exports); it lives here because [`OPENROUTER_MODELS`] is
-/// already the model SSOT and two literal copies would drift silently — a
-/// config advertising one pin while the provider resolved another.
+/// SSOT for `config::schema::default_openrouter_model`, what a fresh config
+/// writes; it lives here because [`OPENROUTER_MODELS`] is already the model
+/// SSOT.
 ///
 /// Re-pinned 2026-11-18 (#243) from `stealth/ox-alpha`, which OpenRouter no
 /// longer serves, to the `or-nemotron-3-ultra` row: free, live since

@@ -625,7 +625,7 @@ async fn server(args: ServerArgs, remote: Option<String>) -> Result<(), CliError
                 );
                 return Ok(());
             }
-            return attach(proxy_base_url(port), api_key, pid).await;
+            return attach(proxy_base_url(port), api_key).await;
         }
         daemon::ServerProbe::Unauthorized => {
             return Err(CliError::Message(format!(
@@ -736,12 +736,12 @@ async fn dashboard_endpoint(endpoint: Endpoint, use_tui: bool) -> Result<(), Cli
         ..
     } = endpoint;
     match daemon::probe_server(&base_url, api_key.as_deref()).await? {
-        daemon::ServerProbe::Running { status } => {
+        daemon::ServerProbe::Running { .. } => {
             if !use_tui {
                 eprintln!("llmux daemon reachable at {host}:{port}; run `llmux dashboard` on a TTY to attach");
                 return Ok(());
             }
-            attach(base_url, api_key, daemon::status_pid(&status)).await
+            attach(base_url, api_key).await
         }
         daemon::ServerProbe::NotRunning => Err(CliError::Message(format!(
             "no llmux daemon at {host}:{port} — check the host/port and that the remote server is up"
@@ -760,16 +760,8 @@ async fn dashboard_endpoint(endpoint: Endpoint, use_tui: bool) -> Result<(), Cli
 /// polls `GET /llmux/dashboard` and renders the identical layout. No
 /// tracing subscriber is installed (ratatui owns the terminal; the client has
 /// no logs of its own to show).
-async fn attach(
-    base_url: String,
-    api_key: Option<String>,
-    pid: Option<u32>,
-) -> Result<(), CliError> {
-    let opts = crate::tui::RemoteOptions {
-        base_url,
-        api_key,
-        pid,
-    };
+async fn attach(base_url: String, api_key: Option<String>) -> Result<(), CliError> {
+    let opts = crate::tui::RemoteOptions { base_url, api_key };
     crate::tui::run_remote(opts).await?;
     Ok(())
 }
