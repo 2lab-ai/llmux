@@ -13,90 +13,53 @@
 //!
 //! # Best-effort, never on the hot path
 //!
-//! Capture mirrors the discipline in [`crate::proxy::codex_trace`]: building a
-//! record never fails the request, and [`append`] swallows every IO/
-//! serialization error. The proxy must never block, backpressure, or mutate the
-//! bytes forwarded to the client to capture them — so the response body is only
-//! ever an *observed copy*, filled on the relay's pump task AFTER each chunk has
-//! been forwarded to the client (`tx.send` first, the copy is a side effect),
-//! written when the client stream has finished. A disabled config or an
-//! unresolvable state dir makes the whole thing a no-op.
+//! An [`Exchange`] holds what is known before the answer; the one who delivers
+//! the answer ends it with [`Exchange::finish`]. Building a record never fails
+//! the request, and every IO/serialization error is swallowed. The proxy must
+//! never block, backpressure, or mutate the bytes forwarded to the client to
+//! capture them — so a streamed response body is only ever an *observed copy*
+//! ([`RawCapture`]), filled on the relay's pump task AFTER each chunk has been
+//! forwarded to the client and written when the client's stream has ended,
+//! complete or not. Without an exchange (a disabled config, no state dir) the
+//! copy keeps nothing.
 //!
-//! # Decoupled from the 8 KiB debug body-log cap
-//!
-//! The streaming relays keep TWO independent observe-only buffers: a short one
-//! capped at the debug request-log's 8 KiB
-//! [`crate::proxy::logging::BODY_LOG_LIMIT`] (for the `=== RESPONSE BODY ===`
-//! log excerpt) and a separate one for raw-io capped at the configurable
-//! [`crate::config::RawIoConfig::max_body_bytes`] (default
-//! [`RESPONSE_CAP_BYTES`], 8 MiB). They are filled side by side from the same
-//! forwarded chunks. Reusing the 8 KiB debug cap for raw-io would truncate
-//! every streamed response to 8 KiB — but real LLM responses stream tens to
-//! hundreds of KB, so raw-io needs its own, much larger cap to retain the full
-//! payload the feature exists to keep.
-//!
-//! # Memory cost (the intended tradeoff)
-//!
-//! With its own buffer, each in-flight STREAMED request can pin up to
-//! `max_body_bytes` of response bytes (plus the request body, itself bounded by
-//! the same cap) until the stream finishes and the record is flushed. That
-//! memory is bounded by the proxy's concurrency cap × `max_body_bytes`. This is
-//! the deliberate price of full-payload retention; tune `max_body_bytes` down if
-//! the ceiling is too high for the host.
-//!
-//! # What is captured on each path
-//!
-//! - **Non-streaming** (`relay` JSON path): request body + the full response
-//!   body (it is already materialized to relay it).
-//! - **Translated** (`relay_translate`, streaming and non-streaming): request
-//!   body + the bytes EMITTED to the client (the converter's Anthropic-SSE output for
-//!   streaming clients, the aggregated Messages JSON for non-streaming),
-//!   bounded by [`RESPONSE_CAP_BYTES`] / the relay's own capture limit.
-//! - **Claude streaming passthrough** (`relay` SSE path): request body + a
-//!   BOUNDED tee of the SSE bytes streamed to the client. The tee is a dedicated
-//!   raw-io buffer (`passthrough_body`'s `raw_capture_limit`), an in-memory `Vec`
-//!   capped at `max_body_bytes`, filled on the pump task AFTER each chunk is
-//!   forwarded — it never blocks, slows, or alters the chunk sent to the client
-//!   (the chunk is `tx.send`'d first; the copy is a side effect). The record is
-//!   flushed in the relay's `finish` closure, after the client stream completes
-//!   or on disconnect/error with whatever was captured so far.
+//! What the client got is the converter's output on a converted answer, the
+//! upstream's bytes on a relayed one; where the two sides differ the record has
+//! both ([`UpstreamRaw`]).
 //!
 //! # Bounds
 //!
-//! Each captured body is clipped to the configurable `max_body_bytes`
+//! Each body is cut to the configurable `max_body_bytes`
 //! ([`crate::config::RawIoConfig::max_body_bytes`], default
-//! [`RESPONSE_CAP_BYTES`]) on a UTF-8 char boundary with a
-//! `…[truncated N bytes]` marker, so a pathological huge body can't blow memory.
-//! The streaming relays accumulate their dedicated raw-io tee up to this same
-//! cap (then stop growing), and the non-streaming full-body path clips to it as
-//! the final backstop — one cap, every path, request and response alike.
+//! [`RESPONSE_CAP_BYTES`]) at the end of a character, with a
+//! `…[truncated N bytes]` marker: one cap for every path, request and response
+//! alike. The cap is separate from the debug request log's 8 KiB
+//! ([`crate::proxy::logging::BODY_LOG_LIMIT`]), which would cut every real answer.
+//! So an in-flight streamed request can pin up to `max_body_bytes` of each side
+//! until it ends; tune it down if that is too much for the host.
 
 use std::io::Seek as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
+use http::StatusCode;
 use serde::{Deserialize, Serialize};
+
+use super::sse::RawCapture;
 
 /// Schema version of a [`RawIoRecord`] line. Bump on a breaking layout change;
 /// the store keeps lines it cannot parse verbatim, so old/new lines coexist.
 pub const RECORD_VERSION: u8 = 1;
 
-/// Default cap on each captured body before it is stored, used when no
-/// per-config [`crate::config::RawIoConfig::max_body_bytes`] is supplied. A body
-/// over the effective cap is clipped on a char boundary with a
-/// `…[truncated N bytes]` marker. 8 MiB is generous for a real request/response
-/// yet bounds the memory a pathological body can pin.
-///
-/// This is DELIBERATELY larger than, and independent of, the debug request
-/// log's 8 KiB [`crate::proxy::logging::BODY_LOG_LIMIT`]: the debug log keeps a
-/// short excerpt for eyeballing while raw-io retains the full (bounded) body for
-/// replay/audit. Most LLM responses stream tens to hundreds of KB, so reusing
-/// the 8 KiB debug cap here would discard almost the entire response.
+/// Default cap on each stored body. 8 MiB is generous for a real
+/// request/response yet bounds the memory a pathological body can pin.
 pub const RESPONSE_CAP_BYTES: usize = 8 * 1024 * 1024;
 
 /// One raw-io line: the verbatim request/response payloads for a single proxied
 /// request plus the correlation/attribution fields the forward path already
 /// knows. Field-named JSON so adding a field stays backward-readable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Default))]
 pub struct RawIoRecord {
     /// Schema version ([`RECORD_VERSION`]).
     pub v: u8,
@@ -137,11 +100,11 @@ pub struct RawIoRecord {
     /// Additive: `None` on records written before headers were captured —
     /// the raw viewer renders that as "not captured", distinct from `Some([])`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_headers: Option<Vec<(String, String)>>,
+    pub request_headers: Option<HeaderPairs>,
     /// Response headers delivered to the client (upstream's, post-sanitize),
     /// same redaction + additive semantics as `request_headers`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub response_headers: Option<Vec<(String, String)>>,
+    pub response_headers: Option<HeaderPairs>,
     /// The upstream (proxy→API) half of a TRANSLATED exchange (codex/grok):
     /// the rewritten Responses-API request the proxy actually sent and the
     /// verbatim upstream reply it transformed for the client. `None` on the
@@ -153,12 +116,9 @@ pub struct RawIoRecord {
 }
 
 /// The proxy→API side of one translated exchange (see
-/// [`RawIoRecord::upstream`]). Bodies arrive PRE-BOUNDED by the caller (the
-/// forward path applies the same `max_body_bytes` cap + truncation marker as
-/// the client-side bodies); headers arrive pre-redacted
+/// [`RawIoRecord::upstream`]). Headers arrive pre-redacted
 /// (`forward::redacted_header_pairs`) so upstream bearer tokens never land on
-/// disk. Every field is optional — an upstream error path may know the request
-/// half but have no transformed response, and vice versa.
+/// disk. Every field is optional, as in the records of older versions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpstreamRaw {
     /// Full upstream URL (`endpoint` + provider path), the `copy as curl`
@@ -170,95 +130,163 @@ pub struct UpstreamRaw {
     pub request_body: Option<String>,
     /// Upstream request headers (wire order, credential values redacted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_headers: Option<Vec<(String, String)>>,
+    pub request_headers: Option<HeaderPairs>,
     /// Verbatim upstream response body BEFORE transformation (bounded; the
     /// Responses-API SSE/JSON the converter consumed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_body: Option<String>,
     /// Upstream response headers (redacted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub response_headers: Option<Vec<(String, String)>>,
+    pub response_headers: Option<HeaderPairs>,
 }
 
-/// Captured header pairs (wire order, values already redacted by the caller);
-/// `None` = headers not captured (pre-headers record or caller had none).
-pub type HeaderPairs = Option<Vec<(String, String)>>;
+/// Captured header pairs (wire order, values already redacted by the caller).
+pub type HeaderPairs = Vec<(String, String)>;
 
-impl RawIoRecord {
-    /// Build a record from raw bytes, clipping each body to `max_body_bytes`
-    /// (the configurable raw-io cap; see
-    /// [`crate::config::RawIoConfig::max_body_bytes`], default
-    /// [`RESPONSE_CAP_BYTES`]). The SAME cap applies to request and response.
-    /// `now_ms` is the capture timestamp; the bodies are stored as lossy UTF-8
-    /// (binary payloads degrade gracefully, never panic).
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        id: u64,
-        now_ms: u64,
-        group: Option<String>,
-        model: Option<String>,
-        account: Option<String>,
-        status: Option<u16>,
-        request_body: &[u8],
-        response_body: &[u8],
-        max_body_bytes: usize,
-        request_headers: HeaderPairs,
-        response_headers: HeaderPairs,
-        upstream: Option<UpstreamRaw>,
-    ) -> Self {
+/// A body as a record takes it: its first bytes, and how many there were.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) struct Body<B> {
+    kept: B,
+    total: usize,
+}
+
+/// A request body until its answer is there.
+pub(crate) type KeptBody = Body<Bytes>;
+
+impl KeptBody {
+    /// Shares the memory of a body that fits into the record. Of a bigger one only
+    /// the start is kept, so that no long stream pins megabytes for a small record.
+    pub fn of(body: &Bytes, limit: usize) -> Self {
+        let total = body.len();
+        let kept = if total > limit {
+            Bytes::copy_from_slice(&body[..limit])
+        } else {
+            body.clone()
+        };
+        Self { kept, total }
+    }
+}
+
+impl<'a> From<&'a [u8]> for Body<&'a [u8]> {
+    fn from(whole: &'a [u8]) -> Self {
         Self {
-            v: RECORD_VERSION,
-            ts_ms: now_ms,
-            id,
-            group,
-            model,
-            account,
-            pool: None,
-            status,
-            duration_ms: None,
-            request_body: bounded_body(request_body, max_body_bytes),
-            response_body: bounded_body(response_body, max_body_bytes),
-            request_headers,
-            response_headers,
-            upstream,
+            kept: whole,
+            total: whole.len(),
         }
     }
 }
 
-/// Clip a body to `max_body_bytes` on a UTF-8 char boundary, appending a
-/// `…[truncated N bytes]` marker when it overflows. A body within the cap is
-/// returned whole (lossy UTF-8). Pure; never panics. `pub(crate)` so the
-/// forward path can pre-bound [`UpstreamRaw`] bodies with the SAME cap +
-/// marker as the client-side bodies.
-pub(crate) fn bounded_body(body: &[u8], max_body_bytes: usize) -> String {
-    let s = String::from_utf8_lossy(body);
-    if s.len() <= max_body_bytes {
-        return s.into_owned();
+impl<'a> From<&'a RawCapture> for Body<&'a [u8]> {
+    fn from(tee: &'a RawCapture) -> Self {
+        Self {
+            kept: tee.bytes(),
+            total: tee.total(),
+        }
     }
-    let mut end = max_body_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    let dropped = s.len() - end;
-    format!("{}…[truncated {} bytes]", &s[..end], dropped)
 }
 
-/// Render a STREAMED body that was already bounded at capture time: `kept` is
-/// the retained prefix (capped at the relay's raw-io limit) and `total` is the
-/// full number of bytes that streamed past the tee. When `total > kept.len()`
-/// the body overflowed the cap, so we append the same `…[truncated N bytes]`
-/// marker with the exact dropped count — which `bounded_body` alone cannot
-/// compute, because the relay only handed us the bounded prefix, not the whole
-/// body. When nothing was dropped the prefix is returned whole (lossy UTF-8).
-/// Pure; never panics. `pub(crate)` for the forward path's upstream tee (same
-/// bounded-prefix + total shape as the client-side stream tee).
-pub(crate) fn bounded_body_streamed(kept: &[u8], total: usize) -> String {
-    let s = String::from_utf8_lossy(kept).into_owned();
-    let dropped = total.saturating_sub(kept.len());
-    if dropped == 0 {
-        return s;
+impl<B: AsRef<[u8]>> Body<B> {
+    /// The body as text of at most `limit` bytes, with a `…[truncated N bytes]`
+    /// mark where something is missing. Bytes that are not UTF-8 are replaced, and
+    /// each replacement counts as the three bytes it takes. No cut leaves half a
+    /// character.
+    fn text(&self, limit: usize) -> String {
+        let kept = self.kept.as_ref();
+        let kept = &kept[..kept.len().min(limit)];
+        let mut text = String::with_capacity(kept.len());
+        let mut taken = 0;
+        for chunk in kept.utf8_chunks() {
+            let (valid, invalid) = (chunk.valid(), chunk.invalid());
+            let room = valid.floor_char_boundary(limit - text.len());
+            text.push_str(&valid[..room]);
+            taken += room;
+            // The start of a character at the very end: the cut went through it.
+            let half = kept.len() < self.total
+                && taken + invalid.len() == kept.len()
+                && std::str::from_utf8(invalid).is_err_and(|err| err.error_len().is_none());
+            let mark = char::REPLACEMENT_CHARACTER;
+            if room < valid.len() || half || text.len() + mark.len_utf8() > limit {
+                break;
+            }
+            if !invalid.is_empty() {
+                text.push(mark);
+                taken += invalid.len();
+            }
+        }
+        match self.total - taken {
+            0 => text,
+            dropped => format!("{text}…[truncated {dropped} bytes]"),
+        }
     }
-    format!("{s}…[truncated {dropped} bytes]")
+}
+
+/// The request llmux sent upstream, where that is not the client's own, and the
+/// headers of the answer to it.
+pub(crate) struct UpstreamLeg {
+    pub url: String,
+    pub request_headers: HeaderPairs,
+    pub request: KeptBody,
+    /// Only next to the upstream's own bytes, never next to an answer that llmux
+    /// converted or wrote itself.
+    pub response_headers: Option<HeaderPairs>,
+}
+
+/// What an exchange leaves in the store, up to its answer. Whoever delivers the
+/// answer holds it until the end, when the handler that read the request can be
+/// long gone.
+pub(crate) struct Exchange {
+    pub path: std::path::PathBuf,
+    pub id: u64,
+    pub group: Option<String>,
+    pub model: Option<String>,
+    pub account: Option<String>,
+    pub pool: Option<String>,
+    pub started: std::time::Instant,
+    pub request: KeptBody,
+    pub request_headers: HeaderPairs,
+    /// The cap on every body of the record.
+    pub max_body: usize,
+    pub upstream: Option<UpstreamLeg>,
+}
+
+impl Exchange {
+    /// Store the record: the client got `delivered` under `status` and `headers`,
+    /// made of what the upstream sent, `received`. Never fails the request: a
+    /// partition error falls back to the fsynced spool, and a spool failure is
+    /// counted and logged by the store.
+    pub fn finish<'a>(
+        self,
+        status: StatusCode,
+        headers: HeaderPairs,
+        delivered: impl Into<Body<&'a [u8]>>,
+        received: impl Into<Body<&'a [u8]>>,
+    ) {
+        let max = self.max_body;
+        let duration = self.started.elapsed();
+        let record = RawIoRecord {
+            v: RECORD_VERSION,
+            ts_ms: now_ms(),
+            id: self.id,
+            group: self.group,
+            model: self.model,
+            account: self.account,
+            pool: self.pool,
+            status: Some(status.as_u16()),
+            duration_ms: Some(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+            request_body: self.request.text(max),
+            response_body: delivered.into().text(max),
+            request_headers: Some(self.request_headers),
+            response_headers: Some(headers),
+            upstream: self.upstream.map(|leg| UpstreamRaw {
+                url: Some(leg.url),
+                request_body: Some(leg.request.text(max)),
+                request_headers: Some(leg.request_headers),
+                response_body: Some(received.into().text(max)),
+                response_headers: leg.response_headers,
+            }),
+        };
+        super::raw_store::store_for(&self.path).capture(&record);
+    }
 }
 
 /// Wall-clock now, millis since the Unix epoch. Mirrors the idiom in
@@ -268,152 +296,6 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
-}
-
-/// Persist one record in the day-partitioned store anchored at `path` (the
-/// legacy `raw-io.jsonl` location; see [`super::raw_store::store_for`]). A
-/// `None` path (capture disabled / no state dir) is a silent no-op. Never
-/// fails the request: a partition error falls back to the fsynced spool, and
-/// a spool failure is counted + logged at error level by the store.
-pub fn append(path: Option<&std::path::Path>, record: &RawIoRecord) {
-    let Some(path) = path else {
-        return;
-    };
-    super::raw_store::store_for(path).capture(record);
-}
-
-/// Build a record at `now_ms()` and [`append`] it, best-effort. The single
-/// entry point the forward path calls at a request's terminal outcome: a
-/// `None` path (capture disabled / no state dir) is a silent no-op, so callers
-/// need not branch. The bodies are clipped to `max_body_bytes` (the
-/// configurable raw-io cap; default [`RESPONSE_CAP_BYTES`]).
-#[allow(clippy::too_many_arguments)]
-pub fn capture(
-    path: Option<&std::path::Path>,
-    id: u64,
-    group: Option<String>,
-    model: Option<String>,
-    account: Option<String>,
-    pool: Option<String>,
-    status: Option<u16>,
-    duration_ms: Option<u64>,
-    request_body: &[u8],
-    response_body: &[u8],
-    max_body_bytes: usize,
-    request_headers: HeaderPairs,
-    response_headers: HeaderPairs,
-    upstream: Option<UpstreamRaw>,
-) {
-    if path.is_none() {
-        return; // disabled / no state dir — skip building the record at all
-    }
-    let mut record = RawIoRecord::new(
-        id,
-        now_ms(),
-        group,
-        model,
-        account,
-        status,
-        request_body,
-        response_body,
-        max_body_bytes,
-        request_headers,
-        response_headers,
-        upstream,
-    );
-    record.pool = pool;
-    record.duration_ms = duration_ms;
-    append(path, &record);
-}
-
-impl RawIoRecord {
-    /// Build a record for a STREAMED response: the request body is clipped to
-    /// `max_body_bytes` as usual, but the response is the relay's raw-io tee —
-    /// already bounded at capture time to `response_kept` with `response_total`
-    /// total bytes seen — so its truncation marker is computed from the dropped
-    /// count the relay observed (see [`bounded_body_streamed`]). This is what
-    /// lets a streamed body that overflows the cap carry an accurate
-    /// `…[truncated N bytes]` marker even though only the bounded prefix reaches
-    /// this point.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_streamed(
-        id: u64,
-        now_ms: u64,
-        group: Option<String>,
-        model: Option<String>,
-        account: Option<String>,
-        status: Option<u16>,
-        request_body: &[u8],
-        response_kept: &[u8],
-        response_total: usize,
-        max_body_bytes: usize,
-        request_headers: HeaderPairs,
-        response_headers: HeaderPairs,
-        upstream: Option<UpstreamRaw>,
-    ) -> Self {
-        Self {
-            v: RECORD_VERSION,
-            ts_ms: now_ms,
-            id,
-            group,
-            model,
-            account,
-            pool: None,
-            status,
-            duration_ms: None,
-            request_body: bounded_body(request_body, max_body_bytes),
-            response_body: bounded_body_streamed(response_kept, response_total),
-            request_headers,
-            response_headers,
-            upstream,
-        }
-    }
-}
-
-/// Streaming sibling of [`capture`]: build a record at `now_ms()` from the
-/// relay's raw-io tee (`response_kept` = retained prefix, `response_total` =
-/// full streamed length) and [`append`] it, best-effort. A `None` path is a
-/// silent no-op. The request body is clipped to `max_body_bytes`; the response
-/// is marker-truncated from the relay's observed dropped count.
-#[allow(clippy::too_many_arguments)]
-pub fn capture_streamed(
-    path: Option<&std::path::Path>,
-    id: u64,
-    group: Option<String>,
-    model: Option<String>,
-    account: Option<String>,
-    pool: Option<String>,
-    status: Option<u16>,
-    duration_ms: Option<u64>,
-    request_body: &[u8],
-    response_kept: &[u8],
-    response_total: usize,
-    max_body_bytes: usize,
-    request_headers: HeaderPairs,
-    response_headers: HeaderPairs,
-    upstream: Option<UpstreamRaw>,
-) {
-    if path.is_none() {
-        return; // disabled / no state dir — skip building the record at all
-    }
-    let mut record = RawIoRecord::new_streamed(
-        id,
-        now_ms(),
-        group,
-        model,
-        account,
-        status,
-        request_body,
-        response_kept,
-        response_total,
-        max_body_bytes,
-        request_headers,
-        response_headers,
-        upstream,
-    );
-    record.pool = pool;
-    record.duration_ms = duration_ms;
-    append(path, &record);
 }
 
 /// How far a record's capture timestamp may sit from the activity entry's
@@ -577,24 +459,40 @@ pub(crate) fn find_record_jsonl(
 }
 
 #[cfg(test)]
+impl RawIoRecord {
+    /// A record of two bodies and nothing else.
+    pub(crate) fn of(id: u64, ts_ms: u64, request: &str, response: &str) -> Self {
+        Self {
+            v: RECORD_VERSION,
+            ts_ms,
+            id,
+            request_body: request.into(),
+            response_body: response.into(),
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::raw_store::store_for;
 
     fn rec(id: u64, ts_ms: u64) -> RawIoRecord {
-        RawIoRecord::new(
-            id,
-            ts_ms,
-            Some("claude".into()),
-            Some("claude-sonnet-4".into()),
-            Some("acct-a".into()),
-            Some(200),
-            br#"{"model":"m","messages":[]}"#,
-            br#"{"id":"msg_1"}"#,
-            RESPONSE_CAP_BYTES,
-            Some(vec![("content-type".into(), "application/json".into())]),
-            Some(vec![("request-id".into(), "req_1".into())]),
-            None,
-        )
+        RawIoRecord {
+            group: Some("claude".into()),
+            model: Some("claude-sonnet-4".into()),
+            account: Some("acct-a".into()),
+            status: Some(200),
+            request_headers: Some(vec![("content-type".into(), "application/json".into())]),
+            response_headers: Some(vec![("request-id".into(), "req_1".into())]),
+            ..RawIoRecord::of(
+                id,
+                ts_ms,
+                r#"{"model":"m","messages":[]}"#,
+                r#"{"id":"msg_1"}"#,
+            )
+        }
     }
 
     const MS_PER_DAY: u64 = 86_400_000;
@@ -624,7 +522,7 @@ mod tests {
     fn record_round_trips_through_json_with_fields_intact() {
         let path = tmp_path("roundtrip");
         let record = rec(7, 1_700_000_000_000);
-        append(Some(&path), &record);
+        store_for(&path).capture(&record);
 
         let parsed = stored_lines(&path)
             .pop()
@@ -651,14 +549,14 @@ mod tests {
             response_body: Some("event: response.completed\n\n".into()),
             response_headers: Some(vec![("x-request-id".into(), "req_9".into())]),
         });
-        append(Some(&path), &record);
+        store_for(&path).capture(&record);
         let line = stored_lines(&path).pop().expect("written");
         let parsed: RawIoRecord = serde_json::from_str(line.trim()).expect("parseable");
         assert_eq!(parsed, record, "upstream half survives the round-trip");
         // …while a passthrough record (upstream: None) serializes WITHOUT the
         // key at all (additive schema), and a pre-UI-8 line parses to None.
         let path = tmp_path("upstream-none");
-        append(Some(&path), &rec(1, 1));
+        store_for(&path).capture(&rec(1, 1));
         let line = stored_lines(&path).pop().expect("written");
         assert!(!line.contains("\"upstream\""), "absent, not null: {line}");
         let old: RawIoRecord = serde_json::from_str(line.trim()).expect("parseable");
@@ -667,180 +565,114 @@ mod tests {
     }
 
     #[test]
-    fn body_over_the_cap_is_truncated_with_a_marker() {
-        let big = "a".repeat(RESPONSE_CAP_BYTES + 500);
-        let record = RawIoRecord::new(
-            1,
-            0,
-            None,
-            None,
-            None,
-            None,
-            big.as_bytes(),
-            b"resp",
-            RESPONSE_CAP_BYTES,
-            None,
-            None,
-            None,
-        );
-        assert!(
-            record.request_body.contains("…[truncated 500 bytes]"),
-            "marks the exact dropped byte count"
-        );
-        assert!(
-            record.request_body.len() <= RESPONSE_CAP_BYTES + 64,
-            "clipped near the cap (+ short marker), got {}",
-            record.request_body.len()
-        );
-        // A body at/under the cap is stored whole.
-        assert_eq!(record.response_body, "resp", "small body kept whole");
+    fn a_body_is_cut_at_the_cap_and_says_how_much_is_missing() {
+        // '€' is 3 bytes: a cut never leaves a part of it.
+        for (body, limit, stored) in [
+            ("resp", 32, "resp"),
+            ("0123456789", 10, "0123456789"),
+            ("0123456789abc", 10, "0123456789…[truncated 3 bytes]"),
+            ("x€€", 7, "x€€"),
+            ("x€€", 6, "x€…[truncated 3 bytes]"),
+            ("x€€", 2, "x…[truncated 6 bytes]"),
+            // A mark for the lost character would fit, but it was not broken.
+            ("x😀y", 4, "x…[truncated 5 bytes]"),
+        ] {
+            assert_eq!(stored_text(body.as_bytes(), limit), stored);
+        }
+        // Bytes that are no text are replaced. A replacement takes three bytes, and
+        // the cap is for what is stored.
+        for (body, limit, stored) in [
+            (&b"a\xffb"[..], 32, "a\u{fffd}b"),
+            (b"\xff\xff\xff", 6, "\u{fffd}\u{fffd}…[truncated 1 bytes]"),
+            (b"a\xffx\xe2\x82\xacz", 5, "a\u{fffd}x…[truncated 4 bytes]"),
+            // This looks like the start of a character, but no cut made it.
+            (b"a\xc2bcdef", 5, "a\u{fffd}b…[truncated 4 bytes]"),
+            // Half a character that nobody cut came like this.
+            (b"a\xe2\x82", 32, "a\u{fffd}"),
+        ] {
+            assert_eq!(stored_text(body, limit), stored);
+        }
     }
 
-    #[test]
-    fn body_at_exactly_the_cap_is_kept_whole() {
-        let exact = "b".repeat(RESPONSE_CAP_BYTES);
-        let record = RawIoRecord::new(
-            1,
-            0,
-            None,
-            None,
-            None,
-            None,
-            exact.as_bytes(),
-            b"",
-            RESPONSE_CAP_BYTES,
-            None,
-            None,
-            None,
-        );
-        assert_eq!(record.request_body.len(), RESPONSE_CAP_BYTES);
-        assert!(!record.request_body.contains("truncated"));
+    /// The same whether the body is there whole, was kept for later, or streamed by.
+    fn stored_text(body: &[u8], limit: usize) -> String {
+        let whole = Body::from(body).text(limit);
+        let kept = KeptBody::of(&Bytes::copy_from_slice(body), limit);
+        assert!(kept.kept.len() <= limit, "no more than the record needs");
+        assert_eq!(kept.text(limit), whole, "kept");
+        let mut tee = RawCapture::new(limit);
+        for chunk in body.chunks(2) {
+            tee.push(chunk);
+        }
+        assert_eq!(Body::from(&tee).text(limit), whole, "streamed");
+        whole
     }
 
+    /// Every body has the cap of the exchange, and the upstream half is there
+    /// only when the request was rewritten.
     #[test]
-    fn truncation_respects_utf8_char_boundaries() {
-        // A multi-byte char straddling the cap boundary must not be split.
-        let prefix = "x".repeat(RESPONSE_CAP_BYTES - 1);
-        let body = format!("{prefix}€€€"); // '€' is 3 bytes
-        let record = RawIoRecord::new(
-            1,
-            0,
-            None,
-            None,
-            None,
-            None,
-            body.as_bytes(),
-            b"",
-            RESPONSE_CAP_BYTES,
-            None,
-            None,
-            None,
+    fn a_finished_exchange_is_one_record_of_both_sides() {
+        let path = tmp_path("exchange");
+        let exchange = |id, upstream| Exchange {
+            path: path.clone(),
+            id,
+            group: Some("codex".into()),
+            model: Some("gpt-6.2-sol".into()),
+            account: Some("acct-a".into()),
+            pool: Some("shared".into()),
+            started: std::time::Instant::now(),
+            request: KeptBody::of(&Bytes::from_static(b"client request"), 6),
+            request_headers: vec![("x-client".into(), "1".into())],
+            max_body: 6,
+            upstream,
+        };
+        let leg = UpstreamLeg {
+            url: "https://api.example.com/responses".into(),
+            request_headers: vec![("x-llmux".into(), "2".into())],
+            request: KeptBody::of(&Bytes::from_static(b"upstream request"), 6),
+            response_headers: Some(vec![("x-request-id".into(), "3".into())]),
+        };
+        let mut received = RawCapture::new(6);
+        received.push(b"upstream answer");
+        let client = || vec![("content-type".into(), "text/event-stream".into())];
+        exchange(1, Some(leg)).finish(StatusCode::OK, client(), &b"answer"[..], &received);
+        exchange(2, None).finish(
+            StatusCode::BAD_REQUEST,
+            client(),
+            &b"refused"[..],
+            &b"refused"[..],
         );
-        // The stored prefix (before the marker) must be valid UTF-8 by
-        // construction (String), and must not include a partial '€'.
-        assert!(record.request_body.contains("…[truncated"));
-        let kept = record
-            .request_body
-            .split("…[truncated")
-            .next()
-            .expect("prefix");
-        assert!(kept.is_char_boundary(kept.len()));
-        let _ = String::from(kept); // valid UTF-8, no panic
-    }
 
-    #[test]
-    fn max_body_bytes_override_is_respected() {
-        // A body comfortably UNDER the 8 MiB default but OVER a small override
-        // must be truncated at the override, proving the cap is configurable and
-        // applies to BOTH request and response bodies.
-        let body = "z".repeat(100);
-        let record = RawIoRecord::new(
-            1,
-            0,
-            None,
-            None,
-            None,
-            None,
-            body.as_bytes(),
-            body.as_bytes(),
-            32,
-            None,
-            None,
-            None,
-        );
-        assert!(
-            record.request_body.contains("…[truncated 68 bytes]"),
-            "request body clipped at the override cap (32), got: {}",
-            record.request_body
-        );
-        assert!(
-            record.response_body.contains("…[truncated 68 bytes]"),
-            "same override cap applies to the response body, got: {}",
-            record.response_body
-        );
-        // And a body under the override is kept whole.
-        let small = RawIoRecord::new(
-            1, 0, None, None, None, None, b"hi", b"hi", 32, None, None, None,
-        );
-        assert_eq!(small.request_body, "hi");
-        assert_eq!(small.response_body, "hi");
-    }
-
-    #[test]
-    fn streamed_body_under_cap_is_kept_whole_no_marker() {
-        // total == kept.len() ⇒ nothing dropped ⇒ no marker, body verbatim.
-        let kept = b"event: message_start\n\n";
-        let record = RawIoRecord::new_streamed(
-            1,
-            0,
-            None,
-            None,
-            None,
-            Some(200),
-            b"{}",
-            kept,
-            kept.len(),
-            RESPONSE_CAP_BYTES,
-            None,
-            None,
-            None,
-        );
-        assert_eq!(record.response_body, String::from_utf8_lossy(kept));
-        assert!(!record.response_body.contains("truncated"));
-    }
-
-    #[test]
-    fn streamed_body_over_cap_marks_dropped_count_from_total() {
-        // The relay retained only 10 bytes of a 1000-byte stream → the marker
-        // must report the 990 bytes it dropped, which the bounded prefix alone
-        // cannot reveal. This is the streamed truncation path.
-        let kept = b"0123456789"; // 10 bytes retained
-        let total = 1000usize; // 1000 bytes actually streamed
-        let record = RawIoRecord::new_streamed(
-            1,
-            0,
-            None,
-            None,
-            None,
-            Some(200),
-            b"{}",
-            kept,
-            total,
-            10, // cap (matches what the relay retained)
-            None,
-            None,
-            None,
+        let stored = store_for(&path).load_hot_records();
+        let one = stored.iter().find(|r| r.id == 1).expect("stored");
+        assert_eq!(one.group.as_deref(), Some("codex"));
+        assert_eq!(one.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(one.account.as_deref(), Some("acct-a"));
+        assert_eq!(one.pool.as_deref(), Some("shared"));
+        assert_eq!(one.status, Some(200));
+        assert!(one.duration_ms.is_some());
+        assert_eq!(one.request_body, "client…[truncated 8 bytes]");
+        assert_eq!(one.response_body, "answer");
+        let pairs = |name: &str, value: &str| Some(vec![(name.to_string(), value.to_string())]);
+        assert_eq!(one.request_headers, pairs("x-client", "1"));
+        assert_eq!(
+            one.response_headers,
+            pairs("content-type", "text/event-stream")
         );
         assert_eq!(
-            record.response_body, "0123456789…[truncated 990 bytes]",
-            "kept prefix + accurate dropped count from the relay total"
+            one.upstream,
+            Some(UpstreamRaw {
+                url: Some("https://api.example.com/responses".into()),
+                request_body: Some("upstre…[truncated 10 bytes]".into()),
+                request_headers: pairs("x-llmux", "2"),
+                response_body: Some("upstre…[truncated 9 bytes]".into()),
+                response_headers: pairs("x-request-id", "3"),
+            })
         );
-    }
-
-    #[test]
-    fn append_with_none_path_writes_nothing_and_never_panics() {
-        // No path = disabled / no state dir → silent no-op.
-        append(None, &rec(1, 1));
+        let two = stored.iter().find(|r| r.id == 2).expect("stored");
+        assert_eq!(two.status, Some(400));
+        assert_eq!(two.response_body, "refuse…[truncated 1 bytes]");
+        assert_eq!(two.upstream, None);
     }
 
     #[test]
@@ -849,9 +681,9 @@ mod tests {
         // Two daemon runs reuse id 5: an old run at day 1 and a fresh run at
         // day 2. Another id sits between them.
         let day = MS_PER_DAY;
-        append(Some(&path), &rec(5, day));
-        append(Some(&path), &rec(9, day + 500_000));
-        append(Some(&path), &rec(5, 2 * day));
+        store_for(&path).capture(&rec(5, day));
+        store_for(&path).capture(&rec(9, day + 500_000));
+        store_for(&path).capture(&rec(5, 2 * day));
 
         // Looked up near its own completion time, each run's record wins.
         let new = find_record(Some(&path), 5, 2 * day + 1_000).expect("newest id-5");
@@ -875,8 +707,8 @@ mod tests {
         let path = tmp_path("find-closest");
         let t_old = 100 * MS_PER_DAY; // "12:00" — pre-restart run
         let t_new = t_old + 120_000; // "12:02" — post-restart run, same id
-        append(Some(&path), &rec(1, t_old));
-        append(Some(&path), &rec(1, t_new));
+        store_for(&path).capture(&rec(1, t_old));
+        store_for(&path).capture(&rec(1, t_new));
 
         let old = find_record(Some(&path), 1, t_old + 500).expect("old entry resolves");
         assert_eq!(old.ts_ms, t_old, "12:00 activity gets the 12:00 raw record");
@@ -891,7 +723,7 @@ mod tests {
     #[test]
     fn find_record_misses_unknown_id_or_out_of_window() {
         let path = tmp_path("find-miss");
-        append(Some(&path), &rec(5, MS_PER_DAY));
+        store_for(&path).capture(&rec(5, MS_PER_DAY));
         // Unknown id.
         assert!(find_record(Some(&path), 6, MS_PER_DAY).is_none());
         // Same id, completion time far outside the ±5 min window.

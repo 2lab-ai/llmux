@@ -24,7 +24,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use bytes::Bytes;
 use http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 
@@ -33,6 +33,7 @@ use super::gemini_project::{self, GeminiProject};
 use super::ingress;
 use super::logging::{error_chain, BODY_LOG_LIMIT};
 use super::progress;
+use super::raw_io::{Exchange, KeptBody, UpstreamLeg};
 use super::server::AppState;
 use super::sse::{self, SseTransform as _};
 use super::threads;
@@ -54,11 +55,13 @@ mod convert;
 mod lease;
 mod limits;
 mod outgoing;
+mod relay;
 
 use convert::{gemini_converter_keys, restore_late_phases, translate_converter};
 use lease::Ready;
 use limits::{Tries, Walk};
 use outgoing::{Answered, Outgoing};
+use relay::{relay, relay_translate};
 
 /// Hop-by-hop headers stripped from the client request before forwarding
 /// (FR1; the set teamclaude strips).
@@ -325,10 +328,10 @@ struct ForwardContext {
     /// only the metadata summary [`ingress::decode`] derived from it.
     native: Option<ingress::NativeInput>,
     ingress_body: Bytes,
-    /// The account and upstream leg of a native-ingress exchange, for the
-    /// raw-io capture [`ingress::adapt`] takes at the client boundary.
-    native_account: Option<String>,
-    native_upstream: Option<crate::proxy::raw_io::UpstreamRaw>,
+    /// The account the current attempt was sent to, and what went up when that is
+    /// not the client's own request: for the raw record ([`Self::exchange`]).
+    sent_to: Option<AccountId>,
+    upstream: Option<UpstreamLeg>,
     method: Method,
     path_query: String,
     headers: HeaderMap,
@@ -592,24 +595,50 @@ impl ForwardContext {
         }
     }
 
-    /// The raw-io capture target for this request, or `None` when capture is
-    /// disabled (`config.raw_io.enabled == false`) or no state dir resolved
-    /// (`state.raw_io_path == None`). When `None`, [`Self::capture_raw_io`] is a no-op
-    /// and no record is built — so capture is genuinely off the hot path.
+    /// Where the raw record of an exchange goes. `None` while the raw store is off
+    /// (`raw_io.enabled`, a live setting) or has no folder: then nothing is kept
+    /// for one, and nothing is copied.
     fn raw_io_path<'a>(&self, state: &'a AppState) -> Option<&'a std::path::Path> {
-        // A native ingress captures both sides at the client boundary, after
-        // the return transform (`ingress::adapt`).
-        if self.native.is_some() {
-            return None;
-        }
-        if state
-            .settings_live
-            .raw_io_enabled
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            state.raw_io_path.as_deref()
-        } else {
-            None
+        let on = &state.settings_live.raw_io_enabled;
+        state
+            .raw_io_path
+            .as_deref()
+            .filter(|_| on.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The raw record of this exchange, up to its answer.
+    fn exchange(&mut self, state: &AppState) -> Option<Exchange> {
+        let path = self.raw_io_path(state)?.to_path_buf();
+        let max_body = state.config.raw_io.max_body_bytes;
+        let FinishedMeta { group, model, .. } = self.finished_meta(state);
+        let account = self.sent_to.as_ref();
+        Some(Exchange {
+            path,
+            id: self.activity_id,
+            group,
+            model,
+            account: account.map(|a| a.0.clone()),
+            pool: self.pool_of(account),
+            started: self.started,
+            request: KeptBody::of(&self.ingress_body, max_body),
+            request_headers: redacted_header_pairs(&self.headers),
+            max_body,
+            upstream: self.upstream.take(),
+        })
+    }
+
+    /// The same for a relay. None on a native ingress: its record is made where
+    /// the client's protocol is spoken, after the return transform
+    /// (`ingress::adapt`).
+    fn relay_exchange(&mut self, state: &AppState) -> Option<Exchange> {
+        self.native.is_none().then(|| self.exchange(state))?
+    }
+
+    /// Put the upstream's response headers on record, for an answer whose own bytes
+    /// are recorded next to them.
+    fn note_answer(&mut self, headers: &HeaderMap) {
+        if let Some(leg) = &mut self.upstream {
+            leg.response_headers = Some(redacted_header_pairs(headers));
         }
     }
 
@@ -651,66 +680,6 @@ impl ForwardContext {
             kind: self.kind.clone(),
             excerpt: self.excerpt.clone(),
         }
-    }
-
-    /// Take the log sections but leave the request intact for `ingress::adapt`.
-    fn take_relay_capture(&mut self, state: &AppState, account: &AccountId) -> RelayCapture {
-        let raw_io_path = self.raw_io_path(state).map(std::path::Path::to_path_buf);
-        RelayCapture {
-            totals: state.totals.clone(),
-            logger: state.logger.clone(),
-            request_id: self.request_id,
-            sections: std::mem::take(&mut self.sections),
-            log_enabled: self.log_enabled,
-            activity: self.activity(state, Some(account)),
-            raw_io_request: raw_io_path
-                .as_ref()
-                .map(|_| self.ingress_body.clone())
-                .unwrap_or_default(),
-            raw_io_req_headers: raw_io_path
-                .as_ref()
-                .map(|_| redacted_header_pairs(&self.headers)),
-            raw_io_path,
-        }
-    }
-
-    /// Best-effort raw payload capture (Feature B) for the NON-streaming /
-    /// buffered terminal points (codex aggregate, codex error, the JSON relay
-    /// path). Streaming relays use `RelayCapture` and the teed bytes in their
-    /// `finish` closures instead.
-    /// `response` is the body delivered to the client (or the error body).
-    /// `upstream` is the proxy→API half of a TRANSLATED exchange (`None` on
-    /// the byte-identity passthrough — the 2-payload case). A `None` path
-    /// makes this a complete no-op.
-    fn capture_raw_io(
-        &self,
-        state: &AppState,
-        account: Option<&AccountId>,
-        status: StatusCode,
-        response: &[u8],
-        response_headers: Option<&HeaderMap>,
-        upstream: Option<crate::proxy::raw_io::UpstreamRaw>,
-    ) {
-        let Some(path) = self.raw_io_path(state) else {
-            return;
-        };
-        let FinishedMeta { group, model, .. } = self.finished_meta(state);
-        crate::proxy::raw_io::capture(
-            Some(path),
-            self.activity_id,
-            group,
-            model,
-            account.map(|a| a.0.clone()),
-            self.pool_of(account),
-            Some(status.as_u16()),
-            Some(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-            &self.ingress_body,
-            response,
-            state.config.raw_io.max_body_bytes,
-            Some(redacted_header_pairs(&self.headers)),
-            response_headers.map(redacted_header_pairs),
-            upstream,
-        );
     }
 
     /// The request as the client sent it.
@@ -938,26 +907,6 @@ struct FinishedMeta {
     model: Option<String>,
     effort: Option<String>,
     fast: bool,
-}
-
-/// Request state owned by the `'static` SSE finish callback. The response
-/// headers, converter and lease stay with the relay that handles the stream.
-///
-/// Raw I/O keeps the original client input only when capture is enabled.
-/// Both relays tee the client bytes AFTER forwarding them (unchanged on
-/// passthrough, emitted SSE on translation). The debug excerpt (`captured`,
-/// 8 KiB `BODY_LOG_LIMIT`) and raw payload (`raw_captured`, `max_body_bytes`)
-/// are observe-only and capped independently.
-struct RelayCapture {
-    totals: std::sync::Arc<super::server::UsageTotals>,
-    logger: Option<std::sync::Arc<super::logging::RequestLogger>>,
-    request_id: u64,
-    sections: Vec<String>,
-    log_enabled: bool,
-    activity: RequestActivity,
-    raw_io_path: Option<std::path::PathBuf>,
-    raw_io_request: Bytes,
-    raw_io_req_headers: super::raw_io::HeaderPairs,
 }
 
 /// A Messages relay can finish before the return adapter validates its last
@@ -1260,49 +1209,7 @@ pub(crate) fn redacted_header_pairs(headers: &HeaderMap) -> Vec<(String, String)
         .collect()
 }
 
-/// The proxy→API request half, captured at dispatch for raw-io's 4-payload
-/// viewer (UI-8). Built ONLY on the translate path (codex/grok — the proxy
-/// rewrites the payload there) and only while capture is enabled; the claude
-/// passthrough forwards the client's bytes verbatim, so it stays `None` and
-/// the raw viewer renders 2 payloads. Headers arrive pre-redacted; the `Bytes`
-/// body clone is refcounted (cheap).
-struct UpstreamMeta {
-    url: String,
-    headers: Vec<(String, String)>,
-    body: bytes::Bytes,
-}
-
-impl UpstreamMeta {
-    fn of(endpoint: &str, req: &ProviderRequest) -> Self {
-        Self {
-            url: format!("{}{}", endpoint.trim_end_matches('/'), req.path),
-            headers: redacted_header_pairs(&req.headers),
-            body: req.body.clone(),
-        }
-    }
-
-    /// Join this request half with the upstream RESPONSE half observed at the
-    /// terminal capture point. `response_body` must already be bounded
-    /// (`raw_io::bounded_body` / `bounded_body_streamed`).
-    fn into_raw(
-        self,
-        max_body_bytes: usize,
-        response_body: Option<String>,
-        response_headers: Option<Vec<(String, String)>>,
-    ) -> crate::proxy::raw_io::UpstreamRaw {
-        crate::proxy::raw_io::UpstreamRaw {
-            url: Some(self.url),
-            request_body: Some(crate::proxy::raw_io::bounded_body(
-                &self.body,
-                max_body_bytes,
-            )),
-            request_headers: Some(self.headers),
-            response_body,
-            response_headers,
-        }
-    }
-}
-
+/// The start of a body for the request log.
 fn body_excerpt(body: &[u8]) -> String {
     String::from_utf8_lossy(&body[..body.len().min(BODY_LOG_LIMIT)]).into_owned()
 }
@@ -1375,17 +1282,14 @@ pub(crate) fn is_length_limit_error(err: &axum::Error) -> bool {
 
 /// Anthropic-style JSON error response.
 pub(super) fn error_response(status: StatusCode, error_type: &str, message: &str) -> Response {
-    let body = serde_json::json!({
+    (status, axum::Json(error_body(error_type, message))).into_response()
+}
+
+fn error_body(error_type: &str, message: &str) -> serde_json::Value {
+    serde_json::json!({
         "type": "error",
         "error": { "type": error_type, "message": message },
-    });
-    let mut response = Response::new(axum::body::Body::from(body.to_string()));
-    *response.status_mut() = status;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    response
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2123,8 +2027,8 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         endpoint_origin,
         native: native.clone(),
         ingress_body,
-        native_account: None,
-        native_upstream: None,
+        sent_to: None,
+        upstream: None,
         method: parts.method,
         path_query,
         headers: parts.headers,
@@ -2193,38 +2097,13 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
     };
     apply_compatibility_headers(response.headers_mut(), ctx.compatibility.as_ref());
     if let Some(native) = native {
-        let meta = ctx.finished_meta(state);
-        let capture = if state
-            .settings_live
-            .raw_io_enabled
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            state.raw_io_path.clone().map(|path| ingress::Capture {
-                path,
-                id: ctx.activity_id,
-                group: meta.group,
-                model: meta.model,
-                account: ctx.native_account.clone(),
-                pool: ctx
-                    .native_account
-                    .as_ref()
-                    .and(ctx.served_pool.as_ref())
-                    .map(|pool| pool.0.clone()),
-                started: ctx.started,
-                request: ctx.ingress_body.clone(),
-                request_headers: redacted_header_pairs(&ctx.headers),
-                max_body: state.config.raw_io.max_body_bytes,
-                upstream: ctx.native_upstream.clone(),
-            })
-        } else {
-            None
-        };
+        let exchange = ctx.exchange(state);
         // Carry the actual lease across the return boundary, never a header
         // or a guess based on the requested model (which may have retried).
         if let Some(served) = ctx.served_by {
             response.extensions_mut().insert(served);
         }
-        ingress::adapt(response, native, capture).await
+        ingress::adapt(response, native, exchange).await
     } else {
         response
     }
@@ -2503,7 +2382,6 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             account_rejected,
             converts,
             threaded,
-            upstream,
         } = match answered {
             Ok(answered) => answered,
             Err(response) => return *response,
@@ -2542,19 +2420,9 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             UpstreamSignal::Relay => {
                 return match converts {
                     Some(client_stream) => {
-                        relay_translate(
-                            state,
-                            ctx,
-                            lease,
-                            account,
-                            response,
-                            client_stream,
-                            served,
-                            upstream,
-                        )
-                        .await
+                        relay_translate(state, ctx, lease, response, client_stream, served).await
                     }
-                    None => relay(state, ctx, lease, account, response, upstream, threaded).await,
+                    None => relay(state, ctx, lease, response, threaded).await,
                 };
             }
             UpstreamSignal::RateLimited { retry_after } => {
@@ -3755,254 +3623,6 @@ impl Shortened {
     }
 }
 
-/// Headers stripped from the upstream response before relaying. We never
-/// decompress (accept-encoding was dropped on the way up), so
-/// `content-encoding` passes through untouched; `content-length` is
-/// recomputed by hyper from the (byte-identical) relayed body.
-fn sanitize_response_headers(headers: &HeaderMap) -> HeaderMap {
-    let mut out = headers.clone();
-    for name in [
-        "transfer-encoding",
-        "connection",
-        "keep-alive",
-        "trailer",
-        "upgrade",
-        "proxy-authenticate",
-        "content-length",
-    ] {
-        out.remove(name);
-    }
-    out
-}
-
-/// Terminal relay of an upstream response. SSE bodies stream through
-/// byte-identically with usage extraction on the side; everything else is
-/// buffered (Node parity — enables body logging + usage extraction from
-/// non-streaming JSON). The lease rides along until the body is fully
-/// delivered.
-/// Byte-identity relay of an upstream response.
-///
-/// `upstream_meta` is `Some` only when the proxy REWROTE the request on the way
-/// up while still speaking the client's wire format — i.e. openrouter (swapped
-/// `model`, dropped anthropic-only betas, another host and credential). The
-/// anthropic passthrough passes `None`: there the client bytes ARE the upstream
-/// bytes, which is the 2-payload case. Keeping the rewritten half is a
-/// documented contract, not a nicety — README.md advertises the raw viewer
-/// "over all four wire legs" and docs/ai-debugger.md promises the raw bytes of
-/// both halves of every exchange; recording the CLIENT request as though it
-/// were the upstream one would make the viewer lie exactly where a
-/// model-routing incident is diagnosed.
-async fn relay(
-    state: &AppState,
-    ctx: &mut ForwardContext,
-    lease: crate::scheduler::AccountLease,
-    account: AccountId,
-    response: reqwest::Response,
-    upstream_meta: Option<UpstreamMeta>,
-    threaded: Option<Threaded>,
-) -> Response {
-    let status = response.status();
-    // Two header sets, deliberately: `headers` is what the CLIENT receives
-    // (hop-by-hop stripped, content-length recomputed by hyper), while
-    // `upstream_response_headers` is what the UPSTREAM actually sent. The raw
-    // viewer's upstream leg must show the latter — recording the sanitized set
-    // there would quietly turn "wire truth" into "wire truth, edited by us".
-    // Only materialized when there IS an upstream leg to attach it to.
-    let upstream_response_headers = upstream_meta
-        .as_ref()
-        .map(|_| redacted_header_pairs(response.headers()));
-    let headers = sanitize_response_headers(response.headers());
-    ctx.log(format!(
-        "=== RESPONSE {status} ===\n{}",
-        format_headers(response.headers())
-    ));
-    let is_sse = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.contains("text/event-stream"));
-
-    let delivery =
-        (is_sse && status.is_success() && ctx.native.is_some() && state.events.is_some())
-            .then(ReturnActivity::default);
-    let body = if is_sse {
-        let mut relay = ctx.take_relay_capture(state, &account);
-        relay.activity.delivery = delivery.clone();
-        // Capture the same sanitized headers and byte-identical SSE the client receives.
-        let raw_io_res_headers = relay
-            .raw_io_path
-            .as_ref()
-            .map(|_| redacted_header_pairs(&headers));
-        let raw_io_group = relay.activity.meta.group.clone();
-        let raw_io_model = relay.activity.meta.model.clone();
-        let raw_io_max_body = state.config.raw_io.max_body_bytes;
-        // A thread goes on only from an answer that was read to its end.
-        let tee_limit = match &threaded {
-            Some(_) => raw_io_max_body.max(threads::ANSWER_BYTES),
-            None => raw_io_max_body,
-        };
-        // The upstream RESPONSE half is byte-identical to the client's here (no
-        // transform), so it is filled from the same tee; only the REQUEST half
-        // differs, and that is the half worth keeping.
-        let raw_io_upstream_meta = upstream_meta;
-        let raw_io_upstream_res_headers = upstream_response_headers.clone();
-        // The speed the request asked for each attempt, for the sub-usages a
-        // fallback turn or an advisor call reports (#278).
-        let requested_speed = sse::RequestedSpeed::from_body(&ctx.body);
-        sse::passthrough_body(
-            response,
-            BODY_LOG_LIMIT,
-            tee_limit,
-            std::time::Duration::from_secs(state.config.proxy.forward_idle_timeout_secs),
-            ctx.note_reasoning(state, &account),
-            move |mut usage, captured, raw_captured, error, timing: sse::StreamTiming| {
-                // First: the client may already be sending its next turn.
-                if let Some(threaded) = threaded {
-                    let whole = raw_captured.total() == raw_captured.bytes().len();
-                    if status.is_success() && error.is_none() && whole {
-                        threaded.record(&account, raw_captured.bytes(), true);
-                    }
-                }
-                let raw_kept = raw_captured.bytes();
-                let raw_kept = &raw_kept[..raw_kept.len().min(raw_io_max_body)];
-                usage.mark_sub_speeds(&requested_speed);
-                // Provider failure = transport break OR a protocol-level SSE
-                // `error` event (arrives under a clean HTTP 200).
-                let upstream_error = provider_failure(
-                    timing.client_gone,
-                    error.is_some(),
-                    false,
-                    timing.saw_error_event,
-                );
-                if let Some(error) = error.as_ref().filter(|_| upstream_error) {
-                    tracing::warn!(id = relay.activity.activity_id, %account, %error, "upstream broke off in the middle of an answer");
-                }
-                relay.totals.record_usage(&account, &usage);
-                // Best-effort: write the raw record from the FULL raw-io tee
-                // (whatever was captured, even on a mid-stream disconnect/error).
-                // `raw_captured` carries the bounded prefix + the total streamed
-                // length, so an over-cap body is marker-truncated accurately.
-                crate::proxy::raw_io::capture_streamed(
-                    relay.raw_io_path.as_deref(),
-                    relay.activity.activity_id,
-                    raw_io_group,
-                    raw_io_model,
-                    Some(account.0.clone()),
-                    Some(lease.lane().pool.0.clone()),
-                    Some(status.as_u16()),
-                    Some(
-                        u64::try_from(relay.activity.started.elapsed().as_millis())
-                            .unwrap_or(u64::MAX),
-                    ),
-                    &relay.raw_io_request,
-                    raw_kept,
-                    raw_captured.total(),
-                    raw_io_max_body,
-                    relay.raw_io_req_headers,
-                    raw_io_res_headers,
-                    raw_io_upstream_meta.map(|m| {
-                        m.into_raw(
-                            raw_io_max_body,
-                            Some(crate::proxy::raw_io::bounded_body_streamed(
-                                raw_kept,
-                                raw_captured.total(),
-                            )),
-                            raw_io_upstream_res_headers,
-                        )
-                    }),
-                );
-                if relay.log_enabled {
-                    relay.sections.push(format!(
-                        "=== RESPONSE BODY (streamed, first {} bytes) ===\n{}",
-                        captured.len(),
-                        String::from_utf8_lossy(&captured)
-                    ));
-                    if let Some(error) = error {
-                        relay
-                            .sections
-                            .push(format!("=== ERROR ===\nstream aborted: {error}"));
-                    }
-                    if let Some(logger) = relay.logger {
-                        logger.write(relay.request_id, relay.sections);
-                    }
-                }
-                let class = served_class(usage.unbilled_refusal, usage.us_inference);
-                relay
-                    .activity
-                    .finish(status, usage, class, timing, upstream_error);
-                // The lease (and its in-flight pin) lives exactly as long as
-                // the stream: dropped here, when the relay finishes.
-                drop(lease);
-            },
-        )
-    } else {
-        let bytes = match response.bytes().await {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                // Body died before we sent anything to the client —
-                // transient per the taxonomy (client retries).
-                let err = error_chain(&err);
-                tracing::warn!(id = ctx.activity_id, %account, error = %err, "upstream body read failed");
-                ctx.log(format!("=== ERROR ===\nbody read failed: {err}"));
-                ctx.flush_log(state);
-                ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                return transient_response(&format!("upstream body read failed: {err}"));
-            }
-        };
-        if let Some(threaded) = threaded.filter(|_| status.is_success()) {
-            threaded.record(&account, &bytes, false);
-        }
-        if let Some(sent_back) = &ctx.reasoning {
-            let message = serde_json::from_slice(&bytes).unwrap_or_default();
-            state
-                .reasoning
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .note(affinity::Answer::to(sent_back).whole(&message), &account);
-        }
-        let usage = usage_from_json_body(&bytes);
-        state.totals.record_usage(&account, &usage);
-        ctx.log(format!(
-            "=== RESPONSE BODY ({} bytes) ===\n{}",
-            bytes.len(),
-            body_excerpt(&bytes)
-        ));
-        ctx.flush_log(state);
-        // Raw-io capture (Feature B): the full non-streaming body, already
-        // materialized to relay it — no extra read, no hot-path effect. The
-        // upstream half is present only when the request was rewritten on the
-        // way up (openrouter); its RESPONSE bytes are the same ones the client
-        // gets, since this relay performs no transform.
-        let raw_io_max_body = state.config.raw_io.max_body_bytes;
-        let upstream_raw = upstream_meta.map(|m| {
-            m.into_raw(
-                raw_io_max_body,
-                Some(crate::proxy::raw_io::bounded_body(&bytes, raw_io_max_body)),
-                upstream_response_headers,
-            )
-        });
-        ctx.capture_raw_io(
-            state,
-            Some(&account),
-            status,
-            &bytes,
-            Some(&headers),
-            upstream_raw,
-        );
-        ctx.emit_finished(state, Some(&account), status, Some(usage));
-        drop(lease);
-        axum::body::Body::from(bytes)
-    };
-
-    let mut out = Response::new(body);
-    if let Some(delivery) = delivery {
-        out.extensions_mut().insert(delivery);
-    }
-    *out.status_mut() = status;
-    *out.headers_mut() = headers;
-    out
-}
-
 /// Bound CPU work independently of inference. The permit follows the worker
 /// even if the waiting HTTP client disconnects after the job has started.
 async fn count_prompt(prompt: responses_request::Prompt) -> Result<u64, ProviderError> {
@@ -4039,524 +3659,13 @@ fn translate_count_tokens_response(
     ctx.flush_log(state);
     ctx.emit_finished(state, Some(account), StatusCode::OK, None);
     let body = serde_json::json!({ "input_tokens": estimate });
-    let mut response = Response::new(axum::body::Body::from(body.to_string()));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
+    let mut response = axum::Json(body).into_response();
     if validated.is_some() {
         response
             .headers_mut()
             .insert(TOKEN_COUNT_HEADER, HeaderValue::from_static("estimate"));
     }
     response
-}
-
-/// Terminal relay for a translate-path (codex/grok/gemini) upstream response.
-/// Every request goes upstream streaming, so a 2xx IS an SSE stream by
-/// contract (Responses events for codex/grok, Cloud Code
-/// `streamGenerateContent` events for gemini) — the real chatgpt.com backend sends
-/// streaming 200s with NO `content-type` header at all (live capture
-/// 2026-06-12), so sniffing the header would misclassify good streams. 2xx
-/// therefore always enters the transform path: converted to Anthropic SSE on
-/// the fly (streaming clients) or aggregated into one Messages JSON document
-/// (non-streaming clients); a 2xx body that is not actually SSE terminates
-/// with a clean Anthropic `error` event from the converter. Non-2xx bodies
-/// are wrapped into Anthropic error shapes — upstream bytes are NEVER relayed
-/// verbatim (the client speaks the Anthropic wire format only).
-#[allow(clippy::too_many_arguments)]
-async fn relay_translate(
-    state: &AppState,
-    ctx: &mut ForwardContext,
-    lease: crate::scheduler::AccountLease,
-    account: AccountId,
-    response: reqwest::Response,
-    client_stream: bool,
-    served: BackendGroup,
-    upstream_meta: Option<UpstreamMeta>,
-) -> Response {
-    let quota_headers = if ctx.kind.as_deref() == Some("quota")
-        && ctx
-            .auto_classifier
-            .as_ref()
-            .is_some_and(|r| r.group() == BackendGroup::Codex)
-    {
-        let mut headers = HeaderMap::new();
-        for (name, value) in response.headers() {
-            if name.as_str().starts_with("x-codex-") {
-                headers.insert(name.clone(), value.clone());
-            }
-        }
-        headers.insert("x-llmux-quota-source", HeaderValue::from_static("codex"));
-        headers.insert(
-            "x-llmux-quota-mode",
-            HeaderValue::from_static("availability"),
-        );
-        headers
-    } else {
-        HeaderMap::new()
-    };
-    let status = response.status();
-    // Request trace (best-effort): input breakdown captured now from the
-    // inbound body, terminal outcome written at each return below. `model` is
-    // what the request is served as (the per-request resolved upstream
-    // model). Grok rides the same trace file as codex (model field
-    // identifies the provider).
-    let (trace_enabled, trace_model) = match served {
-        BackendGroup::Grok => (state.config.grok.trace, ctx.grok_meta(state).0),
-        BackendGroup::Gemini => (
-            state.config.gemini.trace,
-            state.gemini.request_meta(&ctx.body).0,
-        ),
-        _ => (state.config.codex.trace, ctx.codex_meta(state).0),
-    };
-    let trace = crate::proxy::codex_trace::CodexTrace::from_request(
-        trace_enabled,
-        ctx.activity_id,
-        &ctx.path_query,
-        Some(trace_model),
-        &ctx.body,
-    );
-    ctx.log(format!(
-        "=== RESPONSE {status} ({served}) ===\n{}",
-        format_headers(response.headers())
-    ));
-    if !status.is_success() {
-        // classify() already diverted 401/429/5xx; what lands here is a 4xx
-        // error body — wrapped into an Anthropic-shaped error.
-        let error_headers = response.headers().clone();
-        let bytes = response.bytes().await.unwrap_or_default();
-        ctx.log(format!(
-            "=== RESPONSE BODY ({} bytes) ===\n{}",
-            bytes.len(),
-            body_excerpt(&bytes)
-        ));
-        ctx.flush_log(state);
-        // A Google ToS suspension is an ACCOUNT verdict, not a request one:
-        // bench it (guarded — a re-login since the lease keeps its health) so
-        // the scheduler stops sending traffic to it, and tell the operator
-        // why. The client still gets the wrapped error below.
-        if served == BackendGroup::Gemini
-            && status == StatusCode::FORBIDDEN
-            && gemini_tos_suspended(&bytes)
-        {
-            tracing::warn!(id = ctx.activity_id, account = %account, "gemini 403: Google suspended Antigravity access (ToS); benching");
-            state.record_auth_failure(
-                &account,
-                lease.fingerprint(),
-                Some(status),
-                "provider access suspended",
-                crate::auth_cause::AuthCause::AccessSuspended,
-            );
-            state.emit(ActivityEvent::Error {
-                context: Some("upstream".into()),
-                message: format!("{account}: {GEMINI_TOS_MESSAGE}"),
-            });
-        }
-        let (out_status, error_type) = if status == StatusCode::BAD_REQUEST {
-            (status, "invalid_request_error")
-        } else {
-            (status, "api_error")
-        };
-        trace.write_error(
-            &format!("{served} upstream {out_status}: {}", body_excerpt(&bytes)),
-            0,
-            ctx.started.elapsed().as_millis(),
-        );
-        // Raw-io 4-payload capture: the CLIENT leg is the Anthropic-shaped
-        // error the client actually receives (built once below and returned),
-        // NOT the provider's verbatim bytes — those are the exchange llmux
-        // never forwards. The upstream half carries the rewritten request +
-        // the provider's real error reply.
-        let max_body = state.config.raw_io.max_body_bytes;
-        let upstream_raw = upstream_meta.map(|m| {
-            m.into_raw(
-                max_body,
-                Some(crate::proxy::raw_io::bounded_body(&bytes, max_body)),
-                Some(redacted_header_pairs(&error_headers)),
-            )
-        });
-        let client_message = format!("{served} upstream: {}", body_excerpt(&bytes));
-        let client_json = serde_json::json!({
-            "type": "error",
-            "error": { "type": error_type, "message": client_message },
-        })
-        .to_string();
-        let mut client_headers = HeaderMap::new();
-        client_headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        ctx.capture_raw_io(
-            state,
-            Some(&account),
-            out_status,
-            client_json.as_bytes(),
-            Some(&client_headers),
-            upstream_raw,
-        );
-        ctx.emit_finished(state, Some(&account), out_status, None);
-        drop(lease);
-        let mut client_error = Response::new(axum::body::Body::from(client_json));
-        *client_error.status_mut() = out_status;
-        client_error.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        return client_error;
-    }
-
-    if client_stream && ctx.auto_classifier.as_ref().is_none_or(|r| !r.is_monitor()) {
-        // Account from the converter's measurements, never from the public
-        // Messages counters, which may include schema-required placeholders.
-        let converter = translate_converter(state, ctx, served);
-        let mut relay = ctx.take_relay_capture(state, &account);
-        let delivery =
-            (ctx.native.is_some() && state.events.is_some()).then(ReturnActivity::default);
-        relay.activity.delivery = delivery.clone();
-        // 4-payload split (UI-8): the transform relay synthesizes its own SSE
-        // response, so the CLIENT response headers are the synthesized ones
-        // (mirroring what `out` sets below); the upstream's real headers
-        // (request ids, ratelimits) ride in the record's `upstream` half.
-        let compat_pairs = compatibility_header_pairs(ctx.compatibility.as_ref());
-        let raw_io_res_headers = relay.raw_io_path.as_ref().map(|_| {
-            let mut pairs = vec![
-                ("content-type".to_string(), "text/event-stream".to_string()),
-                ("cache-control".to_string(), "no-cache".to_string()),
-            ];
-            // The compatibility headers are part of what the client received,
-            // so the captured client leg must show them too.
-            pairs.extend(
-                compat_pairs
-                    .iter()
-                    .map(|(name, value)| (name.to_string(), value.clone())),
-            );
-            pairs.extend(redacted_header_pairs(&quota_headers));
-            pairs
-        });
-        let raw_io_upstream_res_headers = relay
-            .raw_io_path
-            .as_ref()
-            .map(|_| redacted_header_pairs(response.headers()));
-        let raw_io_group = relay.activity.meta.group.clone();
-        let raw_io_model = relay.activity.meta.model.clone();
-        let raw_io_max_body = state.config.raw_io.max_body_bytes;
-        // With capture off, a 0 tee limit keeps the relay from copying (and
-        // pinning up to 2×max_body_bytes of) stream bytes that `finish` would
-        // only throw away (hotpath review).
-        let raw_io_tee_limit = if relay.raw_io_path.is_some() {
-            raw_io_max_body
-        } else {
-            0
-        };
-        let body = sse::transform_body(
-            response,
-            converter,
-            BODY_LOG_LIMIT,
-            raw_io_tee_limit,
-            ctx.note_reasoning(state, &account),
-            move |usage,
-                  captured,
-                  raw_captured,
-                  upstream_captured,
-                  error,
-                  converter,
-                  client_gone,
-                  timing: sse::StreamTiming| {
-                // Provider-health truth: a transport break, a converter-
-                // level protocol failure (codex/grok `response.failed` — the
-                // converter preserves its message), or an SSE `error` event
-                // is a provider failure even under a client-200.
-                let upstream_error = provider_failure(
-                    client_gone,
-                    error.is_some(),
-                    converter.error_message().is_some(),
-                    timing.saw_error_event,
-                );
-                if let Some(error) = error.as_ref().filter(|_| upstream_error) {
-                    tracing::warn!(id = relay.activity.activity_id, %account, %error, "upstream broke off in the middle of an answer");
-                }
-                relay.totals.record_usage(&account, &usage);
-                // Raw-io capture: request + the FULL emitted-SSE tee (best-effort;
-                // on a client disconnect we still record whatever was delivered).
-                // `raw_captured` carries the bounded prefix + the total emitted
-                // length, so an over-cap body is marker-truncated accurately.
-                // The upstream half joins the rewritten request with the
-                // verbatim pre-transform reply tee (same bounded shape).
-                let upstream_raw = upstream_meta.map(|m| {
-                    m.into_raw(
-                        raw_io_max_body,
-                        Some(crate::proxy::raw_io::bounded_body_streamed(
-                            upstream_captured.bytes(),
-                            upstream_captured.total(),
-                        )),
-                        raw_io_upstream_res_headers,
-                    )
-                });
-                crate::proxy::raw_io::capture_streamed(
-                    relay.raw_io_path.as_deref(),
-                    relay.activity.activity_id,
-                    raw_io_group,
-                    raw_io_model,
-                    Some(account.0.clone()),
-                    Some(lease.lane().pool.0.clone()),
-                    Some(StatusCode::OK.as_u16()),
-                    Some(
-                        u64::try_from(relay.activity.started.elapsed().as_millis())
-                            .unwrap_or(u64::MAX),
-                    ),
-                    &relay.raw_io_request,
-                    raw_captured.bytes(),
-                    raw_captured.total(),
-                    raw_io_max_body,
-                    relay.raw_io_req_headers,
-                    raw_io_res_headers,
-                    upstream_raw,
-                );
-                // Codex trace: terminal outcome of the streamed request. A
-                // client disconnect mid-stream, an upstream stream error, or a
-                // clean completion are distinct outcomes for diagnosis.
-                let duration_ms = relay.activity.started.elapsed().as_millis();
-                let upstream_events = converter.events_seen();
-                if client_gone {
-                    trace.write_client_disconnect(upstream_events, duration_ms);
-                } else if let Some(error) = &error {
-                    trace.write_error(
-                        &format!("stream aborted: {error}"),
-                        upstream_events,
-                        duration_ms,
-                    );
-                } else {
-                    trace.write_completed(converter.raw_usage(), upstream_events, duration_ms);
-                }
-                if relay.log_enabled {
-                    relay.sections.push(format!(
-                        "=== RESPONSE BODY (translate→anthropic, first {} bytes) ===\n{}",
-                        captured.len(),
-                        String::from_utf8_lossy(&captured)
-                    ));
-                    if let Some(error) = error {
-                        relay
-                            .sections
-                            .push(format!("=== ERROR ===\nstream aborted: {error}"));
-                    }
-                    if let Some(logger) = relay.logger {
-                        logger.write(relay.request_id, relay.sections);
-                    }
-                }
-                relay.activity.finish(
-                    StatusCode::OK,
-                    usage,
-                    crate::pricing::PriceClass::STANDARD,
-                    timing,
-                    upstream_error,
-                );
-                // Lease pinned for the stream's whole lifetime, as always.
-                drop(lease);
-            },
-        );
-        let mut out = Response::new(body);
-        if let Some(delivery) = delivery {
-            out.extensions_mut().insert(delivery);
-        }
-        out.headers_mut().extend(quota_headers);
-        *out.status_mut() = StatusCode::OK;
-        out.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/event-stream"),
-        );
-        out.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        // What this request lost in translation, on the streamed leg.
-        apply_compatibility_headers(out.headers_mut(), ctx.compatibility.as_ref());
-        return out;
-    }
-
-    // Non-streaming client: consume the whole upstream stream through the
-    // converter, then answer with the aggregated Messages JSON.
-    use tokio_stream::StreamExt as _;
-    let mut converter = translate_converter(state, ctx, served);
-    let mut note_reasoning = ctx.note_reasoning(state, &account);
-    // Cloned before `bytes_stream()` consumes the response — the aggregate
-    // raw-io capture below wants the upstream response headers.
-    let upstream_headers = response.headers().clone();
-    // Upstream tee (UI-8, 4-payload): the verbatim pre-transform reply, bounded
-    // like every other raw-io body. Only observed when capture is on.
-    let raw_io_max_body = state.config.raw_io.max_body_bytes;
-    let mut upstream_tee = ctx
-        .raw_io_path(state)
-        .is_some()
-        .then(|| sse::RawCapture::new(raw_io_max_body));
-    let mut events = sse::EventBuffer::new();
-    let mut timing = sse::StreamTiming::default();
-    let mut stream = Box::pin(response.bytes_stream());
-    let mut classifier_bytes = 0usize;
-    let mut transport_error = None;
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(chunk) => {
-                classifier_bytes = classifier_bytes.saturating_add(chunk.len());
-                if ctx.auto_classifier.as_ref().is_some_and(|r| r.is_monitor())
-                    && classifier_bytes > super::auto_classifier::RESPONSE_LIMIT
-                {
-                    ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        "api_error",
-                        "auto classifier response exceeded its buffer limit",
-                    );
-                }
-                timing.on_chunk();
-                if let Some(tee) = upstream_tee.as_mut() {
-                    tee.push(&chunk);
-                }
-                for frame in events.frames(&chunk, false) {
-                    frame.show(&mut note_reasoning);
-                    timing.on_payload(&frame.transform(&mut converter, false));
-                }
-            }
-            Err(err) => {
-                let err = error_chain(&err);
-                tracing::warn!(id = ctx.activity_id, %account, error = %err, "codex upstream stream failed");
-                transport_error = Some(err);
-                break;
-            }
-        }
-    }
-    timing.on_stream_end();
-    for frame in events.frames(&[], true) {
-        timing.on_payload(&frame.transform(&mut converter, transport_error.is_some()));
-    }
-    timing.on_payload(&converter.on_end());
-    let usage = converter.usage();
-    state.totals.record_usage(&account, &usage);
-    if let Some(err) = transport_error {
-        // No body has gone to the client, but the provider may already have
-        // reported billable usage. Keep the transient HTTP failure either way.
-        let message = format!("codex upstream stream failed: {err}");
-        ctx.log(format!("=== ERROR ===\n{message}"));
-        ctx.flush_log(state);
-        trace.write_error(
-            &message,
-            converter.events_seen(),
-            ctx.started.elapsed().as_millis(),
-        );
-        let class = served_class(usage.unbilled_refusal, usage.us_inference);
-        ctx.activity(state, Some(&account)).finish(
-            StatusCode::BAD_GATEWAY,
-            usage,
-            class,
-            timing,
-            true,
-        );
-        return transient_response(&message);
-    }
-    // Capture converter-level trace detail BEFORE into_message_json consumes it.
-    let trace_raw_usage = converter.raw_usage().cloned();
-    let trace_events_seen = converter.events_seen();
-    let trace_duration_ms = ctx.started.elapsed().as_millis();
-    let error_message = converter.error_message().map(str::to_string);
-    let rejected = converter.rejected();
-    let result = match converter.into_message_json() {
-        Some(mut message) => {
-            if let Some(route) = &ctx.auto_classifier {
-                if let Err(detail) = route.finish(&mut message) {
-                    trace.write_error(detail, trace_events_seen, trace_duration_ms);
-                    ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, Some(usage));
-                    return error_response(StatusCode::BAD_GATEWAY, "api_error", detail);
-                }
-            }
-            ctx.log(format!(
-                "=== RESPONSE BODY (codex aggregate) ===\n{message}"
-            ));
-            trace.write_completed(
-                trace_raw_usage.as_ref(),
-                trace_events_seen,
-                trace_duration_ms,
-            );
-            // Raw-io capture: request + the aggregated Messages JSON the client
-            // receives. Client response headers are the synthesized ones
-            // (mirroring `out` below); the upstream's real headers + verbatim
-            // pre-transform reply ride in the record's `upstream` half (UI-8).
-            let buffered_stream =
-                client_stream && ctx.auto_classifier.as_ref().is_some_and(|r| r.is_monitor());
-            let message_bytes = if buffered_stream {
-                super::auto_classifier::message_sse(&message)
-            } else {
-                message.to_string()
-            };
-            let mut client_headers = HeaderMap::new();
-            client_headers.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static(if buffered_stream {
-                    "text/event-stream"
-                } else {
-                    "application/json"
-                }),
-            );
-            // Same losses, same headers as the streamed leg — the aggregate
-            // client must not have to ask twice to learn what was dropped.
-            apply_compatibility_headers(&mut client_headers, ctx.compatibility.as_ref());
-            client_headers.extend(quota_headers);
-            let upstream_raw = upstream_meta.map(|m| {
-                m.into_raw(
-                    raw_io_max_body,
-                    upstream_tee.take().map(|tee| {
-                        crate::proxy::raw_io::bounded_body_streamed(tee.bytes(), tee.total())
-                    }),
-                    Some(redacted_header_pairs(&upstream_headers)),
-                )
-            });
-            ctx.capture_raw_io(
-                state,
-                Some(&account),
-                StatusCode::OK,
-                message_bytes.as_bytes(),
-                Some(&client_headers),
-                upstream_raw,
-            );
-            let mut out = Response::new(axum::body::Body::from(message_bytes));
-            *out.headers_mut() = client_headers;
-            out
-        }
-        None => {
-            let message =
-                error_message.unwrap_or_else(|| "codex upstream produced no response".into());
-            ctx.log(format!("=== ERROR ===\n{message}"));
-            trace.write_error(&message, trace_events_seen, trace_duration_ms);
-            // A failed or cut-short turn still bills the usage it reported.
-            // on_end can also detect a failure after the final upstream chunk.
-            timing.saw_error_event = true;
-            let (status, kind) = if rejected {
-                (StatusCode::BAD_REQUEST, "invalid_request_error")
-            } else {
-                (StatusCode::BAD_GATEWAY, "api_error")
-            };
-            error_response(status, kind, &message)
-        }
-    };
-    let class = served_class(usage.unbilled_refusal, usage.us_inference);
-    let aborted = timing.saw_error_event;
-    ctx.activity(state, Some(&account))
-        .finish(result.status(), usage, class, timing, aborted);
-    ctx.flush_log(state);
-    drop(lease);
-    result
-}
-
-/// Whether a finished relay counts as a PROVIDER failure for perf accounting
-/// (the `aborted` flag): any upstream termination — transport break,
-/// converter-level protocol failure, or an SSE `error` event — but NEVER a
-/// client disconnect: when the client walked away, every downstream signal
-/// (including a converter truncation error) describes OUR cancellation, not
-/// the provider. Pure so the exact production decision is unit-testable.
-fn provider_failure(
-    client_gone: bool,
-    transport_error: bool,
-    converter_error: bool,
-    saw_error_event: bool,
-) -> bool {
-    !client_gone && (transport_error || converter_error || saw_error_event)
 }
 
 /// Millis from `start` to `at`, saturating (the pump's landmarks are always
@@ -4683,6 +3792,7 @@ mod tests {
     use super::convert::TranslateConverter;
     use super::limits::sweep_park_duration;
     use super::outgoing::messages_request;
+    use super::relay::{sanitize_response_headers, StreamEnd};
     use super::*;
     use crate::provider::anthropic;
 
@@ -5105,8 +4215,8 @@ mod tests {
             endpoint_origin: crate::tui::Endpoint::Anthropic,
             native: None,
             ingress_body: Bytes::new(),
-            native_account: None,
-            native_upstream: None,
+            sent_to: None,
+            upstream: None,
             method: Method::POST,
             path_query: "/v1/messages".to_string(),
             headers: HeaderMap::new(),
@@ -5152,7 +4262,13 @@ mod tests {
         ctx.headers
             .insert("x-api-key", HeaderValue::from_static("test-only"));
 
-        let relay = ctx.take_relay_capture(&state, &AccountId("test".into()));
+        ctx.sent_to = Some(AccountId("test".into()));
+        let sent = HeaderMap::from_iter([(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        )]);
+        let relay =
+            ctx.take_relay_capture(&state, &AccountId("test".into()), StatusCode::OK, &sent);
         assert!(ctx.sections.is_empty());
         assert!(relay.log_enabled);
         assert_eq!(relay.sections, ["request"]);
@@ -5166,11 +4282,21 @@ mod tests {
             Some("openrouter/free")
         );
         assert_eq!(relay.activity.context_model.as_deref(), Some("or-free"));
-        assert_eq!(relay.raw_io_path, state.raw_io_path);
-        assert_eq!(relay.raw_io_request, ctx.ingress_body);
+        assert!(
+            relay.activity.delivery.is_none(),
+            "nothing converts it again"
+        );
+        let (raw, headers) = relay.raw.expect("the raw store is on");
+        assert_eq!(Some(raw.path), state.raw_io_path);
+        assert_eq!(raw.request, KeptBody::of(&ctx.ingress_body, raw.max_body));
         assert_eq!(
-            relay.raw_io_req_headers,
-            Some(vec![("x-api-key".into(), "•••redacted".into())])
+            raw.request_headers,
+            [("x-api-key".into(), "•••redacted".into())]
+        );
+        assert_eq!(raw.account.as_deref(), Some("test"));
+        assert_eq!(
+            headers,
+            [("content-type".into(), "text/event-stream".into())]
         );
     }
 
@@ -5185,16 +4311,14 @@ mod tests {
             crate::catalog::CODEX_WINDOWS_HEADER,
             HeaderValue::from_static("or-free=100000"),
         );
-        let no_raw_input = |relay: &RelayCapture| {
-            assert!(relay.raw_io_path.is_none());
-            assert!(relay.raw_io_request.is_empty());
-            assert!(relay.raw_io_req_headers.is_none());
-        };
+        let account = AccountId("test".into());
+        let none = HeaderMap::new();
         state
             .settings_live
             .raw_io_enabled
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        no_raw_input(&ctx.take_relay_capture(&state, &AccountId("test".into())));
+        let relay = ctx.take_relay_capture(&state, &account, StatusCode::OK, &none);
+        assert!(relay.raw.is_none());
 
         state
             .settings_live
@@ -5205,8 +4329,8 @@ mod tests {
         ctx.path_query = "/v1/responses".into();
         ctx.codex_session_id = Some("picker-thread".into());
         ctx.dispatched = Some(ctx.started + Duration::from_millis(10));
-        let relay = ctx.take_relay_capture(&state, &AccountId("test".into()));
-        no_raw_input(&relay);
+        let relay = ctx.take_relay_capture(&state, &account, StatusCode::OK, &none);
+        assert!(relay.raw.is_none());
         assert_eq!(relay.activity.endpoint_origin, crate::tui::Endpoint::OpenAi);
         assert_eq!(relay.activity.path, ctx.path_query);
         assert_eq!(relay.activity.codex_session_id, ctx.codex_session_id);
@@ -6544,6 +5668,46 @@ mod tests {
         assert_eq!(record.status, Some(200));
         assert_eq!(record.account.as_deref(), Some("a"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The raw store can be switched while a request waits for its answer. The
+    /// switch at the end decides, and what went upstream is there by then.
+    #[tokio::test]
+    async fn the_raw_switch_counts_when_the_answer_is_there() {
+        const ANSWER: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n";
+        for (wire, on) in [
+            (Wire::MessagesJson, false),
+            (Wire::ResponsesJson, false),
+            (Wire::ResponsesJson, true),
+        ] {
+            let shared = MockShared::default();
+            let mut state = two_codex_accounts(&shared).await;
+            let dir = std::env::temp_dir().join(format!("llmux-switch-{}", ulid::Ulid::new()));
+            let path = dir.join("raw-io.jsonl");
+            state.raw_io_path = Some(path.clone());
+            let live = state.settings_live.clone();
+            let switch = move |to| {
+                let order = std::sync::atomic::Ordering::Relaxed;
+                live.raw_io_enabled.store(to, order);
+            };
+            switch(!on);
+            let script = Scripted::RequireBearerAfterHook {
+                accept: &["at-a"],
+                body: ANSWER,
+                hook: Hook(Arc::new(move || switch(on))),
+            };
+            shared.script.lock().expect("lock").push_back(script);
+            let response = forward(&state, codex_request(wire, "gpt-6.2-sol", &[])).await;
+            assert_eq!(response.status(), StatusCode::OK, "{wire:?}");
+            let _ = response_body(response).await;
+            let records = crate::proxy::raw_io::load_all(&path);
+            assert_eq!(records.len(), usize::from(on), "{wire:?}");
+            for record in records {
+                let upstream = record.upstream.expect("both sides");
+                assert!(upstream.request_body.expect("sent").contains("\"input\""));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]
@@ -8530,10 +7694,7 @@ mod tests {
     /// mock) through the REAL codex converter and capture what `finish`
     /// receives — the integration chain the closures build RequestFinished
     /// from (review MUST-FIX 4).
-    async fn run_transform(
-        body: String,
-        drop_client: bool,
-    ) -> (crate::proxy::sse::StreamTiming, bool, Option<String>, bool) {
+    async fn run_transform(body: String, drop_client: bool) -> StreamEnd {
         let shared = MockShared::default();
         shared
             .script
@@ -8555,13 +7716,16 @@ mod tests {
             BODY_LOG_LIMIT,
             0,
             |_: &str| {},
-            move |_usage, _cap, _raw, _up, error, converter, client_gone, timing| {
-                let _ = tx.send((
+            move |usage, excerpt, delivered, received, error, converter, timing| {
+                let _ = tx.send(StreamEnd {
+                    usage,
                     timing,
-                    client_gone,
-                    converter.error_message().map(str::to_string),
-                    error.is_some(),
-                ));
+                    error,
+                    unconverted: converter.error_message().is_some(),
+                    excerpt: ("test", excerpt),
+                    delivered,
+                    received: Some(received),
+                });
             },
         );
         if drop_client {
@@ -8581,16 +7745,14 @@ mod tests {
         // first_content (thinking counts) and yield a positive gen span at
         // upstream EOF, with no failure signals.
         let body = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\nevent: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"hm\"}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":7}}}\n\n".to_string();
-        let (timing, client_gone, converter_error, transport_error) =
-            run_transform(body, false).await;
-        assert!(timing.first_byte.is_some(), "ttfb latched");
+        let end = run_transform(body, false).await;
+        assert!(end.timing.first_byte.is_some(), "ttfb latched");
         assert!(
-            timing.first_content.is_some(),
+            end.timing.first_content.is_some(),
             "thinking delta latches first_content"
         );
-        assert!(timing.gen_ms().is_some(), "gen span present at EOF");
-        assert!(!timing.saw_error_event && !client_gone);
-        assert!(converter_error.is_none() && !transport_error);
+        assert!(end.timing.gen_ms().is_some(), "gen span present at EOF");
+        assert!(!end.timing.client_gone && !end.provider_failed());
     }
 
     #[tokio::test]
@@ -8598,14 +7760,15 @@ mod tests {
         // response.failed under a clean HTTP 200 → the converter preserves
         // the failure; the closure's provider-error signal comes from it.
         let body = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"boom\"}}}\n\n".to_string();
-        let (timing, client_gone, converter_error, _) = run_transform(body, false).await;
-        assert!(!client_gone);
+        let end = run_transform(body, false).await;
+        assert!(!end.timing.client_gone);
         assert!(
-            converter_error.is_some(),
+            end.unconverted,
             "protocol failure preserved by the converter"
         );
+        assert!(end.provider_failed());
         assert!(
-            timing.first_content.is_none(),
+            end.timing.first_content.is_none(),
             "no content delta before the failure"
         );
     }
@@ -8627,28 +7790,68 @@ mod tests {
         body.push_str(
             "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n",
         );
-        let (timing, client_gone, converter_error, transport_error) =
-            run_transform(body, true).await;
-        assert!(client_gone, "dropped receiver must surface as client_gone");
-        assert!(timing.client_gone);
+        let mut end = run_transform(body, true).await;
+        assert!(end.timing.client_gone, "the receiver was dropped");
         assert_eq!(
-            timing.gen_ms(),
+            end.timing.gen_ms(),
             None,
             "client truncation never becomes a measured span"
         );
-        // The exact production decision: whatever the converter thinks of
-        // the truncation WE caused, a client disconnect is never a provider
-        // failure (RequestFinished.aborted = false).
-        assert!(
-            !provider_failure(
-                client_gone,
-                transport_error,
-                converter_error.is_some(),
-                timing.saw_error_event,
-            ),
-            "client disconnect must not count as a provider failure"
-        );
+        // Whatever the converter thinks of the truncation WE caused, a client
+        // disconnect is never a provider failure (RequestFinished.aborted).
+        end.error = Some("broken off".into());
+        end.unconverted = true;
+        end.timing.saw_error_event = true;
+        assert!(!end.provider_failed());
+        // Each of the three alone is one while the client is there.
+        end.timing.client_gone = false;
+        for one in 0..3 {
+            end.error = (one == 0).then(|| "broken off".into());
+            end.unconverted = one == 1;
+            end.timing.saw_error_event = one == 2;
+            assert!(end.provider_failed(), "signal {one}");
+        }
     }
+
+    /// The client hung up in the middle of an answer. Nobody failed, and its row
+    /// ends once.
+    #[tokio::test]
+    async fn a_client_that_leaves_ends_its_row_and_fails_nobody() {
+        use tokio_stream::StreamExt as _;
+        const DELTA: &str = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"chunk\"}\n\n";
+        let shared = MockShared::default();
+        let long = Scripted::OkSseOwned {
+            body: DELTA.repeat(64),
+        };
+        shared.script.lock().expect("lock").push_back(long);
+        let mut state = two_codex_accounts(&shared).await;
+        let (events, mut rows) = tokio::sync::mpsc::channel(256);
+        state.events = Some(events);
+        let request = codex_request(Wire::ClaudeCode, "gpt-6.2-sol", &[]);
+        let mut body = forward(&state, request)
+            .await
+            .into_body()
+            .into_data_stream();
+        let first = body.next().await.expect("an event").expect("bytes");
+        assert!(!first.is_empty());
+        drop(body);
+
+        let mut ended = Vec::new();
+        // The row, and the time in which a second one would come.
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            while let Some(event) = rows.recv().await {
+                if let ActivityEvent::RequestFinished {
+                    status, aborted, ..
+                } = event
+                {
+                    ended.push((status, aborted));
+                }
+            }
+        })
+        .await;
+        assert_eq!(ended, [(200, false)]);
+    }
+
     #[tokio::test]
     async fn sse_passthrough_records_ttfb_and_first_output_delta() {
         // Perf telemetry v1 (trinity contract C1/C8, passthrough path): the

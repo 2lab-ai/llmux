@@ -1413,7 +1413,7 @@ pub trait SseTransform: Send {
 ///
 /// `finish` receives the transform's usage, THREE independent observe-only
 /// buffers, the upstream error if one aborted the stream, the finished
-/// transform, and whether the client disconnected:
+/// transform, and the timing, which knows whether the client disconnected:
 /// - `captured` — the first `capture_limit` emitted bytes (short debug log
 ///   excerpt).
 /// - `raw_captured` — the first `raw_capture_limit` emitted bytes (raw-io
@@ -1441,9 +1441,8 @@ where
     T: SseTransform + 'static,
     E: FnMut(&str) + Send + 'static,
     // `finish` also receives the finished transform (for converter-level detail
-    // like the codex trace's raw usage / event count) and whether the relay
-    // ended because the CLIENT disconnected (vs. upstream completing).
-    F: FnOnce(StreamUsage, Vec<u8>, RawCapture, RawCapture, Option<String>, &T, bool, StreamTiming)
+    // like the codex trace's raw usage / event count).
+    F: FnOnce(StreamUsage, Vec<u8>, RawCapture, RawCapture, Option<String>, &T, StreamTiming)
         + Send
         + 'static,
 {
@@ -1456,7 +1455,6 @@ where
         let mut error: Option<String> = None;
         let mut timing = StreamTiming::default();
         let mut stream = Box::pin(upstream.bytes_stream());
-        let mut client_gone = false;
         'pump: loop {
             let next = stream.next().await;
             let (chunk, eof) = match next {
@@ -1483,7 +1481,6 @@ where
                 timing.on_payload(&out);
                 let bytes = Bytes::from(out);
                 if tx.send(Ok(bytes.clone())).await.is_err() {
-                    client_gone = true;
                     timing.client_gone = true;
                     break 'pump;
                 }
@@ -1496,20 +1493,19 @@ where
         }
         timing.on_stream_end();
         let tail = Bytes::from(transform.on_end());
-        if !tail.is_empty() && !client_gone {
+        if !tail.is_empty() && !timing.client_gone {
             if tx.send(Ok(tail.clone())).await.is_ok() {
                 timing.on_payload(&tail);
                 capture(&mut captured, &tail, capture_limit);
                 raw_captured.push(&tail);
             } else {
-                client_gone = true;
                 timing.client_gone = true;
             }
         }
         // An HTTP body error can discard an SSE failure still queued in
         // hyper. The finish callback always gets the actual transport error.
         if let Some(err) = &error {
-            if !client_gone && !timing.saw_error_event {
+            if !timing.client_gone && !timing.saw_error_event {
                 let _ = tx.send(Err(std::io::Error::other(err.clone()))).await;
             }
         }
@@ -1520,7 +1516,6 @@ where
             upstream_captured,
             error,
             &transform,
-            client_gone,
             timing,
         );
     });
@@ -2089,7 +2084,7 @@ mod tests {
                 8192,
                 0,
                 |_: &str| {},
-                move |usage, bytes, _, _, _, converter, _, _| {
+                move |usage, bytes, _, _, _, converter, _| {
                     let _ = tx.send((usage, bytes, converter.error_message().is_some()));
                 },
             );

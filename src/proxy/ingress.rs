@@ -35,17 +35,16 @@
 //! - `translate_converter` reading `ctx.body` [the native gemini answer takes
 //!   `TranslateConverter::GenAi` before that body is read].
 
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use bytes::Bytes;
-use http::{Method, StatusCode};
+use http::{header, Method, StatusCode};
 use serde_json::Value;
 
+use super::raw_io::Exchange;
 use super::{genai, responses};
 use crate::provider::responses::{validate_request, CompatibilityReport, ResponsesFlavor};
 use crate::routing::BackendGroup;
 use crate::tui::Endpoint;
-
-pub(crate) use super::responses::Capture;
 
 /// Validate Messages tool identity and input once per block. Each adapter owns
 /// its argument buffer so a streaming function need not copy every fragment.
@@ -398,20 +397,69 @@ pub(crate) fn messages_request(
     Ok(translated)
 }
 
-/// Convert the shared loop's response back to the client protocol of
-/// `native`, capturing both sides at that boundary when `capture` is set.
+/// Convert the shared loop's answer back to the client protocol of `native`, and
+/// store the raw record of both sides, here where that protocol is spoken.
 /// Messages requests have no native input and are relayed as they are.
 pub(crate) async fn adapt(
     response: Response,
     native: NativeInput,
-    capture: Option<Capture>,
+    exchange: Option<Exchange>,
 ) -> Response {
+    if !response.status().is_success() {
+        return adapt_error(response, &native, exchange).await;
+    }
     match native {
-        NativeInput::Responses(input) => responses::adapt(response, input, capture).await,
+        NativeInput::Responses(input) => responses::adapt(response, input, exchange).await,
         NativeInput::GenAi { model, method, .. } => {
-            genai::response::adapt(response, model, method, capture).await
+            genai::response::adapt(response, model, method, exchange).await
         }
     }
+}
+
+/// An answer that is an error, in the envelope of the client's protocol: what the
+/// upstream said (credentials masked), the same status, `retry-after` kept. A page
+/// that is no JSON is quoted, as a Messages client gets to read it too. JSON
+/// without a message is not: it can be anything.
+async fn adapt_error(
+    response: Response,
+    native: &NativeInput,
+    exchange: Option<Exchange>,
+) -> Response {
+    let status = response.status();
+    let retry = response.headers().get(header::RETRY_AFTER).cloned();
+    let received = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let page = serde_json::from_slice::<Value>(&received).map_err(|_| {
+        let page = String::from_utf8_lossy(&received);
+        page.trim().chars().take(2000).collect::<String>()
+    });
+    let detail = match &page {
+        Ok(value) => error_message(value).unwrap_or_default(),
+        Err(text) => text,
+    };
+    let detail = match detail {
+        "" => format!("llmux upstream failure ({status})"),
+        detail => super::logging::mask_credentials(detail),
+    };
+    let body = match native {
+        NativeInput::Responses(_) => {
+            let value = page.as_ref().ok();
+            responses::error_body(&detail, value.and_then(|v| v["error"]["code"].as_str()))
+        }
+        NativeInput::GenAi { .. } => {
+            serde_json::json!({"error": genai::error_object(status, &detail)})
+        }
+    };
+    let mut out = (status, axum::Json(&body)).into_response();
+    if let Some(retry) = retry {
+        out.headers_mut().insert(header::RETRY_AFTER, retry);
+    }
+    if let Some(exchange) = exchange {
+        let sent = super::forward::redacted_header_pairs(out.headers());
+        exchange.finish(status, sent, body.to_string().as_bytes(), &received[..]);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -867,6 +915,108 @@ mod tests {
             (json!({"error": "text"}), None),
         ] {
             assert_eq!(error_message(&body), reason, "{body}");
+        }
+    }
+
+    /// What went wrong, the status and `retry-after` stay, credentials do not. The
+    /// raw record has what the client got next to what the upstream said.
+    #[tokio::test]
+    async fn an_upstream_error_comes_in_the_envelope_of_the_client() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("llmux-adapt-error-{}", ulid::Ulid::new()));
+        let path = dir.join("raw-io.jsonl");
+        let too_long = json!("context_length_exceeded");
+        let coded = json!({"error":{"code":"context_length_exceeded","message":"Too big."}});
+        let key = "sk-ant-api03-AAAABBBBCCCC";
+        let nothing = || crate::proxy::raw_io::KeptBody::of(&Bytes::new(), 0);
+        for (id, (said, message, code)) in [
+            (coded.to_string(), "Too big.", too_long.clone()),
+            (
+                json!({"error":{"message":"Prompt is too long."}}).to_string(),
+                "Prompt is too long.",
+                too_long,
+            ),
+            (
+                json!({"detail":format!("Bad key {key}")}).to_string(),
+                "Bad key sk-ant-api03-AA...",
+                Value::Null,
+            ),
+            (
+                " <h1>blocked</h1>\n".into(),
+                "<h1>blocked</h1>",
+                Value::Null,
+            ),
+            (
+                String::new(),
+                "llmux upstream failure (429 Too Many Requests)",
+                Value::Null,
+            ),
+            (
+                json!({"error":{"code":"rate_limited","debug":{"host":"internal"}}}).to_string(),
+                "llmux upstream failure (429 Too Many Requests)",
+                json!("rate_limited"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for openai in [true, false] {
+                let id = id as u64 * 2 + u64::from(openai);
+                let native = if openai {
+                    NativeInput::Responses(json!({"model":"m","stream":true}))
+                } else {
+                    NativeInput::GenAi {
+                        model: "m".into(),
+                        method: genai::Method::StreamGenerateContent,
+                        body: json!({}),
+                    }
+                };
+                let exchange = Exchange {
+                    path: path.clone(),
+                    id,
+                    group: None,
+                    model: None,
+                    account: None,
+                    pool: None,
+                    started: std::time::Instant::now(),
+                    request: nothing(),
+                    request_headers: Vec::new(),
+                    max_body: 1024,
+                    upstream: Some(crate::proxy::raw_io::UpstreamLeg {
+                        url: "https://api.example.com".into(),
+                        request_headers: Vec::new(),
+                        request: nothing(),
+                        response_headers: None,
+                    }),
+                };
+                let refusal = Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header(header::RETRY_AFTER, "7")
+                    .body(axum::body::Body::from(said.clone()))
+                    .unwrap();
+                let out = adapt(refusal, native, Some(exchange)).await;
+                assert_eq!(out.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(out.headers()[header::RETRY_AFTER], "7");
+                assert_eq!(out.headers()[header::CONTENT_TYPE], "application/json");
+                let body = axum::body::to_bytes(out.into_body(), 4096).await.unwrap();
+                let expected = if openai {
+                    json!({"type":"invalid_request_error","message":message,"code":code,"param":null})
+                } else {
+                    json!({"code":429,"message":message,"status":"RESOURCE_EXHAUSTED"})
+                };
+                let shown: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(shown, json!({ "error": expected }), "{said}");
+
+                let store = crate::proxy::raw_store::store_for(&path);
+                let records = store.load_hot_records();
+                let record = records.iter().find(|r| r.id == id).expect("stored");
+                assert_eq!(record.status, Some(429));
+                assert_eq!(record.response_body.as_bytes(), body);
+                let sent = record.response_headers.as_ref().expect("captured");
+                assert!(sent.contains(&("retry-after".into(), "7".into())));
+                let upstream = record.upstream.as_ref().expect("both sides");
+                assert_eq!(upstream.response_body.as_deref(), Some(said.as_str()));
+            }
         }
     }
 }
