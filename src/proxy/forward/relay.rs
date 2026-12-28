@@ -85,7 +85,7 @@ impl ForwardContext {
         status: StatusCode,
         headers: &HeaderMap,
         delivered: &[u8],
-        received: Body<'_>,
+        received: Body<&[u8]>,
     ) {
         if let Some(raw) = self.relay_exchange(state) {
             raw.finish(status, redacted_header_pairs(headers), delivered, received);

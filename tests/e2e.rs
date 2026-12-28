@@ -10109,7 +10109,7 @@ async fn a_record_has_the_upstreams_headers_only_next_to_its_bytes() {
                     .expect("proxy reachable"),
                 _ => post_agy(&proxy, "gpt-6.2-sol", "streamGenerateContent", &agy).await,
             };
-            response.bytes().await.expect("answer");
+            let got = response.text().await.expect("answer");
             let mut records = Vec::new();
             for _ in 0..200 {
                 records = llmux::proxy::raw_io::load_all(&path);
@@ -10120,11 +10120,19 @@ async fn a_record_has_the_upstreams_headers_only_next_to_its_bytes() {
             }
             assert_eq!(records.len(), nth + 1, "{client}");
             let record = records.into_iter().max_by_key(|r| r.id).expect("record");
+            assert_eq!(record.response_body, got, "{client}");
             let upstream = record.upstream.expect("both sides");
             assert!(upstream.request_body.expect("sent").contains("\"input\""));
             let headers = upstream.response_headers;
             if client == "agy" {
                 assert_eq!(headers, None, "its answer is a converted one");
+                let converted = upstream.response_body.expect("the Messages form");
+                let sign = if sent.contains("event:") {
+                    "message_start"
+                } else {
+                    "invalid_request_error"
+                };
+                assert!(converted.contains(sign), "{converted}");
                 continue;
             }
             assert_eq!(upstream.response_body.as_deref(), Some(sent), "{client}");
