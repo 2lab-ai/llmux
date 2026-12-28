@@ -140,13 +140,16 @@ fn read_settings(path: &Path) -> Result<Option<Value>, ()> {
     }
 }
 
-fn resolve(
-    args: &[String],
-    env_model: Option<&str>,
-    user_dir: &Path,
-    cwd: &Path,
-    policy_paths: &[PathBuf],
-) -> Option<String> {
+/// Claude Code's own directory.
+fn user_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|p| p.join(".claude")))
+}
+
+/// The settings files of a launch in `cwd`, in native precedence: user,
+/// project, local. `Err` when one of them cannot be read.
+fn settings_files(user_dir: &Path, cwd: &Path) -> Result<Vec<Value>, ()> {
     let project = cwd
         .ancestors()
         .find(|p| p.join(".git").exists())
@@ -157,10 +160,43 @@ fn resolve(
         project.join(".claude/settings.json"),
         project.join(".claude/settings.local.json"),
     ] {
-        if let Some(value) = read_settings(&path).ok()? {
-            settings.push(value);
-        }
+        settings.extend(read_settings(&path)?);
     }
+    Ok(settings)
+}
+
+/// The window the user gave `model` with `/autocompact` or
+/// `autoCompactWindow`: the highest settings file that says one, and in a file
+/// the model's own entry before the one for every model. `"auto"` is no window.
+pub(super) fn saved_compact_window(settings: &[Value], model: &str) -> Option<u64> {
+    settings
+        .iter()
+        .rev()
+        .find_map(|file| {
+            let own = file["modelSettings"].as_object().and_then(|entries| {
+                entries
+                    .iter()
+                    .filter(|(name, _)| name.strip_suffix("[1m]").unwrap_or(name) == model)
+                    .find_map(|(_, entry)| entry.get("autoCompactWindow"))
+            });
+            own.or_else(|| file.get("autoCompactWindow"))
+        })?
+        .as_u64()
+}
+
+/// [`settings_files`] of a launch from here.
+pub(super) fn own_settings() -> Option<Vec<Value>> {
+    settings_files(&user_dir()?, &std::env::current_dir().ok()?).ok()
+}
+
+fn resolve(
+    args: &[String],
+    env_model: Option<&str>,
+    user_dir: &Path,
+    cwd: &Path,
+    policy_paths: &[PathBuf],
+) -> Option<String> {
+    let mut settings = settings_files(user_dir, cwd).ok()?;
     if let Some(raw) = option(args, "--settings") {
         let value = if raw.trim_start().starts_with('{') {
             serde_json::from_str(raw).ok()?
@@ -201,9 +237,7 @@ fn nonstandard_oauth_profile(
 }
 
 pub(super) fn launch_model(args: &[String], exports: &[(&str, String)]) -> Option<String> {
-    let user_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|p| p.join(".claude")))?;
+    let user_dir = user_dir()?;
     let global_fallback = if std::env::var_os("CLAUDE_CONFIG_DIR").is_some() {
         user_dir.join(".claude.json")
     } else {
@@ -323,6 +357,24 @@ mod tests {
             Some("opus")
         );
         assert!(select(&args(&["--model", "default"]), None, &settings, false).is_none());
+    }
+    #[test]
+    fn the_nearest_settings_file_decides_the_users_window() {
+        let user = json!({"autoCompactWindow": 800_000, "modelSettings": {
+            "grok[1m]": {"autoCompactWindow": 450_000}, "sol": {"effortLevel": "high"},
+            "astra": {"autoCompactWindow": "auto"}}});
+        let project = json!({"modelSettings": {"grok": {"autoCompactWindow": 300_000}}});
+        for (settings, model, window) in [
+            (vec![&user], "grok", Some(450_000)),
+            (vec![&user], "sol", Some(800_000)),
+            (vec![&user], "astra", None),
+            (vec![&user, &project], "grok", Some(300_000)),
+            (vec![&user, &project], "sol", Some(800_000)),
+            (vec![&project], "sol", None),
+        ] {
+            let settings: Vec<Value> = settings.into_iter().cloned().collect();
+            assert_eq!(saved_compact_window(&settings, model), window, "{model}");
+        }
     }
     #[test]
     fn launch_model_standard_settings_file_and_override() {

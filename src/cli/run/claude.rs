@@ -5,11 +5,13 @@
 //! the aliases Claude Code resolves NATIVELY — `opus`, `fable`, `sonnet`,
 //! `haiku` — can mean what the llmux catalog says they mean).
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 
 use serde::Serialize;
 
 use super::{fetch_catalog, row_description, spawn, CatalogRow, Frontend};
+use crate::cli::claude_context::{own_settings, saved_compact_window};
 use crate::cli::{CliError, Endpoint};
 
 /// One `modelPicker` row of the Claude Code `--settings` document. Field order
@@ -36,6 +38,44 @@ struct PickerLineup {
 struct PickerSettings {
     #[serde(rename = "modelPicker")]
     model_picker: PickerLineup,
+    #[serde(rename = "modelSettings", skip_serializing_if = "BTreeMap::is_empty")]
+    model_settings: BTreeMap<String, serde_json::Value>,
+}
+
+/// What one conversation on `row` can hold.
+fn served_window(row: &CatalogRow) -> Option<u64> {
+    row.codex_context_window.or(row.max_context)
+}
+
+/// Claude Code takes no smaller `autoCompactWindow`.
+const MIN_COMPACT_WINDOW: u64 = 100_000;
+
+/// The window in which Claude Code keeps a conversation on each model it does
+/// not know: the one the provider serves.
+///
+/// Left alone, Claude Code assumes 1M for such a model, and under a name with
+/// `[1m]` it compacts only after the provider has refused the prompt (measured
+/// 2026-12-28 with 2.1.358). An entry holds for a name with and without
+/// `[1m]`; an alias needs its own. The document outranks the user's settings
+/// files, so a model for which `own` is not above the real window is left out.
+fn compact_windows(
+    models: &[CatalogRow],
+    own: impl Fn(&str) -> Option<u64>,
+) -> BTreeMap<String, u64> {
+    let mut windows = BTreeMap::new();
+    for row in models {
+        let served = served_window(row)
+            .filter(|&served| served >= MIN_COMPACT_WINDOW)
+            .filter(|_| !matches!(row.group.as_str(), "claude" | "gemini"));
+        let Some(served) = served else { continue };
+        for name in std::iter::once(&row.id).chain(&row.aliases) {
+            let name = name.strip_suffix("[1m]").unwrap_or(name);
+            let window = windows.entry(name.to_owned()).or_insert(served);
+            *window = served.max(*window);
+        }
+    }
+    windows.retain(|name, served| own(name).is_none_or(|own| own > *served));
+    windows
 }
 
 /// Build the `claude --settings` JSON that lists the llmux catalog in the
@@ -45,7 +85,7 @@ struct PickerSettings {
 /// - `model` = the catalog `id` verbatim (`[1m]` suffixes included — the
 ///   provider strips them upstream).
 /// - `label` = the catalog `name`.
-/// - `description` = `"<group> · efforts <first…last> · ctx <max_context>"`,
+/// - `description` = `"<group> · efforts <first…last> · ctx <served window>"`,
 ///   dropping the efforts part when the menu is empty and the ctx part when the
 ///   window is unpublished. A single-entry menu renders as that one value.
 ///
@@ -54,15 +94,19 @@ struct PickerSettings {
 ///
 /// Catalog order is preserved. `None` when no row remains (an empty or
 /// gemini-only catalog) — there is no lineup to inject, and an empty
-/// `options` array would only add noise.
-fn model_picker_settings(models: &[CatalogRow]) -> Option<String> {
+/// `options` array would only add noise. `windows` ride along as
+/// `modelSettings`.
+fn model_picker_settings(models: &[CatalogRow], windows: BTreeMap<String, u64>) -> Option<String> {
     let options: Vec<PickerOption> = models
         .iter()
         .filter(|row| row.group != "gemini")
         .map(|row| PickerOption {
             model: row.id.clone(),
             label: row.name.clone(),
-            description: row_description(row),
+            description: row_description(&CatalogRow {
+                max_context: served_window(row),
+                ..row.clone()
+            }),
         })
         .collect();
     if options.is_empty() {
@@ -70,6 +114,10 @@ fn model_picker_settings(models: &[CatalogRow]) -> Option<String> {
     }
     let settings = PickerSettings {
         model_picker: PickerLineup { options },
+        model_settings: windows
+            .into_iter()
+            .map(|(model, window)| (model, serde_json::json!({ "autoCompactWindow": window })))
+            .collect(),
     };
     // A document of owned strings cannot fail to serialize.
     serde_json::to_string(&settings).ok()
@@ -185,7 +233,11 @@ async fn catalog_args(
         eprintln!("warning: --settings given, llmux model picker lineup not injected");
         return (Vec::new(), env);
     }
-    match model_picker_settings(&models) {
+    // With a settings file it cannot read, llmux could overrule the user.
+    let windows = own_settings()
+        .map(|own| compact_windows(&models, |model| saved_compact_window(&own, model)))
+        .unwrap_or_default();
+    match model_picker_settings(&models, windows) {
         Some(json) => (vec!["--settings".into(), json], env),
         None => {
             eprintln!(
@@ -342,7 +394,8 @@ mod tests {
             row("gpt-5.5", "GPT-5.5", &[], Some(272_000), "codex"),
             row("grok-4.6", "Grok 4.6", &["low", "high"], None, "grok"),
         ];
-        let json = model_picker_settings(&models).expect("non-empty catalog yields a document");
+        let json = model_picker_settings(&models, BTreeMap::new())
+            .expect("non-empty catalog yields a document");
         assert_eq!(
             json,
             concat!(
@@ -362,7 +415,7 @@ mod tests {
     #[test]
     fn model_picker_settings_collapses_a_single_effort() {
         let models = [row("or-x", "X", &["high"], None, "openrouter")];
-        let json = model_picker_settings(&models).unwrap();
+        let json = model_picker_settings(&models, BTreeMap::new()).unwrap();
         assert!(
             json.contains(r#""description":"openrouter · efforts high""#),
             "{json}"
@@ -371,7 +424,7 @@ mod tests {
 
     #[test]
     fn model_picker_settings_is_none_for_an_empty_catalog() {
-        assert!(model_picker_settings(&[]).is_none());
+        assert!(model_picker_settings(&[], BTreeMap::new()).is_none());
     }
 
     /// End-to-end over the REAL catalog module: the document the daemon serves
@@ -386,7 +439,7 @@ mod tests {
             .expect("the served catalog parses as CLI catalog rows")
             .models;
         assert_eq!(rows.len(), entries.len());
-        let json = model_picker_settings(&rows).unwrap();
+        let json = model_picker_settings(&rows, BTreeMap::new()).unwrap();
         // Fable 5.2 (2026-11-10) rides the picker exactly as Fable 5.1 does:
         // its single `[1m]` id verbatim, first in catalog order.
         assert!(
@@ -433,6 +486,56 @@ mod tests {
         assert!(!json.contains("gemini"), "{json}");
     }
 
+    #[test]
+    fn each_unknown_model_compacts_in_the_window_its_provider_serves() {
+        let models: Vec<CatalogRow> = [
+            ("claude-opus-5-6[1m]", "claude", Some(1_000_000), "opus"),
+            ("gpt-6.3-astra[1m]", "codex", Some(1_000_000), "astra"),
+            ("gpt-6.3-astra", "codex", Some(272_000), "astra-base"),
+            ("grok-4.7[1m]", "grok", Some(500_000), "grok"),
+            ("gemini-helium-high", "gemini", Some(524_288), "helium"),
+            ("or-large", "openrouter", Some(1_000_000), "or"),
+            ("or-small", "openrouter", Some(64_000), "small"),
+            ("or-unpublished", "openrouter", None, "unpublished"),
+        ]
+        .into_iter()
+        .map(|(id, group, window, alias)| CatalogRow {
+            aliases: vec![alias.into()],
+            codex_context_window: (group == "codex").then_some(872_000),
+            ..row(id, id, &[], window, group)
+        })
+        .collect();
+        let served = [
+            ("astra", 872_000),
+            ("astra-base", 872_000),
+            ("gpt-6.3-astra", 872_000),
+            ("grok", 500_000),
+            ("grok-4.7", 500_000),
+            ("or", 1_000_000),
+            ("or-large", 1_000_000),
+        ];
+        let windows = |own: fn(&str) -> Option<u64>| -> Vec<(String, u64)> {
+            compact_windows(&models, own).into_iter().collect()
+        };
+        assert_eq!(windows(|_| None), served.map(|(m, w)| (m.to_string(), w)));
+        // The user's own window stays, unless the provider ends before it.
+        assert_eq!(
+            windows(|model| Some(if model == "grok" { 450_000 } else { 800_000 })),
+            [("grok-4.7".to_string(), 500_000)]
+        );
+
+        // The picker names the same window.
+        let astra = BTreeMap::from([("astra".to_string(), 872_000)]);
+        let json = model_picker_settings(&models[2..3], astra).unwrap();
+        assert!(
+            json.ends_with(concat!(
+                r#""description":"codex · ctx 872000"}]},"#,
+                r#""modelSettings":{"astra":{"autoCompactWindow":872000}}}"#
+            )),
+            "{json}"
+        );
+    }
+
     /// Gemini rows never reach Claude Code's picker (Google refuses Claude
     /// Code traffic); every other row keeps its catalog order.
     #[test]
@@ -450,7 +553,7 @@ mod tests {
             ),
             row("grok-4.6", "Grok 4.6", &[], None, "grok"),
         ];
-        let json = model_picker_settings(&models).unwrap();
+        let json = model_picker_settings(&models, BTreeMap::new()).unwrap();
         assert_eq!(
             json,
             concat!(
@@ -476,7 +579,7 @@ mod tests {
                 "gemini",
             ),
         ];
-        assert!(model_picker_settings(&models).is_none());
+        assert!(model_picker_settings(&models, BTreeMap::new()).is_none());
     }
 
     /// A fixture mirroring the real claude block: the `[1m]` twins own the

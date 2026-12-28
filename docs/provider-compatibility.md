@@ -126,9 +126,10 @@ Besides a normal completion:
 - **A prompt that is too long.** Messages clients receive
   `invalid_request_error` with the provider's words, and Claude Code compacts
   the conversation and carries on. Responses clients receive
-  `context_length_exceeded`. Long conversations depend on this: Claude Code
-  assumes 1,000,000 tokens for these models, so it can meet the provider's limit
-  before its own. Until 2026-12-23 llmux called it a server error on Codex.
+  `context_length_exceeded`. `llmux run` tells Claude Code
+  [where these models end](models.md#where-claude-code-compacts), so there it
+  normally compacts before. Started any other way it assumes 1,000,000 tokens and
+  meets the provider's limit first. Until 2026-12-23 llmux called it a server error on Codex.
   Claude Code 2.1.357 then sent the same prompt 11 times in 140 seconds and
   gave up, on every later turn too. Now it compacts and answers in the same
   turn (both measured through llmux against a local mock provider).

@@ -128,7 +128,8 @@ is not the user's, or `count_tokens` with audio is refused with the reason.
   window: Claude Code sizes its readout off the id you submit, and a bare alias
   is an id it does not know. Claude Code 2.1.323 and later assume 1M for such an
   id (measured 2026-11-21 with 2.1.330 through the daemon: `astra` reports
-  `modelUsage.contextWindow` 1000000); older clients assumed 200k, and only a
+  `modelUsage.contextWindow` 1000000), and `llmux run` tells it
+  [where the model really ends](#where-claude-code-compacts); older clients assumed 200k, and only a
   `sol[1m]` / `astra[1m]` id (or the `[1M]` picker row) moved the client-side
   denominator. These are advertised statically on the corresponding entries. The provider always
   strips a trailing `[1m]` before the request leaves llmux
@@ -459,9 +460,11 @@ context window assumed for a model ID that Claude Code doesn't recognize from
 200K to 1M"; `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` keeps 200K). Measured 2026-11-21
 with Claude Code 2.1.330 through the daemon: `grok` and `grok[1m]` both report
 `modelUsage.contextWindow` 1000000. On a current client the bare `grok` therefore
-carries the same 500k caveat as the twin; llmux has no guard for it yet.
+carries the same 500k caveat as the twin. `llmux run` tells Claude Code the 500k
+for both ([where Claude Code compacts](#where-claude-code-compacts)). Started any
+other way, it counts to 1M.
 
-The old 800k readout **overstates the published 500k window**. Requests can
+Both readouts, the old 800k and the 1M, **overstate the published 500k window**. Requests can
 be rejected while the client still shows headroom. The twin is an **explicit opt-in**, not the
 face llmux puts on the family:
 
@@ -472,9 +475,9 @@ face llmux puts on the family:
   Code 2.1.323 and is a 1M one since);
 - the twin is listed after it, named `Grok 4.7 [1M] (500k upstream)` so the
   picker itself discloses the gap;
-- to use the bigger denominator, pick that row in `/model` or type
-  `/model grok-4.7[1m]` (or `grok[1m]`, which resolves to the pin) — and stay
-  under 500k;
+- for the bigger denominator on a Claude Code before 2.1.323, pick that row in
+  `/model` or type `/model grok-4.7[1m]` (or `grok[1m]`, which resolves to the
+  pin) — and stay under 500k;
 - alias ownership follows the pin by exact id, so an operator who wants the
   1M-denominated row to BE the advertised family default can pin it:
   `config.grok.default_model = "grok-4.7[1m]"` moves the `grok` alias onto the
@@ -524,7 +527,8 @@ CATALOG window, not Claude Code's: the client sizes off the submitted id, so a
 bare `astra` was a 200k session before Claude Code 2.1.323 (type `astra[1m]` or
 pick the `[1M]` picker row for the 1M denominator) and is a 1M one since
 (measured 2026-11-21 with 2.1.330: `modelUsage.contextWindow` 1000000). The
-[Codex picker](#codex-model-picker) uses the separate 872,000 `max_context_window`.
+[Codex picker](#codex-model-picker) uses the separate 872,000 `max_context_window`,
+and so does [the window that `llmux run` names](#where-claude-code-compacts).
 
 `gpt-6.1-sol[1m]`, `gpt-6-sol[1m]` and `gpt-6-luna[1m]` (added 2026-10-06)
 follow the same pattern as astra's twin — 1000000 advertised on the strength of
@@ -709,7 +713,10 @@ have a native `max_context_window` of **872,000**. Base `context_window` is **50
 **default**, the matching cache entry can raise or lower that default, within the native
 and cached maximum. Smaller served caps still apply. A fallback coding template does not
 set another model's window.
-These are client settings, not new measurements of the gateway or its compaction behavior.
+These are client settings, not new measurements of the gateway. Codex compacts at 90% of
+them: at 450k on `grok-4.7` and `gpt-6.2-sol`, 245k on `gpt-6.3-astra`, 785k on
+`gpt-6.2-sol[1m]` and `astra` (measured 2026-12-28 with Codex 0.179.0, started by
+`llmux run --codex` against a local mock provider).
 
 For the managed Codex picker, an explicit `-c model_context_window=…` (or `--config`)
 TOML integer wins. In isolated Codex 0.177.4 tests (2026-12-16), a trusted project window
@@ -781,8 +788,12 @@ to any settings file:
 ```json
 { "modelPicker": { "options": [
   { "model": "grok-4.7", "label": "Grok 4.7", "description": "grok · efforts low…xhigh · ctx 500000" }
-] } }
+] },
+  "modelSettings": { "grok-4.7": { "autoCompactWindow": 500000 } } }
 ```
+
+`modelSettings` is about [where Claude Code compacts](#where-claude-code-compacts),
+the rest of this section about the lineup.
 
 One row per catalog entry, in catalog order, except the gemini rows: llmux
 does not forward Claude Code traffic to the gemini group (see [Gemini](#gemini)),
@@ -793,9 +804,11 @@ them.
   takes the string as-is, and the providers strip the suffix upstream). It is
   the string llmux routes on, so selecting a row equals typing `/model <id>`.
 - `label` — the entry `name`.
-- `description` — `<group> · efforts <first…last> · ctx <max_context>`, dropping
+- `description` — `<group> · efforts <first…last> · ctx <window>`, dropping
   the efforts part for an empty menu and the ctx part for an unpublished window
   (`or-free`, with no effort menu, therefore reads `openrouter · ctx 200000`).
+  The window is `max_context`, and for every codex row the 872,000 that Codex serves:
+  the 272,000 or 500,000 of a base row is a default of the Codex CLI only.
   The effort part is a RANGE (the menu's ends), not the whole menu.
 
 `replaceBuiltInOptions` is deliberately left unset: the built-in Anthropic rows
@@ -818,6 +831,45 @@ Two opt-outs, plus one failure mode:
 - Catalog fetch failure (daemon unreachable, non-200, unparseable body) —
   `warning: model picker not injected: <reason>` and `claude` starts unchanged.
   The picker is a convenience; it must never block a launch.
+
+### Where Claude Code compacts
+
+Claude Code does not know codex, grok and openrouter models. It assumes that each
+holds 1M tokens, and under a name with `[1m]` it compacts only after the provider has
+refused the prompt. So the document of `llmux run` names the real window of each
+(`modelSettings.<name>.autoCompactWindow`, Claude Code v2.1.288 or later). An older
+client ignores the key (checked with 2.1.242, 2.1.251 and 2.1.287).
+
+| Model | Its window | Compacts by itself, before | Now | `/context` at 300k, before | Now |
+| --- | --- | --- | --- | --- | --- |
+| `grok-4.7` | 500k | 967k | 467k | 300k / 1m (30%) | 300k / 500k (60%) |
+| `grok-4.7[1m]` | 500k | never | 467k | 300k / 1m (30%) | 300k / 500k (60%) |
+| `gpt-6.2-sol` | 872k | 967k | 839k | 300k / 1m (30%) | 300k / 872k (34%) |
+| `gpt-6.2-sol[1m]` | 872k | never | 839k | 300k / 1m (30%) | 300k / 872k (34%) |
+
+Measured 2026-12-28 with Claude Code 2.1.358, started by `llmux run` against a local
+mock provider that reports a growing prompt. The window minus 33k is Claude Code's own rule.
+A status line gets the same percentage (`context_window.used_percentage`, v2.1.336 or
+later), only its `context_window_size` still says 1000000.
+
+- **The value** is the window of the row. For codex it is the 872,000 of the
+  [Codex picker](#codex-model-picker), a little below what the ChatGPT backend was seen
+  to refuse ([the codex rows](#the-codex-1m-rows)).
+- **Names.** An id and each of its aliases get an entry, and the entry also holds for
+  the name with `[1m]`. Claude models get none, because Claude Code knows them. A row
+  without a published window, or with one below 100,000 tokens (the least that Claude
+  Code takes), gets none either.
+- **Your own window stays.** If your settings files (user, project, local) already say a
+  window for the model that is not larger, llmux adds no entry. `--autocompact` and
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` always win. If one of the files cannot be read, llmux
+  names no windows at all.
+- **`/autocompact` in a running session** saves your size. For a model that has an entry
+  Claude Code answers "a higher-priority override is active", and your size counts from
+  the next `llmux run`.
+- **Without the document** (`--no-model-picker`, your own `--settings`, `claude` started
+  without `llmux run`) Claude Code counts to 1M. It still
+  [compacts after the refusal](provider-compatibility.md#how-an-answer-can-end). To set
+  a window there, run `/autocompact 500k` once on the model.
 
 Gateway model discovery (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`) is NOT
 used: it keeps only ids containing `claude`/`anthropic` and needs a credential
@@ -892,9 +944,8 @@ until Claude Code 2.1.323 and is 1M since (measured 2026-11-21 with Claude Code
 window — bare `astra` resolves to `gpt-6.3-astra[1m]`'s slug upstream either
 way. On an older client the SUBMITTED id has to end in `[1m]` to move the
 client-side denominator: pick the `[1M]` row in the picker, or type
-`/model astra[1m]` / `/model grok[1m]`. On a current one, mind the upstream
-ceiling a 1M session can overrun: xAI cuts grok off at
-[500k](#the-grok-1m-twin).
+`/model astra[1m]` / `/model grok[1m]`. On a current one, `llmux run` corrects the
+assumed 1M with the [real window of each model](#where-claude-code-compacts).
 
 ## Model sweep: 2026-12-27
 

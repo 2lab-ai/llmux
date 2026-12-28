@@ -128,6 +128,10 @@ struct CatalogRow {
     efforts: Vec<String>,
     #[serde(default)]
     max_context: Option<u64>,
+    /// What Codex serves. `max_context` of a codex row is the default of the
+    /// Codex CLI, or the window of the API.
+    #[serde(default)]
+    codex_context_window: Option<u64>,
     #[serde(default)]
     group: String,
     /// `text`, `image`, `audio` (`.prd/29-audio-input.md`). A daemon older
@@ -384,6 +388,7 @@ mod tests {
             name: name.into(),
             efforts: efforts.iter().map(|e| (*e).to_string()).collect(),
             max_context,
+            codex_context_window: None,
             group: group.into(),
             input_modalities: default_input_modalities(),
         }

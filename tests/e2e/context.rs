@@ -65,16 +65,22 @@ async fn records(proxy: &Proxy, model: &str, count: usize) -> [Vec<Value>; 2] {
     })
 }
 
+/// A client that only prints its arguments, one to a line.
+#[cfg(unix)]
+fn stub_client(dir: &std::path::Path, name: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let stub = dir.join(name);
+    std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn picker_window_travels_from_launch_to_activity_but_not_to_raw_clients() {
-    use std::os::unix::fs::PermissionsExt;
     let mock = MockUpstream::spawn().await;
     let proxy = Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-cx")])).await;
     let dir = proxy._tmp.path();
-    let stub = dir.join("codex");
-    std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    stub_client(dir, "codex");
     let cache = json!({"models":[{"slug":"gpt-6.3-astra", "context_window":272000, "max_context_window":600000}]});
     std::fs::write(dir.join("models_cache.json"), cache.to_string()).unwrap();
     let launch = |args: &[&str]| {
@@ -175,15 +181,13 @@ async fn picker_window_travels_from_launch_to_activity_but_not_to_raw_clients() 
 #[cfg(unix)]
 #[tokio::test]
 async fn picker_reads_user_and_profile_windows_without_forwarding_config() {
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
     let mock = MockUpstream::spawn().await;
     let proxy = Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-cx")])).await;
     let dir = proxy._tmp.path();
     let home = dir.join("codex-home");
     std::fs::create_dir(&home).unwrap();
-    let stub = dir.join("codex");
-    std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    stub_client(dir, "codex");
     std::fs::write(
         home.join("config.toml"),
         "model_context_window = 500_000\n[other]\nprivate = 'fixture-only'",
@@ -294,6 +298,53 @@ async fn picker_reads_user_and_profile_windows_without_forwarding_config() {
                 "{args:?}"
             );
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_code_learns_where_each_model_ends() {
+    let mock = MockUpstream::spawn().await;
+    let proxy = Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-cx")])).await;
+    let dir = proxy._tmp.path();
+    stub_client(dir, "claude");
+    std::fs::create_dir(dir.join(".claude")).unwrap();
+    let own =
+        r#"{"autoCompactWindow":800000,"modelSettings":{"grok":{"autoCompactWindow":450000}}}"#;
+    for (settings, windows) in [
+        ("{}", [Some(872_000), Some(500_000), Some(500_000)]),
+        // The user's own windows stay, except where the provider ends before.
+        (own, [None, None, Some(500_000)]),
+        // What cannot be read could say anything.
+        ("{broken", [None; 3]),
+    ] {
+        std::fs::write(dir.join(".claude/settings.json"), settings).unwrap();
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_llmux"))
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", dir)
+            .env("HOME", dir)
+            .env("TMPDIR", dir)
+            .env("LLMUX_CONFIG", &proxy.config_path)
+            .arg("--remote")
+            .arg(proxy.addr.to_string())
+            .args(["run", "--", "-p"])
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let document: Value = stdout
+            .lines()
+            .find_map(|line| serde_json::from_str(line).ok())
+            .unwrap_or_else(|| panic!("{stdout}{}", String::from_utf8_lossy(&out.stderr)));
+        assert_ne!(document["modelPicker"]["options"][0]["model"], Value::Null);
+        let window = |model: &str| document["modelSettings"][model]["autoCompactWindow"].as_u64();
+        assert_eq!(
+            ["gpt-6.3-astra", "grok", "grok-4.7"].map(window),
+            windows,
+            "{settings}"
+        );
+        assert_eq!(window("claude-opus-5-6"), None);
     }
 }
 
