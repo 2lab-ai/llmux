@@ -700,7 +700,7 @@ pub(crate) fn has_usage_controls(credential_kind: &str) -> bool {
 /// Falls back to the raw string when it does not parse, so an odd upstream
 /// value is still visible rather than blanked.
 pub(crate) fn expiry_label(expires_at: &str, now: SystemTime) -> String {
-    let Some(at) = crate::scheduler::headers::parse_rfc3339(expires_at) else {
+    let Some(at) = crate::calendar::parse_rfc3339(expires_at) else {
         return expires_at.to_string();
     };
     let offset = super::format::local_offset_secs(at);
@@ -728,7 +728,7 @@ pub(crate) fn earliest_expiry(
         .filter(|c| c.status.as_deref() != Some("spent"))
         .filter_map(|c| {
             let raw = c.expires_at.as_deref()?;
-            let at = crate::scheduler::headers::parse_rfc3339(raw)?;
+            let at = crate::calendar::parse_rfc3339(raw)?;
             Some((at, raw))
         })
         .min_by_key(|(at, _)| *at)

@@ -225,8 +225,7 @@ pub(crate) fn providers(
 
 /// `2d 6h`, `17h`, `45m`: the size of a wait, not its seconds.
 pub(crate) fn span(d: Duration) -> String {
-    let minutes = d.as_secs() / 60;
-    let (days, hours, mins) = (minutes / 1_440, minutes % 1_440 / 60, minutes % 60);
+    let (days, hours, mins, _) = crate::calendar::split_secs(d.as_secs());
     match (days, hours, mins) {
         (0, 0, m) => format!("{}m", m.max(1)),
         (0, h, m) if h < 10 && m > 0 => format!("{h}h {m}m"),

@@ -1856,7 +1856,7 @@ pub fn earliest_expiring(credits: &[ResetCredit]) -> Option<&ResetCredit> {
             let at = c
                 .expires_at
                 .as_deref()
-                .and_then(crate::scheduler::headers::parse_rfc3339);
+                .and_then(crate::calendar::parse_rfc3339);
             (at.is_none(), at)
         })
 }

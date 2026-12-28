@@ -1297,13 +1297,7 @@ pub fn login_expiring(account: &AccountSnapshot, now: SystemTime) -> Option<Dura
 }
 
 pub fn compact_duration(d: Duration) -> String {
-    let total = d.as_secs();
-    let (days, hours, mins, secs) = (
-        total / 86_400,
-        (total % 86_400) / 3_600,
-        (total % 3_600) / 60,
-        total % 60,
-    );
+    let (days, hours, mins, secs) = crate::calendar::split_secs(d.as_secs());
     if days > 0 {
         format!("{days}d{hours}h")
     } else if hours > 0 {

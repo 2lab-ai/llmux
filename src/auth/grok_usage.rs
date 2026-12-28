@@ -32,11 +32,12 @@
 use serde_json::Value;
 
 use super::usage_http::{self, split_upstream, NoBody};
+use crate::calendar::parse_rfc3339;
 use crate::provider::grok::{
     GROK_CLIENT_VERSION_HEADER, GROK_CLIENT_VERSION_VALUE, GROK_TOKEN_AUTH_HEADER,
     GROK_TOKEN_AUTH_VALUE,
 };
-use crate::scheduler::headers::{parse_rfc3339, WindowReading};
+use crate::scheduler::headers::WindowReading;
 use crate::scheduler::usage::{ScopedLimitReading, UsageSnapshot};
 use crate::scheduler::window::LimitSeverity;
 

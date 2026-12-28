@@ -13,11 +13,12 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
-use super::headers::{parse_epoch_seconds, parse_rfc3339, WindowReading};
+use super::headers::{parse_epoch_seconds, WindowReading};
 use super::window::LimitSeverity;
 use super::{AccountFingerprint, AccountId, AccountPool};
 use crate::auth::gemini_usage::{self, GeminiUsageError};
 use crate::auth::grok_usage::{self, GrokUsageError};
+use crate::calendar::parse_rfc3339;
 use crate::config::{AccountCredential, GeminiConfig, SchedulerConfig};
 use crate::proxy::gemini_project::{self, GeminiProject};
 

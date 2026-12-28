@@ -847,13 +847,8 @@ fn check(setting: &Setting, value: &Value) -> Result<(), String> {
 
 /// `90` → `1m 30s`, `3600` → `1h`: the largest units, zeros left out.
 pub fn seconds_text(secs: u64) -> String {
-    let parts = [
-        (secs / DAY, "d"),
-        (secs % DAY / 3_600, "h"),
-        (secs % 3_600 / 60, "m"),
-        (secs % 60, "s"),
-    ];
-    let text: Vec<String> = parts
+    let (d, h, m, s) = crate::calendar::split_secs(secs);
+    let text: Vec<String> = [(d, "d"), (h, "h"), (m, "m"), (s, "s")]
         .iter()
         .filter(|(n, _)| *n > 0)
         .map(|(n, unit)| format!("{n}{unit}"))

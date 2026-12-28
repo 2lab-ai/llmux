@@ -544,9 +544,8 @@ const PERSISTENT_REFRESH_SECS: u64 = 43_200;
 fn persistent_deadline(now_secs: u64) -> String {
     // On a 12-hour boundary: the hour is 00 or 12, minutes and seconds zero.
     let deadline = now_secs - now_secs % PERSISTENT_REFRESH_SECS + PERSISTENT_BUDGET_SECS;
-    let days = i64::try_from(deadline / 86_400).unwrap_or(0);
-    let (year, month, day) = crate::calendar::civil_from_days(days);
-    let hour = deadline % 86_400 / 3600;
+    let (days, hour, _, _) = crate::calendar::split_secs(deadline);
+    let (year, month, day) = crate::calendar::civil_from_days(days as i64);
     format!("{year:04}-{month:02}-{day:02} {hour:02}:00:00 UTC")
 }
 

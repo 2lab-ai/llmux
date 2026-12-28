@@ -12,7 +12,7 @@
 
 use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use tokio::sync::mpsc;
 use tracing::field::{Field, Visit};
@@ -69,7 +69,8 @@ impl LogLine {
         let mut parts = raw.split(FIELD);
         let head = strip_ansi(parts.next()?);
         let (stamp, rest) = head.trim_start().split_once(' ')?;
-        let at = parse_utc(stamp)?;
+        // tracing writes these from Unix time: always padded, never a second 60.
+        let at = crate::calendar::parse_rfc3339(stamp)?;
         let (level, rest) = rest.trim_start().split_once(' ')?;
         let level = level.parse::<Level>().ok()?;
         // The target holds `::` itself: the separator is the first `: `.
@@ -110,29 +111,6 @@ fn strip_ansi(text: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// `2026-12-24T09:55:12.536246Z`, the stamp tracing writes.
-fn parse_utc(stamp: &str) -> Option<SystemTime> {
-    let (date, time) = stamp.strip_suffix('Z')?.split_once('T')?;
-    let mut date = date.splitn(3, '-').map(|n| n.parse::<i64>().ok());
-    let (year, month, day) = (date.next()??, date.next()??, date.next()??);
-    let (clock, fraction) = time.split_once('.').unwrap_or((time, "0"));
-    let mut clock = clock.splitn(3, ':').map(|n| n.parse::<u64>().ok());
-    let (h, m, s) = (clock.next()??, clock.next()??, clock.next()??);
-    if !(1970..=9999).contains(&year)
-        || !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || h > 23
-        || m > 59
-        || s > 60
-    {
-        return None;
-    }
-    let days = crate::calendar::days_from_civil(year, month as u32, day as u32);
-    let secs = u64::try_from(days).ok()? * 86_400 + h * 3_600 + m * 60 + s;
-    let micros = format!("{fraction:0<6}").get(..6)?.parse::<u64>().ok()?;
-    Some(UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_micros(micros))
 }
 
 fn env_filter() -> EnvFilter {
@@ -255,6 +233,7 @@ pub(crate) fn printable(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
 
     fn subscriber(tx: mpsc::Sender<LogLine>) -> impl Subscriber {
         tracing_subscriber::registry().with(ChannelLayer::new(tx))

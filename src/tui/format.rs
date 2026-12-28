@@ -4,7 +4,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use crate::calendar::civil_from_days;
+use crate::calendar::{civil_from_days, split_secs};
 
 /// Utilization at/above which a gauge turns yellow.
 pub(crate) const GAUGE_YELLOW_AT: f64 = 0.70;
@@ -32,13 +32,7 @@ pub(crate) fn gauge_level(utilization: f64) -> GaugeLevel {
 
 /// Compact countdown, largest two units: "2d 4h", "2h 13m", "13m 05s", "42s".
 pub(crate) fn countdown(remaining: Duration) -> String {
-    let total = remaining.as_secs();
-    let (days, hours, mins, secs) = (
-        total / 86_400,
-        (total % 86_400) / 3_600,
-        (total % 3_600) / 60,
-        total % 60,
-    );
+    let (days, hours, mins, secs) = split_secs(remaining.as_secs());
     if days > 0 {
         format!("{days}d {hours}h")
     } else if hours > 0 {
@@ -70,15 +64,11 @@ pub(crate) fn human_count(n: u64) -> String {
 /// "6h", "2d". Coarser than `select::compact_duration` on purpose — an age
 /// marker needs magnitude, not precision.
 pub(crate) fn age_unit(age: Duration) -> String {
-    let total = age.as_secs();
-    if total >= 86_400 {
-        format!("{}d", total / 86_400)
-    } else if total >= 3_600 {
-        format!("{}h", total / 3_600)
-    } else if total >= 60 {
-        format!("{}m", total / 60)
-    } else {
-        format!("{total}s")
+    match split_secs(age.as_secs()) {
+        (0, 0, 0, s) => format!("{s}s"),
+        (0, 0, m, _) => format!("{m}m"),
+        (0, h, _, _) => format!("{h}h"),
+        (d, _, _, _) => format!("{d}d"),
     }
 }
 
@@ -93,13 +83,8 @@ pub(crate) fn refreshed_marker(last_refresh_ms: Option<u64>, now: SystemTime) ->
 
 /// `14:05:09` on the clock `offset_secs` from UTC.
 pub(crate) fn clock_hms(at: SystemTime, offset_secs: i64) -> String {
-    let day = local_secs(at, offset_secs).rem_euclid(86_400);
-    format!(
-        "{:02}:{:02}:{:02}",
-        day / 3_600,
-        (day % 3_600) / 60,
-        day % 60
-    )
+    let (h, m, s) = clock(at, offset_secs);
+    format!("{h:02}:{m:02}:{s:02}")
 }
 
 /// `12/24` on the calendar `offset_secs` from UTC, as [`month_day_hm`]
@@ -107,6 +92,13 @@ pub(crate) fn clock_hms(at: SystemTime, offset_secs: i64) -> String {
 pub(crate) fn month_day(at: SystemTime, offset_secs: i64) -> String {
     let (_, month, day) = civil_from_days(local_secs(at, offset_secs).div_euclid(86_400));
     format!("{month}/{day}")
+}
+
+/// (hour, minute, second) on the clock `offset_secs` from UTC.
+fn clock(at: SystemTime, offset_secs: i64) -> (u64, u64, u64) {
+    let day = local_secs(at, offset_secs).rem_euclid(86_400);
+    let (_, h, m, s) = split_secs(day as u64);
+    (h, m, s)
 }
 
 fn local_secs(at: SystemTime, offset_secs: i64) -> i64 {
@@ -152,13 +144,8 @@ pub(crate) fn local_offset_secs(_at: SystemTime) -> i64 {
 /// Wall-clock "HH:MM" at a fixed UTC offset — pure, so the absolute-time
 /// labels are unit-testable with explicit offsets.
 pub(crate) fn clock_hm(at: SystemTime, offset_secs: i64) -> String {
-    let epoch = at
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let local = (epoch as i64).saturating_add(offset_secs);
-    let day = local.rem_euclid(86_400);
-    format!("{:02}:{:02}", day / 3_600, (day % 3_600) / 60)
+    let (h, m, _) = clock(at, offset_secs);
+    format!("{h:02}:{m:02}")
 }
 
 /// Absolute label for a reset timestamp: "14:30" when it lands within 24h
@@ -172,26 +159,15 @@ pub(crate) fn absolute_label(at: SystemTime, now: SystemTime, offset_secs: i64) 
     if within_day {
         return clock_hm(at, offset_secs);
     }
-    let epoch = at
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let local = (epoch as i64).saturating_add(offset_secs);
-    let (_, month, day) = civil_from_days(local.div_euclid(86_400));
-    format!("{:02}-{:02} {}", month, day, clock_hm(at, offset_secs))
+    let (_, month, day) = civil_from_days(local_secs(at, offset_secs).div_euclid(86_400));
+    format!("{month:02}-{day:02} {}", clock_hm(at, offset_secs))
 }
 
 /// Local "M/D HH:MM" for an event-banner deadline — unpadded month/day,
 /// zero-padded clock, at the given UTC `offset_secs`. Pure (offset injected)
 /// so the label is unit-testable without the machine's zone.
 pub(crate) fn month_day_hm(at: SystemTime, offset_secs: i64) -> String {
-    let epoch = at
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let local = (epoch as i64).saturating_add(offset_secs);
-    let (_, month, day) = civil_from_days(local.div_euclid(86_400));
-    format!("{}/{} {}", month, day, clock_hm(at, offset_secs))
+    month_day(at, offset_secs) + " " + &clock_hm(at, offset_secs)
 }
 
 /// Local civil day (whole days since the epoch of the offset-shifted clock)
@@ -208,13 +184,7 @@ pub(crate) fn local_civil_day(epoch_secs: i64, offset_secs: i64) -> u64 {
 /// shown (a zero/expired remaining renders `0s`). Distinct from [`countdown`],
 /// which keeps only the largest two units.
 pub(crate) fn remaining_hms(remaining: Duration) -> String {
-    let total = remaining.as_secs();
-    let (days, hours, mins, secs) = (
-        total / 86_400,
-        (total % 86_400) / 3_600,
-        (total % 3_600) / 60,
-        total % 60,
-    );
+    let (days, hours, mins, secs) = split_secs(remaining.as_secs());
     let mut parts: Vec<String> = Vec::with_capacity(4);
     if days > 0 {
         parts.push(format!("{days}d"));
