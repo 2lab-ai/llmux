@@ -642,7 +642,7 @@ request (2026-12-15) and openai/codex `models.json` @ 219674a (read 2026-12-23).
 | Part of the request | Codex CLI | Claude Code through llmux |
 | --- | --- | --- |
 | Reasoning effort, fast tier | the client's choice | the same values, resolved by llmux |
-| Earlier private reasoning | sent back every turn | the same when Claude Code asks for thinking. 2.1.357 does so by default: a local mock got it back at every step of a tool loop and in the next turn. |
+| Earlier private reasoning | sent back every turn | the same since 2026-12-28, when Claude Code asks for thinking (2.1.358 does so by default). Before, llmux sent back [an empty copy](responses-compatibility/spec.md#the-announced-copy-is-empty-2026-12-28), so the model began every step of a tool loop without its earlier reasoning. |
 | Progress and final-answer marks (`phase`) on earlier text | sent back | the same since 2026-12-23. Before, they were dropped. OpenAI: "[Dropping the phase can degrade performance](https://developers.openai.com/api/reference/resources/responses/methods/create)." |
 | Answer length (`text.verbosity`) | `low` | `low` since 2026-12-23. Before, nothing was sent and the backend chose. |
 | Notes added mid-conversation | `developer` items, in place | the same |

@@ -210,8 +210,11 @@ the client and takes it back:
    `adaptive`), each reasoning item that carries `encrypted_content` becomes one `thinking`
    block at the item's position: empty `thinking`, and `signature`
    `llmux-rs1:<codex|grok>:<encrypted_content>`, streamed as a `signature_delta` before the
-   block closes and present in the non-stream aggregate. A client that did not ask for
-   thinking gets no thinking block, as on the Anthropic API.
+   block closes and present in the non-stream aggregate. The ciphertext is the finished
+   item's (`response.output_item.done`, or the terminal `output`): on Codex the announced one
+   does not hold the reasoning ([below](#the-announced-copy-is-empty-2026-12-28)), and it
+   counts only when no other one comes. A client that did not ask for thinking gets no
+   thinking block, as on the Anthropic API.
 2. **Request.** An assistant `thinking` block whose signature carries THIS backend's
    ciphertext goes upstream as `{"type":"reasoning","summary":[],"encrypted_content":…}` at
    its position, before the call it reasoned about. Every other `thinking` /
@@ -234,7 +237,7 @@ tool result.
 | reasoning replayed (with or without the item `id`) | `quincunx` ×3, 0 new reasoning tokens | `narthex` ×2, 41 and 74 reasoning tokens |
 | reasoning not replayed (before this change) | `oubliette`, then `orrery`: invented each time, 33 reasoning tokens | `catafalque`, then `apricity`; 631 and 1,494 reasoning tokens |
 | replayed to another model (`gpt-6-sol`, `gpt-6.1-sol`) | used (`quincunx`) | not probed |
-| replayed under another codex account | 200, silently ignored (same input tokens as no replay); since 2026-12-28 llmux [keeps the conversation on its account](../schedulers.md#conversations-kept-on-their-account) | not probed |
+| replayed under another codex account | 200, ignored (same input tokens as no replay; `organization_mismatch` in the answer, 2026-12-28); since 2026-12-28 llmux [keeps the conversation on its account](../schedulers.md#conversations-kept-on-their-account) | not probed |
 
 A second codex probe removes word-choice bias: turn 1 picks a random 8-digit number in its
 reasoning. Replayed, turn 2 answered `58392017` three times out of three with 0 new
@@ -253,6 +256,32 @@ reasoning tokens, and still counted after a later user message (codex probe, sam
 the same as the codex CLI, which replays every reasoning item, and as Claude itself under
 `keep: "all"`. The ciphertext is ~8K characters per turn (median 7,928 over 91 codex
 items); the local `count_tokens` estimate skips `signature` values so it is not inflated.
+
+#### The announced copy is empty (2026-12-28)
+
+Codex sends the ciphertext of a reasoning item twice: when it announces the item
+(`response.output_item.added`) and when the item is finished (`response.output_item.done`).
+They are not the same. In 67 recorded answers all 53 items differed: the announced copy was
+1,508 characters every time, the finished one longer. Sent back in a small tool loop on the
+live gateway (medium effort, one run per model), only the finished copy carries the
+reasoning:
+
+| Model | Announced copy sent back | Finished copy sent back |
+| --- | --- | --- |
+| `gpt-6.3-astra` | removed, `prefix_mismatch`; 93 new reasoning tokens | kept; 0 |
+| `gpt-6.2-astra` | removed, `prefix_mismatch`; 115 | kept; 10 |
+| `gpt-6.2-sol` | removed, `prefix_mismatch`; 125 | kept; 0 |
+| `gpt-6.1-sol` | accepted, but 72 input tokens short; 100 | kept; 14 |
+| `gpt-6.1-terra` | accepted, but 70 short; 91 | kept; 0 |
+| `gpt-6-astra` | accepted, but 81 short; 109, and another answer (251, not 227) | kept; 10 |
+| `gpt-6-luna` | accepted, but 54 short; 112 | kept; 0 |
+| `gpt-5.6-sol` | accepted, but 89 short; 65 | kept; 0 |
+
+From b9298cd (2026-11-10) until 2026-12-28 llmux signed the block with the announced copy, so
+a Claude Code turn on Codex began every step without its earlier reasoning. Codex answers 200
+either way. The announcement now only keeps the block's place among the items
+(`reasoning_is_signed_by_its_finished_item`), and the live run with Claude Code 2.1.358
+shows every item kept, also after a tool search.
 
 **`prompt_cache_key` and `session-id` are keyed by the shared prefix (issue #240,
 2026-11-10).** codex sends one key as both — the codex CLI's source notes that "ChatGPT

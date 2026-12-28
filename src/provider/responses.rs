@@ -333,6 +333,12 @@ struct AggBlock {
 }
 
 impl AggBlock {
+    /// The place of an announced reasoning item that has not finished: its
+    /// signature can still change, and a sent one cannot be taken back.
+    fn reserved(&self) -> bool {
+        self.kind == BlockKind::Thinking && self.part.is_none() && self.state == BlockState::Open
+    }
+
     /// The payload this block streams: arguments for a tool, text otherwise.
     fn payload(&self) -> &str {
         match self.kind {
@@ -740,9 +746,10 @@ impl ResponsesSseConverter {
     }
 
     /// Queue the signed `thinking` block for reasoning `item` (spec §R4) when
-    /// replay is on, the item carries `encrypted_content`, and its block is not
-    /// queued yet. Queued complete — the ciphertext is the whole payload — so it
-    /// keeps the item's place among the blocks whatever arrives after it.
+    /// replay is on and the item carries `encrypted_content`. Codex announces an
+    /// item with a ciphertext that does not hold the reasoning yet (53 of 53
+    /// items, 2026-12-28), so the announcement only takes the block's place and
+    /// the finished item's ciphertext replaces the announced one.
     fn queue_reasoning(&mut self, out: &mut Vec<u8>, id: usize, item: &Value) {
         let Some(flavor) = self.reasoning_flavor else {
             return;
@@ -750,15 +757,14 @@ impl ResponsesSseConverter {
         let Some(encrypted) = item["encrypted_content"].as_str().filter(|s| !s.is_empty()) else {
             return;
         };
-        if self.position_of(id, None).is_some() {
-            return;
-        }
         self.ensure_started(out);
-        let pos = self.push_block(id, None, BlockKind::Thinking);
-        self.blocks[pos].signature =
-            super::responses_request::reasoning_signature(flavor, encrypted);
-        self.blocks[pos].state = BlockState::Done;
-        self.flush_pending(out);
+        let pos = self
+            .position_of(id, None)
+            .unwrap_or_else(|| self.push_block(id, None, BlockKind::Thinking));
+        if self.blocks[pos].state == BlockState::Open {
+            self.blocks[pos].signature =
+                super::responses_request::reasoning_signature(flavor, encrypted);
+        }
     }
 
     fn client_facing_model(&self) -> &str {
@@ -824,7 +830,13 @@ impl ResponsesSseConverter {
             .iter()
             .find(|b| b.item == item)
             .and_then(|b| b.phase.clone());
-        self.blocks.push(AggBlock {
+        // Summary text goes in front of the reserved signature, which would
+        // otherwise hold it back until the item ends.
+        let at = self
+            .position_of(item, None)
+            .filter(|&pos| self.blocks[pos].reserved())
+            .unwrap_or(self.blocks.len());
+        let block = AggBlock {
             received: self.events_seen,
             kind,
             part,
@@ -843,8 +855,9 @@ impl ResponsesSseConverter {
             state: BlockState::Open,
             signature: String::new(),
             signature_sent: false,
-        });
-        self.blocks.len() - 1
+        };
+        self.blocks.insert(at, block);
+        at
     }
 
     fn route(&mut self, item: usize, part: u64, kind: BlockKind, received: u64) -> usize {
@@ -1276,6 +1289,7 @@ impl ResponsesSseConverter {
         // Starts form a prefix. Even after the alias is linked, a later
         // announcement cannot preempt the wire ahead of its queued sibling.
         if (pos > 0 && !self.blocks[pos - 1].wired)
+            || self.blocks[pos].reserved()
             || self.items.text_before(self.blocks[pos].received)
         {
             return true;
@@ -4752,6 +4766,7 @@ mod tests {
     fn ownership_compact_terminal_keeps_signed_reasoning_and_its_call() {
         let f = two_tool_calls();
         let reasoning = json!({"type":"reasoning","id":"r","encrypted_content":"opaque"});
+        let announced = json!({"type":"reasoning","id":"r","encrypted_content":"announced"});
         for identity in [
             json!({"type":"function_call","id":"fc_2"}),
             json!({"call_id":"c2"}),
@@ -4765,7 +4780,7 @@ mod tests {
                         .with_reasoning_replay(Some(ResponsesFlavor::Codex))
                         .with_client_delivery(true, None),
                     &[
-                        json!({"type":"response.output_item.added","output_index":0,"item":reasoning}),
+                        json!({"type":"response.output_item.added","output_index":0,"item":announced}),
                         json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
                         f[4].clone(),
                         end,
@@ -4787,6 +4802,153 @@ mod tests {
                     [("c2".into(), json!({"path":"/a"}))]
                 );
             }
+        }
+    }
+
+    /// The finished item signs the block, in front of what follows. The
+    /// announced copy counts only when no other one comes.
+    #[test]
+    fn reasoning_is_signed_by_its_finished_item() {
+        let item = |encrypted: Option<&str>| {
+            let mut item = json!({"type":"reasoning","id":"r","summary":[]});
+            if let Some(encrypted) = encrypted {
+                item["encrypted_content"] = json!(encrypted);
+            }
+            item
+        };
+        let added = |encrypted| json!({"type":"response.output_item.added","output_index":0,"item":item(encrypted)});
+        let done = |encrypted| json!({"type":"response.output_item.done","output_index":0,"item":item(encrypted)});
+        let why = json!({"type":"response.reasoning_summary_text.delta","item_id":"r","output_index":0,
+            "summary_index":0,"delta":"why"});
+        let why_done = json!({"type":"response.reasoning_summary_part.done","item_id":"r","output_index":0,
+            "summary_index":0,"part":{"type":"summary_text","text":"why"}});
+        let so = json!({"type":"response.reasoning_summary_text.delta","item_id":"r","output_index":0,
+            "summary_index":1,"delta":"so"});
+        let text = json!({"type":"response.output_text.delta","item_id":"m","output_index":1,"delta":"hi"});
+        let end = |output: Value| json!({"type":"response.completed","response":{"status":"completed","output":output}});
+        let none = || end(json!([]));
+        let (early, last) = (Some("early"), Some("final"));
+        let signed = |by: &str| json!({"type":"thinking","thinking":"","signature":format!("llmux-rs1:codex:{by}")});
+        let summary = json!({"type":"thinking","thinking":"why"});
+        let hi = json!({"type":"text","text":"hi"});
+        for (events, content) in [
+            (
+                vec![added(early), done(last), text.clone(), none()],
+                json!([signed("final"), hi]),
+            ),
+            (
+                vec![added(None), done(last), text.clone(), none()],
+                json!([signed("final"), hi]),
+            ),
+            (
+                vec![done(last), text.clone(), none()],
+                json!([signed("final"), hi]),
+            ),
+            // A later item started first: it waits for the reasoning.
+            (
+                vec![added(early), text.clone(), done(last), none()],
+                json!([signed("final"), hi]),
+            ),
+            // Only the terminal output has the finished item.
+            (
+                vec![added(early), text.clone(), end(json!([item(last)]))],
+                json!([signed("final"), hi]),
+            ),
+            // A repeated close changes nothing.
+            (
+                vec![
+                    added(early),
+                    done(last),
+                    done(early),
+                    text.clone(),
+                    end(json!([item(early)])),
+                ],
+                json!([signed("final"), hi]),
+            ),
+            // Summary text is not held back, so it comes before the signature,
+            // also when one part ends before the next one starts.
+            (
+                vec![added(early), why.clone(), done(last), text.clone(), none()],
+                json!([summary, signed("final"), hi]),
+            ),
+            (
+                vec![
+                    added(early),
+                    why.clone(),
+                    why_done,
+                    so.clone(),
+                    done(last),
+                    text.clone(),
+                    none(),
+                ],
+                json!([summary, {"type":"thinking","thinking":"so"}, signed("final"), hi]),
+            ),
+            // Only one copy came.
+            (
+                vec![added(early), done(None), text.clone(), none()],
+                json!([signed("early"), hi]),
+            ),
+            (
+                vec![added(early), text.clone(), none()],
+                json!([signed("early"), hi]),
+            ),
+            (
+                vec![added(None), done(None), text.clone(), none()],
+                json!([hi]),
+            ),
+        ] {
+            let (c, out) = run_with(
+                ResponsesSseConverter::new().with_reasoning_replay(Some(ResponsesFlavor::Codex)),
+                &events,
+            );
+            // The stream says the same as the whole answer, block by block.
+            let mut streamed: Vec<Value> = Vec::new();
+            for (_, v) in &out {
+                match v["type"].as_str().unwrap_or_default() {
+                    "content_block_start" => {
+                        let mut block = v["content_block"].clone();
+                        if block["signature"] == "" {
+                            block.as_object_mut().unwrap().remove("signature");
+                        }
+                        streamed.push(block);
+                    }
+                    "content_block_delta" => {
+                        let block = &mut streamed[v["index"].as_u64().unwrap() as usize];
+                        for key in ["text", "thinking"] {
+                            if let Some(more) = v["delta"][key].as_str() {
+                                block[key] =
+                                    json!(format!("{}{more}", block[key].as_str().unwrap()));
+                            }
+                        }
+                        if v["delta"]["type"] == "signature_delta" {
+                            assert!(
+                                block.get("signature").is_none(),
+                                "one signature: {events:?}"
+                            );
+                            block["signature"] = v["delta"]["signature"].clone();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(json!(streamed), content, "{events:?}");
+            assert_eq!(
+                c.into_message_json().unwrap()["content"],
+                content,
+                "{events:?}"
+            );
+        }
+        // The summary reaches the client while the item is still open.
+        let mut c =
+            ResponsesSseConverter::new().with_reasoning_replay(Some(ResponsesFlavor::Codex));
+        c.on_event(&format!("data: {}", added(early)));
+        for part in [why, so] {
+            let live = String::from_utf8(c.on_event(&format!("data: {part}"))).unwrap();
+            assert!(live.contains("thinking_delta"), "{live}");
+            let mut end = part;
+            end["type"] = json!("response.reasoning_summary_part.done");
+            end["part"] = json!({"type":"summary_text","text":end["delta"]});
+            c.on_event(&format!("data: {end}"));
         }
     }
 

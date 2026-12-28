@@ -2004,14 +2004,15 @@ mod tests {
     /// #239: a reasoning item that carries `encrypted_content` comes back to a
     /// client that asked for thinking as ONE signed `thinking` block at the
     /// item's position (before the call it reasoned about) on the stream and
-    /// in the aggregate alike.
+    /// in the aggregate alike. The announcement has a ciphertext of its own,
+    /// which the backend cannot use later: the block carries the finished one.
     #[test]
     fn reasoning_comes_back_as_a_signed_thinking_block_before_its_call() {
         let events = [
             json!({"type": "response.created", "response": {"id": "r1", "model": "gpt-x"}}),
             json!({"type": "response.output_item.added", "output_index": 0,
                    "item": {"id": "rs_1", "type": "reasoning", "summary": [],
-                            "encrypted_content": "gAAAAA-opaque"}}),
+                            "encrypted_content": "gAAAAA-announced"}}),
             json!({"type": "response.output_item.done", "output_index": 0,
                    "item": {"id": "rs_1", "type": "reasoning", "summary": [],
                             "encrypted_content": "gAAAAA-opaque"}}),
@@ -2070,15 +2071,16 @@ mod tests {
     }
 
     /// #239 review: the reasoning block keeps its place even when a later item
-    /// is announced before the reasoning item finishes — queued at the
-    /// announcement, which carries the ciphertext. Also the legacy shape with
-    /// no item identity at all: queued at `done`, before the text that follows.
+    /// is announced before the reasoning item finishes. The announcement
+    /// reserves the place, the finished item fills it. Also the legacy shape
+    /// with no item identity at all: queued at `done`, before the text that
+    /// follows.
     #[test]
     fn reasoning_keeps_its_place_when_items_overlap_or_carry_no_identity() {
         let overlapping = [
             json!({"type": "response.created", "response": {"id": "r1"}}),
             json!({"type": "response.output_item.added", "output_index": 0,
-                   "item": {"id": "rs_1", "type": "reasoning", "encrypted_content": "enc-1"}}),
+                   "item": {"id": "rs_1", "type": "reasoning", "encrypted_content": "announced"}}),
             json!({"type": "response.output_item.added", "output_index": 1,
                    "item": {"id": "fc_1", "type": "function_call", "call_id": "call_1",
                             "name": "now", "arguments": ""}}),
