@@ -9087,14 +9087,24 @@ mod tests {
     /// What a backend cannot take is refused before the request gets this far.
     /// Should the builder find it all the same, it is still the client's 400, and
     /// any other failure llmux's own 502.
-    #[test]
-    fn a_request_that_cannot_be_built_says_whose_fault_it_is() {
+    #[tokio::test]
+    async fn a_request_that_cannot_be_built_says_whose_fault_it_is() {
         let state = test_state("http://127.0.0.1:9", vec![]);
         let codex = codex_account("a", "at-a").credential;
         let hi = serde_json::json!([{"role": "user", "content": "hi"}]);
-        for (credential, messages, status) in [
-            (&codex, "no list".into(), StatusCode::BAD_REQUEST),
-            (&oauth_credential("at-a"), hi, StatusCode::BAD_GATEWAY),
+        for (credential, messages, status, kind) in [
+            (
+                &codex,
+                "no list".into(),
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+            ),
+            (
+                &oauth_credential("at-a"),
+                hi,
+                StatusCode::BAD_GATEWAY,
+                "proxy_error",
+            ),
         ] {
             let mut ctx = ctx_for_group("gpt-6.2-sol", BackendGroup::Codex);
             let body = serde_json::json!({"model": "gpt-6.2-sol", "messages": messages});
@@ -9107,7 +9117,11 @@ mod tests {
                 Some(body),
                 None,
             );
-            assert_eq!(built.err().map(|answer| answer.status()), Some(status));
+            let answer = *built.err().expect("not built");
+            assert_eq!(answer.status(), status);
+            let answer: serde_json::Value =
+                serde_json::from_slice(&response_body(answer).await).expect("json");
+            assert_eq!(answer["error"]["type"], kind, "{answer}");
         }
     }
 
@@ -9123,6 +9137,14 @@ mod tests {
             api_key,
             label: "or".into(),
         };
+        let gemini = AccountCredential::Gemini {
+            email: "g@example.com".into(),
+            access_token: "at\nbroken".into(),
+            refresh_token: "rt".into(),
+            expires_at_ms: far_future_ms(),
+            project_id: "proj-1".into(),
+            last_refresh_ms: None,
+        };
         let responses = r#"{"model":"or-free","input":"hi"}"#;
         for (credential, path, body) in [
             (claude, "/v1/messages", OPUS),
@@ -9134,12 +9156,21 @@ mod tests {
                 "/v1/responses",
                 r#"{"model":"gpt-6.2-sol","input":"hi"}"#,
             ),
+            // The same for agy on its own.
+            (
+                gemini,
+                "/v1beta/models/neon:streamGenerateContent",
+                r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            ),
         ] {
             let account = AccountConfig {
                 name: "a".into(),
                 credential,
             };
-            let mut state = test_state("http://127.0.0.1:9", vec![account]);
+            let nowhere = "http://127.0.0.1:9";
+            let mut state = pool_state(nowhere, vec![account], |c| {
+                c.gemini.upstream = nowhere.into()
+            });
             let (tx, mut rx) = tokio::sync::mpsc::channel(64);
             state.events = Some(tx);
             let mut request = client_request(body);
