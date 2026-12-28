@@ -1397,6 +1397,12 @@ pub trait SseTransform: Send {
         Vec::new()
     }
 
+    /// The answer has had its last event: nothing after it matters to the client
+    /// or to the bill, so neither waits for the connection to end.
+    fn done(&self) -> bool {
+        false
+    }
+
     /// Upstream ended (cleanly or not) — flush any termination events.
     fn on_end(&mut self) -> Vec<u8>;
 
@@ -1487,7 +1493,7 @@ where
                 capture(&mut captured, &bytes, capture_limit);
                 raw_captured.push(&bytes);
             }
-            if eof {
+            if eof || transform.done() {
                 break;
             }
         }
@@ -1515,8 +1521,19 @@ where
             &transform,
             timing,
         );
+        if transform.done() {
+            drain(stream);
+        }
     });
     axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+}
+
+/// Read what comes after an answer. A connection that was not read to its end is
+/// closed, and the next request would have to open a new one.
+pub(super) fn drain<T, E>(
+    mut rest: impl tokio_stream::Stream<Item = Result<T, E>> + Unpin + Send + 'static,
+) {
+    tokio::spawn(async move { while let Some(Ok(_)) = rest.next().await {} });
 }
 
 fn capture(captured: &mut Vec<u8>, chunk: &[u8], limit: usize) {
@@ -1713,6 +1730,34 @@ mod tests {
             error.as_deref(),
             Some("upstream idle timeout: no bytes for 0.05s")
         );
+    }
+
+    /// The client has its answer, and goes on, while the connection is still open.
+    /// The rest is read all the same: only then is the connection used again.
+    #[tokio::test]
+    async fn what_follows_an_answer_is_read_without_the_client() {
+        let answer = Bytes::from_static(b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n");
+        let (connection, rest) = tokio::sync::mpsc::channel(1);
+        let stream = tokio_stream::iter([Ok::<_, std::io::Error>(answer)])
+            .chain(tokio_stream::wrappers::ReceiverStream::new(rest));
+        let body = transform_body(
+            http::Response::new(reqwest::Body::wrap_stream(stream)).into(),
+            crate::provider::responses::ResponsesSseConverter::new(),
+            64,
+            0,
+            |_: &str| {},
+            |_, _, _, _, _, _, _| {},
+        );
+        let client = axum::body::to_bytes(body, 8192);
+        let body = tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .expect("the last event ends it")
+            .expect("body");
+        assert!(body.ends_with(b"data: {\"type\":\"message_stop\"}\n\n"));
+        for _ in 0..3 {
+            let late = Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            connection.send(late).await.expect("somebody reads");
+        }
     }
 
     const MESSAGE_START: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}";

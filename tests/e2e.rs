@@ -1409,15 +1409,24 @@ async fn codex_account_aggregates_non_streaming_requests() {
     assert_eq!(message["usage"]["output_tokens"], 11);
 }
 
-/// The connection may break after the last event of an answer. The answer is
-/// whole by then, and a client that got an error would pay for it twice.
+/// The connection may break or stay open after the last event of an answer. The
+/// answer is whole by then: the client waits for nothing, and does not get an
+/// error that would make it pay twice.
 #[tokio::test]
 async fn a_whole_answer_outlives_its_connection() {
-    for stream in [true, false] {
+    let prefix = CODEX_RESPONSES_SSE.to_string();
+    let cut = ScriptedResponse::SseThenCut {
+        prefix: prefix.clone(),
+    };
+    let stalled = ScriptedResponse::SseThenStall { prefix };
+    for (stream, then) in [
+        (true, cut.clone()),
+        (false, cut),
+        (true, stalled.clone()),
+        (false, stalled),
+    ] {
         let mock = MockUpstream::spawn().await;
-        mock.push(ScriptedResponse::SseThenCut {
-            prefix: CODEX_RESPONSES_SSE.into(),
-        });
+        mock.push(then);
         let proxy =
             Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
         let body = serde_json::json!({
@@ -1425,9 +1434,14 @@ async fn a_whole_answer_outlives_its_connection() {
             "stream": stream,
             "messages": [{"role": "user", "content": "hi"}],
         });
-        let answer = post_messages(&reqwest::Client::new(), &proxy, &body.to_string()).await;
-        assert_eq!(answer.status(), 200, "stream {stream}");
-        let text = answer.text().await.expect("the body ends as it should");
+        let answer = async {
+            let answer = post_messages(&reqwest::Client::new(), &proxy, &body.to_string()).await;
+            assert_eq!(answer.status(), 200, "stream {stream}");
+            answer.text().await.expect("the body ends as it should")
+        };
+        let text = tokio::time::timeout(Duration::from_secs(10), answer)
+            .await
+            .expect("the answer ends with its last event");
         assert!(text.contains("tool_use"), "{text}");
         assert!(!text.contains("error"), "{text}");
         let usage = &accounting_doc(&proxy).await["model_usage"][0];

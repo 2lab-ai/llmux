@@ -105,6 +105,14 @@ impl sse::SseTransform for TranslateConverter {
         }
     }
 
+    fn done(&self) -> bool {
+        match self {
+            Self::Responses(c) => c.done(),
+            Self::Gemini(c) => c.done(),
+            Self::GenAi(c) => c.done(),
+        }
+    }
+
     fn on_end(&mut self) -> Vec<u8> {
         match self {
             Self::Responses(c) => c.on_end(),

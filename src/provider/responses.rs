@@ -1809,6 +1809,10 @@ impl SseTransform for ResponsesSseConverter {
         out
     }
 
+    fn done(&self) -> bool {
+        self.finished
+    }
+
     fn on_end(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         if !self.finished {

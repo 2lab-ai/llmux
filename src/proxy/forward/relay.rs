@@ -558,6 +558,10 @@ impl Conversion<'_> {
                 frame.show(&mut note_reasoning);
                 timing.on_payload(&frame.transform(&mut converter, false));
             }
+            if converter.done() {
+                sse::drain(stream);
+                break;
+            }
         }
         timing.on_stream_end();
         for frame in events.frames(&[], true) {

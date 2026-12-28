@@ -142,10 +142,12 @@ Besides a normal completion:
   same shape. Until 2026-12-29 a Responses client got the Anthropic shape for a
   body over `proxy.max_request_bytes`, and only "llmux upstream failure" for an
   error page.
-- **A connection that breaks after the answer.** Once the last event of a
-  converted answer is in, the answer is whole and the request succeeded. Until
-  2026-12-29 the stream broke off behind it, and an answer in one piece was
-  replaced by a 502.
+- **A connection that outlives or loses its answer.** An answer from Codex or
+  Grok ends with its last event, as in the Codex CLI. What the connection does
+  after that is not waited for and is no failure. Until 2026-12-29 every step
+  waited for the provider to close the connection, up to
+  `proxy.forward_idle_timeout_secs` when it did not, and an answer in one piece
+  whose connection broke then was a 502.
 - **An `error` event from Codex.** Responses clients receive it as sent, and
   the provider's own ending decides the outcome. If the stream stops without
   one, or sends a bare `[DONE]`, llmux adds `response.failed` with the code and
