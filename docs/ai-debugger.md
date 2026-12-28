@@ -21,6 +21,11 @@ to its request first.
 - A translated Codex, Grok or Gemini exchange shows four legs: `Request` (what the client
   sent) → `Upstream Req` (what llmux rewrote it into) → `Upstream Resp` (the
   provider's verbatim reply) → `Response` (what your client received).
+- A Codex CLI or agy request shows four legs too. `Upstream Resp` is the provider's
+  verbatim reply with its headers when it comes from Codex (Codex CLI only), Claude or
+  OpenRouter. From the others it is the reply after llmux converted it, without
+  headers: the provider's would describe other bytes. When no account can serve, llmux
+  answers itself and there are only two legs.
 - A Claude conversation of 32 KB or more shows the same four: `Upstream Req` is what
   llmux sent, often only the new messages
   ([why](operational-reference.md#claude-conversations-send-only-what-is-new)).

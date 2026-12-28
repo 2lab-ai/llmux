@@ -414,7 +414,8 @@ pub(crate) async fn adapt(
 }
 
 /// An answer that is an error, in the envelope of the client's protocol: what the
-/// upstream said (credentials masked), the same status, `retry-after` kept.
+/// upstream said (credentials masked), the same status, `retry-after` kept. A page
+/// that is no JSON is quoted, as a Messages client gets to read it too.
 async fn adapt_error(
     response: Response,
     native: &NativeInput,
@@ -919,6 +920,7 @@ mod tests {
         let too_long = json!("context_length_exceeded");
         let coded = json!({"error":{"code":"context_length_exceeded","message":"Too big."}});
         let key = "sk-ant-api03-AAAABBBBCCCC";
+        let nothing = || crate::proxy::raw_io::KeptBody::of(&Bytes::new(), 0);
         for (id, (said, message, code)) in [
             (coded.to_string(), "Too big.", too_long.clone()),
             (
@@ -964,13 +966,13 @@ mod tests {
                     account: None,
                     pool: None,
                     started: std::time::Instant::now(),
-                    request: Bytes::new(),
+                    request: nothing(),
                     request_headers: Vec::new(),
                     max_body: 1024,
                     upstream: Some(crate::proxy::raw_io::UpstreamLeg {
                         url: "https://api.example.com".into(),
                         request_headers: Vec::new(),
-                        request: Bytes::new(),
+                        request: nothing(),
                         response_headers: None,
                     }),
                 };

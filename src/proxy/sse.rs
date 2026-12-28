@@ -1723,7 +1723,9 @@ mod tests {
                 let _ = tx.send((bytes, error));
             },
         );
-        assert!(axum::body::to_bytes(body, 64).await.is_err(), "not an end");
+        let client = axum::body::to_bytes(body, 64);
+        let client = tokio::time::timeout(Duration::from_secs(5), client).await;
+        assert!(client.expect("not waited for").is_err(), "not an end");
         let (bytes, error) = rx.await.expect("the relay ends");
         assert_eq!(bytes, b": hi\n\n");
         assert_eq!(

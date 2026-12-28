@@ -5082,6 +5082,45 @@ fn gemini_text_turn(text: &str) -> String {
     ])
 }
 
+/// Google names no last event: counts can follow the finished answer, so the end of
+/// the connection is its end. With a `finishReason` the answer is whole all the
+/// same when the connection breaks, and without one it is not.
+#[tokio::test]
+async fn a_finished_gemini_answer_outlives_its_connection() {
+    let whole = gemini_text_turn("hello");
+    let (half, _) = whole.split_once("\n\n").expect("two events");
+    for (prefix, finished) in [(whole.clone(), true), (format!("{half}\n\n"), false)] {
+        for stream in [true, false] {
+            let mock = MockUpstream::spawn().await;
+            let proxy = Proxy::spawn_config(gemini_only_config(&mock)).await;
+            // The quota read of the start is not to take the scripted answer.
+            for _ in 0..500 {
+                if !mock.seen().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            mock.push(ScriptedResponse::SseThenCut {
+                prefix: prefix.clone(),
+            });
+            let body = serde_json::json!({
+                "model": "gemini",
+                "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}],
+            });
+            let answer = post_messages(&reqwest::Client::new(), &proxy, &body.to_string()).await;
+            let status = answer.status().as_u16();
+            let text = answer.text().await.expect("a body that ends");
+            assert_eq!(status, if finished || stream { 200 } else { 502 }, "{text}");
+            assert_eq!(text.contains("\"error\""), !finished, "{text}");
+            assert_eq!(text.contains("end_turn"), finished, "{text}");
+            let doc = accounting_doc(&proxy).await;
+            let row = finished_row(&doc);
+            assert_eq!(row["aborted"] == true, !finished, "{row}");
+        }
+    }
+}
+
 /// Assert the mock request is the Cloud Code stream call for `upstream_model`
 /// on `project`, sent with the Antigravity identity and `bearer`.
 fn assert_gemini_stream_call(
@@ -10035,6 +10074,69 @@ async fn agy_codex_translates_both_ways() {
         finished_origins(&proxy, 2).await,
         vec![("google".into(), "codex".into()); 2]
     );
+}
+
+/// A provider's headers describe the provider's bytes. In the raw viewer they
+/// stand next to those, and not next to an answer that llmux has converted.
+#[tokio::test]
+async fn a_record_has_the_upstreams_headers_only_next_to_its_bytes() {
+    let id = ("x-request-id", "req_mock_4xx");
+    let stream =
+        ScriptedResponse::sse_codex(CODEX_RESPONSES_SSE, 64, &[id, ("connection", "close")]);
+    let refused = ScriptedResponse::ClientError {
+        status: 400,
+        body: "<h1>no</h1>".into(),
+    };
+    let agy = agy_body(serde_json::json!([agy_user("hi")]));
+    let codex = serde_json::json!({"model": "gpt-6.2-sol", "stream": true, "input": "hi"});
+    let claude = serde_json::json!({"model": "gpt-6.2-sol", "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]});
+    let http = reqwest::Client::new();
+    for (answer, sent) in [(stream, CODEX_RESPONSES_SSE), (refused, "<h1>no</h1>")] {
+        let mock = MockUpstream::spawn().await;
+        let proxy =
+            Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
+        let path = proxy._tmp.path().join("raw-io.jsonl");
+        for (nth, client) in ["Claude Code", "Codex CLI", "agy"].into_iter().enumerate() {
+            mock.push(answer.clone());
+            let response = match client {
+                "Claude Code" => post_messages(&http, &proxy, &claude.to_string()).await,
+                "Codex CLI" => http
+                    .post(proxy.url("/v1/responses"))
+                    .json(&codex)
+                    .send()
+                    .await
+                    .expect("proxy reachable"),
+                _ => post_agy(&proxy, "gpt-6.2-sol", "streamGenerateContent", &agy).await,
+            };
+            response.bytes().await.expect("answer");
+            let mut records = Vec::new();
+            for _ in 0..200 {
+                records = llmux::proxy::raw_io::load_all(&path);
+                if records.len() > nth {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(records.len(), nth + 1, "{client}");
+            let record = records.into_iter().max_by_key(|r| r.id).expect("record");
+            let upstream = record.upstream.expect("both sides");
+            assert!(upstream.request_body.expect("sent").contains("\"input\""));
+            let headers = upstream.response_headers;
+            if client == "agy" {
+                assert_eq!(headers, None, "its answer is a converted one");
+                continue;
+            }
+            assert_eq!(upstream.response_body.as_deref(), Some(sent), "{client}");
+            let has = |headers: &[(String, String)], name| headers.iter().any(|(n, _)| n == name);
+            let headers = headers.expect("next to its bytes");
+            assert!(headers.contains(&(id.0.into(), id.1.into())), "{headers:?}");
+            // What belongs to one connection stays on its side.
+            assert_eq!(has(&headers, "connection"), sent.contains("event:"));
+            let delivered = record.response_headers.expect("delivered");
+            assert!(!has(&delivered, "connection"), "{client}: {delivered:?}");
+        }
+    }
 }
 
 /// OpenRouter takes the Gemini API's Messages translation at `/v1/messages`

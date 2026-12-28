@@ -137,11 +137,16 @@ Besides a normal completion:
   audio codes are `invalid_request_error` too. Claude Code shows the reason at
   once instead of resending the request.
 - **An error instead of an answer.** It has the shape of the client's protocol,
-  the provider's words and status, and its `retry-after`. An error page that is
-  no JSON is quoted, up to 2,000 characters. What llmux refuses itself has the
-  same shape. Until 2026-12-29 a Responses client got the Anthropic shape for a
-  body over `proxy.max_request_bytes`, and only "llmux upstream failure" for an
-  error page.
+  the provider's words and status, and its `retry-after`. Credentials in it are
+  masked. An error page that is no JSON is quoted, up to 2,000 characters; until
+  2026-12-29 a Responses client only read "llmux upstream failure" there. The
+  message names the provider that served, also for Grok and Gemini. What llmux
+  refuses itself has the same shape; until 2026-12-29 a Responses client got the
+  Anthropic one for a body over `proxy.max_request_bytes`.
+- **A request that llmux cannot send.** When the request is at fault, the client
+  gets a 400 that names the field. When llmux is, as with a stored credential
+  that does not fit into a header, it gets a 502 `proxy_error`. Until 2026-12-29
+  the Codex CLI got a 400 for both.
 - **A connection that outlives or loses its answer.** An answer from Codex or
   Grok ends with its last event, as in the Codex CLI. What the connection does
   after that is not waited for and is no failure. Until 2026-12-29 every step
@@ -241,7 +246,7 @@ so do Claude Code-shaped ones that set another `temperature`, `top_p` or `top_k`
 Haiku 5.5 rejects as deprecated (table) — the caller's sampling value is kept, not
 dropped. The
 Codex-frontend (Responses) path floats aliases only: `-m haiku` reaches Haiku 5.5, an
-explicit 4.5 id stays 4.5 (`src/proxy/forward.rs:2305`). The predicate is
+explicit 4.5 id stays 4.5 (`superseded_float` in `src/proxy/forward.rs`). The predicate is
 `provider::anthropic::floats_superseded_ids` (`src/provider/anthropic.rs:87-126`). The
 daemon ledger for 2026-10-06..2026-10-23 held ~3,300 requests on those ids — Claude Code /
 Agent SDK built-in Haiku-tier traffic (titles, quota probes, `model: haiku` agents outside
@@ -298,7 +303,7 @@ pricing on replay (Haiku 4.5 served them). From the change onward, a request tha
 floats is recorded as `claude-haiku-5-5` — in the in-flight row and the finished one —
 and one that does not keeps its 4.5 id: the forward path evaluates the same predicate
 once on the inbound body, and only when the model is a superseded id
-(`src/proxy/forward.rs:1463-1467`, `recorded_claude_model` at `:831`). Evidence:
+(`superseded_float` and `recorded_claude_model` in `src/proxy/forward.rs`). Evidence:
 `tui::activity::tests::replay_keeps_pre_float_haiku_4_5_history_apart_from_haiku_5_5`,
 `proxy::forward::tests::claude_meta_records_the_served_id_only_for_a_floated_superseded_id`,
 `tests/e2e.rs` `haiku_4_5_float_reaches_upstream_and_activity_consistently` (wire body and
@@ -308,7 +313,7 @@ recorded model agree for a bare and a Claude Code-shaped request).
 
 | Group | Upstream | Path |
 | --- | --- | --- |
-| Claude (`fable`, `opus`, `sonnet`, `claude-*`) | `https://api.anthropic.com` (config `upstream`), subscription OAuth or API key | **native Messages, no translation** — the request keeps its path and, except on a [message thread](#claude-message-threads), its shape; llmux swaps the credential header and normalizes the body only: model-alias resolution (plus the superseded Haiku 4.5 ids on Claude Code / Agent SDK–shaped requests with default sampling and the bare `quota` probe), `[1m]` suffix strip, unsigned-`thinking` strip, and the Claude Code system block on the bare `quota` probe ([above](#haiku-55-catalog-update); `src/provider/anthropic.rs:23-315`, upstream build `src/proxy/forward.rs:3499-3515`, called from the claude branch at `:2426`) |
+| Claude (`fable`, `opus`, `sonnet`, `claude-*`) | `https://api.anthropic.com` (config `upstream`), subscription OAuth or API key | **native Messages, no translation** — the request keeps its path and, except on a [message thread](#claude-message-threads), its shape; llmux swaps the credential header and normalizes the body only: model-alias resolution (plus the superseded Haiku 4.5 ids on Claude Code / Agent SDK–shaped requests with default sampling and the bare `quota` probe), `[1m]` suffix strip, unsigned-`thinking` strip, and the Claude Code system block on the bare `quota` probe ([above](#haiku-55-catalog-update); `src/provider/anthropic.rs:23-315`, upstream build `Outgoing::shape` in `src/proxy/forward/outgoing.rs`) |
 | OpenRouter (`or-*`) | `https://openrouter.ai/api/v1/messages` — a native Anthropic Messages endpoint (`src/config/schema.rs:1191-1205`) | **native Messages, no translation**, but the body IS rewritten: `model` → wire slug, and the SAME unsigned-`thinking` strip as the Claude path (`src/provider/openrouter.rs:143-167`, which calls `anthropic::strip_foreign_thinking` at `:147`); the `anthropic-beta` / `anthropic-dangerous-direct-browser-access` headers are dropped (`:300-314`) |
 | Codex (`gpt-*`, `sol`, `terra`, `luna`) | `https://chatgpt.com/backend-api/codex/responses` — the **ChatGPT subscription gateway**, not the public OpenAI API | **translation** Messages → Responses (`src/provider/responses_request.rs`) |
 | Grok (`grok-*`) | `https://cli-chat-proxy.grok.com/v1/responses` — the **Grok subscription gateway**, not api.x.ai | **translation** Messages → Responses |
@@ -828,7 +833,7 @@ tool-call thought signatures are the one form of carried reasoning; see
 
 When a translated request (Codex, Grok, or Gemini on incoming Messages) loses something, the
 response you receive names it
-(`src/proxy/forward.rs:695-710`, `:851-882`). A faithful request carries none of these
+(`compatibility_header_pairs` in `src/proxy/forward.rs`). A faithful request carries none of these
 headers at all, so their **presence** is the signal:
 
 | Header | Meaning |

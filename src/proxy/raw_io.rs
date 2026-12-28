@@ -59,6 +59,7 @@ pub const RESPONSE_CAP_BYTES: usize = 8 * 1024 * 1024;
 /// request plus the correlation/attribution fields the forward path already
 /// knows. Field-named JSON so adding a field stays backward-readable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Default))]
 pub struct RawIoRecord {
     /// Schema version ([`RECORD_VERSION`]).
     pub v: u8,
@@ -143,7 +144,6 @@ pub struct UpstreamRaw {
 pub type HeaderPairs = Vec<(String, String)>;
 
 /// A body as a record takes it: its first bytes, and how many there were.
-#[derive(Clone, Copy)]
 pub(crate) struct Body<'a> {
     kept: &'a [u8],
     total: usize,
@@ -168,22 +168,63 @@ impl<'a> From<&'a RawCapture> for Body<'a> {
 }
 
 impl Body<'_> {
-    /// The body as text, with a `…[truncated N bytes]` mark where it is cut at
-    /// `limit`. A cut never leaves half a character. Bytes that are not UTF-8
-    /// are replaced.
+    /// The body as text of at most `limit` bytes, with a `…[truncated N bytes]`
+    /// mark where something is missing. Bytes that are not UTF-8 are replaced, and
+    /// each replacement counts as the three bytes it takes. No cut leaves half a
+    /// character.
     fn text(self, limit: usize) -> String {
-        let mut kept = &self.kept[..self.kept.len().min(limit)];
-        if kept.len() < self.total {
-            if let Err(err) = std::str::from_utf8(kept) {
-                if err.error_len().is_none() {
-                    kept = &kept[..err.valid_up_to()];
-                }
+        let kept = &self.kept[..self.kept.len().min(limit)];
+        let mut text = String::with_capacity(kept.len());
+        let mut taken = 0;
+        for chunk in kept.utf8_chunks() {
+            let (valid, invalid) = (chunk.valid(), chunk.invalid());
+            let room = valid.floor_char_boundary(limit - text.len());
+            text.push_str(&valid[..room]);
+            taken += room;
+            // Only the last chunk can be the start of a character.
+            let half = kept.len() < self.total
+                && std::str::from_utf8(invalid).is_err_and(|err| err.error_len().is_none());
+            let mark = char::REPLACEMENT_CHARACTER;
+            if room < valid.len() || half || text.len() + mark.len_utf8() > limit {
+                break;
+            }
+            if !invalid.is_empty() {
+                text.push(mark);
+                taken += invalid.len();
             }
         }
-        let text = String::from_utf8_lossy(kept).into_owned();
-        match self.total - kept.len() {
+        match self.total - taken {
             0 => text,
             dropped => format!("{text}…[truncated {dropped} bytes]"),
+        }
+    }
+}
+
+/// A request body until its answer is there: shared while it fits into the record,
+/// else its first bytes, so that no long stream pins megabytes for a small record.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) struct KeptBody {
+    bytes: Bytes,
+    total: usize,
+}
+
+impl KeptBody {
+    pub fn of(body: &Bytes, limit: usize) -> Self {
+        let total = body.len();
+        let bytes = if total > limit {
+            Bytes::copy_from_slice(&body[..limit])
+        } else {
+            body.clone()
+        };
+        Self { bytes, total }
+    }
+}
+
+impl<'a> From<&'a KeptBody> for Body<'a> {
+    fn from(body: &'a KeptBody) -> Self {
+        Self {
+            kept: &body.bytes,
+            total: body.total,
         }
     }
 }
@@ -193,15 +234,15 @@ impl Body<'_> {
 pub(crate) struct UpstreamLeg {
     pub url: String,
     pub request_headers: HeaderPairs,
-    pub request: Bytes,
-    /// `None` until an answer arrived.
+    pub request: KeptBody,
+    /// Only next to the upstream's own bytes, never next to an answer that llmux
+    /// converted or wrote itself.
     pub response_headers: Option<HeaderPairs>,
 }
 
 /// What an exchange leaves in the store, up to its answer. Whoever delivers the
 /// answer holds it until the end, when the handler that read the request can be
-/// long gone. The bodies share the request's memory; nothing is copied before
-/// [`Self::finish`].
+/// long gone.
 pub(crate) struct Exchange {
     pub path: std::path::PathBuf,
     pub id: u64,
@@ -210,7 +251,7 @@ pub(crate) struct Exchange {
     pub account: Option<String>,
     pub pool: Option<String>,
     pub started: std::time::Instant,
-    pub request: Bytes,
+    pub request: KeptBody,
     pub request_headers: HeaderPairs,
     /// The cap on every body of the record.
     pub max_body: usize,
@@ -241,13 +282,13 @@ impl Exchange {
             pool: self.pool,
             status: Some(status.as_u16()),
             duration_ms: Some(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
-            request_body: text(self.request.as_ref().into()),
+            request_body: text((&self.request).into()),
             response_body: text(delivered.into()),
             request_headers: Some(self.request_headers),
             response_headers: Some(headers),
             upstream: self.upstream.map(|leg| UpstreamRaw {
                 url: Some(leg.url),
-                request_body: Some(text(leg.request.as_ref().into())),
+                request_body: Some(text((&leg.request).into())),
                 request_headers: Some(leg.request_headers),
                 response_body: Some(text(received.into())),
                 response_headers: leg.response_headers,
@@ -434,17 +475,9 @@ impl RawIoRecord {
             v: RECORD_VERSION,
             ts_ms,
             id,
-            group: None,
-            model: None,
-            account: None,
-            pool: None,
-            status: None,
-            duration_ms: None,
             request_body: request.into(),
             response_body: response.into(),
-            request_headers: None,
-            response_headers: None,
-            upstream: None,
+            ..Self::default()
         }
     }
 }
@@ -554,16 +587,33 @@ mod tests {
             ("x€€", 6, "x€…[truncated 3 bytes]"),
             ("x€€", 2, "x…[truncated 6 bytes]"),
         ] {
-            assert_eq!(Body::from(body.as_bytes()).text(limit), stored);
-            // A stream keeps only the start and counts the rest.
-            let mut tee = RawCapture::new(limit);
-            for chunk in body.as_bytes().chunks(2) {
-                tee.push(chunk);
-            }
-            assert_eq!(Body::from(&tee).text(limit), stored, "streamed");
+            assert_eq!(stored_text(body.as_bytes(), limit), stored);
         }
-        // Bytes that are no text are kept as far as text can show them.
-        assert_eq!(Body::from(&b"a\xffb"[..]).text(32), "a\u{fffd}b");
+        // Bytes that are no text are replaced. A replacement takes three bytes, and
+        // the cap is for what is stored.
+        for (body, limit, stored) in [
+            (&b"a\xffb"[..], 32, "a\u{fffd}b"),
+            (b"\xff\xff\xff", 6, "\u{fffd}\u{fffd}…[truncated 1 bytes]"),
+            (b"a\xffx\xe2\x82\xacz", 5, "a\u{fffd}x…[truncated 4 bytes]"),
+            // Half a character that nobody cut came like this.
+            (b"a\xe2\x82", 32, "a\u{fffd}"),
+        ] {
+            assert_eq!(stored_text(body, limit), stored);
+        }
+    }
+
+    /// The same whether the body is there whole, was kept for later, or streamed by.
+    fn stored_text(body: &[u8], limit: usize) -> String {
+        let whole = Body::from(body).text(limit);
+        let kept = KeptBody::of(&Bytes::copy_from_slice(body), limit);
+        assert!(kept.bytes.len() <= limit, "no more than the record needs");
+        assert_eq!(Body::from(&kept).text(limit), whole, "kept");
+        let mut tee = RawCapture::new(limit);
+        for chunk in body.chunks(2) {
+            tee.push(chunk);
+        }
+        assert_eq!(Body::from(&tee).text(limit), whole, "streamed");
+        whole
     }
 
     /// Every body has the cap of the exchange, and the upstream half is there
@@ -579,7 +629,7 @@ mod tests {
             account: Some("acct-a".into()),
             pool: Some("shared".into()),
             started: std::time::Instant::now(),
-            request: Bytes::from_static(b"client request"),
+            request: KeptBody::of(&Bytes::from_static(b"client request"), 6),
             request_headers: vec![("x-client".into(), "1".into())],
             max_body: 6,
             upstream,
@@ -587,7 +637,7 @@ mod tests {
         let leg = UpstreamLeg {
             url: "https://api.example.com/responses".into(),
             request_headers: vec![("x-llmux".into(), "2".into())],
-            request: Bytes::from_static(b"upstream request"),
+            request: KeptBody::of(&Bytes::from_static(b"upstream request"), 6),
             response_headers: Some(vec![("x-request-id".into(), "3".into())]),
         };
         let mut received = RawCapture::new(6);

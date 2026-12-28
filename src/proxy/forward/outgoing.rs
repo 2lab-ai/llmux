@@ -27,14 +27,15 @@ pub(super) fn messages_of(
     account: &AccountId,
     grok_shape: Option<&GrokShape>,
 ) -> Result<Option<Value>, Box<Response>> {
-    if ctx.native.is_none() {
+    let Some(native) = &ctx.native else {
         return Ok(None);
-    }
+    };
+    let translated = translate(state, native, &ctx.headers, served, grok_shape);
     // A legacy retry can switch providers. Only this lease's translation and
     // report belong to the attempt we are about to send.
     ctx.served_by = Some(served);
     ctx.compatibility = None;
-    match translate(state, ctx, served, grok_shape) {
+    match translated {
         Ok((body, report)) => {
             if let Some(report) = &report {
                 log_loss(ctx, served, report);
@@ -48,19 +49,22 @@ pub(super) fn messages_of(
     }
 }
 
-type Loss = Option<responses_request::CompatibilityReport>;
-
+/// The body when another backend serves, and what the request loses on the way.
 fn translate(
     state: &AppState,
-    ctx: &ForwardContext,
+    native: &ingress::NativeInput,
+    headers: &HeaderMap,
     served: BackendGroup,
     grok_shape: Option<&GrokShape>,
-) -> Result<(Option<Value>, Loss), String> {
-    let Some(native) = &ctx.native else {
-        return Ok((None, None));
-    };
+) -> Result<
+    (
+        Option<Value>,
+        Option<responses_request::CompatibilityReport>,
+    ),
+    String,
+> {
     let mode = match native.responses() {
-        Some(_) => compatibility_mode(&ctx.headers)?,
+        Some(_) => compatibility_mode(headers)?,
         None => CompatibilityMode::Compat,
     };
     let mut report = responses_request::CompatibilityReport::default();
@@ -157,26 +161,41 @@ impl Outgoing {
         grok_shape: Option<&GrokShape>,
     ) -> Result<Self, ProviderError> {
         if let (Some(native), None) = (&ctx.native, &translated) {
-            let (req, endpoint, converts) = native_request(state, native, credential)?;
-            return Ok(Self {
-                converts,
-                ..Self::plain(served, &endpoint, req)
-            });
+            // Its own protocol. A Responses body goes to the Codex gateway and its
+            // answer comes back byte for byte. A Gemini API body goes to Cloud Code
+            // in an envelope, and a converter takes the answer out of its own.
+            return match native {
+                ingress::NativeInput::Responses(input) => {
+                    let req = state.codex.build_responses_request(input, credential)?;
+                    Ok(Self::plain(served, state.codex.endpoint(), req))
+                }
+                ingress::NativeInput::GenAi { model, body, .. } => {
+                    let effort = crate::proxy::genai::effort(body);
+                    let gemini = &state.gemini;
+                    let req = gemini.build_native_request(model, effort, body, credential)?;
+                    Ok(Self::converted(served, gemini.endpoint(), (req, true)))
+                }
+            };
         }
         // The auto-mode check brings its own body and model settings.
         let route = ctx
             .auto_classifier
             .as_ref()
             .filter(|route| translated.is_none() && route.group() == served);
-        let messages: Cow<'_, [u8]> = match (&translated, route) {
-            (Some(body), _) => Cow::Owned(body.to_string().into_bytes()),
-            (None, Some(route)) => Cow::Borrowed(&route.body),
-            (None, None) if served == BackendGroup::Codex => Cow::Borrowed(ctx.codex_body()),
-            (None, None) => Cow::Borrowed(&ctx.body),
+        // Only for a backend with a protocol of its own: a long conversation is
+        // megabytes, and the others would write it down once more.
+        let messages = || -> Cow<'_, [u8]> {
+            match (&translated, route) {
+                (Some(body), _) => Cow::Owned(body.to_string().into_bytes()),
+                (None, Some(route)) => Cow::Borrowed(&route.body),
+                (None, None) if served == BackendGroup::Codex => Cow::Borrowed(ctx.codex_body()),
+                (None, None) => Cow::Borrowed(&ctx.body),
+            }
         };
         let target = route.map(|route| &route.target);
         match served {
             BackendGroup::Codex => {
+                let messages = messages();
                 let built = match target {
                     Some(Target::Codex(shape)) => state
                         .codex
@@ -186,6 +205,7 @@ impl Outgoing {
                 Ok(Self::converted(served, state.codex.endpoint(), built))
             }
             BackendGroup::Grok => {
+                let messages = messages();
                 let built = match (target, grok_shape) {
                     (Some(Target::Grok(shape)), _) | (_, Some(shape)) => state
                         .grok
@@ -195,6 +215,7 @@ impl Outgoing {
                 Ok(Self::converted(served, state.grok.endpoint(), built))
             }
             BackendGroup::Gemini => {
+                let messages = messages();
                 let built = state.gemini.build_request(&messages, credential)?;
                 let sent = translated
                     .unwrap_or_else(|| serde_json::from_slice(&messages).unwrap_or(Value::Null));
@@ -277,8 +298,19 @@ impl Outgoing {
         credential: &AccountCredential,
         switches: usize,
     ) -> Result<Answered, Box<Response>> {
-        let kept =
-            ctx.raw_io_path(state).is_some() && (ctx.native.is_some() || self.is_rewritten());
+        // The record of a native client is made with its answer. The store may be
+        // turned on until then, so its request is there in any case.
+        let kept = if ctx.native.is_some() {
+            state.raw_io_path.is_some()
+        } else {
+            self.is_rewritten() && ctx.raw_io_path(state).is_some()
+        };
+        let leg = |req: &ProviderRequest, endpoint: &str| UpstreamLeg {
+            url: format!("{}{}", endpoint.trim_end_matches('/'), req.path),
+            request_headers: redacted_header_pairs(&req.headers),
+            request: KeptBody::of(&req.body, state.config.raw_io.max_body_bytes),
+            response_headers: None,
+        };
         let Self {
             endpoint,
             req,
@@ -297,7 +329,7 @@ impl Outgoing {
             ));
         }
         ctx.sent_to = Some(account.clone());
-        ctx.upstream = kept.then(|| upstream_leg(&endpoint, &req));
+        ctx.upstream = kept.then(|| leg(&req, &endpoint));
         ctx.dispatched = Some(std::time::Instant::now());
         let mut account_rejected = false;
         // The answer, and the request that got it when that is not `req`.
@@ -334,10 +366,7 @@ impl Outgoing {
         match sent {
             Ok((response, resent)) => {
                 if let Some(req) = resent.filter(|_| kept) {
-                    ctx.upstream = Some(upstream_leg(&endpoint, &req));
-                }
-                if let Some(leg) = &mut ctx.upstream {
-                    leg.response_headers = Some(redacted_header_pairs(response.headers()));
+                    ctx.upstream = Some(leg(&req, &endpoint));
                 }
                 Ok(Answered {
                     response,
@@ -372,16 +401,6 @@ pub(super) struct Answered {
     pub threaded: Option<Threaded>,
 }
 
-/// `req` for the raw record, its credentials hidden.
-fn upstream_leg(endpoint: &str, req: &ProviderRequest) -> UpstreamLeg {
-    UpstreamLeg {
-        url: format!("{}{}", endpoint.trim_end_matches('/'), req.path),
-        request_headers: redacted_header_pairs(&req.headers),
-        request: req.body.clone(),
-        response_headers: None,
-    }
-}
-
 /// A Messages request of llmux's own making: never at the client's own path
 /// (`/v1/responses`, `/v1beta/models/…`), never with the client's headers.
 fn own_messages(body: Value) -> ProviderRequest {
@@ -396,31 +415,6 @@ fn own_messages(body: Value) -> ProviderRequest {
         path: "/v1/messages".into(),
         headers,
         body: Bytes::from(body.to_string()),
-    }
-}
-
-/// The upstream request for a native-ingress body on the backend that serves
-/// it natively ([`ingress::native_group`]), with the endpoint it goes to and
-/// how its answer is relayed ([`Outgoing::converts`]): Responses goes to the
-/// Codex subscription gateway as Responses and is relayed byte for byte
-/// (`None`); a Gemini API body goes to Cloud Code in its envelope and is
-/// relayed through the transform relay (`Some(true)`), whose
-/// [`TranslateConverter::GenAi`] unwraps the Cloud Code frames and reads the
-/// usage on the way.
-fn native_request(
-    state: &AppState,
-    native: &ingress::NativeInput,
-    credential: &AccountCredential,
-) -> Result<(ProviderRequest, String, Option<bool>), ProviderError> {
-    match native {
-        ingress::NativeInput::Responses(input) => state
-            .codex
-            .build_responses_request(input, credential)
-            .map(|req| (req, state.codex.endpoint().to_string(), None)),
-        ingress::NativeInput::GenAi { model, body, .. } => state
-            .gemini
-            .build_native_request(model, crate::proxy::genai::effort(body), body, credential)
-            .map(|req| (req, state.gemini.endpoint().to_string(), Some(true))),
     }
 }
 
