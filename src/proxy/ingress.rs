@@ -416,8 +416,8 @@ pub(crate) async fn adapt(
 /// An answer that is an error, in the envelope of the client's protocol: what the
 /// upstream said (credentials masked), the same status, `retry-after` kept. A page
 /// that is no JSON is quoted, as a Messages client gets to read it too. JSON
-/// without a message is not, nor what only starts like it (cut off, or nested too
-/// deep for the parser): it can be anything.
+/// without a message is not, nor JSON that cannot be parsed (cut off, or nested
+/// too deep): it can be anything.
 async fn adapt_error(
     response: Response,
     native: &NativeInput,
@@ -425,18 +425,15 @@ async fn adapt_error(
 ) -> Response {
     let status = response.status();
     let retry = response.headers().get(header::RETRY_AFTER).cloned();
+    let content_type = response.headers().get(header::CONTENT_TYPE);
+    let json = content_type.is_some_and(|t| t.to_str().is_ok_and(|t| t.contains("json")));
     let received = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
         .unwrap_or_default();
     let page = serde_json::from_slice::<Value>(&received).map_err(|_| {
         let page = String::from_utf8_lossy(&received);
-        let page = page.trim();
-        let quoted = if page.starts_with(['{', '[']) {
-            0
-        } else {
-            2000
-        };
-        page.chars().take(quoted).collect::<String>()
+        let quoted = if json { 0 } else { 2000 };
+        page.trim().chars().take(quoted).collect::<String>()
     });
     let detail = match &page {
         Ok(value) => error_message(value).unwrap_or_default(),
@@ -935,41 +932,51 @@ mod tests {
         let nothing = || crate::proxy::raw_io::KeptBody::of(&Bytes::new(), 0);
         let config = crate::config::Config::default();
         let live = std::sync::Arc::new(crate::proxy::server::SettingsLive::from_config(&config));
-        for (id, (said, message, code)) in [
-            (coded.to_string(), "Too big.", too_long.clone()),
+        let nameless = "llmux upstream failure (429 Too Many Requests)";
+        let (as_json, as_text) = ("application/json; charset=utf-8", "text/plain");
+        for (id, (kind, said, message, code)) in [
+            (as_json, coded.to_string(), "Too big.", too_long.clone()),
             (
+                as_json,
                 json!({"error":{"message":"Prompt is too long."}}).to_string(),
                 "Prompt is too long.",
                 too_long,
             ),
             (
+                as_json,
                 json!({"detail":format!("Bad key {key}")}).to_string(),
                 "Bad key sk-ant-api03-AA...",
                 Value::Null,
             ),
             (
+                "text/html",
                 format!(" <h1>blocked</h1> {key}\n"),
                 "<h1>blocked</h1> sk-ant-api03-AA...",
                 Value::Null,
             ),
             (
-                String::new(),
-                "llmux upstream failure (429 Too Many Requests)",
+                as_text,
+                "[quota] resets at 18:00".into(),
+                "[quota] resets at 18:00",
                 Value::Null,
             ),
+            (as_text, String::new(), nameless, Value::Null),
             (
+                as_json,
                 r#"{"debug":{"host":"internal""#.into(),
-                "llmux upstream failure (429 Too Many Requests)",
+                nameless,
                 Value::Null,
             ),
             (
+                as_json,
                 format!(r#"["internal",{}1{}]"#, "[".repeat(130), "]".repeat(130)),
-                "llmux upstream failure (429 Too Many Requests)",
+                nameless,
                 Value::Null,
             ),
             (
+                as_json,
                 json!({"error":{"code":"rate_limited","debug":{"host":"internal"}}}).to_string(),
-                "llmux upstream failure (429 Too Many Requests)",
+                nameless,
                 json!("rate_limited"),
             ),
         ]
@@ -1009,6 +1016,7 @@ mod tests {
                 let refusal = Response::builder()
                     .status(StatusCode::TOO_MANY_REQUESTS)
                     .header(header::RETRY_AFTER, "7")
+                    .header(header::CONTENT_TYPE, kind)
                     .body(axum::body::Body::from(said.clone()))
                     .unwrap();
                 let out = adapt(refusal, native, Some(exchange)).await;

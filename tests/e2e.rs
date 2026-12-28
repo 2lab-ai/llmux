@@ -5097,7 +5097,13 @@ async fn a_finished_gemini_answer_outlives_its_connection() {
                           "thoughtsTokenCount": 2, "totalTokenCount": 51},
     })]);
     let whole = format!("{answer}{counts}");
-    for (prefix, finished) in [(whole, true), (format!("{half}\n\n"), false)] {
+    let half = format!("{half}\n\n");
+    let cut = |prefix| ScriptedResponse::SseThenCut { prefix };
+    for (then, finished) in [
+        (ScriptedResponse::sse_plain(&whole, 64), true),
+        (cut(whole), true),
+        (cut(half), false),
+    ] {
         for stream in [true, false] {
             let mock = MockUpstream::spawn().await;
             let proxy = Proxy::spawn_config(gemini_only_config(&mock)).await;
@@ -5108,9 +5114,7 @@ async fn a_finished_gemini_answer_outlives_its_connection() {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            mock.push(ScriptedResponse::SseThenCut {
-                prefix: prefix.clone(),
-            });
+            mock.push(then.clone());
             let body = serde_json::json!({
                 "model": "gemini",
                 "stream": stream,
@@ -10119,7 +10123,7 @@ async fn a_record_has_the_upstreams_headers_only_next_to_its_bytes() {
                 _ => post_agy(&proxy, "gpt-6.2-sol", "streamGenerateContent", &agy).await,
             };
             let got = response.text().await.expect("answer");
-            let record = nth_record(&proxy, nth).await;
+            let record = raw_records(&proxy, nth + 1).await.pop().expect("record");
             assert_eq!(record.response_body, got, "{client}");
             let upstream = record.upstream.expect("both sides");
             assert!(upstream.request_body.expect("sent").contains("\"input\""));
@@ -10160,7 +10164,7 @@ async fn a_record_has_the_upstreams_headers_only_next_to_its_bytes() {
     let proxy = Proxy::spawn_config(openrouter_config(&mock, vec![account])).await;
     let response = post_agy(&proxy, "or-nemotron-3-ultra", "streamGenerateContent", &agy).await;
     let got = response.text().await.expect("answer");
-    let record = nth_record(&proxy, 0).await;
+    let record = raw_records(&proxy, 1).await.remove(0);
     assert_eq!(record.response_body, got);
     let upstream = record.upstream.expect("both sides");
     assert_eq!(upstream.response_body.as_deref(), Some(SSE_BODY));
@@ -10168,19 +10172,20 @@ async fn a_record_has_the_upstreams_headers_only_next_to_its_bytes() {
     assert!(headers.contains(&(id.0.into(), id.1.into())), "{headers:?}");
 }
 
-/// The newest raw record once there are more than `nth` of them.
-async fn nth_record(proxy: &Proxy, nth: usize) -> llmux::proxy::raw_io::RawIoRecord {
+/// The raw records of `proxy`, the oldest first, once there are `n` of them.
+async fn raw_records(proxy: &Proxy, n: usize) -> Vec<llmux::proxy::raw_io::RawIoRecord> {
     let path = proxy._tmp.path().join("raw-io.jsonl");
     let mut records = Vec::new();
     for _ in 0..500 {
         records = llmux::proxy::raw_io::load_all(&path);
-        if records.len() > nth {
+        if records.len() >= n {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(records.len(), nth + 1);
-    records.into_iter().max_by_key(|r| r.id).expect("record")
+    assert_eq!(records.len(), n);
+    records.sort_by_key(|r| r.id);
+    records
 }
 
 /// The provider did not answer, or with an error that llmux keeps to itself. What
@@ -10207,7 +10212,7 @@ async fn an_error_of_llmux_is_not_on_record_as_the_upstreams_answer() {
         assert_eq!(response.status(), 502);
         let got = response.text().await.expect("answer");
         assert!(got.contains("transient upstream error"), "{got}");
-        let record = nth_record(&proxy, 0).await;
+        let record = raw_records(&proxy, 1).await.remove(0);
         assert_eq!(record.response_body, got);
         let upstream = record.upstream.expect("it was sent");
         assert!(upstream.request_body.expect("sent").contains("\"input\""));
@@ -11355,10 +11360,10 @@ async fn bridged_responses_audio_history_is_placeholder_and_new_audio_refused() 
 // Claude message threads: only the new messages go upstream
 // ---------------------------------------------------------------------------
 
-/// A streamed answer with this id and text.
-fn claude_answer(id: &str, text: &str) -> ScriptedResponse {
+/// The events of an answer with this id and text.
+fn claude_events(id: &str, text: &str) -> String {
     let event = |name: &str, data: serde_json::Value| format!("event: {name}\ndata: {data}\n\n");
-    let body = [
+    [
         event(
             "message_start",
             serde_json::json!({"type": "message_start", "message": {"id": id, "usage": {"input_tokens": 5}}}),
@@ -11381,9 +11386,12 @@ fn claude_answer(id: &str, text: &str) -> ScriptedResponse {
         ),
         event("message_stop", serde_json::json!({"type": "message_stop"})),
     ]
-    .concat();
+    .concat()
+}
+
+fn claude_answer(id: &str, text: &str) -> ScriptedResponse {
     ScriptedResponse::Sse {
-        body,
+        body: claude_events(id, text),
         chunk_size: 64,
         chunk_delay: Duration::from_millis(1),
         seven_day: Some((0.10, 86_400)),
@@ -11412,9 +11420,16 @@ impl ClaudeChat {
     async fn say(&mut self, client: &reqwest::Client, proxy: &Proxy, text: &str) -> String {
         self.messages
             .push(serde_json::json!({"role": "user", "content": text}));
-        let response = post_messages(client, proxy, &self.body().to_string()).await;
+        let mut response = post_messages(client, proxy, &self.body().to_string()).await;
         assert_eq!(response.status(), 200);
-        let stream = response.text().await.expect("stream");
+        // Like Claude Code: the answer ends with `message_stop`, whatever its
+        // connection does after that.
+        let mut stream = Vec::new();
+        while let Ok(Some(chunk)) = response.chunk().await {
+            stream.extend(chunk);
+        }
+        let stream = String::from_utf8(stream).expect("text");
+        assert!(stream.contains("message_stop"), "{stream}");
         let answer: String = stream
             .lines()
             .filter_map(|l| l.strip_prefix("data: "))
@@ -11453,9 +11468,12 @@ fn sent_bodies(mock: &MockUpstream) -> Vec<serde_json::Value> {
 #[tokio::test]
 async fn a_claude_conversation_sends_only_its_new_messages() {
     let mock = MockUpstream::spawn().await;
-    for (id, text) in [("msg_1", "one"), ("msg_2", "two"), ("msg_3", "three")] {
-        mock.push(claude_answer(id, text));
-    }
+    mock.push(claude_answer("msg_1", "one"));
+    // The connection breaks behind the last event.
+    mock.push(ScriptedResponse::SseThenCut {
+        prefix: claude_events("msg_2", "two"),
+    });
+    mock.push(claude_answer("msg_3", "three"));
     let proxy = threaded_proxy(&mock).await;
     let client = reqwest::Client::new();
     let mut chat = ClaudeChat { messages: vec![] };
@@ -11485,19 +11503,7 @@ async fn a_claude_conversation_sends_only_its_new_messages() {
     }
 
     // The raw viewer keeps both: what the client sent and what went upstream.
-    let path = proxy._tmp.path().join("raw-io.jsonl");
-    let mut last = None;
-    for _ in 0..100 {
-        last = llmux::proxy::raw_io::load_all(&path).into_iter().last();
-        if last
-            .as_ref()
-            .is_some_and(|r| r.request_body.contains("third"))
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let last = last.expect("raw record");
+    let last = raw_records(&proxy, 3).await.pop().expect("raw record");
     assert!(last.request_body.len() > 40_000);
     let upstream = last.upstream.expect("upstream half");
     assert!(upstream.request_body.expect("body").len() < 400);
@@ -11755,16 +11761,8 @@ async fn a_progress_question_carries_the_last_steps_only() {
     assert_eq!(sent_threads(&mock), ["none", "none", "none"]);
 
     // The raw viewer shows the request that got each answer.
-    let path = proxy._tmp.path().join("raw-io.jsonl");
-    let mut records = Vec::new();
-    for _ in 0..200 {
-        records = llmux::proxy::raw_io::load_all(&path);
-        if records.len() == 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let went_up: Vec<serde_json::Value> = records
+    let went_up: Vec<serde_json::Value> = raw_records(&proxy, 2)
+        .await
         .into_iter()
         .map(|r| r.upstream.expect("not the client's own request"))
         .map(|u| serde_json::from_str(&u.request_body.expect("body")).expect("json"))

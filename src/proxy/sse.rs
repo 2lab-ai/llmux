@@ -1465,7 +1465,15 @@ where
         let mut timing = StreamTiming::default();
         let mut stream = Box::pin(upstream.bytes_stream());
         'pump: loop {
-            let next = stream.next().await;
+            // A model can think for minutes without a word for the client. When that
+            // one has left, no failed send would tell.
+            let next = tokio::select! {
+                _ = tx.closed() => {
+                    timing.client_gone = true;
+                    break;
+                }
+                next = stream.next() => next,
+            };
             let (chunk, eof) = match next {
                 Some(Ok(chunk)) => {
                     timing.on_chunk();
@@ -1501,7 +1509,7 @@ where
             }
         }
         timing.on_stream_end();
-        // Before `on_end`, which also finishes an answer that nobody waits for.
+        // Asked before `on_end`: only the upstream's own last event counts.
         let answered = transform.done();
         let tail = Bytes::from(transform.on_end());
         if !tail.is_empty() && !timing.client_gone {
@@ -1796,17 +1804,17 @@ mod tests {
             .expect("a connection that stays open is let go");
     }
 
-    /// The client left in the middle of an answer. Reading on would let the provider
-    /// finish what nobody wants, at the account's cost.
+    /// The client left in the middle of an answer, while the model says nothing.
+    /// Reading on would let the provider finish what nobody wants, at the account's
+    /// cost.
     #[tokio::test]
     async fn an_answer_that_nobody_waits_for_is_cancelled() {
         let (connection, body) = over_open_connection(DELTA);
         let mut body = body.into_data_stream();
         body.next().await.expect("an event").expect("bytes");
         drop(body);
-        let cancelled = async { while connection.send(Ok(DELTA.into())).await.is_ok() {} };
         let at_once = DRAIN / 2;
-        tokio::time::timeout(at_once, cancelled)
+        tokio::time::timeout(at_once, connection.closed())
             .await
             .expect("the connection is dropped");
     }

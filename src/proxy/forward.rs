@@ -5047,11 +5047,11 @@ mod tests {
             body: &'static str,
             hook: Hook,
         },
-        /// 200 `text/event-stream` that runs a test hook in the middle, once the
-        /// proxy has read the `first` part.
-        OkSseHook {
+        /// 200 `text/event-stream`: the headers and `first`, then `last` once the
+        /// test says so.
+        OkSseHeld {
             first: &'static str,
-            hook: Hook,
+            go: Arc<tokio::sync::Notify>,
             last: &'static str,
         },
     }
@@ -5157,12 +5157,11 @@ mod tests {
             Scripted::RequireBearer { accept, body } => {
                 bearer_response(auth.as_deref(), accept, body)
             }
-            Scripted::OkSseHook { first, hook, last } => {
+            Scripted::OkSseHeld { first, go, last } => {
                 let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
                 tokio::spawn(async move {
                     let _ = tx.send(Ok(first.into())).await;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    (hook.0)();
+                    go.notified().await;
                     let _ = tx.send(Ok(last.into())).await;
                 });
                 let body = tokio_stream::wrappers::ReceiverStream::new(rx);
@@ -5380,57 +5379,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The raw store can be switched while a request is on its way. Off counts to
-    /// the end of the answer. On counts until it begins, and what went upstream is
-    /// there by then.
+    /// Two Codex accounts and a raw store of their own.
+    async fn codex_with_raw_store(shared: &MockShared, on: bool) -> (AppState, std::path::PathBuf) {
+        let mut state = two_codex_accounts(shared).await;
+        let dir = std::env::temp_dir().join(format!("llmux-switch-{}", ulid::Ulid::new()));
+        let path = dir.join("raw-io.jsonl");
+        state.raw_io_path = Some(path.clone());
+        let live = &state.settings_live.raw_io_enabled;
+        live.store(on, std::sync::atomic::Ordering::Relaxed);
+        (state, path)
+    }
+
+    /// Once the raw store is off nothing is written, whoever waits for an answer
+    /// that is on its way by then.
     #[tokio::test]
     async fn the_raw_switch_counts_when_the_answer_is_there() {
-        use std::sync::atomic::Ordering::Relaxed;
         const CREATED: &str =
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n";
-        const COMPLETED: &str = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n";
-        for (wire, on) in [
-            (Wire::ClaudeCode, false),
-            (Wire::MessagesJson, false),
-            (Wire::CodexCli, false),
-            (Wire::ResponsesJson, false),
-            (Wire::ResponsesJson, true),
-        ] {
+        for wire in WIRES {
             let shared = MockShared::default();
-            let mut state = two_codex_accounts(&shared).await;
-            let dir = std::env::temp_dir().join(format!("llmux-switch-{}", ulid::Ulid::new()));
-            let path = dir.join("raw-io.jsonl");
-            state.raw_io_path = Some(path.clone());
-            let live = state.settings_live.clone();
-            live.raw_io_enabled.store(!on, Relaxed);
-            let hook = Hook(Arc::new(move || live.raw_io_enabled.store(on, Relaxed)));
-            let script = if on {
-                Scripted::RequireBearerAfterHook {
-                    accept: &["at-a"],
-                    body: COMPLETED,
-                    hook,
-                }
-            } else {
-                Scripted::OkSseHook {
-                    first: CREATED,
-                    hook,
-                    last: COMPLETED,
-                }
+            let (state, path) = codex_with_raw_store(&shared, true).await;
+            let go = Arc::new(tokio::sync::Notify::new());
+            let held = Scripted::OkSseHeld {
+                first: CREATED,
+                go: go.clone(),
+                last: CODEX_DONE,
             };
-            shared.script.lock().expect("lock").push_back(script);
-            let response = forward(&state, codex_request(wire, "gpt-6.2-sol", &[])).await;
+            shared.script.lock().expect("lock").push_back(held);
+            let off = || {
+                let live = &state.settings_live.raw_io_enabled;
+                live.store(false, std::sync::atomic::Ordering::Relaxed);
+                go.notify_one();
+            };
+            let asked = forward(&state, codex_request(wire, "gpt-6.2-sol", &[]));
+            let response = if matches!(wire, Wire::ClaudeCode | Wire::CodexCli) {
+                let response = asked.await;
+                off();
+                response
+            } else {
+                // The answer comes in one piece, so nothing says when its headers
+                // are there. A tenth of a second is long enough for them.
+                let later = async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    off();
+                };
+                tokio::join!(asked, later).0
+            };
             assert_eq!(response.status(), StatusCode::OK, "{wire:?}");
+            // The body ends after the record would have been written.
             let _ = response_body(response).await;
-            // The record of a stream is written after the client has its end.
-            tokio::time::sleep(Duration::from_millis(50)).await;
             let records = crate::proxy::raw_io::load_all(&path);
-            assert_eq!(records.len(), usize::from(on), "{wire:?}");
-            for record in records {
-                let upstream = record.upstream.expect("both sides");
-                assert!(upstream.request_body.expect("sent").contains("\"input\""));
-            }
-            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(records.len(), 0, "{wire:?}");
+            let _ = std::fs::remove_dir_all(path.parent().expect("a folder of its own"));
         }
+    }
+
+    /// Switched on while a native client waits, the record still has both sides.
+    #[tokio::test]
+    async fn what_went_upstream_is_there_when_the_raw_store_is_switched_on() {
+        let shared = MockShared::default();
+        let (state, path) = codex_with_raw_store(&shared, false).await;
+        let live = state.settings_live.clone();
+        let on = move || {
+            let order = std::sync::atomic::Ordering::Relaxed;
+            live.raw_io_enabled.store(true, order);
+        };
+        let script = Scripted::RequireBearerAfterHook {
+            accept: &["at-a"],
+            body: CODEX_DONE,
+            hook: Hook(Arc::new(on)),
+        };
+        shared.script.lock().expect("lock").push_back(script);
+        let request = codex_request(Wire::ResponsesJson, "gpt-6.2-sol", &[]);
+        let response = forward(&state, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let records = crate::proxy::raw_io::load_all(&path);
+        let [record] = &records[..] else {
+            panic!("{records:?}");
+        };
+        let upstream = record.upstream.as_ref().expect("both sides");
+        let sent = upstream.request_body.as_ref().expect("sent");
+        assert!(sent.contains("\"input\""), "{sent}");
+        let _ = std::fs::remove_dir_all(path.parent().expect("a folder of its own"));
     }
 
     #[tokio::test]
@@ -5931,6 +5961,9 @@ mod tests {
         Wire::CodexCli,
         Wire::ResponsesJson,
     ];
+
+    /// The shortest whole answer.
+    const CODEX_DONE: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[]}}\n\n";
 
     /// A turn that sends `kept` back the way the client was given it.
     fn codex_request(wire: Wire, model: &str, kept: &[&str]) -> axum::extract::Request {
@@ -7913,8 +7946,8 @@ mod tests {
             "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n",
         );
         // The same when the one thing it did not take was the whole answer.
-        let whole = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[]}}\n\n";
-        assert!(run_transform(whole.into(), true).await.timing.client_gone);
+        let whole = run_transform(CODEX_DONE.into(), true).await;
+        assert!(whole.timing.client_gone);
         let mut end = run_transform(body, true).await;
         assert!(end.timing.client_gone, "the receiver was dropped");
         assert_eq!(

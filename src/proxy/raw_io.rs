@@ -294,20 +294,18 @@ impl Exchange {
             response_body: delivered.into().text(max),
             request_headers: Some(self.request_headers),
             response_headers: Some(headers),
-            upstream: self.upstream.map(|leg| {
-                let mut half = UpstreamRaw {
-                    url: Some(leg.url),
-                    request_body: Some(leg.request.text(max)),
-                    request_headers: Some(leg.request_headers),
-                    ..Default::default()
-                };
-                if !matches!(leg.reply, Reply::None) {
-                    half.response_body = Some(received.into().text(max));
-                }
-                if let Reply::Verbatim(headers) = leg.reply {
-                    half.response_headers = Some(headers);
-                }
-                half
+            upstream: self.upstream.map(|leg| UpstreamRaw {
+                url: Some(leg.url),
+                request_body: Some(leg.request.text(max)),
+                request_headers: Some(leg.request_headers),
+                response_body: match leg.reply {
+                    Reply::None => None,
+                    _ => Some(received.into().text(max)),
+                },
+                response_headers: match leg.reply {
+                    Reply::Verbatim(headers) => Some(headers),
+                    _ => None,
+                },
             }),
         };
         super::raw_store::store_for(&self.path).capture(&record);

@@ -213,7 +213,10 @@ fn relay_stream(
         Duration::from_secs(state.config.proxy.forward_idle_timeout_secs),
         ctx.note_reasoning(state, &account),
         move |mut usage, excerpt, delivered, error, timing| {
-            // First: the client may already be sending its next turn.
+            // First: the client may already be sending its next turn. With
+            // `message_stop` it has its answer, also when the connection breaks
+            // behind it. Should one ask again, this answer is not in its request,
+            // so nothing goes on from here.
             if let Some(threaded) = threaded {
                 threaded.record(&account, delivered.bytes(), true);
             }

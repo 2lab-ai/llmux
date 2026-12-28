@@ -153,6 +153,10 @@ Besides a normal completion:
   waited for the provider to close the connection, up to
   `proxy.forward_idle_timeout_secs` when it did not, and an answer in one piece
   whose connection broke then was a 502.
+- **A client that leaves.** Its answer is cancelled at the provider at once, as
+  in the Codex CLI. Until 2026-12-29 a converted answer went on until there was
+  a word to deliver, so a model that was still thinking used up quota for
+  nobody.
 - **An `error` event from Codex.** Responses clients receive it as sent, and
   the provider's own ending decides the outcome. If the stream stops without
   one, or sends a bare `[DONE]`, llmux adds `response.failed` with the code and
