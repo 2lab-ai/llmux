@@ -406,7 +406,7 @@ impl GeminiProvider {
 
     /// The model NAME to stamp into the client-facing response for this
     /// request (pass it to [`Self::converter`]): an alias becomes the catalog
-    /// row that owns it (`gemini` → `gemini-3.8-flash-high[1m]`, `argon` →
+    /// row that owns it (`gemini` → `gemini-helium-high`, `argon` →
     /// `gemini-4-argon-high`), a bare family id its effort variant's row
     /// (`gemini-3.8-flash` → `gemini-3.8-flash-<level>[1m]`, `gemini-4-neon`
     /// → `gemini-4-neon-<level>`), any other id is the client's own spelling
@@ -761,7 +761,7 @@ fn gemini_upstream_id(name: &str, effort: Option<&str>) -> Option<String> {
 /// Model resolution (spec §R3): trim, strip one `[1m]`, then a bare family id
 /// (`gemini-3.8-flash`, `gemini-4-neon`, …) + effort → its thinking-level
 /// variant, an alias → the fixed row it names (`gemini` →
-/// `gemini-3.8-flash-high`, `argon` → `gemini-4-argon-high`), other
+/// `gemini-helium-high`, `argon` → `gemini-4-argon-high`), other
 /// `gemini-*` ids verbatim; non-gemini names and model-less requests use the
 /// pin (which gets the same treatment, so a config may carry the picker's
 /// spelling).
@@ -2257,7 +2257,7 @@ mod tests {
         );
         assert_eq!(
             resolve_model(Some("gemini"), Some("low"), pin),
-            "gemini-3.8-flash-high",
+            "gemini-helium-high",
             "the gemini alias names a row that already carries its level"
         );
         assert_eq!(
@@ -2466,10 +2466,7 @@ mod tests {
             stamp(json!({"model": "gemini-4-argon"})),
             "gemini-4-argon-high"
         );
-        assert_eq!(
-            stamp(json!({"model": "gemini"})),
-            "gemini-3.8-flash-high[1m]"
-        );
+        assert_eq!(stamp(json!({"model": "gemini"})), "gemini-helium-high");
         assert_eq!(
             stamp(json!({"model": "gemini-3.8-flash", "output_config": {"effort": "low"}})),
             "gemini-3.8-flash-low[1m]"
@@ -2485,7 +2482,7 @@ mod tests {
         // Non-gemini fallback: the client's own model is stamped.
         assert_eq!(stamp(json!({"model": "claude-x"})), "claude-x");
         // Model-less: the upstream id, or the configured client_model.
-        assert_eq!(stamp(json!({})), "gemini-3.8-flash-high");
+        assert_eq!(stamp(json!({})), "gemini-helium-high");
         provider.set_shape(GeminiShape {
             client_model: Some("gemini-3.8-flash-high[1m]".into()),
             ..GeminiShape::default()
@@ -2532,9 +2529,9 @@ mod tests {
         );
         assert_eq!(
             provider.request_meta(b"not json"),
-            ("gemini-3.8-flash-high".to_string(), None)
+            ("gemini-helium-high".to_string(), None)
         );
-        assert_eq!(provider.model(), "gemini-3.8-flash-high");
+        assert_eq!(provider.model(), "gemini-helium-high");
         assert_eq!(provider.endpoint(), "https://x");
         let mut converter = provider.converter("argon".into(), "-1".into());
         let events = run(
@@ -2574,7 +2571,7 @@ mod tests {
             "antigravity/hub/2.34.0 darwin/arm64"
         );
 
-        assert_eq!(upstream["model"], "gemini-3.8-flash-high");
+        assert_eq!(upstream["model"], "gemini-helium-high");
         assert_eq!(upstream["project"], "proj-123");
         assert_eq!(upstream["userAgent"], "antigravity");
         assert_eq!(upstream["requestType"], "agent");

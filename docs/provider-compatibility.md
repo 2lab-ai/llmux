@@ -571,11 +571,11 @@ Gemini is the Antigravity subscription backend, translated Messages ↔ Cloud Co
   `QUOTA_EXHAUSTED` without a delay parks it until the known quota reset, else for an
   estimated hour. A 403 that names the Terms of Service or a suspension benches the account
   with an explicit message instead of rotating past it as a transient error.
-- **Gemini 4 tiers.** On a Google AI Plus account `gemini-4-argon` returns 404 NOT_FOUND (live
-  probes 2026-10-15 and 2026-11-21 through `argon`), relayed to the client as an Anthropic
-  error with status 404. Every Gemini 4 model needs a paid plan: Neon and Argon paid Pro,
-  Ultra or Enterprise, Hydrogen non-trial Pro, Ultra or Enterprise, Carbon Ultra or
-  Enterprise ([models](models.md#gemini), Antigravity models page read 2026-11-21).
+- **Gemini tiers.** On a Google AI Plus account `gemini-4-argon` returns 404 NOT_FOUND (live
+  probes 2026-10-15 and 2026-11-21 through `argon`), and so does Gemini 3.8 Flash (live probe
+  2026-12-22), relayed to the client as an Anthropic error with status 404. Helium and Hydrogen
+  are on every plan, Neon and Carbon need paid Pro, Ultra or Enterprise, Argon and Flash need
+  Enterprise ([models](models.md#gemini), Antigravity models page read 2026-12-27).
 - **Terms of service.** Google states that using Antigravity through third-party tools or
   proxies violates the Antigravity ToS, and it has suspended accounts for it; see
   [account types](configuration.md#account-types) before you add one.

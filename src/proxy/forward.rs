@@ -6658,7 +6658,8 @@ mod tests {
             ("neon", "gemini-4-neon-high"),
             ("hydrogen[1m]", "gemini-4-hydrogen-high"),
             ("gemini-4-carbon-low", "gemini-4-carbon-low"),
-            ("gemini", "gemini-3.8-flash-high"),
+            ("gemini", "gemini-helium-high"),
+            ("gemini-3.8-flash-high[1m]", "gemini-3.8-flash-high"),
             ("gemini-3.8-flash-low[1m]", "gemini-3.8-flash-low"),
         ] {
             let mut ctx = ctx_for_group(model, BackendGroup::Gemini);

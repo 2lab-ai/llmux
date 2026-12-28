@@ -1273,8 +1273,7 @@ pub(crate) fn exact_price(model_norm_lower: &str) -> Option<ModelPrice> {
         // are not resolved by `normalize_model`, and without its own row an
         // `argon` booked under the client's name would fall to the group
         // fallback and be priced as Flash.
-        "gemini"
-        | "gemini-3.8-flash"
+        "gemini-3.8-flash"
         | "gemini-3.8-flash-high"
         | "gemini-3.8-flash-medium"
         | "gemini-3.8-flash-low" => Some(GEMINI_3_8_FLASH),
@@ -1282,7 +1281,9 @@ pub(crate) fn exact_price(model_norm_lower: &str) -> Option<ModelPrice> {
         "carbon" | "gemini-4-carbon" => Some(GEMINI_4_CARBON),
         "hydrogen" | "gemini-4-hydrogen" => Some(GEMINI_4_HYDROGEN),
         "neon" | "gemini-4-neon" => Some(GEMINI_4_NEON),
-        "helium" | "gemini-helium" => Some(GEMINI_HELIUM),
+        // `gemini` names Helium since 2026-12-27 (Flash before, #348). The
+        // group fallback for an unknown gemini id stays Flash.
+        "gemini" | "helium" | "gemini-helium" => Some(GEMINI_HELIUM),
         _ => None,
     }
 }
@@ -2282,8 +2283,6 @@ mod tests {
             "gemini-3.8-flash-low",
             "gemini-3.8-flash-low[1m]",
             "GEMINI-3.8-FLASH-HIGH",
-            "gemini",
-            "gemini[1m]",
             "gemini-3.8-flash",
         ] {
             let p = price_for("gemini", model, &empty()).unwrap_or_else(|| panic!("{model}"));
@@ -2421,6 +2420,9 @@ mod tests {
             "GEMINI-HELIUM",
             "helium",
             "helium[1m]",
+            // The `gemini` alias names Helium since 2026-12-27 (#348).
+            "gemini",
+            "gemini[1m]",
             "gemini-helium-low",
             "gemini-helium-medium",
             "gemini-helium-high",
@@ -4242,7 +4244,7 @@ mod tests {
                 4.0 + 20.0 + 0.20,
             );
         }
-        for model in ["gemini-3.8-flash", "gemini-3.8-flash-high", "gemini"] {
+        for model in ["gemini-3.8-flash", "gemini-3.8-flash-high"] {
             approx(
                 cost_on("gemini", model, RateDay::ymd(2026, 12, 31)),
                 0.75 + 3.75 + 0.075,
@@ -4253,12 +4255,13 @@ mod tests {
             );
         }
         // Gemini 4 Hydrogen's token rates are flat: no Flash 2027 rise (its
-        // only dated change, 2027-01-12, adds the cache-write charge).
-        for day in [NOV_11, RateDay::ymd(2026, 12, 1), RateDay::ymd(2027, 1, 1)] {
-            approx(
-                cost_on("gemini", "gemini-4-hydrogen", day),
-                1.50 + 7.50 + 0.075,
-            );
+        // only dated change, 2027-01-12, adds the cache-write charge). Helium
+        // carries the same card, and `gemini` names Helium since 2026-12-27
+        // (#348): billed as Flash it would follow the dated card above.
+        for model in ["gemini-4-hydrogen", "helium", "gemini", "gemini[1m]"] {
+            for day in [NOV_11, RateDay::ymd(2026, 12, 1), RateDay::ymd(2027, 1, 1)] {
+                approx(cost_on("gemini", model, day), 1.50 + 7.50 + 0.075);
+            }
         }
         // The gemini group fallback is Flash, dated changes included.
         approx(
@@ -4340,6 +4343,12 @@ mod tests {
                 1.875,
                 1.50 + 7.50 + 0.075,
             ),
+            // The `gemini` alias is Helium since 2026-12-27 (#348).
+            (
+                ["gemini", "gemini[1m]", "helium[1m]"],
+                1.875,
+                1.50 + 7.50 + 0.075,
+            ),
             (
                 ["gemini-4-argon", "argon", "gemini-4-argon-medium"],
                 5.0,
@@ -4386,7 +4395,7 @@ mod tests {
             );
         }
         // Gemini 3.8 Flash (and the gemini fallback) never charges a write.
-        for model in ["gemini-3.8-flash-high", "gemini", "gemini-9-mystery"] {
+        for model in ["gemini-3.8-flash-high", "gemini-9-mystery"] {
             approx(write_on(model, jan_12), 0.0);
             approx(rest_on(model, jan_12), 1.50 + 7.50 + 0.15);
         }

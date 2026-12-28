@@ -257,6 +257,16 @@ pub fn load_path(path: &Path) -> Result<Config, ConfigError> {
     if config.gemini.user_agent == schema::LEGACY_GEMINI_USER_AGENT {
         config.gemini.user_agent = schema::DEFAULT_GEMINI_USER_AGENT.to_string();
     }
+    // Gemini default-model migration (sweep 2026-12-27, #348). Same rule:
+    // every config written before the move serialized the old default
+    // `gemini-3.8-flash-high`, which Google lists for Enterprise plans only
+    // (the owner's Plus account answered 404 on it, 2026-12-22). A persisted
+    // value EXACTLY equal to it reads as "unset". An Enterprise operator who
+    // wants Flash there writes `gemini-3.8-flash-high[1m]`, the same upstream
+    // model; the Settings screen stores that spelling by itself.
+    if config.gemini.default_model == schema::LEGACY_GEMINI_MODEL {
+        config.gemini.default_model = schema::DEFAULT_GEMINI_MODEL.to_string();
+    }
     // Demo mode: swap account identities for stable fakes at the source so every
     // surface (dashboard, logs, status) shows the alias. Credentials are keyed
     // by token/uuid, not name, so they keep working.
@@ -792,7 +802,7 @@ mod tests {
             config.gemini.upstream,
             "https://daily-cloudcode-pa.googleapis.com"
         );
-        assert_eq!(config.gemini.default_model, "gemini-3.8-flash-high");
+        assert_eq!(config.gemini.default_model, "gemini-helium-high");
         assert_eq!(config.gemini.client_model, None);
         assert_eq!(
             config.gemini.user_agent,
@@ -1078,6 +1088,96 @@ mod tests {
         assert_eq!(
             Config::default().gemini.user_agent,
             schema::DEFAULT_GEMINI_USER_AGENT
+        );
+    }
+
+    /// The gemini default-model move (Flash → Helium, sweep 2026-12-27,
+    /// #348): a persisted value EXACTLY equal to the old default moves at
+    /// load; any other value is the operator's and is kept, the `[1m]`
+    /// spelling of the same Flash model included; a config without the key
+    /// takes the new default, which is the row the `gemini` alias names.
+    #[test]
+    fn gemini_default_model_migrates_only_the_exact_old_default() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        let load_model = |model: Option<&str>| {
+            let gemini = match model {
+                Some(model) => format!(r#""gemini": {{ "default_model": "{model}" }},"#),
+                None => String::new(),
+            };
+            fs::write(
+                &path,
+                format!(r#"{{ "version": 1, {gemini} "accounts": [] }}"#),
+            )
+            .expect("write config");
+            load_path(&path).expect("load").gemini.default_model
+        };
+        assert_eq!(
+            load_model(Some("gemini-3.8-flash-high")),
+            "gemini-helium-high",
+            "the persisted old default moves to the new default"
+        );
+        assert_eq!(load_model(None), "gemini-helium-high");
+        for kept in [
+            "gemini-3.8-flash-high[1m]",
+            "gemini-3.8-flash",
+            "gemini-3.8-flash-low",
+            "gemini-4-neon-high",
+            "gemini",
+        ] {
+            assert_eq!(load_model(Some(kept)), kept, "an operator's value is kept");
+        }
+        assert_eq!(
+            crate::catalog::gemini_alias_owner("gemini"),
+            Some(schema::DEFAULT_GEMINI_MODEL),
+            "the alias and the default name the same row"
+        );
+    }
+
+    /// The model list offers the bare Flash row. Picked for the Gemini
+    /// default it is stored as the `[1m]` row, the same upstream model,
+    /// because load moves the bare id, the old default, to the new one
+    /// (#348). Every other model is stored as it was picked.
+    #[test]
+    fn flash_picked_as_the_gemini_default_survives_a_reload() {
+        let dir = TempDir::new();
+        let path = dir.path().join("llmux.json");
+        for (picked, stored) in [
+            ("gemini-3.8-flash-high", "gemini-3.8-flash-high[1m]"),
+            ("gemini-3.8-flash-high[1m]", "gemini-3.8-flash-high[1m]"),
+            ("gemini-3.8-flash-low", "gemini-3.8-flash-low"),
+            ("gemini-helium-high", "gemini-helium-high"),
+        ] {
+            let changed = crate::settings::checked(
+                &Config::default(),
+                "gemini.default_model",
+                &serde_json::json!(picked),
+            )
+            .expect("a model");
+            assert_eq!(changed.gemini.default_model, stored, "{picked}");
+            save_path(&path, &changed).expect("save");
+            let loaded = load_path(&path).expect("load");
+            assert_eq!(loaded.gemini.default_model, stored, "{picked} after a load");
+            let provider = crate::provider::gemini::GeminiProvider::new("https://x");
+            provider.set_shape(crate::provider::gemini::GeminiShape::from_config(
+                &loaded.gemini,
+            ));
+            assert_eq!(
+                provider.request_meta(b"{}").0,
+                stored.strip_suffix("[1m]").unwrap_or(stored),
+                "{picked} upstream"
+            );
+        }
+        // Another provider's key takes the same text as it is.
+        let other = crate::settings::checked(
+            &Config::default(),
+            "agy.default_model",
+            &serde_json::json!("gemini-3.8-flash-high"),
+        )
+        .expect("a model");
+        assert_eq!(
+            other.agy.default_model.as_deref(),
+            Some("gemini-3.8-flash-high")
         );
     }
 
