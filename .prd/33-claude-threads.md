@@ -34,7 +34,7 @@ documentation says that it compresses only on direct connections; for threads th
    and only its error reaches the client. Three requests at most, all on the same account.
 3. **Side questions do not touch a thread.** Claude Code asks for progress lines, suggestions, titles and safety verdicts with
    a copy of a running conversation. An answer can be continued only once, so these would take the thread from the
-   conversation itself. They go out as before (`on_the_side`).
+   conversation itself. They go out as before (`on_the_side`), progress lines with the last steps only ([34](34-slow-line-uploads.md)).
 4. **Only Anthropic's own API by default.** A server that ignores the `thread` field would answer a continued turn without the
    conversation, and no error would show it. Another `upstream` needs a setting of its own, `"any-upstream"`.
 5. **A conversation the API cannot keep stops trying.** After two failed continues in a row it is sent without a thread.
@@ -52,7 +52,7 @@ Nothing is written to disk. After a restart each conversation is sent whole once
 | `Turn` + account → `Continue { after }` / `Create` / `Whole` | `Threads::plan` |
 | `Continue` → `messages` = new ones, no `system`/`tools`, `thread.previous_message_id`; `Create` → `thread.type = create` | `Turn::body`, `add_beta` |
 | 400/404 → next way to send: new thread, or the client's own request | `Threaded::send` → `after_refusal` |
-| any other error → relayed; the next attempt goes out whole | `Threaded::send` |
+| any other error → relayed; the next attempt continues the same answer ([34](34-slow-line-uploads.md)) | `Threaded::send` |
 | finished answer → hash of the conversation including it → entry | `relay` → `Threaded::record` → `Answer::read`, `Threads::record` |
 
 Errors: refusal, `pause_turn`, `schema_enforcement_failed`, a fallback model's answer, a cut stream → not remembered; the next
