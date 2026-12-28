@@ -4,23 +4,14 @@
 //! pacman, sudo, or an AUR helper: package-managed installations receive a
 //! precise instruction which the UI records as a terminal no-change receipt.
 //! Homebrew installations delegate to the existing `llmux` maintenance CLI.
-//! Self-managed installs must supply a verified artifact and are constrained
-//! to a caller-provided user-owned root.
+//! Self-managed installs are never changed: they get a message instead.
 
 use std::ffi::OsString;
-use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use llmux_islands_core::ReleaseChannel;
-use sha2::{Digest, Sha256};
-
-const MAX_TEMP_ATTEMPTS: usize = 32;
-static UPDATE_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallOwner {
@@ -191,9 +182,7 @@ pub fn inspect_install_owner(executable: &Path) -> InstallOwner {
 
 /// Execute only a non-privileged Homebrew delegation. The CLI is resolved
 /// through the absolute Homebrew installation prefix; `$PATH` is never used.
-/// Pacman and self-managed
-/// reports remain non-mutating instructions until the caller supplies the
-/// separately verified artifact path.
+/// Pacman and self-managed reports are messages that change nothing.
 pub fn execute_maintenance(executable: &Path, intent: MaintenanceIntent) -> MaintenanceReport {
     let owner = inspect_install_owner(executable);
     let mut report = plan_maintenance(&owner, intent);
@@ -367,225 +356,6 @@ fn infer_homebrew_prefix(executable: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Verify and atomically replace a self-managed executable below `user_root`.
-/// The digest is checked before the destination or a temporary file is touched.
-pub fn install_verified_artifact(
-    bytes: &[u8],
-    expected_sha256: &str,
-    destination: &Path,
-    user_root: &Path,
-) -> Result<(), MaintenanceError> {
-    let expected = normalize_digest(expected_sha256)?;
-    let actual = format!("{:x}", Sha256::digest(bytes));
-    if actual != expected {
-        return Err(MaintenanceError::new("artifact checksum did not match"));
-    }
-
-    let canonical_root = canonical_user_owned_root(user_root)?;
-    let relative = destination
-        .strip_prefix(user_root)
-        .map_err(|_| MaintenanceError::new("destination is outside the user-owned install root"))?;
-    if relative.as_os_str().is_empty()
-        || relative.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir
-                    | Component::RootDir
-                    | Component::Prefix(_)
-                    | Component::CurDir
-            )
-        })
-    {
-        return Err(MaintenanceError::new(
-            "destination is outside the user-owned install root",
-        ));
-    }
-    let canonical_destination = canonical_root.join(relative);
-    let parent = canonical_destination
-        .parent()
-        .ok_or_else(|| MaintenanceError::new("destination has no parent directory"))?;
-    reject_symlink_components(&canonical_root, parent)?;
-    fs::create_dir_all(parent)
-        .map_err(|_| MaintenanceError::new("could not create the install directory"))?;
-    reject_symlink_components(&canonical_root, parent)?;
-    let canonical_parent = parent
-        .canonicalize()
-        .map_err(|_| MaintenanceError::new("could not verify the install directory"))?;
-    if !canonical_parent.starts_with(&canonical_root) {
-        return Err(MaintenanceError::new(
-            "destination is outside the user-owned install root",
-        ));
-    }
-    require_current_user_owner(&canonical_parent)?;
-    if fs::symlink_metadata(&canonical_destination)
-        .is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
-        return Err(MaintenanceError::new("destination must not be a symlink"));
-    }
-
-    let file_name = canonical_destination
-        .file_name()
-        .ok_or_else(|| MaintenanceError::new("destination has no file name"))?
-        .to_string_lossy();
-    for _ in 0..MAX_TEMP_ATTEMPTS {
-        let id = UPDATE_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let temporary =
-            canonical_parent.join(format!(".{file_name}.{}.{}.tmp", std::process::id(), id));
-        match write_and_replace(bytes, &temporary, &canonical_destination, &canonical_parent) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            result => {
-                if result.is_err() {
-                    let _ = fs::remove_file(&temporary);
-                }
-                return result.map_err(|error| error.into_maintenance());
-            }
-        }
-    }
-    Err(MaintenanceError::new(
-        "could not create the atomic update file",
-    ))
-}
-
-fn canonical_user_owned_root(user_root: &Path) -> Result<PathBuf, MaintenanceError> {
-    let metadata = fs::symlink_metadata(user_root)
-        .map_err(|_| MaintenanceError::new("user-owned install root is unavailable"))?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(MaintenanceError::new(
-            "user-owned install root must not be a symlink",
-        ));
-    }
-    require_current_user_owner(user_root)?;
-    let canonical = user_root
-        .canonicalize()
-        .map_err(|_| MaintenanceError::new("user-owned install root is unavailable"))?;
-    let system_roots = [
-        Path::new("/bin"),
-        Path::new("/boot"),
-        Path::new("/etc"),
-        Path::new("/lib"),
-        Path::new("/lib64"),
-        Path::new("/opt"),
-        Path::new("/sbin"),
-        Path::new("/usr"),
-    ];
-    if canonical == Path::new("/") || system_roots.iter().any(|root| canonical.starts_with(root)) {
-        return Err(MaintenanceError::new(
-            "system paths are not a user-owned install root",
-        ));
-    }
-    Ok(canonical)
-}
-
-fn require_current_user_owner(path: &Path) -> Result<(), MaintenanceError> {
-    let metadata = fs::metadata(path)
-        .map_err(|_| MaintenanceError::new("could not verify user-owned install path"))?;
-    // SAFETY: geteuid has no preconditions and does not dereference pointers.
-    let effective_uid = unsafe { libc::geteuid() };
-    if metadata.uid() == effective_uid {
-        Ok(())
-    } else {
-        Err(MaintenanceError::new(
-            "install path is not owned by the current user",
-        ))
-    }
-}
-
-fn reject_symlink_components(root: &Path, parent: &Path) -> Result<(), MaintenanceError> {
-    let relative = parent
-        .strip_prefix(root)
-        .map_err(|_| MaintenanceError::new("destination is outside the user-owned install root"))?;
-    let mut current = root.to_path_buf();
-    for component in relative.components() {
-        let Component::Normal(component) = component else {
-            return Err(MaintenanceError::new(
-                "destination is outside the user-owned install root",
-            ));
-        };
-        current.push(component);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(MaintenanceError::new(
-                    "install path must not contain symlinks",
-                ));
-            }
-            Ok(metadata) if !metadata.is_dir() => {
-                return Err(MaintenanceError::new(
-                    "install path must contain only directories",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-            Err(_) => {
-                return Err(MaintenanceError::new(
-                    "could not verify the install directory",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn write_and_replace(
-    bytes: &[u8],
-    temporary: &Path,
-    destination: &Path,
-    parent: &Path,
-) -> Result<(), AtomicReplaceError> {
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o700)
-        .open(temporary)
-        .map_err(AtomicReplaceError::Create)?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|_| AtomicReplaceError::Other("could not write the atomic update file"))?;
-    fs::set_permissions(temporary, fs::Permissions::from_mode(0o755))
-        .map_err(|_| AtomicReplaceError::Other("could not set executable permissions"))?;
-    fs::rename(temporary, destination)
-        .map_err(|_| AtomicReplaceError::Other("could not atomically install the update"))?;
-    // The namespace change has already happened after a successful rename.
-    // A directory-fsync failure can only make crash durability uncertain; it
-    // must not be reported as if the previous executable were still active.
-    let _ = sync_directory(parent);
-    Ok(())
-}
-
-enum AtomicReplaceError {
-    Create(io::Error),
-    Other(&'static str),
-}
-
-impl AtomicReplaceError {
-    fn kind(&self) -> io::ErrorKind {
-        match self {
-            Self::Create(error) => error.kind(),
-            Self::Other(_) => io::ErrorKind::Other,
-        }
-    }
-
-    fn into_maintenance(self) -> MaintenanceError {
-        match self {
-            Self::Create(_) => MaintenanceError::new("could not create the atomic update file"),
-            Self::Other(message) => MaintenanceError::new(message),
-        }
-    }
-}
-
-fn sync_directory(path: &Path) -> Result<(), MaintenanceError> {
-    fs::File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|_| MaintenanceError::new("could not sync the install directory"))
-}
-
-fn normalize_digest(value: &str) -> Result<String, MaintenanceError> {
-    let value = value.trim().to_ascii_lowercase();
-    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(MaintenanceError::new("invalid SHA-256 checksum"));
-    }
-    Ok(value)
-}
-
 fn parse_pacman_owner(output: &str) -> Option<String> {
     let owner = output.split_once(" is owned by ")?.1.trim();
     let mut words = owner.split_whitespace();
@@ -620,35 +390,6 @@ fn summarized_process_output(output: &[u8], fallback: &str) -> String {
             .filter(|character| !character.is_control())
             .take(512)
             .collect()
-    }
-}
-
-#[derive(Debug)]
-pub struct MaintenanceError {
-    message: &'static str,
-    source: Option<io::Error>,
-}
-
-impl MaintenanceError {
-    fn new(message: &'static str) -> Self {
-        Self {
-            message,
-            source: None,
-        }
-    }
-}
-
-impl fmt::Display for MaintenanceError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.message)
-    }
-}
-
-impl std::error::Error for MaintenanceError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source
-            .as_ref()
-            .map(|source| source as &(dyn std::error::Error + 'static))
     }
 }
 

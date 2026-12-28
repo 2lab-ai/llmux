@@ -1,7 +1,7 @@
 // node --test webui/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { solveRates, priceRow, rowTokens, avgPerRequest } from '../lib/pricing.mjs';
+import { solveRates, rowQuote, rowTokens, avgPerRequest } from '../lib/pricing.mjs';
 import { cleanPrompt, buildOverview } from '../lib/overview.mjs';
 import { promptOf, AUX_RE, SessionIndex, requestPage, cursorOf } from '../lib/sessions.mjs';
 import { parseRawMeta, userPrompts } from '../lib/rawmeta.mjs';
@@ -20,8 +20,8 @@ test('solveRates recovers the linear per-token rates the daemon priced with', ()
   const r = solveRates(rows).get('m');
   assert.ok(r, 'solved');
   for (const k of ['in', 'out', 'cr', 'cc']) assert.ok(Math.abs(r[k] - rate[k]) / rate[k] < 1e-6, k);
-  assert.equal(+priceRow({ model: 'm', tokens: { input: 1e6, output: 0, cache_read: 0, cache_creation: 0 }, cost_usd: null }, new Map([['m', r]]), new Map()).toFixed(4), 5);
-  assert.equal(priceRow({ model: 'm', cost_usd: 1.5 }, new Map(), new Map()), 1.5, 'daemon cost wins');
+  assert.equal(+rowQuote({ model: 'm', tokens: { input: 1e6, output: 0, cache_read: 0, cache_creation: 0 }, cost_usd: null }, new Map([['m', r]]), new Map()).cost.toFixed(4), 5);
+  assert.equal(rowQuote({ model: 'm', cost_usd: 1.5 }, new Map(), new Map()).cost, 1.5, 'daemon cost wins');
 });
 
 test('extended-TTL writes and web searches are solved and priced like the daemon does (#278)', () => {
@@ -33,7 +33,7 @@ test('extended-TTL writes and web searches are solved and priced like the daemon
   const r = solveRates(rows).get('m');
   assert.ok(r, 'solved');
   const row = { model: 'm', cost_usd: null, tokens: { input: 0, output: 0, cache_read: 0, cache_creation: 1e6, cache_creation_extended: 6e5, web_search_requests: 2 } };
-  assert.equal(+priceRow(row, new Map([['m', r]]), new Map()).toFixed(6), +(4e5 * d + 6e5 * e + 2 * f).toFixed(6));
+  assert.equal(+rowQuote(row, new Map([['m', r]]), new Map()).cost.toFixed(6), +(4e5 * d + 6e5 * e + 2 * f).toFixed(6));
 });
 // Daemon-priced hourly rows of one model: [in, out, cache_read, cache_creation, extended, searches]
 // priced with `rate` (absolute USD/token rates; `ce` applies to the extended part of the writes).
@@ -56,7 +56,7 @@ test('a model whose every cache write is extended-TTL still solves (#278)', () =
   // A history row's sub-usage on that model is priced, not dropped.
   const row = { model: 'claude-opus-5-5', cost_usd: null, tokens: { input: 1e6, output: 0 },
     sub_usage: [{ model: 'claude-opus-5-5', tokens: { input: 0, output: 1e6 } }] };
-  close(priceRow(row, rates, new Map()), 4 + 20, 'history row with a sub-usage');
+  close(rowQuote(row, rates, new Map()).cost, 4 + 20, 'history row with a sub-usage');
 });
 
 test('an override with a discounted extended-TTL write rate solves exactly (#278)', () => {
@@ -76,7 +76,7 @@ test('without extended writes in the solved rows the extended rate is the short 
   assert.ok(r, 'solved');
   close(r.ce, r.cc, 'extended rate falls back to the short write rate');
   const row = { model: 'm', cost_usd: null, tokens: { input: 0, output: 0, cache_creation: 1e6, cache_creation_extended: 6e5 } };
-  close(priceRow(row, new Map([['m', r]]), new Map()), 5, 'extended writes at the short rate');
+  close(rowQuote(row, new Map([['m', r]]), new Map()).cost, 5, 'extended writes at the short rate');
 });
 
 test('a history row is priced with its sub-usages at their own rates (#278)', () => {
@@ -84,8 +84,8 @@ test('a history row is priced with its sub-usages at their own rates (#278)', ()
   const row = { model: 'exec', cost_usd: null, tokens: { input: 1000, output: 100 },
     sub_usage: [{ model: 'adv', tokens: { input: 500, output: 50 } }, { tokens: { input: 200, output: 0 } }, { model: 'unknown', tokens: { input: 9, output: 9 } }] };
   // exec 1000·1 + 100·2 + adv 500·10 + 50·20 + (no model → exec) 200·1; an unpriced sub model adds 0.
-  assert.equal(+priceRow(row, rates, new Map([['unknown', 99]])).toFixed(6), +((1000 + 200 + 5000 + 1000 + 200) * 1e-6).toFixed(6));
-  assert.equal(priceRow({ ...row, cost_usd: 0.5 }, rates, new Map()), 0.5, 'the daemon cost already includes sub-usage');
+  assert.equal(+rowQuote(row, rates, new Map([['unknown', 99]])).cost.toFixed(6), +((1000 + 200 + 5000 + 1000 + 200) * 1e-6).toFixed(6));
+  assert.equal(rowQuote({ ...row, cost_usd: 0.5 }, rates, new Map()).cost, 0.5, 'the daemon cost already includes sub-usage');
   assert.deepEqual(rowTokens(row), { input: 1709, output: 159, cache_read: 0, cache_creation: 0 });
   assert.deepEqual(rowTokens({ tokens: { input: 1, output: 2 } }), { input: 1, output: 2, cache_read: 0, cache_creation: 0 });
 });
@@ -123,12 +123,12 @@ test('price classes: the standard part and each class solve on their own, histor
   assert.ok(long, 'the long-context share solves under its own key');
   assert.ok(Math.abs(long.in - 2 * a) / a < 1e-6, JSON.stringify(long));
   const tokens = { input: 1e6, output: 1e4 };
-  assert.equal(+priceRow({ model: 'm', cost_usd: null, tokens }, rates, new Map()).toFixed(6), +(1e6 * a + 1e4 * b).toFixed(6));
-  assert.equal(+priceRow({ model: 'm', cost_usd: null, tokens, price_class: { long_context: true } }, rates, new Map()).toFixed(6), +(2e6 * a + 1.5e4 * b).toFixed(6));
-  assert.equal(priceRow({ model: 'm', cost_usd: null, tokens, price_class: { unbilled: true } }, rates, new Map()), 0, 'an unbilled refusal costs nothing');
+  assert.equal(+rowQuote({ model: 'm', cost_usd: null, tokens }, rates, new Map()).cost.toFixed(6), +(1e6 * a + 1e4 * b).toFixed(6));
+  assert.equal(+rowQuote({ model: 'm', cost_usd: null, tokens, price_class: { long_context: true } }, rates, new Map()).cost.toFixed(6), +(2e6 * a + 1.5e4 * b).toFixed(6));
+  assert.equal(rowQuote({ model: 'm', cost_usd: null, tokens, price_class: { unbilled: true } }, rates, new Map()).cost, 0, 'an unbilled refusal costs nothing');
   // A sub-usage takes its own class.
   const row = { model: 'm', cost_usd: null, tokens: { input: 0, output: 0 }, sub_usage: [{ tokens, price_class: { long_context: true } }] };
-  assert.equal(+priceRow(row, rates, new Map()).toFixed(6), +(2e6 * a + 1.5e4 * b).toFixed(6));
+  assert.equal(+rowQuote(row, rates, new Map()).cost.toFixed(6), +(2e6 * a + 1.5e4 * b).toFixed(6));
 });
 
 test('an explicitly free price class stays free on history rows (#278)', () => {
@@ -147,7 +147,7 @@ test('an explicitly free price class stays free on history rows (#278)', () => {
   assert.ok(free, 'the free class is solved, not dropped');
   assert.equal(free.in, 0);
   const row = { model: 'm', cost_usd: null, tokens: { input: 3e5 }, price_class: { long_context: true } };
-  assert.equal(priceRow(row, rates, new Map()), 0, 'not repriced at the standard $0.30');
+  assert.equal(rowQuote(row, rates, new Map()).cost, 0, 'not repriced at the standard $0.30');
 });
 
 test('US-only inference and Claude fast mode are their own classes on history rows (#278)', () => {
@@ -161,9 +161,9 @@ test('US-only inference and Claude fast mode are their own classes on history ro
   }));
   const rates = solveRates(rows);
   const tokens = { input: 1e6 };
-  assert.equal(+priceRow({ model: 'opus', cost_usd: null, tokens, price_class: { us_inference: true } }, rates, new Map()).toFixed(6), 1.1);
-  assert.equal(+priceRow({ model: 'opus', cost_usd: null, tokens, price_class: { fast: true, us_inference: true } }, rates, new Map()).toFixed(6), 2.2);
-  assert.equal(+priceRow({ model: 'opus', cost_usd: null, tokens }, rates, new Map()).toFixed(6), 1);
+  assert.equal(+rowQuote({ model: 'opus', cost_usd: null, tokens, price_class: { us_inference: true } }, rates, new Map()).cost.toFixed(6), 1.1);
+  assert.equal(+rowQuote({ model: 'opus', cost_usd: null, tokens, price_class: { fast: true, us_inference: true } }, rates, new Map()).cost.toFixed(6), 2.2);
+  assert.equal(+rowQuote({ model: 'opus', cost_usd: null, tokens }, rates, new Map()).cost.toFixed(6), 1);
 });
 
 test('solveRates refuses a fit that is not linear', () => {

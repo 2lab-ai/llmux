@@ -134,7 +134,7 @@ struct NotchView: View {
                     codexCount: usageModel.codexInFlight,
                     grokCount: usageModel.grokInFlight,
                     geminiCount: usageModel.geminiInFlight,
-                    signal: usageModel.glance,
+                    isOffline: usageModel.isOffline,
                     active: isVisible,
                     notchGap: viewModel.hasPhysicalNotch ? closedNotchSize.width : nil
                 )

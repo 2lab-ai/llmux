@@ -154,6 +154,7 @@ pub struct GeminiShape {
     pub user_agent: String,
 }
 
+#[cfg(test)]
 impl Default for GeminiShape {
     fn default() -> Self {
         Self::from_config(&GeminiConfig::default())

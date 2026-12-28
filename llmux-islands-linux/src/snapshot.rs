@@ -9,7 +9,6 @@ use std::{
 };
 
 pub const SNAPSHOT_NOW_MS: u64 = 1_700_000_000_000;
-pub const SNAPSHOT_SURFACES: [&str; 3] = ["usage", "statistics", "menu"];
 
 static ACTIVE_REQUEST: OnceLock<Option<SnapshotRequest>> = OnceLock::new();
 
@@ -164,7 +163,7 @@ pub fn exit_immediately(exit_code: i32) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::{request_from_args, SNAPSHOT_SURFACES};
+    use super::request_from_args;
     use std::{ffi::OsString, fs};
 
     fn args(values: &[&str]) -> Vec<OsString> {
@@ -193,7 +192,6 @@ mod tests {
 
         assert!(request.output_directory().is_dir());
         assert!(!request.qml_output_directory().is_empty());
-        assert_eq!(SNAPSHOT_SURFACES, ["usage", "statistics", "menu"]);
 
         fs::remove_dir_all(request.output_directory()).expect("remove temporary directory");
     }

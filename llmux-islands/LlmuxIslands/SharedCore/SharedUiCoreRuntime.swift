@@ -33,7 +33,7 @@ enum SharedUiCoreError: LocalizedError {
 /// Owning Swift wrapper around the length-delimited C ABI. The model uses one
 /// instance from the main actor, so calls and destruction never race.
 final class SharedUiCoreRuntime {
-    private static let expectedABIVersion: UInt32 = 1
+    private static let expectedABIVersion: UInt32 = 2
     private var handle: LlmuxIslandsSwiftHandle?
 
     init(configuration: SharedUiCoreConfiguration) throws {

@@ -29,9 +29,9 @@ struct NotchClosedLabelView: View {
     let grokCount: Int
     /// Σ in-flight sessions over Gemini accounts — drives `{g}`.
     let geminiCount: Int
-    /// The worst live exception. Only `.offline` shows on the closed label
-    /// (warnings live in NEEDS ATTENTION since 2026-11-27).
-    var signal: GlanceSignal = .none
+    /// The daemon does not answer. Warnings are not shown here: they live in
+    /// NEEDS ATTENTION (owner 2026-11-27).
+    var isOffline = false
     /// Whether the island is actually on screen (NotchView's `isVisible`);
     /// the 30fps timeline stays paused while it is not.
     let active: Bool
@@ -70,7 +70,7 @@ struct NotchClosedLabelView: View {
                 codexHue: Self.rainbowHue(time: time, seed: Self.codexHueSeed),
                 grokHue: Self.rainbowHue(time: time, seed: Self.grokHueSeed),
                 geminiHue: Self.rainbowHue(time: time, seed: Self.geminiHueSeed),
-                signal: signal,
+                isOffline: isOffline,
                 notchGap: notchGap
             )
         }
@@ -134,9 +134,8 @@ struct NotchClosedLabelContent: View {
     let grokHue: Double
     /// 0..<1 rainbow hue for the gemini `[icon]{g}` group.
     let geminiHue: Double
-    /// Only `.offline` changes the label: an `offline` chip replaces the
-    /// counts and the mascot dims. Warnings are not shown here.
-    var signal: GlanceSignal = .none
+    /// An `offline` chip replaces the counts and the mascot dims.
+    var isOffline = false
     /// Width of a physical notch the label must not draw under, or nil on a
     /// display without one. With a notch the label's items split around it
     /// (NotchSplitLayout), so nothing hides behind the hardware.
@@ -158,11 +157,6 @@ struct NotchClosedLabelContent: View {
                 rightWing
             }
         }
-    }
-
-    private var isOffline: Bool {
-        if case .offline = signal { return true }
-        return false
     }
 
     /// Title + mascot. Beside a physical notch the title is left out: the

@@ -18,7 +18,7 @@ final class AttentionTriageTests: XCTestCase {
     }
 
     private func rows(_ records: [LlmuxAccountRecord]) -> [GlanceAttention] {
-        GlanceResolver.resolve(records: records, offline: false, degradedStreak: 0).attention
+        GlanceResolver.resolve(records: records)
     }
 
     func testResolverNamesEachCondition() {
@@ -120,11 +120,9 @@ final class AttentionTriageTests: XCTestCase {
         for usage in [0.95, 1.0] {
             let rows = GlanceResolver.resolve(
                 records: [record("first", sevenDay: usage), record("second", sevenDay: usage)],
-                offline: false,
-                degradedStreak: 0,
                 displayName: masked,
                 identity: ids
-            ).attention
+            )
             XCTAssertEqual(rows.count, 2)
             XCTAssertEqual(Set(rows.map(\.account)).count, 1, "names collide on purpose")
 
@@ -140,13 +138,11 @@ final class AttentionTriageTests: XCTestCase {
     }
 
     func testResolverCarriesTheAccountIdentity() {
-        let output = GlanceResolver.resolve(
+        let rows = GlanceResolver.resolve(
             records: [record("shown", status: "auth_failed")],
-            offline: false,
-            degradedStreak: 0,
             identity: { index, _ in "id-\(index)" }
         )
-        XCTAssertEqual(output.attention.first?.identity, "id-0")
+        XCTAssertEqual(rows.first?.identity, "id-0")
     }
 
     func testPersistsDigestsNotAccountNames() throws {

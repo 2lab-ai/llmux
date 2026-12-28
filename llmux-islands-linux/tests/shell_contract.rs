@@ -44,8 +44,6 @@ fn qml_visual_system_matches_the_native_island_and_uses_local_symbols() {
         "red:",
         "cardRadius: 11",
         "controlRadius: 6",
-        "providerAccent(provider)",
-        "quotaAccent(remaining, constraining, warningLevel)",
         "fontFamily:",
         r#"monoFamily: "monospace""#,
         "hoverDuration:",
@@ -146,9 +144,7 @@ fn linux_alignment_contract_binds_shared_geometry_tokens() {
         "spaceXs: 4",
         "spaceSm: 8",
         "spaceMd: 12",
-        "spaceLg: 16",
         "pagePadding: 12",
-        "sectionSpacing: 14",
         "cardPadding: 12",
         "fieldLabelWidth: 88",
         "controlHeight: 26",
@@ -1056,7 +1052,6 @@ fn desktop_adapters_and_arch_package_are_present() {
     for marker in [
         "AutostartManager",
         "ensure_sibling_daemon",
-        "is_loopback_endpoint",
         "FreedesktopNotifier",
         "canberra-gtk-play",
     ] {

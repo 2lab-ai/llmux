@@ -23,7 +23,6 @@ pub mod settings;
 pub mod snapshot;
 
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:3456";
-pub const DASHBOARD_POLL_INTERVAL: Duration = Duration::from_secs(10);
 pub const LOGIN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub const LOGIN_DEADLINE: Duration = Duration::from_secs(5 * 60);
 
