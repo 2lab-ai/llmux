@@ -368,9 +368,13 @@ pub fn save_path(path: &Path, config: &Config) -> Result<(), ConfigError> {
         ulid::Ulid::new()
     ));
 
-    let kept = fs::read_to_string(path)
-        .ok()
-        .and_then(|file| unknown::keep(&file, config));
+    // Never over a file that cannot be read: it may hold accounts, and what
+    // this version would drop from it is not known.
+    let kept = match fs::read_to_string(path) {
+        Ok(file) => unknown::keep(&file, config)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(io_err(path, err)),
+    };
     let mut data = match &kept {
         Some(merged) => serde_json::to_vec_pretty(merged)?,
         None => serde_json::to_vec_pretty(config)?,
@@ -578,6 +582,25 @@ fn random_bytes_32() -> [u8; 32] {
 mod tests {
     /// A rotation retires the old digest, drops entries past the grace window
     /// and keeps only the newest `RETIRED_DIGESTS_MAX`.
+    /// A file this version cannot read may hold accounts and settings of
+    /// another one. Saving over it would delete them without a word.
+    #[test]
+    fn a_save_never_replaces_a_file_it_cannot_read() {
+        let dir = std::env::temp_dir().join(format!("llmux-unreadable-{}", ulid::Ulid::new()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("llmux.json");
+        for content in [
+            &b"{\"accounts\": ["[..],
+            br#"{"accounts": [{"name": "a", "type": "a-newer-provider"}]}"#,
+            b"\xff\xfe",
+        ] {
+            fs::write(&path, content).expect("write");
+            assert!(save_path(&path, &Config::default()).is_err());
+            assert_eq!(fs::read(&path).expect("read"), content);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn retire_digest_bounds_the_list_by_age_and_count() {
         let mut key = schema::ClientKey {

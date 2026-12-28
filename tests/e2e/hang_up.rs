@@ -99,14 +99,30 @@ async fn a_codex_client_that_leaves_before_the_response_headers_ends_its_row() {
 #[tokio::test]
 async fn a_client_that_leaves_while_its_answer_is_collected_ends_its_row() {
     let mock = MockUpstream::spawn().await;
-    mock.push(ScriptedResponse::SseThenStall {
-        prefix: "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n".into(),
+    // The first bytes come at once, the rest never does.
+    mock.push(ScriptedResponse::Sse {
+        body: CODEX_RESPONSES_SSE.into(),
+        chunk_size: 64,
+        chunk_delay: Duration::from_secs(3_600),
+        seven_day: None,
+        content_type: true,
+        extra_headers: [
+            ("x-codex-secondary-used-percent", "2".to_string()),
+            ("x-codex-secondary-window-minutes", "10080".to_string()),
+            (
+                "x-codex-secondary-reset-at",
+                epoch_secs_in(465_379).to_string(),
+            ),
+        ]
+        .map(|(name, value)| (name.to_string(), value))
+        .into(),
     });
     let config = codex_config(&mock, vec![codex_account("cx", "at-codex")]);
     let proxy = Proxy::spawn_config(config).await;
     let turn = r#"{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hi"}]}"#;
-    let sent = || !mock.seen().is_empty();
-    let doc = hang_up(&proxy, "/v1/messages", turn, sent).await;
+    // The quota headers of the answer reached the pool: it is being read.
+    let collecting = || proxy.pool.snapshot().accounts[0].seven_day.is_some();
+    let doc = hang_up(&proxy, "/v1/messages", turn, collecting).await;
     assert_ended_by_the_client(&doc, "cx", "gpt-5.6-sol");
 }
 

@@ -16,13 +16,13 @@ const RETIRED: [&str; 2] = ["event", "five_hour_max"];
 
 /// `config` as JSON, with the unknown keys of `file` at the places they had.
 /// `None` when it has none: then `config` is written as it is.
-pub(super) fn keep(file: &str, config: &Config) -> Option<Value> {
-    let file: Value = serde_json::from_str(file).ok()?;
+pub(super) fn keep(file: &str, config: &Config) -> Result<Option<Value>, serde_json::Error> {
+    let file: Value = serde_json::from_str(file)?;
     // What this version reads from the file and would write back. A key that
     // is missing here is unknown, or at its default and means nothing.
-    let known = serde_json::to_value(Config::deserialize(&file).ok()?).ok()?;
-    let mut saved = serde_json::to_value(config).ok()?;
-    merge(&file, &known, &mut saved).then_some(saved)
+    let known = serde_json::to_value(Config::deserialize(&file)?)?;
+    let mut saved = serde_json::to_value(config)?;
+    Ok(merge(&file, &known, &mut saved).then_some(saved))
 }
 
 /// Copy into `saved` what `file` has and `known` lacks; returns whether there
@@ -75,12 +75,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::config::AccountConfig;
 
     /// `file` loaded, changed and saved by this version.
     fn save(file: &Value, change: impl FnOnce(&mut Config)) -> Option<Value> {
         let mut config = Config::deserialize(file).expect("loads");
         change(&mut config);
-        keep(&file.to_string(), &config)
+        keep(&file.to_string(), &config).expect("a file that loads")
     }
 
     fn key(id: &str, extra: Value) -> Value {
@@ -117,6 +118,26 @@ mod tests {
         assert!(keys[0].get("color").is_none(), "{keys}");
         assert_eq!(keys[1]["color"], "blue");
         assert_eq!(keys[1]["retired_digests"][0]["why"], "leak");
+    }
+
+    /// Accounts have no id: the name is what stays when a login replaces the
+    /// rest or the list changes.
+    #[test]
+    fn an_account_keeps_its_unknown_keys_by_name() {
+        let account =
+            |name: &str, token: &str| json!({"name": name, "type": "apikey", "api_key": token});
+        let (mut a, b) = (account("a", "1"), account("b", "2"));
+        a["note"] = json!("a only");
+        let file = json!({"accounts": [a, b]});
+        let relogin = AccountConfig::deserialize(account("a", "3")).expect("account");
+        let saved = save(&file, |c| {
+            c.accounts.swap(0, 1);
+            c.accounts[1] = relogin;
+        })
+        .expect("unknown keys");
+        assert!(saved["accounts"][0].get("note").is_none(), "{saved}");
+        assert_eq!(saved["accounts"][1]["note"], "a only");
+        assert_eq!(saved["accounts"][1]["api_key"], "3");
     }
 
     /// Keeping what is unknown must not bring back what was removed.

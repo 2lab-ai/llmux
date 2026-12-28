@@ -988,9 +988,13 @@ struct OpenRequest<'a> {
 
 impl Drop for OpenRequest<'_> {
     fn drop(&mut self) {
-        let status = StatusCode::from_u16(crate::tui::CLIENT_CLOSED_REQUEST);
-        self.ctx
-            .end(self.state, status.expect("a three-digit status is valid"));
+        let status = if std::thread::panicking() {
+            StatusCode::INTERNAL_SERVER_ERROR
+        } else {
+            StatusCode::from_u16(crate::tui::CLIENT_CLOSED_REQUEST)
+                .expect("a three-digit status is valid")
+        };
+        self.ctx.end(self.state, status);
     }
 }
 
