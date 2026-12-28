@@ -637,13 +637,15 @@ converter tests (2026-12-16).
 ### Compared with the native Codex client
 
 What a `gpt-*` model receives from Claude Code through llmux, next to what the
-Codex CLI sends for the same model. Native values are from a recorded Codex CLI
-request (2026-12-15) and openai/codex `models.json` @ 219674a (read 2026-12-23).
+Codex CLI sends for the same model. Native values are from requests of the Codex
+CLI 0.179.0 recorded with a local mock provider (2026-12-28) and openai/codex
+`models.json` @ rust-v0.179.0.
 
 | Part of the request | Codex CLI | Claude Code through llmux |
 | --- | --- | --- |
 | Reasoning effort, fast tier | the client's choice | the same values, resolved by llmux |
 | Earlier private reasoning | sent back every turn | the same since 2026-12-28, when Claude Code asks for thinking (2.1.358 does so by default). Before, llmux sent back [an empty copy](responses-compatibility/spec.md#the-announced-copy-is-empty-2026-12-28), so the model began every step of a tool loop without its earlier reasoning. |
+| Turns whose reasoning the model reads (`reasoning.context`) | `all_turns` for GPT-5.6 and later, no value for `gpt-5.5` | the same since 2026-12-29. Before, nothing was sent, to the same effect: all 11 models from GPT-5.6 on answered with `all_turns` then too (2026-12-29). |
 | Progress and final-answer marks (`phase`) on earlier text | sent back | the same since 2026-12-23. Before, they were dropped. OpenAI: "[Dropping the phase can degrade performance](https://developers.openai.com/api/reference/resources/responses/methods/create)." |
 | Answer length (`text.verbosity`) | `low` | `low` since 2026-12-23. Before, nothing was sent and the backend chose. |
 | Notes added mid-conversation | `developer` items, in place | the same |
