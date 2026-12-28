@@ -217,7 +217,9 @@ export class SessionIndex {
     if (row?.max_context == null && ['grok-4.7-build', 'grok-4.7-build-fast'].includes(served)) {
       row = this.models.get('grok-4.7');
     }
-    const win = row?.max_context;
+    // Claude Code runs a Codex model to where Codex ends. The row's own window is
+    // the default of the Codex CLI, or that of the API.
+    const win = (endpoint === 'anthropic' && row?.codex_context_window) || row?.max_context;
     return Number.isSafeInteger(win) && win > 0 ? win : null;
   }
 
