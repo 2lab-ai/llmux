@@ -12,6 +12,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
+use tokio::task::AbortHandle;
 
 use super::forward::RefreshOutcome;
 use crate::scheduler::{AccountFingerprint, AccountId};
@@ -53,6 +54,7 @@ struct Job {
     account: AccountId,
     credential: AccountFingerprint,
     done: watch::Receiver<Option<Done>>,
+    task: AbortHandle,
 }
 
 struct Done {
@@ -123,7 +125,7 @@ impl RefreshCoalescer {
             } else {
                 let (sender, done) = watch::channel(None);
                 let work = start();
-                tokio::spawn(async move {
+                let task = tokio::spawn(async move {
                     let outcome = work.await;
                     let at = Instant::now();
                     sender.send_replace(Some(Done { at, outcome }));
@@ -132,6 +134,7 @@ impl RefreshCoalescer {
                     account: account.clone(),
                     credential: credential.clone(),
                     done: done.clone(),
+                    task: task.abort_handle(),
                 });
                 done
             }
@@ -153,6 +156,13 @@ impl RefreshCoalescer {
         for mut done in running {
             // An error means the job died: nothing left to wait for.
             let _ = done.wait_for(Option::is_some).await;
+        }
+    }
+
+    /// Stop the jobs that outlasted the wait for [`Self::settle`].
+    pub(crate) fn abort(&self) {
+        for job in &self.jobs().list {
+            job.task.abort();
         }
     }
 
@@ -318,6 +328,33 @@ mod tests {
         let late = refresh(&refresher, "two", &starts, RefreshOutcome::Superseded).await;
         assert!(matches!(late, RefreshOutcome::Failed { status: None }));
         assert_eq!(starts.load(Ordering::SeqCst), 0);
+    }
+
+    /// A hung token endpoint: the daemon stops waiting, and what is left of
+    /// the job must not write after that.
+    #[tokio::test]
+    async fn a_job_that_outlasts_the_wait_is_stopped() {
+        let refresher = Arc::new(RefreshCoalescer::new());
+        let ended = Arc::new(AtomicUsize::new(0));
+        let caller = {
+            let (refresher, ended) = (Arc::clone(&refresher), Arc::clone(&ended));
+            tokio::spawn(async move {
+                let job = || async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    ended.fetch_add(1, Ordering::SeqCst);
+                    RefreshOutcome::Superseded
+                };
+                refresher.run(&account(), &credential("one"), job).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waited = tokio::time::timeout(Duration::from_millis(50), refresher.settle()).await;
+        assert!(waited.is_err(), "still running");
+        refresher.abort();
+        let outcome = caller.await.expect("caller");
+        assert!(matches!(outcome, RefreshOutcome::Failed { status: None }));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(ended.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

@@ -260,11 +260,11 @@ A token refresh belongs to the daemon, for every kind of account that has one
 (Claude, Codex, Grok, Gemini). Requests that meet the same expired token wait
 for one refresh, and the new tokens reach the pool and `llmux.json` even when
 every client has hung up; a stopping daemon waits up to 30 seconds for that. A
-transient failure answers requests with the same token for 60 seconds. The
-background refresh takes one account every 10 minutes, the one that expires
-first; an account whose refresh failed is left out for 15 minutes, then 30, 60
-and at most 120, so the others get their turn. A request that needs its token
-does not wait for that.
+failed refresh answers requests with the same token for 60 seconds, unless the
+account was signed in again. The background refresh takes one account every 10
+minutes, the one that expires first; an account whose refresh failed is left out
+for 15 minutes, then 30, 60 and at most 120, so the others get their turn. A
+request that needs its token does not wait for that.
 
 A changed credential from re-login / re-registration clears the previous poll
 health and makes that account due for fresh usage on the next scheduling pass,

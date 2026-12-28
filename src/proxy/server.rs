@@ -2444,6 +2444,7 @@ pub async fn serve(
             REFRESH_SETTLE_TIMEOUT.as_secs()
         );
         refresh_task.abort();
+        refresher.abort();
     }
     // Blocking-pool tasks cannot be interrupted once running; `abort` here only
     // cancels them if they have not started. The runtime waits for running

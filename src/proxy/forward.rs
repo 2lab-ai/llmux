@@ -4170,7 +4170,17 @@ pub(crate) async fn refresh_credential(
         let (credential, expected) = (credential.clone(), expected.clone());
         async move { refresh_now(&state, &account, &credential, &expected, source).await }
     };
-    state.refresher.run(account, expected, start).await
+    let outcome = state.refresher.run(account, expected, start).await;
+    // A re-login that landed in the meantime has its own refresh token. The
+    // failure was the old one's, and may be up to a minute old.
+    let failed = matches!(
+        outcome,
+        RefreshOutcome::Permanent { .. } | RefreshOutcome::Failed { .. }
+    );
+    if failed && state.pool.fingerprint(account).as_ref() != Some(expected) {
+        return RefreshOutcome::Superseded;
+    }
+    outcome
 }
 
 /// The job of [`refresh_credential`].
@@ -9958,6 +9968,35 @@ mod tests {
         let late = refresh_credential(&state, &id, &held, &fingerprint, "test").await;
         assert!(matches!(late, RefreshOutcome::Superseded));
         assert_eq!(grants.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The refresh failed, and then the owner signed in again. The failure is
+    /// the old login's: a request that still holds that one takes the new.
+    #[tokio::test]
+    async fn a_failed_refresh_says_nothing_about_a_later_login() {
+        for (status, body) in [
+            (StatusCode::BAD_REQUEST, r#"{"error":"invalid_grant"}"#),
+            (StatusCode::TOO_MANY_REQUESTS, "{}"),
+        ] {
+            let app = Router::new().route("/token", post(move || async move { (status, body) }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            let mut state = test_state("http://127.0.0.1:9", vec![oauth_account("a", "at-a")]);
+            state.refresher = Arc::new(crate::proxy::refresh::RefreshCoalescer::with_token_url(
+                token_url,
+            ));
+            let id = AccountId("a".into());
+            let (held, fingerprint) = state.pool.credential_with_fingerprint(&id).unwrap();
+
+            let failed = refresh_credential(&state, &id, &held, &fingerprint, "test").await;
+            assert!(!matches!(failed, RefreshOutcome::Superseded), "{status}");
+            state
+                .pool
+                .reload_accounts(&[oauth_account("a", "at-relogin")]);
+            let late = refresh_credential(&state, &id, &held, &fingerprint, "test").await;
+            assert!(matches!(late, RefreshOutcome::Superseded), "{status}");
+        }
     }
 
     /// An already-expired gemini token with no OAuth client: answered with

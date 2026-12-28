@@ -296,6 +296,48 @@ async fn concurrent_requests_spend_a_refresh_token_once() {
     }
 }
 
+/// The background pass and a request that meet the same token share the grant.
+#[tokio::test]
+async fn a_background_refresh_and_a_request_share_one_grant() {
+    for kind in KINDS {
+        let mock = MockUpstream::spawn().await;
+        mock.set_token_delay(Duration::from_millis(500));
+        mock.set_default(kind.answer());
+        let account = kind.account(&mock, "a", about_to_expire());
+        let mut config = config(&mock, vec![account]);
+        config.scheduler.refresh_ahead_secs = 7 * 3_600;
+        let proxy = Proxy::spawn_config(config).await;
+        // The first pass runs at startup; nobody has sent a request yet.
+        until("the background grant is sent", || mock.token_hits() == 1).await;
+
+        let turn = post_messages(&reqwest::Client::new(), &proxy, &kind.request()).await;
+        assert_eq!(turn.status(), 200, "{kind:?}");
+        assert_eq!(mock.token_hits(), 1, "{kind:?}: the request joined it");
+        assert_eq!(on_disk(&proxy, "a"), refreshed(), "{kind:?}");
+    }
+}
+
+/// While the token endpoint is down, requests go on with the token that is
+/// still valid, and do not each ask the endpoint again.
+#[tokio::test]
+async fn requests_share_a_failed_refresh_for_a_while() {
+    /// One refresh: the first try and two retries on a 5xx.
+    const TRIES: usize = 3;
+    for kind in KINDS {
+        let mock = MockUpstream::spawn().await;
+        mock.fail_refresh("rt-a", 503);
+        mock.set_default(kind.answer());
+        let account = kind.account(&mock, "a", about_to_expire());
+        let proxy = Proxy::spawn_config(config(&mock, vec![account])).await;
+        for _ in 0..2 {
+            let turn = post_messages(&reqwest::Client::new(), &proxy, &kind.request()).await;
+            assert_eq!(turn.status(), 200, "{kind:?}");
+            assert_eq!(mock.token_hits(), TRIES, "{kind:?}");
+        }
+        assert!(proxy.pool.snapshot().accounts[0].healthy, "{kind:?}");
+    }
+}
+
 /// The background pass refreshes one account per tick, the one that expires
 /// first. When that one cannot be refreshed, the next tick is another
 /// account's turn.
