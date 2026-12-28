@@ -113,7 +113,8 @@
 5. **Errors** — no grok account & on_empty=error → 404 not_found_error (the existing
    `resolve_group` contract, forward.rs:1136 — a clean Anthropic-shaped not-found, NOT
    a 503);
-   upstream 401 → refresh-once-then-fail (existing credential path); upstream 429 →
+   upstream 401 → refresh-once-then-fail (`grok_401_refreshes_once_and_retries`;
+   until 2026-12-28 the account was benched without a refresh); upstream 429 →
    T5; upstream 4xx/5xx passthrough as today; malformed SSE → existing SSE error
    handling (unchanged core).
 6. **Output** — Anthropic SSE (`message_start` … `message_stop`) or non-stream JSON;

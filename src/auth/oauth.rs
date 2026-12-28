@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
@@ -18,7 +18,7 @@ use base64::Engine as _;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncBufReadExt;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::oneshot;
 
 use super::AuthError;
 
@@ -45,10 +45,6 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
 /// errors, backing off through this ladder.
 const REFRESH_MAX_RETRIES: usize = 2;
 const REFRESH_RETRY_DELAYS_MS: [u64; 3] = [500, 1000, 2000];
-
-/// A completed refresh outcome is served to coalesced callers arriving
-/// within this window (covers callers that raced the in-flight refresh).
-const COALESCE_REUSE_WINDOW: Duration = Duration::from_secs(60);
 
 /// PKCE verifier + S256 challenge pair for one login attempt.
 #[derive(Debug, Clone)]
@@ -502,7 +498,7 @@ pub async fn exchange_code_with_state(
 }
 
 /// One token refresh against [`TOKEN_URL`]. Coalescing is the caller's job —
-/// see [`RefreshCoalescer`].
+/// see [`crate::proxy::refresh::RefreshCoalescer`].
 pub async fn refresh(
     client: &reqwest::Client,
     refresh_token: &str,
@@ -657,104 +653,6 @@ pub fn normalize_expires_at_ms(raw: u64) -> u64 {
         raw * 1000
     } else {
         raw
-    }
-}
-
-/// Per-account refresh coalescing (`.prd/02-architecture.md` §Concurrency
-/// model): while one refresh is in flight for an account, concurrent callers
-/// await the same outcome instead of firing their own. Persisting refreshed
-/// tokens back to disk (`config::update`, read-merge-write) is the caller's
-/// composition — this type only owns the in-flight dedup.
-#[derive(Debug)]
-pub struct RefreshCoalescer {
-    token_url: String,
-    slots: StdMutex<HashMap<String, Arc<Mutex<Slot>>>>,
-}
-
-/// Last completed refresh for one account, keyed by the refresh token it
-/// consumed. Callers that were queued behind the in-flight refresh (same
-/// token, within [`COALESCE_REUSE_WINDOW`]) get this outcome instead of
-/// firing another HTTP request.
-#[derive(Debug, Default)]
-struct Slot {
-    last: Option<(String, Instant, Result<OAuthTokens, AuthError>)>,
-}
-
-impl Default for RefreshCoalescer {
-    fn default() -> Self {
-        Self {
-            token_url: TOKEN_URL.to_string(),
-            slots: StdMutex::new(HashMap::new()),
-        }
-    }
-}
-
-impl RefreshCoalescer {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Coalescer pointed at a non-default token endpoint (tests).
-    pub fn with_token_url(token_url: impl Into<String>) -> Self {
-        Self {
-            token_url: token_url.into(),
-            slots: StdMutex::new(HashMap::new()),
-        }
-    }
-
-    /// Refresh tokens for `account_name`, coalescing with any in-flight
-    /// refresh for the same account.
-    pub async fn refresh(
-        &self,
-        client: &reqwest::Client,
-        account_name: &str,
-        refresh_token: &str,
-    ) -> Result<OAuthTokens, AuthError> {
-        let slot = {
-            let mut slots = self
-                .slots
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Arc::clone(slots.entry(account_name.to_string()).or_default())
-        };
-
-        // Followers park here while the leader holds the lock and performs
-        // the actual refresh.
-        let mut guard = slot.lock().await;
-        if let Some((token, completed_at, outcome)) = guard.last.as_ref() {
-            if token == refresh_token && completed_at.elapsed() < COALESCE_REUSE_WINDOW {
-                return clone_outcome(outcome);
-            }
-        }
-
-        let outcome = refresh_at(client, &self.token_url, refresh_token).await;
-        guard.last = Some((
-            refresh_token.to_string(),
-            Instant::now(),
-            clone_outcome(&outcome),
-        ));
-        outcome
-    }
-}
-
-/// `AuthError` is not `Clone` (reqwest/serde/io sources aren't); coalesced
-/// waiters get a structurally equal copy for the variants `refresh_at` can
-/// produce, and a stringified `Aborted` for anything else.
-fn clone_outcome(outcome: &Result<OAuthTokens, AuthError>) -> Result<OAuthTokens, AuthError> {
-    match outcome {
-        Ok(tokens) => Ok(tokens.clone()),
-        Err(AuthError::TokenEndpoint { status, body }) => Err(AuthError::TokenEndpoint {
-            status: *status,
-            body: body.clone(),
-        }),
-        Err(AuthError::RefreshPermanent { status, body }) => Err(AuthError::RefreshPermanent {
-            status: *status,
-            body: body.clone(),
-        }),
-        Err(AuthError::Network(message)) => Err(AuthError::Network(message.clone())),
-        Err(AuthError::StateMismatch) => Err(AuthError::StateMismatch),
-        Err(AuthError::Aborted(message)) => Err(AuthError::Aborted(message.clone())),
-        Err(other) => Err(AuthError::Aborted(other.to_string())),
     }
 }
 
@@ -1162,66 +1060,6 @@ mod tests {
         // None = "keep the old one"; the caller preserves it.
         assert_eq!(tokens.refresh_token, None);
         assert!(tokens.expires_at_ms > now_ms());
-    }
-
-    #[tokio::test]
-    async fn coalescer_dedupes_concurrent_refreshes() {
-        let (url, hits) = spawn_token_mock(
-            vec![(StatusCode::OK, ok_token_body(9_999_999_999_999))],
-            Duration::from_millis(200),
-        )
-        .await;
-        let client = reqwest::Client::new();
-        let coalescer = RefreshCoalescer::with_token_url(&url);
-
-        let (a, b) = tokio::join!(
-            coalescer.refresh(&client, "acct", "rt-1"),
-            coalescer.refresh(&client, "acct", "rt-1"),
-        );
-        assert_eq!(a.unwrap().access_token, "at-new");
-        assert_eq!(b.unwrap().access_token, "at-new");
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "concurrent refreshes for one account must coalesce into one request"
-        );
-    }
-
-    #[tokio::test]
-    async fn coalescer_separate_accounts_do_not_coalesce() {
-        let (url, hits) = spawn_token_mock(
-            vec![(StatusCode::OK, ok_token_body(9_999_999_999_999))],
-            Duration::from_millis(50),
-        )
-        .await;
-        let client = reqwest::Client::new();
-        let coalescer = RefreshCoalescer::with_token_url(&url);
-
-        let (a, b) = tokio::join!(
-            coalescer.refresh(&client, "acct-a", "rt-a"),
-            coalescer.refresh(&client, "acct-b", "rt-b"),
-        );
-        assert!(a.is_ok() && b.is_ok());
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn coalescer_replays_permanent_failure_to_waiters() {
-        let (url, hits) = spawn_token_mock(
-            vec![(StatusCode::UNAUTHORIZED, "dead token".into())],
-            Duration::from_millis(100),
-        )
-        .await;
-        let client = reqwest::Client::new();
-        let coalescer = RefreshCoalescer::with_token_url(&url);
-
-        let (a, b) = tokio::join!(
-            coalescer.refresh(&client, "acct", "rt-dead"),
-            coalescer.refresh(&client, "acct", "rt-dead"),
-        );
-        assert!(matches!(a.unwrap_err(), AuthError::RefreshPermanent { .. }));
-        assert!(matches!(b.unwrap_err(), AuthError::RefreshPermanent { .. }));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

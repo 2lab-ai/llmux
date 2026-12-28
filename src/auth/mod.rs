@@ -1,4 +1,4 @@
-//! Account authentication: PKCE OAuth login, token refresh (coalesced),
+//! Account authentication: PKCE OAuth login, token refresh grants,
 //! profile lookup, and `~/.claude/.credentials.json` import.
 
 pub mod claude_resets;

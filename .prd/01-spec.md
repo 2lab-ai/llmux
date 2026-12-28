@@ -110,8 +110,10 @@ The daemon remains the authority for subscription and scheduler writes.
 - Dedup by `account_uuid` for Claude OAuth, `account_id` for Codex, or name for API keys.
 - Config at `~/.config/llmux.json` (`$LLMUX_CONFIG` override), mode 0600,
   atomic read-merge-write so server and CLI may write concurrently.
-- OAuth/Codex refresh:
+- Token refresh (Claude OAuth, Codex, Grok, Gemini):
   - Request-time refresh when near expiry or after one 401.
+  - One refresh per credential at a time; it runs to the config write even if the client that
+    needed it is gone.
   - Background daemon refresh when remaining lifetime drops below `scheduler.refresh_ahead_secs`
     (default 7h), so idle subscriptions do not silently expire.
   - `last_refresh_ms` and `expires_at_ms` are persisted and surfaced in status/dashboard.

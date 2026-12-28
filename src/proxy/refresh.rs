@@ -1,0 +1,355 @@
+//! Token refreshes as jobs of the daemon, not of the request that needs one.
+//!
+//! A provider retires the old refresh token the moment it answers a grant.
+//! From then on the new one exists only in the answer, so the way from the
+//! grant to the pool and the config file must not end early: not because the
+//! client hung up ([`RefreshCoalescer`] runs it as its own task), not because
+//! the daemon stops ([`RefreshCoalescer::settle`]).
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
+
+use super::forward::RefreshOutcome;
+use crate::scheduler::{AccountFingerprint, AccountId};
+
+/// A failed refresh answers later callers with the same credential for this
+/// long, so requests do not each send their own to a broken token endpoint.
+const FAILURE_REUSE_WINDOW: Duration = Duration::from_secs(60);
+
+/// How long the background pass leaves an account alone after a failed
+/// refresh: this long at first, twice as long after each further failure, at
+/// most [`RETRY_WAIT_MAX`]. Between one and two ticks of the pass, so the next
+/// tick always belongs to another account.
+const RETRY_WAIT_FIRST: Duration = Duration::from_secs(15 * 60);
+const RETRY_WAIT_MAX: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// One refresh per credential at a time, for every provider: the first caller
+/// starts a job, later ones wait for the same outcome. The job covers the
+/// token grant, the pool update and the config write, and runs to its end
+/// even if every caller is gone.
+#[derive(Default)]
+pub struct RefreshCoalescer {
+    /// The Anthropic token endpoint; the others are in the config or on the
+    /// account. `None` = the real one.
+    token_url: Option<String>,
+    jobs: Mutex<Jobs>,
+}
+
+#[derive(Default)]
+struct Jobs {
+    /// Set by [`RefreshCoalescer::settle`]: the daemon is about to exit and
+    /// would not see the end of a new refresh.
+    closed: bool,
+    /// Running jobs, and failed ones within [`FAILURE_REUSE_WINDOW`].
+    list: Vec<Job>,
+}
+
+/// Identified by the fingerprint, which holds a digest and never the token.
+struct Job {
+    account: AccountId,
+    credential: AccountFingerprint,
+    done: watch::Receiver<Option<Done>>,
+}
+
+struct Done {
+    at: Instant,
+    outcome: RefreshOutcome,
+}
+
+impl Job {
+    /// Whether a caller may still take this job's outcome. A success is over
+    /// once it is in the pool: whoever asks later holds a retired credential.
+    fn is_open(&self) -> bool {
+        match &*self.done.borrow() {
+            Some(done) => {
+                let failed = matches!(
+                    done.outcome,
+                    RefreshOutcome::Permanent { .. } | RefreshOutcome::Failed { .. }
+                );
+                failed && done.at.elapsed() < FAILURE_REUSE_WINDOW
+            }
+            // An error here means the job died without an outcome.
+            None => self.done.has_changed().is_ok(),
+        }
+    }
+}
+
+impl RefreshCoalescer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Anthropic refreshes go to another token endpoint (staging, tests).
+    pub fn with_token_url(token_url: impl Into<String>) -> Self {
+        Self {
+            token_url: Some(token_url.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Where Anthropic refresh tokens are sent.
+    pub fn token_url(&self) -> &str {
+        let url = self.token_url.as_deref();
+        url.unwrap_or(crate::auth::oauth::TOKEN_URL)
+    }
+
+    /// The outcome of refreshing `credential`: of the job that is already
+    /// running for it, or of the one `start` begins now. Dropping this future
+    /// stops the waiting, not the job.
+    pub(crate) async fn run<F>(
+        &self,
+        account: &AccountId,
+        credential: &AccountFingerprint,
+        start: impl FnOnce() -> F,
+    ) -> RefreshOutcome
+    where
+        F: Future<Output = RefreshOutcome> + Send + 'static,
+    {
+        let mut done = {
+            let mut jobs = self.jobs();
+            jobs.list.retain(Job::is_open);
+            let known = jobs
+                .list
+                .iter()
+                .find(|job| job.account == *account && job.credential == *credential);
+            if let Some(job) = known {
+                job.done.clone()
+            } else if jobs.closed {
+                return RefreshOutcome::Failed { status: None };
+            } else {
+                let (sender, done) = watch::channel(None);
+                let work = start();
+                tokio::spawn(async move {
+                    let outcome = work.await;
+                    let at = Instant::now();
+                    sender.send_replace(Some(Done { at, outcome }));
+                });
+                jobs.list.push(Job {
+                    account: account.clone(),
+                    credential: credential.clone(),
+                    done: done.clone(),
+                });
+                done
+            }
+        };
+        // No outcome: the job died, and nothing is known about the token.
+        let _ = done.wait_for(Option::is_some).await;
+        let outcome = done.borrow().as_ref().map(|done| done.outcome.clone());
+        outcome.unwrap_or(RefreshOutcome::Failed { status: None })
+    }
+
+    /// Start no refresh any more and wait for the running ones. Only then may
+    /// the process exit: a grant may have rotated its token already.
+    pub(crate) async fn settle(&self) {
+        let running: Vec<_> = {
+            let mut jobs = self.jobs();
+            jobs.closed = true;
+            jobs.list.iter().map(|job| job.done.clone()).collect()
+        };
+        for mut done in running {
+            // An error means the job died: nothing left to wait for.
+            let _ = done.wait_for(Option::is_some).await;
+        }
+    }
+
+    fn jobs(&self) -> MutexGuard<'_, Jobs> {
+        self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Which accounts the background pass leaves alone after a failed refresh.
+/// It refreshes one account per tick, the one that expires first; without
+/// this, one that cannot be refreshed would take every tick. Requests do not
+/// ask here: they refresh an expiring token whenever they need it.
+#[derive(Default)]
+pub struct RefreshRetries {
+    waiting: Mutex<HashMap<AccountId, Retry>>,
+}
+
+struct Retry {
+    /// The failures are this credential's. Any other one starts fresh.
+    credential: AccountFingerprint,
+    failures: u32,
+    not_before: Instant,
+}
+
+impl RefreshRetries {
+    pub(crate) fn is_waiting(
+        &self,
+        account: &AccountId,
+        credential: &AccountFingerprint,
+        now: Instant,
+    ) -> bool {
+        self.waiting()
+            .get(account)
+            .is_some_and(|retry| retry.credential == *credential && now < retry.not_before)
+    }
+
+    /// Note a failed refresh; returns how long the account now waits.
+    pub(crate) fn failed(
+        &self,
+        account: &AccountId,
+        credential: &AccountFingerprint,
+        now: Instant,
+    ) -> Duration {
+        let mut waiting = self.waiting();
+        let before = waiting
+            .get(account)
+            .filter(|retry| retry.credential == *credential)
+            .map_or(0, |retry| retry.failures);
+        let wait = RETRY_WAIT_FIRST
+            .saturating_mul(2u32.saturating_pow(before))
+            .min(RETRY_WAIT_MAX);
+        waiting.insert(
+            account.clone(),
+            Retry {
+                credential: credential.clone(),
+                failures: before.saturating_add(1),
+                not_before: now + wait,
+            },
+        );
+        wait
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, HashMap<AccountId, Retry>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn account() -> AccountId {
+        AccountId("a".into())
+    }
+
+    fn credential(digest: &str) -> AccountFingerprint {
+        AccountFingerprint {
+            identity: "a".into(),
+            generation: 1,
+            digest: digest.into(),
+        }
+    }
+
+    /// Runs `outcome` after 50 ms and counts how often it was started.
+    async fn refresh(
+        refresher: &RefreshCoalescer,
+        digest: &str,
+        starts: &Arc<AtomicUsize>,
+        outcome: RefreshOutcome,
+    ) -> RefreshOutcome {
+        let starts = Arc::clone(starts);
+        refresher
+            .run(&account(), &credential(digest), || async move {
+                starts.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                outcome
+            })
+            .await
+    }
+
+    const OUTAGE: RefreshOutcome = RefreshOutcome::Failed {
+        status: Some(http::StatusCode::SERVICE_UNAVAILABLE),
+    };
+
+    #[tokio::test]
+    async fn callers_with_one_credential_share_one_job() {
+        let refresher = RefreshCoalescer::new();
+        let starts = Arc::default();
+        let (a, b, other) = tokio::join!(
+            refresh(&refresher, "one", &starts, RefreshOutcome::Superseded),
+            refresh(&refresher, "one", &starts, OUTAGE),
+            refresh(&refresher, "two", &starts, OUTAGE),
+        );
+        assert!(matches!(a, RefreshOutcome::Superseded));
+        assert!(matches!(b, RefreshOutcome::Superseded));
+        assert!(matches!(other, RefreshOutcome::Failed { .. }));
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+    }
+
+    /// A failure answers the next caller too; a success does not, because it
+    /// belongs to a credential the pool no longer has.
+    #[tokio::test]
+    async fn only_a_failure_is_reused_after_the_job() {
+        let refresher = RefreshCoalescer::new();
+        let starts = Arc::default();
+        for _ in 0..2 {
+            let failed = refresh(&refresher, "bad", &starts, OUTAGE).await;
+            assert!(matches!(failed, RefreshOutcome::Failed { status: Some(s) } if s == 503));
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        for _ in 0..2 {
+            refresh(&refresher, "good", &starts, RefreshOutcome::Superseded).await;
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn settle_waits_for_a_job_nobody_waits_for_and_starts_no_other() {
+        let refresher = Arc::new(RefreshCoalescer::new());
+        let ended = Arc::new(AtomicUsize::new(0));
+        let (started, running) = tokio::sync::oneshot::channel();
+        let caller = {
+            let (refresher, ended) = (Arc::clone(&refresher), Arc::clone(&ended));
+            tokio::spawn(async move {
+                let job = || async move {
+                    let _ = started.send(());
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    ended.fetch_add(1, Ordering::SeqCst);
+                    RefreshOutcome::Superseded
+                };
+                refresher.run(&account(), &credential("one"), job).await
+            })
+        };
+        running.await.expect("the job runs");
+        caller.abort();
+        refresher.settle().await;
+        assert_eq!(ended.load(Ordering::SeqCst), 1, "the job ran to its end");
+
+        let starts = Arc::default();
+        let late = refresh(&refresher, "two", &starts, RefreshOutcome::Superseded).await;
+        assert!(matches!(late, RefreshOutcome::Failed { status: None }));
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_panics_fails_its_callers_and_blocks_nobody() {
+        let refresher = RefreshCoalescer::new();
+        let died = refresher
+            .run(&account(), &credential("one"), || async { panic!("test") })
+            .await;
+        assert!(matches!(died, RefreshOutcome::Failed { status: None }));
+        let starts = Arc::default();
+        refresh(&refresher, "one", &starts, RefreshOutcome::Superseded).await;
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        refresher.settle().await;
+    }
+
+    #[test]
+    fn a_failing_account_waits_longer_each_time_until_its_credential_changes() {
+        let retries = RefreshRetries::default();
+        let (a, old, new) = (account(), credential("old"), credential("new"));
+        let mut now = Instant::now();
+        assert!(!retries.is_waiting(&a, &old, now));
+        for minutes in [15, 30, 60, 120, 120] {
+            let wait = retries.failed(&a, &old, now);
+            assert_eq!(wait, Duration::from_secs(minutes * 60));
+            assert!(retries.is_waiting(&a, &old, now + wait - Duration::from_secs(1)));
+            assert!(!retries.is_waiting(&a, &old, now + wait));
+            assert!(
+                !retries.is_waiting(&a, &new, now),
+                "a new login starts over"
+            );
+            now += wait;
+        }
+        assert_eq!(retries.failed(&a, &new, now), RETRY_WAIT_FIRST);
+    }
+}
