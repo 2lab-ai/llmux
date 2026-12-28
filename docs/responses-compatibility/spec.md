@@ -322,6 +322,14 @@ llmux logs `codex did not read reasoning this request sent back` with the reason
 `prefix_mismatch` (the history before the item changed), `organization_mismatch` (another
 account), or [another one from OpenAI's list](https://developers.openai.com/api/docs/guides/reasoning).
 
+**The reasoning of every turn is asked for (2026-12-29).** GPT-5.6 and later get
+`reasoning.context: "all_turns"`, as from the Codex client (`use_responses_lite` in
+openai/codex `models.json`, `build_reasoning` in `client.rs`, @ rust-v0.179.0). The backend
+chooses the same without a value: each of the 11 models reported `all_turns` (one request per
+model, 2026-12-29). Saying it matters only if that default changes. The client's source calls
+the default `current_turn`, with which a model loses its earlier reasoning at every new user
+message. `gpt-5.5` gets no value from either client.
+
 **`prompt_cache_key` and `session-id` are keyed by the shared prefix (issue #240,
 2026-11-10).** codex sends one key as both — the codex CLI's source notes that "ChatGPT
 derives cache affinity from the Responses session-id header". The key is
