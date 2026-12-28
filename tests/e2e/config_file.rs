@@ -21,12 +21,9 @@ fn add_settings_of_a_newer_version(proxy: &Proxy) {
 fn assert_settings_of_the_newer_version(file: &Value) {
     assert_eq!(file["new_section"], json!({"on": true, "list": [1, 2]}));
     assert_eq!(file["scheduler"]["new_limit"], 0.5);
-    let accounts = file["accounts"].as_array().expect("accounts");
-    let noted: Vec<_> = accounts
-        .iter()
-        .filter_map(|a| Some((a["name"].as_str()?, a["new_note"].as_str()?)))
-        .collect();
-    assert_eq!(noted, [("b", "b only")]);
+    assert!(file["accounts"][0].get("new_note").is_none());
+    assert_eq!(file["accounts"][1]["name"], "b");
+    assert_eq!(file["accounts"][1]["new_note"], "b only");
 }
 
 #[tokio::test]

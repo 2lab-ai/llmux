@@ -98,10 +98,11 @@ async fn a_codex_client_that_leaves_before_the_response_headers_ends_its_row() {
 async fn a_client_that_leaves_while_its_answer_is_collected_ends_its_row() {
     let mock = MockUpstream::spawn().await;
     // The first bytes come at once, the rest never does.
+    mock.hold_streams(true);
     mock.push(ScriptedResponse::Sse {
         body: CODEX_RESPONSES_SSE.into(),
         chunk_size: 64,
-        chunk_delay: Duration::from_secs(3_600),
+        chunk_delay: Duration::ZERO,
         seven_day: None,
         content_type: true,
         extra_headers: [
@@ -159,14 +160,8 @@ async fn a_request_no_account_can_serve_ends_its_row() {
 #[tokio::test]
 async fn a_streamed_request_ends_with_its_stream() {
     let mock = MockUpstream::spawn().await;
-    mock.push(ScriptedResponse::Sse {
-        body: CODEX_RESPONSES_SSE.into(),
-        chunk_size: 400,
-        chunk_delay: Duration::from_millis(300),
-        seven_day: None,
-        content_type: true,
-        extra_headers: Vec::new(),
-    });
+    mock.hold_streams(true);
+    mock.push(ScriptedResponse::sse_plain(CODEX_RESPONSES_SSE, 400));
     let config = codex_config(&mock, vec![codex_account("cx", "at-codex")]);
     let proxy = Proxy::spawn_config(config).await;
     let turn =
@@ -177,6 +172,7 @@ async fn a_streamed_request_ends_with_its_stream() {
     let doc = dashboard(&proxy).await;
     assert_eq!(in_progress(&doc), 1, "still streaming: {}", doc["activity"]);
 
+    mock.hold_streams(false);
     while reply.chunk().await.expect("chunk").is_some() {}
     let doc = accounting_doc(&proxy).await;
     assert_eq!(in_progress(&doc), 0);

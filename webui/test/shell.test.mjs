@@ -119,8 +119,7 @@ function detailRenderer() {
   const source = name => readFileSync(new URL('../public/' + name + '.js', import.meta.url), 'utf8');
   for (const name of ['core', 'ccview']) runInNewContext(source(name), context);
   context.window.X.watchMarks = () => {};
-  context.requestState = shell.requestState;
-  const create = runInNewContext(source('detail').replace(/^import .*;$/gm, '').replace(/^export /gm, '') + '\ncreateDetail', context);
+  const create = runInNewContext(source('detail').replace(/^export /gm, '') + '\ncreateDetail', context);
   return { get, create };
 }
 
@@ -295,7 +294,7 @@ test('a cut raw record loses its newest messages, and the detail says so', () =>
   const source = readFileSync(new URL('../public/detail.js', import.meta.url), 'utf8');
   const context = { window: {} };
   runInNewContext(readFileSync(new URL('../public/core.js', import.meta.url), 'utf8'), context);
-  const recordSource = runInNewContext(source.replace(/^import .*;$/gm, '').replace(/^export /gm, '') + '\nrecordSource', context);
+  const recordSource = runInNewContext(source.replace(/^export /gm, '') + '\nrecordSource', context);
   assert.equal(recordSource({ source: 'raw-io', rawRef: { id: 7 }, truncated: chat.truncated }), 'llmux 원문 (가장 최근 요청 #7, 뒷부분 잘림)');
   assert.equal(recordSource({ source: 'raw-io', rawRef: { id: 7 } }), 'llmux 원문 (가장 최근 요청 #7)');
 });
@@ -304,17 +303,15 @@ test('request filters distinguish inflight, failures, empty results and each ing
   const doc = { activity: { in_flight: [{ id: 1, started_at_ms: 100, model: 'Gpt', endpoint: 'google' }],
     completed: [{ id: 2, status: 200, duration_ms: 20, at_ms: 50, endpoint: 'open_ai', tokens: { output: 50 } },
       { id: 3, status: 401, at_ms: 80, duration_ms: 1000, account: 'codex:a', tokens: { output: 10 } },
-      { id: 4, status: 200, aborted: true, at_ms: 70, duration_ms: 40 },
-      { id: 5, status: 499, at_ms: 40, duration_ms: 40 }] } }; // the client hung up: over, not failed
+      { id: 4, status: 200, aborted: true, at_ms: 70, duration_ms: 40 }] } };
   const ids = opts => activityRows(doc, opts).map(r => r.id);
-  assert.deepEqual(ids({}), [1, 3, 4, 2, 5]);
-  assert.deepEqual(ids({ status: 'done' }), [2, 5]);
-  assert.deepEqual(ids({ sort: 'output' }), [2, 3, 1, 4, 5]);
+  assert.deepEqual(ids({}), [1, 3, 4, 2]);
+  assert.deepEqual(ids({ sort: 'output' }), [2, 3, 1, 4]);
   assert.deepEqual(ids({ status: 'failed' }), [3, 4]);
   assert.deepEqual(ids({ status: 'running', q: 'GPT' }), [1]);
   assert.deepEqual(ids({ q: 'nope' }), []);
   assert.deepEqual(ids({ q: 'CODEX:' }), [3]);
-  assert.deepEqual(activityRows(doc, {}).map(requestOrigin), ['Google', 'Anthropic', 'Anthropic', 'OpenAI', 'Anthropic']);
+  assert.deepEqual(activityRows(doc, {}).map(requestOrigin), ['Google', 'Anthropic', 'Anthropic', 'OpenAI']);
   assert.equal(sessionIdOf({ user_id: JSON.stringify({ session_id: sid }) }), sid);
   assert.equal(sessionIdOf({ user_id: 'not valid' }), null);
   assert.equal(sessionIdOf({ user_id: '{"session_id":"../api"}' }), null);
@@ -421,7 +418,7 @@ test('the board says when a cost uses a default rate, to administrators only', (
 function requestRenderer() {
   // Exercise the actual row renderer without loading the browser-only icon bundle.
   const source = readFileSync(new URL('../public/activity.js', import.meta.url), 'utf8');
-  const context = { window:{}, icon:() => '', requestOrigin, requestState: shell.requestState, sessionIdOf };
+  const context = { window:{}, icon:() => '', requestOrigin, sessionIdOf };
   runInNewContext(readFileSync(new URL('../public/core.js', import.meta.url), 'utf8'), context);
   return runInNewContext(source.replace(/^import .*;$/gm, '').replace(/^export /gm, '') + '\n({requestRow, copyText})', context);
 }
@@ -444,6 +441,8 @@ test('the request table and copied rows distinguish partial prices, unknowns and
     if (tokens?.input === 0 && !tokens.missing) assert.ok(html.includes('<dt>입력</dt><dd>0</dd>'));
     assert.ok(copyText([row]).endsWith(`\t${output}\t${cost}`));
   }
+  const left = { id: 5, at: 1000, at_ms: 1000, status: 499 };
+  assert.match(copyText([left]), /\t중단\t/, 'the client hung up');
 });
 
 test('request actions keep distinct focus targets when polling changes row order and duration', () => {

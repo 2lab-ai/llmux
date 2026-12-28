@@ -1,12 +1,12 @@
 import { icon } from '/ui/icons.js';
-import { activityRows, pageOf, requestOrigin, requestState, sessionIdOf } from './shell.js';
+import { activityRows, pageOf, requestOrigin, sessionIdOf } from './shell.js';
 
 const X = window.X;
 const E = X.esc;
 const $ = id => document.getElementById(id);
 const kinds = { user: '지시', sdk: 'SDK', subagent: '에이전트', count: '토큰 계산', title: '제목', status: '상태',
   other: '응답', suggest: '입력 제안', progress: '진행 요약', compact: '압축', security: '안전 검토', summary: '요약', quota: '한도', recap: '요약', audit: '감사' };
-const statusOf = row => row.live ? '실행 중' : row.aborted || row.status === 499 ? '중단' : row.status ?? '—';
+const statusOf = row => row.live ? '실행 중' : row.aborted || row.status === 499 ? '중단' : row.status ?? '—'; // 499: the client hung up
 const kindOf = row => kinds[row.msg_kind] || row.msg_kind || row.kind_detail || '요청';
 const rawAvailable = r => !r.live && Number.isSafeInteger(r.id) && Number.isSafeInteger(r.at_ms);
 const time = r => X.time(r.at);
@@ -19,7 +19,7 @@ function copyText(rows) {
 }
 
 function requestRow(row, index, expanded) {
-  const status = requestState(row);
+  const status = row.live ? 'running' : row.status >= 400 || row.aborted ? 'failed' : 'done';
   const raw = rawAvailable(row);
   // The detail controls occupy a sibling row. A page index can move on every poll.
   const target = part => `data-request-target="${E(keyOf(row))}:${part}"`;
@@ -96,7 +96,7 @@ export function createActivity(ctx) {
     if (!data || !active) return;
     const all = activityRows(data, { ...filters, status: '' });
     const counts = { all: all.length, running: 0, done: 0, failed: 0 };
-    for (const r of all) counts[requestState(r)]++;
+    for (const r of all) counts[r.live ? 'running' : r.aborted || r.status >= 400 ? 'failed' : 'done']++;
     for (const button of $('a-status').children) {
       const key = button.dataset.filter;
       button.setAttribute('aria-pressed', String(key === (filters.status || 'all')));
