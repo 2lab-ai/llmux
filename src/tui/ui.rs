@@ -2637,6 +2637,7 @@ impl GradientCfg {
     }
 }
 
+#[cfg(test)]
 impl Default for GradientCfg {
     fn default() -> Self {
         Self::from_config(&crate::config::TuiGradient::default())

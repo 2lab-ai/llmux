@@ -197,6 +197,7 @@ impl Lane {
     }
 }
 
+#[cfg(test)]
 impl From<Option<BackendGroup>> for Lane {
     fn from(group: Option<BackendGroup>) -> Self {
         Self::shared(group)
@@ -1418,12 +1419,6 @@ pub struct PoolSnapshot {
 #[derive(Clone)]
 pub struct AccountPool {
     inner: Arc<RwLock<PoolState>>,
-}
-
-impl std::fmt::Debug for AccountPool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AccountPool").finish_non_exhaustive()
-    }
 }
 
 /// No account is currently usable. Carries WHY (issue #71): a transient

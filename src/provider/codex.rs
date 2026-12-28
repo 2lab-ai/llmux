@@ -47,9 +47,7 @@ pub const CODEX_MODEL: &str = "gpt-5.6-sol";
 /// Request-shaping knobs for the Responses request, sourced from
 /// `config.codex`. They mirror exactly what the codex CLI sets on the wire:
 /// the model slug, `service_tier: "priority"` when `fast`, and a
-/// `reasoning.effort` value. [`Default`] reproduces the original behavior
-/// (pinned [`CODEX_MODEL`], no fast tier, backend-default effort) so existing tests
-/// and the bare `new` constructor are unaffected.
+/// `reasoning.effort` value.
 #[derive(Debug, Clone)]
 pub struct CodexShape {
     /// Model slug requested upstream.
@@ -67,6 +65,7 @@ pub struct CodexShape {
     pub effort: Option<String>,
 }
 
+#[cfg(test)]
 impl Default for CodexShape {
     fn default() -> Self {
         Self {

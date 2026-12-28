@@ -116,7 +116,7 @@ export const bucketOf = c => c.status === 'running' ? 'running'
 export const statusName = c => ({ running: '실행 중', waiting: '입력 대기', stalled: '도구 대기', idle: '유휴', past: '지난 작업' }[c.status] || '지난 작업');
 // Flags come with administrator cards only: some name a cost, and the member summary has no such field.
 // They ask for a look while the work is active. The status already says 도구 대기, so 'stuck' adds no text.
-export const needsLook = c => bucketOf(c) !== 'done' && c.flags?.length > 0;
+const needsLook = c => bucketOf(c) !== 'done' && c.flags?.length > 0;
 export const flagsOf = c => (c.flags || []).filter(f => f.id !== 'stuck');
 const flagGlyphs = { long: 'clock', context: 'context' };
 const matches = (fields, q) => fields.some(value => String(value ?? '').normalize().toLowerCase().includes(q));

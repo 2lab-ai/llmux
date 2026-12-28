@@ -7,8 +7,8 @@ use llmux_islands_core::{
 };
 use llmux_islands_linux::{
     settings::{ApiKey, LocalSettings},
-    ControllerConfig, ControllerModel, PlatformRequest, DASHBOARD_POLL_INTERVAL, DEFAULT_ENDPOINT,
-    LOGIN_DEADLINE, LOGIN_POLL_INTERVAL,
+    ControllerConfig, ControllerModel, PlatformRequest, DEFAULT_ENDPOINT, LOGIN_DEADLINE,
+    LOGIN_POLL_INTERVAL,
 };
 use serde_json::Value;
 
@@ -565,7 +565,6 @@ fn dashboard_polling_is_single_flight_and_stale_results_do_not_mutate_state() {
 
 #[test]
 fn polling_cadence_and_deadline_are_bounded() {
-    assert_eq!(DASHBOARD_POLL_INTERVAL, Duration::from_secs(10));
     assert!(LOGIN_POLL_INTERVAL >= Duration::from_secs(1));
     assert!(LOGIN_POLL_INTERVAL <= Duration::from_secs(5));
     assert_eq!(LOGIN_DEADLINE, Duration::from_secs(5 * 60));

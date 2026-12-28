@@ -1009,10 +1009,6 @@ fn serialize_transition(
     Ok((state, effects))
 }
 
-fn serialize_state(bridge: &BridgeCore) -> Result<Vec<u8>, BridgeError> {
-    serde_json::to_vec(&bridge.canonical_state()).map_err(|_| BridgeError::internal())
-}
-
 unsafe fn input_bytes<'a>(
     input: *const u8,
     len: usize,
@@ -1250,31 +1246,6 @@ pub unsafe extern "C" fn llmux_islands_bridge_apply_dashboard(
             let (state, effects) = serialize_transition(&bridge, &effects)?;
             write_output(out_state_json, state)?;
             write_output(out_effects_json, effects)?;
-            Ok(())
-        })
-    }
-}
-
-/// Serialize the current canonical UiState without performing a transition.
-///
-/// # Safety
-/// The handle must be live and a non-null state output must point to writable
-/// storage. `out_error`, when non-null, must also be writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn llmux_islands_bridge_state_json(
-    bridge: *mut LlmuxIslandsBridge,
-    out_state_json: *mut LlmuxIslandsOwnedBytes,
-    out_error: *mut LlmuxIslandsOwnedBytes,
-) -> LlmuxIslandsStatus {
-    // SAFETY: The output struct is caller-owned writable storage.
-    unsafe {
-        clear_output(out_state_json);
-        ffi_boundary(out_error, || {
-            if out_state_json.is_null() {
-                return Err(BridgeError::invalid_argument("state output is required"));
-            }
-            let bridge = lock_bridge(bridge)?;
-            write_output(out_state_json, serialize_state(&bridge)?)?;
             Ok(())
         })
     }

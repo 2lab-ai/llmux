@@ -57,7 +57,6 @@ fn every_statistics_surface_has_an_explicit_renderer() {
     }
 
     for marker in [
-        "property alias snapshotReceiptTarget: receiptEvidenceSection",
         "function renderedVerificationReceiptCount()",
         "Verification receipts",
     ] {

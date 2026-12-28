@@ -67,11 +67,6 @@ LlmuxIslandsStatus llmux_islands_bridge_apply_dashboard(
     LlmuxIslandsOwnedBytes *out_effects_json,
     LlmuxIslandsOwnedBytes *out_error);
 
-LlmuxIslandsStatus llmux_islands_bridge_state_json(
-    LlmuxIslandsBridge *bridge,
-    LlmuxIslandsOwnedBytes *out_state_json,
-    LlmuxIslandsOwnedBytes *out_error);
-
 /* Null-safe. Concurrent use and destruction of the same handle is forbidden. */
 void llmux_islands_bridge_free(LlmuxIslandsBridge *bridge);
 

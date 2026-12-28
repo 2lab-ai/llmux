@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
 import { SessionIndex } from '../lib/sessions.mjs';
-import { avgPerRequest, priceRow, solveRates } from '../lib/pricing.mjs';
+import { avgPerRequest, rowQuote, solveRates } from '../lib/pricing.mjs';
 
 const model = 'claude-opus-5-5';
 const sessionId = '40db15d3-b714-404c-a246-91500216eaf1';
@@ -37,7 +37,7 @@ test('a partial main turn keeps its measured cost, not a made-up context or a ne
     assert.equal(c.tokens_in + c.tokens_out, 1013000);
     assert.equal(c.costIncomplete, true);
     close(c.costEst, 4.1);
-    close(ix.bucketCost(hour(ix)), 4.1);
+    close(ix.bucketQuote(hour(ix)).cost, 4.1);
   }
 });
 
@@ -52,7 +52,7 @@ test('mixed hour prices only historical counters, including their own sub-usage 
   // Rates can arrive after history. $4 exact + $0.0335 standard + $0.016 fast.
   ix.rates.set(model, rates);
   ix.rates.set(`${model}|fast`, { ...rates, in: 8e-6 });
-  close(ix.bucketCost(hour(ix)), 4.0495);
+  close(ix.bucketQuote(hour(ix)).cost, 4.0495);
   close(ix.card(ix.get(sessionId)).costEst, 4.0495);
 });
 
@@ -67,7 +67,7 @@ test('live price supersedes a matching history estimate once, in either arrival 
     const bucket = hour(ix);
     assert.equal(bucket.n, 1);
     assert.equal(ix.rowsFor(sessionId).length, 1);
-    close(ix.bucketCost(bucket), price);
+    close(ix.bucketQuote(bucket).cost, price);
     close(ix.card(ix.get(sessionId)).costEst, price);
   }
 });
@@ -85,14 +85,14 @@ test('persisted quotes replay; a current dashboard price replaces them without c
     ix.rates.set(model, rates);
     if (historyFirst) {
       await ix.loadHistory(file);
-      close(ix.bucketCost(hour(ix)), 3.004);
+      close(ix.bucketQuote(hour(ix)).cost, 3.004);
       close(ix.card(ix.get(sessionId)).costEst, 3.004);
       ix.addRow({ ...stored, tenant: 'other', user_id: null, cost_usd: 9 });
       const other = ix.hourly.get('other').get(0);
       assert.equal(other.n, 1);
-      close(ix.bucketCost(other), 9);
+      close(ix.bucketQuote(other).cost, 9);
       assert.equal(hour(ix).n, 3);
-      close(ix.bucketCost(hour(ix)), 3.004);
+      close(ix.bucketQuote(hour(ix)).cost, 3.004);
     }
     const live = { ...stored, cost_usd: 0 };
     ix.addRow(live);
@@ -100,7 +100,7 @@ test('persisted quotes replay; a current dashboard price replaces them without c
     ix.addRow(live);
     assert.equal(hour(ix).n, 3);
     assert.equal(ix.rowsFor(sessionId).length, 3);
-    close(ix.bucketCost(hour(ix)), 0.004);
+    close(ix.bucketQuote(hour(ix)).cost, 0.004);
     close(ix.card(ix.get(sessionId)).costEst, 0.004);
   }
 });
@@ -123,7 +123,7 @@ test('reused request ids never move charges between hours, sessions or tenants',
     for (const [tenant, h, amount] of [['k', 0, cost_usd], ['k', 1, 1], ['other', 1, 9]]) {
       const bucket = ix.hourly.get(tenant).get(h);
       assert.equal(bucket.n, 1);
-      close(ix.bucketCost(bucket), amount);
+      close(ix.bucketQuote(bucket).cost, amount);
     }
   }
 });
@@ -140,7 +140,7 @@ test('web restart after dashboard eviction keeps the request quote despite a new
     ix.ingest({ activity: { completed }, usage_stats: [{ model, gran: 'hour', priced: true, cost_usd: 0, tokens_in: 1e6 }] });
     assert.equal(ix.rates.get(model).in, 0);
     assert.equal(hour(ix).n, 1);
-    close(ix.bucketCost(hour(ix)), 4);
+    close(ix.bucketQuote(hour(ix)).cost, 4);
     close(ix.card(ix.get(sessionId)).costEst, 4);
   }
 });
@@ -201,8 +201,8 @@ test('partial main and sub-inference quotes survive replay and live updates with
     ix.rates.set(model, rates);
     ix.rates.set('unknown', rates);
     ix.avg.set('unknown', 99);
-    close(priceRow(main, ix.rates, ix.avg), 4);
-    close(priceRow(sub, ix.rates, ix.avg), 2);
+    close(rowQuote(main, ix.rates, ix.avg).cost, 4);
+    close(rowQuote(sub, ix.rates, ix.avg).cost, 2);
     check(6, true);
     ix.addRow({ ...main, priced: true }); // same dollar amount, but now complete
     ix.addRow({ ...main, priced: true });
@@ -320,15 +320,15 @@ test('a live subtotal replaces only its legacy estimate, leaving free and unquot
   ix.addRow(legacy);
   ix.addRow({ ...legacy, id: 2 });
   ix.addRow({ ...legacy, id: 3, priced: true, cost_usd: 0 });
-  close(ix.bucketCost(hour(ix)), 8);
+  close(ix.bucketQuote(hour(ix)).cost, 8);
   const partial = { ...legacy, _hist: false, priced: false, cost_usd: 3, sub_usage: [{ model: 'extra', tokens: { input: 100 } }] };
   ix.addRow(partial);
   ix.addRow(partial);
-  close(ix.bucketCost(hour(ix)), 7);
+  close(ix.bucketQuote(hour(ix)).cost, 7);
   close(ix.card(ix.get(sessionId)).costEst, 7);
   assert.equal(ix.card(ix.get(sessionId)).costIncomplete, true);
   ix.addRow({ ...partial, priced: true, cost_usd: 0 });
-  close(ix.bucketCost(hour(ix)), 4);
+  close(ix.bucketQuote(hour(ix)).cost, 4);
   assert.equal(ix.card(ix.get(sessionId)).costIncomplete, false);
 });
 
@@ -339,12 +339,12 @@ test('missing daemon prices are estimated; explicit zeroes remain authoritative'
   ix.rates.set(model, rates);
   ix.addRow(missing);
   ix.addRow(free);
-  close(priceRow(missing, ix.rates), 0.04);
-  close(priceRow(free, ix.rates), 0);
-  close(ix.bucketCost(hour(ix)), 0.04);
+  close(rowQuote(missing, ix.rates).cost, 0.04);
+  close(rowQuote(free, ix.rates).cost, 0);
+  close(ix.bucketQuote(hour(ix)).cost, 0.04);
   close(ix.card(ix.get(sessionId)).costEst, 0.04);
   ix.addRow({ ...missing, priced: true });
-  close(ix.bucketCost(hour(ix)), 0);
+  close(ix.bucketQuote(hour(ix)).cost, 0);
   close(ix.card(ix.get(sessionId)).costEst, 0);
 });
 
@@ -386,7 +386,7 @@ test('partial hours solve measured classes but cannot establish unseen output ra
   ix.ingest({ usage_stats: [sample] });
   const card = () => ix.card(ix.get(sessionId), 2000);
   close(card().costEst, 12);
-  close(ix.bucketCost(hour(ix)), 12);
+  close(ix.bucketQuote(hour(ix)).cost, 12);
   assert.equal(card().costIncomplete, false);
   ix.addRow({ ...row, id: 2, tokens: { output: 1 } });
   close(card().costEst, 12);
@@ -409,7 +409,7 @@ test('new partial samples cannot erase an independently recoverable rate', () =>
     assert.equal(card().costIncomplete, false);
     ix.addRow({ ...row, id: 2, tokens: { input: 1e6, output: 50000 } });
     close(card().costEst, 8);
-    close(ix.bucketCost(hour(ix)), 8);
+    close(ix.bucketQuote(hour(ix)).cost, 8);
     assert.equal(card().costIncomplete, true);
   }
   // The two inseparable columns come before the independently known one.
@@ -475,7 +475,7 @@ test('no session: charge averages only on unpriced requests with usage, never su
   ix.addRow({ ...hist, cost_usd: 0.25 });
   assert.equal(hour(ix).n, 3);
   assert.equal(hour(ix).err, 1);
-  close(ix.bucketCost(hour(ix)), 2.25);
+  close(ix.bucketQuote(hour(ix)).cost, 2.25);
 });
 
 test('unquoted dispatched failures stay incomplete across replay until a matching live quote arrives', async t => {
@@ -575,7 +575,7 @@ test('unquoted activity cannot inherit another provider’s average or model rat
       assert.deepEqual(amounts.map(r => r.cost), [5, 2, 0, 0, solve ? 4 : 2]);
       assert.deepEqual(amounts.map(r => r.costIncomplete), [false, false, true, true, !solve]);
       assert.deepEqual(amounts.map(r => !!r.group_rate), [true, true, false, false, true]);
-      assert.equal(ix.bucketCost(hour(ix)), solve ? 11 : 9);
+      assert.equal(ix.bucketQuote(hour(ix)).cost, solve ? 11 : 9);
       assert.equal(ix.card(ix.get(sessionId), 2000).costEst, solve ? 11 : 9);
     }
   }
@@ -611,7 +611,7 @@ test('legacy estimates carry the provider default through nested usage, averages
     assert.deepEqual([card.costEst, card.group_rate, bucket.cost, bucket.group_rate], [5, true, 5, true]);
   }
   ix.addRow({ ...row, id: 2, price_class: { non_inference: true }, sub_usage: [original] });
-  assert.equal(ix.bucketCost(hour(ix)), 10);
+  assert.equal(ix.bucketQuote(hour(ix)).cost, 10);
   assert.equal(ix.quote(ix.rowsFor(sessionId).find(r => r.id === 2)).group_rate, true);
   ix.ingest({ model_usage: [{ ...usage, group_rate: false }], usage_stats: [] });
   assert.equal(ix.card(ix.get(sessionId)).group_rate, false);

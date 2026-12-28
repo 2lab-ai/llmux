@@ -54,18 +54,13 @@ final class IslandUsageModel: ObservableObject {
     @Published var windowed: [LlmuxDashboardWindowed] = []
     @Published var activity: LlmuxDashboardActivity?
 
-    /// exception-beacon: the ONE worst exception the closed label shows
-    /// (offline > AUTH N > LIMIT N > low-quota > debounced degraded > none)
-    /// and the open panel's NEEDS ATTENTION rows — both from the same
-    /// [`GlanceResolver`] run, so the two surfaces can never disagree.
-    @Published var glance: GlanceSignal = .none
+    /// The last poll got no answer: the closed label says so instead of
+    /// showing (stale) session counts.
+    @Published var isOffline = false
+    /// The open panel's NEEDS ATTENTION rows ([`GlanceResolver`]).
     @Published var attention: [GlanceAttention] = []
-    /// The owner's `_` / `x` choices on the NEEDS ATTENTION rows. Panel-only:
-    /// the closed chip still reports the worst exception.
+    /// The owner's `_` / `x` choices on the NEEDS ATTENTION rows.
     @Published private(set) var attentionTriage = AttentionTriage.load()
-    /// Consecutive polls with an explicit degraded account (closed-chip
-    /// debounce; resets to 0 the moment no account reports degraded).
-    private var degradedStreak = 0
 
     /// U11/U13 health count: `auth_failed` accounts + accounts over 90% quota
     /// (`DashboardHealth.Summary.total`). Drives the banner AND the closed
@@ -303,9 +298,8 @@ final class IslandUsageModel: ObservableObject {
         windowed = []
         activity = nil
         attention = []
-        glance = .none
+        isOffline = false
         healthWarningCount = 0
-        degradedStreak = 0
         claudeInFlight = 0
         codexInFlight = 0
         grokInFlight = 0
@@ -562,32 +556,24 @@ final class IslandUsageModel: ObservableObject {
         })
     }
 
-    /// Run the beacon resolver over one Rust-accepted poll or an offline
-    /// failure. Demo mode maps account names onto the same stable fakes the
+    /// Take the closed label's offline state and the attention rows from one
+    /// Rust-accepted poll or an offline failure. Demo mode maps account names onto the same stable fakes the
     /// tiles use, so an attention row never leaks a real email into a recording.
     private func updateGlance(
         records: [LlmuxAccountRecord],
         offline: Bool,
         identity: @escaping (Int, String) -> String = { _, name in name }
     ) {
-        if !offline, records.contains(where: { $0.status == "degraded" }) {
-            degradedStreak += 1
-        } else {
-            degradedStreak = 0
-        }
-        let output = GlanceResolver.resolve(
+        isOffline = offline
+        attention = GlanceResolver.resolve(
             records: records,
-            offline: offline,
-            degradedStreak: degradedStreak,
             displayName: { index, name in
                 DemoMode.isActive ? DemoMode.fakeEmail(index: index) : name
             },
             identity: identity
         )
-        glance = output.signal
-        attention = output.attention
         // Only an online poll can say a condition cleared (AttentionTriage).
-        if attentionTriage.observe(output.attention, online: !offline) {
+        if attentionTriage.observe(attention, online: !offline) {
             attentionTriage.save()
         }
     }

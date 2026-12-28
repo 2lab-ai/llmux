@@ -85,6 +85,7 @@ pub struct GrokShape {
     pub effort: Option<String>,
 }
 
+#[cfg(test)]
 impl Default for GrokShape {
     fn default() -> Self {
         Self {

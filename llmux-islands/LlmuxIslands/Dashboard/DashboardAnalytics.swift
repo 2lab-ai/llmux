@@ -438,8 +438,6 @@ enum ActivityEndpointOrigin: Equatable {
 struct ActivityRowModel: Equatable {
     /// Incoming API protocol; provider/model do not decide row background.
     let endpointOrigin: ActivityEndpointOrigin
-    var isOpenAIEndpoint: Bool { endpointOrigin == .openAI }
-    var isGoogleEndpoint: Bool { endpointOrigin == .google }
     /// Relative age ("5m").
     let time: String
     /// Raw HTTP status for the view's color mapping; `nil` renders blank.

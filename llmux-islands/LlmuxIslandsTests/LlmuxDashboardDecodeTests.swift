@@ -105,7 +105,7 @@ final class LlmuxDashboardDecodeTests: XCTestCase {
         // `completed` is a kind-tagged enum on the wire — request AND note
         // rows must both decode (a note row would otherwise sink the doc).
         XCTAssertEqual(dash.activity.completed.count, 3)
-        let requests = dash.activity.completed.filter(\.isRequest)
+        let requests = dash.activity.completed.filter { $0.kind == "request" }
         XCTAssertEqual(requests.count, 2)
         XCTAssertEqual(requests[0].status, 200)
         XCTAssertEqual(try XCTUnwrap(requests[0].tokens).input, 106)
@@ -190,7 +190,7 @@ final class LlmuxDashboardDecodeTests: XCTestCase {
         XCTAssertEqual(dash.accounts.count, 3)
         XCTAssertNil(dash.accounts[0].fableWeekly)
         XCTAssertNil(dash.activity.inFlight[0].group)
-        let request = try XCTUnwrap(dash.activity.completed.first(where: \.isRequest))
+        let request = try XCTUnwrap(dash.activity.completed.first { $0.kind == "request" })
         XCTAssertNil(request.costUsd)
         XCTAssertEqual(request.status, 200)
     }
