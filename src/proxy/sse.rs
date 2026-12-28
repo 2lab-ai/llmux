@@ -1403,7 +1403,9 @@ pub trait SseTransform: Send {
         false
     }
 
-    /// Upstream ended (cleanly or not) — flush any termination events.
+    /// Upstream ended (cleanly or not) — flush any termination events. An answer
+    /// that is not whole must end with an error event here, unless it had one: the
+    /// relay takes an answer without one for whole.
     fn on_end(&mut self) -> Vec<u8>;
 
     /// Provider measurements, independent of client delivery.
@@ -1426,7 +1428,8 @@ pub trait SseTransform: Send {
 ///   full-payload tee).
 /// - `upstream_captured` — the first `raw_capture_limit` UPSTREAM bytes,
 ///   verbatim as they arrived BEFORE transformation (the raw viewer's
-///   api→proxy payload; 4-payload UI-8).
+///   api→proxy payload; 4-payload UI-8). They end with the answer: a `[DONE]`
+///   that comes after it is not waited for.
 ///
 /// The first two are filled from the same emitted output, capped
 /// independently; the third observes the inbound chunks. Each emitted chunk is
@@ -1498,6 +1501,8 @@ where
             }
         }
         timing.on_stream_end();
+        // Before `on_end`, which also finishes an answer that nobody waits for.
+        let answered = transform.done();
         let tail = Bytes::from(transform.on_end());
         if !tail.is_empty() && !timing.client_gone {
             if tx.send(Ok(tail.clone())).await.is_ok() {
@@ -1521,19 +1526,29 @@ where
             &transform,
             timing,
         );
-        if transform.done() {
+        // Any other stream is dropped here, and that cancels what the client no
+        // longer wants.
+        if answered {
             drain(stream);
         }
     });
     axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
 }
 
+/// How long [`drain`] waits for the end of a connection. Of 696 recorded answers of
+/// the Codex backend none took more than 0.2 s (2026-12-28). When a provider keeps
+/// its connections open, no more of them are held here than there were answers in
+/// the last second.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Read what comes after an answer. A connection that was not read to its end is
 /// closed, and the next request would have to open a new one.
 pub(super) fn drain<T, E>(
     mut rest: impl tokio_stream::Stream<Item = Result<T, E>> + Unpin + Send + 'static,
 ) {
-    tokio::spawn(async move { while let Some(Ok(_)) = rest.next().await {} });
+    tokio::spawn(tokio::time::timeout(DRAIN, async move {
+        while let Some(Ok(_)) = rest.next().await {}
+    }));
 }
 
 fn capture(captured: &mut Vec<u8>, chunk: &[u8], limit: usize) {
@@ -1734,13 +1749,15 @@ mod tests {
         );
     }
 
-    /// The client has its answer, and goes on, while the connection is still open.
-    /// The rest is read all the same: only then is the connection used again.
-    #[tokio::test]
-    async fn what_follows_an_answer_is_read_without_the_client() {
-        let answer = Bytes::from_static(b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n");
+    /// A converted answer over a connection that the test holds open.
+    fn over_open_connection(
+        events: &'static [u8],
+    ) -> (
+        tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+        axum::body::Body,
+    ) {
         let (connection, rest) = tokio::sync::mpsc::channel(1);
-        let stream = tokio_stream::iter([Ok::<_, std::io::Error>(answer)])
+        let stream = tokio_stream::iter([Ok(Bytes::from_static(events))])
             .chain(tokio_stream::wrappers::ReceiverStream::new(rest));
         let body = transform_body(
             http::Response::new(reqwest::Body::wrap_stream(stream)).into(),
@@ -1750,8 +1767,21 @@ mod tests {
             |_: &str| {},
             |_, _, _, _, _, _, _| {},
         );
+        (connection, body)
+    }
+
+    const DONE: &[u8] = b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n";
+    const DELTA: &[u8] = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
+
+    /// The client has its answer, and goes on, while the connection is still open.
+    /// The rest is read all the same, so that the connection is used again, but not
+    /// for long.
+    #[tokio::test]
+    async fn what_follows_an_answer_is_read_without_the_client() {
+        let soon = Duration::from_secs(5);
+        let (connection, body) = over_open_connection(DONE);
         let client = axum::body::to_bytes(body, 8192);
-        let body = tokio::time::timeout(Duration::from_secs(5), client)
+        let body = tokio::time::timeout(soon, client)
             .await
             .expect("the last event ends it")
             .expect("body");
@@ -1760,6 +1790,25 @@ mod tests {
             let late = Ok(Bytes::from_static(b"data: [DONE]\n\n"));
             connection.send(late).await.expect("somebody reads");
         }
+        let given_up = tokio::time::timeout(soon, connection.closed());
+        given_up
+            .await
+            .expect("a connection that stays open is let go");
+    }
+
+    /// The client left in the middle of an answer. Reading on would let the provider
+    /// finish what nobody wants, at the account's cost.
+    #[tokio::test]
+    async fn an_answer_that_nobody_waits_for_is_cancelled() {
+        let (connection, body) = over_open_connection(DELTA);
+        let mut body = body.into_data_stream();
+        body.next().await.expect("an event").expect("bytes");
+        drop(body);
+        let cancelled = async { while connection.send(Ok(DELTA.into())).await.is_ok() {} };
+        let at_once = DRAIN / 2;
+        tokio::time::timeout(at_once, cancelled)
+            .await
+            .expect("the connection is dropped");
     }
 
     const MESSAGE_START: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}";

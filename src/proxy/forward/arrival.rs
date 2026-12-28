@@ -190,12 +190,12 @@ async fn wait_for_first_main(state: &AppState, tenant: Option<&str>, body: &Valu
 pub(super) fn gate_audio(
     state: &AppState,
     kind: &str,
-    group: Option<BackendGroup>,
+    asked: (Option<&str>, Option<BackendGroup>),
     native: &mut Option<ingress::NativeInput>,
     body: &mut Bytes,
     route: &mut Option<Route>,
 ) -> Result<(), String> {
-    let (served, takes_audio) = audio_target(state, body, group, route.as_ref());
+    let (served, takes_audio) = audio_target(state, body, asked, route.as_ref());
     match native {
         Some(ingress::NativeInput::Responses(input)) => {
             return crate::audio::gate_responses(input, &served, takes_audio)
@@ -231,7 +231,7 @@ pub(super) fn gate_audio(
 fn audio_target(
     state: &AppState,
     body: &[u8],
-    group: Option<BackendGroup>,
+    (model, group): (Option<&str>, Option<BackendGroup>),
     route: Option<&Route>,
 ) -> (String, bool) {
     if let Some(route) = route {
@@ -239,14 +239,13 @@ fn audio_target(
         let takes = route.group() == BackendGroup::Codex && crate::catalog::takes_audio(&served);
         return (served, takes);
     }
-    let model = crate::routing::model_from_body(body);
-    let group = group.unwrap_or_else(|| state.classifier.classify(model.as_deref()));
+    let group = group.unwrap_or_else(|| state.classifier.classify(model));
     if group == BackendGroup::Codex {
         let (served, _, _) = state.codex.request_meta(body);
         let takes = crate::catalog::takes_audio(&served);
         return (served, takes);
     }
-    (model.unwrap_or_else(|| "<none>".into()), false)
+    (model.unwrap_or("<none>").to_string(), false)
 }
 
 #[cfg(test)]

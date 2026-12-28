@@ -297,15 +297,17 @@ more, so its raw record and its row wait for `ingress::adapt`.
 
 A converted answer is whole with its last event, as it is for the Codex CLI. The client
 goes on and the account is free then. The rest of the connection is read in the
-background, so that it can be used again; that it breaks or never ends is no failure. One
-that breaks before the last event is an error event in a stream, and a 502 where the
-client waits for one piece. Gemini names no last event (counts can follow the finished
-answer), so there the end of the connection is the end.
+background, for a second at most, so that it can be used again; that it breaks or never
+ends is no failure. One that breaks before the last event is an error event in a stream,
+and a 502 where the client waits for one piece. Gemini names no last event (counts can
+follow the finished answer), so there the end of the connection is the end. When the
+client leaves before the last event, the connection is dropped at once, and with it what
+the provider would still write.
 
 ### What holds it
 
 Every rule on this page was broken on purpose, one at a time, and at least one test
-failed for each (2026-12-29, 131 rules in `src/proxy/forward/`, `forward.rs`, `sse.rs`,
+failed for each (2026-12-29, 138 rules in `src/proxy/forward/`, `forward.rs`, `sse.rs`,
 `raw_io.rs`, `ingress.rs`, `threads.rs` and the scheduler). The contracts a change here
 must not break, with their tests in `src/proxy/forward.rs`, or where it says so in
 `tests/e2e.rs` and `tests/e2e/` (e2e), `src/proxy/sse.rs` (sse), `src/scheduler/mod.rs`
@@ -318,7 +320,9 @@ must not break, with their tests in `src/proxy/forward.rs`, or where it says so 
 | An account is never switched in the middle of an answer | `threshold_crossing_switches_next_request_but_not_in_flight` (e2e), `switch_to_does_not_cancel_in_flight_leases` (scheduler) |
 | One row, one request log and one raw record per request, whatever the client speaks | `every_wire_ends_with_one_row_one_log_and_one_record`, `a_stream_that_breaks_off_is_a_failure_with_a_reason`, `a_refusal_of_llmux_is_not_on_record_as_the_upstreams` |
 | An answer is whole with its last event: nobody waits for what the connection does later, and a break before it is a failure | `a_whole_answer_outlives_its_connection` (e2e), `what_follows_an_answer_is_read_without_the_client` (sse), `a_finished_gemini_answer_outlives_its_connection` (e2e), `translated_tool_bytes_need_confirmation_even_on_a_reset` (sse), `codex_failed_non_streaming_request_books_its_reported_usage` (e2e) |
-| A raw record has the provider's headers next to the provider's own bytes and nowhere else, and the switch at the end of a request decides whether there is one | `a_record_has_the_upstreams_headers_only_next_to_its_bytes` (e2e), `the_raw_switch_counts_when_the_answer_is_there` |
+| A client that leaves in the middle of an answer cancels it at the provider | `an_answer_that_nobody_waits_for_is_cancelled` (sse), `responses_disconnect_releases_lease_without_waiting_for_idle_timeout` (e2e) |
+| A conversation goes on from a whole answer with a good status, from no other | `a_turn_that_failed_is_continued_by_the_next_attempt` (e2e), `answers_that_must_not_be_continued_are_not_remembered` (`src/proxy/threads_tests.rs`) |
+| A raw record has the provider's headers next to the provider's own bytes and nowhere else, and there is none once the store is switched off, also for answers already on their way | `a_record_has_the_upstreams_headers_only_next_to_its_bytes` (e2e), `an_error_of_llmux_is_not_on_record_as_the_upstreams_answer` (e2e), `the_raw_switch_counts_when_the_answer_is_there` |
 | Waits in a request end after 20 s | `waits_for_a_cooldown_end_with_the_budget`, `non_fable_429_sweep_exhausts_park_budget_then_transient_502` |
 | A burst over every account is waited out, not hammered, and then served | `a_burst_across_lanes_sweeps_every_lane_then_paces`, `concurrent_non_fable_429_bursts_stay_within_aggregate_attempt_cap`, `fable_429_burst_rides_out_consecutive_grace_parks_to_200` |
 | A short wait stays with the account, twice, and frees it meanwhile | `short_429_waits_and_retries_same_account`, `the_third_short_429_in_a_row_moves_to_another_account`, `an_account_is_free_while_a_request_waits_out_its_429` |

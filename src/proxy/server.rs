@@ -259,7 +259,7 @@ pub struct SettingsLive {
 }
 
 impl SettingsLive {
-    fn from_config(config: &Config) -> Self {
+    pub(super) fn from_config(config: &Config) -> Self {
         Self {
             tui_effects: AtomicBool::new(config.tui_effects),
             tui_theme_new: AtomicBool::new(

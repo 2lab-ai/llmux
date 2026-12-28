@@ -55,11 +55,10 @@ impl ForwardContext {
     pub(super) fn take_relay_capture(
         &mut self,
         state: &AppState,
-        account: &AccountId,
         status: StatusCode,
         headers: &HeaderMap,
     ) -> RelayCapture {
-        let mut activity = self.activity(state, Some(account));
+        let mut activity = self.activity(state, self.sent_to.as_ref());
         // A native ingress converts once more. Its row waits for that.
         activity.delivery =
             (self.native.is_some() && status.is_success() && state.events.is_some())
@@ -166,6 +165,8 @@ pub(super) async fn relay(
     threaded: Option<Threaded>,
 ) -> Response {
     let headers = sanitize_response_headers(response.headers());
+    // What came with an error status is no turn to go on from, whatever it says.
+    let threaded = threaded.filter(|_| response.status().is_success());
     ctx.log(format!(
         "=== RESPONSE {} ===\n{}",
         response.status(),
@@ -194,8 +195,8 @@ fn relay_stream(
 ) -> Response {
     let account = lease.account_id().clone();
     let status = response.status();
-    ctx.note_answer(response.headers());
-    let relay = ctx.take_relay_capture(state, &account, status, &headers);
+    ctx.note_reply(Some(response.headers()));
+    let relay = ctx.take_relay_capture(state, status, &headers);
     let delivery = relay.activity.delivery.clone();
     // A thread goes on from the whole answer.
     let kept = match &threaded {
@@ -275,7 +276,7 @@ async fn relay_whole(
         body_excerpt(&bytes)
     ));
     ctx.flush_log(state);
-    ctx.note_answer(&upstream_headers);
+    ctx.note_reply(Some(&upstream_headers));
     ctx.store_raw(state, status, &headers, &bytes, bytes.as_ref().into());
     ctx.emit_finished(state, Some(account), status, Some(usage));
     drop(lease);
@@ -338,9 +339,8 @@ pub(super) async fn relay_translate(
     ));
     let monitor = ctx.auto_classifier.as_ref().is_some_and(|r| r.is_monitor());
     // The record of a native client has the answer as it is after this conversion.
-    if ctx.native.is_none() {
-        ctx.note_answer(response.headers());
-    }
+    let own = ctx.native.is_none().then(|| response.headers());
+    ctx.note_reply(own);
     // What this request lost in translation.
     let mut headers = HeaderMap::new();
     apply_compatibility_headers(&mut headers, ctx.compatibility.as_ref());
@@ -358,7 +358,7 @@ pub(super) async fn relay_translate(
     } else if client_stream && !monitor {
         conversion.stream(response)
     } else {
-        conversion.document(response, client_stream).await
+        conversion.document(response, client_stream, monitor).await
     }
 }
 
@@ -435,15 +435,11 @@ impl Conversion<'_> {
         } else {
             "api_error"
         };
-        let body = error_body(kind, &format!("{served} upstream: {excerpt}"));
-        let out = (status, axum::Json(&body)).into_response();
-        ctx.store_raw(
-            state,
-            status,
-            out.headers(),
-            body.to_string().as_bytes(),
-            bytes.as_ref().into(),
-        );
+        let body = error_body(kind, &format!("{served} upstream: {excerpt}")).to_string();
+        let json = [(header::CONTENT_TYPE, "application/json")];
+        let out = (status, json, axum::body::Body::from(body.clone())).into_response();
+        let received = bytes.as_ref().into();
+        ctx.store_raw(state, status, out.headers(), body.as_bytes(), received);
         ctx.emit_finished(state, Some(account), status, None);
         out
     }
@@ -466,7 +462,7 @@ impl Conversion<'_> {
             HeaderValue::from_static("text/event-stream"),
         );
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        let relay = ctx.take_relay_capture(state, account, StatusCode::OK, &headers);
+        let relay = ctx.take_relay_capture(state, StatusCode::OK, &headers);
         let delivery = relay.activity.delivery.clone();
         let body = sse::transform_body(
             response,
@@ -477,14 +473,12 @@ impl Conversion<'_> {
             move |usage, excerpt, delivered, received, error, converter, timing| {
                 let took = relay.activity.started.elapsed().as_millis();
                 let seen = converter.events_seen();
-                let failure = match &error {
-                    Some(error) => Some(format!("stream aborted: {error}")),
-                    None => converter.error_message().map(str::to_string),
-                };
                 if timing.client_gone {
                     trace.write_client_disconnect(seen, took);
-                } else if let Some(failure) = failure {
-                    trace.write_error(&failure, seen, took);
+                } else if let Some(error) = &error {
+                    trace.write_error(&format!("stream aborted: {error}"), seen, took);
+                } else if let Some(error) = converter.error_message() {
+                    trace.write_error(error, seen, took);
                 } else {
                     trace.write_completed(converter.raw_usage(), seen, took);
                 }
@@ -503,7 +497,12 @@ impl Conversion<'_> {
     }
 
     /// The whole upstream stream through the converter, then one Messages JSON.
-    async fn document(self, response: reqwest::Response, client_stream: bool) -> Response {
+    async fn document(
+        self,
+        response: reqwest::Response,
+        client_stream: bool,
+        monitor: bool,
+    ) -> Response {
         let Self {
             state,
             ctx,
@@ -513,7 +512,6 @@ impl Conversion<'_> {
             mut headers,
         } = self;
         let account = lease.account_id();
-        let monitor = ctx.auto_classifier.as_ref().is_some_and(|r| r.is_monitor());
         let mut converter = translate_converter(state, ctx, served);
         let mut note_reasoning = ctx.note_reasoning(state, account);
         let max_body = state.config.raw_io.max_body_bytes;

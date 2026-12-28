@@ -309,7 +309,7 @@ impl Outgoing {
             url: format!("{}{}", endpoint.trim_end_matches('/'), req.path),
             request_headers: redacted_header_pairs(&req.headers),
             request: KeptBody::of(&req.body, state.config.raw_io.max_body_bytes),
-            response_headers: None,
+            reply: Reply::None,
         };
         let Self {
             endpoint,

@@ -353,7 +353,7 @@ estimates, never a bill.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `raw_io.enabled` | `true` | Capture bounded request/response payloads into the raw-io store; disable to stop capture. |
+| `raw_io.enabled` | `true` | Capture bounded request/response payloads into the raw-io store; disable to stop capture. Switched off in a running daemon, it also stops for the answers on their way. |
 | `raw_io.hot_days` | `1` | Past days kept as queryable SQLite partitions besides today. Older days are sealed into verified archives. Read at daemon start. |
 | `raw_io.legacy_import` | `true` | Import a pre-upgrade `raw-io.jsonl` into the store in the background (resumable; the file is then moved to `store/raw-io/legacy/`, never deleted). `false` leaves it for a manual `llmux raw-io import`. |
 | `raw_io.retention_days` | `0` | Deprecated and ignored. llmux never deletes raw-io data; a non-zero value only logs a startup warning. |

@@ -105,12 +105,9 @@ impl sse::SseTransform for TranslateConverter {
         }
     }
 
+    /// Gemini names no last event: counts can follow the finished answer.
     fn done(&self) -> bool {
-        match self {
-            Self::Responses(c) => c.done(),
-            Self::Gemini(c) => c.done(),
-            Self::GenAi(c) => c.done(),
-        }
+        matches!(self, Self::Responses(c) if c.done())
     }
 
     fn on_end(&mut self) -> Vec<u8> {

@@ -33,7 +33,7 @@ use super::gemini_project::{self, GeminiProject};
 use super::ingress;
 use super::logging::{error_chain, BODY_LOG_LIMIT};
 use super::progress;
-use super::raw_io::{Exchange, KeptBody, UpstreamLeg};
+use super::raw_io::{Exchange, KeptBody, Reply, UpstreamLeg};
 use super::server::AppState;
 use super::sse::{self, SseTransform as _};
 use super::threads;
@@ -627,6 +627,7 @@ impl ForwardContext {
             request_headers: redacted_header_pairs(&self.headers),
             max_body,
             upstream: self.upstream.take(),
+            live: state.settings_live.clone(),
         })
     }
 
@@ -637,11 +638,13 @@ impl ForwardContext {
         self.native.is_none().then(|| self.exchange(state))?
     }
 
-    /// Put the upstream's response headers on record, for an answer whose own bytes
-    /// are recorded next to them.
-    fn note_answer(&mut self, headers: &HeaderMap) {
+    /// The upstream's answer goes to the client: in its own bytes, with these
+    /// `headers`, or converted (`None`).
+    fn note_reply(&mut self, headers: Option<&HeaderMap>) {
         if let Some(leg) = &mut self.upstream {
-            leg.response_headers = Some(redacted_header_pairs(headers));
+            leg.reply = headers.map_or(Reply::Converted, |headers| {
+                Reply::Verbatim(redacted_header_pairs(headers))
+            });
         }
     }
 
@@ -1777,7 +1780,8 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
     }
     if crate::audio::may_carry_audio(&ingress_body) {
         let (kind, route) = (classified.kind, &mut auto_classifier);
-        if let Err(detail) = gate_audio(state, kind, group, &mut native, &mut body, route) {
+        let asked = (model.as_deref(), group);
+        if let Err(detail) = gate_audio(state, kind, asked, &mut native, &mut body, route) {
             return arrival.refuse(state, StatusCode::BAD_REQUEST, &body, &detail);
         }
     }
@@ -3987,8 +3991,7 @@ mod tests {
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/event-stream"),
         )]);
-        let relay =
-            ctx.take_relay_capture(&state, &AccountId("test".into()), StatusCode::OK, &sent);
+        let relay = ctx.take_relay_capture(&state, StatusCode::OK, &sent);
         assert!(ctx.sections.is_empty());
         assert!(relay.log_enabled);
         assert_eq!(relay.sections, ["request"]);
@@ -4031,13 +4034,12 @@ mod tests {
             crate::catalog::CODEX_WINDOWS_HEADER,
             HeaderValue::from_static("or-free=100000"),
         );
-        let account = AccountId("test".into());
         let none = HeaderMap::new();
         state
             .settings_live
             .raw_io_enabled
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        let relay = ctx.take_relay_capture(&state, &account, StatusCode::OK, &none);
+        let relay = ctx.take_relay_capture(&state, StatusCode::OK, &none);
         assert!(relay.raw.is_none());
         assert_eq!(relay.kept(), 0, "a stream is not copied for nothing");
 
@@ -4050,7 +4052,7 @@ mod tests {
         ctx.path_query = "/v1/responses".into();
         ctx.codex_session_id = Some("picker-thread".into());
         ctx.dispatched = Some(ctx.started + Duration::from_millis(10));
-        let relay = ctx.take_relay_capture(&state, &account, StatusCode::OK, &none);
+        let relay = ctx.take_relay_capture(&state, StatusCode::OK, &none);
         assert!(relay.raw.is_none());
         assert_eq!(relay.activity.endpoint_origin, crate::tui::Endpoint::OpenAi);
         assert_eq!(relay.activity.path, ctx.path_query);
@@ -5045,6 +5047,13 @@ mod tests {
             body: &'static str,
             hook: Hook,
         },
+        /// 200 `text/event-stream` that runs a test hook in the middle, once the
+        /// proxy has read the `first` part.
+        OkSseHook {
+            first: &'static str,
+            hook: Hook,
+            last: &'static str,
+        },
     }
 
     /// A test callback the mock upstream runs before answering. Manual `Debug`
@@ -5146,23 +5155,22 @@ mod tests {
                 bearer_response(auth.as_deref(), accept, body)
             }
             Scripted::RequireBearer { accept, body } => {
-                let authorized = auth
-                    .as_deref()
-                    .is_some_and(|a| accept.iter().any(|t| a == format!("Bearer {t}")));
-                if authorized {
-                    http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/json")
-                        .body(axum::body::Body::from(body))
-                        .expect("response")
-                } else {
-                    http::Response::builder()
-                        .status(401)
-                        .body(axum::body::Body::from(
-                            r#"{"type":"error","error":{"type":"authentication_error"}}"#,
-                        ))
-                        .expect("response")
-                }
+                bearer_response(auth.as_deref(), accept, body)
+            }
+            Scripted::OkSseHook { first, hook, last } => {
+                let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+                tokio::spawn(async move {
+                    let _ = tx.send(Ok(first.into())).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    (hook.0)();
+                    let _ = tx.send(Ok(last.into())).await;
+                });
+                let body = tokio_stream::wrappers::ReceiverStream::new(rx);
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from_stream(body))
+                    .expect("response")
             }
         }
     }
@@ -5372,13 +5380,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The raw store can be switched while a request waits for its answer. The
-    /// switch at the end decides, and what went upstream is there by then.
+    /// The raw store can be switched while a request is on its way. Off counts to
+    /// the end of the answer. On counts until it begins, and what went upstream is
+    /// there by then.
     #[tokio::test]
     async fn the_raw_switch_counts_when_the_answer_is_there() {
-        const ANSWER: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n";
+        use std::sync::atomic::Ordering::Relaxed;
+        const CREATED: &str =
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n";
+        const COMPLETED: &str = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n";
         for (wire, on) in [
+            (Wire::ClaudeCode, false),
             (Wire::MessagesJson, false),
+            (Wire::CodexCli, false),
             (Wire::ResponsesJson, false),
             (Wire::ResponsesJson, true),
         ] {
@@ -5388,20 +5402,27 @@ mod tests {
             let path = dir.join("raw-io.jsonl");
             state.raw_io_path = Some(path.clone());
             let live = state.settings_live.clone();
-            let switch = move |to| {
-                let order = std::sync::atomic::Ordering::Relaxed;
-                live.raw_io_enabled.store(to, order);
-            };
-            switch(!on);
-            let script = Scripted::RequireBearerAfterHook {
-                accept: &["at-a"],
-                body: ANSWER,
-                hook: Hook(Arc::new(move || switch(on))),
+            live.raw_io_enabled.store(!on, Relaxed);
+            let hook = Hook(Arc::new(move || live.raw_io_enabled.store(on, Relaxed)));
+            let script = if on {
+                Scripted::RequireBearerAfterHook {
+                    accept: &["at-a"],
+                    body: COMPLETED,
+                    hook,
+                }
+            } else {
+                Scripted::OkSseHook {
+                    first: CREATED,
+                    hook,
+                    last: COMPLETED,
+                }
             };
             shared.script.lock().expect("lock").push_back(script);
             let response = forward(&state, codex_request(wire, "gpt-6.2-sol", &[])).await;
             assert_eq!(response.status(), StatusCode::OK, "{wire:?}");
             let _ = response_body(response).await;
+            // The record of a stream is written after the client has its end.
+            tokio::time::sleep(Duration::from_millis(50)).await;
             let records = crate::proxy::raw_io::load_all(&path);
             assert_eq!(records.len(), usize::from(on), "{wire:?}");
             for record in records {
@@ -6400,11 +6421,13 @@ mod tests {
             let state = state.clone();
             tokio::spawn(async move { forward(&state, client_request("{}")).await.status() })
         };
-        while bearers(&shared).is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(state.pool.snapshot().accounts[0].in_flight, 0);
+        let freed = async {
+            while bearers(&shared).is_empty() || state.pool.snapshot().accounts[0].in_flight > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let freed = tokio::time::timeout(Duration::from_secs(10), freed);
+        freed.await.expect("asked, then free");
         assert_eq!(bearers(&shared).len(), 1, "still waiting");
         assert_eq!(request.await.expect("no panic"), StatusCode::OK);
         assert_eq!(bearers(&shared).len(), 2);
@@ -9005,36 +9028,48 @@ mod tests {
     /// its client can read.
     #[tokio::test]
     async fn a_refused_request_is_one_row_and_speaks_the_clients_protocol() {
+        use axum::body::Body;
         let big = format!(r#"{{"model":"m","input":"{}"}}"#, "x".repeat(200));
+        let big = || Body::from(big.clone());
         let limit = "request body exceeds the 100-byte limit";
+        let part = Ok(Bytes::from_static(b"{"));
+        let broken = tokio_stream::iter([part, Err(std::io::Error::other("reset"))]);
         for (path, body, status, answer) in [
             (
                 "/v1/messages",
-                big.as_str(),
+                big(),
                 413,
                 serde_json::json!({"type": "error",
                     "error": {"type": "invalid_request_error", "message": limit}}),
             ),
             (
                 "/v1/responses",
-                big.as_str(),
+                big(),
                 413,
                 serde_json::json!({"error": {"type": "invalid_request_error",
                     "message": limit, "code": null, "param": null}}),
             ),
             (
                 "/v1beta/models/gemini:generateContent",
-                big.as_str(),
+                big(),
                 413,
                 serde_json::json!({"error": {"code": 413, "message": limit,
                     "status": "INVALID_ARGUMENT"}}),
             ),
             (
                 "/v1/responses",
-                r#"{"model":"m","input":5}"#,
+                Body::from(r#"{"model":"m","input":5}"#),
                 400,
                 serde_json::json!({"error": {"type": "invalid_request_error",
                     "message": "input must be a string or array", "code": null,
+                    "param": null}}),
+            ),
+            (
+                "/v1/responses",
+                Body::from_stream(broken),
+                400,
+                serde_json::json!({"error": {"type": "invalid_request_error",
+                    "message": "failed to read request body: reset", "code": null,
                     "param": null}}),
             ),
         ] {
@@ -9042,7 +9077,7 @@ mod tests {
             state.config.proxy.max_request_bytes = 100;
             let (events, mut rows) = tokio::sync::mpsc::channel(64);
             state.events = Some(events);
-            let mut request = client_request(body);
+            let mut request = client_request("").map(|_| body);
             *request.uri_mut() = path.parse().expect("uri");
             let response = forward(&state, request).await;
             assert_eq!(response.status().as_u16(), status, "{path}");

@@ -1431,15 +1431,18 @@ async fn a_whole_answer_outlives_its_connection() {
     let failed = ScriptedResponse::SseThenStall {
         prefix: CODEX_FAILED_SSE.into(),
     };
+    let requests =
+        ["gpt-6.2-sol", "grok-4.7"].map(|model| [true, false].map(|stream| (model, stream)));
     for (then, ok) in [(cut, true), (stalled, true), (failed, false)] {
-        for stream in [true, false] {
+        for (model, stream) in requests.into_iter().flatten() {
             let mock = MockUpstream::spawn().await;
             mock.push(then.clone());
-            let proxy =
-                Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")]))
-                    .await;
+            let accounts = vec![codex_account("cx", "at-codex"), grok_routing_account(&mock)];
+            let mut config = codex_config(&mock, accounts);
+            config.grok.upstream = mock.base_url();
+            let proxy = Proxy::spawn_config(config).await;
             let body = serde_json::json!({
-                "model": "claude-sonnet-4-5",
+                "model": model,
                 "stream": stream,
                 "messages": [{"role": "user", "content": "hi"}],
             })
@@ -5087,9 +5090,14 @@ fn gemini_text_turn(text: &str) -> String {
 /// same when the connection breaks, and without one it is not.
 #[tokio::test]
 async fn a_finished_gemini_answer_outlives_its_connection() {
-    let whole = gemini_text_turn("hello");
-    let (half, _) = whole.split_once("\n\n").expect("two events");
-    for (prefix, finished) in [(whole.clone(), true), (format!("{half}\n\n"), false)] {
+    let answer = gemini_text_turn("hello");
+    let (half, _) = answer.split_once("\n\n").expect("two events");
+    let counts = gemini_sse(&[serde_json::json!({
+        "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 40,
+                          "thoughtsTokenCount": 2, "totalTokenCount": 51},
+    })]);
+    let whole = format!("{answer}{counts}");
+    for (prefix, finished) in [(whole, true), (format!("{half}\n\n"), false)] {
         for stream in [true, false] {
             let mock = MockUpstream::spawn().await;
             let proxy = Proxy::spawn_config(gemini_only_config(&mock)).await;
@@ -5114,9 +5122,11 @@ async fn a_finished_gemini_answer_outlives_its_connection() {
             assert_eq!(status, if finished || stream { 200 } else { 502 }, "{text}");
             assert_eq!(text.contains("\"error\""), !finished, "{text}");
             assert_eq!(text.contains("end_turn"), finished, "{text}");
+            assert_eq!(text.contains("\"output_tokens\":42"), finished, "{text}");
             let doc = accounting_doc(&proxy).await;
             let row = finished_row(&doc);
             assert_eq!(row["aborted"] == true, !finished, "{row}");
+            assert_eq!(row["tokens"]["output"] == 42, finished, "{row}");
         }
     }
 }
@@ -10096,7 +10106,6 @@ async fn a_record_has_the_upstreams_headers_only_next_to_its_bytes() {
         let mock = MockUpstream::spawn().await;
         let proxy =
             Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
-        let path = proxy._tmp.path().join("raw-io.jsonl");
         for (nth, client) in ["Claude Code", "Codex CLI", "agy"].into_iter().enumerate() {
             mock.push(answer.clone());
             let response = match client {
@@ -10110,16 +10119,7 @@ async fn a_record_has_the_upstreams_headers_only_next_to_its_bytes() {
                 _ => post_agy(&proxy, "gpt-6.2-sol", "streamGenerateContent", &agy).await,
             };
             let got = response.text().await.expect("answer");
-            let mut records = Vec::new();
-            for _ in 0..200 {
-                records = llmux::proxy::raw_io::load_all(&path);
-                if records.len() > nth {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert_eq!(records.len(), nth + 1, "{client}");
-            let record = records.into_iter().max_by_key(|r| r.id).expect("record");
+            let record = nth_record(&proxy, nth).await;
             assert_eq!(record.response_body, got, "{client}");
             let upstream = record.upstream.expect("both sides");
             assert!(upstream.request_body.expect("sent").contains("\"input\""));
@@ -10145,6 +10145,92 @@ async fn a_record_has_the_upstreams_headers_only_next_to_its_bytes() {
             assert!(!has(&delivered, "connection"), "{client}: {delivered:?}");
         }
     }
+
+    // OpenRouter answers in Messages. That is on record as it came, for agy too.
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::Sse {
+        body: SSE_BODY.into(),
+        chunk_size: 13,
+        chunk_delay: Duration::from_millis(1),
+        seven_day: None,
+        content_type: true,
+        extra_headers: vec![(id.0.into(), id.1.into())],
+    });
+    let account = openrouter_account("or", "sk-or-v1-test");
+    let proxy = Proxy::spawn_config(openrouter_config(&mock, vec![account])).await;
+    let response = post_agy(&proxy, "or-nemotron-3-ultra", "streamGenerateContent", &agy).await;
+    let got = response.text().await.expect("answer");
+    let record = nth_record(&proxy, 0).await;
+    assert_eq!(record.response_body, got);
+    let upstream = record.upstream.expect("both sides");
+    assert_eq!(upstream.response_body.as_deref(), Some(SSE_BODY));
+    let headers = upstream.response_headers.expect("next to its bytes");
+    assert!(headers.contains(&(id.0.into(), id.1.into())), "{headers:?}");
+}
+
+/// The newest raw record once there are more than `nth` of them.
+async fn nth_record(proxy: &Proxy, nth: usize) -> llmux::proxy::raw_io::RawIoRecord {
+    let path = proxy._tmp.path().join("raw-io.jsonl");
+    let mut records = Vec::new();
+    for _ in 0..500 {
+        records = llmux::proxy::raw_io::load_all(&path);
+        if records.len() > nth {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(records.len(), nth + 1);
+    records.into_iter().max_by_key(|r| r.id).expect("record")
+}
+
+/// The provider did not answer, or with an error that llmux keeps to itself. What
+/// the client reads then are llmux's words, and no answer of the provider's is on
+/// record. What was sent is.
+#[tokio::test]
+async fn an_error_of_llmux_is_not_on_record_as_the_upstreams_answer() {
+    let mock = MockUpstream::spawn().await;
+    let mut silent = codex_config(&mock, vec![codex_account("cx", "at-codex")]);
+    silent.codex.upstream = "http://127.0.0.1:9".into();
+    let broken = codex_config(&mock, vec![codex_account("cx", "at-codex")]);
+    mock.push(ScriptedResponse::ClientError {
+        status: 500,
+        body: r#"{"error":{"message":"theirs"}}"#.into(),
+    });
+    for config in [silent, broken] {
+        let proxy = Proxy::spawn_config(config).await;
+        let response = reqwest::Client::new()
+            .post(proxy.url("/v1/responses"))
+            .json(&serde_json::json!({"model": "gpt-6.2-sol", "stream": true, "input": "hi"}))
+            .send()
+            .await
+            .expect("proxy reachable");
+        assert_eq!(response.status(), 502);
+        let got = response.text().await.expect("answer");
+        assert!(got.contains("transient upstream error"), "{got}");
+        let record = nth_record(&proxy, 0).await;
+        assert_eq!(record.response_body, got);
+        let upstream = record.upstream.expect("it was sent");
+        assert!(upstream.request_body.expect("sent").contains("\"input\""));
+        assert_eq!(upstream.response_body, None);
+        assert_eq!(upstream.response_headers, None);
+    }
+}
+
+/// Whoever broke off in the middle of an answer is named, not always Codex.
+#[tokio::test]
+async fn a_cut_grok_answer_in_one_piece_names_grok() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::SseThenCut {
+        prefix: "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n".into(),
+    });
+    let mut config = codex_config(&mock, vec![grok_routing_account(&mock)]);
+    config.grok.upstream = mock.base_url();
+    let proxy = Proxy::spawn_config(config).await;
+    let body = r#"{"model":"grok-4.7","messages":[{"role":"user","content":"hi"}]}"#;
+    let response = post_messages(&reqwest::Client::new(), &proxy, body).await;
+    assert_eq!(response.status(), 502);
+    let got = response.text().await.expect("answer");
+    assert!(got.contains("grok upstream stream failed"), "{got}");
 }
 
 /// OpenRouter takes the Gemini API's Messages translation at `/v1/messages`
@@ -11530,29 +11616,34 @@ async fn a_lost_claude_thread_is_sent_again_whole_and_goes_on() {
 }
 
 /// An attempt that broke off is no reason to send megabytes: the client's next
-/// one still carries only the new message.
+/// one still carries only the new message. The status says that it failed, even
+/// next to a whole message.
 #[tokio::test]
 async fn a_turn_that_failed_is_continued_by_the_next_attempt() {
-    let mock = MockUpstream::spawn().await;
-    mock.push(claude_answer("msg_1", "one"));
     let failed = r#"{"type":"error","error":{"type":"api_error","message":"no"}}"#;
-    mock.push(ScriptedResponse::ClientError {
-        status: 500,
-        body: failed.into(),
-    });
-    mock.push(claude_answer("msg_2", "two"));
-    let proxy = threaded_proxy(&mock).await;
-    let client = reqwest::Client::new();
-    let mut chat = ClaudeChat { messages: vec![] };
-    chat.say(&client, &proxy, "first").await;
-    let second = serde_json::json!({"role": "user", "content": "second"});
-    chat.messages.push(second);
-    let body = chat.body().to_string();
-    assert_eq!(post_messages(&client, &proxy, &body).await.status(), 502);
-    assert_eq!(post_messages(&client, &proxy, &body).await.status(), 200);
-    assert_eq!(sent_threads(&mock), ["create", "continue", "continue"]);
-    let sent = sent_bodies(&mock);
-    assert_eq!(sent[2], sent[1]);
+    let message = r#"{"type":"message","id":"msg_no","role":"assistant","content":[],"stop_reason":"end_turn","usage":{}}"#;
+    for (status, body, got) in [(500, failed, 502), (422, message, 422)] {
+        let mock = MockUpstream::spawn().await;
+        mock.push(claude_answer("msg_1", "one"));
+        mock.push(ScriptedResponse::ClientError {
+            status,
+            body: body.into(),
+        });
+        mock.push(claude_answer("msg_2", "two"));
+        let proxy = threaded_proxy(&mock).await;
+        let client = reqwest::Client::new();
+        let mut chat = ClaudeChat { messages: vec![] };
+        chat.say(&client, &proxy, "first").await;
+        let second = serde_json::json!({"role": "user", "content": "second"});
+        chat.messages.push(second);
+        let body = chat.body().to_string();
+        let first = post_messages(&client, &proxy, &body).await;
+        assert_eq!(first.status(), got);
+        assert_eq!(post_messages(&client, &proxy, &body).await.status(), 200);
+        assert_eq!(sent_threads(&mock), ["create", "continue", "continue"]);
+        let sent = sent_bodies(&mock);
+        assert_eq!(sent[2], sent[1]);
+    }
 }
 
 /// What Claude Code asks for the line about a background agent.

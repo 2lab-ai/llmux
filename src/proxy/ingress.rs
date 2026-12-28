@@ -416,7 +416,8 @@ pub(crate) async fn adapt(
 /// An answer that is an error, in the envelope of the client's protocol: what the
 /// upstream said (credentials masked), the same status, `retry-after` kept. A page
 /// that is no JSON is quoted, as a Messages client gets to read it too. JSON
-/// without a message is not: it can be anything.
+/// without a message is not, nor what only starts like it (cut off, or nested too
+/// deep for the parser): it can be anything.
 async fn adapt_error(
     response: Response,
     native: &NativeInput,
@@ -429,7 +430,13 @@ async fn adapt_error(
         .unwrap_or_default();
     let page = serde_json::from_slice::<Value>(&received).map_err(|_| {
         let page = String::from_utf8_lossy(&received);
-        page.trim().chars().take(2000).collect::<String>()
+        let page = page.trim();
+        let quoted = if page.starts_with(['{', '[']) {
+            0
+        } else {
+            2000
+        };
+        page.chars().take(quoted).collect::<String>()
     });
     let detail = match &page {
         Ok(value) => error_message(value).unwrap_or_default(),
@@ -926,6 +933,8 @@ mod tests {
         let coded = json!({"error":{"code":"context_length_exceeded","message":"Too big."}});
         let key = "sk-ant-api03-AAAABBBBCCCC";
         let nothing = || crate::proxy::raw_io::KeptBody::of(&Bytes::new(), 0);
+        let config = crate::config::Config::default();
+        let live = std::sync::Arc::new(crate::proxy::server::SettingsLive::from_config(&config));
         for (id, (said, message, code)) in [
             (coded.to_string(), "Too big.", too_long.clone()),
             (
@@ -939,12 +948,22 @@ mod tests {
                 Value::Null,
             ),
             (
-                " <h1>blocked</h1>\n".into(),
-                "<h1>blocked</h1>",
+                format!(" <h1>blocked</h1> {key}\n"),
+                "<h1>blocked</h1> sk-ant-api03-AA...",
                 Value::Null,
             ),
             (
                 String::new(),
+                "llmux upstream failure (429 Too Many Requests)",
+                Value::Null,
+            ),
+            (
+                r#"{"debug":{"host":"internal""#.into(),
+                "llmux upstream failure (429 Too Many Requests)",
+                Value::Null,
+            ),
+            (
+                format!(r#"["internal",{}1{}]"#, "[".repeat(130), "]".repeat(130)),
                 "llmux upstream failure (429 Too Many Requests)",
                 Value::Null,
             ),
@@ -983,8 +1002,9 @@ mod tests {
                         url: "https://api.example.com".into(),
                         request_headers: Vec::new(),
                         request: nothing(),
-                        response_headers: None,
+                        reply: crate::proxy::raw_io::Reply::Converted,
                     }),
+                    live: live.clone(),
                 };
                 let refusal = Response::builder()
                     .status(StatusCode::TOO_MANY_REQUESTS)
@@ -1004,8 +1024,7 @@ mod tests {
                 let shown: Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(shown, json!({ "error": expected }), "{said}");
 
-                let store = crate::proxy::raw_store::store_for(&path);
-                let records = store.load_hot_records();
+                let records = crate::proxy::raw_io::load_all(&path);
                 let record = records.iter().find(|r| r.id == id).expect("stored");
                 assert_eq!(record.status, Some(429));
                 assert_eq!(record.response_body.as_bytes(), body);

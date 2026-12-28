@@ -196,18 +196,14 @@ async fn messages_replays_results_in_order_but_never_crosses_reasoning_between_p
 #[tokio::test]
 async fn a_phase_that_comes_after_the_text_is_back_on_the_next_turn() {
     const TEXT: &str = "Reading the samples.";
-    let message = |more: Value| {
-        let mut item = json!({"id":"msg_1","type":"message","role":"assistant","content":[]});
-        item.as_object_mut()
-            .unwrap()
-            .extend(more.as_object().unwrap().clone());
-        item
-    };
-    let whole = message(json!({"phase":"commentary","status":"completed",
-        "content":[{"type":"output_text","text":TEXT}]}));
+    let start = json!({"id":"msg_1","type":"message","role":"assistant","content":[]});
+    let mut whole = start.clone();
+    whole["phase"] = json!("commentary");
+    whole["status"] = json!("completed");
+    whole["content"] = json!([{"type":"output_text","text":TEXT}]);
     let turn: String = [
         json!({"type":"response.created","response":{"id":"r1","output":[]}}),
-        json!({"type":"response.output_item.added","output_index":0,"item":message(json!({}))}),
+        json!({"type":"response.output_item.added","output_index":0,"item":start}),
         json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":0,
             "content_index":0,"delta":TEXT}),
         json!({"type":"response.output_item.done","output_index":0,"item":whole}),

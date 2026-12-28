@@ -39,12 +39,15 @@
 //! until it ends; tune it down if that is too much for the host.
 
 use std::io::Seek as _;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
+use super::server::SettingsLive;
 use super::sse::RawCapture;
 
 /// Schema version of a [`RawIoRecord`] line. Bump on a breaking layout change;
@@ -220,15 +223,24 @@ impl<B: AsRef<[u8]>> Body<B> {
     }
 }
 
-/// The request llmux sent upstream, where that is not the client's own, and the
-/// headers of the answer to it.
+/// The request llmux sent upstream, where that is not the client's own, and what
+/// came back.
 pub(crate) struct UpstreamLeg {
     pub url: String,
     pub request_headers: HeaderPairs,
     pub request: KeptBody,
-    /// Only next to the upstream's own bytes, never next to an answer that llmux
-    /// converted or wrote itself.
-    pub response_headers: Option<HeaderPairs>,
+    pub reply: Reply,
+}
+
+/// What a record can say about the answer of the upstream.
+pub(crate) enum Reply {
+    /// It is not in the client's answer: that one is llmux's own.
+    None,
+    /// The record has it as it is after a conversion. The upstream's headers would
+    /// describe other bytes.
+    Converted,
+    /// The record has its bytes, so also its headers.
+    Verbatim(HeaderPairs),
 }
 
 /// What an exchange leaves in the store, up to its answer. Whoever delivers the
@@ -247,6 +259,7 @@ pub(crate) struct Exchange {
     /// The cap on every body of the record.
     pub max_body: usize,
     pub upstream: Option<UpstreamLeg>,
+    pub live: Arc<SettingsLive>,
 }
 
 impl Exchange {
@@ -261,6 +274,10 @@ impl Exchange {
         delivered: impl Into<Body<&'a [u8]>>,
         received: impl Into<Body<&'a [u8]>>,
     ) {
+        // Switched off while the answer was on its way.
+        if !self.live.raw_io_enabled.load(Ordering::Relaxed) {
+            return;
+        }
         let max = self.max_body;
         let duration = self.started.elapsed();
         let record = RawIoRecord {
@@ -277,12 +294,20 @@ impl Exchange {
             response_body: delivered.into().text(max),
             request_headers: Some(self.request_headers),
             response_headers: Some(headers),
-            upstream: self.upstream.map(|leg| UpstreamRaw {
-                url: Some(leg.url),
-                request_body: Some(leg.request.text(max)),
-                request_headers: Some(leg.request_headers),
-                response_body: Some(received.into().text(max)),
-                response_headers: leg.response_headers,
+            upstream: self.upstream.map(|leg| {
+                let mut half = UpstreamRaw {
+                    url: Some(leg.url),
+                    request_body: Some(leg.request.text(max)),
+                    request_headers: Some(leg.request_headers),
+                    ..Default::default()
+                };
+                if !matches!(leg.reply, Reply::None) {
+                    half.response_body = Some(received.into().text(max));
+                }
+                if let Reply::Verbatim(headers) = leg.reply {
+                    half.response_headers = Some(headers);
+                }
+                half
             }),
         };
         super::raw_store::store_for(&self.path).capture(&record);
@@ -594,6 +619,19 @@ mod tests {
         }
     }
 
+    /// A stream of minutes must not hold the megabytes of its request for a record
+    /// that shows the start.
+    #[test]
+    fn a_cut_body_lets_go_of_the_rest() {
+        let body = Bytes::from(vec![b'x'; 100]);
+        let cut = KeptBody::of(&body, 10);
+        assert!(body.is_unique());
+        assert_eq!(cut.text(10), "xxxxxxxxxx…[truncated 90 bytes]");
+        let whole = KeptBody::of(&body, 100);
+        assert!(!body.is_unique(), "shared, not copied");
+        assert_eq!(whole.text(100).len(), 100);
+    }
+
     /// The same whether the body is there whole, was kept for later, or streamed by.
     fn stored_text(body: &[u8], limit: usize) -> String {
         let whole = Body::from(body).text(limit);
@@ -609,10 +647,11 @@ mod tests {
     }
 
     /// Every body has the cap of the exchange, and the upstream half is there
-    /// only when the request was rewritten.
+    /// only when the request was rewritten. Once the store is off there is no record.
     #[test]
     fn a_finished_exchange_is_one_record_of_both_sides() {
         let path = tmp_path("exchange");
+        let live = Arc::new(SettingsLive::from_config(&crate::config::Config::default()));
         let exchange = |id, upstream| Exchange {
             path: path.clone(),
             id,
@@ -625,12 +664,13 @@ mod tests {
             request_headers: vec![("x-client".into(), "1".into())],
             max_body: 6,
             upstream,
+            live: live.clone(),
         };
         let leg = UpstreamLeg {
             url: "https://api.example.com/responses".into(),
             request_headers: vec![("x-llmux".into(), "2".into())],
             request: KeptBody::of(&Bytes::from_static(b"upstream request"), 6),
-            response_headers: Some(vec![("x-request-id".into(), "3".into())]),
+            reply: Reply::Verbatim(vec![("x-request-id".into(), "3".into())]),
         };
         let mut received = RawCapture::new(6);
         received.push(b"upstream answer");
@@ -642,8 +682,12 @@ mod tests {
             &b"refused"[..],
             &b"refused"[..],
         );
+        let off = exchange(3, None);
+        live.raw_io_enabled.store(false, Ordering::Relaxed);
+        off.finish(StatusCode::OK, client(), &b""[..], &b""[..]);
 
         let stored = store_for(&path).load_hot_records();
+        assert_eq!(stored.len(), 2);
         let one = stored.iter().find(|r| r.id == 1).expect("stored");
         assert_eq!(one.group.as_deref(), Some("codex"));
         assert_eq!(one.model.as_deref(), Some("gpt-6.2-sol"));
