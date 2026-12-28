@@ -637,20 +637,10 @@ struct ClosedIslandSnapshotView: View {
     private static let physicalNotchWidth: CGFloat? = ProcessInfo.processInfo
         .environment["LLMUX_ISLANDS_SNAPSHOT_NOTCH"].flatMap(Double.init).map { CGFloat($0) }
 
-    /// `LLMUX_ISLANDS_SNAPSHOT_SIGNAL=auth:3|limit:2|offline|degraded|low:7d:8`
-    /// renders the label with that exception chip.
-    static let signal: GlanceSignal = {
-        let raw = ProcessInfo.processInfo.environment["LLMUX_ISLANDS_SNAPSHOT_SIGNAL"] ?? ""
-        let parts = raw.split(separator: ":").map(String.init)
-        switch parts.first {
-        case "offline": return .offline
-        case "degraded": return .degraded
-        case "auth": return .auth(count: Int(parts.dropFirst().first ?? "") ?? 1)
-        case "limit": return .limit(count: Int(parts.dropFirst().first ?? "") ?? 1)
-        case "low" where parts.count == 3: return .lowQuota(window: parts[1], remainingPct: Int(parts[2]) ?? 0, account: "")
-        default: return .none
-        }
-    }()
+    /// `LLMUX_ISLANDS_SNAPSHOT_SIGNAL=offline` renders the label of a daemon
+    /// that does not answer.
+    static let isOffline = ProcessInfo.processInfo
+        .environment["LLMUX_ISLANDS_SNAPSHOT_SIGNAL"] == "offline"
 
     private func hue(seed: Double) -> Double {
         switch clock {
@@ -673,7 +663,7 @@ struct ClosedIslandSnapshotView: View {
             codexHue: hue(seed: NotchClosedLabelView.codexHueSeed),
             grokHue: hue(seed: NotchClosedLabelView.grokHueSeed),
             geminiHue: hue(seed: NotchClosedLabelView.geminiHueSeed),
-            signal: Self.signal,
+            isOffline: Self.isOffline,
             // `LLMUX_ISLANDS_SNAPSHOT_NOTCH=<points>` renders the split label
             // of a display with a physical notch of that width.
             notchGap: Self.physicalNotchWidth

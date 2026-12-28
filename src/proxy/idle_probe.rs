@@ -2,7 +2,7 @@
 //! #21). Builds a `max_tokens = 1` request for the account's provider —
 //! reusing the SAME credential-injection / request-build hooks the forward
 //! path uses — sends it with the shared `reqwest::Client`, and hands the
-//! response headers back to the scheduler's [`IdleProber`] orchestrator, which
+//! response headers back to the scheduler's [`crate::scheduler::idle_probe::IdleProber`] orchestrator, which
 //! parses the `anthropic-ratelimit-*` set into the 7d window
 //! (`WindowSource::Headers`).
 //!
@@ -75,7 +75,7 @@ const CODEX_PROBE_ALIAS: &str = "luna";
 /// The catalog owner of the `haiku` alias as an upstream id: the `[1m]`
 /// suffix is client-side metadata, and a one-token probe needs no 1M window.
 fn anthropic_probe_model() -> String {
-    crate::catalog::catalog("", "", "")
+    crate::catalog::catalog("", "")
         .into_iter()
         .find(|m| m.group == "claude" && m.aliases.iter().any(|a| a == ANTHROPIC_PROBE_ALIAS))
         .map(|m| m.id.strip_suffix("[1m]").unwrap_or(&m.id).to_string())
@@ -322,7 +322,7 @@ mod tests {
     fn probes_use_the_small_tier_aliases_not_pinned_or_main_models() {
         // Anthropic: the catalog's `haiku` owner, never the retired 3.5 pin.
         let model = anthropic_probe_model();
-        let owner = crate::catalog::catalog("", "", "")
+        let owner = crate::catalog::catalog("", "")
             .into_iter()
             .find(|m| m.aliases.iter().any(|a| a == "haiku"))
             .expect("catalog carries a haiku owner");

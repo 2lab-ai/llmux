@@ -449,7 +449,6 @@ struct LlmuxDashboardCompleted: Decodable {
     let text: String?
     let error: Bool?
 
-    var isRequest: Bool { kind == "request" }
     var isNote: Bool { kind == "note" }
 
     struct Tokens: Decodable {

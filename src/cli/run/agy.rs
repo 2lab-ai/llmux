@@ -74,7 +74,7 @@ fn is_loopback(host: &str) -> bool {
 /// alias (`opus`) resolves to its row's id, a `[1m]` suffix is dropped (the
 /// discovery ids carry none).
 pub(crate) fn model_id(default_model: &str) -> String {
-    let rows = crate::catalog::catalog("", "", "");
+    let rows = crate::catalog::catalog("", "");
     crate::proxy::genai::discovery::default_id(&rows, default_model)
         .unwrap_or_else(|| default_model.trim().to_string())
 }

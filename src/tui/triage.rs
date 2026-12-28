@@ -2,7 +2,7 @@
 //! drawing.
 //!
 //! 1. [`health_verdict`]: what is wrong now, worst first, in words, for the
-//!    status line. From the last five minutes of requests ([`HealthCounts`]),
+//!    status line. From the last five minutes of requests ([`super::activity::HealthCounts`]),
 //!    the accounts' logins and how old the quota readings are.
 //! 2. [`display_order`]: the accounts in provider blocks (Claude, Codex,
 //!    Grok, OpenRouter, Gemini), within a block by [`AccountSort`]: name in

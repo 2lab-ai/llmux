@@ -175,7 +175,7 @@ pub struct LineMeta {
 
 impl LineMeta {
     pub fn from_record(rec: &RawIoRecord) -> Self {
-        let (tokens_in, tokens_out) = crate::session::tokens_from_response_body(&rec.response_body);
+        let (tokens_in, tokens_out) = tokens_from_response_body(&rec.response_body);
         Self {
             parsed: true,
             ts_ms: rec.ts_ms,
@@ -185,7 +185,7 @@ impl LineMeta {
             account: rec.account.clone(),
             status: rec.status,
             duration_ms: rec.duration_ms,
-            user_id: crate::session::user_id_from_request_body(&rec.request_body),
+            user_id: user_id_from_request_body(&rec.request_body),
             tokens_in,
             tokens_out,
         }
@@ -581,9 +581,6 @@ impl RawStore {
         self.stop.load(Ordering::Relaxed)
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
     fn hot_path(&self, day: &str) -> PathBuf {
         self.root.join(format!("{day}.sqlite3"))
     }
@@ -791,51 +788,6 @@ impl RawStore {
             );
         }
         out
-    }
-
-    /// Session-fold rows (metadata only — no bodies are read) from every hot
-    /// partition, newest day first; `on_day` receives each day's rows and
-    /// returns `false` to stop. `live_only` skips imported rows (used while
-    /// the legacy file they came from is still read directly).
-    pub fn for_each_session_rows(
-        &self,
-        live_only: bool,
-        mut on_day: impl FnMut(Vec<crate::session::SessionRow>) -> bool,
-    ) {
-        let mut days = self.hot_days();
-        days.reverse();
-        for day in days {
-            let Ok(conn) = open_readonly(&self.hot_path(&day)) else {
-                continue;
-            };
-            let sql = if live_only {
-                "SELECT ts_ms, id, model, account, duration_ms, user_id, tokens_in, tokens_out
-                   FROM raw_io WHERE parsed = 1 AND src IS NULL"
-            } else {
-                "SELECT ts_ms, id, model, account, duration_ms, user_id, tokens_in, tokens_out
-                   FROM raw_io WHERE parsed = 1"
-            };
-            let Ok(mut stmt) = conn.prepare(sql) else {
-                continue;
-            };
-            let Ok(rows) = stmt.query_map([], |r| {
-                Ok(crate::session::SessionRow {
-                    ts_ms: u64_of(r.get(0)?),
-                    id: u64_of(r.get(1)?),
-                    model: r.get(2)?,
-                    account: r.get(3)?,
-                    duration_ms: r.get::<_, Option<i64>>(4)?.map(u64_of),
-                    user_id: r.get(5)?,
-                    tokens_in: u64_of(r.get(6)?),
-                    tokens_out: u64_of(r.get(7)?),
-                })
-            }) else {
-                continue;
-            };
-            if !on_day(rows.flatten().collect()) {
-                return;
-            }
-        }
     }
 
     // ---- archives -------------------------------------------------------------
@@ -1839,6 +1791,68 @@ pub fn count_lines_zst(path: &Path, stop: &dyn Fn() -> bool) -> Result<u64, Stor
     Ok(n)
 }
 
+/// The request body's `metadata.user_id`, when it is a string: the client's own
+/// name for the conversation, the same on every account that serves it.
+fn user_id_from_request_body(body: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()?
+        .get("metadata")?
+        .get("user_id")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Keep the client protocol's `usage.input_tokens`: fresh input on Messages,
+/// cache-inclusive input on Responses. This is a history column, not a sum of
+/// context windows. Never turn a truncated stream's initial estimate into usage.
+fn tokens_from_response_body(body: &str) -> (u64, u64) {
+    use serde_json::Value;
+    let counters = |usage: &Value, (input, output)| {
+        (
+            usage["input_tokens"].as_u64().unwrap_or(input),
+            usage["output_tokens"].as_u64().unwrap_or(output),
+        )
+    };
+    if body.trim_start().starts_with('{') {
+        return serde_json::from_str::<Value>(body)
+            .map(|v| counters(&v["usage"], (0, 0)))
+            .unwrap_or_default();
+    }
+    let mut totals = (0, 0);
+    // Each data line is a fragment, not necessarily a JSON object. Borrow LF
+    // captures and skip large content deltas without decoding them.
+    let normalized;
+    let events = if body.contains('\r') {
+        normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        body
+    };
+    for event in events.split("\n\n") {
+        if !event.contains("\"usage\"")
+            && !event.contains("\"message_stop\"")
+            && !event.contains("\"response.completed\"")
+            && !event.contains("\"response.failed\"")
+            && !event.contains("\"response.incomplete\"")
+        {
+            continue;
+        }
+        let Some(v) = crate::proxy::sse::event_json(event) else {
+            continue;
+        };
+        match v["type"].as_str() {
+            Some("message_start") => totals = counters(&v["message"]["usage"], (0, 0)),
+            Some("message_delta") => totals = counters(&v["usage"], totals),
+            Some("message_stop") => return totals,
+            Some("response.completed" | "response.incomplete" | "response.failed") => {
+                return counters(&v["response"]["usage"], (0, 0));
+            }
+            _ => {}
+        }
+    }
+    (0, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2247,18 +2261,91 @@ mod tests {
     }
 
     #[test]
-    fn session_rows_carry_metadata_without_bodies() {
+    fn metadata_columns_are_read_from_the_bodies() {
         let dir = tmp();
         let store = RawStore::new(&dir.join("raw-io.jsonl"));
         store.capture(&rec(1, T0, "u1"));
-        let mut rows = Vec::new();
-        store.for_each_session_rows(false, |r| {
-            rows.extend(r);
-            true
-        });
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].user_id.as_deref(), Some("u1"));
-        assert_eq!((rows[0].tokens_in, rows[0].tokens_out), (11, 7));
+        let conn = open_readonly(&store.hot_path(&day_of(T0))).expect("hot partition");
+        let columns = conn.query_row(
+            "SELECT user_id, tokens_in, tokens_out FROM raw_io",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
+        );
+        assert_eq!(columns.expect("one row"), ("u1".to_owned(), 11, 7));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn user_id_extracted_from_metadata_in_request_body() {
+        let body = r#"{"model":"claude","metadata":{"user_id":"u-abc"}}"#;
+        assert_eq!(user_id_from_request_body(body).as_deref(), Some("u-abc"));
+    }
+
+    #[test]
+    fn missing_or_non_json_user_id_is_none() {
+        assert_eq!(user_id_from_request_body(r#"{"model":"claude"}"#), None);
+        assert_eq!(
+            user_id_from_request_body(r#"{"metadata":{"other":"x"}}"#),
+            None
+        );
+        assert_eq!(user_id_from_request_body("not json at all {"), None);
+        // Non-string user_id is rejected (not coerced).
+        assert_eq!(
+            user_id_from_request_body(r#"{"metadata":{"user_id":42}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn tokens_from_completed_streams_keep_wire_semantics_and_ignore_repeated_totals() {
+        let messages = concat!(
+            "event: message_start\r\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":20}}}\r\n\r\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}\n\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":8}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        assert_eq!(tokens_from_response_body(messages), (3, 8));
+        let response = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":23,\"input_tokens_details\":{\"cached_tokens\":20},\"output_tokens\":8}}}\n\n";
+        assert_eq!(tokens_from_response_body(&response.repeat(2)), (23, 8));
+        assert_eq!(tokens_from_response_body("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9}}}\n\n"), (0, 0));
+    }
+
+    #[test]
+    fn history_matches_the_first_terminal_across_sse_data_lines() {
+        let data = concat!(
+            "event: response.completed\r\ndata: {\"type\":\"response.completed\",\r\n",
+            "data: \"response\":{\"usage\":{\"input_tokens\":23,\"output_tokens\":8}}}",
+        );
+        let duplicate =
+            "data: {\"type\":\"response.failed\",\"response\":{\"usage\":{\"input_tokens\":999}}}";
+        assert_eq!(tokens_from_response_body(data), (23, 8));
+        assert_eq!(
+            tokens_from_response_body(&format!("{data}\r\n\r\n{duplicate}")),
+            (23, 8)
+        );
+        assert_eq!(
+            tokens_from_response_body(&format!(
+                "data: {{\"type\":\"response.completed\",\"response\":{{}}}}\n\n{duplicate}"
+            )),
+            (0, 0)
+        );
+        let messages = "data: {\"type\":\"message_start\",\rdata: \"message\":{\"usage\":{\"input_tokens\":6}}}\r\rdata: {\"type\":\"message_stop\"}";
+        assert_eq!(tokens_from_response_body(messages), (6, 0));
+    }
+
+    #[test]
+    fn tokens_parsed_from_response_usage_with_missing_treated_as_zero() {
+        assert_eq!(
+            tokens_from_response_body(r#"{"usage":{"input_tokens":10,"output_tokens":3}}"#),
+            (10, 3)
+        );
+        // Missing output → 0, not an error.
+        assert_eq!(
+            tokens_from_response_body(r#"{"usage":{"input_tokens":7}}"#),
+            (7, 0)
+        );
+        // No usage / non-JSON → (0, 0).
+        assert_eq!(tokens_from_response_body(r#"{"id":"x"}"#), (0, 0));
+        assert_eq!(tokens_from_response_body("garbage"), (0, 0));
     }
 }

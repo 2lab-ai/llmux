@@ -68,7 +68,7 @@ struct HubState {
     poll_generations: HashMap<String, u64>,
     console: LogConsole,
     /// Where finished requests are appended (req-persist A/C). `None` until the
-    /// daemon arms persistence in [`DashboardHub::load_from_state_dir`]; left
+    /// daemon arms persistence in [`DashboardHub::arm_persistence`]; left
     /// `None` in unit tests (which build the hub via `default()` and never call
     /// `serve`), so folding events through the hub never touches the real state
     /// dir during tests.
@@ -105,8 +105,8 @@ impl Default for DashboardHub {
     fn default() -> Self {
         // Pure construction — NO filesystem IO. Tests build the hub via
         // `default()` and must start from an empty log; the persisted-log
-        // replay is an explicit, daemon-only step ([`Self::load_from_state_dir`])
-        // run once at serve startup, never on construction.
+        // replay is an explicit, daemon-only step ([`Self::hydrate_persisted`])
+        // run once after serve startup, never on construction.
         Self {
             inner: Mutex::new(HubState {
                 log: ActivityLog::new(crate::tui::activity::LOG_CAPACITY),
@@ -263,8 +263,8 @@ impl DashboardHub {
         );
     }
 
-    /// Fold one proxy/scheduler event: last-switch + poller-health pane
-    /// state, then the activity log itself.
+    /// [`fold_event`] without its log line.
+    #[cfg(test)]
     pub fn apply_event(&self, mut event: ActivityEvent, now: SystemTime) {
         let quote = self.quote(&mut event, now);
         self.apply_classified(event, now, quote);
@@ -277,8 +277,9 @@ impl DashboardHub {
         event_price(event, &self.pricing_overrides)
     }
 
-    /// [`Self::apply_event`] for an event whose price class is already
-    /// resolved at `now` (the fold resolves it once, before its trace line).
+    /// Fold one proxy/scheduler event: last-switch + poller-health pane
+    /// state, then the activity log itself. Its price class is already
+    /// resolved at `now` ([`Self::quote`]).
     fn apply_classified(
         &self,
         event: ActivityEvent,
@@ -352,7 +353,7 @@ impl DashboardHub {
         // rows and the fold below all carry the same classes.
         // Persist finished requests before folding (req-persist A/C). Borrow,
         // not move: the activity log consumes the event below. The append target
-        // is `None` until the daemon armed persistence in `load_from_state_dir`,
+        // is `None` until the daemon armed persistence in `arm_persistence`,
         // so this is a no-op in unit tests. Best-effort — a persistence failure
         // must never break the fold (and a non-finished event is a no-op inside
         // `persist_priced_request`).
@@ -521,7 +522,7 @@ pub async fn fold(
     }
 }
 
-/// [`DashboardHub::apply_event`] with the event's line in the log.
+/// Price one event, write its log line and fold it into the hub.
 fn fold_event(hub: &DashboardHub, mut event: ActivityEvent, now: SystemTime) {
     let quote = hub.quote(&mut event, now);
     trace_event(&event, quote);
@@ -1413,7 +1414,7 @@ pub struct ScopedWindowDoc {
     pub severity: String,
     pub is_active: bool,
     /// Reset-aware "this limit is actually constraining right now" bool, from
-    /// [`ScopedQuotaWindow::is_constraining`]. Unlike `severity`, this
+    /// [`crate::scheduler::window::ScopedQuotaWindow::is_constraining`]. Unlike `severity`, this
     /// short-circuits on an expired/just-reset window, so a client (e.g. the
     /// Swift islands app, which can't call `is_constraining`) can paint the red
     /// state without re-flashing red on a post-reset 0% window whose `severity`
@@ -3535,7 +3536,12 @@ mod tests {
             .flat_map(|&g| {
                 names(
                     &live,
-                    select::group_selection_order(&live, &params(), g, now()),
+                    select::lane_selection_order(
+                        &live,
+                        &params(),
+                        &crate::scheduler::Lane::shared(Some(g)),
+                        now(),
+                    ),
                 )
             })
             .collect();

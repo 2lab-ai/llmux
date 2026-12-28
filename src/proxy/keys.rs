@@ -271,35 +271,6 @@ impl KeyRegistry {
             .get(key_id)
             .copied()
     }
-
-    /// Resolve an attribution id to display metadata (name/email), for
-    /// rendering usage rows. `local`/`legacy` resolve to themselves; unknown
-    /// ids (pre-tenant history) resolve to `None`.
-    pub fn display_name(&self, tenant_id: &str) -> Option<String> {
-        match tenant_id {
-            "local" | "legacy" => Some(tenant_id.to_string()),
-            _ => {
-                let snap = self.snap();
-                snap.keys
-                    .iter()
-                    .find(|k| k.id == tenant_id)
-                    .map(|k| k.name.clone())
-            }
-        }
-    }
-
-    /// Count of ACTIVE admin credentials in the registry (non-revoked,
-    /// non-suspended admin keys). The legacy `proxy.api_key` is counted by the
-    /// caller (it lives outside `client_keys`).
-    pub fn active_admin_keys(&self) -> usize {
-        self.snap()
-            .keys
-            .iter()
-            .filter(|k| {
-                matches!(k.kind, ClientKeyKind::Admin) && !k.suspended && k.revoked_at_ms.is_none()
-            })
-            .count()
-    }
 }
 
 #[cfg(test)]

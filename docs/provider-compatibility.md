@@ -341,6 +341,7 @@ same conversation. Design and measurements: [`.prd/33-claude-threads.md`](../.pr
 | base64 PNG/JPEG image on a user message | forwarded | forwarded | converted to `input_image` | converted | converted to `inlineData` (also WebP, HEIC, HEIF and base64 PDF) |
 | image by URL, other media types, unknown blocks | forwarded | forwarded | **400** (never fetched) | **400** | **400** (never fetched), before any credential refresh |
 | tools / `tool_choice` / `disable_parallel_tool_use` | forwarded | forwarded | converted; unnamed or undeclared tool → **400** | same | converted to `functionDeclarations`, `tool_choice` → `AUTO` / `ANY` / `NONE`; a tool without `input_schema` is **dropped** (`server_tools`); `disable_parallel_tool_use: true` is **dropped** when tools are sent (Gemini cannot forbid parallel calls) |
+| deferred tools (`defer_loading`, `tool_reference`; Claude Code's tool search) | forwarded | forwarded | sent once loaded, as an `additional_tools` item where it was loaded; a reference to a tool that is not in `tools` → **400** ([spec §R2](responses-compatibility/spec.md#r2--tools), 2026-12-28) | sent once loaded, at the end of `tools`; same 400. Untested on the live gateway | a `tool_reference` → **400**; the deferred tools are sent from the start |
 | `/v1/messages/count_tokens` | upstream count | **local chars/4 estimate** (upstream 404s) | local estimate; images → **400** | local estimate; images → **400** | local chars/4 estimate (no upstream count); Claude Code → the local **400** ([below](#gemini-no-cap-sent-thought-signatures-replayed)) |
 | usage booked for activity and cost | the upstream `usage` counters (fresh input, output, cache read, cache write), the 1-hour part of the cache writes (`usage.cache_creation.ephemeral_1h_input_tokens`, clamped to the total) and the web-search count (`usage.server_tool_use.web_search_requests`), streamed (`message_start`, replaced by a cumulative `message_delta`) or not (`src/proxy/sse.rs` `extended_cache_writes` / `web_search_requests`, 2026-11-11), plus each `usage.iterations` entry the top level leaves out — advisor, compaction, a declined fallback attempt Anthropic bills (it streamed output, or its refusal category is in `BILLED_REFUSAL_CATEGORIES`) — under its own model and never as a request; a fallback-served turn is booked under the serving model (`src/proxy/sse.rs` `uncounted_iterations` / `fallback_served_model`, 2026-11-11) | same as Claude | `input_tokens − cached_tokens − cache_write_tokens` as input, `cached_tokens` as cache read, `cache_write_tokens` as cache write (both are parts of `input_tokens`), and its `cache_write_tokens_details.ttl_12h_tokens` as the 12-hour part of the writes; a `response.failed` / `response.incomplete` terminal keeps the usage it reports, streamed or not (`src/provider/responses.rs` `record_usage`, 2026-11-11) | same | output includes thoughts; cached prompt tokens as cache read ([below](#gemini-no-cap-sent-thought-signatures-replayed)) |
 | answer length (`text.verbosity`; Messages has no such field) | n/a | n/a | `low`, as the native Codex client sends for every model in its picker ([below](#compared-with-the-native-codex-client)) | not sent | n/a |
@@ -642,18 +643,55 @@ request (2026-12-15) and openai/codex `models.json` @ 219674a (read 2026-12-23).
 | Part of the request | Codex CLI | Claude Code through llmux |
 | --- | --- | --- |
 | Reasoning effort, fast tier | the client's choice | the same values, resolved by llmux |
-| Earlier private reasoning | sent back every turn | the same when Claude Code asks for thinking. 2.1.357 does so by default: a local mock got it back at every step of a tool loop and in the next turn. |
+| Earlier private reasoning | sent back every turn | the same since 2026-12-28, when Claude Code asks for thinking (2.1.358 does so by default). Before, llmux sent back [an empty copy](responses-compatibility/spec.md#the-announced-copy-is-empty-2026-12-28), so the model began every step of a tool loop without its earlier reasoning. |
 | Progress and final-answer marks (`phase`) on earlier text | sent back | the same since 2026-12-23. Before, they were dropped. OpenAI: "[Dropping the phase can degrade performance](https://developers.openai.com/api/reference/resources/responses/methods/create)." |
 | Answer length (`text.verbosity`) | `low` | `low` since 2026-12-23. Before, nothing was sent and the backend chose. |
 | Notes added mid-conversation | `developer` items, in place | the same |
 | `store`, `stream`, encrypted reasoning | off, on, requested | the same |
 | Instructions | Codex's own prompt for that model | Claude Code's system prompt |
 | Tools | `functions.exec`, which runs JavaScript that calls the client's tools, plus `clock` and `collaboration` | Claude Code's tools, one function each |
+| A tool added during the conversation | an `additional_tools` item in place | the same since 2026-12-28. Before, a tool search was refused, and Claude Code sent all its tools and a rewritten first message instead. |
 | Parallel tool calls | off; one `exec` script can take several steps | on |
 
-The last three rows are the client itself, not the translation. llmux does not
+Instructions, tools and parallel calls are the client itself, not the translation. llmux does not
 rewrite another client's prompt or tools, so an answer can still differ from
-the Codex CLI's. No measurement here says by how much.
+the Codex CLI's.
+
+**Side by side (2026-12-28).** `gpt-6.2-sol` at medium effort did two Python tasks, one run at a
+time and through the same accounts. Hidden tests graded the result. `cron` asks for a schedule
+library built from its specification, `ledger` for the repair of a small bookkeeping package.
+
+| | Codex CLI 0.179.0 | Claude Code 2.1.358 through llmux | The same, llmux without the kept reasoning |
+| --- | --- | --- | --- |
+| `cron`, tests passed of 44, each run | 12, 20, 24, 42 | 39, 40, 42, 43 | 34, 38, 41 |
+| `ledger`, tests passed of 29, each run | 23, 27, 29, 29 | 28, 29, 29, 29 | 28, 28, 28 |
+| Earlier reasoning the model could read | all, until the account changed | all, until the account changed | none |
+| Main conversation, input from the prompt cache | 89–96% | 93–96% | 92–96% |
+| Main conversation, mean list price, `cron` and `ledger` | $0.14 and $0.16 | $0.24 and $0.25 | $0.13 and $0.18 |
+| The same with its subagents | none started | $0.27 and $0.52 | $0.13 and $0.22 |
+
+The last column is llmux at 1890ac5, the `main` of that day without the change. llmux was
+updated on the test host during the comparison, so two runs on an older preview are left out
+(40 and 29 passed).
+
+- **The model does its work no worse in Claude Code than in its own client.** Three or four runs
+  are too few to rank the two llmux columns.
+- **Claude Code costs more.** The model takes more and smaller steps with its tools, and it
+  starts subagents: about half of the `ledger` price.
+- **Kept reasoning costs more too.** The model then works in more steps (`ledger`: 30 to 37
+  against 15 to 28), and the main conversation cost more in both tasks. The subagents are
+  mostly another matter: in every `ledger` run the first one started with the first answer,
+  before any reasoning could be sent back.
+- **Reasoning that is kept is used, mistakes included.** The model had to work out a number,
+  run five commands and then write the number down. With its reasoning kept it copies the number
+  (9 to 20 tokens), as in the Codex CLI. Without it the model had to work the number out again
+  (277 to 343 tokens). The second look has a good side: it was right 5 of 5 times, while 3 of
+  the 5 copied numbers were wrong from the start (Codex CLI: 0 of 5).
+- **One skill is worth switching off for these models.** In all Claude Code runs together, 12 of
+  13 subagents began by loading Claude Code's own `claude-api` skill: 30,000 tokens that the
+  tasks did not need. Its description tells the model to read it whenever the prompt names
+  Claude, and Claude Code's prompt does. `"skillOverrides": {"claude-api": "off"}` in Claude
+  Code's settings hides it, from Claude models too (checked with 2.1.358).
 
 **Claude Code runs its own tools.** For `claude-cli/` Messages requests,
 including routed coding helpers, llmux waits to announce a tool until the
@@ -710,7 +748,14 @@ gateway's own encrypted reasoning **is** carried across turns: when the request 
 thinking (`thinking.type` `enabled` or `adaptive`), the response carries it as a `thinking`
 block with empty text and a `llmux-rs1:<codex|grok>:…` signature, and the next request
 replays that block to the same gateway as a `reasoning` item, so a `gpt-*` or `grok-*`
-turn resumes the previous turn's private reasoning. Other prior `thinking` blocks
+turn resumes the previous turn's private reasoning. Codex reads it only on the account
+that produced it, so llmux
+[keeps the conversation there](schedulers.md#conversations-kept-on-their-account), for the
+Codex CLI as well (tests
+`a_codex_conversation_stays_with_its_reasoning_when_the_current_moves` and
+`…_leaves_on_a_429_and_returns_to_most_of_its_reasoning`, 2026-12-28). When Codex does
+not read reasoning it was sent, the daemon log says
+`codex did not read reasoning this request sent back` and why. Other prior `thinking` blocks
 (Anthropic-signed, the other gateway's) are still dropped; multi-turn text and tool
 transcripts are unaffected. A request that does not ask for thinking gets no new
 thinking block; signed blocks already in its history are still replayed. Beyond that switch, the top-level `thinking` config is

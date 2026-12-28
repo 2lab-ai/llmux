@@ -153,6 +153,16 @@ impl Proxy {
         }
     }
 
+    /// Bench the account on its current credential, as a dead refresh does.
+    fn bench(&self, account: &str) {
+        let account = AccountId(account.into());
+        let fingerprint = self.pool.fingerprint(&account).expect("in the pool");
+        let cause = llmux::auth_cause::AuthCause::RefreshRejected;
+        assert!(self
+            .pool
+            .record_auth_failure_if(&account, &fingerprint, None, cause));
+    }
+
     fn healthy(&self, account: &str) -> bool {
         self.pool
             .snapshot()
@@ -174,7 +184,7 @@ async fn relogin_replaces_credential_and_revives_the_failed_account() {
         oauth_account("b", "at-b"),
     ])
     .await;
-    proxy.pool.record_auth_failure(&AccountId("a".into()), None);
+    proxy.bench("a");
     assert!(!proxy.healthy("a"), "precondition: a is benched on auth");
 
     let (status, body) = proxy.inject(&oauth_account("a", "at-a-relogin")).await;
@@ -213,7 +223,7 @@ async fn relogin_replaces_credential_and_revives_the_failed_account() {
 async fn reinjecting_an_unchanged_credential_keeps_the_auth_failure() {
     let unchanged = oauth_account("a", "at-a");
     let proxy = Proxy::spawn(vec![unchanged.clone()]).await;
-    proxy.pool.record_auth_failure(&AccountId("a".into()), None);
+    proxy.bench("a");
 
     let (status, body) = proxy.inject(&unchanged).await;
 
@@ -417,9 +427,7 @@ async fn relogin_under_a_new_label_reports_the_established_name() {
         "at-a-old",
     )])
     .await;
-    proxy
-        .pool
-        .record_auth_failure(&AccountId("claude:old@x.com".into()), None);
+    proxy.bench("claude:old@x.com");
 
     let (status, body) = proxy
         .inject(&oauth_account_with_uuid(

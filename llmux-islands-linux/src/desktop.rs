@@ -228,12 +228,6 @@ struct LoopbackEndpoint {
     port: u16,
 }
 
-/// Return true only for an unencrypted HTTP endpoint whose host is loopback.
-#[must_use]
-pub fn is_loopback_endpoint(endpoint: &str) -> bool {
-    parse_loopback_endpoint(endpoint).is_some()
-}
-
 // Only the three hosts named by the native CLI handoff may use a local key.
 pub(crate) fn local_control_port(endpoint: &str) -> Option<u16> {
     let authority = endpoint.strip_prefix("http://")?;
@@ -379,14 +373,6 @@ impl FreedesktopNotifier {
         })
     }
 
-    #[must_use]
-    pub fn with_commands(notify_send: PathBuf, sound_player: Option<PathBuf>) -> Self {
-        Self {
-            notify_send,
-            sound_player,
-        }
-    }
-
     pub fn notify(
         &self,
         summary: &str,
@@ -427,8 +413,8 @@ fn command_in_path(command: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_loopback_endpoint, parse_loopback_endpoint, probe_loopback, sibling_daemon_command,
-        AutostartManager, AutostartState, Change, FreedesktopNotifier, NotificationReceipt,
+        parse_loopback_endpoint, probe_loopback, sibling_daemon_command, AutostartManager,
+        AutostartState, Change, FreedesktopNotifier, NotificationReceipt,
     };
     use std::{
         env, fs,
@@ -511,12 +497,12 @@ mod tests {
 
     #[test]
     fn daemon_autostart_gate_accepts_only_loopback_http() {
-        assert!(is_loopback_endpoint("http://127.0.0.1:3456"));
-        assert!(is_loopback_endpoint("http://[::1]:3456"));
-        assert!(is_loopback_endpoint("http://localhost:3456"));
-        assert!(!is_loopback_endpoint("https://127.0.0.1:3456"));
-        assert!(!is_loopback_endpoint("http://192.0.2.4:3456"));
-        assert!(!is_loopback_endpoint("http://user@127.0.0.1:3456"));
+        assert!(parse_loopback_endpoint("http://127.0.0.1:3456").is_some());
+        assert!(parse_loopback_endpoint("http://[::1]:3456").is_some());
+        assert!(parse_loopback_endpoint("http://localhost:3456").is_some());
+        assert!(parse_loopback_endpoint("https://127.0.0.1:3456").is_none());
+        assert!(parse_loopback_endpoint("http://192.0.2.4:3456").is_none());
+        assert!(parse_loopback_endpoint("http://user@127.0.0.1:3456").is_none());
     }
 
     #[test]
@@ -593,10 +579,10 @@ mod tests {
 
     #[test]
     fn notification_adapter_reports_both_process_results() {
-        let notifier = FreedesktopNotifier::with_commands(
-            PathBuf::from("/usr/bin/true"),
-            Some(PathBuf::from("/usr/bin/true")),
-        );
+        let notifier = FreedesktopNotifier {
+            notify_send: PathBuf::from("/usr/bin/true"),
+            sound_player: Some(PathBuf::from("/usr/bin/true")),
+        };
         assert_eq!(
             notifier
                 .notify("llmux", "request complete", Some("complete"))

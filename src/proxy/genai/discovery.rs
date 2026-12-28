@@ -335,11 +335,7 @@ mod tests {
     }
 
     fn live_catalog() -> Vec<ModelEntry> {
-        crate::catalog::catalog(
-            "grok-4.7",
-            crate::provider::codex::CODEX_MODEL,
-            crate::catalog::OPENROUTER_DEFAULT_PIN,
-        )
+        crate::catalog::catalog("grok-4.7", crate::catalog::OPENROUTER_DEFAULT_PIN)
     }
 
     #[test]

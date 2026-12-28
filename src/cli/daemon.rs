@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{proxy_base_url, CliError, ResetUsageArgs, StopArgs};
+use super::{proxy_base_url, CliError};
 use crate::config::Config;
 
 /// Probe timeout: long enough for a loaded localhost server, short enough
@@ -533,7 +533,7 @@ pub(crate) fn pid_alive(_pid: u32) -> bool {
 /// quota reset (issue #115). Gauges repopulate from the next usage poll /
 /// response headers. A missing server is an error — there is no live usage
 /// to reset without a daemon.
-pub async fn reset_usage(_args: ResetUsageArgs, remote: Option<String>) -> Result<(), CliError> {
+pub async fn reset_usage(remote: Option<String>) -> Result<(), CliError> {
     let config = crate::config::load_or_init()?;
     let endpoint = super::resolve_endpoint(remote.as_deref(), &config)?;
     match probe_server(&endpoint.base_url, endpoint.api_key.as_deref()).await? {
@@ -596,7 +596,7 @@ pub async fn reset_usage(_args: ResetUsageArgs, remote: Option<String>) -> Resul
 /// `llmux stop` — cooperatively shut down the running server and wait for
 /// the port to release (5s budget). A missing server is not an error
 /// (idempotent stop); a foreign listener is refused.
-pub async fn stop(_args: StopArgs) -> Result<(), CliError> {
+pub async fn stop() -> Result<(), CliError> {
     let config = crate::config::load_or_init()?;
     let port = config.proxy.port;
     let api_key = config.proxy.api_key.as_deref();

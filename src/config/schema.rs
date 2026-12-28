@@ -352,7 +352,7 @@ impl Default for GptModelMapping {
 }
 impl ClaudeCodeConfig {
     pub fn validate(&self) -> Result<(), String> {
-        let models = crate::catalog::catalog("", "", "");
+        let models = crate::catalog::catalog("", "");
         for (field, value) in [
             ("gpt_model_mapping.opus", &self.gpt_model_mapping.opus),
             ("gpt_model_mapping.sonnet", &self.gpt_model_mapping.sonnet),
@@ -558,16 +558,6 @@ where
         .map_err(|err| {
             serde::de::Error::custom(format!("tui_theme must be \"classic\" or \"new\": {err}"))
         })
-}
-
-impl TuiTheme {
-    /// The config, wire and Config tab spelling.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TuiTheme::Classic => "classic",
-            TuiTheme::New => "new",
-        }
-    }
 }
 
 /// Built-in domain abbreviations for the accounts table (`domain_abbrev`).
@@ -1684,14 +1674,8 @@ impl Config {
         removed
     }
 
-    /// Persist refreshed oauth tokens onto the account identified by
-    /// `ident` (matched against `account_uuid`/`account_id` first, then
-    /// `name`). `refresh_token: None` preserves the stored refresh token
-    /// (the token endpoint may omit a new one). `refreshed_at_ms` records
-    /// WHEN the refresh happened (epoch ms) for the dashboard's
-    /// "refreshed ago" display. Returns `false` when no oauth-style account
-    /// matches. Covers Anthropic `Oauth` and `Codex` credentials alike —
-    /// both rotate access/refresh tokens.
+    /// [`Self::update_oauth_tokens_if`] without a guard.
+    #[cfg(test)]
     pub fn update_oauth_tokens(
         &mut self,
         ident: &str,
@@ -1711,8 +1695,15 @@ impl Config {
         )
     }
 
-    /// [`Self::update_oauth_tokens`] gated on the credential CURRENTLY stored
-    /// for `ident`: the tokens land only if `still_matches` accepts what is on
+    /// Persist refreshed oauth tokens onto the account identified by
+    /// `ident` (matched against `account_uuid`/`account_id` first, then
+    /// `name`). `refresh_token: None` preserves the stored refresh token
+    /// (the token endpoint may omit a new one). `refreshed_at_ms` records
+    /// WHEN the refresh happened (epoch ms) for the dashboard's
+    /// "refreshed ago" display. Covers Anthropic `Oauth` and `Codex`
+    /// credentials alike — both rotate access/refresh tokens.
+    ///
+    /// The tokens land only if `still_matches` accepts the credential on
     /// disk. Callers pass "does it still have the refresh token my refresh
     /// spent?", and because the check runs
     /// INSIDE the `config::update_path` read-merge-write closure, a re-login
@@ -1851,8 +1842,7 @@ fn default_openrouter_upstream() -> String {
     "https://openrouter.ai/api".to_string()
 }
 
-/// Default free-model pin the bare `or` alias resolves to. Must stay in sync
-/// with `provider::openrouter::OPENROUTER_DEFAULT_MODEL`.
+/// Default free-model pin the bare `or` alias resolves to.
 fn default_openrouter_model() -> String {
     crate::catalog::OPENROUTER_DEFAULT_PIN.to_string()
 }
@@ -2017,7 +2007,7 @@ mod claude_code_tests {
         // Every configured alias resolves through the same current catalog as
         // ordinary requests. No test pins a generation-specific model id.
         for alias in ["sol", "terra", "luna"] {
-            let entry = crate::catalog::catalog("", "", "")
+            let entry = crate::catalog::catalog("", "")
                 .into_iter()
                 .find(|m| m.group == "codex" && m.aliases.iter().any(|a| a == alias))
                 .unwrap();

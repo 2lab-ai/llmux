@@ -154,6 +154,7 @@ pub struct GeminiShape {
     pub user_agent: String,
 }
 
+#[cfg(test)]
 impl Default for GeminiShape {
     fn default() -> Self {
         Self::from_config(&GeminiConfig::default())
@@ -252,6 +253,7 @@ impl SignatureCache {
     }
 
     /// The call recorded for `client_id` in `session_id`, if still held.
+    #[cfg(test)]
     pub fn get(&self, session_id: &str, client_id: &str) -> Option<CachedCall> {
         let found = {
             let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -304,7 +306,7 @@ impl SignatureCache {
     }
 
     /// Number of calls currently held.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.entries
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -313,6 +315,7 @@ impl SignatureCache {
     }
 
     /// Whether the cache holds no call.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -347,6 +350,7 @@ pub struct GeminiProvider {
 
 impl GeminiProvider {
     /// Construct with the default request shape (`GeminiConfig::default()`).
+    #[cfg(test)]
     pub fn new(base_url: impl Into<String>) -> Self {
         Self::with_shape(base_url, GeminiShape::default())
     }
@@ -370,11 +374,13 @@ impl GeminiProvider {
     }
 
     /// Replace the live request shape.
+    #[cfg(test)]
     pub fn set_shape(&self, shape: GeminiShape) {
         *self.shape.write().unwrap_or_else(PoisonError::into_inner) = shape;
     }
 
     /// The configured fallback model (for the activity log).
+    #[cfg(test)]
     pub fn model(&self) -> String {
         self.shape
             .read()

@@ -412,8 +412,7 @@ impl Classifier {
 
 /// Extract the `model` field from an Anthropic Messages JSON body, if any.
 /// A non-JSON body, or one with no string `model`, yields `None` — the
-/// classifier then routes by the default group. This is the single source of
-/// the model-extraction logic the Anthropic provider's `request_out` reuses.
+/// classifier then routes by the default group.
 pub fn model_from_body(body: &[u8]) -> Option<String> {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()?

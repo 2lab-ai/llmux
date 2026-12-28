@@ -223,8 +223,8 @@ required/no-change. Result → VerificationReceipt.message.
 ### 4. Side Effects
 
 pacman-owned: no binary mutation. Linuxbrew: delegate only to the absolute
-verified formula CLI. Self-managed: no production mutation until an official
-signed manifest protocol/key exists. Channel preference is persisted only
+verified formula CLI. Self-managed: no mutation; the app only says so (an
+unused verified-artifact installer was removed 2026-12-28). Channel preference is persisted only
 after successful delegation.
 
 ### 5. Error Paths

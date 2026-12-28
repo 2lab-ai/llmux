@@ -190,7 +190,7 @@ function countQuote(t, r) {
 
 /** The solved rates for `model` in price class `cls`: the class's own, else the model's standard
  *  rates (an estimate below the real class price), else none. */
-export function ratesFor(rates, model, cls, group) {
+function ratesFor(rates, model, cls, group) {
   if (!rates) return null;
   const scoped = rates.get(rateKey(model, cls, group)) || rates.get(modelKey(model, group));
   if (scoped || !group) return scoped || null;
@@ -287,10 +287,6 @@ export function rowQuote(row, rates, avg, defaults) {
     if (sub.group_rate) quote.group_rate = true;
   }
   return quote;
-}
-
-export function priceRow(row, rates, avg) {
-  return rowQuote(row, rates, avg).cost;
 }
 
 /** One row's token classes with its sub-usages added — what a per-request or per-session TOTAL

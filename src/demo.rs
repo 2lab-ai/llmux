@@ -45,16 +45,6 @@ const POOL: [&str; 16] = [
     "radia.p@example.com",
 ];
 
-/// Deterministic display alias for `name` when demo mode is on; otherwise the
-/// name unchanged. See [`alias_always`] for the mapping itself.
-pub fn alias(name: &str) -> String {
-    if enabled() {
-        alias_always(name)
-    } else {
-        name.to_string()
-    }
-}
-
 /// The pure mapping (no env read): a `provider:` tag (e.g. `codex:`) is kept and
 /// only the email after it is replaced; a value with no `@` is returned as-is.
 /// Public because the `email_anonymous` server setting reuses this exact

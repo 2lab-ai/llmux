@@ -34,9 +34,7 @@ QtObject {
     readonly property int spaceXs: 4
     readonly property int spaceSm: 8
     readonly property int spaceMd: 12
-    readonly property int spaceLg: 16
     readonly property int pagePadding: 12
-    readonly property int sectionSpacing: 14
     readonly property int cardPadding: 12
     readonly property int peerGap: 10
     readonly property int formColumnGap: 10
@@ -58,22 +56,5 @@ QtObject {
     function motion(item, duration) {
         const window = item.Window.window
         return window && window.reducedMotion === true ? 0 : duration
-    }
-
-    function providerAccent(provider) {
-        switch (String(provider).toLowerCase()) {
-        case "claude": return "#dc8565"
-        case "gemini": return "#6597ff"
-        case "api": return cyan
-        default: return primaryText
-        }
-    }
-
-    function quotaAccent(remaining, constraining, warningLevel) {
-        if (constraining === true || warningLevel === "critical" || remaining <= 0.1)
-            return red
-        if (warningLevel === "warning" || remaining <= 0.35)
-            return amber
-        return green
     }
 }

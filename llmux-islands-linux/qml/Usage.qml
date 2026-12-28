@@ -30,7 +30,6 @@ Basic.Page {
     property string dismissedLogin: ""
     property string dismissedReceipt: ""
     property var sessionTriage: ({})
-    property alias snapshotReceiptTarget: verificationReceiptSection
     readonly property bool choosingFolder: coding.choosingFolder
     readonly property bool blocksIslandClose: choosingFolder || adding || loginActive
         || removeDialog.visible || accountMenu.visible || poolMenu.visible || untilResetMenu.visible

@@ -535,8 +535,6 @@ impl DashboardView {
                 .collect(),
             // Every plan record the daemon sent, even one with only upstream
             // values (no label, no type): the account modal still shows those.
-            // Whether the table's columns appear is decided from the labels
-            // and types (`ui::table_layout`), not from the record count.
             plans: doc
                 .accounts
                 .iter()

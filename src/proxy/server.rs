@@ -489,6 +489,9 @@ pub struct AppState {
     pub auto_classifier_sessions: Arc<Mutex<super::auto_classifier::Sessions>>,
     /// Late assistant phase labels only; holds no transcript or reasoning bytes.
     pub(crate) late_phases: Arc<crate::provider::responses::LatePhases>,
+    /// Which account produced which block of private reasoning (issue #392),
+    /// so a request goes back to the account that can read it.
+    pub reasoning: Arc<Mutex<crate::scheduler::affinity::Reasoning>>,
     /// Coalesces concurrent OAuth refreshes per account.
     pub refresher: Arc<RefreshCoalescer>,
     /// Per-account relayed-traffic totals for `/llmux/status`.
@@ -716,6 +719,7 @@ impl AppState {
                 super::auto_classifier::Sessions::default(),
             )),
             late_phases: Arc::default(),
+            reasoning: Arc::default(),
             refresher: Arc::new(refresher),
             totals: Arc::new(UsageTotals::default()),
             config_path: crate::config::config_path().ok(),
@@ -1078,18 +1082,10 @@ impl AppState {
                 .count()
     }
 
-    /// Issue a new downstream client key. Returns the stored row plus the
-    /// plaintext secret — the ONLY surface that ever returns it.
+    /// Issue a new downstream client key, `manager` for one that may manage its
+    /// own pool. Returns the stored row plus the plaintext secret — the ONLY
+    /// surface that ever returns it.
     pub fn issue_client_key(
-        &self,
-        name: &str,
-        email: Option<String>,
-        kind: crate::config::ClientKeyKind,
-    ) -> Result<(crate::config::ClientKey, String), KeyAdminError> {
-        self.issue_scoped_client_key(name, email, kind, false)
-    }
-
-    fn issue_scoped_client_key(
         &self,
         name: &str,
         email: Option<String>,
@@ -1507,16 +1503,9 @@ impl AppState {
     }
 
     /// Create a named pool or replace its mode (`POST /llmux/pools`); `None`
-    /// follows the global mode. Returns whether the pool is new.
+    /// follows the global mode. `create_only` leaves an existing pool as it is.
+    /// Returns whether the pool is new.
     pub fn upsert_pool(
-        &self,
-        name: &str,
-        mode: Option<crate::config::SchedulerMode>,
-    ) -> Result<bool, PoolAdminError> {
-        self.upsert_pool_checked(name, mode, false)
-    }
-
-    fn upsert_pool_checked(
         &self,
         name: &str,
         mode: Option<crate::config::SchedulerMode>,
@@ -1870,31 +1859,8 @@ impl AppState {
     }
 }
 
-/// Run the proxy until shutdown: bind `config.proxy.port`, spawn the usage
-/// poller and the re-evaluation tick next to the listener, serve [`router`].
-///
-/// Binds all interfaces (teamclaude parity — the proxy api key with
-/// loopback exemption exists precisely for non-local peers).
-pub async fn run(
-    config: Config,
-    pool: AccountPool,
-    log_dir: Option<PathBuf>,
-    logs_rx: Option<tokio::sync::mpsc::Receiver<LogLine>>,
-) -> Result<(), ProxyError> {
-    let logger = match log_dir {
-        Some(dir) => {
-            let logger = RequestLogger::new(dir.clone())?;
-            tracing::info!(dir = %dir.display(), "request logging enabled");
-            Some(Arc::new(logger))
-        }
-        None => None,
-    };
-    let state = AppState::new(config, pool, logger, logs_rx)?;
-    serve(state, None).await
-}
-
-/// [`run`] over a pre-built [`AppState`]: prime usage state, run the initial
-/// selection, spawn the poller + evaluation tick, bind, and serve.
+/// Prime usage state, run the initial selection, spawn the poller +
+/// evaluation tick, bind, and serve.
 ///
 /// `ready` (when given) receives the actual bound address once listening —
 /// the seam for `proxy.port = 0` callers (e2e tests) that need the
@@ -2940,7 +2906,7 @@ fn auth_error(status: StatusCode, message: &str) -> Response {
 ///   exception is `GET /llmux/me` ([`is_key_holder_view`]): any live issued
 ///   key reads its own pools there; keyless `local` still gets 403.
 ///
-/// The resolved [`Tenant`] rides the request as an extension; the forward
+/// The resolved [`super::keys::Tenant`] rides the request as an extension; the forward
 /// path records its `id` on the activity event, which is what makes
 /// per-tenant metering land (P1 minimal attribution).
 async fn client_auth(
@@ -3107,11 +3073,7 @@ fn agy_default_model(state: &AppState) -> String {
 /// The Gemini API model list agy discovers (`GET /v1beta/models`), from the
 /// catalog ([`super::genai::discovery`]).
 fn genai_discovery(state: &AppState) -> Vec<serde_json::Value> {
-    let rows = crate::catalog::catalog(
-        &state.grok.model(),
-        &state.codex.model(),
-        state.openrouter.model(),
-    );
+    let rows = crate::catalog::catalog(&state.grok.model(), state.openrouter.model());
     super::genai::discovery::models(&rows, &agy_default_model(state))
 }
 
@@ -3171,11 +3133,7 @@ async fn genai_post(State(state): State<AppState>, req: axum::extract::Request) 
 }
 
 async fn openai_models_endpoint(State(state): State<AppState>) -> Response {
-    let rows = crate::catalog::catalog(
-        &state.grok.model(),
-        &state.codex.model(),
-        state.openrouter.model(),
-    );
+    let rows = crate::catalog::catalog(&state.grok.model(), state.openrouter.model());
     axum::Json(serde_json::json!({"object":"list","data": rows.iter().map(|row| serde_json::json!({"id":row.id,"object":"model","created":0,"owned_by":row.group,"input_modalities":row.input_modalities})).collect::<Vec<_>>()})).into_response()
 }
 
@@ -3269,7 +3227,7 @@ async fn keys_new_endpoint(
             )
         }
     };
-    match state.issue_scoped_client_key(
+    match state.issue_client_key(
         &body.name,
         body.email.clone(),
         kind,
@@ -4292,11 +4250,7 @@ async fn grok_config_endpoint(
 /// the upstream proxy fallback; Anthropic exposes no root `/models`, and
 /// `/v1/models` is the OpenAI-shaped catalog for the Responses frontend.
 async fn models_endpoint(State(state): State<AppState>) -> Response {
-    let models = crate::catalog::catalog(
-        &state.grok.model(),
-        &state.codex.model(),
-        state.openrouter.model(),
-    );
+    let models = crate::catalog::catalog(&state.grok.model(), state.openrouter.model());
     // Public picker ceiling only. A particular launcher can supply a
     // smaller cached window; never infer picker use from ingress alone.
     let models: Vec<_> = models
@@ -5060,7 +5014,7 @@ async fn inject_account_endpoint(
 #[derive(serde::Deserialize)]
 struct LoginStartRequest {
     /// `"claude"`, `"codex"`, `"grok"`, `"openrouter"` or `"gemini"` (aliases
-    /// accepted, see [`LoginProvider::parse`]).
+    /// accepted, see [`super::login::LoginProvider`]).
     provider: String,
 }
 
@@ -5632,7 +5586,7 @@ async fn pools_upsert_endpoint(
         Err(reason) => return relay_error(StatusCode::BAD_REQUEST, &reason),
     };
     let name = body.name.trim();
-    let result = state.upsert_pool_checked(name, mode, body.create_only);
+    let result = state.upsert_pool(name, mode, body.create_only);
     if body.create_only && matches!(result, Ok(false)) {
         return (
             StatusCode::CONFLICT,
@@ -6895,7 +6849,7 @@ mod tests {
             Some(Duration::from_secs(60)),
             now,
         );
-        pool.switch_to(&AccountId("cur".into()), &params(), now)
+        pool.switch_to_checked(&AccountId("cur".into()), None, &params(), now)
             .expect("test switch");
 
         let doc = status_json(
@@ -7352,7 +7306,7 @@ mod tests {
             .record_usage(&AccountId("b".into()), &weekly(1), now);
         state
             .pool
-            .switch_to(&AccountId("a".into()), &state.select_params(), now)
+            .switch_to_checked(&AccountId("a".into()), None, &state.select_params(), now)
             .expect("switch to a");
         assert_eq!(
             state
@@ -7860,7 +7814,7 @@ mod tests {
         let path = dir.path().join("llmux.json");
         let state = endpoint_state(&path, Vec::new());
         let (row, secret) = state
-            .issue_client_key("pc-c", None, crate::config::ClientKeyKind::Default)
+            .issue_client_key("pc-c", None, crate::config::ClientKeyKind::Default, false)
             .expect("issue");
         // List endpoint: no secret, no digest.
         let response = keys_list_endpoint(State(state.clone())).await;
@@ -7907,7 +7861,7 @@ mod tests {
         let path = dir.path().join("llmux.json");
         let state = endpoint_state(&path, Vec::new());
         let (row, old) = state
-            .issue_client_key("pc-a", None, crate::config::ClientKeyKind::Default)
+            .issue_client_key("pc-a", None, crate::config::ClientKeyKind::Default, false)
             .expect("issue");
         let (rotated, new) = state.rotate_client_key(&row.id).expect("rotate");
         assert_eq!(rotated.id, row.id, "rotation keeps the attribution id");
@@ -7945,7 +7899,7 @@ mod tests {
         let path = dir.path().join("llmux.json");
         let state = endpoint_state(&path, Vec::new());
         let (row, first) = state
-            .issue_client_key("pc-a", None, crate::config::ClientKeyKind::Default)
+            .issue_client_key("pc-a", None, crate::config::ClientKeyKind::Default, false)
             .expect("issue");
         let mut secrets = vec![first];
         for _ in 0..=crate::config::RETIRED_DIGESTS_MAX {
@@ -7975,7 +7929,7 @@ mod tests {
         let path = dir.path().join("llmux.json");
         let state = endpoint_state(&path, Vec::new());
         let (row, _) = state
-            .issue_client_key("pc-a", None, crate::config::ClientKeyKind::Default)
+            .issue_client_key("pc-a", None, crate::config::ClientKeyKind::Default, false)
             .expect("issue");
         let body = response_json(keys_list_endpoint(State(state.clone())).await).await;
         assert!(body["keys"][0].get("retired_secret").is_none(), "{body}");
@@ -8012,7 +7966,7 @@ mod tests {
             "no legacy admin in this fixture"
         );
         let (a, _) = state
-            .issue_client_key("admin-a", None, crate::config::ClientKeyKind::Admin)
+            .issue_client_key("admin-a", None, crate::config::ClientKeyKind::Admin, false)
             .expect("issue a");
         assert!(matches!(
             state.set_client_key_suspended(&a.id, true),
@@ -8023,7 +7977,7 @@ mod tests {
             Err(KeyAdminError::LastAdmin)
         ));
         let (b, _) = state
-            .issue_client_key("admin-b", None, crate::config::ClientKeyKind::Admin)
+            .issue_client_key("admin-b", None, crate::config::ClientKeyKind::Admin, false)
             .expect("issue b");
         state
             .set_client_key_suspended(&a.id, true)
@@ -8048,15 +8002,15 @@ mod tests {
         })
         .expect("seed");
         let (first, _) = state
-            .issue_client_key("pc-a", None, crate::config::ClientKeyKind::Default)
+            .issue_client_key("pc-a", None, crate::config::ClientKeyKind::Default, false)
             .expect("issue");
         assert!(matches!(
-            state.issue_client_key("pc-a", None, crate::config::ClientKeyKind::Default),
+            state.issue_client_key("pc-a", None, crate::config::ClientKeyKind::Default, false),
             Err(KeyAdminError::NameTaken(_))
         ));
         state.revoke_client_key(&first.id).expect("revoke");
         state
-            .issue_client_key("pc-a", None, crate::config::ClientKeyKind::Default)
+            .issue_client_key("pc-a", None, crate::config::ClientKeyKind::Default, false)
             .expect("revoked name is reusable");
     }
 
@@ -8325,7 +8279,11 @@ mod tests {
         // The operator creates the pool after the browser's roster check.
         let request = guarded();
         state
-            .upsert_pool("studio", Some(crate::config::SchedulerMode::RoundRobin))
+            .upsert_pool(
+                "studio",
+                Some(crate::config::SchedulerMode::RoundRobin),
+                false,
+            )
             .unwrap();
         let before = std::fs::read(&path).unwrap();
         let r = pools_upsert_endpoint(State(state.clone()), pool_request(request)).await;
@@ -9020,7 +8978,7 @@ mod tests {
             );
             assert_eq!(shown(), name);
             let on_disk = crate::config::load_path(&path).expect("reload");
-            assert_eq!(on_disk.tui_theme.map(|t| t.as_str()), Some(name));
+            assert_eq!(serde_json::json!(on_disk.tui_theme), name);
             assert_eq!(on_disk.accounts.len(), 1, "accounts survive the merge");
         }
     }
@@ -10163,7 +10121,7 @@ mod tests {
         let mut state = AppState::new(config, pool, None, None).expect("state");
         state.config_path = Some(path.clone());
         let (key, _secret) = state
-            .issue_client_key("pc-k", None, crate::config::ClientKeyKind::Default)
+            .issue_client_key("pc-k", None, crate::config::ClientKeyKind::Default, false)
             .expect("issue");
         let lane = Lane::new(
             Some(crate::routing::BackendGroup::Claude),
@@ -10933,7 +10891,7 @@ mod tests {
         assert_eq!(
             state
                 .pool
-                .switch_to(&AccountId("a".into()), &state.select_params(), now),
+                .switch_to_checked(&AccountId("a".into()), None, &state.select_params(), now),
             Err(crate::scheduler::SwitchError::TargetIneligible {
                 account: AccountId("a".into()),
                 reason: IneligibleReason::Paused,

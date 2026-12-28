@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define LLMUX_ISLANDS_BRIDGE_ABI_VERSION 1u
+#define LLMUX_ISLANDS_BRIDGE_ABI_VERSION 2u
 
 typedef struct LlmuxIslandsBridge LlmuxIslandsBridge;
 
@@ -65,11 +65,6 @@ LlmuxIslandsStatus llmux_islands_bridge_apply_dashboard(
     uint64_t received_at_ms,
     LlmuxIslandsOwnedBytes *out_state_json,
     LlmuxIslandsOwnedBytes *out_effects_json,
-    LlmuxIslandsOwnedBytes *out_error);
-
-LlmuxIslandsStatus llmux_islands_bridge_state_json(
-    LlmuxIslandsBridge *bridge,
-    LlmuxIslandsOwnedBytes *out_state_json,
     LlmuxIslandsOwnedBytes *out_error);
 
 /* Null-safe. Concurrent use and destruction of the same handle is forbidden. */

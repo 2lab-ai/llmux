@@ -137,7 +137,7 @@ of the Messages payload is untouched.
 ### R4. Provider — passthrough + endpoint + auth
 
 `OpenRouterProvider` implements `Provider`:
-- `name()` = `"openrouter"`, `endpoint()` = `config.openrouter.upstream`
+- `endpoint()` = `config.openrouter.upstream`
   (default **`https://openrouter.ai/api`** — the host root BEFORE `/v1`, because
   `uplink.rs::Uplinks::send` appends the client's verbatim path `/v1/messages`,
   composing `https://openrouter.ai/api/v1/messages`. Setting `…/api/v1` here
@@ -146,8 +146,7 @@ of the Messages payload is untouched.
 - `auth()` = remove client `x-api-key`/`authorization`, inject
   `Authorization: Bearer <api_key>`. A non-openrouter credential reaching here is an
   `Auth` error (mirrors `provider::anthropic::inject_credential`'s cross-provider guards).
-- `request_out`/`response_in`/`response_out` = identity (same as `AnthropicPassthrough`).
-- `request_in` = model rewrite (R3) + header hygiene: drop Claude-Code-specific
+- `prepare()` = model rewrite (R3) + header hygiene: drop Claude-Code-specific
   `anthropic-beta` values and `anthropic-dangerous-direct-browser-access`; keep
   `anthropic-version`.
 - `forward.rs`: the passthrough branch selects the provider by group — `OpenRouter` →

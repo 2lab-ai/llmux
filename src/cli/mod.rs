@@ -90,10 +90,10 @@ pub enum Command {
     Run(RunArgs),
     /// Stop a running server (POST /llmux/shutdown, wait for the port
     /// to free).
-    Stop(StopArgs),
+    Stop,
     /// Restart the daemon: cooperatively drain a running server (if any),
     /// then spawn this binary's version. Does not exec `claude`.
-    Restart(RestartArgs),
+    Restart,
     /// Add an account via browser OAuth (or paste an API key with --api).
     Login(LoginArgs),
     /// Import accounts from teamclaude config, ~/.claude/.credentials.json,
@@ -107,7 +107,7 @@ pub enum Command {
     IslandsConnection(islands::ConnectionArgs),
     /// Attach to a running daemon and render its dashboard (read-only except
     /// manual switch). Polls `GET /llmux/dashboard` over HTTP.
-    Dashboard(DashboardArgs),
+    Dashboard,
     /// Show scheduler/account state (from a running server when available).
     ///
     /// Exit codes: 0 = server running, 1 = server not running (or error).
@@ -137,7 +137,7 @@ pub enum Command {
     /// Force every account's usage windows and cooldowns back to cold on the
     /// target daemon (POST /llmux/reset-usage) — for when the provider reset
     /// quota server-side and the local gauges overstate usage.
-    ResetUsage(ResetUsageArgs),
+    ResetUsage,
     /// Remove an account by name.
     Remove(RemoveArgs),
     /// Debug: perform a GET against the upstream API on the current account.
@@ -202,15 +202,6 @@ pub struct RunArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct StopArgs {}
-
-#[derive(Debug, Args)]
-pub struct ResetUsageArgs {}
-
-#[derive(Debug, Args)]
-pub struct RestartArgs {}
-
-#[derive(Debug, Args)]
 pub struct LoginArgs {
     /// Add a manual API key instead of running the OAuth browser flow.
     #[arg(long)]
@@ -260,9 +251,6 @@ pub struct EnvArgs {
     #[arg(long, conflicts_with = "codex")]
     pub agy: bool,
 }
-
-#[derive(Debug, Args)]
-pub struct DashboardArgs {}
 
 #[derive(Debug, Args)]
 pub struct StatusArgs {
@@ -535,7 +523,7 @@ pub async fn dispatch(cli: Cli) -> Result<(), CliError> {
     // `server` and `dashboard` are (potentially) TUI commands: they pick
     // their own subscriber once they know whether ratatui owns the terminal.
     // Nothing else may write to the terminal under a live TUI.
-    if !matches!(cli.command, Command::Server(_) | Command::Dashboard(_)) {
+    if !matches!(cli.command, Command::Server(_) | Command::Dashboard) {
         crate::logging::init_plain();
     }
     let remote = cli.remote;
@@ -558,20 +546,20 @@ pub async fn dispatch(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Command::Server(args) => server(args, remote).await,
         Command::Run(args) => run::run(args, remote).await,
-        Command::Stop(args) => daemon::stop(args).await,
-        Command::Restart(_) => daemon::restart(None).await,
+        Command::Stop => daemon::stop().await,
+        Command::Restart => daemon::restart(None).await,
         Command::Login(args) => login::run(args).await,
         Command::Import(args) => import::run(args).await,
         Command::Env(args) => env::run(args, remote).await,
         Command::IslandsConnection(args) => islands::connection(args, remote),
-        Command::Dashboard(args) => dashboard(args, remote).await,
+        Command::Dashboard => dashboard(remote).await,
         Command::Status(args) => status::run(args, remote).await,
         Command::Accounts(args) => accounts::run(args, remote).await,
         Command::Usage(args) => usage::run(args, remote).await,
         Command::Key(args) => keys::run(args, remote).await,
         Command::Pool(args) => pools::run(args, remote).await,
         Command::Me => me::run(remote).await,
-        Command::ResetUsage(args) => daemon::reset_usage(args, remote).await,
+        Command::ResetUsage => daemon::reset_usage(remote).await,
         Command::Remove(args) => accounts::remove(args).await,
         Command::Api(args) => api::run(args).await,
         Command::Channel(args) => channel::run(args).await,
@@ -625,7 +613,7 @@ async fn server(args: ServerArgs, remote: Option<String>) -> Result<(), CliError
                 );
                 return Ok(());
             }
-            return attach(proxy_base_url(port), api_key, pid).await;
+            return attach(proxy_base_url(port), api_key).await;
         }
         daemon::ServerProbe::Unauthorized => {
             return Err(CliError::Message(format!(
@@ -717,7 +705,7 @@ async fn server(args: ServerArgs, remote: Option<String>) -> Result<(), CliError
 /// `--remote` / `remote.host`) and render its dashboard. Refuses cleanly when
 /// no daemon (or a foreign process) is on the endpoint — there is nothing
 /// local to fall back to here.
-async fn dashboard(_args: DashboardArgs, remote: Option<String>) -> Result<(), CliError> {
+async fn dashboard(remote: Option<String>) -> Result<(), CliError> {
     let config = crate::config::load_or_init()?;
     let endpoint = resolve_endpoint(remote.as_deref(), &config)?;
     let use_tui = std::io::IsTerminal::is_terminal(&std::io::stdout());
@@ -736,12 +724,12 @@ async fn dashboard_endpoint(endpoint: Endpoint, use_tui: bool) -> Result<(), Cli
         ..
     } = endpoint;
     match daemon::probe_server(&base_url, api_key.as_deref()).await? {
-        daemon::ServerProbe::Running { status } => {
+        daemon::ServerProbe::Running { .. } => {
             if !use_tui {
                 eprintln!("llmux daemon reachable at {host}:{port}; run `llmux dashboard` on a TTY to attach");
                 return Ok(());
             }
-            attach(base_url, api_key, daemon::status_pid(&status)).await
+            attach(base_url, api_key).await
         }
         daemon::ServerProbe::NotRunning => Err(CliError::Message(format!(
             "no llmux daemon at {host}:{port} — check the host/port and that the remote server is up"
@@ -760,16 +748,8 @@ async fn dashboard_endpoint(endpoint: Endpoint, use_tui: bool) -> Result<(), Cli
 /// polls `GET /llmux/dashboard` and renders the identical layout. No
 /// tracing subscriber is installed (ratatui owns the terminal; the client has
 /// no logs of its own to show).
-async fn attach(
-    base_url: String,
-    api_key: Option<String>,
-    pid: Option<u32>,
-) -> Result<(), CliError> {
-    let opts = crate::tui::RemoteOptions {
-        base_url,
-        api_key,
-        pid,
-    };
+async fn attach(base_url: String, api_key: Option<String>) -> Result<(), CliError> {
+    let opts = crate::tui::RemoteOptions { base_url, api_key };
     crate::tui::run_remote(opts).await?;
     Ok(())
 }
@@ -815,8 +795,8 @@ pub(crate) struct Endpoint {
 /// this is the mechanization of the "target the remote or refuse loudly" rule.
 fn remote_refused_command(command: &Command) -> Option<&'static str> {
     match command {
-        Command::Stop(_) => Some("stop"),
-        Command::Restart(_) => Some("restart"),
+        Command::Stop => Some("stop"),
+        Command::Restart => Some("restart"),
         Command::Remove(_) => Some("remove"),
         Command::Login(_) => Some("login"),
         Command::Import(_) => Some("import"),
@@ -1038,14 +1018,8 @@ mod tests {
         // The exact refuse SET — lifecycle + account mutation. Guarding this is
         // the defect-class prevention (never silently touch a local daemon in
         // remote mode), so pin every member.
-        assert_eq!(
-            remote_refused_command(&Command::Stop(StopArgs {})),
-            Some("stop")
-        );
-        assert_eq!(
-            remote_refused_command(&Command::Restart(RestartArgs {})),
-            Some("restart")
-        );
+        assert_eq!(remote_refused_command(&Command::Stop), Some("stop"));
+        assert_eq!(remote_refused_command(&Command::Restart), Some("restart"));
         assert_eq!(
             remote_refused_command(&Command::Remove(RemoveArgs {
                 name: "acct".into(),
@@ -1109,7 +1083,7 @@ mod tests {
             None
         );
         assert_eq!(
-            remote_refused_command(&Command::ResetUsage(ResetUsageArgs {})),
+            remote_refused_command(&Command::ResetUsage),
             None,
             "reset-usage targets the daemon, so remote mode must allow it"
         );

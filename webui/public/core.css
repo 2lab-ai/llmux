@@ -5,7 +5,7 @@
   --x-bad: #ff8383;
   --x-ink3: #a8b1bd;
   --x-term-bg:#0f1115; --x-term-ink:#d7dae0; --x-term-dim:#9aa4b2; --x-term-dot:#e8e8e8;
-  --x-term-tool:#5fb3f9; --x-term-user:#b4bcc7; --x-term-line:#20242c;
+  --x-term-tool:#5fb3f9; --x-term-line:#20242c;
 }
 .x-dim, .x-empty { color: var(--x-ink3) }
 .x-empty { padding: 24px; text-align: center }

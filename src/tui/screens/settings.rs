@@ -371,7 +371,7 @@ pub(crate) fn options(setting: &Setting) -> Vec<Choice> {
                 _ => Some("codex"),
             };
             options.extend(
-                crate::catalog::catalog("", "", "")
+                crate::catalog::catalog("", "")
                     .iter()
                     .filter(|m| group.is_none_or(|g| m.group == g))
                     .map(|m| choice(m.id.as_ref().into(), &m.id, &m.name)),

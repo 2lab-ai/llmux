@@ -145,7 +145,7 @@ export function createDetail(ctx, onClose, hostName) {
     if (st.tab === 'conv') paintConversation(d, c);
     if (st.tab === 'cc') paintCC();
     if (st.tab === 'req') { if (!st.req.rows.length) loadRequests(); else refreshRequests(); }
-    if (st.tab === 'agents') paintAgents(d, c, subs);
+    if (st.tab === 'agents') paintAgents(c, subs);
   }
   $('p-tabs').addEventListener('ui-change', (e) => { st.tab = e.detail.value; paintDetail(); });
 
@@ -468,7 +468,7 @@ export function createDetail(ctx, onClose, hostName) {
     ctx.openRaw(row);
   });
 
-  function paintAgents(d, c, subs) {
+  function paintAgents(c, subs) {
     $('p-tree').data = {
       title: '서브에이전트',
       nodes: [{ id: 'main', name: c.title || '메인', status: c.status === 'running' ? 'running' : 'done', model: modelShort(c.model) }]

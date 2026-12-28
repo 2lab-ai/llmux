@@ -45,8 +45,6 @@ pub enum AuthCause {
     AccessSuspended,
     /// The usage endpoint answered 403 for this login.
     UsageForbidden,
-    /// A persistent, non-auth provider error benched the account.
-    ProviderError,
 }
 
 /// When and why the pool benched an account. Set together with the health
@@ -60,7 +58,8 @@ pub struct AuthFailure {
 
 impl AuthCause {
     /// Every cause, for exhaustive tests and docs.
-    pub const ALL: [AuthCause; 11] = [
+    #[cfg(test)]
+    pub const ALL: [AuthCause; 10] = [
         AuthCause::LoginExpired,
         AuthCause::LoginRotated,
         AuthCause::LoginRevoked,
@@ -71,7 +70,6 @@ impl AuthCause {
         AuthCause::AccountRejected,
         AuthCause::AccessSuspended,
         AuthCause::UsageForbidden,
-        AuthCause::ProviderError,
     ];
 
     /// Classify a refresh the token endpoint rejected permanently (a 401, or
@@ -117,7 +115,6 @@ impl AuthCause {
             AuthCause::AccountRejected => "account rejected",
             AuthCause::AccessSuspended => "access suspended",
             AuthCause::UsageForbidden => "usage forbidden",
-            AuthCause::ProviderError => "provider error",
         }
     }
 
@@ -150,9 +147,6 @@ impl AuthCause {
             AuthCause::UsageForbidden => {
                 "the usage endpoint answered 403: the login was revoked or the account lost access"
             }
-            AuthCause::ProviderError => {
-                "a persistent provider error (not an auth answer) benched this account"
-            }
         }
     }
 
@@ -165,10 +159,7 @@ impl AuthCause {
     /// 3 — the provider refused or suspended the account itself.
     pub fn rank(self) -> u8 {
         match self {
-            AuthCause::TokenRejected
-            | AuthCause::KeyRejected
-            | AuthCause::UsageForbidden
-            | AuthCause::ProviderError => 0,
+            AuthCause::TokenRejected | AuthCause::KeyRejected | AuthCause::UsageForbidden => 0,
             AuthCause::RefreshRejected => 1,
             AuthCause::LoginExpired
             | AuthCause::LoginRotated
@@ -180,10 +171,7 @@ impl AuthCause {
 
     /// Whether signing in again is the fix (it is for every login-side cause).
     pub fn needs_relogin(self) -> bool {
-        !matches!(
-            self,
-            AuthCause::ClientRejected | AuthCause::AccessSuspended | AuthCause::ProviderError
-        )
+        !matches!(self, AuthCause::ClientRejected | AuthCause::AccessSuspended)
     }
 
     /// The operator's next step for an account of credential `kind`
@@ -204,9 +192,6 @@ impl AuthCause {
                 "resolve the suspension with the provider, then sign in again to re-enable the account (`{login}`), or remove it (`llmux remove <name>`)"
             ),
             AuthCause::KeyRejected => format!("add a valid key: `{login}`"),
-            AuthCause::ProviderError => format!(
-                "check the provider's status and the daemon log; sign in again to retry: `{login}`"
-            ),
             AuthCause::LoginExpired
             | AuthCause::LoginRevoked
             | AuthCause::RefreshRejected

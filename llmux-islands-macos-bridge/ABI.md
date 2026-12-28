@@ -1,4 +1,4 @@
-# llmux Islands macOS bridge ABI v1
+# llmux Islands macOS bridge ABI v2
 
 The canonical declarations are in
 `include/llmux_islands_macos_bridge.h`. All JSON inputs are exact-length UTF-8;

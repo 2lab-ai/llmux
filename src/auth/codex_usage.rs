@@ -215,16 +215,6 @@ impl ResetOutcome {
     pub fn spent(self) -> bool {
         matches!(self, Self::Reset | Self::AlreadyRedeemed)
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Reset => "reset",
-            Self::AlreadyRedeemed => "already_redeemed",
-            Self::NothingToReset => "nothing_to_reset",
-            Self::NoCredit => "no_credit",
-            Self::Cooldown => "cooldown",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -662,6 +652,5 @@ mod tests {
         );
         assert!(!ResetOutcome::NothingToReset.spent() && !ResetOutcome::NoCredit.spent());
         assert!(!ResetOutcome::Cooldown.spent(), "cooldown spends nothing");
-        assert_eq!(ResetOutcome::Cooldown.label(), "cooldown");
     }
 }

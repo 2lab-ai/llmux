@@ -371,7 +371,7 @@ enum ClientIDLabel {
 }
 
 /// Short display form of a completed row's client display name (activity
-/// client-name) — mirrors Rust's `format::client_short_name`: the FIRST
+/// client-name): the FIRST
 /// whitespace-separated token, clipped to its first 4 characters
 /// (Character-based, so multi-byte names never split). "Z (U09…)" → "Z",
 /// "luka (U0…)" → "luka", "angelo (U0…)" → "ange", "local" → "loca".
@@ -438,8 +438,6 @@ enum ActivityEndpointOrigin: Equatable {
 struct ActivityRowModel: Equatable {
     /// Incoming API protocol; provider/model do not decide row background.
     let endpointOrigin: ActivityEndpointOrigin
-    var isOpenAIEndpoint: Bool { endpointOrigin == .openAI }
-    var isGoogleEndpoint: Bool { endpointOrigin == .google }
     /// Relative age ("5m").
     let time: String
     /// Raw HTTP status for the view's color mapping; `nil` renders blank.

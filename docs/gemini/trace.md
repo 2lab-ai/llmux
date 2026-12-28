@@ -87,7 +87,7 @@ it after classification with a local 400 in the OpenAI error shape
    scheduled poll (`UsagePoller::tick`) or `POST /llmux/refresh-usage`; never in the startup
    `prime` pass. A failed lookup skips this poll (no window, no backoff step) or fails the
    manual refresh.
-2. `UsagePoller::poll_account` gemini arm → `fetchAvailableModels {project}` (G12).
+2. `UsagePoller::poll` gemini arm → `fetchAvailableModels {project}` (G12).
 3. `quotaInfo` of `defaultAgentModelId` → `seven_day {utilization: 1 − remainingFraction,
    resets_at: resetTime}`; absent → no window; a row with an unreadable
    `remainingFraction` is skipped, and only an all-unreadable catalog fails the read (G12b).

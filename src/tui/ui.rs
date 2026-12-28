@@ -71,7 +71,7 @@ mod palette {
     /// (`text_secondary`) in the terminal's default foreground — as before
     /// the move to KeyHints — because ANSI grey labels are near-invisible on
     /// a light-background terminal. Its `selected()` is reverse video, which
-    /// reads with and without colour ([`super::selected_style`]).
+    /// reads with and without colour.
     pub(in crate::tui) const THEME: twolab_tui::Theme = twolab_tui::Theme {
         text_secondary: Color::Reset,
         ..twolab_tui::Theme::ansi()
@@ -1231,7 +1231,7 @@ fn account_modal_lines(
     }
     for cooldown in &account.scoped_cooldowns {
         rows.push(ModalRow::field(
-            cooldown.scope.label().unwrap_or("account-wide"),
+            cooldown.label.as_str(),
             format!(
                 "until {} · set {} · reason {:?}",
                 until(cooldown.until),
@@ -2637,6 +2637,7 @@ impl GradientCfg {
     }
 }
 
+#[cfg(test)]
 impl Default for GradientCfg {
     fn default() -> Self {
         Self::from_config(&crate::config::TuiGradient::default())
@@ -3036,9 +3037,7 @@ pub(super) fn footer_card(
 /// Move a freshly built [`SelectList`](twolab_tui::select_list::SelectList)
 /// onto item `target` the way a person would — Down from the first enabled
 /// row — stopping at the first enabled row at or after it (or the last one).
-/// The list cannot be told its cursor (library gap), and a list moved down
-/// from the top scrolls the same way every time: the cursor's row is the
-/// window's last once it scrolls, which [`config_window_start`] relies on.
+/// The list cannot be told its cursor (library gap).
 fn select_at(list: &mut twolab_tui::select_list::SelectList, target: usize) {
     use twolab_tui::{Key, KeyInput};
     for _ in 0..list.items().len() {
@@ -4773,8 +4772,8 @@ mod tests {
             LimitSeverity, QuotaWindow, ScopedQuotaWindow, WindowSource,
         };
         use crate::scheduler::{
-            AccountId, AccountSnapshot, Cooldown429Reason, CooldownScope, CooldownSource,
-            ManualPin, ModelScopedCooldown,
+            AccountId, AccountSnapshot, Cooldown429Reason, CooldownSource, ManualPin,
+            ModelScopedCooldown,
         };
 
         let name = "claude:me@example.com".to_string();
@@ -4808,7 +4807,7 @@ mod tests {
                 is_active: true,
             }],
             scoped_cooldowns: vec![ModelScopedCooldown {
-                scope: CooldownScope::ModelScoped("Fable".into()),
+                label: "Fable".into(),
                 until: now + Duration::from_secs(90),
                 set_at: now - Duration::from_secs(30),
                 reason: Cooldown429Reason::FableObservedCritical,
@@ -5057,7 +5056,7 @@ mod tests {
     }
 
     /// The modal's gate also honors the GROUP-scoped heuristic-degraded mode,
-    /// exactly like `pick_scoped`. Every claude account is parked SOLELY by a
+    /// exactly like `pick_in`. Every claude account is parked SOLELY by a
     /// heuristic (retry-after-less 429) cooldown while a codex account is
     /// eligible, so the pool-wide flag is false but the claude group's is true:
     /// the claude selector serves the soonest-freed parked account, so the modal
@@ -5111,22 +5110,27 @@ mod tests {
             acct("codex:c@example.com", "codex", BackendGroup::Codex, None),
         ];
         assert!(
-            !select::heuristic_degraded_mode(&view.snapshot, &view.select_params, None, now),
+            !select::heuristic_degraded_mode_in(
+                &view.snapshot,
+                &view.select_params,
+                &crate::scheduler::Lane::shared(None),
+                now
+            ),
             "the eligible codex account keeps the POOL-wide flag false"
         );
         assert!(
-            select::heuristic_degraded_mode(
+            select::heuristic_degraded_mode_in(
                 &view.snapshot,
                 &view.select_params,
-                Some(BackendGroup::Claude),
+                &crate::scheduler::Lane::shared(Some(BackendGroup::Claude)),
                 now
             ),
             "…while the all-heuristic-parked claude group IS in degraded mode"
         );
-        let picked = select::pick_scoped(
+        let picked = select::pick_in(
             &view.snapshot,
             &view.select_params,
-            Some(BackendGroup::Claude),
+            &crate::scheduler::Lane::shared(Some(BackendGroup::Claude)),
             now,
             select::RequestScope::NonFable,
         );

@@ -256,7 +256,14 @@ async fn actual_auth_rejection_still_benches_the_sole_account() {
     let client = reqwest::Client::new();
     let _ = post_messages(&client, &proxy, r#"{"messages":[]}"#).await;
     assert!(!proxy.pool.snapshot().accounts[0].healthy);
-    assert!(proxy.pool.lease_for(None, &default_params()).is_err());
+    assert!(proxy
+        .pool
+        .lease_in(
+            &llmux::scheduler::Lane::shared(None),
+            &default_params(),
+            llmux::scheduler::select::RequestScope::NonFable
+        )
+        .is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -309,7 +316,7 @@ async fn passthrough_returns_identical_body_with_rewritten_auth() {
 /// 404s upstream (plain `claude-opus-4-8` 200s — its 1M window is the
 /// default). The passthrough provider must strip the `[1m]` annotation before
 /// the request leaves the proxy. This drives the full forward path (so it also
-/// proves the provider's `request_in` hook is wired in, not just the unit).
+/// proves the provider's `prepare` hook is wired in, not just the unit).
 #[tokio::test]
 async fn client_context_window_suffix_is_stripped_before_upstream() {
     const UPSTREAM_BODY: &str =
@@ -538,7 +545,14 @@ async fn threshold_crossing_switches_next_request_but_not_in_flight() {
     )
     .await;
     assert_eq!(
-        proxy.pool.snapshot().legacy_current().cloned(),
+        proxy
+            .pool
+            .snapshot()
+            .current_in(
+                &llmux::scheduler::Lane::shared(None),
+                llmux::scheduler::select::RequestScope::NonFable
+            )
+            .cloned(),
         Some(AccountId("a".into())),
         "initial selection lands on a (stable id order, cold pool)"
     );
@@ -563,7 +577,16 @@ async fn threshold_crossing_switches_next_request_but_not_in_flight() {
     // happens on header receipt, before the body finishes streaming).
     let mut switched = false;
     for _ in 0..100 {
-        if proxy.pool.snapshot().legacy_current().cloned() == Some(AccountId("b".into())) {
+        if proxy
+            .pool
+            .snapshot()
+            .current_in(
+                &llmux::scheduler::Lane::shared(None),
+                llmux::scheduler::select::RequestScope::NonFable,
+            )
+            .cloned()
+            == Some(AccountId("b".into()))
+        {
             switched = true;
             break;
         }
@@ -627,7 +650,14 @@ async fn scheduler_picks_account_with_sooner_seven_day_reset() {
     .await;
 
     assert_eq!(
-        proxy.pool.snapshot().legacy_current().cloned(),
+        proxy
+            .pool
+            .snapshot()
+            .current_in(
+                &llmux::scheduler::Lane::shared(None),
+                llmux::scheduler::select::RequestScope::NonFable
+            )
+            .cloned(),
         Some(AccountId("b".into())),
         "initial selection ranks by soonest 7d reset"
     );
@@ -952,8 +982,9 @@ async fn import_teamclaude_and_claude_credentials_yield_working_accounts() {
     // serves traffic (also exercises AccountPool::switch_to end-to-end).
     proxy
         .pool
-        .switch_to(
+        .switch_to_checked(
             &AccountId("tc-acct".into()),
+            None,
             &default_params(),
             SystemTime::now(),
         )
@@ -3367,7 +3398,14 @@ async fn dashboard_endpoint_serves_the_attach_document() {
     )
     .await;
     assert_eq!(
-        proxy.pool.snapshot().legacy_current().cloned(),
+        proxy
+            .pool
+            .snapshot()
+            .current_in(
+                &llmux::scheduler::Lane::shared(None),
+                llmux::scheduler::select::RequestScope::NonFable
+            )
+            .cloned(),
         Some(AccountId("b".into())),
         "initial selection ranks by soonest 7d reset"
     );
@@ -3497,7 +3535,14 @@ async fn switch_endpoint_switches_current_account() {
     )
     .await;
     assert_eq!(
-        proxy.pool.snapshot().legacy_current().cloned(),
+        proxy
+            .pool
+            .snapshot()
+            .current_in(
+                &llmux::scheduler::Lane::shared(None),
+                llmux::scheduler::select::RequestScope::NonFable
+            )
+            .cloned(),
         Some(AccountId("a".into()))
     );
 
@@ -3514,7 +3559,14 @@ async fn switch_endpoint_switches_current_account() {
         .expect("switch reachable");
     assert_eq!(response.status(), 403);
     assert_eq!(
-        proxy.pool.snapshot().legacy_current().cloned(),
+        proxy
+            .pool
+            .snapshot()
+            .current_in(
+                &llmux::scheduler::Lane::shared(None),
+                llmux::scheduler::select::RequestScope::NonFable
+            )
+            .cloned(),
         Some(AccountId("a".into())),
         "a refused switch leaves the current account unchanged"
     );
@@ -3531,7 +3583,14 @@ async fn switch_endpoint_switches_current_account() {
     assert_eq!(body["ok"], true);
     assert_eq!(body["current"], "b");
     assert_eq!(
-        proxy.pool.snapshot().legacy_current().cloned(),
+        proxy
+            .pool
+            .snapshot()
+            .current_in(
+                &llmux::scheduler::Lane::shared(None),
+                llmux::scheduler::select::RequestScope::NonFable
+            )
+            .cloned(),
         Some(AccountId("b".into())),
         "the pool's current account moved to b"
     );
@@ -3548,7 +3607,14 @@ async fn switch_endpoint_switches_current_account() {
     let body: serde_json::Value = response.json().await.expect("error json");
     assert_eq!(body["error"]["type"], "proxy_error");
     assert_eq!(
-        proxy.pool.snapshot().legacy_current().cloned(),
+        proxy
+            .pool
+            .snapshot()
+            .current_in(
+                &llmux::scheduler::Lane::shared(None),
+                llmux::scheduler::select::RequestScope::NonFable
+            )
+            .cloned(),
         Some(AccountId("b".into())),
         "a refused switch leaves the current account unchanged"
     );
@@ -8120,9 +8186,10 @@ async fn auto_classifier_codex_unavailable_never_falls_back_to_claude() {
         if empty {
             proxy.pool.reload_accounts(&[claude]);
         } else {
-            proxy.pool.record_429(
+            proxy.pool.record_429_classified(
                 &AccountId("cx".into()),
                 Some(Duration::from_secs(600)),
+                None,
                 SystemTime::now(),
             );
         }

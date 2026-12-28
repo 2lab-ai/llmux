@@ -15,9 +15,6 @@ use super::oauth::{urlencode, OAuthTokens};
 use super::AuthError;
 use crate::config::{AccountConfig, AccountCredential};
 
-/// xAI's OAuth issuer.
-pub const GROK_ISSUER: &str = "https://auth.x.ai";
-
 /// OIDC discovery endpoint that resolves the device + token endpoints.
 pub const GROK_DISCOVERY_URL: &str = "https://auth.x.ai/.well-known/openid-configuration";
 
@@ -90,7 +87,7 @@ fn validate_endpoint(raw: &str, field: &'static str) -> Result<String, AuthError
 
 /// Whether a persisted refresh endpoint may receive the refresh token:
 /// the x.ai boundary (https) or loopback (http(s)://127.0.0.1 / localhost /
-/// [::1] — used by tests and local mocks; loopback cannot exfiltrate
+/// `[::1]` — used by tests and local mocks; loopback cannot exfiltrate
 /// off-host).
 fn refresh_endpoint_allowed(raw: &str) -> bool {
     if validate_endpoint(raw, "token_endpoint").is_ok() {

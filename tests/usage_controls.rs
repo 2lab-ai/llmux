@@ -912,8 +912,11 @@ async fn dashboard_account(proxy: &Proxy, name: &str) -> serde_json::Value {
 /// Seed an exhausted cached weekly window, as an externally-reset account
 /// looks to llmux before a refresh.
 fn seed_exhausted(pool: &AccountPool, name: &str) {
-    pool.record_usage(
-        &AccountId(name.to_string()),
+    let account = AccountId(name.to_string());
+    let fingerprint = pool.fingerprint(&account).expect("in the pool");
+    pool.record_usage_if(
+        &account,
+        &fingerprint,
         &UsageSnapshot {
             seven_day: Some(WindowReading {
                 utilization: 1.0,
@@ -2395,9 +2398,10 @@ async fn post_consume_refresh_failure_is_a_warning_not_a_failed_redemption() {
 /// Park `name` the way a weekly-exhaustion 429 does: `retry-after` = the time
 /// to the weekly reset, here 30 hours.
 fn park_like_a_weekly_429(pool: &AccountPool, name: &str) {
-    pool.record_429(
+    pool.record_429_classified(
         &AccountId(name.to_string()),
         Some(Duration::from_secs(30 * 3_600)),
+        None,
         SystemTime::now(),
     );
 }
@@ -2478,8 +2482,11 @@ async fn redeemed_reset_lifts_the_park_even_without_a_weekly_fall() {
 /// Seed `name` with a weekly reading of 20% used (no fall can follow from it
 /// once the follow-up read is failed).
 fn seed_twenty_percent(pool: &AccountPool, name: &str) {
-    pool.record_usage(
-        &AccountId(name.to_string()),
+    let account = AccountId(name.to_string());
+    let fingerprint = pool.fingerprint(&account).expect("in the pool");
+    pool.record_usage_if(
+        &account,
+        &fingerprint,
         &UsageSnapshot {
             seven_day: Some(WindowReading {
                 utilization: 0.20,
