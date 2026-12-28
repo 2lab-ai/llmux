@@ -31,10 +31,12 @@ use http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use super::auto_classifier::Target;
 use super::gemini_project::{self, GeminiProject};
 use super::ingress;
-use super::logging::BODY_LOG_LIMIT;
+use super::logging::{error_chain, BODY_LOG_LIMIT};
+use super::progress;
 use super::server::AppState;
 use super::sse::{self, SseTransform as _};
 use super::threads;
+use super::uplink::{Priority, SendError};
 use crate::catalog::PICKER_ROWS as CONTEXT_ROWS;
 use crate::config::AccountCredential;
 use crate::provider::{
@@ -191,7 +193,7 @@ pub fn classify(status: StatusCode, headers: &HeaderMap) -> UpstreamSignal {
 /// A send failure has no upstream authentication verdict. Return a recoverable
 /// transport error without benching the account; actual 401s are handled by
 /// `classify` after a response arrives.
-pub fn classify_send_error(_err: &reqwest::Error) -> UpstreamSignal {
+pub fn classify_send_error(_err: &SendError) -> UpstreamSignal {
     UpstreamSignal::Transient
 }
 
@@ -432,13 +434,14 @@ struct ForwardContext {
     /// Correlates RequestStarted → Routed → Finished in the activity feed.
     activity_id: u64,
     started: std::time::Instant,
-    /// The instant the SERVED upstream attempt was dispatched (set right
-    /// before each `send_upstream`; retries overwrite it, so the value the
+    /// The instant the SERVED upstream attempt was dispatched (set when its
+    /// upload starts, [`crate::proxy::uplink`]; retries overwrite it, so the value the
     /// relay sees belongs to the attempt that actually produced the
     /// response). TTFB/TTFT are measured from THIS baseline — measuring from
-    /// `started` would fold body buffering, scheduling, token refreshes, and
-    /// 429 parks into a provider metric. `None` means no attempt was sent,
-    /// including local token estimates. Never clear it between retries.
+    /// `started` would fold body buffering, scheduling, the wait for a turn to
+    /// upload, token refreshes, and 429 parks into a provider metric. `None`
+    /// means no attempt was sent, including local token estimates. Never clear
+    /// it between retries.
     dispatched: Option<std::time::Instant>,
     /// The model named in the request body (for the routing log line).
     model: Option<String>,
@@ -749,6 +752,26 @@ impl ForwardContext {
             response_headers.map(redacted_header_pairs),
             upstream,
         );
+    }
+
+    /// Who goes first when the line to the upstream is full.
+    fn priority(&self) -> Priority {
+        if self
+            .auto_classifier
+            .as_ref()
+            .is_some_and(|r| r.is_monitor())
+        {
+            return Priority::Now;
+        }
+        match self.kind.as_deref() {
+            // A tool call waits for this one, with a deadline of its own.
+            Some("security") => Priority::Now,
+            Some(
+                "subagent" | "progress" | "suggest" | "recap" | "summary" | "audit" | "status"
+                | "title",
+            ) => Priority::Later,
+            _ => Priority::First,
+        }
     }
 
     /// No response body or usage is not proof of a free request. Once any
@@ -1323,7 +1346,7 @@ fn body_excerpt(body: &[u8]) -> String {
 async fn upstream_error_detail(response: reqwest::Response) -> String {
     match response.bytes().await {
         Ok(body) => condense_error_body(&body),
-        Err(err) => format!("<error body unreadable: {err}>"),
+        Err(err) => format!("<error body unreadable: {}>", error_chain(&err)),
     }
 }
 
@@ -2829,6 +2852,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         let serves_native = ctx.native.is_some() && translated.is_none();
         // `Some` when a Claude conversation goes out as a message thread.
         let mut threaded: Option<Threaded> = None;
+        let mut shortened: Option<Shortened> = None;
         let (upstream_req, endpoint) = if let Some(native) = &ctx.native {
             if let Some(body) = translated {
                 if served == BackendGroup::Claude {
@@ -2988,6 +3012,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             match build_upstream_request(state, ctx, &credential).await {
                 Ok(mut req) => {
                     threaded = Threaded::new(state, ctx, &account, &credential, &mut req);
+                    shortened = Shortened::new(state, ctx, &mut req);
                     (req, state.provider.endpoint().to_string())
                 }
                 Err(err) => {
@@ -3007,9 +3032,12 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // wire, which is exactly the evidence a model-routing incident needs.
         // The anthropic passthrough stays 2-payload (its `normalize_body` is a
         // client-annotation strip, not a routing decision), except on a
-        // message thread, where most of the conversation stays behind.
-        let rewrites_payload =
-            is_translate || served == BackendGroup::OpenRouter || threaded.is_some();
+        // message thread and for a shortened progress request, where most of
+        // the conversation stays behind.
+        let rewrites_payload = is_translate
+            || served == BackendGroup::OpenRouter
+            || threaded.is_some()
+            || shortened.is_some();
         let keep_upstream = rewrites_payload && ctx.raw_io_path(state).is_some();
         let mut upstream_meta = keep_upstream.then(|| UpstreamMeta::of(&endpoint, &upstream_req));
         if ctx.log_enabled {
@@ -3066,8 +3094,20 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 }
                 response
             })
+        } else if let Some(shortened) = shortened {
+            let sent = shortened.send(state, ctx, &endpoint, upstream_req).await;
+            sent.map(|(response, req)| {
+                if keep_upstream {
+                    upstream_meta = Some(UpstreamMeta::of(&endpoint, &req));
+                }
+                response
+            })
         } else {
-            send_upstream(state, &endpoint, &upstream_req).await
+            let priority = ctx.priority();
+            state
+                .uplinks
+                .send(&endpoint, &upstream_req, priority, &mut ctx.dispatched)
+                .await
         };
 
         let mut response = match send_result {
@@ -3096,7 +3136,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     state.record_auth_failure(
                         &account,
                         lease.fingerprint(),
-                        err.status(),
+                        None,
                         "persistent provider send error; HTTP status may be unavailable",
                         crate::auth_cause::AuthCause::ProviderError,
                     );
@@ -3182,7 +3222,10 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 // condensed form drops). Same detail as `upstream_error_detail`.
                 let (detail, raw_body) = match response.bytes().await {
                     Ok(body) => (condense_error_body(&body), body),
-                    Err(err) => (format!("<error body unreadable: {err}>"), Bytes::new()),
+                    Err(err) => (
+                        format!("<error body unreadable: {}>", error_chain(&err)),
+                        Bytes::new(),
+                    ),
                 };
                 ctx.log(format!(
                     "=== RESPONSE 429 (retry-after: {retry_after:?}) ===\n{headers_log}\n{detail}"
@@ -4541,22 +4584,6 @@ async fn build_openrouter_messages_request(
     Ok(upstream_req)
 }
 
-async fn send_upstream(
-    state: &AppState,
-    endpoint: &str,
-    req: &ProviderRequest,
-) -> Result<reqwest::Response, reqwest::Error> {
-    let url = format!("{}{}", endpoint.trim_end_matches('/'), req.path);
-    let mut builder = state
-        .client
-        .request(req.method.clone(), url)
-        .headers(req.headers.clone());
-    if req.method != Method::GET && req.method != Method::HEAD && !req.body.is_empty() {
-        builder = builder.body(req.body.clone());
-    }
-    builder.send().await
-}
-
 /// How long a refusal of a thread may take to arrive. They are a few hundred
 /// bytes, and the client's own request waits for this.
 const REFUSAL_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -4627,9 +4654,13 @@ impl Threaded {
         endpoint: &str,
         mut req: ProviderRequest,
         account: &AccountId,
-    ) -> Result<(reqwest::Response, ProviderRequest), reqwest::Error> {
+    ) -> Result<(reqwest::Response, ProviderRequest), SendError> {
         loop {
-            let response = send_upstream(state, endpoint, &req).await?;
+            let priority = ctx.priority();
+            let response = state
+                .uplinks
+                .send(endpoint, &req, priority, &mut ctx.dispatched)
+                .await?;
             let status = response.status();
             if status.is_success() {
                 self.known
@@ -4653,6 +4684,7 @@ impl Threaded {
                 condense_error_body(&body)
             ));
             self.known.count_refused(req.body.len());
+            self.known.forget(&self.turn, account);
             tracing::debug!(%account, sent = ?self.plan, ?next, "message thread refused");
             self.plan = next;
             req = self.request();
@@ -4666,6 +4698,55 @@ impl Threaded {
             self.known
                 .record(&self.turn, account, &self.plan, answer, now);
         }
+    }
+}
+
+/// A question about what an agent is doing, cut down to its last steps
+/// ([`progress::shorten`]).
+struct Shortened {
+    /// The request as the client sent it.
+    whole: ProviderRequest,
+}
+
+impl Shortened {
+    /// Shorten `req` when it is such a question. `None` leaves it as it is.
+    fn new(state: &AppState, ctx: &ForwardContext, req: &mut ProviderRequest) -> Option<Self> {
+        // "off" promises every conversation as the client sent it.
+        if state.config.proxy.claude_threads == crate::config::ClaudeThreads::Off
+            || ctx.kind.as_deref() != Some("progress")
+            || ctx.path_query.split('?').next() != Some("/v1/messages")
+        {
+            return None;
+        }
+        let short = progress::shorten(&req.body)?;
+        let whole = req.clone();
+        req.body = short;
+        Some(Self { whole })
+    }
+
+    /// Send the short request, and the client's own when the API refuses it: a
+    /// request that works without llmux must work through it.
+    async fn send(
+        self,
+        state: &AppState,
+        ctx: &mut ForwardContext,
+        endpoint: &str,
+        req: ProviderRequest,
+    ) -> Result<(reqwest::Response, ProviderRequest), SendError> {
+        let priority = ctx.priority();
+        let uplinks = &state.uplinks;
+        let response = uplinks
+            .send(endpoint, &req, priority, &mut ctx.dispatched)
+            .await?;
+        let status = response.status();
+        if !matches!(status.as_u16(), 400 | 404 | 413 | 422) {
+            return Ok((response, req));
+        }
+        tracing::info!(id = ctx.activity_id, %status, "shortened progress request refused, sending it whole");
+        let response = uplinks
+            .send(endpoint, &self.whole, priority, &mut ctx.dispatched)
+            .await?;
+        Ok((response, self.whole))
     }
 }
 
@@ -4787,6 +4868,9 @@ async fn relay(
                     false,
                     timing.saw_error_event,
                 );
+                if let Some(error) = error.as_ref().filter(|_| upstream_error) {
+                    tracing::warn!(id = relay.activity.activity_id, %account, %error, "upstream broke off in the middle of an answer");
+                }
                 relay.totals.record_usage(&account, &usage);
                 // Best-effort: write the raw record from the FULL raw-io tee
                 // (whatever was captured, even on a mid-stream disconnect/error).
@@ -4851,6 +4935,8 @@ async fn relay(
             Err(err) => {
                 // Body died before we sent anything to the client —
                 // transient per the taxonomy (client retries).
+                let err = error_chain(&err);
+                tracing::warn!(id = ctx.activity_id, %account, error = %err, "upstream body read failed");
                 ctx.log(format!("=== ERROR ===\nbody read failed: {err}"));
                 ctx.flush_log(state);
                 ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
@@ -5390,6 +5476,9 @@ async fn relay_translate(
                     converter.error_message().is_some(),
                     timing.saw_error_event,
                 );
+                if let Some(error) = error.as_ref().filter(|_| upstream_error) {
+                    tracing::warn!(id = relay.activity.activity_id, %account, %error, "upstream broke off in the middle of an answer");
+                }
                 relay.totals.record_usage(&account, &usage);
                 // Raw-io capture: request + the FULL emitted-SSE tee (best-effort;
                 // on a client disconnect we still record whatever was delivered).
@@ -5528,6 +5617,8 @@ async fn relay_translate(
                 }
             }
             Err(err) => {
+                let err = error_chain(&err);
+                tracing::warn!(id = ctx.activity_id, %account, error = %err, "codex upstream stream failed");
                 transport_error = Some(err);
                 break;
             }
@@ -7176,15 +7267,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn people_go_first_and_safety_checks_do_not_wait() {
+        let mut ctx = ctx_for_group("m", BackendGroup::Claude);
+        for (kind, priority) in [
+            ("security", Priority::Now),
+            ("user", Priority::First),
+            ("other", Priority::First),
+            ("compact", Priority::First),
+            ("subagent", Priority::Later),
+            ("progress", Priority::Later),
+        ] {
+            ctx.kind = Some(kind.into());
+            assert_eq!(ctx.priority(), priority, "{kind}");
+        }
+    }
+
     #[tokio::test]
     async fn non_connect_send_error_is_transient() {
-        let err = reqwest::Client::new()
-            .get("ftp://127.0.0.1/")
-            .send()
+        let state = test_state("ftp://127.0.0.1", Vec::new());
+        let request = ProviderRequest {
+            method: Method::GET,
+            path: "/".into(),
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+        };
+        let err = state
+            .uplinks
+            .send("ftp://127.0.0.1", &request, Priority::Now, &mut None)
             .await
             .expect_err("unsupported scheme");
-        assert!(!err.is_connect());
-        assert!(!err.is_timeout());
         assert_eq!(classify_send_error(&err), UpstreamSignal::Transient);
     }
 
@@ -9534,6 +9646,8 @@ mod tests {
             "close",
             "transient errors close the client connection"
         );
+        let body = String::from_utf8(response_body(response).await).expect("text");
+        assert!(body.contains("Connection refused"), "the reason: {body}");
         let snapshot = state.pool.snapshot();
         assert!(
             snapshot.accounts[0].healthy,

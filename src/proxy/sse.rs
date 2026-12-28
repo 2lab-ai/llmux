@@ -17,6 +17,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio_stream::StreamExt as _;
 
+use super::logging::error_chain;
 use crate::tui::{SubUsage, TokenCounts};
 
 /// Token usage extracted from a message stream. `input_tokens` is the FRESH
@@ -1450,7 +1451,7 @@ where
                     (chunk, false)
                 }
                 Some(Err(err)) => {
-                    error = Some(err.to_string());
+                    error = Some(error_chain(&err));
                     (Bytes::new(), true)
                 }
                 None => (Bytes::new(), true),
@@ -1586,8 +1587,8 @@ impl RawCapture {
 /// `finish` still runs exactly once on that path, dropping the moved-in lease —
 /// so the account is released, not pinned. This is an inactivity ceiling, reset
 /// on every received chunk; long legitimate LLM streams with quiet gaps below
-/// the ceiling pass through untouched. Defense in depth with the client's
-/// `read_timeout` ([`crate::proxy::server::AppState::new`]).
+/// the ceiling pass through untouched. Defense in depth with the same limit in
+/// [`crate::proxy::uplink`].
 pub fn passthrough_body<F>(
     upstream: reqwest::Response,
     capture_limit: usize,
@@ -1648,7 +1649,7 @@ where
                     raw_captured.push(&chunk);
                 }
                 Err(err) => {
-                    error = Some(err.to_string());
+                    error = Some(error_chain(&err));
                     let _ = tx.send(Err(std::io::Error::other(err))).await;
                     break;
                 }
