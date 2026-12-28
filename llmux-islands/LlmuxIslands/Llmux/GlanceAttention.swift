@@ -36,14 +36,16 @@ enum GlanceResolver {
     static let exhaustedUtilization = 0.995
 
     /// The rows for one poll's account records: rejected logins, exhausted
-    /// windows, nearly used-up windows, then degraded accounts.
+    /// windows, nearly used-up windows, then degraded accounts. A poll without
+    /// an answer (`nil`) has no rows: what an earlier one said may be over.
     /// `displayName` maps a record index/name to what the UI may show
     /// (demo-mode fakes); pass identity when no masking applies.
     static func resolve(
-        records: [LlmuxAccountRecord],
+        records: [LlmuxAccountRecord]?,
         displayName: (Int, String) -> String = { _, name in name },
         identity: (Int, String) -> String = { _, name in name }
     ) -> [GlanceAttention] {
+        guard let records else { return [] }
         var attention: [GlanceAttention] = []
 
         // 1. auth_failed accounts (stable order: record order).
