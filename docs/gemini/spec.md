@@ -33,7 +33,8 @@ from the same catalog-driven `/model` picker and short aliases they use today:
 > `gemini-helium`, filed under Gemini 4 by Google) joined as `gemini-helium-high` (alias
 > `helium`) / `-xhigh` / `-medium` / `-low`, the level ids Antigravity serves on every plan,
 > 524,288 context like Neon. `gemini-helium` is a `FAMILIES` entry with Neon's levels,
-> `Exact("helium")` a builtin rule. Not yet served through llmux.
+> `Exact("helium")` a builtin rule. Helium High answered 200 through llmux on
+> 2026-12-22, and the `gemini` alias names it since 2026-12-27.
 
 > **Superseded 2026-10-15 for Claude Code.** Only Codex selects Gemini models. Claude Code
 > gets no gemini rows in its picker and a local 400 for a gemini request; see

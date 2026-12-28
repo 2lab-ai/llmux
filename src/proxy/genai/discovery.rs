@@ -499,6 +499,7 @@ mod tests {
         let rows = live_catalog();
         assert_eq!(ids(&models(&rows, "opus"))[0], "claude-opus-5-6");
         assert_eq!(ids(&models(&rows, "helium"))[0], "gemini-helium-high");
+        assert_eq!(ids(&models(&rows, "gemini"))[0], "gemini-helium-high");
         assert_eq!(ids(&models(&rows, "argon"))[0], "gemini-4-argon-high");
         assert_eq!(
             ids(&models(&rows, "gemini-4-neon-xhigh"))[0],

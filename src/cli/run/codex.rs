@@ -303,6 +303,7 @@ mod tests {
             ("carbon", "gemini-4-carbon-high"),
             ("hydrogen", "gemini-4-hydrogen-high"),
             ("helium", "gemini-helium-high"),
+            ("gemini", "gemini-helium-high"),
         ] {
             let entry = by_slug(alias);
             assert_eq!(entry["visibility"], "hide", "{alias}");

@@ -471,9 +471,9 @@ const GEMINI_HELIUM_CONTEXT: u64 = 524_288;
 /// effort, each on its model's `-high` row: `neon` / `helium` / `hydrogen` /
 /// `argon` / `carbon` on their own model (`helium` since 2026-12-22), and
 /// `gemini` on Helium with `helium`. `gemini` was the Flash `[1m]` twin until
-/// 2026-12-27 (#348): Antigravity serves Gemini 3.8 Flash on Enterprise plans
-/// only, so there it answered 404 on every personal plan, while Helium is on
-/// every plan and is the default model for Free, Plus and Pro trials.
+/// 2026-12-27 (#348): Google lists Gemini 3.8 Flash for Enterprise plans only
+/// (the owner's Plus account answered 404 on it), and Helium for every plan,
+/// as the default model for Free, Plus and Pro trials.
 /// `gemini-3.8-flash` is listed as an alias of the Flash twin, but it is
 /// the bare Flash family first, so a request naming it takes the client
 /// effort (`gemini-3.8-flash` + `low` → `gemini-3.8-flash-low`).

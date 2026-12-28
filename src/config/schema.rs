@@ -1774,6 +1774,12 @@ pub(crate) const DEFAULT_GEMINI_MODEL: &str = "gemini-helium-high";
 /// to [`DEFAULT_GEMINI_MODEL`].
 pub(crate) const LEGACY_GEMINI_MODEL: &str = "gemini-3.8-flash-high";
 
+/// The spelling of [`LEGACY_GEMINI_MODEL`] that load keeps: its `[1m]` row,
+/// the same upstream model. What a person picks on the Settings screen is
+/// stored this way (`crate::settings::checked`), so the choice is not taken
+/// for the old default and moved.
+pub(crate) const KEPT_GEMINI_FLASH_MODEL: &str = "gemini-3.8-flash-high[1m]";
+
 fn default_gemini_model() -> String {
     DEFAULT_GEMINI_MODEL.to_string()
 }

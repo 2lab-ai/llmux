@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::Config;
+use crate::config::{schema, Config};
 
 /// When a change takes effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -735,6 +735,13 @@ pub fn checked(config: &Config, key: &str, value: &Value) -> Result<Config, Stri
     if !value.is_null() {
         check(setting, &value)?;
     }
+    // Load takes the bare Flash id for the old default and moves it (#348).
+    // Picked here it is a choice, so store the spelling load keeps.
+    let value = if key == "gemini.default_model" && value == schema::LEGACY_GEMINI_MODEL {
+        Value::from(schema::KEPT_GEMINI_FLASH_MODEL)
+    } else {
+        value
+    };
     let mut json = serde_json::to_value(config).map_err(|e| e.to_string())?;
     put(&mut json, key, value);
     let changed: Config =

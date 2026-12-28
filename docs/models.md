@@ -227,7 +227,7 @@ is not the user's, or `count_tokens` with audio is refused with the reason.
   and `hydrogen` since 2026-11-21, all four on the `-high` row since the same
   day's reshape; `helium` since 2026-12-22). These six are fixed ids: a client
   effort never moves them. `gemini-3.8-flash` is listed on the
-  same Flash row but is the bare Flash family, so it takes the client effort
+  Flash High `[1m]` row but is the bare Flash family, so it takes the client effort
   (`-high` without one; the rule below). Unlike `grok` and `or`, no config key
   moves them:
   `gemini.default_model` only names the model used when a non-gemini name (or a
@@ -271,6 +271,9 @@ is not the user's, or `count_tokens` with audio is refused with the reason.
   `claude-sonnet-5-6[1m]` (both released 2026-12-21; Claude Code 2.1.354 moved
   its own `opus` and `sonnet` the same way), where the new `opus-5-6` /
   `sonnet-5-6` joined them, and the new `helium` joined the gemini aliases.
+  On 2026-12-27 `gemini` moved from `gemini-3.8-flash-high[1m]` to
+  `gemini-helium-high`, where `helium` already was: Google lists Flash for
+  Enterprise plans only.
   The version
   aliases `opus-5` / `opus-5-5` / `sonnet-5` / `sonnet-5-5` / `fable-5-1` and the bare generation ids
   `gpt-5.6` / `gpt-6` / `gpt-6.1` / `gpt-6.2` did NOT move — they stay on their generation, because floating a version-pinned
@@ -609,25 +612,23 @@ These ids are served by the **Antigravity subscription backend** (Google Cloud
 Code `v1internal`, reached with an account added by `llmux login --gemini`),
 not by the public Gemini API. Google decides per account which ids it may use:
 
-- **Every Gemini 4 model needs a paid plan** ([Antigravity models](https://antigravity.google/docs/models),
-  read 2026-11-21):
+- **The plan decides the model** ([Antigravity models](https://antigravity.google/docs/models),
+  read 2026-12-27):
 
   | Model | Free | Plus | Pro | Ultra | Enterprise |
   | --- | --- | --- | --- | --- | --- |
-  | Gemini 3.8 Flash | ✓ | ✓ | ✓ | ✓ | ✓ |
-  | Gemini 4 Hydrogen | ✗ | ✗ | ✓ (non-trial Pro only) | ✓ | ✓ |
+  | Gemini Helium | ✓ | ✓ | ✓ | ✓ | ✓ |
+  | Gemini 4 Hydrogen | ✓ | ✓ | ✓ | ✓ | ✓ |
   | Gemini 4 Neon | ✗ | ✗ | ✓ (paid Pro, or a trial on eligible premium devices) | ✓ | ✓ |
-  | Gemini 4 Argon | ✗ | ✗ | ✓ (paid Pro, or a trial on eligible premium devices) | ✓ | ✓ |
-  | Gemini 4 Carbon | ✗ | ✗ | ✗ | ✓ | ✓ |
+  | Gemini 4 Carbon | ✗ | ✗ | ✓ (paid Pro, or a trial on eligible premium devices) | ✓ | ✓ |
+  | Gemini 3.8 Flash | ✗ | ✗ | ✗ | ✗ | ✓ |
+  | Gemini 4 Argon | ✗ | ✗ | ✗ | ✗ | ✓ |
 
-  The 2026-12-13 sweep read a different matrix on the same page — Gemini 3.8
-  Flash on Enterprise only, Hydrogen on every plan (the Free / Plus default),
-  Carbon on paid Pro, Argon deprecated and Enterprise only — with no dated
-  announcement. The 2026-12-22 sweep read the same matrix again, plus **Gemini
-  Helium on every plan** (Free, Plus, Pro, Ultra, Enterprise) as the Free / Plus
-  and Pro-trial default. The same day the daemon's account answered 404 on Flash and
-  200 on Helium High. The 2026-12-27 sweep read the matrix unchanged and moved the
-  `gemini` alias to Helium ([#348](https://github.com/2lab-ai/llmux/issues/348)).
+  Until the 2026-12-13 sweep the page listed Flash on every plan and Hydrogen
+  from Pro up; Google gave no dated announcement of the change. On 2026-12-22 the
+  daemon's account answered 404 on Flash and 200 on Helium High, and on
+  2026-12-27 the `gemini` alias moved to Helium
+  ([#348](https://github.com/2lab-ai/llmux/issues/348)).
 
   On an account without the model Cloud Code answers 404 NOT_FOUND (measured
   for Argon on Google AI Plus, 2026-10-15 and again 2026-11-21), and llmux
@@ -876,18 +877,22 @@ curated rows, unchanged. soma-work needs no change: its family aliases already m
 | Provider | Result | Sources checked |
 | --- | --- | --- |
 | Claude | No new id, no drift on the 19 rows, no alias move. The Claude Code model catalog (version 9031, was 8531) points `fable` at 5.2, `opus` at 5.6, `sonnet` at 5.6 and `haiku` at 5.5, as here. The bridge's Agent SDK 0.3.354 still meets every published floor (the highest is 2.1.354, for the 5.6 models). 0.3.358 / 2.1.358 (2026-12-24) is out; its JavaScript differs from 0.3.354 only in version strings and file names, and its types are identical, so the pin stays. | [models overview](https://platform.claude.com/docs/en/models/overview), [pricing](https://platform.claude.com/docs/en/about-claude/pricing), [release notes](https://platform.claude.com/docs/en/release-notes/overview), [deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations), [thinking types by model](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration#thinking-types-by-model), [Claude Code model config](https://code.claude.com/docs/en/model-config), [Claude Code changelog](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md), [Claude Code model catalog](https://downloads.claude.ai/model-catalog/v1/catalog.json), npm `@anthropic-ai/claude-agent-sdk` 0.3.354 and 0.3.358 |
-| Codex / OpenAI | No new id, no drift on the 21 rows, no alias move. `models.json` at `main` is still byte-identical to `219674a394f6`. OpenAI's release notes (2026-12-23) now say GPT-5.6 Sol and Terra are retired from ChatGPT and Codex, but the backend still served both on 2026-12-24 (one account), so the rows stay until the next probe ([#350](https://github.com/2lab-ai/llmux/issues/350)). | [models.json](https://github.com/openai/codex/blob/main/codex-rs/models-manager/models.json), [API changelog](https://developers.openai.com/api/docs/changelog), [pricing](https://developers.openai.com/api/docs/pricing), [models](https://developers.openai.com/api/docs/models), [deprecations](https://developers.openai.com/api/docs/deprecations), [ChatGPT & Codex changelog](https://learn.chatgpt.com/docs/changelog), [model release notes](https://help.openai.com/en/articles/9624314-model-release-notes) |
+| Codex / OpenAI | No new id, no drift on the 21 rows, no alias move. `models.json` at `main` is still byte-identical to `219674a394f6`. OpenAI's release notes (2026-12-23) now say GPT-5.6 Sol and Terra are retired: Codex switches an affected thread to the replacement on the next message, except for Daybreak Blue users and, for Terra, workspaces with UAE inference residency. The backend still served both on 2026-12-24 (one account), so the rows stay until the next probe ([#350](https://github.com/2lab-ai/llmux/issues/350)). | [models.json](https://github.com/openai/codex/blob/main/codex-rs/models-manager/models.json), [API changelog](https://developers.openai.com/api/docs/changelog), [pricing](https://developers.openai.com/api/docs/pricing), [models](https://developers.openai.com/api/docs/models), [deprecations](https://developers.openai.com/api/docs/deprecations), [ChatGPT & Codex changelog](https://learn.chatgpt.com/docs/changelog), [model release notes](https://help.openai.com/en/articles/9624314-model-release-notes) |
 | Grok / xAI | No new id and no API price, context or effort drift. Grok 4.8 still has no xAI id, price or page. | [release notes](https://docs.grok.com/developers/release-notes), [models](https://docs.grok.com/developers/models), [pricing](https://docs.grok.com/developers/pricing), [Grok Build models](https://docs.grok.com/build/agents-window/models-and-pricing) |
-| Gemini / Google (Antigravity) | No new id and no drift on the 24 rows. **`gemini` → `gemini-helium-high`** (was `gemini-3.8-flash-high[1m]`), and `gemini.default_model` with it. The plan matrix read the same for the third sweep in a row, and the business page now says it outright: "Gemini Enterprise only … Gemini Argon and Gemini 3.8 Flash." On 2026-12-22 the owner's account answered 404 NOT_FOUND on `gemini` and 200 on `helium`. Helium is "available on all plans and is the default model for Free, Google AI Plus, and standard Google AI Pro trial accounts". | [Gemini API changelog](https://aistudio.google.com/docs/changelog), [models](https://aistudio.google.com/docs/models), [pricing](https://aistudio.google.com/docs/pricing), [caching](https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes), [deprecations](https://aistudio.google.com/docs/deprecations#gemini-4-models), [Antigravity models](https://antigravity.google/docs/models), [Antigravity plans](https://antigravity.google/docs/plans), [Antigravity business models](https://antigravity.google/docs/business/models/), [Antigravity CLI releases](https://github.com/google-antigravity/antigravity-cli/releases) |
-| OpenRouter | All four curated slugs are listed, free and without an `expiration_date`, and no row changed. **The default `or` pin does not answer:** the one endpoint of `nvidia/nemotron-3-ultra-550b-a55b:free` reports `status: -5` and 0% uptime, and its page shows 0.00% for every hour since 2026-12-23 23:00 UTC. | [`GET /api/v1/models`](https://openrouter.ai/api/v1/models) (496 models, 18 at $0 / $0), `GET /api/v1/models/<slug>/endpoints` for every curated slug |
+| Gemini / Google (Antigravity) | No new id and no drift on the 24 rows. **`gemini` → `gemini-helium-high`** (was `gemini-3.8-flash-high[1m]`), and `gemini.default_model` with it. The plan matrix lists Flash for Enterprise only for the third sweep in a row, and the business page now says it outright: "Gemini Enterprise only … Gemini Argon and Gemini 3.8 Flash." On 2026-12-22 the owner's account answered 404 NOT_FOUND on `gemini` and 200 on `helium`. Helium is "available on all plans and is the default model for Free, Google AI Plus, and standard Google AI Pro trial accounts". | [Gemini API changelog](https://aistudio.google.com/docs/changelog), [models](https://aistudio.google.com/docs/models), [pricing](https://aistudio.google.com/docs/pricing), [caching](https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes), [deprecations](https://aistudio.google.com/docs/deprecations#gemini-4-models), [Antigravity models](https://antigravity.google/docs/models), [Antigravity plans](https://antigravity.google/docs/plans), [Antigravity business models](https://antigravity.google/docs/business/models/), [Antigravity CLI releases](https://github.com/google-antigravity/antigravity-cli/releases) |
+| OpenRouter | All four curated slugs are listed, free and without an `expiration_date`, and no row changed. **The default `or` pin is down, by OpenRouter's own figures** (no request was sent): the one endpoint of `nvidia/nemotron-3-ultra-550b-a55b:free` reports `status: -5` and 0% uptime, and its page shows 0.00% for every hour since 2026-12-23 23:00 UTC. | [`GET /api/v1/models`](https://openrouter.ai/api/v1/models) (496 models, 18 at $0 / $0), `GET /api/v1/models/<slug>/endpoints` for every curated slug |
 
 What the `gemini` move changes:
 
 - `gemini` now has a 524,288-token window (Antigravity's "Up to 512K tokens" for Helium) instead of
   1,048,576. The Flash rows and their `[1m]` twins stay and can still be named, for Enterprise
   accounts.
+- **Enterprise accounts** had a working Flash behind `gemini`, and Google asks more of them for Helium:
+  App 2.41.1 or CLI 1.5.32, plus an administrator who enables the model. llmux sends 2.34.0; whether
+  Google checks it is not measured. If `gemini` is refused there, name `gemini-3.8-flash`.
 - A config that still holds exactly the old default `gemini-3.8-flash-high` moves to
-  `gemini-helium-high` when it loads; any other value is kept
+  `gemini-helium-high` when it loads; any other value is kept. Flash High picked on the Settings
+  screen is stored as `gemini-3.8-flash-high[1m]`, which load keeps
   ([configuration](configuration.md#gemini-backend)).
 - Usage recorded under the bare name `gemini` is now priced as Helium ($1.50 / $7.50 / $0.075). From
   2027-01-01 Flash costs the same for input and output, and twice as much for cached reads. An unknown
@@ -904,7 +909,8 @@ Not changed, recorded:
   `recursive/flint-v1.1:free` (both still live).
 - **Claude.**
   - Anthropic publishes which models refuse `thinking: {type: "disabled"}`: Fable 5.2, 5.1 and 5,
-    Opus 5.6 and 5.5, Sonnet 5.6 and 5.5. Only Sonnet 5.5 accepts `between_tools`.
+    Opus 5.6 and 5.5, Sonnet 5.6 and 5.5. Haiku 5.5 and Opus 5 accept it up to `high` effort and
+    answer 400 at `xhigh` and `max`. Only Sonnet 5.5 accepts `between_tools`.
     `THINKING_ALWAYS_ON` lists only the two 5.6 models
     ([#394](https://github.com/2lab-ai/llmux/issues/394)).
   - From 2027-02-16 Claude Code auto mode needs server-side safety checks, and its client-side checks
@@ -921,9 +927,9 @@ Not changed, recorded:
 - **Gemini.**
   - Two lines of the 2026-12-22 sweep need correcting. The Antigravity CLI has had seven releases
     since 1.5.30 (1.5.31 on 2026-12-15 to 1.6.4 on 2026-12-24; Google's docs changelog lags behind its
-    GitHub releases). And one published gate does tie Helium to a client version: on Enterprise and
-    Google Cloud pay-as-you-go it needs App 2.41.1 or CLI 1.5.32. No gate is published for personal
-    plans, so the default User-Agent stays 2.34.0.
+    GitHub releases). And one published gate does tie Helium to a client version, the Enterprise and
+    Google Cloud pay-as-you-go one above. No gate is published for personal plans, so the default
+    User-Agent stays 2.34.0.
   - The cache-write rate from 2027-01-12 is in `src/pricing.rs`, but `src/provider/gemini.rs` reports
     no cache-write tokens and Google publishes no usage field for them. From that day the displayed
     cost is low by 0.25x the input rate on written tokens.
