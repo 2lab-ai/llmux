@@ -132,7 +132,7 @@ pub(crate) fn is_reasoning_signature(signature: &str) -> bool {
 /// The `encrypted_content` inside `signature` when it was minted for
 /// `flavor`; `None` for any other signature, including another flavor's
 /// (one backend cannot read the other's ciphertext).
-fn replayable_reasoning(signature: &str, flavor: ResponsesFlavor) -> Option<&str> {
+pub(crate) fn replayable_reasoning(signature: &str, flavor: ResponsesFlavor) -> Option<&str> {
     signature
         .strip_prefix(REASONING_SIGNATURE_PREFIX)?
         .strip_prefix(flavor.label())?

@@ -1,16 +1,18 @@
-//! Which account produced which Claude thinking block.
+//! Which account produced which block of private reasoning.
 //!
-//! Claude Opus 5.6 and Sonnet 5.6 thinking blocks are readable only on the
-//! account that produced them. On any other account the API drops them with no
-//! error, and the model answers without its earlier reasoning; back on the
-//! producing account they are read again
+//! Some reasoning is readable only on the account that produced it. On any
+//! other account the API drops it with no error, and the model answers without
+//! its earlier reasoning; back on the producing account it is read again. That
+//! holds for the thinking blocks of Claude Opus 5.6 and Sonnet 5.6
 //! (https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#account-bound-thinking,
-//! read 2026-12-22). A client sends every block back with each request, so the
-//! blocks themselves say where a conversation's reasoning lives: no session id
-//! is needed, a subagent or a fork is placed on its own history, and a
-//! compacted conversation, whose old blocks are gone, is free to move. Only
-//! blocks of the models in [`crate::catalog::claude_reasoning_kept_on_account`]
-//! are noted, and a request counts only those its own model can read.
+//! read 2026-12-22) and for the `encrypted_content` of every Codex model
+//! (docs/responses-compatibility/spec.md §R4, probes of 2026-11-10). A client
+//! sends every block back with each request, so the blocks themselves say where
+//! a conversation's reasoning lives: no session id is needed, a subagent or a
+//! fork is placed on its own history, and a compacted conversation, whose old
+//! blocks are gone, is free to move. Of Claude, only blocks of the models in
+//! [`crate::catalog::claude_reasoning_kept_on_account`] are noted. A request
+//! counts only the blocks its own model can read.
 //!
 //! This module only remembers. Whether an account may still serve is
 //! [`super::select::kept_account`]'s decision, over a pool snapshot. Bounded
@@ -20,44 +22,68 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 
+use serde_json::Value;
+
 use super::AccountId;
-use crate::proxy::sse::FallbackHop;
+use crate::provider::responses::ResponsesFlavor;
+use crate::provider::responses_request::replayable_reasoning;
+use crate::proxy::sse::{event_json, FallbackHop};
+
+/// The producer of all Codex reasoning. It is tied to its account but not to a
+/// model: another Codex model on the same account read it (§R4).
+const CODEX: &str = "codex";
 
 /// Blocks remembered; past it the oldest is forgotten first. A conversation
 /// then goes by its newer blocks.
 const CAPACITY: usize = 65_536;
 
-/// One thinking block, by a hash of its signature (a `redacted_thinking`
-/// block's `data`). The signature itself is never kept.
+/// One block of reasoning, by a hash of its ciphertext: a thinking block's
+/// `signature`, a `redacted_thinking` block's `data`, a Codex item's
+/// `encrypted_content`. The ciphertext itself is never kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockId(u64);
 
 impl BlockId {
     /// The id of a Messages API content block, when it is signed reasoning.
-    fn of_block(block: &serde_json::Value) -> Option<Self> {
+    fn of_block(block: &Value) -> Option<Self> {
         let key = match block.get("type")?.as_str()? {
             "thinking" => "signature",
             "redacted_thinking" => "data",
             _ => return None,
         };
-        Self::of_signature(block.get(key)?.as_str()?)
+        Self::of_ciphertext(block.get(key)?.as_str()?)
     }
 
-    fn of_signature(signature: &str) -> Option<Self> {
-        if signature.is_empty() {
+    /// The id of a Codex item that carries private state.
+    fn of_item(item: &Value) -> Option<Self> {
+        Self::of_ciphertext(item.get("encrypted_content")?.as_str()?)
+    }
+
+    fn of_ciphertext(ciphertext: &str) -> Option<Self> {
+        if ciphertext.is_empty() {
             return None;
         }
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        signature.hash(&mut hasher);
+        ciphertext.hash(&mut hasher);
         Some(Self(hasher.finish()))
     }
+}
+
+/// The content blocks of a Messages body, in order.
+fn blocks_of(body: &Value) -> impl Iterator<Item = &Value> {
+    let messages = body["messages"].as_array();
+    messages
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message.get("content")?.as_array())
+        .flatten()
 }
 
 /// The reasoning one request sends back, for a model that can read it only on
 /// the account that produced it.
 #[derive(Debug, Clone)]
 pub struct SentBack {
-    /// The requested model's id.
+    /// The requested model's id, [`CODEX`] for every Codex model.
     pub model: &'static str,
     /// The models whose blocks it can read.
     reads: &'static [&'static str],
@@ -66,29 +92,41 @@ pub struct SentBack {
 }
 
 impl SentBack {
-    /// `None` when `model`'s reasoning is not kept on its account. A body that
-    /// is not a Messages request sends nothing back.
-    pub fn of_request(model: &str, body: &[u8]) -> Option<Self> {
+    /// Of a Messages request for a Claude model. `None` when that model's
+    /// reasoning is not kept on its account. A body that is not a Messages
+    /// request sends nothing back.
+    pub fn to_claude(model: &str, body: &[u8]) -> Option<Self> {
         let (model, reads) = crate::catalog::claude_reasoning_kept_on_account(model)?;
-        let body: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-        let messages = body.get("messages").and_then(serde_json::Value::as_array);
-        let blocks = messages
-            .into_iter()
-            .flatten()
-            .filter_map(|message| message.get("content")?.as_array())
-            .flatten()
-            .filter_map(BlockId::of_block)
-            .collect();
+        let body = serde_json::from_slice(body).unwrap_or_default();
         Some(Self {
             model,
             reads,
-            blocks,
+            blocks: blocks_of(&body).filter_map(BlockId::of_block).collect(),
         })
+    }
+
+    /// Of a request served by Codex. The Codex CLI returns the items as Codex
+    /// sent them. A Messages client returns the thinking blocks llmux made of
+    /// them, with the same ciphertext in the signature.
+    pub fn to_codex(body: &Value) -> Self {
+        let items = body["input"].as_array().into_iter().flatten();
+        let signed = blocks_of(body).filter_map(|block| {
+            let signature = block["signature"].as_str()?;
+            BlockId::of_ciphertext(replayable_reasoning(signature, ResponsesFlavor::Codex)?)
+        });
+        Self {
+            model: CODEX,
+            reads: &[CODEX],
+            blocks: items.filter_map(BlockId::of_item).chain(signed).collect(),
+        }
     }
 }
 
-/// Reads the blocks worth remembering out of ONE answer, each with the model
-/// that produced it. That is the answer's own model until a `fallback` block
+/// A block and the model that produced it.
+pub type Produced = (BlockId, &'static str);
+
+/// Reads the blocks worth remembering out of ONE answer, as its provider sent
+/// it. The producing model is the answer's own until a Claude `fallback` block
 /// hands the turn to another one; blocks of a model that is not kept on its
 /// account are skipped.
 #[derive(Debug)]
@@ -109,7 +147,7 @@ impl Answer {
         }
     }
 
-    fn block(&mut self, block: &serde_json::Value) -> Option<(BlockId, &'static str)> {
+    fn block(&mut self, block: &Value) -> Option<Produced> {
         if let Some(hop) = FallbackHop::from_block(block) {
             self.model = None; // unless the hop names a kept model
             self.answered_by(hop.to_model.as_deref());
@@ -118,39 +156,49 @@ impl Answer {
         Some((BlockId::of_block(block)?, self.model?))
     }
 
-    /// The block one SSE event completes: a `signature_delta` carries the
-    /// whole signature, and a `redacted_thinking` block starts whole.
-    pub fn on_event(&mut self, event: &str) -> Option<(BlockId, &'static str)> {
-        const WANTED: [&str; 4] = [
+    /// The blocks one SSE event completes. Claude: a `signature_delta` carries
+    /// the whole signature, and a `redacted_thinking` block starts whole.
+    /// Codex: each item when it is done, and once more in the finished answer,
+    /// the only place a sparse gateway sends it.
+    pub fn on_event(&mut self, event: &str) -> Vec<Produced> {
+        const WANTED: [&str; 5] = [
             "signature_delta",
             "redacted_thinking",
             "message_start",
             "fallback",
+            "encrypted_content",
         ];
-        if !WANTED.iter().any(|kind| event.contains(kind)) {
-            return None;
-        }
-        let data = event.lines().find_map(|line| line.strip_prefix("data:"))?;
-        let value: serde_json::Value = serde_json::from_str(data.trim()).ok()?;
-        match value.get("type")?.as_str()? {
+        let wanted = WANTED.iter().any(|kind| event.contains(kind));
+        let Some(value) = wanted.then(|| event_json(event)).flatten() else {
+            return Vec::new();
+        };
+        let model = self.model;
+        let codex = |item| Some((BlockId::of_item(item)?, model.filter(|m| *m == CODEX)?));
+        let one = match value["type"].as_str().unwrap_or_default() {
             "message_start" => {
                 self.answered_by(value["message"]["model"].as_str());
                 None
             }
-            "content_block_start" => self.block(value.get("content_block")?),
-            "content_block_delta" if value["delta"]["type"] == "signature_delta" => Some((
-                BlockId::of_signature(value["delta"]["signature"].as_str()?)?,
-                self.model?,
-            )),
+            "content_block_start" => self.block(&value["content_block"]),
+            "content_block_delta" if value["delta"]["type"] == "signature_delta" => {
+                let signature = value["delta"]["signature"].as_str();
+                signature.and_then(BlockId::of_ciphertext).zip(model)
+            }
+            "response.output_item.done" => codex(&value["item"]),
+            "response.completed" | "response.incomplete" => {
+                let output = value["response"]["output"].as_array();
+                return output.into_iter().flatten().filter_map(codex).collect();
+            }
             _ => None,
-        }
+        };
+        one.into_iter().collect()
     }
 
-    /// The blocks of a whole (non-streamed) answer. Its `model` is the one
-    /// that finished the turn; a fallback turn began with the first hop's
+    /// The blocks of a whole (non-streamed) Claude answer. Its `model` is the
+    /// one that finished the turn; a fallback turn began with the first hop's
     /// `from`.
-    pub fn whole(mut self, message: &serde_json::Value) -> Vec<(BlockId, &'static str)> {
-        let content = message.get("content").and_then(serde_json::Value::as_array);
+    pub fn whole(mut self, message: &Value) -> Vec<Produced> {
+        let content = message.get("content").and_then(Value::as_array);
         let blocks = || content.into_iter().flatten();
         match blocks().find_map(FallbackHop::from_block) {
             Some(hop) => self.answered_by(hop.from_model.as_deref()),
@@ -174,7 +222,13 @@ pub struct Reasoning {
 }
 
 impl Reasoning {
-    pub fn produced(&mut self, block: BlockId, model: &'static str, account: &AccountId) {
+    pub fn note(&mut self, produced: Vec<Produced>, account: &AccountId) {
+        for (block, model) in produced {
+            self.produced(block, model, account);
+        }
+    }
+
+    fn produced(&mut self, block: BlockId, model: &'static str, account: &AccountId) {
         let producer = Producer {
             account: account.clone(),
             model,
@@ -225,8 +279,8 @@ mod tests {
         AccountId(name.into())
     }
 
-    fn block(signature: &str) -> BlockId {
-        BlockId::of_signature(signature).expect("signed")
+    fn block(ciphertext: &str) -> BlockId {
+        BlockId::of_ciphertext(ciphertext).expect("not empty")
     }
 
     /// A request for `model` that sends back one block per signature.
@@ -236,7 +290,7 @@ mod tests {
             .map(|s| json!({"type": "thinking", "thinking": "", "signature": s}))
             .collect();
         let body = json!({"messages": [{"role": "assistant", "content": content}]});
-        SentBack::of_request(model, body.to_string().as_bytes()).expect("a kept model")
+        SentBack::to_claude(model, body.to_string().as_bytes()).expect("a kept model")
     }
 
     #[test]
@@ -256,11 +310,11 @@ mod tests {
             ]},
         ]})
         .to_string();
-        let sent = SentBack::of_request("opus[1m]", body.as_bytes()).expect("opus");
+        let sent = SentBack::to_claude("opus[1m]", body.as_bytes()).expect("opus");
         assert_eq!(sent.blocks, [block("s1"), block("s2"), block("s3")]);
         assert_eq!(sent.model, OPUS);
-        assert!(SentBack::of_request("claude-opus-5-5", body.as_bytes()).is_none());
-        let not_json = SentBack::of_request("opus", b"nope").expect("opus");
+        assert!(SentBack::to_claude("claude-opus-5-5", body.as_bytes()).is_none());
+        let not_json = SentBack::to_claude("opus", b"nope").expect("opus");
         assert!(not_json.blocks.is_empty());
     }
 
@@ -289,11 +343,73 @@ mod tests {
             "data: signature_delta".to_string(),
             "event: ping".to_string(),
         ] {
-            assert_eq!(answer.on_event(&silent), None, "{silent}");
+            assert!(answer.on_event(&silent).is_empty(), "{silent}");
         }
-        assert_eq!(answer.on_event(&signed("s1")), Some((block("s1"), OPUS)));
+        assert_eq!(answer.on_event(&signed("s1")), [(block("s1"), OPUS)]);
         let redacted = start(json!({"type": "redacted_thinking", "data": "s2"}));
-        assert_eq!(answer.on_event(&redacted), Some((block("s2"), OPUS)));
+        assert_eq!(answer.on_event(&redacted), [(block("s2"), OPUS)]);
+    }
+
+    /// The Codex CLI sends the item back, Claude Code the thinking block llmux
+    /// made of it: both name the block the stream completed.
+    #[test]
+    fn codex_reasoning_is_one_block_on_either_wire() {
+        let reasoning = |c: &str| json!({"type": "reasoning", "id": "rs", "encrypted_content": c});
+        let event = |v: Value| format!("event: x\ndata: {v}\n\n");
+        let native = SentBack::to_codex(&json!({"input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "q"}]},
+            reasoning("c1"),
+            {"type": "function_call", "call_id": "call", "name": "f", "arguments": "{}"},
+            {"type": "reasoning", "summary": []},
+            {"type": "compaction", "encrypted_content": "c2"},
+        ]}));
+        let thinking = |s: &str| json!({"type": "thinking", "thinking": "", "signature": s});
+        let translated = SentBack::to_codex(&json!({"messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": [
+                thinking("llmux-rs1:codex:c1"),
+                thinking("llmux-rs1:grok:other"),
+                thinking("an anthropic signature"),
+                {"type": "tool_use", "id": "t", "name": "f", "input": {}},
+                thinking("llmux-rs1:codex:c2"),
+            ]},
+        ]}));
+        assert_eq!(native.blocks, [block("c1"), block("c2")]);
+        assert_eq!(translated.blocks, native.blocks);
+        assert!(SentBack::to_codex(&json!({"input": "text"}))
+            .blocks
+            .is_empty());
+
+        let mut answer = Answer::to(&native);
+        for silent in [
+            json!({"type": "response.output_item.added", "item": reasoning("early")}),
+            json!({"type": "response.output_item.done", "item": reasoning("")}),
+            json!({"type": "response.output_text.delta", "delta": "encrypted_content"}),
+            json!({"type": "response.completed", "response": {"output": [{"type": "message"}]}}),
+        ] {
+            assert!(
+                answer.on_event(&event(silent.clone())).is_empty(),
+                "{silent}"
+            );
+        }
+        let done = json!({"type": "response.output_item.done", "item": reasoning("c1")});
+        assert_eq!(answer.on_event(&event(done)), [(block("c1"), CODEX)]);
+        let output = [reasoning("c1"), json!({"type": "message"}), reasoning("c3")];
+        let whole = json!({"type": "response.completed", "response": {"output": output}});
+        let both = [(block("c1"), CODEX), (block("c3"), CODEX)];
+        assert_eq!(answer.on_event(&event(whole)), both);
+    }
+
+    /// Claude and Codex conversations never place each other.
+    #[test]
+    fn a_codex_block_counts_for_codex_only() {
+        let mut r = Reasoning::default();
+        r.note(vec![(block("same"), CODEX)], &id("codex:a"));
+        let codex = |c: &str| SentBack::to_codex(&json!({"input": [{"encrypted_content": c}]}));
+        assert_eq!(r.holders(&codex("same")), [id("codex:a")]);
+        assert!(r.holders(&request("opus", &["same"])).is_empty());
+        r.note(vec![(block("same"), OPUS)], &id("claude:a"));
+        assert!(r.holders(&codex("same")).is_empty());
     }
 
     /// A refused turn finished by an older model: its blocks are not tied to
@@ -304,9 +420,9 @@ mod tests {
             |to: &str| json!({"type": "fallback", "from": {"model": OPUS}, "to": {"model": to}});
         let thinking = |s: &str| json!({"type": "thinking", "thinking": "", "signature": s});
         let mut answer = Answer::to(&request("opus", &[]));
-        assert_eq!(answer.on_event(&signed("s1")), Some((block("s1"), OPUS)));
-        assert_eq!(answer.on_event(&start(hop("claude-opus-5-5"))), None);
-        assert_eq!(answer.on_event(&signed("s2")), None);
+        assert_eq!(answer.on_event(&signed("s1")), [(block("s1"), OPUS)]);
+        assert!(answer.on_event(&start(hop("claude-opus-5-5"))).is_empty());
+        assert!(answer.on_event(&signed("s2")).is_empty());
 
         let whole = |to: &str| {
             Answer::to(&request("opus", &[])).whole(&json!({

@@ -627,6 +627,13 @@ impl EventFrame {
             .into()
     }
 
+    /// Show a complete event to an observer. A cut or damaged one is not shown.
+    pub(super) fn show(&self, observer: &mut impl FnMut(&str)) {
+        if let (true, Ok(event)) = (self.complete, self.text()) {
+            observer(&event);
+        }
+    }
+
     pub(super) fn transform(&self, converter: &mut impl SseTransform, reset: bool) -> Vec<u8> {
         let Ok(text) = self.text() else {
             return converter.on_unconfirmed(&self.observation(), Unconfirmed::InvalidUtf8);
@@ -1415,15 +1422,20 @@ pub trait SseTransform: Send {
 /// independently; the third observes the inbound chunks. Each emitted chunk is
 /// `tx.send`'d to the client FIRST; the copies are a side effect. Callers move
 /// the account lease into `finish` (never switch mid-stream).
-pub fn transform_body<T, F>(
+///
+/// `on_event` sees every complete upstream event before the client is sent
+/// what the transform made of it.
+pub fn transform_body<T, E, F>(
     upstream: reqwest::Response,
     mut transform: T,
     capture_limit: usize,
     raw_capture_limit: usize,
+    mut on_event: E,
     finish: F,
 ) -> axum::body::Body
 where
     T: SseTransform + 'static,
+    E: FnMut(&str) + Send + 'static,
     // `finish` also receives the finished transform (for converter-level detail
     // like the codex trace's raw usage / event count) and whether the relay
     // ended because the CLIENT disconnected (vs. upstream completing).
@@ -1459,6 +1471,7 @@ where
                 timing.on_stream_end();
             }
             for frame in events.frames(&chunk, eof) {
+                frame.show(&mut on_event);
                 let out = frame.transform(&mut transform, error.is_some());
                 if out.is_empty() {
                     continue;
@@ -1641,9 +1654,7 @@ where
                     timing.on_chunk();
                     for frame in events.frames(&chunk, false) {
                         usage.observe_relay(&frame, &mut timing, boundary.as_mut());
-                        if let Ok(event) = frame.text() {
-                            on_event(&event);
-                        }
+                        frame.show(&mut on_event);
                     }
                     // Backpressure: bounded channel; client disconnect drops
                     // the receiver and we stop polling upstream. Send FIRST,
@@ -2073,6 +2084,7 @@ mod tests {
                 converter,
                 8192,
                 0,
+                |_: &str| {},
                 move |usage, bytes, _, _, _, converter, _, _| {
                     let _ = tx.send((usage, bytes, converter.error_message().is_some()));
                 },

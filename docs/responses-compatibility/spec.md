@@ -234,7 +234,7 @@ tool result.
 | reasoning replayed (with or without the item `id`) | `quincunx` ×3, 0 new reasoning tokens | `narthex` ×2, 41 and 74 reasoning tokens |
 | reasoning not replayed (before this change) | `oubliette`, then `orrery`: invented each time, 33 reasoning tokens | `catafalque`, then `apricity`; 631 and 1,494 reasoning tokens |
 | replayed to another model (`gpt-6-sol`, `gpt-6.1-sol`) | used (`quincunx`) | not probed |
-| replayed under another codex account | 200, silently ignored (same input tokens as no replay) | not probed |
+| replayed under another codex account | 200, silently ignored (same input tokens as no replay); since 2026-12-28 llmux [keeps the conversation on its account](../schedulers.md#conversations-kept-on-their-account) | not probed |
 
 A second codex probe removes word-choice bias: turn 1 picks a random 8-digit number in its
 reasoning. Replayed, turn 2 answered `58392017` three times out of three with 0 new

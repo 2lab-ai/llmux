@@ -710,7 +710,12 @@ gateway's own encrypted reasoning **is** carried across turns: when the request 
 thinking (`thinking.type` `enabled` or `adaptive`), the response carries it as a `thinking`
 block with empty text and a `llmux-rs1:<codex|grok>:…` signature, and the next request
 replays that block to the same gateway as a `reasoning` item, so a `gpt-*` or `grok-*`
-turn resumes the previous turn's private reasoning. Other prior `thinking` blocks
+turn resumes the previous turn's private reasoning. Codex reads it only on the account
+that produced it, so llmux
+[keeps the conversation there](schedulers.md#conversations-kept-on-their-account), for the
+Codex CLI as well (tests
+`a_codex_conversation_stays_with_its_reasoning_when_the_current_moves` and
+`…_leaves_on_a_429_and_returns_to_most_of_its_reasoning`, 2026-12-28). Other prior `thinking` blocks
 (Anthropic-signed, the other gateway's) are still dropped; multi-turn text and tool
 transcripts are unaffected. A request that does not ask for thinking gets no new
 thinking block; signed blocks already in its history are still replayed. Beyond that switch, the top-level `thinking` config is
