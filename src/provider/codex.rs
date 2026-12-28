@@ -120,6 +120,7 @@ pub struct CodexProvider {
 impl CodexProvider {
     /// Construct with the default request shape (pinned [`CODEX_MODEL`]). Used by
     /// tests; production uses [`CodexProvider::with_shape`].
+    #[cfg(test)]
     pub fn new(base_url: impl Into<String>) -> Self {
         Self::with_shape(base_url, CodexShape::default())
     }
@@ -149,6 +150,7 @@ impl CodexProvider {
     }
 
     /// The reasoning effort this provider currently sends (for the activity log).
+    #[cfg(test)]
     pub fn effort(&self) -> Option<String> {
         self.shape.read().expect("codex shape lock").effort.clone()
     }
@@ -320,6 +322,7 @@ impl CodexProvider {
 /// contract (images kept, `tool_choice` mapped, `max_tokens` omitted + reported,
 /// unsupported content rejected) live in
 /// [`super::responses_request`] — see `docs/responses-compatibility/spec.md`.
+#[cfg(test)]
 pub fn translate_request(body: &Value, session_id: &str) -> Result<(Value, bool), ProviderError> {
     translate_request_with(body, session_id, &CodexShape::default())
 }

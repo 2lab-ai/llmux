@@ -1,23 +1,12 @@
-//! `AnthropicPassthrough` — the v0.1 working provider. Conversion hooks are
-//! byte-identity in the common case (the unified types wrap the Anthropic wire
-//! shape, and `bytes::Bytes` clones are refcounted); only Claude-Code-local
-//! model annotations are normalized before the request leaves the proxy.
-//!
-//! Where the hourglass would engage for a NON-passthrough provider:
-//! `request_out` would parse the Anthropic body into real unified fields
-//! (messages, tools, system), `request_in` would serialize them into the
-//! provider's native shape, and `response_in`/`response_out` would convert
-//! back — `forward.rs` already routes every request through these four hooks
-//! plus `endpoint()`/`auth()`, so a future provider slots in without touching
-//! the proxy core.
+//! `AnthropicPassthrough` — the real Anthropic API. A request leaves as the
+//! client sent it, byte for byte in the common case; only Claude Code's own
+//! model annotations and blocks the API would refuse are changed
+//! ([`normalize_body`]).
 
 use http::header::AUTHORIZATION;
 use http::{HeaderMap, HeaderValue};
 
-use super::{
-    AnthropicRequest, AnthropicResponse, Provider, ProviderError, ProviderRequest,
-    ProviderResponse, UnifiedRequest, UnifiedResponse,
-};
+use super::{Provider, ProviderError, ProviderRequest};
 use crate::config::AccountCredential;
 
 /// Normalize an Anthropic-bound JSON body in ONE parse: resolve a curated
@@ -420,7 +409,7 @@ pub fn inject_credential(
     Ok(())
 }
 
-/// Identity transformer for the real Anthropic API.
+/// The real Anthropic API.
 #[derive(Debug, Clone)]
 pub struct AnthropicPassthrough {
     /// Upstream base URL (config `upstream`, default `https://api.anthropic.com`).
@@ -436,79 +425,20 @@ impl AnthropicPassthrough {
 }
 
 impl Provider for AnthropicPassthrough {
-    fn name(&self) -> &'static str {
-        "anthropic"
-    }
-
     fn endpoint(&self) -> &str {
         &self.base_url
     }
 
-    /// Strip client-supplied `x-api-key` / `authorization`, inject the
-    /// selected account's credential (Bearer for oauth, x-api-key for
-    /// apikey).
-    async fn auth(
+    fn prepare(&self, req: &mut ProviderRequest) {
+        req.body = normalize_body(std::mem::take(&mut req.body));
+    }
+
+    fn auth(
         &self,
         req: &mut ProviderRequest,
         account: &AccountCredential,
     ) -> Result<(), ProviderError> {
         inject_credential(&mut req.headers, account)
-    }
-
-    /// Identity wrap. Extracts `model` and `stream` from the JSON body when
-    /// present without touching the body bytes; a non-JSON body simply yields
-    /// no flags — passthrough never fails on body shape. `model` is now the
-    /// live backend-group routing key (see `routing.rs`); the extraction
-    /// itself is shared via `routing::model_from_body`.
-    fn request_out(
-        &self,
-        anthropic_req: AnthropicRequest,
-    ) -> Result<UnifiedRequest, ProviderError> {
-        // `model` extraction is shared with the proxy's routing path (one
-        // source of truth: `routing::model_from_body`); `stream` stays local.
-        let model = crate::routing::model_from_body(&anthropic_req.body);
-        let stream = serde_json::from_slice::<serde_json::Value>(&anthropic_req.body)
-            .ok()
-            .and_then(|value| value.get("stream").and_then(serde_json::Value::as_bool))
-            .unwrap_or(false);
-        Ok(UnifiedRequest {
-            model,
-            stream,
-            wire: anthropic_req,
-        })
-    }
-
-    /// Normalize the outbound `model`, strip foreign (unsigned) thinking
-    /// blocks (issue #116) and shape the bare `quota` probe in one parse
-    /// (`normalize_body`); otherwise unwrap without reserializing (moves the
-    /// original wire body out).
-    fn request_in(&self, unified: UnifiedRequest) -> Result<ProviderRequest, ProviderError> {
-        let wire = unified.wire;
-        Ok(ProviderRequest {
-            method: wire.method,
-            path: wire.path,
-            headers: wire.headers,
-            body: normalize_body(wire.body),
-        })
-    }
-
-    /// Identity wrap.
-    fn response_in(
-        &self,
-        provider_resp: ProviderResponse,
-    ) -> Result<UnifiedResponse, ProviderError> {
-        Ok(UnifiedResponse {
-            wire: AnthropicResponse {
-                status: provider_resp.status,
-                headers: provider_resp.headers,
-                body: provider_resp.body,
-            },
-        })
-    }
-
-    /// Identity unwrap.
-    fn response_out(&self, unified: UnifiedResponse) -> Result<AnthropicResponse, ProviderError> {
-        Ok(unified.wire)
     }
 }
 
@@ -521,52 +451,35 @@ mod tests {
         AnthropicPassthrough::new("https://api.anthropic.com")
     }
 
-    fn request(body: &str) -> AnthropicRequest {
-        AnthropicRequest {
+    /// `body` as it goes to the API.
+    fn prepared(body: &str) -> ProviderRequest {
+        let mut req = ProviderRequest {
             method: Method::POST,
             path: "/v1/messages".to_string(),
             headers: HeaderMap::new(),
             body: bytes::Bytes::copy_from_slice(body.as_bytes()),
+        };
+        provider().prepare(&mut req);
+        req
+    }
+
+    #[test]
+    fn a_request_with_nothing_to_change_leaves_byte_identical() {
+        for body in [
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+            "not json",
+        ] {
+            let provider_req = prepared(body);
+            assert_eq!(provider_req.body.as_ref(), body.as_bytes());
+            assert_eq!(provider_req.path, "/v1/messages");
+            assert_eq!(provider_req.method, Method::POST);
         }
     }
 
     #[test]
-    fn request_out_extracts_model_and_stream() {
-        let unified = provider()
-            .request_out(request(
-                r#"{"model":"claude-sonnet-4-5","stream":true,"messages":[]}"#,
-            ))
-            .expect("unified");
-        assert_eq!(unified.model.as_deref(), Some("claude-sonnet-4-5"));
-        assert!(unified.stream);
-    }
-
-    #[test]
-    fn request_out_tolerates_non_json_bodies() {
-        let unified = provider()
-            .request_out(request("not json"))
-            .expect("unified");
-        assert_eq!(unified.model, None);
-        assert!(!unified.stream);
-    }
-
-    #[test]
-    fn round_trip_is_byte_identical() {
-        let body = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
-        let p = provider();
-        let unified = p.request_out(request(body)).expect("out");
-        let provider_req = p.request_in(unified).expect("in");
-        assert_eq!(provider_req.body.as_ref(), body.as_bytes());
-        assert_eq!(provider_req.path, "/v1/messages");
-        assert_eq!(provider_req.method, Method::POST);
-    }
-
-    #[test]
-    fn request_in_strips_client_context_suffix_from_claude_model() {
+    fn prepare_strips_client_context_suffix_from_claude_model() {
         let body = r#"{"model":"claude-opus-4-8[1m]","messages":[{"role":"user","content":"hi"}]}"#;
-        let p = provider();
-        let unified = p.request_out(request(body)).expect("out");
-        let provider_req = p.request_in(unified).expect("in");
+        let provider_req = prepared(body);
         let upstream: serde_json::Value =
             serde_json::from_slice(&provider_req.body).expect("upstream json");
         assert_eq!(upstream["model"], "claude-opus-4-8");
@@ -1027,11 +940,9 @@ mod tests {
     /// request replays it. Passing it through verbatim is the production 400
     /// (`Invalid signature in thinking block` from api.anthropic.com).
     #[test]
-    fn request_in_strips_unsigned_foreign_thinking_blocks() {
+    fn prepare_strips_unsigned_foreign_thinking_blocks() {
         let body = r#"{"model":"claude-sonnet-5","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"grok reasoning"},{"type":"text","text":"grok answer"}]},{"role":"user","content":"continue"}]}"#;
-        let p = provider();
-        let unified = p.request_out(request(body)).expect("out");
-        let provider_req = p.request_in(unified).expect("in");
+        let provider_req = prepared(body);
         let upstream: serde_json::Value =
             serde_json::from_slice(&provider_req.body).expect("upstream json");
         let assistant = &upstream["messages"][1]["content"];
@@ -1068,11 +979,9 @@ mod tests {
     }
 
     #[test]
-    fn request_in_strips_empty_signature_thinking_blocks() {
+    fn prepare_strips_empty_signature_thinking_blocks() {
         let body = r#"{"model":"claude-sonnet-5","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"x","signature":""},{"type":"text","text":"t"}]}]}"#;
-        let p = provider();
-        let unified = p.request_out(request(body)).expect("out");
-        let provider_req = p.request_in(unified).expect("in");
+        let provider_req = prepared(body);
         let upstream: serde_json::Value =
             serde_json::from_slice(&provider_req.body).expect("upstream json");
         assert_eq!(
@@ -1085,11 +994,9 @@ mod tests {
     /// `redacted_thinking` (no signature field by design) must ride through
     /// byte-identical — the strip is for foreign blocks only.
     #[test]
-    fn request_in_keeps_signed_and_redacted_thinking_byte_identical() {
+    fn prepare_keeps_signed_and_redacted_thinking_byte_identical() {
         let body = r#"{"model":"claude-sonnet-5","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"real","signature":"EqQBCkYIChgCIkDRV7..."},{"type":"redacted_thinking","data":"opaque"},{"type":"text","text":"t"}]}]}"#;
-        let p = provider();
-        let unified = p.request_out(request(body)).expect("out");
-        let provider_req = p.request_in(unified).expect("in");
+        let provider_req = prepared(body);
         assert_eq!(
             provider_req.body.as_ref(),
             body.as_bytes(),
@@ -1101,11 +1008,9 @@ mod tests {
     /// the strip; an empty content array is itself an upstream 400, so the
     /// whole message is dropped.
     #[test]
-    fn request_in_drops_a_message_left_empty_by_the_strip() {
+    fn prepare_drops_a_message_left_empty_by_the_strip() {
         let body = r#"{"model":"claude-sonnet-5","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"only"}]},{"role":"user","content":"next"}]}"#;
-        let p = provider();
-        let unified = p.request_out(request(body)).expect("out");
-        let provider_req = p.request_in(unified).expect("in");
+        let provider_req = prepared(body);
         let upstream: serde_json::Value =
             serde_json::from_slice(&provider_req.body).expect("upstream json");
         let messages = upstream["messages"].as_array().expect("messages");
@@ -1113,11 +1018,10 @@ mod tests {
         assert!(messages.iter().all(|m| m["role"] == "user"));
     }
 
-    #[tokio::test]
-    async fn auth_replaces_client_credentials_with_oauth_bearer() {
+    #[test]
+    fn auth_replaces_client_credentials_with_oauth_bearer() {
         let p = provider();
-        let unified = p.request_out(request("{}")).expect("out");
-        let mut req = p.request_in(unified).expect("in");
+        let mut req = prepared("{}");
         req.headers
             .insert(X_API_KEY, HeaderValue::from_static("client-key"));
         req.headers
@@ -1134,7 +1038,6 @@ mod tests {
                 login_expires_at_ms: None,
             },
         )
-        .await
         .expect("auth");
         assert_eq!(req.headers.get(AUTHORIZATION).unwrap(), "Bearer at-1");
         assert!(req.headers.get(X_API_KEY).is_none());
@@ -1166,11 +1069,10 @@ mod tests {
         assert!(headers.get(X_API_KEY).is_none());
     }
 
-    #[tokio::test]
-    async fn auth_injects_api_key_for_apikey_accounts() {
+    #[test]
+    fn auth_injects_api_key_for_apikey_accounts() {
         let p = provider();
-        let unified = p.request_out(request("{}")).expect("out");
-        let mut req = p.request_in(unified).expect("in");
+        let mut req = prepared("{}");
         req.headers
             .insert(AUTHORIZATION, HeaderValue::from_static("Bearer client"));
         p.auth(
@@ -1179,7 +1081,6 @@ mod tests {
                 api_key: "sk-ant-api03-k".into(),
             },
         )
-        .await
         .expect("auth");
         assert_eq!(req.headers.get(X_API_KEY).unwrap(), "sk-ant-api03-k");
         assert!(req.headers.get(AUTHORIZATION).is_none());
