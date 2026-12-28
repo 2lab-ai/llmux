@@ -169,24 +169,30 @@ fn settings_files(args: &[String], user_dir: &Path, cwd: &Path) -> Result<Vec<Va
     Ok(settings)
 }
 
+/// Claude Code takes no smaller `autoCompactWindow`.
+pub(super) const MIN_COMPACT_WINDOW: u64 = 100_000;
+
+/// An `autoCompactWindow` as Claude Code reads it, `Some(None)` for `"auto"`.
+/// A value it cannot use counts as not said (measured 2026-12-29 with 2.1.358).
+fn compact_window(value: &Value) -> Option<Option<u64>> {
+    if value == "auto" {
+        return Some(None);
+    }
+    let window = value.as_f64().filter(|window| window.fract() == 0.0)? as u64;
+    (window >= MIN_COMPACT_WINDOW).then_some(Some(window))
+}
+
 /// The window the user gave `model` with `/autocompact` or
 /// `autoCompactWindow`: the highest settings file that says one, and in a file
 /// the model's own entry before the one for every model. `"auto"` is no window.
 pub(super) fn saved_compact_window(settings: &[Value], model: &str) -> Option<u64> {
-    settings
-        .iter()
-        .rev()
-        .find_map(|file| {
-            let own = file["modelSettings"].as_object().and_then(|entries| {
-                entries
-                    .iter()
-                    .filter(|(name, _)| name.strip_suffix("[1m]").unwrap_or(name) == model)
-                    .find_map(|(_, entry)| entry.get("autoCompactWindow"))
-            });
-            own.or_else(|| file.get("autoCompactWindow"))
-        })?
-        .as_f64()
-        .map(|window| window as u64)
+    settings.iter().rev().find_map(|file| {
+        let entries = file["modelSettings"].as_object().into_iter().flatten();
+        entries
+            .filter(|(name, _)| name.strip_suffix("[1m]").unwrap_or(name) == model)
+            .find_map(|(_, entry)| compact_window(&entry["autoCompactWindow"]))
+            .or_else(|| compact_window(&file["autoCompactWindow"]))
+    })?
 }
 
 /// [`settings_files`] of a launch from here.
@@ -365,20 +371,28 @@ mod tests {
     }
     #[test]
     fn the_nearest_settings_file_decides_the_users_window() {
-        let user = json!({"autoCompactWindow": 800_000, "modelSettings": {
-            "grok[1m]": {"autoCompactWindow": 4.5e5}, "sol": {"effortLevel": "high"},
-            "astra": {"autoCompactWindow": "auto"}}});
-        let project = json!({"modelSettings": {"grok": {"autoCompactWindow": 300_000}}});
+        let files = [
+            json!({"autoCompactWindow": 800_000, "modelSettings": {
+                "grok[1m]": {"autoCompactWindow": 4.5e5}, "sol": {"effortLevel": "high"},
+                "astra": {"autoCompactWindow": "auto"}, "luna": {"autoCompactWindow": 99_999}}}),
+            json!({"modelSettings": {"grok": {"autoCompactWindow": 300_000},
+                "sol": {"autoCompactWindow": -1}, "luna": {"autoCompactWindow": 250_000.5}}}),
+            json!({"autoCompactWindow": 600_000}),
+        ];
         for (settings, model, window) in [
-            (vec![&user], "grok", Some(450_000)),
-            (vec![&user], "sol", Some(800_000)),
-            (vec![&user], "astra", None),
-            (vec![&user, &project], "grok", Some(300_000)),
-            (vec![&user, &project], "sol", Some(800_000)),
-            (vec![&project], "sol", None),
+            (&files[..1], "grok", Some(450_000)),
+            (&files[..1], "sol", Some(800_000)),
+            (&files[..1], "astra", None),
+            (&files[..2], "grok", Some(300_000)),
+            (&files[1..2], "terra", None),
+            // One for every model, in a nearer file than the model's own.
+            (&files[..], "grok", Some(600_000)),
+            // What Claude Code cannot use does not hide what it can.
+            (&files[..1], "luna", Some(800_000)),
+            (&files[..2], "sol", Some(800_000)),
+            (&files[1..2], "luna", None),
         ] {
-            let settings: Vec<Value> = settings.into_iter().cloned().collect();
-            assert_eq!(saved_compact_window(&settings, model), window, "{model}");
+            assert_eq!(saved_compact_window(settings, model), window, "{model}");
         }
     }
     #[test]
@@ -401,6 +415,15 @@ mod tests {
             load(&args(&["--settings", r#"{"model":"luna"}"#])).as_deref(),
             Some("luna")
         );
+        // A restriction in a file that the launch does not load is none.
+        std::fs::write(
+            dir.join("project/.claude/settings.json"),
+            r#"{"availableModels":["sonnet"]}"#,
+        )
+        .unwrap();
+        assert_eq!(load(&args(&["--model", "luna"])), None);
+        let user_only = args(&["--model", "luna", "--setting-sources=user"]);
+        assert_eq!(load(&user_only).as_deref(), Some("luna"));
         let global = dir.join("user/.claude.json");
         std::fs::write(&global, r#"{"env":{"ANTHROPIC_MODEL":"opus"}}"#).unwrap();
         assert!(global_env_uncertain(&dir.join("user"), &global));

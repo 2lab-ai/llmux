@@ -11,7 +11,7 @@ use std::convert::Infallible;
 use serde::Serialize;
 
 use super::{fetch_catalog, row_description, spawn, CatalogRow, Frontend};
-use crate::cli::claude_context::{own_settings, saved_compact_window};
+use crate::cli::claude_context::{own_settings, saved_compact_window, MIN_COMPACT_WINDOW};
 use crate::cli::{CliError, Endpoint};
 
 /// One `modelPicker` row of the Claude Code `--settings` document. Field order
@@ -47,9 +47,6 @@ fn served_window(row: &CatalogRow) -> Option<u64> {
     row.codex_context_window.or(row.max_context)
 }
 
-/// Claude Code takes no smaller `autoCompactWindow`.
-const MIN_COMPACT_WINDOW: u64 = 100_000;
-
 /// The window in which Claude Code keeps a conversation on each model it does
 /// not know: the one the provider serves.
 ///
@@ -68,7 +65,7 @@ fn compact_windows(
     for row in models {
         let served = served_window(row)
             .filter(|&served| served >= MIN_COMPACT_WINDOW)
-            .filter(|_| !matches!(row.group.as_str(), "claude" | "gemini"));
+            .filter(|_| !matches!(row.group.as_str(), "" | "claude" | "gemini"));
         let Some(served) = served else { continue };
         for name in std::iter::once(&row.id).chain(&row.aliases) {
             let name = name.strip_suffix("[1m]").unwrap_or(name);
@@ -232,10 +229,14 @@ async fn catalog_args(
         eprintln!("warning: --settings given, llmux model picker lineup not injected");
         return (Vec::new(), env);
     }
-    // With a settings file it cannot read, llmux could overrule the user.
-    let windows = own_settings(claude_args)
-        .map(|own| compact_windows(&models, |model| saved_compact_window(&own, model)))
-        .unwrap_or_default();
+    let windows = match own_settings(claude_args) {
+        Some(own) => compact_windows(&models, |model| saved_compact_window(&own, model)),
+        None => {
+            // An entry could overrule what the user wrote in it.
+            eprintln!("warning: context windows not injected: a settings file of Claude Code cannot be read");
+            BTreeMap::new()
+        }
+    };
     match model_picker_settings(&models, windows) {
         Some(json) => (vec!["--settings".into(), json], env),
         None => {
@@ -390,20 +391,24 @@ mod tests {
                 Some(1_000_000),
                 "claude",
             ),
-            row("gpt-5.5", "GPT-5.5", &[], Some(272_000), "codex"),
+            CatalogRow {
+                codex_context_window: Some(872_000),
+                ..row("gpt-5.5", "GPT-5.5", &[], Some(272_000), "codex")
+            },
             row("grok-4.6", "Grok 4.6", &["low", "high"], None, "grok"),
         ];
-        let json = model_picker_settings(&models, BTreeMap::new())
-            .expect("non-empty catalog yields a document");
+        let windows = BTreeMap::from([("gpt-5.5".to_string(), 872_000)]);
+        let json =
+            model_picker_settings(&models, windows).expect("non-empty catalog yields a document");
         assert_eq!(
             json,
             concat!(
                 r#"{"modelPicker":{"options":["#,
                 r#"{"model":"claude-fable-5-1[1m]","label":"Claude Fable 5.1","#,
                 r#""description":"claude · efforts low…max · ctx 1000000"},"#,
-                r#"{"model":"gpt-5.5","label":"GPT-5.5","description":"codex · ctx 272000"},"#,
+                r#"{"model":"gpt-5.5","label":"GPT-5.5","description":"codex · ctx 872000"},"#,
                 r#"{"model":"grok-4.6","label":"Grok 4.6","description":"grok · efforts low…high"}"#,
-                r#"]}}"#,
+                r#"]},"modelSettings":{"gpt-5.5":{"autoCompactWindow":872000}}}"#,
             )
         );
         // `replaceBuiltInOptions` must stay unset: the built-in rows remain.
@@ -496,6 +501,7 @@ mod tests {
             ("or-large", "openrouter", Some(1_000_000), "or"),
             ("or-small", "openrouter", Some(64_000), "small"),
             ("or-unpublished", "openrouter", None, "unpublished"),
+            ("no-group", "", Some(1_000_000), "groupless"),
         ]
         .map(|(id, group, window, alias)| CatalogRow {
             aliases: vec![alias.into()],
@@ -525,17 +531,6 @@ mod tests {
         for models in [[base.clone(), long.clone()], [long, base]] {
             assert_eq!(compact_windows(&models, |_| None)["or-x"], 900_000);
         }
-
-        // The picker names the same window.
-        let astra = BTreeMap::from([("astra".to_string(), 872_000)]);
-        let json = model_picker_settings(&models[2..3], astra).unwrap();
-        assert!(
-            json.ends_with(concat!(
-                r#""description":"codex · ctx 872000"}]},"#,
-                r#""modelSettings":{"astra":{"autoCompactWindow":872000}}}"#
-            )),
-            "{json}"
-        );
     }
 
     /// Gemini rows never reach Claude Code's picker (Google refuses Claude

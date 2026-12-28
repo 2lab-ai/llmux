@@ -862,8 +862,10 @@ later), only its `context_window_size` still says 1000000.
   either.
 - **Your own window stays.** If your settings files (user, project, local, or those that
   `--setting-sources` names) already say a window for the model that is not larger, llmux
-  adds no entry. `--autocompact` and `CLAUDE_CODE_AUTO_COMPACT_WINDOW` always win. If one
-  of the files cannot be read, llmux names no windows at all.
+  adds no entry. The files count as in Claude Code: the nearest file decides, and a value
+  that Claude Code cannot use (below 100,000, not a whole number) is passed over.
+  `--autocompact` and `CLAUDE_CODE_AUTO_COMPACT_WINDOW` always win. If one of the files
+  cannot be read, llmux names no windows at all and prints a warning.
 - **`/autocompact` in a running session** saves your size. For a model that has an entry
   Claude Code answers "a higher-priority override is active", and your size counts from
   the next `llmux run`.
