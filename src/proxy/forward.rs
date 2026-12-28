@@ -8045,10 +8045,7 @@ mod tests {
             .find(|acct| acct.id.0 == "a")
             .expect("a");
         assert!(a.cooldown_until.is_some(), "a parked by record_429");
-        assert_eq!(
-            snapshot.current_in(&Lane::shared(None), select::RequestScope::NonFable),
-            Some(&AccountId("b".into()))
-        );
+        assert_eq!(state.pool.shared_current(), Some(AccountId("b".into())));
     }
 
     // ---- issue #392: 5.6 reasoning is read where it was produced ----
@@ -8128,13 +8125,7 @@ mod tests {
         state
             .pool
             .evaluate(None, &state.select_params(), SystemTime::now());
-        assert_eq!(
-            state
-                .pool
-                .snapshot()
-                .current_in(&Lane::shared(None), select::RequestScope::NonFable),
-            Some(&AccountId(to.into()))
-        );
+        assert_eq!(state.pool.shared_current(), Some(AccountId(to.into())));
     }
 
     fn unpark(state: &AppState, account: &str) {
@@ -8170,8 +8161,8 @@ mod tests {
 
             let snapshot = state.pool.snapshot();
             assert_eq!(
-                snapshot.current_in(&Lane::shared(None), select::RequestScope::NonFable),
-                Some(&AccountId("b".into())),
+                state.pool.shared_current(),
+                Some(AccountId("b".into())),
                 "a kept conversation never moves the current account"
             );
             assert!(
@@ -8498,10 +8489,7 @@ mod tests {
             snapshot.accounts[0].cooldown_until.is_none(),
             "short wait does not park"
         );
-        assert_eq!(
-            snapshot.current_in(&Lane::shared(None), select::RequestScope::NonFable),
-            Some(&AccountId("a".into()))
-        );
+        assert_eq!(state.pool.shared_current(), Some(AccountId("a".into())));
     }
 
     #[tokio::test]
@@ -8625,10 +8613,7 @@ mod tests {
             ),
             "! 401 token rejected"
         );
-        assert_eq!(
-            snapshot.current_in(&Lane::shared(None), select::RequestScope::NonFable),
-            Some(&AccountId("b".into()))
-        );
+        assert_eq!(state.pool.shared_current(), Some(AccountId("b".into())));
     }
 
     /// An API key is never refreshed: its 401 benches it as `key rejected`,
@@ -9543,11 +9528,8 @@ mod tests {
         // `test_state` ran one evaluate over cold/healthy accounts → stable id
         // order makes "a" the sticky current.
         assert_eq!(
-            state
-                .pool
-                .snapshot()
-                .current_in(&Lane::shared(None), select::RequestScope::NonFable),
-            Some(&AccountId("a".into())),
+            state.pool.shared_current(),
+            Some(AccountId("a".into())),
             "a is the sticky current"
         );
 
@@ -11025,6 +11007,48 @@ mod tests {
             [(Some("lent"), Some("key:k-1")), (Some("s"), Some("shared"))]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A key that does not fit into a header: the request is refused before it
+    /// leaves, and its row in the activity list ends, whatever the client speaks.
+    #[tokio::test]
+    async fn a_request_that_cannot_be_signed_ends_its_activity_row() {
+        let api_key = "sk\nbroken".to_string();
+        let claude = AccountCredential::Apikey {
+            api_key: api_key.clone(),
+        };
+        let openrouter = AccountCredential::OpenRouter {
+            api_key,
+            label: "or".into(),
+        };
+        let responses = r#"{"model":"or-free","input":"hi"}"#;
+        for (credential, path, body) in [
+            (claude, "/v1/messages", OPUS),
+            (openrouter.clone(), "/v1/messages", r#"{"model":"or-free"}"#),
+            (openrouter, "/v1/responses", responses),
+        ] {
+            let account = AccountConfig {
+                name: "a".into(),
+                credential,
+            };
+            let mut state = test_state("http://127.0.0.1:9", vec![account]);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+            state.events = Some(tx);
+            let mut request = client_request(body);
+            *request.uri_mut() = path.parse().expect("uri");
+            let response = forward(&state, request).await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{path} {body}");
+            let mut ended = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if let ActivityEvent::RequestFinished {
+                    account, status, ..
+                } = event
+                {
+                    ended.push((account, status));
+                }
+            }
+            assert_eq!(ended, [(Some("a".to_string()), 502)], "{path} {body}");
+        }
     }
 
     /// Trace T1 3c "all lanes failed": one answer from the walked lanes.

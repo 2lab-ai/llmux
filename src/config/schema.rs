@@ -1468,9 +1468,6 @@ impl AccountCredential {
         }
     }
 
-    /// Epoch ms of the last successful token refresh. `None` for apikey
-    /// accounts (nothing to refresh) and for oauth-style accounts that have
-    /// not been refreshed since the field was introduced.
     /// When the login behind this credential ends (Claude OAuth only; see
     /// the `Oauth::login_expires_at_ms` field).
     pub fn login_expires_at_ms(&self) -> Option<u64> {
@@ -1483,6 +1480,9 @@ impl AccountCredential {
         }
     }
 
+    /// Epoch ms of the last successful token refresh. `None` for apikey
+    /// accounts (nothing to refresh) and for oauth-style accounts that have
+    /// not been refreshed since the field was introduced.
     pub fn last_refresh_ms(&self) -> Option<u64> {
         match self {
             Self::Oauth {
@@ -1725,23 +1725,18 @@ fn default_codex_token_url() -> String {
     DEFAULT_CODEX_TOKEN_URL.to_string()
 }
 
-/// Default codex model slug (the value `CODEX_MODEL` used to hardcode).
-/// Must stay in sync with `provider::codex::CODEX_MODEL`.
 fn default_codex_model() -> String {
-    "gpt-5.6-sol".to_string()
+    crate::provider::codex::CODEX_MODEL.to_string()
 }
 
 /// Default grok chat upstream: the Grok-CLI chat proxy (subscription path,
-/// CLIProxyAPI `internal/auth/xai/types.go:13`). Must stay in sync with
-/// `provider::grok::GROK_CHAT_PROXY_UPSTREAM`.
+/// CLIProxyAPI `internal/auth/xai/types.go:13`).
 fn default_grok_upstream() -> String {
-    "https://cli-chat-proxy.grok.com/v1".to_string()
+    crate::provider::grok::GROK_CHAT_PROXY_UPSTREAM.to_string()
 }
 
-/// Default grok model slug. Must stay in sync with
-/// `provider::grok::GROK_MODEL`.
 fn default_grok_model() -> String {
-    "grok-4.7".to_string()
+    crate::provider::grok::GROK_MODEL.to_string()
 }
 
 /// Default gemini upstream: the Cloud Code daily host the Antigravity client

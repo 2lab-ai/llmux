@@ -28,7 +28,7 @@ use std::time::SystemTime;
 
 use serde_json::{json, Value};
 
-use super::codex_usage::CONTROL_TIMEOUT;
+use super::usage_http::{self, NoBody};
 use crate::scheduler::headers::{parse_rfc3339, WindowReading};
 use crate::scheduler::usage::{ScopedLimitReading, UsageSnapshot};
 use crate::scheduler::window::LimitSeverity;
@@ -60,6 +60,15 @@ impl GeminiUsageError {
     }
 }
 
+impl From<NoBody> for GeminiUsageError {
+    fn from(err: NoBody) -> Self {
+        match err {
+            NoBody::Transport(class) => Self::Transport(class),
+            NoBody::Status(status) => Self::Status { status },
+        }
+    }
+}
+
 /// One `fetchAvailableModels` observation.
 ///
 /// `usage` carries ONLY what the document proves: the default agent model's
@@ -88,22 +97,13 @@ pub async fn fetch_quota(
     project: &str,
 ) -> Result<GeminiQuota, GeminiUsageError> {
     let base = base.trim().trim_end_matches('/');
-    let response = client
+    let request = client
         .post(format!("{base}/v1internal:fetchAvailableModels"))
         .bearer_auth(access_token)
         .header(http::header::USER_AGENT, user_agent)
         .header(http::header::ACCEPT, "*/*")
-        .json(&json!({ "project": project }))
-        .timeout(CONTROL_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| transport(&e))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(GeminiUsageError::Status { status });
-    }
-    let body = response.bytes().await.map_err(|e| transport(&e))?;
-    parse_quota(&body)
+        .json(&json!({ "project": project }));
+    parse_quota(&usage_http::read(request).await?)
 }
 
 /// Parse the model catalog.
@@ -203,20 +203,6 @@ fn display_name(model: &Value, id: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or(id)
         .to_string()
-}
-
-/// Transport failures reduced to a fixed phrase per class: `reqwest::Error`'s
-/// own `Display` can carry the request URL, so it never reaches a caller.
-fn transport(err: &reqwest::Error) -> GeminiUsageError {
-    GeminiUsageError::Transport(if err.is_timeout() {
-        "upstream request timed out"
-    } else if err.is_connect() {
-        "could not connect to the upstream"
-    } else if err.is_body() || err.is_decode() {
-        "upstream response could not be read"
-    } else {
-        "upstream request failed"
-    })
 }
 
 #[cfg(test)]

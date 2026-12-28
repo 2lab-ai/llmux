@@ -107,6 +107,14 @@ impl Proxy {
         .await
     }
 
+    /// The account that serves the shared pool now, for a request that is not
+    /// for Fable.
+    fn shared_current(&self) -> Option<AccountId> {
+        let lane = llmux::scheduler::Lane::shared(None);
+        let scope = llmux::scheduler::select::RequestScope::NonFable;
+        self.pool.snapshot().current_in(&lane, scope).cloned()
+    }
+
     /// [`Self::spawn`] over a fully custom config (codex tests point
     /// `config.codex` at the mock).
     async fn spawn_config(config: Config) -> Self {
@@ -542,14 +550,7 @@ async fn threshold_crossing_switches_next_request_but_not_in_flight() {
     )
     .await;
     assert_eq!(
-        proxy
-            .pool
-            .snapshot()
-            .current_in(
-                &llmux::scheduler::Lane::shared(None),
-                llmux::scheduler::select::RequestScope::NonFable
-            )
-            .cloned(),
+        proxy.shared_current(),
         Some(AccountId("a".into())),
         "initial selection lands on a (stable id order, cold pool)"
     );
@@ -574,16 +575,7 @@ async fn threshold_crossing_switches_next_request_but_not_in_flight() {
     // happens on header receipt, before the body finishes streaming).
     let mut switched = false;
     for _ in 0..100 {
-        if proxy
-            .pool
-            .snapshot()
-            .current_in(
-                &llmux::scheduler::Lane::shared(None),
-                llmux::scheduler::select::RequestScope::NonFable,
-            )
-            .cloned()
-            == Some(AccountId("b".into()))
-        {
+        if proxy.shared_current() == Some(AccountId("b".into())) {
             switched = true;
             break;
         }
@@ -647,14 +639,7 @@ async fn scheduler_picks_account_with_sooner_seven_day_reset() {
     .await;
 
     assert_eq!(
-        proxy
-            .pool
-            .snapshot()
-            .current_in(
-                &llmux::scheduler::Lane::shared(None),
-                llmux::scheduler::select::RequestScope::NonFable
-            )
-            .cloned(),
+        proxy.shared_current(),
         Some(AccountId("b".into())),
         "initial selection ranks by soonest 7d reset"
     );
@@ -3395,14 +3380,7 @@ async fn dashboard_endpoint_serves_the_attach_document() {
     )
     .await;
     assert_eq!(
-        proxy
-            .pool
-            .snapshot()
-            .current_in(
-                &llmux::scheduler::Lane::shared(None),
-                llmux::scheduler::select::RequestScope::NonFable
-            )
-            .cloned(),
+        proxy.shared_current(),
         Some(AccountId("b".into())),
         "initial selection ranks by soonest 7d reset"
     );
@@ -3531,17 +3509,7 @@ async fn switch_endpoint_switches_current_account() {
         vec![oauth_account("a", "at-a"), oauth_account("b", "at-b")],
     )
     .await;
-    assert_eq!(
-        proxy
-            .pool
-            .snapshot()
-            .current_in(
-                &llmux::scheduler::Lane::shared(None),
-                llmux::scheduler::select::RequestScope::NonFable
-            )
-            .cloned(),
-        Some(AccountId("a".into()))
-    );
+    assert_eq!(proxy.shared_current(), Some(AccountId("a".into())));
 
     let client = reqwest::Client::new();
     // Control plane (multi-tenant #22): a wrong key on loopback is NOT
@@ -3556,14 +3524,7 @@ async fn switch_endpoint_switches_current_account() {
         .expect("switch reachable");
     assert_eq!(response.status(), 403);
     assert_eq!(
-        proxy
-            .pool
-            .snapshot()
-            .current_in(
-                &llmux::scheduler::Lane::shared(None),
-                llmux::scheduler::select::RequestScope::NonFable
-            )
-            .cloned(),
+        proxy.shared_current(),
         Some(AccountId("a".into())),
         "a refused switch leaves the current account unchanged"
     );
@@ -3580,14 +3541,7 @@ async fn switch_endpoint_switches_current_account() {
     assert_eq!(body["ok"], true);
     assert_eq!(body["current"], "b");
     assert_eq!(
-        proxy
-            .pool
-            .snapshot()
-            .current_in(
-                &llmux::scheduler::Lane::shared(None),
-                llmux::scheduler::select::RequestScope::NonFable
-            )
-            .cloned(),
+        proxy.shared_current(),
         Some(AccountId("b".into())),
         "the pool's current account moved to b"
     );
@@ -3604,14 +3558,7 @@ async fn switch_endpoint_switches_current_account() {
     let body: serde_json::Value = response.json().await.expect("error json");
     assert_eq!(body["error"]["type"], "proxy_error");
     assert_eq!(
-        proxy
-            .pool
-            .snapshot()
-            .current_in(
-                &llmux::scheduler::Lane::shared(None),
-                llmux::scheduler::select::RequestScope::NonFable
-            )
-            .cloned(),
+        proxy.shared_current(),
         Some(AccountId("b".into())),
         "a refused switch leaves the current account unchanged"
     );

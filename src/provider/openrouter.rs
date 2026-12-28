@@ -11,9 +11,9 @@
 //! hygiene for the Claude-Code-specific beta flags OpenRouter does not know.
 
 use http::header::AUTHORIZATION;
-use http::{HeaderMap, HeaderName, HeaderValue};
+use http::{HeaderMap, HeaderName};
 
-use super::{Provider, ProviderError, ProviderRequest};
+use super::{bearer, wrong_credential, Provider, ProviderError, ProviderRequest};
 use crate::config::AccountCredential;
 
 /// Client auth header stripped on the way upstream (OpenRouter accepts BOTH
@@ -169,34 +169,14 @@ fn inject_credential(
     headers.remove(AUTHORIZATION);
     match credential {
         AccountCredential::OpenRouter { api_key, .. } => {
-            let value = HeaderValue::from_str(&format!("Bearer {api_key}"))
-                .map_err(|err| ProviderError::Auth(err.to_string()))?;
-            headers.insert(AUTHORIZATION, value);
+            headers.insert(AUTHORIZATION, bearer(api_key)?);
         }
-        AccountCredential::Oauth { .. } => {
-            return Err(ProviderError::Auth(
-                "oauth credential cannot authenticate against the openrouter provider".into(),
-            ));
-        }
-        AccountCredential::Apikey { .. } => {
-            return Err(ProviderError::Auth(
-                "apikey credential cannot authenticate against the openrouter provider".into(),
-            ));
-        }
-        AccountCredential::Codex { .. } => {
-            return Err(ProviderError::Auth(
-                "codex credential cannot authenticate against the openrouter provider".into(),
-            ));
-        }
-        AccountCredential::Grok { .. } => {
-            return Err(ProviderError::Auth(
-                "grok credential cannot authenticate against the openrouter provider".into(),
-            ));
-        }
-        AccountCredential::Gemini { .. } => {
-            return Err(ProviderError::Auth(
-                "gemini credential cannot authenticate against the openrouter provider".into(),
-            ));
+        AccountCredential::Oauth { .. }
+        | AccountCredential::Apikey { .. }
+        | AccountCredential::Codex { .. }
+        | AccountCredential::Grok { .. }
+        | AccountCredential::Gemini { .. } => {
+            return Err(wrong_credential(credential, "openrouter"));
         }
     }
     Ok(())
@@ -376,6 +356,7 @@ mod tests {
     }
 
     use super::*;
+    use http::HeaderValue;
     use http::Method;
 
     const PIN: &str = crate::catalog::OPENROUTER_DEFAULT_PIN;

@@ -5,15 +5,14 @@
 //! JSON token endpoint).
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use http::StatusCode;
 use serde_json::Value;
 
 use super::oauth::{self, OAuthTokens, PkcePair};
-use super::AuthError;
+use super::{refresh, AuthError};
 use crate::config::{AccountConfig, AccountCredential};
 
 /// OAuth client id the codex CLI uses for refresh-token grants AND the
@@ -36,11 +35,6 @@ pub const CODEX_CALLBACK_PORTS: [u16; 2] = [1455, 1457];
 /// The browser lands on `http://localhost:{port}/auth/callback` after a
 /// successful ChatGPT authorization.
 pub const CODEX_CALLBACK_PATH: &str = "/auth/callback";
-
-/// Refresh retry policy, mirroring `oauth::refresh_at`: up to 2 retries on
-/// 5xx / network errors.
-const REFRESH_MAX_RETRIES: usize = 2;
-const REFRESH_RETRY_DELAYS_MS: [u64; 3] = [500, 1000, 2000];
 
 /// Default location of the codex CLI credential store.
 pub fn default_codex_auth_path() -> Option<PathBuf> {
@@ -145,75 +139,19 @@ pub fn import_codex_auth(path: &Path) -> Result<AccountConfig, AuthError> {
 
 /// One Codex token refresh: POST form-encoded
 /// `grant_type=refresh_token&refresh_token=...&client_id=...` to
-/// `token_url`. Same retry taxonomy as the Anthropic refresh:
-/// 5xx/network retried through the ladder; 401 or `invalid_grant` is
-/// [`AuthError::RefreshPermanent`] (re-import required).
+/// `token_url` ([`super::refresh`]).
 pub async fn refresh_codex_at(
     client: &reqwest::Client,
     token_url: &str,
     refresh_token: &str,
 ) -> Result<OAuthTokens, AuthError> {
-    // Form-encoded by hand: reqwest's `.form()` helper sits behind a cargo
-    // feature this crate does not enable; the body is three known fields.
-    let form_body = format!(
+    let body = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={}",
-        super::oauth::urlencode(refresh_token),
+        oauth::urlencode(refresh_token),
         OPENAI_CLIENT_ID,
     );
-
-    let mut attempt = 0usize;
-    loop {
-        if attempt > 0 {
-            let index = (attempt - 1).min(REFRESH_RETRY_DELAYS_MS.len() - 1);
-            tokio::time::sleep(Duration::from_millis(REFRESH_RETRY_DELAYS_MS[index])).await;
-        }
-
-        let response = match client
-            .post(token_url)
-            .header(http::header::ACCEPT, "application/json")
-            .header(
-                http::header::CONTENT_TYPE,
-                "application/x-www-form-urlencoded",
-            )
-            .body(form_body.clone())
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(err) => {
-                if attempt < REFRESH_MAX_RETRIES {
-                    attempt += 1;
-                    continue;
-                }
-                return Err(AuthError::Network(err.to_string()));
-            }
-        };
-
-        let status = response.status();
-        if status.is_success() {
-            let text = response
-                .text()
-                .await
-                .map_err(|err| AuthError::Network(err.to_string()))?;
-            return parse_codex_token_response(&text);
-        }
-
-        let body_text = response.text().await.unwrap_or_default();
-        if status == StatusCode::UNAUTHORIZED || body_text.contains("invalid_grant") {
-            return Err(AuthError::RefreshPermanent {
-                status,
-                body: body_text,
-            });
-        }
-        if status.is_server_error() && attempt < REFRESH_MAX_RETRIES {
-            attempt += 1;
-            continue;
-        }
-        return Err(AuthError::TokenEndpoint {
-            status,
-            body: body_text,
-        });
-    }
+    let text = refresh::send(|| refresh::form(client, token_url, &body), refresh::is_dead).await?;
+    parse_codex_token_response(&text)
 }
 
 /// Parse the OpenAI token response. Expiry preference: the new access
@@ -299,16 +237,7 @@ async fn exchange_codex_code(
         oauth::urlencode(&pkce.verifier),
     );
 
-    let response = client
-        .post(token_url)
-        .header(http::header::ACCEPT, "application/json")
-        .header(
-            http::header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded",
-        )
-        .body(form_body)
-        .send()
-        .await?;
+    let response = refresh::form(client, token_url, &form_body).send().await?;
 
     let status = response.status();
     if !status.is_success() {

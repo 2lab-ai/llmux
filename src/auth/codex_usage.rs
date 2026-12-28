@@ -17,12 +17,9 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::usage_http::{self, split_upstream, NoBody};
 use crate::scheduler::headers::WindowReading;
 use crate::scheduler::usage::UsageSnapshot;
-
-/// Per-call ceiling on every usage-control request (contract: bounded
-/// timeouts). Deliberately short — these are interactive operator actions.
-pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Windows at or above this duration are the WEEKLY gauge; a shorter
 /// (session) window is ignored — no provider has a 5h window any more
@@ -62,49 +59,28 @@ impl CodexUsageError {
     }
 }
 
+impl From<NoBody> for CodexUsageError {
+    fn from(err: NoBody) -> Self {
+        match err {
+            NoBody::Transport(class) => Self::Transport(class),
+            NoBody::Status(status) => Self::Status { status },
+        }
+    }
+}
+
 /// Derive the WHAM base from the configured codex upstream: same origin, same
 /// path prefix, with the required trailing `/codex` segment replaced by
 /// `/wham` (`https://chatgpt.com/backend-api/codex` →
-/// `https://chatgpt.com/backend-api/wham`).
-///
-/// Refuses (rather than guesses) anything else: a non-HTTP scheme, userinfo in
-/// the authority, a query or fragment, an empty authority, or a path that does
-/// not end in `/codex`. A mock upstream therefore stays a mock — this never
-/// substitutes the production default.
+/// `https://chatgpt.com/backend-api/wham`). Any other path is refused, like
+/// everything [`split_upstream`] refuses.
 pub fn wham_base(upstream: &str) -> Result<String, CodexUsageError> {
-    let raw = upstream.trim();
-    if raw.contains('?') || raw.contains('#') {
-        return Err(CodexUsageError::UnsupportedUpstream(
-            "query or fragment present",
-        ));
-    }
-    let lower = raw.to_ascii_lowercase();
-    let scheme_len = if lower.starts_with("https://") {
-        8
-    } else if lower.starts_with("http://") {
-        7
-    } else {
-        return Err(CodexUsageError::UnsupportedUpstream("not an http(s) url"));
-    };
-    let (scheme, rest) = raw.split_at(scheme_len);
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, ""),
-    };
-    if authority.is_empty() {
-        return Err(CodexUsageError::UnsupportedUpstream("empty authority"));
-    }
-    if authority.contains('@') {
-        return Err(CodexUsageError::UnsupportedUpstream(
-            "credentials in the url",
-        ));
-    }
+    let (origin, path) = split_upstream(upstream).map_err(CodexUsageError::UnsupportedUpstream)?;
     let Some(prefix) = path.trim_end_matches('/').strip_suffix("/codex") else {
         return Err(CodexUsageError::UnsupportedUpstream(
             "path does not end in /codex",
         ));
     };
-    Ok(format!("{scheme}{authority}{prefix}/wham"))
+    Ok(format!("{origin}{prefix}/wham"))
 }
 
 /// One `GET /wham/usage` observation: the account windows plus the optional
@@ -350,22 +326,6 @@ pub fn parse_consume(body: &[u8]) -> Result<ConsumeResult, CodexUsageError> {
     })
 }
 
-/// Transport failures reduced to a fixed phrase per class: `reqwest::Error`'s
-/// own `Display` can carry the request URL, so it never reaches a caller.
-fn transport(err: &reqwest::Error) -> CodexUsageError {
-    CodexUsageError::Transport(if err.is_timeout() {
-        "upstream request timed out"
-    } else if err.is_connect() {
-        "could not connect to the upstream"
-    } else if err.is_body() || err.is_decode() {
-        "upstream response could not be read"
-    } else {
-        "upstream request failed"
-    })
-}
-
-/// The auth pair every WHAM call carries (codex client parity): the account's
-/// own bearer token and its ChatGPT account id.
 fn authed(
     builder: reqwest::RequestBuilder,
     access_token: &str,
@@ -375,15 +335,6 @@ fn authed(
         .bearer_auth(access_token)
         .header("ChatGPT-Account-Id", account_id)
         .header(http::header::ACCEPT, "application/json")
-        .timeout(CONTROL_TIMEOUT)
-}
-
-async fn read_body(response: reqwest::Response) -> Result<bytes::Bytes, CodexUsageError> {
-    let status = response.status();
-    if !status.is_success() {
-        return Err(CodexUsageError::Status { status });
-    }
-    response.bytes().await.map_err(|e| transport(&e))
 }
 
 /// `GET {base}/usage` for one account.
@@ -394,15 +345,12 @@ pub async fn fetch_usage(
     account_id: &str,
     now: SystemTime,
 ) -> Result<CodexUsage, CodexUsageError> {
-    let response = authed(
+    let request = authed(
         client.get(format!("{base}/usage")),
         access_token,
         account_id,
-    )
-    .send()
-    .await
-    .map_err(|e| transport(&e))?;
-    parse_usage(&read_body(response).await?, now)
+    );
+    parse_usage(&usage_http::read(request).await?, now)
 }
 
 /// `GET {base}/rate-limit-reset-credits` — a pure read, never a mutation.
@@ -412,15 +360,12 @@ pub async fn fetch_reset_credits(
     access_token: &str,
     account_id: &str,
 ) -> Result<ResetCredits, CodexUsageError> {
-    let response = authed(
+    let request = authed(
         client.get(format!("{base}/rate-limit-reset-credits")),
         access_token,
         account_id,
-    )
-    .send()
-    .await
-    .map_err(|e| transport(&e))?;
-    parse_credits(&read_body(response).await?)
+    );
+    parse_credits(&usage_http::read(request).await?)
 }
 
 /// `POST {base}/rate-limit-reset-credits/consume` — THE irreversible call.
@@ -440,18 +385,15 @@ pub async fn consume_reset_credit(
     if let Some(credit_id) = credit_id {
         body.insert("credit_id".into(), credit_id.into());
     }
-    let response = authed(
+    let request = authed(
         client
             .post(format!("{base}/rate-limit-reset-credits/consume"))
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(Value::Object(body).to_string()),
         access_token,
         account_id,
-    )
-    .send()
-    .await
-    .map_err(|e| transport(&e))?;
-    parse_consume(&read_body(response).await?)
+    );
+    parse_consume(&usage_http::read(request).await?)
 }
 
 #[cfg(test)]

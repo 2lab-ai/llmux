@@ -290,7 +290,7 @@ async fn dashboard_account(proxy: &Proxy, name: &str) -> serde_json::Value {
 fn seed_exhausted(pool: &AccountPool, name: &str) {
     let account = AccountId(name.to_string());
     let fingerprint = pool.fingerprint(&account).expect("in the pool");
-    pool.record_usage_if(
+    let seeded = pool.record_usage_if(
         &account,
         &fingerprint,
         &UsageSnapshot {
@@ -302,6 +302,7 @@ fn seed_exhausted(pool: &AccountPool, name: &str) {
         },
         SystemTime::now(),
     );
+    assert!(seeded, "the exhausted window is in place");
 }
 
 // ---------------------------------------------------------------------------

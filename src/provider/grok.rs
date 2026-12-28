@@ -12,11 +12,14 @@ use serde_json::Value;
 
 use super::responses::{self, RequestPlan, ResponsesSseConverter, RESPONSES_PATH};
 use super::responses_request::{self, ResponsesFlavor};
-use super::{strip_client_context_suffix, ProviderError, ProviderRequest};
+use super::{
+    bearer, json_body, strip_client_context_suffix, wrong_credential, ProviderError,
+    ProviderRequest,
+};
 use crate::config::AccountCredential;
 
-/// Fallback model slug when none is configured; the configurable default
-/// lives in `config.grok.default_model`.
+/// The model when neither the request nor `config.grok.default_model` names
+/// one.
 pub const GROK_MODEL: &str = "grok-4.7";
 
 /// Official Grok-CLI chat-proxy base URL (the subscription chat path,
@@ -195,22 +198,14 @@ impl GrokProvider {
         shape: &GrokShape,
     ) -> Result<(ProviderRequest, bool), ProviderError> {
         let AccountCredential::Grok { access_token, .. } = credential else {
-            return Err(ProviderError::Auth(
-                "grok provider requires a grok credential".into(),
-            ));
+            return Err(wrong_credential(credential, "grok"));
         };
-        // Client-side fault → `InvalidRequest` (HTTP 400 locally), not a 502
-        // that blames the upstream for a body it never saw.
-        let body: Value = serde_json::from_slice(anthropic_body).map_err(|err| {
-            ProviderError::InvalidRequest(format!("request body is not JSON: {err}"))
-        })?;
+        let body = json_body(anthropic_body)?;
         let (upstream_body, client_stream) =
             translate_request_with(&body, &self.session_id, shape)?;
 
         let mut headers = HeaderMap::new();
-        let bearer = HeaderValue::from_str(&format!("Bearer {access_token}"))
-            .map_err(|err| ProviderError::Auth(err.to_string()))?;
-        headers.insert(AUTHORIZATION, bearer);
+        headers.insert(AUTHORIZATION, bearer(access_token)?);
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if self.is_official_chat_proxy() {

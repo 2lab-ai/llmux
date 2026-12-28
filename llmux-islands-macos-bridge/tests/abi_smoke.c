@@ -23,13 +23,12 @@ int main(void) {
         llmux_islands_bridge_free(bridge);
         return 3;
     }
+    llmux_islands_owned_bytes_free(&effects);
     if (state.ptr == NULL || state.len == 0) {
         llmux_islands_owned_bytes_free(&state);
-        llmux_islands_owned_bytes_free(&effects);
         llmux_islands_bridge_free(bridge);
         return 4;
     }
-    llmux_islands_owned_bytes_free(&effects);
     llmux_islands_owned_bytes_free(&state);
     llmux_islands_owned_bytes_free(&state);
     llmux_islands_bridge_free(bridge);

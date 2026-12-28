@@ -980,10 +980,6 @@ impl AppState {
         Ok((resolved, outcome))
     }
 
-    /// Remove an account by name: read-merge-write removal, then reload the
-    /// live pool. The SINGLE in-process implementation behind both the local
-    /// TUI `r`-key path and the `POST /llmux/remove-account` endpoint. Returns
-    /// `Ok(true)` when an account was removed, `Ok(false)` when none matched.
     /// Set / clear the operator pause on one account (config
     /// `paused_accounts` — read-merge-write, then roster re-apply so the live
     /// pool honors it immediately, no restart). `Ok(false)` when no account
@@ -1078,6 +1074,27 @@ impl AppState {
                 .count()
     }
 
+    /// Where the key `id` is, unless it is revoked.
+    fn live_key(config: &Config, id: &str) -> Result<usize, KeyAdminError> {
+        config
+            .client_keys
+            .iter()
+            .position(|k| k.id == id && k.revoked_at_ms.is_none())
+            .ok_or(KeyAdminError::NotFound)
+    }
+
+    /// Refuse to take the key at `i` away when it is the last active admin
+    /// credential (self-lockout / fail-open guard).
+    fn keep_an_admin(config: &Config, i: usize) -> Result<(), KeyAdminError> {
+        let key = &config.client_keys[i];
+        let active_admin =
+            matches!(key.kind, crate::config::ClientKeyKind::Admin) && !key.suspended;
+        if active_admin && Self::active_admin_credentials(config) <= 1 {
+            return Err(KeyAdminError::LastAdmin);
+        }
+        Ok(())
+    }
+
     /// Issue a new downstream client key, `manager` for one that may manage its
     /// own pool. Returns the stored row plus the plaintext secret — the ONLY
     /// surface that ever returns it.
@@ -1141,16 +1158,9 @@ impl AppState {
     ) -> Result<crate::config::ClientKey, KeyAdminError> {
         let id = id.to_string();
         let key = self.mutate_client_keys(move |c| {
-            let i = c
-                .client_keys
-                .iter()
-                .position(|k| k.id == id && k.revoked_at_ms.is_none())
-                .ok_or(KeyAdminError::NotFound)?;
-            let is_active_admin =
-                matches!(c.client_keys[i].kind, crate::config::ClientKeyKind::Admin)
-                    && !c.client_keys[i].suspended;
-            if suspended && is_active_admin && Self::active_admin_credentials(c) <= 1 {
-                return Err(KeyAdminError::LastAdmin);
+            let i = Self::live_key(c, &id)?;
+            if suspended {
+                Self::keep_an_admin(c, i)?;
             }
             if suspended && c.client_keys[i].account_manager_grant.is_some() {
                 // A pending authorization must not survive suspension and resumption.
@@ -1173,17 +1183,8 @@ impl AppState {
     pub fn revoke_client_key(&self, id: &str) -> Result<crate::config::ClientKey, KeyAdminError> {
         let id = id.to_string();
         let (key, returned) = self.mutate_client_keys(move |c| {
-            let i = c
-                .client_keys
-                .iter()
-                .position(|k| k.id == id && k.revoked_at_ms.is_none())
-                .ok_or(KeyAdminError::NotFound)?;
-            let is_active_admin =
-                matches!(c.client_keys[i].kind, crate::config::ClientKeyKind::Admin)
-                    && !c.client_keys[i].suspended;
-            if is_active_admin && Self::active_admin_credentials(c) <= 1 {
-                return Err(KeyAdminError::LastAdmin);
-            }
+            let i = Self::live_key(c, &id)?;
+            Self::keep_an_admin(c, i)?;
             c.client_keys[i].revoked_at_ms = Some(now_epoch_ms());
             c.client_keys[i].account_manager_grant = None;
             let key = c.client_keys[i].clone();
@@ -1212,11 +1213,7 @@ impl AppState {
         let prefix = issued.prefix.clone();
         let digest = issued.digest.clone();
         let key = self.mutate_client_keys(move |c| {
-            let i = c
-                .client_keys
-                .iter()
-                .position(|k| k.id == id && k.revoked_at_ms.is_none())
-                .ok_or(KeyAdminError::NotFound)?;
+            let i = Self::live_key(c, &id)?;
             let key = &mut c.client_keys[i];
             key.retire_digest(digest, now_epoch_ms());
             key.key_prefix = prefix;
@@ -1629,6 +1626,10 @@ impl AppState {
         Ok(merged.events)
     }
 
+    /// Remove an account by name: read-merge-write removal, then reload the
+    /// live pool. The SINGLE in-process implementation behind both the local
+    /// TUI `r`-key path and the `POST /llmux/remove-account` endpoint. Returns
+    /// `Ok(true)` when an account was removed, `Ok(false)` when none matched.
     pub fn remove_account(&self, name: &str) -> Result<bool, crate::config::ConfigError> {
         self.remove_account_checked(name, &AccountGuard::default(), None)
     }
@@ -4890,14 +4891,7 @@ async fn add_account_endpoint(
             StatusCode::CONFLICT,
             "account name or identity already exists",
         ),
-        Err(crate::config::ConfigError::NoConfigDir) => relay_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "config persistence disabled; cannot add account",
-        ),
-        Err(err) => relay_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("config write failed: {err}"),
-        ),
+        Err(err) => config_refused(err, "add account"),
     }
 }
 
@@ -4982,14 +4976,7 @@ async fn inject_account_endpoint(
             StatusCode::CONFLICT,
             "account name or identity already exists",
         ),
-        Err(crate::config::ConfigError::NoConfigDir) => relay_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "config persistence disabled; cannot inject account",
-        ),
-        Err(err) => relay_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("config write failed: {err}"),
-        ),
+        Err(err) => config_refused(err, "inject account"),
     }
 }
 
@@ -5308,6 +5295,22 @@ fn stale_account_response() -> Response {
         .into_response()
 }
 
+/// The answer to an edit the config did not take.
+fn config_refused(err: crate::config::ConfigError, edit: &str) -> Response {
+    use crate::config::ConfigError;
+    match err {
+        ConfigError::AccountConflict => stale_account_response(),
+        ConfigError::NoConfigDir => relay_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("config persistence disabled; cannot {edit}"),
+        ),
+        err => relay_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("config write failed: {err}"),
+        ),
+    }
+}
+
 /// Request body for `POST /llmux/remove-account`. `confirm` must be `true` —
 /// a destructive delete requires explicit confirmation (matches the CLI's
 /// `remove --yes` gate); the TUI supplies it via a second-key confirm.
@@ -5352,15 +5355,7 @@ async fn remove_account_endpoint(
             StatusCode::NOT_FOUND,
             &format!("account {name:?} not found"),
         ),
-        Err(crate::config::ConfigError::AccountConflict) => stale_account_response(),
-        Err(crate::config::ConfigError::NoConfigDir) => relay_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "config persistence disabled; cannot remove account",
-        ),
-        Err(err) => relay_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("config write failed: {err}"),
-        ),
+        Err(err) => config_refused(err, "remove account"),
     }
 }
 
@@ -5396,15 +5391,7 @@ async fn pause_account_endpoint(
             StatusCode::NOT_FOUND,
             &format!("account {name:?} not found"),
         ),
-        Err(crate::config::ConfigError::AccountConflict) => stale_account_response(),
-        Err(crate::config::ConfigError::NoConfigDir) => relay_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "config persistence disabled; cannot pause account",
-        ),
-        Err(err) => relay_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("config write failed: {err}"),
-        ),
+        Err(err) => config_refused(err, "pause account"),
     }
 }
 
@@ -5456,14 +5443,7 @@ async fn account_limits_endpoint(
             StatusCode::NOT_FOUND,
             &format!("account {name:?} not found"),
         ),
-        Err(crate::config::ConfigError::NoConfigDir) => relay_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "config persistence disabled; cannot set limits",
-        ),
-        Err(err) => relay_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("config write failed: {err}"),
-        ),
+        Err(err) => config_refused(err, "set limits"),
     }
 }
 
@@ -5490,18 +5470,8 @@ fn pool_write_response<T>(
             serde_json::json!({ "ok": true, "entry": entry(value) }).to_string(),
         )
             .into_response(),
-        Err(PoolAdminError::Config(crate::config::ConfigError::AccountConflict)) => {
-            stale_account_response()
-        }
         Err(PoolAdminError::Invalid(reason)) => relay_error(StatusCode::BAD_REQUEST, &reason),
-        Err(PoolAdminError::Config(crate::config::ConfigError::NoConfigDir)) => relay_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "config persistence disabled; cannot change pools",
-        ),
-        Err(PoolAdminError::Config(err)) => relay_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("config write failed: {err}"),
-        ),
+        Err(PoolAdminError::Config(err)) => config_refused(err, "change pools"),
     }
 }
 
@@ -5752,10 +5722,7 @@ async fn save_mode_endpoint(
             .to_string(),
         )
             .into_response(),
-        Err(err) => relay_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("config write failed: {err}"),
-        ),
+        Err(err) => config_refused(err, "change save mode"),
     }
 }
 
@@ -5795,10 +5762,7 @@ async fn scheduler_mode_endpoint(
             serde_json::json!({ "ok": true, "mode": mode.label() }).to_string(),
         )
             .into_response(),
-        Err(err) => relay_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("config write failed: {err}"),
-        ),
+        Err(err) => config_refused(err, "change the scheduler mode"),
     }
 }
 
@@ -5861,14 +5825,7 @@ async fn events_endpoint(
         }
         return match state.remove_event(id) {
             Ok(stored) => ok_events(stored),
-            Err(crate::config::ConfigError::NoConfigDir) => relay_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "config persistence disabled; cannot remove event",
-            ),
-            Err(err) => relay_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("config write failed: {err}"),
-            ),
+            Err(err) => config_refused(err, "remove event"),
         };
     }
 
@@ -5917,14 +5874,7 @@ async fn events_endpoint(
     };
     match state.upsert_event(banner) {
         Ok(stored) => ok_events(stored),
-        Err(crate::config::ConfigError::NoConfigDir) => relay_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "config persistence disabled; cannot set event",
-        ),
-        Err(err) => relay_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("config write failed: {err}"),
-        ),
+        Err(err) => config_refused(err, "set event"),
     }
 }
 
@@ -7936,6 +7886,46 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_revoked_key_takes_no_further_edit() {
+        let dir = TempDir::new();
+        let state = endpoint_state(&dir.path().join("llmux.json"), Vec::new());
+        let (key, _) = state
+            .issue_client_key("pc-a", None, crate::config::ClientKeyKind::Default, false)
+            .expect("issue");
+        state.revoke_client_key(&key.id).expect("revoke");
+        for edit in [
+            state.revoke_client_key(&key.id).map(drop),
+            state.set_client_key_suspended(&key.id, false).map(drop),
+            state.rotate_client_key(&key.id).map(drop),
+        ] {
+            assert!(matches!(edit, Err(KeyAdminError::NotFound)), "{edit:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_config_write_says_why() {
+        use crate::config::ConfigError;
+        for (err, status, reason) in [
+            (ConfigError::AccountConflict, 409, "account changed"),
+            (
+                ConfigError::NoConfigDir,
+                503,
+                "config persistence disabled; cannot pause account",
+            ),
+            (
+                ConfigError::PersistenceUnavailable,
+                500,
+                "config write failed: no config path — persistence unavailable",
+            ),
+        ] {
+            let response = config_refused(err, "pause account");
+            assert_eq!(response.status(), status, "{reason}");
+            let body = response_json(response).await;
+            assert_eq!(body["error"]["message"], reason, "{body}");
+        }
+    }
+
     /// Last-active-admin guard: with no legacy key configured, the final
     /// admin client key can be neither suspended nor revoked (fail-open /
     /// self-lockout guard); a second admin unblocks the first.
@@ -8446,6 +8436,8 @@ mod tests {
             let before = std::fs::read(&path).unwrap();
             let r = inject_account_endpoint(State(state), stale).await;
             assert_eq!(r.status(), StatusCode::CONFLICT);
+            let message = &response_json(r).await["error"]["message"];
+            assert_eq!(message, "account name or identity already exists");
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }
     }
@@ -8464,6 +8456,8 @@ mod tests {
             .unwrap();
             let r = add_account_endpoint(State(state.clone()), axum::extract::Json(guarded)).await;
             assert_eq!(r.status(), StatusCode::CONFLICT);
+            let message = &response_json(r).await["error"]["message"];
+            assert_eq!(message, "account name or identity already exists");
             assert_eq!(std::fs::read(&path).unwrap(), before);
             let (_, outcome) = state.add_apikey_account(Some("taken"), "new-key").unwrap();
             assert_eq!(outcome, crate::config::Upsert::Updated);

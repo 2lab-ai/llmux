@@ -524,8 +524,8 @@ pub fn pick(
 /// Only `lane`'s members are candidates, stickiness and the manual pin key off
 /// the lane's own slot, and the mode is [`lane_mode`] for the lane's pool. In a
 /// lane with a group the codex `tier`-last rank rule is a no-op. A lane without
-/// one (routing off) considers all accounts, with codex kept as the overflow
-/// tier.
+/// one (routing off) considers every backend's accounts in its pool, with codex
+/// kept as the overflow tier.
 ///
 /// `scope` picks the gate ([`gate_scoped`]): a Fable request excludes
 /// Fable-cooling / Fable-critical accounts and switches off a Fable-dead sticky
@@ -1853,6 +1853,12 @@ mod tests {
             pick_in(&snap, &params(), &lane, now(), RequestScope::NonFable),
             Decision::Switch { to: id("m") }
         );
+    }
+
+    /// [`pick`] for a Fable request, in the shared lane without a group.
+    fn pick_fable(snapshot: &PoolSnapshot) -> Decision {
+        let lane = Lane::shared(None);
+        pick_in(snapshot, &params(), &lane, now(), RequestScope::Fable)
     }
 
     /// Build a snapshot whose legacy current slot is `current` (the
@@ -3287,13 +3293,7 @@ mod tests {
             .filter(|&i| snap.accounts[i].group == group)
             .collect();
         assert_eq!(seen, members, "{label}: exactly the group's members, once");
-        match pick_in(
-            snap,
-            p,
-            &Lane::shared(Some(group)),
-            now(),
-            RequestScope::NonFable,
-        ) {
+        match pick(snap, p, Some(group), now()) {
             Decision::Stay => assert_eq!(
                 Some(&snap.accounts[order[0]].id),
                 snap.current.get(&LaneSlot::shared(group)),
@@ -3696,24 +3696,12 @@ mod tests {
         let b = account("b");
         let snap = pool(vec![a, b], Some("a"));
         assert_eq!(
-            pick_in(
-                &snap,
-                &params(),
-                &Lane::shared(None),
-                now(),
-                RequestScope::NonFable
-            ),
+            pick(&snap, &params(), None, now()),
             Decision::Stay,
             "non-Fable stays on the sticky current"
         );
         assert_eq!(
-            pick_in(
-                &snap,
-                &params(),
-                &Lane::shared(None),
-                now(),
-                RequestScope::Fable
-            ),
+            pick_fable(&snap),
             Decision::Switch { to: id("b") },
             "Fable switches off the Fable-dead current"
         );
@@ -3725,24 +3713,9 @@ mod tests {
         // non-Fable request still selects it.
         let a = fable_critical("a");
         let snap = pool(vec![a], None);
-        assert!(matches!(
-            pick_in(
-                &snap,
-                &params(),
-                &Lane::shared(None),
-                now(),
-                RequestScope::Fable
-            ),
-            Decision::Exhausted { .. }
-        ));
+        assert!(matches!(pick_fable(&snap), Decision::Exhausted { .. }));
         assert_eq!(
-            pick_in(
-                &snap,
-                &params(),
-                &Lane::shared(None),
-                now(),
-                RequestScope::NonFable
-            ),
+            pick(&snap, &params(), None, now()),
             Decision::Switch { to: id("a") },
             "non-Fable capacity is untouched"
         );
@@ -3773,24 +3746,12 @@ mod tests {
         snap.fable_current
             .insert(LaneSlot::shared(BackendGroup::Claude), id("far"));
         assert_eq!(
-            pick_in(
-                &snap,
-                &params(),
-                &Lane::shared(None),
-                now(),
-                RequestScope::Fable
-            ),
+            pick_fable(&snap),
             Decision::Switch { to: id("soon") },
             "a full bucket resetting in 3h outranks a camped 93% bucket at 1d14h"
         );
         assert_eq!(
-            pick_in(
-                &snap,
-                &params(),
-                &Lane::shared(None),
-                now(),
-                RequestScope::NonFable
-            ),
+            pick(&snap, &params(), None, now()),
             Decision::Stay,
             "the main lane is untouched by fable perishability"
         );
@@ -3806,13 +3767,7 @@ mod tests {
         let b = account("b");
         let snap = pool(vec![a, b], Some("b"));
         assert_eq!(
-            pick_in(
-                &snap,
-                &params(),
-                &Lane::shared(None),
-                now(),
-                RequestScope::Fable
-            ),
+            pick_fable(&snap),
             Decision::Switch { to: id("b") },
             "empty fable slot seeds from the account current, not the ranker's pick"
         );
@@ -3820,16 +3775,7 @@ mod tests {
         let mut snap = pool(vec![account("a"), account("b")], Some("b"));
         snap.fable_current
             .insert(LaneSlot::shared(BackendGroup::Claude), id("b"));
-        assert_eq!(
-            pick_in(
-                &snap,
-                &params(),
-                &Lane::shared(None),
-                now(),
-                RequestScope::Fable
-            ),
-            Decision::Stay
-        );
+        assert_eq!(pick_fable(&snap), Decision::Stay);
     }
 
     /// Review M2 (PR #124): a COLD challenger must never hunt a known
@@ -3845,13 +3791,7 @@ mod tests {
         snap.fable_current
             .insert(LaneSlot::shared(BackendGroup::Claude), id("anchor"));
         assert_eq!(
-            pick_in(
-                &snap,
-                &params(),
-                &Lane::shared(None),
-                now(),
-                RequestScope::Fable
-            ),
+            pick_fable(&snap),
             Decision::Stay,
             "cold is held by anchoring, never hunted"
         );
@@ -3862,16 +3802,7 @@ mod tests {
         let mut snap = pool(vec![anchor, soon], Some("anchor"));
         snap.fable_current
             .insert(LaneSlot::shared(BackendGroup::Claude), id("anchor"));
-        assert_eq!(
-            pick_in(
-                &snap,
-                &params(),
-                &Lane::shared(None),
-                now(),
-                RequestScope::Fable
-            ),
-            Decision::Switch { to: id("soon") }
-        );
+        assert_eq!(pick_fable(&snap), Decision::Switch { to: id("soon") });
     }
 
     /// Paused is absolute for the fable lane too (issue #121): a paused
@@ -3886,13 +3817,7 @@ mod tests {
         snap.fable_current
             .insert(LaneSlot::shared(BackendGroup::Claude), id("a"));
         assert_eq!(
-            pick_in(
-                &snap,
-                &params(),
-                &Lane::shared(None),
-                now(),
-                RequestScope::Fable
-            ),
+            pick_fable(&snap),
             Decision::Switch { to: id("b") },
             "a paused fable sticky current is abandoned at the next evaluation"
         );

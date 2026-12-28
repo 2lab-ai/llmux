@@ -252,7 +252,7 @@ Implements `SseTransform` plus the accessor set `relay_translate` uses
 - **Safeguards are NOT a no-op.** When the client asked for `dangerous_tool_use` review,
   the terminal `message_delta` and the aggregate carry `safeguard_results` with every
   announced tool id per-call `unavailable` (reason `unsupported`) — the exact answer the
-  Responses converter gives (`responses.rs` `unavailable_safeguard_results`). Silence
+  Responses converter gives (`messages_out.rs` `unavailable_safeguard_results`). Silence
   latches the whole Claude Code session to local classification, Anthropic turns included.
 
 - First event → `message_start` (`id = msg_<responseId>`, `model` = client-facing id).

@@ -421,7 +421,7 @@ fn draw_series(frame: &mut Frame, area: Rect, look: &Look, s: &Series, today: u6
 
 /// `12-24`.
 fn day(number: u64) -> String {
-    let (_, month, day) = format::civil_from_days(number as i64);
+    let (_, month, day) = crate::calendar::civil_from_days(number as i64);
     format!("{month:02}-{day:02}")
 }
 

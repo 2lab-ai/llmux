@@ -1641,6 +1641,21 @@ fn raw_section(title: &str) -> Line<'static> {
     ))
 }
 
+/// The headers and the body of one side of an exchange.
+fn raw_side(
+    lines: &mut Vec<Line<'static>>,
+    side: &str,
+    headers: Option<&[(String, String)]>,
+    body: &str,
+) {
+    lines.push(Line::default());
+    lines.push(raw_section(&format!("{side} headers")));
+    lines.extend(raw_header_lines(headers));
+    lines.push(Line::default());
+    lines.push(raw_section(&format!("{side} body · {} bytes", body.len())));
+    lines.extend(raw_body_lines(body));
+}
+
 /// One `name: value` header line (name cyan, value plain — CDT's palette).
 fn raw_header_line(name: &str, value: &str) -> Line<'static> {
     Line::from(vec![
@@ -1932,15 +1947,12 @@ pub(crate) fn raw_content_from_record(
 
     // Tab 1: the request Claude Code sent llmux.
     let mut lines = general.lines;
-    lines.push(Line::default());
-    lines.push(raw_section("request headers"));
-    lines.extend(raw_header_lines(record.request_headers.as_deref()));
-    lines.push(Line::default());
-    lines.push(raw_section(&format!(
-        "request body · {} bytes",
-        record.request_body.len()
-    )));
-    lines.extend(raw_body_lines(&record.request_body));
+    raw_side(
+        &mut lines,
+        "request",
+        record.request_headers.as_deref(),
+        &record.request_body,
+    );
     tabs.push(raw_tab(
         "Request",
         lines,
@@ -1961,27 +1973,19 @@ pub(crate) fn raw_content_from_record(
             if let Some(url) = up.url.as_deref() {
                 lines.push(raw_header_line("url", url));
             }
-            lines.push(Line::default());
-            lines.push(raw_section("request headers"));
-            lines.extend(raw_header_lines(up.request_headers.as_deref()));
-            lines.push(Line::default());
             let body = up.request_body.clone().unwrap_or_default();
-            lines.push(raw_section(&format!("request body · {} bytes", body.len())));
-            lines.extend(raw_body_lines(&body));
+            raw_side(&mut lines, "request", up.request_headers.as_deref(), &body);
             tabs.push(raw_tab("Upstream Req", lines, body, upstream_curl.clone()));
         }
         if up.response_body.is_some() || up.response_headers.is_some() {
             let mut lines = vec![raw_section("upstream response — api → llmux")];
-            lines.push(Line::default());
-            lines.push(raw_section("response headers"));
-            lines.extend(raw_header_lines(up.response_headers.as_deref()));
-            lines.push(Line::default());
             let body = up.response_body.clone().unwrap_or_default();
-            lines.push(raw_section(&format!(
-                "response body · {} bytes",
-                body.len()
-            )));
-            lines.extend(raw_body_lines(&body));
+            raw_side(
+                &mut lines,
+                "response",
+                up.response_headers.as_deref(),
+                &body,
+            );
             tabs.push(raw_tab("Upstream Resp", lines, body, upstream_curl));
         }
     }
@@ -1997,15 +2001,12 @@ pub(crate) fn raw_content_from_record(
                 .unwrap_or_else(|| "?".into()),
         ),
     ]));
-    lines.push(Line::default());
-    lines.push(raw_section("response headers"));
-    lines.extend(raw_header_lines(record.response_headers.as_deref()));
-    lines.push(Line::default());
-    lines.push(raw_section(&format!(
-        "response body · {} bytes",
-        record.response_body.len()
-    )));
-    lines.extend(raw_body_lines(&record.response_body));
+    raw_side(
+        &mut lines,
+        "response",
+        record.response_headers.as_deref(),
+        &record.response_body,
+    );
     tabs.push(raw_tab(
         "Response",
         lines,

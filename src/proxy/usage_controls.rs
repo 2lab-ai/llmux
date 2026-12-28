@@ -186,7 +186,7 @@ pub struct ConsumeResponse {
 
 /// How long a CLIENT (CLI, attached TUI) waits for one control call. The
 /// daemon answers only when the whole operation is done, and that is several
-/// upstream calls in turn, each allowed [`codex_usage::CONTROL_TIMEOUT`]
+/// upstream calls in turn, each allowed [`crate::auth::usage_http::CONTROL_TIMEOUT`]
 /// (15 s): a redemption reads the inventory, redeems, then re-reads usage and
 /// inventory, after a Claude profile read that only the forward idle timeout
 /// bounds (120 s by default). A refresh of every account reads them one by

@@ -4,9 +4,9 @@
 //! ([`normalize_body`]).
 
 use http::header::AUTHORIZATION;
-use http::{HeaderMap, HeaderValue};
+use http::HeaderMap;
 
-use super::{Provider, ProviderError, ProviderRequest};
+use super::{bearer, secret_header, wrong_credential, Provider, ProviderError, ProviderRequest};
 use crate::config::AccountCredential;
 
 /// Normalize an Anthropic-bound JSON body in ONE parse: resolve a curated
@@ -373,37 +373,16 @@ pub fn inject_credential(
     headers.remove(AUTHORIZATION);
     match credential {
         AccountCredential::Oauth { access_token, .. } => {
-            let value = HeaderValue::from_str(&format!("Bearer {access_token}"))
-                .map_err(|err| ProviderError::Auth(err.to_string()))?;
-            headers.insert(AUTHORIZATION, value);
+            headers.insert(AUTHORIZATION, bearer(access_token)?);
         }
         AccountCredential::Apikey { api_key } => {
-            let value = HeaderValue::from_str(api_key)
-                .map_err(|err| ProviderError::Auth(err.to_string()))?;
-            headers.insert(X_API_KEY, value);
+            headers.insert(X_API_KEY, secret_header(api_key)?);
         }
-        // A codex credential must never leak to the Anthropic upstream —
-        // the proxy routes codex accounts through the codex provider before
-        // this point; reaching here is a routing bug.
-        AccountCredential::Grok { .. } => {
-            return Err(ProviderError::Auth(
-                "grok credential cannot authenticate against the anthropic provider".into(),
-            ));
-        }
-        AccountCredential::Codex { .. } => {
-            return Err(ProviderError::Auth(
-                "codex credential cannot authenticate against the anthropic provider".into(),
-            ));
-        }
-        AccountCredential::OpenRouter { .. } => {
-            return Err(ProviderError::Auth(
-                "openrouter credential cannot authenticate against the anthropic provider".into(),
-            ));
-        }
-        AccountCredential::Gemini { .. } => {
-            return Err(ProviderError::Auth(
-                "gemini credential cannot authenticate against the anthropic provider".into(),
-            ));
+        AccountCredential::Codex { .. }
+        | AccountCredential::Grok { .. }
+        | AccountCredential::OpenRouter { .. }
+        | AccountCredential::Gemini { .. } => {
+            return Err(wrong_credential(credential, "anthropic"));
         }
     }
     Ok(())
@@ -445,6 +424,7 @@ impl Provider for AnthropicPassthrough {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::HeaderValue;
     use http::Method;
 
     fn provider() -> AnthropicPassthrough {

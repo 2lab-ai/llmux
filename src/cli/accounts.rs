@@ -1620,7 +1620,7 @@ mod tests {
     /// A client that gives up sooner reports a failure for work going fine.
     #[test]
     fn reset_safety_cli_waits_longer_than_the_daemon_can_take() {
-        use crate::auth::codex_usage::CONTROL_TIMEOUT;
+        use crate::auth::usage_http::CONTROL_TIMEOUT;
         use crate::proxy::usage_controls::client_timeout;
         assert!(
             client_timeout(false) > 5 * CONTROL_TIMEOUT,
