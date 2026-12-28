@@ -23,7 +23,6 @@ QtObject {
     readonly property color amber: "#ffb300"
     readonly property color red: "#ff5c59"
     readonly property color cyan: "#30d5c8"
-    readonly property color greenTint: "#122e1c"
     readonly property color amberTint: "#342300"
     readonly property color redTint: "#391417"
 
@@ -48,8 +47,6 @@ QtObject {
     readonly property int iconTextGap: 6
     readonly property int segmentInset: 2
     readonly property int segmentItemHeight: 22
-    readonly property int chipPaddingX: 7
-    readonly property int chipPaddingY: 3
     readonly property int headerHeight: 38
     readonly property int cardRadius: 11
     readonly property int controlRadius: 6

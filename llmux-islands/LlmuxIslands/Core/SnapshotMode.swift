@@ -561,48 +561,35 @@ enum SnapshotMode {
     private static func fixtureTiles() -> [UsageAccountTile] {
         let now = Date()
 
-        func info(name: String, sevenDay: Double, fable: Double?, fableLimiting: Bool) -> CLIUsageInfo {
-            CLIUsageInfo(
-                name: name,
-                available: true,
-                error: false,
-                sevenDayPercent: sevenDay,
-                sevenDayReset: now.addingTimeInterval(3 * 24 * 3600 + 5 * 3600),
-                model: nil,
-                plan: nil,
-                buckets: nil,
-                fableWeeklyPercent: fable,
-                fableWeeklyReset: fable.map { _ in now.addingTimeInterval(2 * 24 * 3600 + 3 * 3600) },
-                fableWeeklyConstraining: fable.map { _ in fableLimiting }
-            )
-        }
-
         func tile(
-            index: Int, provider: UsageProvider, tier: String?, sevenDay: Double,
+            index: Int, provider: UsageProvider, tier: UsageAccountTile.Tier?, sevenDay: Double,
             fable: Double? = nil, fableLimiting: Bool = false
         ) -> UsageAccountTile {
             let email = DemoMode.fakeEmail(index: index)
             return UsageAccountTile(
-                id: email,
                 provider: provider,
                 accountId: email,
                 label: email,
                 email: email,
                 tier: tier,
-                claudeIsTeam: nil,
                 tokenRefresh: TokenRefreshInfo(
                     expiresAt: now.addingTimeInterval(5 * 3600),
                     lifetimeSeconds: 8 * 3600
                 ),
-                info: info(name: email, sevenDay: sevenDay, fable: fable, fableLimiting: fableLimiting),
-                errorMessage: nil,
-                issue: nil
+                usage: TileUsage(
+                    sevenDayPercent: sevenDay,
+                    sevenDayReset: now.addingTimeInterval(3 * 24 * 3600 + 5 * 3600),
+                    fableWeeklyPercent: fable,
+                    fableWeeklyReset: fable.map { _ in now.addingTimeInterval(2 * 24 * 3600 + 3 * 3600) },
+                    fableWeeklyConstraining: fable.map { _ in fableLimiting }
+                ),
+                errorMessage: nil
             )
         }
 
         // Pools (`.prd/28`): one subscription lent to the key "Z" until ten
         // hours from now, one in a named pool; the rest are global (no line).
-        var lent = tile(index: 1, provider: .claude, tier: "max5", sevenDay: 42, fable: 10)
+        var lent = tile(index: 1, provider: .claude, tier: .max5, sevenDay: 42, fable: 10)
         lent.pool = "key:k-0000000z"
         lent.poolLabel = "Z"
         lent.poolUntil = now.addingTimeInterval(10 * 3600)
@@ -612,13 +599,13 @@ enum SnapshotMode {
 
         return [
             // Fable folded into the 7d row: less Fable left than 7d …
-            tile(index: 0, provider: .claude, tier: "max20", sevenDay: 40, fable: 60),
+            tile(index: 0, provider: .claude, tier: .max20, sevenDay: 40, fable: 60),
             // … more Fable left than 7d (the bar behind runs past the fill) …
             lent,
             pooled,
             // … and a limiting Fable (red bar behind and number). 7d ≥ 90% also
             // exercises the compact rows' warning color (#68).
-            tile(index: 3, provider: .claude, tier: "pro", sevenDay: 96, fable: 99, fableLimiting: true),
+            tile(index: 3, provider: .claude, tier: .pro, sevenDay: 96, fable: 99, fableLimiting: true),
         ]
     }
 }

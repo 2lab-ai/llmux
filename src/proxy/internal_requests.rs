@@ -209,7 +209,6 @@ pub fn title_schema() -> Value {
 pub fn route(original: &Value, task: Task, target: Target) -> Result<Route, &'static str> {
     let mut body = original.clone();
     let mut omitted_temperature = false;
-    let mut format = None;
     if task == Task::Title {
         match body.get("temperature") {
             Some(v) if v.as_f64() == Some(1.0) => {
@@ -227,14 +226,13 @@ pub fn route(original: &Value, task: Task, target: Target) -> Result<Route, &'st
             {
                 return Err("unsupported session title output schema");
             }
-            format = Some(
-                json!({"type":"json_schema","name":"session_title","strict":true,"schema":title_schema()}),
-            );
+            body["output_config"]["format"]["name"] = json!("session_title");
+            body["output_config"]["format"]["strict"] = json!(true);
         }
     }
     // Utility effort is independent of a main agent's global ultra setting;
     // the target carries it (see `target`).
-    Ok(Route::utility(body, target, format, omitted_temperature))
+    Ok(Route::utility(body, target, omitted_temperature))
 }
 
 #[cfg(test)]

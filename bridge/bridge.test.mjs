@@ -149,6 +149,16 @@ test('unknown SDK strings never become trusted error codes or leak details',asyn
  assert.deepEqual(result.header,{status:502,error_code:'unknown'});
  assert.ok(!result.content.includes(secret));assert.equal(errorStatus('__proto__'),502);
 });
+test('only a too-long prompt keeps its words, without the details',async()=>{
+ for (const [text,message] of [
+  ['Prompt is too long · the request is ~210000 tokens','Prompt is too long.'],
+  ['The user wrote: prompt is too long','Claude Agent SDK request failed (invalid_request).'],
+ ]) {
+  const result=await fakeRun(basic,[{sdk:{type:'assistant',error:'invalid_request',message:{content:[{type:'text',text}]}}}]);
+  assert.deepEqual(result.header,{status:400,error_code:'invalid_request'});
+  assert.ok(result.content.includes(JSON.stringify(message)));assert.ok(!result.content.includes('210000'));
+ }
+});
 test('raw API error before message_start has an HTTP failure status',async()=>{
  const result=await fakeRun(basic,[{type:'error',error:{type:'authentication_error',message:'secret-body'}}]);
  assert.deepEqual(result.header,{status:401});assert.equal(result.events.length,0);

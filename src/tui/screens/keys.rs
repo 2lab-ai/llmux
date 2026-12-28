@@ -11,14 +11,14 @@ use ratatui::widgets::{Block, Clear};
 use ratatui::Frame;
 use twolab_tui::text as cells;
 
-use super::kit::{self, bold, colored, muted, Col, Columns};
+use super::kit::{self, bold, colored, muted, Col, Columns, Cost};
 use super::Look;
 use crate::dashboard::TenantUsageDoc;
 use crate::key_usage::UsageWindow;
 use crate::tui::format;
 use crate::tui::ui::{self, ClickTarget, MainChrome, THEME};
 use crate::tui::view::DashboardView;
-use crate::tui::KeysPanel;
+use crate::tui::{KeysPanel, MissingCounts};
 
 /// One line of the table.
 #[derive(Debug, Clone, PartialEq)]
@@ -177,26 +177,24 @@ fn cells_of(look: &Look, row: &Row) -> Vec<Line<'static>> {
         Line::from(muted(format::month_day_hm(at, look.ctx.tz_offset)))
     };
     let blank = Line::default;
-    let numbers = |usd: f64, requests: u64, failed: Option<u64>, input: u64, output: u64| {
-        vec![
-            Line::from(kit::money(usd)),
-            Line::from(kit::count(requests)),
-            Line::from(match failed {
-                Some(n) if n > 0 => colored(kit::count(n), THEME.fail),
-                _ => Span::raw(""),
-            }),
-            Line::from(format::human_count(input)),
-            Line::from(format::human_count(output)),
-        ]
-    };
+    let numbers =
+        |cost: Cost, requests: u64, failed: u64, missing: MissingCounts, tokens: [u64; 2]| {
+            vec![
+                Line::from(cost.text()),
+                Line::from(kit::count(requests)),
+                Line::from(match failed {
+                    0 => Span::raw(""),
+                    n => colored(kit::count(n), THEME.fail),
+                }),
+                Line::from(kit::tokens(tokens[0], missing.input)),
+                Line::from(kit::tokens(tokens[1], missing.output)),
+            ]
+        };
     let used = |t: &TenantUsageDoc| {
-        let mut cells = numbers(
-            t.cost_usd,
-            t.requests,
-            Some(t.errors),
-            t.tokens_in,
-            t.tokens_out,
-        );
+        let mut cost = Cost::default();
+        cost.add(t.cost_usd, t.priced, t.group_rate);
+        let tokens = [t.tokens_in, t.tokens_out];
+        let mut cells = numbers(cost, t.requests, t.errors, t.missing, tokens);
         cells.extend([stamp(t.first_ms), stamp(t.last_ms)]);
         cells
     };
@@ -252,9 +250,12 @@ fn cells_of(look: &Look, row: &Row) -> Vec<Line<'static>> {
         Row::Model(m) => {
             let mut name = look.model(Some(&m.group), Some(&m.model), None);
             name.spans.insert(0, Span::raw("  "));
+            let mut cost = Cost::default();
+            cost.add(m.cost_usd, m.priced, m.group_rate);
+            let tokens = [m.tokens_in, m.tokens_out];
             (
                 vec![blank(), name, blank(), blank(), blank()],
-                numbers(m.cost_usd, m.requests, None, m.tokens_in, m.tokens_out),
+                numbers(cost, m.requests, 0, m.missing, tokens),
             )
         }
     };
@@ -322,4 +323,48 @@ fn draw_picker(frame: &mut Frame, area: Rect, panel: &KeysPanel) {
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     frame.render_widget(&list, inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tui::screens::usage::By;
+    use crate::tui::ui::tests_support::{chrome, draw_on, rows_of, screens_of, view};
+    use crate::tui::{KeysPanel, Screen};
+
+    /// Missing measurements and prices are said, never shown as zero.
+    #[test]
+    fn an_incomplete_sum_is_marked_and_an_unknown_one_is_not_free() {
+        let row = |name: &str, usd: f64, tokens_out: u64| {
+            serde_json::json!({
+                "tenant": name, "name": name, "requests": 3, "ok": 3, "errors": 0,
+                "tokens_in": 3_400, "tokens_out": tokens_out, "missing": {"output": true},
+                "cost_usd": usd, "priced": false, "first_ms": 1, "last_ms": 2,
+                "models": [{"group": "claude", "model": "claude-opus-5-5", "requests": 3,
+                    "tokens_in": 3_400, "tokens_out": tokens_out, "cache_read": 0,
+                    "cache_creation": 0, "missing": {"output": true},
+                    "cost_usd": usd, "priced": false}],
+            })
+        };
+        let tenants = [row("local", 1.25, 900), row("other", 0.0, 0)];
+        let doc = crate::key_usage::KeysUsageDoc {
+            tenants: serde_json::from_value(tenants.into_iter().collect()).expect("rows"),
+            ..Default::default()
+        };
+        let mut chrome = chrome(Screen::Usage);
+        chrome.keys = KeysPanel {
+            doc: Some(std::sync::Arc::new(doc)),
+            ..Default::default()
+        };
+        let view = view();
+        let mut screens = screens_of(&view);
+        screens.usage.set_by(By::Key);
+        for width in [80, 200] {
+            let rows = rows_of(&draw_on(&view, &chrome, &screens, width, 30).0);
+            let with = |cell: &str| rows.iter().filter(|r| r.contains(cell)).count();
+            let frame = rows.join("\n");
+            assert_eq!((with("$1.25+"), with("900+")), (2, 2), "{frame}");
+            assert_eq!((with("no price"), with("—")), (2, 2), "{frame}");
+            assert_eq!(with("$0"), 0, "{frame}");
+        }
+    }
 }

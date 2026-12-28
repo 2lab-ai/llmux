@@ -31,7 +31,7 @@ pub(crate) mod triage;
 mod ui;
 pub(crate) mod view;
 
-pub use event::{ActivityEvent, Endpoint, SubUsage, TokenCounts};
+pub use event::{ActivityEvent, Endpoint, MissingCounts, SubUsage, TokenCounts};
 
 /// Bound for the proxy→dashboard activity channel (`try_send` +
 /// drop-on-full on the sender side, so a stalled dashboard never
@@ -587,9 +587,8 @@ fn modal_mouse(
     false
 }
 
-/// Content state of the raw viewer: the fetch is asynchronous (a backwards
-/// scan of a possibly-huge `raw-io.jsonl`, or an HTTP round-trip in attach
-/// mode), so the modal opens Loading and resolves to Ready/Failed.
+/// Local store lookups and remote HTTP requests run asynchronously, so the
+/// raw viewer opens Loading and resolves to Ready/Failed.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RawModalState {
     Loading,
@@ -6632,6 +6631,9 @@ mod tests {
                 errors: 0,
                 tokens_in: 1,
                 tokens_out: 1,
+                missing: Default::default(),
+                priced: true,
+                group_rate: false,
                 cost_usd: 0.0,
                 first_ms: 1,
                 last_ms: 2,
@@ -6645,6 +6647,9 @@ mod tests {
                     cache_creation: 0,
                     cache_creation_extended: 0,
                     web_search_requests: 0,
+                    missing: Default::default(),
+                    priced: true,
+                    group_rate: false,
                     cost_usd: 0.0,
                     price_classes: Vec::new(),
                 }],

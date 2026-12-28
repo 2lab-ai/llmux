@@ -100,7 +100,7 @@ pub const RESPONSE_CAP_BYTES: usize = 8 * 1024 * 1024;
 pub struct RawIoRecord {
     /// Schema version ([`RECORD_VERSION`]).
     pub v: u8,
-    /// Capture timestamp, millis since the Unix epoch (the retention key).
+    /// Capture timestamp, millis since the Unix epoch.
     pub ts_ms: u64,
     /// The request's activity id (correlates with `activity.jsonl` /
     /// `codex-trace.jsonl` / the dashboard feed).

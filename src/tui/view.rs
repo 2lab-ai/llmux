@@ -373,6 +373,7 @@ impl DashboardView {
                 // row — dropping them here is exactly how the badge was lost
                 // before (issue #2 2a).
                 user_id: r.user_id.clone(),
+                codex_session_id: r.codex_session_id.clone(),
                 tenant: r.tenant.clone(),
                 excerpt: r.excerpt.clone(),
                 client_name: r.client_name.clone(),
@@ -397,6 +398,9 @@ impl DashboardView {
                     tokens,
                     group,
                     model,
+                    context_model,
+                    codex_context_window,
+                    codex_session_id,
                     effort,
                     fast,
                     ttfb_ms,
@@ -408,10 +412,9 @@ impl DashboardView {
                     excerpt,
                     tenant,
                     client_name,
-                    // Per-request cost is carried in the doc for downstream
-                    // consumers (server.log, JSON); the in-process view-model
-                    // does not surface it — ui.rs reads the doc field directly.
-                    cost_usd: _,
+                    cost_usd,
+                    priced,
+                    group_rate,
                     sub_usage,
                     price_class,
                 } => Completed {
@@ -431,6 +434,9 @@ impl DashboardView {
                         tokens: tokens.as_ref().map(TokenCounts::from),
                         group: group.clone(),
                         model: model.clone(),
+                        context_model: context_model.clone(),
+                        codex_context_window: *codex_context_window,
+                        codex_session_id: codex_session_id.clone(),
                         effort: effort.clone(),
                         fast: *fast,
                         ttfb_ms: *ttfb_ms,
@@ -447,6 +453,13 @@ impl DashboardView {
                         client_name: client_name.clone(),
                         sub_usage: sub_usage.clone(),
                         price_class: *price_class,
+                        price: priced
+                            .or_else(|| (*cost_usd > 0.0).then_some(true))
+                            .map(|known| crate::pricing::RequestPrice {
+                                usd: *cost_usd,
+                                priced: known,
+                                group_rate: *group_rate,
+                            }),
                     },
                 },
                 CompletedDoc::Note { at_ms, text, error } => Completed {
@@ -1225,6 +1238,7 @@ mod tests {
                 assert_eq!(
                     *tokens,
                     Some(TokenCounts {
+                        missing: Default::default(),
                         input: 70,
                         output: 30,
                         cache_read: Some(12),
@@ -1273,6 +1287,39 @@ mod tests {
                 assert_eq!(*client_name, None);
             }
             other => panic!("expected request, got {other:?}"),
+        }
+    }
+
+    /// The daemon's own price reaches the list and the bill. It knows the
+    /// configured prices, so nothing is priced again here, and a request that
+    /// reported no tokens can still have one.
+    #[test]
+    fn a_price_survives_from_the_document_to_the_requests_screen() {
+        use crate::tui::ui::tests_support::{chrome, render};
+        for (priced, usd, group_rate, measured, shown) in [
+            (true, 0.0, false, true, "$0"),
+            (true, 8.25, false, true, "$8.25"),
+            (true, 8.25, true, true, "~$8.25"),
+            (false, 8.25, false, true, "$8.25+"),
+            (false, 0.0, false, true, "no price"),
+            (true, 0.0, false, false, "$0"),
+            (false, 8.25, false, false, "$8.25+"),
+        ] {
+            let mut json = doc_json();
+            json["activity"]["in_flight"] = serde_json::json!([]);
+            json["activity"]["completed"] = serde_json::json!([{
+                "kind": "request", "at_ms": 100, "method": "POST", "path": "/v1/messages",
+                "status": 200, "duration_ms": 900, "group": "codex", "model": "gpt-5.5",
+                "tokens": measured.then(|| serde_json::json!({"input": 100_000, "output": 0})),
+                "priced": priced, "cost_usd": usd, "group_rate": group_rate,
+            }]);
+            let doc: DashboardDoc = serde_json::from_value(json).expect("parse doc");
+            let view = DashboardView::from_doc(&doc);
+            let frame = render(&view, &chrome(crate::tui::Screen::Requests), 200, 50);
+            let cells: Vec<&str> = frame.split("  ").map(str::trim).collect();
+            let seen = cells.iter().filter(|c| **c == shown).count();
+            assert_eq!(seen, 2, "{shown}, in the list and the bill:\n{frame}");
+            assert!(!frame.contains("$0.5"), "priced again:\n{frame}");
         }
     }
 

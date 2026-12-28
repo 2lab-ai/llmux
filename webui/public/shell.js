@@ -5,7 +5,9 @@ export const pages = {
 };
 export const roles = { admin: '관리자', account_manager: '계정 관리자', member: '일반 멤버' };
 export const isAdmin = who => who?.role === 'admin' && who.isAdmin === true;
-export const validSid = s => typeof s === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(s);
+const validUuid = s => typeof s === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(s);
+// Only a server-projected display ID or a link may use the managed prefix.
+export const validSid = s => typeof s === 'string' && validUuid(s.replace(/^c-/, ''));
 
 export function viewsFor(who) {
   if (isAdmin(who)) return Object.keys(pages);
@@ -80,8 +82,10 @@ export function transport(who, { send = fetch, onDenied, preview = false } = {})
   return { get: path => request(path, 'GET'), post: (path, value) => request(path, 'POST', value), close };
 }
 
-const sources = ['Claude Code', 'Codex', 'soma-work', 'soma', 'SDK', '기타'];
+const sources = ['Claude Code', 'Codex', 'Antigravity', 'soma-work', 'soma', 'SDK', '기타'];
 export const sourceOf = row => sources.includes(row.client) ? row.client : '기타';
+// Session origin follows the client protocol, not the provider mark beside the model.
+export const clientGlyph = c => c.kind === 'Codex' ? 'openai' : c.kind === 'Antigravity' ? 'gemini' : c.kind ? 'claude' : undefined;
 const pick = (value, list, fallback = '') => list.includes(value) ? value : fallback;
 export function readFilters(params, admin) {
   const user = params.get('user') || '';
@@ -158,30 +162,45 @@ export function pageOf(rows, index, size) {
   return { rows: rows.slice(page * size, (page + 1) * size), page, pages };
 }
 
-export function boardCard(c) {
+export function boardCard(c, admin = false) {
   const owner = c.owner;
+  const glyph = admin && clientGlyph(c);
+  const context = admin && c.context;
   return {
     id: c.sid, title: c.title, status: bucketOf(c), statusText: statusName(c), since: (c.status === 'running' ? c.first_ms : c.last_ms) || undefined,
     badge: owner ? { text: owner.short || owner.name, hue: owner.hue ?? 7, title: owner.name } : undefined,
-    attention: needsLook(c),
-    // The board tints only the glyph of a warning, so every flag carries one.
-    metrics: [...flagsOf(c).map(f => ({ text: f.text, tone: f.tone === 'danger' ? 'danger' : 'warn', glyph: flagGlyphs[f.id] || 'issue' })),
-      { text: sourceOf(c) }, { text: `요청 ${c.requests}건` }],
+    lead: glyph ? { glyph, title: c.kind } : undefined,
+    attention: !!admin && needsLook(c),
+    // The board tints only the glyph of a warning, so every one carries a glyph.
+    // The context ring already shows its number and tone.
+    metrics: [
+      ...(admin && c.costIncomplete ? [{ text: c.costEst > 0 ? '일부 비용 미포함' : '비용 — · 일부 비용 미포함', tone: 'warn', glyph: 'issue' }] : []),
+      ...(admin && c.group_rate && c.costEst > 0 ? [{ text: '기본 단가 포함' }] : []),
+      ...(admin ? flagsOf(c) : []).filter(f => !context || f.id !== 'context')
+        .map(f => ({ text: f.text, tone: f.tone === 'danger' ? 'danger' : 'warn', glyph: flagGlyphs[f.id] || 'issue' })),
+      { text: sourceOf(c) }, { text: `요청 ${c.requests}건` },
+    ],
+    ...(context && {
+      contextPct: Math.round(context.pct * 100),
+      contextLevel: c.flags?.find(f => f.id === 'context')?.tone || '',
+      titles: { context: `최근 메인 응답 기준 ${context.used.toLocaleString('ko-KR')} / ${context.window.toLocaleString('ko-KR')} 토큰` },
+    }),
     details: [c.first_ms && `시작  ${new Date(c.first_ms).toLocaleString('ko-KR')}`,
       c.last_ms && `최근 활동  ${new Date(c.last_ms).toLocaleString('ko-KR')}`,
       c.errors && `오류 ${c.errors}건`].filter(Boolean),
-    rows: ['usage'], costUsd: c.costEst,
+    rows: ['usage'], ...(admin && { costUsd: c.costIncomplete && !c.costEst ? undefined : c.costEst }),
   };
 }
 
 // Endpoint origin is independent of the model that eventually served a request.
 export const requestOrigin = r => r.endpoint === 'google' ? 'Google' : r.endpoint === 'open_ai' ? 'OpenAI' : 'Anthropic';
 export function sessionIdOf(row) {
-  if (validSid(row.sid)) return row.sid;
+  if (row.user_id == null) return validSid(row.sid) ? row.sid : null;
+  if (typeof row.user_id !== 'string') return null;
   let sid;
   try { sid = JSON.parse(row.user_id)?.session_id; }
-  catch { sid = /session_([0-9a-f-]{36})/.exec(row.user_id || '')?.[1]; }
-  return validSid(sid) ? sid : null;
+  catch { sid = /(?:^|_)session_([0-9a-f-]{36})$/.exec(row.user_id)?.[1]; }
+  return validUuid(sid) ? sid : null;
 }
 
 export function activityRows(doc, filters) {

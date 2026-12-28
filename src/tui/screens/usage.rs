@@ -7,13 +7,14 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::Frame;
 
-use super::kit::{self, bold, colored, muted, Bar, Col, Columns, Cursor, Stack};
+use super::kit::{self, bold, colored, muted, Bar, Col, Columns, Cost, Cursor, Stack};
 use super::{provider_name, Look};
 use crate::dashboard::UsageStatDoc;
 use crate::tui::activity::{StatsWindow, UsageGran};
 use crate::tui::format;
 use crate::tui::ui::{self, ClickTarget, MainChrome, PARTS, REST, THEME};
 use crate::tui::view::DashboardView;
+use crate::tui::MissingCounts;
 
 /// What the table splits the stretch by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -101,9 +102,8 @@ pub(crate) struct Sum {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
-    pub usd: f64,
-    /// Some of it has no known price: the cost is at least this.
-    pub unpriced: bool,
+    pub missing: MissingCounts,
+    pub cost: Cost,
 }
 
 impl Sum {
@@ -113,13 +113,8 @@ impl Sum {
         self.output = self.output.saturating_add(r.tokens_out);
         self.cache_read = self.cache_read.saturating_add(r.cache_read);
         self.cache_write = self.cache_write.saturating_add(r.cache_creation);
-        // A pathological price override can make a cost negative or not a
-        // number: it counts as no price, never as a discount.
-        if r.priced && r.cost_usd.is_finite() && r.cost_usd >= 0.0 {
-            self.usd += r.cost_usd;
-        } else {
-            self.unpriced = true;
-        }
+        self.missing = self.missing.union(r.missing);
+        self.cost.add(r.cost_usd, r.priced, r.group_rate);
     }
 
     pub(crate) fn tokens(&self) -> u64 {
@@ -131,18 +126,10 @@ impl Sum {
 
     fn measure(&self, by: Measure) -> f64 {
         match by {
-            Measure::Cost => self.usd,
+            Measure::Cost => self.cost.usd,
             Measure::Tokens => self.tokens() as f64,
             Measure::Requests => self.requests as f64,
         }
-    }
-
-    pub(crate) fn money(&self) -> String {
-        if self.unpriced && self.usd == 0.0 {
-            return "no price".into();
-        }
-        let more = if self.unpriced { "+" } else { "" };
-        format!("{}{more}", kit::money(self.usd))
     }
 }
 
@@ -498,7 +485,7 @@ fn draw_chart(
     }
     let shown = picked.map_or(&total, |i| &sums[i]);
     let value = match this.measure {
-        Measure::Cost => shown.money(),
+        Measure::Cost => shown.cost.text(),
         m => m.show(shown.measure(m)),
     };
     let mut note = vec![bold(value), Span::raw("  ")];
@@ -660,15 +647,15 @@ fn draw_parts(
         total.output += sum.output;
         total.cache_read += sum.cache_read;
         total.cache_write += sum.cache_write;
-        total.usd += sum.usd;
-        total.unpriced |= sum.unpriced;
+        total.missing = total.missing.union(sum.missing);
+        total.cost.merge(sum.cost);
     }
     let numbers = |sum: &Sum| {
         [
-            Line::from(sum.money()),
+            Line::from(sum.cost.text()),
             Line::from(kit::count(sum.requests)),
-            Line::from(format::human_count(sum.input)),
-            Line::from(format::human_count(sum.output)),
+            Line::from(kit::tokens(sum.input, sum.missing.input)),
+            Line::from(kit::tokens(sum.output, sum.missing.output)),
             Line::from(format::human_count(sum.cache_read)),
             Line::from(format::human_count(sum.cache_write)),
         ]
@@ -764,8 +751,8 @@ fn draw_model(frame: &mut Frame, area: Rect, look: &Look, (group, model): &Name)
         "tokens",
         format!(
             "{} in, {} out",
-            format::human_count(m.tokens_in),
-            format::human_count(m.tokens_out)
+            kit::tokens(m.tokens_in, m.missing.input),
+            kit::tokens(m.tokens_out, m.missing.output)
         ),
     ));
     let count = |n: Option<u64>| n.map_or_else(|| "unknown".into(), format::human_count);
@@ -777,18 +764,24 @@ fn draw_model(frame: &mut Frame, area: Rect, look: &Look, (group, model): &Name)
             count(m.cache_creation)
         ),
     ));
-    if let Some(usd) = ui::model_cost(m) {
-        lines.push(fact("cost", kit::money(usd)));
-        if m.requests > 0 {
-            lines.push(fact(
-                "a request",
-                format!(
-                    "{}, {} tokens",
-                    kit::money(usd / m.requests as f64),
-                    format::human_count(ui::model_total(m) / m.requests)
-                ),
-            ));
-        }
+    let cost = ui::model_cost(m);
+    lines.push(fact("cost", cost.text()));
+    // Token counts ask the model nothing, and what other models' requests
+    // ran on this one is no request of its own.
+    let answers = m.requests.saturating_sub(m.non_inference_requests);
+    if answers > 0 && !cost.unknown() {
+        let own = Cost {
+            usd: (cost.usd - m.sub_cost_usd).max(0.0) / answers as f64,
+            ..cost
+        };
+        lines.push(fact(
+            "a request",
+            format!(
+                "{}, {} tokens",
+                own.text(),
+                format::human_count(ui::model_total(m) / answers)
+            ),
+        ));
     }
     let list = |lines: &mut Vec<Line<'static>>, title: &str, rows: Vec<(String, u64)>| {
         if rows.is_empty() {
@@ -910,6 +903,10 @@ mod tests {
 
     fn row(bucket: u64, model: &str, usd: f64, priced: bool) -> UsageStatDoc {
         UsageStatDoc {
+            non_inference_only: false,
+            rate_known: None,
+            missing: Default::default(),
+            group_rate: false,
             gran: "day".into(),
             bucket,
             label: format!("2026-12-{:02}", bucket),
@@ -960,15 +957,67 @@ mod tests {
         assert_eq!(parts[0].0 .1, "large");
         assert_eq!((parts[0].2, parts[1].2), (PARTS[0], PARTS[1]));
         let unknown = parts.iter().find(|p| p.0 .1 == "unknown").expect("row");
-        assert_eq!(unknown.1.money(), "no price", "never $0");
+        assert_eq!(unknown.1.cost.text(), "no price", "never $0");
         let together = days[0].sum();
         assert_eq!(
-            together.money(),
+            together.cost.text(),
             "$10.00+",
             "a negative cost takes nothing off"
         );
         let one = self::parts(&days, By::Provider, Measure::Requests);
         assert_eq!((one.len(), one[0].1.requests), (1, 40));
+    }
+
+    /// A part of a cost still counts, and the mark stays on every sum it is
+    /// in. So does the one of a price borrowed from another model.
+    #[test]
+    fn a_sum_says_when_it_is_incomplete_or_an_estimate() {
+        let mut part = row(24, "part", 0.42, false);
+        part.missing.output = true;
+        part.tokens_out = 0;
+        let mut borrowed = row(24, "borrowed", 2.0, true);
+        borrowed.group_rate = true;
+        let view = view(vec![row(24, "known", 1.0, true), part, borrowed]);
+        let days = buckets(&view, UsageGran::Day, 31);
+        let texts: Vec<String> = parts(&days, By::Model, Measure::Cost)
+            .iter()
+            .map(|(_, sum, _)| sum.cost.text())
+            .collect();
+        assert_eq!(texts, ["~$2.00", "$1.00", "$0.4200+"]);
+        assert_eq!(days[0].sum().cost.text(), "~$3.42+");
+
+        let chrome = crate::tui::ui::tests_support::chrome(crate::tui::Screen::Usage);
+        let frame = crate::tui::ui::tests_support::render(&view, &chrome, 160, 40);
+        for cell in ["~$3.42+", "$0.4200+", "100+"] {
+            assert!(frame.contains(cell), "{cell}:\n{frame}");
+        }
+        assert!(frame
+            .lines()
+            .any(|l| l.contains("$0.4200+") && l.contains('—')));
+    }
+
+    /// The average is over the requests the model answered: counting tokens
+    /// asks it nothing, and what other requests ran on it is not its own.
+    #[test]
+    fn the_cost_of_a_request_leaves_out_what_is_no_answer() {
+        let mut view = view(vec![row(24, "claude-opus-5-5", 9.0, true)]);
+        let mut model: crate::dashboard::ModelUsageDoc = serde_json::from_value(
+            serde_json::json!({"group": "claude", "model": "claude-opus-5-5", "requests": 5,
+                "ok": 5, "errors": 0, "tokens_in": 100, "tokens_out": 100, "last_used_ms": 1,
+                "non_inference_requests": 3, "cost_usd": 9.0, "sub_cost_usd": 1.0, "priced": true}),
+        )
+        .expect("a model row");
+        let chrome = crate::tui::ui::tests_support::chrome(crate::tui::Screen::Usage);
+        for (priced, each) in [(true, "$4.00, 100 tokens"), (false, "$4.00+, 100 tokens")] {
+            model.priced = Some(priced);
+            view.model_usage = vec![model.clone()];
+            let frame = crate::tui::ui::tests_support::render(&view, &chrome, 200, 50);
+            assert!(frame.contains(each), "{each}:\n{frame}");
+        }
+        model.non_inference_requests = 5;
+        view.model_usage = vec![model];
+        let frame = crate::tui::ui::tests_support::render(&view, &chrome, 200, 50);
+        assert!(!frame.contains("a request"), "it answered none:\n{frame}");
     }
 
     #[test]

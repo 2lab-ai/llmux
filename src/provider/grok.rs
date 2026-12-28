@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::responses::{self, RequestPlan, ResponsesSseConverter, RESPONSES_PATH};
 use super::responses_request::{self, ResponsesFlavor};
-use super::{ProviderError, ProviderRequest};
+use super::{strip_client_context_suffix, ProviderError, ProviderRequest};
 use crate::config::AccountCredential;
 
 /// Fallback model slug when none is configured; the configurable default
@@ -106,10 +106,8 @@ impl GrokShape {
     }
 }
 
-/// The grok provider: upstream base URL, live-mutable request shape
-/// (model/effort — `POST /llmux/grok`), and a per-process session id sent as
-/// `prompt_cache_key` (cache hint only; NO `x-grok-conv-id` header — spec
-/// §R1, CLIProxyAPI omits it for standard chat).
+/// Grok's live request shape and endpoint. The shared translator does not
+/// send a `prompt_cache_key` or `x-grok-conv-id` to Grok.
 #[derive(Debug)]
 pub struct GrokProvider {
     base_url: String,
@@ -253,38 +251,8 @@ fn normalize_base_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// The client-side context-window suffix (`grok-4.7[1m]`), mirroring codex
-/// (`super::codex`'s `CLIENT_CONTEXT_SUFFIX`) and claude
-/// (`super::anthropic`'s `strip_client_context_suffix`). It is display
-/// metadata Claude Code parses out of the model string; upstream never sees
-/// it. Clients that send the id VERBATIM (curl, SDKs, a routing rule that
-/// forwards `grok-4.7[1m]`) would otherwise reach the backend with a slug
-/// that is in NO thinking-level table, silently dropping `reasoning`.
-const CLIENT_CONTEXT_SUFFIX: &str = "[1m]";
-
-/// One trailing [`CLIENT_CONTEXT_SUFFIX`] off `model` (case-insensitively,
-/// after trimming), or `model` unchanged. Upstream never accepts the suffix,
-/// so every slug that can reach the wire passes through here.
-fn strip_client_context_suffix(model: &str) -> &str {
-    let model = model.trim();
-    match model.len().checked_sub(CLIENT_CONTEXT_SUFFIX.len()) {
-        Some(cut)
-            if model.is_char_boundary(cut)
-                && model[cut..].eq_ignore_ascii_case(CLIENT_CONTEXT_SUFFIX) =>
-        {
-            &model[..cut]
-        }
-        _ => model,
-    }
-}
-
-/// Resolve the model slug requested upstream: one trailing
-/// [`CLIENT_CONTEXT_SUFFIX`] is stripped first, so every rule below sees the
-/// base slug; grok-shaped requests (`grok-` prefix / bare `grok`) then pass
-/// through VERBATIM — the client's choice is honored, `/model grok-4.5` from
-/// Claude Code works with no config change (spec §R4); everything else
-/// (Anthropic default models on fallback, model-less requests) keeps the
-/// configured pin.
+/// Strip the context suffix on both sides: a `grok-` request passes through,
+/// while bare `grok`, foreign and missing models use the configured pin.
 ///
 /// The PIN gets the same strip, on every path that returns it (model-less
 /// request, bare `grok`, non-grok-shaped fallback). A config may legitimately
@@ -299,13 +267,7 @@ fn resolve_upstream_model(requested: Option<&str>, pinned: &str) -> String {
     let Some(req) = requested else {
         return pinned.to_string();
     };
-    let req = req.trim().to_ascii_lowercase();
-    let req = strip_client_context_suffix(&req).to_string();
-    if req == "grok" {
-        // Bare family alias → the configured pin (routing classifies it
-        // here; there is no upstream model literally named "grok").
-        return pinned.to_string();
-    }
+    let req = strip_client_context_suffix(req).to_ascii_lowercase();
     if req.starts_with("grok-") {
         return req;
     }
@@ -407,9 +369,8 @@ pub fn translate_request_with(
     session_id: &str,
     shape: &GrokShape,
 ) -> Result<(Value, bool), ProviderError> {
-    let requested_model = body.get("model").and_then(Value::as_str);
-    let upstream_model = resolve_upstream_model(requested_model, &shape.model);
-    if let Some(model) = requested_model {
+    let (upstream_model, effort) = effective_request_meta(body, shape);
+    if let Some(model) = body["model"].as_str() {
         if model != upstream_model {
             tracing::debug!(
                 client_model = model,
@@ -418,7 +379,6 @@ pub fn translate_request_with(
             );
         }
     }
-    let effort = resolve_reasoning_effort(body, shape.effort.as_deref(), &upstream_model);
     responses_request::build_responses_body(
         body,
         &RequestPlan {

@@ -24,6 +24,26 @@ pub mod stubs;
 
 use crate::config::AccountCredential;
 
+const CLIENT_CONTEXT_SUFFIX: &str = "[1m]";
+
+/// Trim a model for lookup and remove one client-only context suffix.
+/// Callers decide whether to lowercase the base or normalize a configured pin.
+fn strip_client_context_suffix(model: &str) -> &str {
+    let model = model.trim();
+    model
+        .strip_suffix(CLIENT_CONTEXT_SUFFIX)
+        .or_else(|| model.strip_suffix("[1M]"))
+        .unwrap_or(model)
+}
+
+#[test]
+fn context_suffix_is_single_trailing_and_utf8_safe() {
+    assert_eq!(strip_client_context_suffix("  模型-A[1M]\t"), "模型-A");
+    assert_eq!(strip_client_context_suffix("a[1m][1m]"), "a[1m]");
+    assert_eq!(strip_client_context_suffix("a[1m]b"), "a[1m]b");
+    assert_eq!(strip_client_context_suffix("  é☀ "), "é☀");
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
     /// The provider is a v0.1 design stub — wired into the type system but
