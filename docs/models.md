@@ -900,7 +900,7 @@ What the `gemini` move changes:
 
 Not changed, recorded:
 
-- **OpenRouter.** The pin stays on Nemotron 3 Ultra for now: it is still listed, and it came back on
+- **OpenRouter** ([#417](https://github.com/2lab-ai/llmux/issues/417)). The pin stays on Nemotron 3 Ultra for now: it is still listed, and it came back on
   2026-12-22 after an outage of about 56 hours. Until it recovers, name `or-nemotron-3.5-lightning`
   (same provider, 1,000,000 context, 100% uptime over the last day) instead of `or`. The next sweep should also read
   `status` and `uptime_last_1d` from `/endpoints`; "listed, free, at least 1 endpoint" passed a model
@@ -916,7 +916,7 @@ Not changed, recorded:
   - From 2027-02-16 Claude Code auto mode needs server-side safety checks, and its client-side checks
     stop. Sessions with a non-Claude model lose the checks, so `auto_classifier_model` routing for
     Codex and Grok sessions stops having requests to route
-    ([announcement](https://claude.com/changelog/auto-mode-changes-february-16)).
+    ([announcement](https://claude.com/changelog/auto-mode-changes-february-16), [#418](https://github.com/2lab-ai/llmux/issues/418)).
   - npm `stable` of Claude Code is 2.1.352, below the 2.1.354 floor of the 5.6 models. Whether such a
     client gets a 400 through llmux is not measured.
 - **Codex.** The default pin (`codex.default_model`) is still `gpt-5.6-sol`. It has to move before, or
