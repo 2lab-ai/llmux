@@ -25,6 +25,8 @@ What the estimate leaves out:
 - Models with no known rate. They show `no price`, and the total is marked as incomplete (`$12.40+`).
 - Long-context rates on requests recorded before 2026-11-12. Those keep the standard rates.
 
+**Claude Code's own figure is a different one.** It prices every model it does not know like Claude Opus 5.6: per million tokens $4 fresh input, $0.20 cached input and $20 output (measured 2026-12-28 with Claude Code 2.1.358, `total_cost_usd` for `gpt-6.2-sol` and `grok-4.7`). For GPT-6.2 Sol that is twice the public rate. `/usage`, the status line and `--max-budget-usd` count with it too. llmux cannot correct it, because Claude Code takes prices only from [managed settings](https://code.claude.com/docs/en/settings-reference#modelpricing). For Codex and Grok use the Usage screen.
+
 The rates ship with each llmux release. You can replace them with the [`pricing` setting](configuration.md#reference-price-overrides-pricing). See [per-request price classes](models.md#per-request-price-classes) for every rate and the date it was read, and the [Usage screen](operational-reference.md#usage) for how to read the table.
 
 ## Can I track the subscriptions I already have without another monthly fee?
