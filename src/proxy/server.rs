@@ -486,6 +486,9 @@ pub struct AppState {
     pub auto_classifier_sessions: Arc<Mutex<super::auto_classifier::Sessions>>,
     /// Late assistant phase labels only; holds no transcript or reasoning bytes.
     pub(crate) late_phases: Arc<crate::provider::responses::LatePhases>,
+    /// Which account produced which Claude 5.6 thinking block (issue #392),
+    /// so a request goes back to the account that can read its reasoning.
+    pub reasoning: Arc<Mutex<crate::scheduler::affinity::Reasoning>>,
     /// Coalesces concurrent OAuth refreshes per account.
     pub refresher: Arc<RefreshCoalescer>,
     /// Per-account relayed-traffic totals for `/llmux/status`.
@@ -706,6 +709,7 @@ impl AppState {
                 super::auto_classifier::Sessions::default(),
             )),
             late_phases: Arc::default(),
+            reasoning: Arc::default(),
             refresher: Arc::new(refresher),
             totals: Arc::new(UsageTotals::default()),
             config_path: crate::config::config_path().ok(),

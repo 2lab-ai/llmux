@@ -1588,14 +1588,19 @@ impl RawCapture {
 /// on every received chunk; long legitimate LLM streams with quiet gaps below
 /// the ceiling pass through untouched. Defense in depth with the client's
 /// `read_timeout` ([`crate::proxy::server::AppState::new`]).
-pub fn passthrough_body<F>(
+///
+/// `on_event` sees every complete upstream event before the chunk that
+/// completes it is sent to the client.
+pub fn passthrough_body<E, F>(
     upstream: reqwest::Response,
     capture_limit: usize,
     raw_capture_limit: usize,
     idle_timeout: Duration,
+    mut on_event: E,
     finish: F,
 ) -> axum::body::Body
 where
+    E: FnMut(&str) + Send + 'static,
     F: FnOnce(StreamUsage, Vec<u8>, RawCapture, Option<String>, StreamTiming) + Send + 'static,
 {
     let native_responses = upstream.extensions().get::<crate::routing::BackendGroup>()
@@ -1636,6 +1641,9 @@ where
                     timing.on_chunk();
                     for frame in events.frames(&chunk, false) {
                         usage.observe_relay(&frame, &mut timing, boundary.as_mut());
+                        if let Ok(event) = frame.text() {
+                            on_event(&event);
+                        }
                     }
                     // Backpressure: bounded channel; client disconnect drops
                     // the receiver and we stop polling upstream. Send FIRST,
