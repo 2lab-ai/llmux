@@ -12,14 +12,7 @@ pub async fn run(args: PoolArgs, remote: Option<String>) -> Result<(), CliError>
     let endpoint = resolve_endpoint(remote.as_deref(), &config)?;
     match args.command {
         PoolCommand::Assign(assign) => {
-            let pool = match parse_target(&assign.pool)? {
-                Target::Shared => crate::scheduler::PoolId::SHARED.to_string(),
-                Target::Named(name) => name,
-                Target::Key(selector) => {
-                    let keys = get(&endpoint, "/llmux/keys").await?;
-                    crate::scheduler::PoolId::for_key(&resolve_id_in(&keys, &selector)?).0
-                }
-            };
+            let pool = pool_id(&endpoint, &assign.pool).await?;
             let until = assign.until.as_deref().map(parse_until).transpose()?;
             let body = serde_json::json!({
                 "account": assign.account,
@@ -50,16 +43,9 @@ pub async fn run(args: PoolArgs, remote: Option<String>) -> Result<(), CliError>
             Ok(())
         }
         PoolCommand::Mode(args) => {
-            let pool = match parse_target(&args.pool)? {
-                // The daemon refuses it with the reason: shared follows the
-                // scheduler's mode.
-                Target::Shared => crate::scheduler::PoolId::SHARED.to_string(),
-                Target::Named(name) => name,
-                Target::Key(selector) => {
-                    let keys = get(&endpoint, "/llmux/keys").await?;
-                    crate::scheduler::PoolId::for_key(&resolve_id_in(&keys, &selector)?).0
-                }
-            };
+            // The daemon refuses `shared` with the reason: it follows the
+            // scheduler's mode.
+            let pool = pool_id(&endpoint, &args.pool).await?;
             let mode = match args.mode {
                 PoolModeSetting::Default => Some("default"),
                 PoolModeSetting::RoundRobin => Some("round-robin"),
@@ -94,6 +80,19 @@ pub async fn run(args: PoolArgs, remote: Option<String>) -> Result<(), CliError>
             Ok(())
         }
     }
+}
+
+/// The id of the pool the POOL argument `arg` names. A key's name is looked up
+/// on the daemon.
+async fn pool_id(endpoint: &super::Endpoint, arg: &str) -> Result<String, CliError> {
+    Ok(match parse_target(arg)? {
+        Target::Shared => crate::scheduler::PoolId::SHARED.to_string(),
+        Target::Named(name) => name,
+        Target::Key(selector) => {
+            let keys = get(endpoint, "/llmux/keys").await?;
+            crate::scheduler::PoolId::for_key(&resolve_id_in(&keys, &selector)?).0
+        }
+    })
 }
 
 /// What `llmux pool assign` was asked to move the account into.

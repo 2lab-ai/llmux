@@ -24,7 +24,7 @@ use tokio_stream::StreamExt;
 
 use super::super::sse::{event_data, EventBuffer, SseTransform, StreamUsage, Unconfirmed};
 use super::{error, error_object, Method};
-use crate::proxy::ingress::{Capture, MessageTools, ToolUpdate};
+use crate::proxy::ingress::{error_message, Capture, MessageTools, ToolUpdate};
 
 /// One genai SSE frame.
 fn frame(value: &Value) -> Vec<u8> {
@@ -137,6 +137,18 @@ impl FromMessages {
         usage
     }
 
+    /// The text of a block or a delta, when it has any.
+    fn text(&mut self, out: &mut Vec<Value>, text: &Value, thought: bool) {
+        let Some(text) = text.as_str().filter(|t| !t.is_empty()) else {
+            return;
+        };
+        let mut part = json!({"text": text});
+        if thought {
+            part["thought"] = true.into();
+        }
+        self.part(out, part);
+    }
+
     fn part(&mut self, out: &mut Vec<Value>, part: Value) {
         if !self.held_parts.is_empty()
             || (self.malformed_tool.is_some() && part.get("functionCall").is_some())
@@ -204,16 +216,8 @@ impl FromMessages {
             "content_block_start" => {
                 let block = &v["content_block"];
                 match block["type"].as_str() {
-                    Some("text") => {
-                        if let Some(text) = block["text"].as_str().filter(|t| !t.is_empty()) {
-                            self.part(out, json!({"text": text}));
-                        }
-                    }
-                    Some("thinking") => {
-                        if let Some(text) = block["thinking"].as_str().filter(|t| !t.is_empty()) {
-                            self.part(out, json!({"text": text, "thought": true}));
-                        }
-                    }
+                    Some("text") => self.text(out, &block["text"], false),
+                    Some("thinking") => self.text(out, &block["thinking"], true),
                     Some("tool_use") => {
                         self.calls.insert(
                             index,
@@ -233,16 +237,8 @@ impl FromMessages {
                 // arguments need their open `tool_use` block.
                 let delta = &v["delta"];
                 match delta["type"].as_str() {
-                    Some("text_delta") => {
-                        if let Some(text) = delta["text"].as_str().filter(|t| !t.is_empty()) {
-                            self.part(out, json!({"text": text}));
-                        }
-                    }
-                    Some("thinking_delta") => {
-                        if let Some(text) = delta["thinking"].as_str().filter(|t| !t.is_empty()) {
-                            self.part(out, json!({"text": text, "thought": true}));
-                        }
-                    }
+                    Some("text_delta") => self.text(out, &delta["text"], false),
+                    Some("thinking_delta") => self.text(out, &delta["thinking"], true),
                     Some("input_json_delta") => {
                         if let (ToolUpdate::Fragment(part), Some(call)) =
                             (update, self.calls.get_mut(&index))
@@ -594,11 +590,7 @@ async fn adapt_error(response: Response, capture: Option<Capture>) -> Response {
         .await
         .unwrap_or_default();
     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let detail = value
-        .pointer("/error/message")
-        .and_then(Value::as_str)
-        .or_else(|| value["detail"].as_str())
-        .or_else(|| value["message"].as_str())
+    let detail = error_message(&value)
         .map(str::to_string)
         .unwrap_or_else(|| {
             let text = String::from_utf8_lossy(&bytes);

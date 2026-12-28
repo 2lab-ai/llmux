@@ -677,6 +677,13 @@ mod sibling_calls {
     }
 }
 
+/// The reason in an upstream's error body, wherever that backend puts it.
+pub(super) fn error_message(body: &serde_json::Value) -> Option<&str> {
+    ["/error/message", "/detail", "/message"]
+        .iter()
+        .find_map(|at| body.pointer(at)?.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

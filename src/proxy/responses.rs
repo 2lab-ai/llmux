@@ -1289,12 +1289,7 @@ pub async fn adapt(mut response: Response, request: Value, capture: Option<Captu
             .await
             .unwrap_or_default();
         let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        let detail = v
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .or_else(|| v["detail"].as_str())
-            .or_else(|| v["message"].as_str())
-            .unwrap_or("llmux upstream failure");
+        let detail = super::ingress::error_message(&v).unwrap_or("llmux upstream failure");
         let detail = super::logging::mask_credentials(detail);
         let body = error_body(&detail, v.pointer("/error/code").and_then(Value::as_str));
         let mut out = error_reply(status, body.clone());
