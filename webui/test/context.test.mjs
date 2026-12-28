@@ -86,6 +86,16 @@ test('the client label follows the protocol but raw Responses uses the public ca
   assert.equal(alternate.context.window, 500000);
 });
 
+test('Claude Code on a Codex model is full where the backend refuses more, however it was started', () => {
+  // Without the settings document of `llmux run` the client assumes 1M; the backend still ends there.
+  for (const context_model of ['gpt-6.3-astra', 'gpt-6.3-astra[1m]', 'astra']) {
+    const at = input => card(row(1, 'gpt-6.3-astra', input, { group: 'codex', context_model, endpoint: 'anthropic' }));
+    assert.equal(at(300000).context.window, 872000, context_model);
+    const last = at(910000); // the largest prompt that was accepted
+    assert.ok(last.context.pct > 1 && last.flags.some(f => f.id === 'context'), context_model);
+  }
+});
+
 async function replay(t, ix, turn, kind = 'user') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmux-context-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

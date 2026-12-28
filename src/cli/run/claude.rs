@@ -91,7 +91,8 @@ fn compact_windows(models: &[CatalogRow], own: &[serde_json::Value]) -> BTreeMap
 /// Catalog order is preserved. `None` when no row remains (an empty or
 /// gemini-only catalog) — there is no lineup to inject, and an empty
 /// `options` array would only add noise. `windows` ride along as
-/// `modelSettings`.
+/// `modelSettings`. The catalog is a fixed list, so the document stays small:
+/// 6.5 KB for all of it, where Linux takes 128 KiB in one argument.
 fn model_picker_settings(models: &[CatalogRow], windows: BTreeMap<String, u64>) -> Option<String> {
     let options: Vec<PickerOption> = models
         .iter()

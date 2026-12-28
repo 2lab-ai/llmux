@@ -309,18 +309,23 @@ async fn claude_code_learns_where_each_model_ends() {
     let dir = proxy._tmp.path();
     stub_client(dir, "claude");
     let (home, project) = (dir.join("home"), dir.join("project"));
-    std::fs::create_dir_all(home.join(".claude")).unwrap();
-    std::fs::create_dir_all(project.join(".claude")).unwrap();
-    std::fs::create_dir(project.join(".git")).unwrap();
+    for sub in [
+        home.join(".claude"),
+        project.join(".claude"),
+        project.join(".git"),
+        project.join("src"),
+    ] {
+        std::fs::create_dir_all(sub).unwrap();
+    }
     const ALL: [Option<u64>; 3] = [Some(872_000), Some(500_000), Some(500_000)];
-    let grok = |window: u64| json!({"modelSettings":{"grok":{"autoCompactWindow":window}}});
-    let mut user = grok(450_000);
-    user["autoCompactWindow"] = json!(800_000);
-    let files = [user, grok(600_000), grok(400_000)].map(|file| file.to_string());
-    let [user, project_file, local] = files.each_ref().map(String::as_str);
-    let (none, broken) = ("", "{broken");
+    let user =
+        r#"{"autoCompactWindow":800000,"modelSettings":{"grok":{"autoCompactWindow":450000}}}"#;
+    let project_file = r#"{"modelSettings":{"grok":{"autoCompactWindow":600000}}}"#;
+    let local = r#"{"modelSettings":{"grok":{"autoCompactWindow":400000}}}"#;
+    let (none, small, broken) = ("", r#"{"autoCompactWindow":250000}"#, "{broken");
     for (files, args, windows) in [
         ([none; 3], "", ALL),
+        ([small, none, none], "", [None; 3]),
         // The user's own windows stay, except where the provider ends before. The
         // nearest file decides: its 600k are more than Grok has, its 400k less.
         (
@@ -331,7 +336,7 @@ async fn claude_code_learns_where_each_model_ends() {
         ([user, project_file, local], "", [None, None, Some(500_000)]),
         // Only the files that this launch loads.
         (
-            [user, project_file, none],
+            [user, project_file, broken],
             "--setting-sources=user",
             [None, None, Some(500_000)],
         ),
@@ -355,7 +360,7 @@ async fn claude_code_learns_where_each_model_ends() {
             }
         }
         let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_llmux"))
-            .current_dir(&project)
+            .current_dir(project.join("src"))
             .env_clear()
             .env("PATH", dir)
             .env("HOME", &home)
@@ -376,8 +381,8 @@ async fn claude_code_learns_where_each_model_ends() {
             .and_then(|settings| serde_json::from_str(settings).ok())
             .unwrap_or_else(|| panic!("{stdout}{stderr}"));
         assert_ne!(document["modelPicker"]["options"][0]["model"], Value::Null);
-        let warned = stderr.contains("context windows not injected");
-        assert_eq!(warned, windows == [None; 3], "{stderr}");
+        let unread = files[0] == broken && args.is_empty();
+        assert_eq!(stderr.contains("windows not injected"), unread, "{stderr}");
         let window = |model: &str| document["modelSettings"][model]["autoCompactWindow"].as_u64();
         assert_eq!(
             ["gpt-6.3-astra", "grok", "grok-4.7"].map(window),
