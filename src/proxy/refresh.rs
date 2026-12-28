@@ -56,6 +56,9 @@ struct Job {
     /// that changes in another way while the job runs still has this one, and
     /// a second grant would get the login revoked.
     refresh_token: String,
+    /// The credential it was started with. Its success is good for everybody
+    /// with the token; anything else only for callers with this credential.
+    credential: AccountFingerprint,
     done: watch::Receiver<Option<Done>>,
     task: AbortHandle,
 }
@@ -66,20 +69,21 @@ struct Done {
 }
 
 impl Job {
-    /// Whether a caller may still take this job's outcome. A success is over
-    /// once it is in the pool: whoever asks later holds a retired credential.
-    fn is_open(&self) -> bool {
-        match &*self.done.borrow() {
-            Some(done) => {
-                let failed = matches!(
-                    done.outcome,
-                    RefreshOutcome::Permanent { .. } | RefreshOutcome::Failed { .. }
-                );
-                failed && done.at.elapsed() < FAILURE_REUSE_WINDOW
-            }
-            // An error here means the job died without an outcome.
-            None => self.done.has_changed().is_ok(),
-        }
+    /// An error means the job died without an outcome.
+    fn is_running(&self) -> bool {
+        self.done.borrow().is_none() && self.done.has_changed().is_ok()
+    }
+
+    /// Whether the job failed a moment ago. A success is over once it is in
+    /// the pool: whoever asks later holds a retired credential.
+    fn just_failed(&self) -> bool {
+        self.done.borrow().as_ref().is_some_and(|done| {
+            let failed = matches!(
+                done.outcome,
+                RefreshOutcome::Permanent { .. } | RefreshOutcome::Failed { .. }
+            );
+            failed && done.at.elapsed() < FAILURE_REUSE_WINDOW
+        })
     }
 }
 
@@ -105,47 +109,61 @@ impl RefreshCoalescer {
     /// The outcome of spending `refresh_token`: of the job that is already
     /// doing it, or of the one `start` begins now. Dropping this future stops
     /// the waiting, not the job.
+    ///
+    /// `credential` is the whole credential the caller holds. A job that was
+    /// started with another one and brought no tokens says nothing about this
+    /// one (the token endpoint may have been corrected since), so this one is
+    /// tried after it.
     pub(crate) async fn run<F>(
         &self,
         account: &AccountId,
         refresh_token: &str,
-        start: impl FnOnce() -> F,
+        credential: &AccountFingerprint,
+        start: impl Fn() -> F,
     ) -> RefreshOutcome
     where
         F: Future<Output = RefreshOutcome> + Send + 'static,
     {
-        let mut done = {
-            let mut jobs = self.jobs();
-            jobs.list.retain(Job::is_open);
-            let known = jobs
-                .list
-                .iter()
-                .find(|job| job.account == *account && job.refresh_token == refresh_token);
-            if let Some(job) = known {
-                job.done.clone()
-            } else if jobs.closed {
-                return RefreshOutcome::Failed { status: None };
-            } else {
-                let (sender, done) = watch::channel(None);
-                let work = start();
-                let task = tokio::spawn(async move {
-                    let outcome = work.await;
-                    let at = tokio::time::Instant::now();
-                    sender.send_replace(Some(Done { at, outcome }));
+        loop {
+            let (mut done, same) = {
+                let mut jobs = self.jobs();
+                jobs.list
+                    .retain(|job| job.is_running() || job.just_failed());
+                let known = jobs.list.iter().find(|job| {
+                    job.account == *account
+                        && job.refresh_token == refresh_token
+                        && (job.is_running() || job.credential == *credential)
                 });
-                jobs.list.push(Job {
-                    account: account.clone(),
-                    refresh_token: refresh_token.to_string(),
-                    done: done.clone(),
-                    task: task.abort_handle(),
-                });
-                done
+                if let Some(job) = known {
+                    (job.done.clone(), job.credential == *credential)
+                } else if jobs.closed {
+                    return RefreshOutcome::Failed { status: None };
+                } else {
+                    let (sender, done) = watch::channel(None);
+                    let work = start();
+                    let task = tokio::spawn(async move {
+                        let outcome = work.await;
+                        let at = tokio::time::Instant::now();
+                        sender.send_replace(Some(Done { at, outcome }));
+                    });
+                    jobs.list.push(Job {
+                        account: account.clone(),
+                        refresh_token: refresh_token.to_string(),
+                        credential: credential.clone(),
+                        done: done.clone(),
+                        task: task.abort_handle(),
+                    });
+                    (done, true)
+                }
+            };
+            // No outcome: the job died, and nothing is known about the token.
+            let _ = done.wait_for(Option::is_some).await;
+            let outcome = done.borrow().as_ref().map(|done| done.outcome.clone());
+            let outcome = outcome.unwrap_or(RefreshOutcome::Failed { status: None });
+            if same || matches!(outcome, RefreshOutcome::Refreshed(_)) {
+                return outcome;
             }
-        };
-        // No outcome: the job died, and nothing is known about the token.
-        let _ = done.wait_for(Option::is_some).await;
-        let outcome = done.borrow().as_ref().map(|done| done.outcome.clone());
-        outcome.unwrap_or(RefreshOutcome::Failed { status: None })
+        }
     }
 
     /// Start no refresh any more and wait for the running ones. Only then may
@@ -258,14 +276,32 @@ mod tests {
         starts: &Arc<AtomicUsize>,
         outcome: RefreshOutcome,
     ) -> RefreshOutcome {
-        let starts = Arc::clone(starts);
-        refresher
-            .run(&account(), token, || async move {
+        refresh_with(refresher, token, "same", starts, outcome).await
+    }
+
+    async fn refresh_with(
+        refresher: &RefreshCoalescer,
+        token: &str,
+        digest: &str,
+        starts: &Arc<AtomicUsize>,
+        outcome: RefreshOutcome,
+    ) -> RefreshOutcome {
+        let job = || {
+            let (starts, outcome) = (Arc::clone(starts), outcome.clone());
+            async move {
                 starts.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 outcome
-            })
-            .await
+            }
+        };
+        let credential = credential(digest);
+        refresher.run(&account(), token, &credential, job).await
+    }
+
+    fn refreshed() -> RefreshOutcome {
+        RefreshOutcome::Refreshed(crate::config::AccountCredential::Apikey {
+            api_key: "stands for any credential".into(),
+        })
     }
 
     const OUTAGE: RefreshOutcome = RefreshOutcome::Failed {
@@ -284,6 +320,37 @@ mod tests {
         assert!(matches!(a, RefreshOutcome::Superseded));
         assert!(matches!(b, RefreshOutcome::Superseded));
         assert!(matches!(other, RefreshOutcome::Failed { .. }));
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+    }
+
+    /// Two callers have the same refresh token and otherwise not the same
+    /// credential. They never spend it at the same time. New tokens are good
+    /// for both; a failure, or a job that found its own credential retired and
+    /// sent nothing, leaves the other one to try.
+    #[tokio::test]
+    async fn a_caller_with_another_credential_shares_only_new_tokens() {
+        for (first, expected_starts) in [
+            (refreshed(), 1),
+            (OUTAGE, 2),
+            (RefreshOutcome::Superseded, 2),
+        ] {
+            let refresher = RefreshCoalescer::new();
+            let starts = Arc::default();
+            let (_, other) = tokio::join!(
+                refresh_with(&refresher, "token", "old", &starts, first),
+                refresh_with(&refresher, "token", "new", &starts, refreshed()),
+            );
+            assert!(matches!(other, RefreshOutcome::Refreshed(_)));
+            assert_eq!(starts.load(Ordering::SeqCst), expected_starts);
+        }
+        // The same after the fact: only the same credential shares a failure.
+        let refresher = RefreshCoalescer::new();
+        let starts = Arc::default();
+        refresh_with(&refresher, "token", "old", &starts, OUTAGE).await;
+        let other = refresh_with(&refresher, "token", "new", &starts, refreshed()).await;
+        assert!(matches!(other, RefreshOutcome::Refreshed(_)));
+        let again = refresh_with(&refresher, "token", "old", &starts, refreshed()).await;
+        assert!(matches!(again, RefreshOutcome::Failed { .. }));
         assert_eq!(starts.load(Ordering::SeqCst), 2);
     }
 
@@ -319,13 +386,18 @@ mod tests {
         let caller = {
             let (refresher, ended) = (Arc::clone(&refresher), Arc::clone(&ended));
             tokio::spawn(async move {
-                let job = || async move {
-                    let _ = started.send(());
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    ended.fetch_add(1, Ordering::SeqCst);
-                    RefreshOutcome::Superseded
+                let started = Mutex::new(Some(started));
+                let job = || {
+                    let (ended, started) = (Arc::clone(&ended), started.lock().unwrap().take());
+                    async move {
+                        let _ = started.expect("one start").send(());
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        ended.fetch_add(1, Ordering::SeqCst);
+                        RefreshOutcome::Superseded
+                    }
                 };
-                refresher.run(&account(), "one", job).await
+                let credential = credential("same");
+                refresher.run(&account(), "one", &credential, job).await
             })
         };
         running.await.expect("the job runs");
@@ -344,16 +416,12 @@ mod tests {
     #[tokio::test]
     async fn a_job_that_outlasts_the_wait_is_stopped() {
         let refresher = Arc::new(RefreshCoalescer::new());
-        let ended = Arc::new(AtomicUsize::new(0));
         let caller = {
-            let (refresher, ended) = (Arc::clone(&refresher), Arc::clone(&ended));
+            let refresher = Arc::clone(&refresher);
             tokio::spawn(async move {
-                let job = || async move {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    ended.fetch_add(1, Ordering::SeqCst);
-                    RefreshOutcome::Superseded
-                };
-                refresher.run(&account(), "one", job).await
+                refresher
+                    .run(&account(), "one", &credential("same"), std::future::pending)
+                    .await
             })
         };
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -362,15 +430,15 @@ mod tests {
         refresher.abort();
         let outcome = caller.await.expect("caller");
         assert!(matches!(outcome, RefreshOutcome::Failed { status: None }));
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        assert_eq!(ended.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn a_job_that_panics_fails_its_callers_and_blocks_nobody() {
         let refresher = RefreshCoalescer::new();
         let died = refresher
-            .run(&account(), "one", || async { panic!("test") })
+            .run(&account(), "one", &credential("same"), || async {
+                panic!("test")
+            })
             .await;
         assert!(matches!(died, RefreshOutcome::Failed { status: None }));
         let starts = Arc::default();

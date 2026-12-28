@@ -66,6 +66,10 @@ still never overwritten. An account that changed in any other way while the
 refresh ran (its Gemini project was found, the file was reloaded) still has the
 spent token, and gets the new ones: before, they were discarded and the login was
 lost. A caller that waited checks the pool once more before it uses a result.
+The pool and the file also change in ONE step now, under the config write lock
+that a reload and a re-login hold for the same two changes. So neither can land
+between them: a reload used to read the old row there and put the spent token
+back into the pool.
 
 **B4 — stale usage poll.** `UsagePoller::poll_account` read the credential,
 awaited the fetch, then recorded usage / an auth failure against whatever the

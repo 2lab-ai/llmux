@@ -98,29 +98,15 @@ fn about_to_expire() -> u64 {
 }
 
 fn tokens(credential: &AccountCredential) -> (String, String) {
-    match credential {
-        AccountCredential::Oauth {
-            access_token,
-            refresh_token,
-            ..
-        }
-        | AccountCredential::Codex {
-            access_token,
-            refresh_token,
-            ..
-        }
-        | AccountCredential::Grok {
-            access_token,
-            refresh_token,
-            ..
-        }
-        | AccountCredential::Gemini {
-            access_token,
-            refresh_token,
-            ..
-        } => (access_token.clone(), refresh_token.clone()),
-        other => panic!("no tokens in {other:?}"),
-    }
+    let (AccountCredential::Oauth { access_token, .. }
+    | AccountCredential::Codex { access_token, .. }
+    | AccountCredential::Grok { access_token, .. }
+    | AccountCredential::Gemini { access_token, .. }) = credential
+    else {
+        panic!("no tokens in {credential:?}");
+    };
+    let refresh_token = credential.refresh_token().expect("a kind that refreshes");
+    (access_token.clone(), refresh_token.to_string())
 }
 
 fn refreshed() -> (String, String) {
@@ -150,22 +136,30 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     panic!("timed out waiting until {what}");
 }
 
-/// Send a turn and hang up while the token endpoint is still working on it.
+/// Wait until `n` requests hold an account, so until they are past the lease.
+async fn in_flight(proxy: &Proxy, n: u32) {
+    let held = || proxy.pool.snapshot().accounts[0].in_flight == n;
+    until(&format!("{n} requests are in flight"), held).await;
+}
+
+/// Send a turn and hang up while the token endpoint holds back its answer.
+/// Returns once the daemon has dropped the request.
 async fn hang_up_during_the_refresh(mock: &MockUpstream, proxy: &Proxy, body: String) {
     let client = reqwest::Client::new();
     tokio::select! {
         _ = post_messages(&client, proxy, &body) => panic!("answered without the token"),
         () = until("the token grant is sent", || mock.token_hits() == 1) => {}
     }
+    in_flight(proxy, 0).await;
 }
 
-/// What the providers were asked to answer, as (path, bearer). The usage reads
-/// of the background poller are GETs, or go to a path of their own.
-fn turns(mock: &MockUpstream) -> Vec<(String, String)> {
+/// The bearer of each turn the provider was asked for. The usage reads of the
+/// background poller are GETs, or go to a path of their own.
+fn turns(mock: &MockUpstream) -> Vec<String> {
     mock.seen()
         .into_iter()
         .filter(|r| r.method == "POST" && r.path != GEMINI_QUOTA_PATH)
-        .map(|r| (r.path, r.authorization.unwrap_or_default()))
+        .map(|r| r.authorization.unwrap_or_default())
         .collect()
 }
 
@@ -175,12 +169,13 @@ fn turns(mock: &MockUpstream) -> Vec<(String, String)> {
 async fn a_client_that_hangs_up_during_a_refresh_does_not_lose_the_new_tokens() {
     for kind in KINDS {
         let mock = MockUpstream::spawn().await;
-        mock.set_token_delay(Duration::from_millis(400));
+        mock.hold_tokens(true);
         mock.set_default(kind.answer());
         let account = kind.account(&mock, "a", about_to_expire());
         let proxy = Proxy::spawn_config(config(&mock, vec![account])).await;
 
         hang_up_during_the_refresh(&mock, &proxy, kind.request()).await;
+        mock.hold_tokens(false);
 
         until(&format!("{kind:?}: the pool has the new tokens"), || {
             in_pool(&proxy.pool, "a") == refreshed()
@@ -207,10 +202,6 @@ async fn shutdown_waits_for_a_refresh_whose_client_is_gone() {
     let mut proxy = Proxy::spawn_config(config(&mock, vec![account])).await;
 
     hang_up_during_the_refresh(&mock, &proxy, Kind::Grok.request()).await;
-    until("the request is gone", || {
-        proxy.pool.snapshot().accounts[0].in_flight == 0
-    })
-    .await;
     let stopped = reqwest::Client::new()
         .post(proxy.url("/llmux/shutdown"))
         .header("x-api-key", E2E_ADMIN_KEY)
@@ -252,8 +243,7 @@ async fn grok_401_refreshes_once_and_retries() {
         .contains("message_stop"));
 
     assert_eq!(mock.token_hits(), 1, "exactly one refresh");
-    let bearers: Vec<_> = turns(&mock).into_iter().map(|(_, bearer)| bearer).collect();
-    assert_eq!(bearers, ["Bearer at-a", "Bearer at-refreshed"]);
+    assert_eq!(turns(&mock), ["Bearer at-a", "Bearer at-refreshed"]);
     assert!(proxy.pool.snapshot().accounts[0].healthy, "never benched");
     assert_eq!(on_disk(&proxy, "a"), refreshed());
 }
@@ -282,7 +272,7 @@ async fn a_401_right_after_a_refresh_does_not_burn_the_new_refresh_token() {
 async fn concurrent_requests_spend_a_refresh_token_once() {
     for kind in KINDS {
         let mock = MockUpstream::spawn().await;
-        mock.set_token_delay(Duration::from_millis(300));
+        mock.hold_tokens(true);
         mock.set_default(kind.answer());
         let account = kind.account(&mock, "a", 1_000);
         let proxy = Proxy::spawn_config(config(&mock, vec![account])).await;
@@ -290,19 +280,16 @@ async fn concurrent_requests_spend_a_refresh_token_once() {
         let client = reqwest::Client::new();
         let body = kind.request();
         let turn = || post_messages(&client, &proxy, &body);
-        let (a, b, c, d) = tokio::join!(turn(), turn(), turn(), turn());
+        let all_wait = async {
+            in_flight(&proxy, 4).await;
+            mock.hold_tokens(false);
+        };
+        let (a, b, c, d, ()) = tokio::join!(turn(), turn(), turn(), turn(), all_wait);
         for response in [a, b, c, d] {
             assert_eq!(response.status(), 200, "{kind:?}");
         }
         assert_eq!(mock.token_hits(), 1, "{kind:?}: one grant for all requests");
-        let turns = turns(&mock);
-        assert_eq!(turns.len(), 4, "{kind:?}: {turns:?}");
-        assert!(
-            turns
-                .iter()
-                .all(|(_, bearer)| bearer == "Bearer at-refreshed"),
-            "{kind:?}: {turns:?}"
-        );
+        assert_eq!(turns(&mock), ["Bearer at-refreshed"; 4], "{kind:?}");
         assert_eq!(on_disk(&proxy, "a"), refreshed(), "{kind:?}");
     }
 }
@@ -312,7 +299,7 @@ async fn concurrent_requests_spend_a_refresh_token_once() {
 async fn a_background_refresh_and_a_request_share_one_grant() {
     for kind in KINDS {
         let mock = MockUpstream::spawn().await;
-        mock.set_token_delay(Duration::from_millis(500));
+        mock.hold_tokens(true);
         mock.set_default(kind.answer());
         let account = kind.account(&mock, "a", about_to_expire());
         let mut config = config(&mock, vec![account]);
@@ -321,9 +308,15 @@ async fn a_background_refresh_and_a_request_share_one_grant() {
         // The first pass runs at startup; nobody has sent a request yet.
         until("the background grant is sent", || mock.token_hits() == 1).await;
 
-        let turn = post_messages(&reqwest::Client::new(), &proxy, &kind.request()).await;
+        let (client, body) = (reqwest::Client::new(), kind.request());
+        let both_wait = async {
+            in_flight(&proxy, 1).await;
+            mock.hold_tokens(false);
+        };
+        let (turn, ()) = tokio::join!(post_messages(&client, &proxy, &body), both_wait);
         assert_eq!(turn.status(), 200, "{kind:?}");
         assert_eq!(mock.token_hits(), 1, "{kind:?}: the request joined it");
+        assert_eq!(turns(&mock), ["Bearer at-refreshed"], "{kind:?}");
         assert_eq!(on_disk(&proxy, "a"), refreshed(), "{kind:?}");
     }
 }
