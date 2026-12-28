@@ -463,11 +463,11 @@ async fn adapt_error(
     out
 }
 
-/// Whether a `content-type` names JSON, whatever its case and its parameters.
+/// Whether a `content-type` names JSON (`application/json`, `text/json`,
+/// `…/problem+json`), whatever its case and its parameters.
 fn is_json(content_type: &str) -> bool {
-    let kind = content_type.split(';').next().unwrap_or_default().trim();
-    let kind = kind.to_ascii_lowercase();
-    kind == "application/json" || kind.ends_with("+json")
+    let kind = content_type.split(';').next().unwrap_or_default();
+    kind.trim().to_ascii_lowercase().ends_with("json")
 }
 
 #[cfg(test)]
@@ -970,7 +970,7 @@ mod tests {
             ),
             (as_text, String::new(), nameless, Value::Null),
             (
-                as_json,
+                "text/json",
                 r#"{"debug":{"host":"internal""#.into(),
                 nameless,
                 Value::Null,

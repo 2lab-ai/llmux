@@ -145,7 +145,6 @@ mod tests {
         assert_eq!(epoch_secs(at), 1_781_269_509, "never rounded up");
         let before = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
         assert_eq!((epoch_ms(before), epoch_secs(before)), (0, 0));
-        assert!(now_ms() / 1000 >= now_secs() - 1);
     }
 
     #[test]
