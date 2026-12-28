@@ -1867,6 +1867,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_a_days_own_file_counts_as_a_partition() {
+        let dir = tmp();
+        for name in [
+            "2026-12-28.sqlite3",
+            "2026-12-27.sqlite3",
+            "2026-12-28.sqlite3-wal",
+            "notes.sqlite3",
+            "2026-12-26",
+        ] {
+            fs::write(dir.join(name), "").expect("file");
+        }
+        assert_eq!(days_in(&dir), ["2026-12-27", "2026-12-28"]);
+        assert!(days_in(&dir.join("missing")).is_empty());
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
     const DAY_MS: u64 = 86_400_000;
     // 2026-10-27T03:00:00Z
     const T0: u64 = 1_793_070_000_000;

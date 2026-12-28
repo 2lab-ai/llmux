@@ -69,3 +69,66 @@ pub(super) fn split_upstream(upstream: &str) -> Result<(&str, &str), &'static st
     }
     Ok(raw.split_at(path))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_upstream_is_split_or_refused_with_the_reason() {
+        for (upstream, parts) in [
+            (
+                " HTTPS://host.test:8443/a/b/ ",
+                ("HTTPS://host.test:8443", "/a/b/"),
+            ),
+            ("http://127.0.0.1:1", ("http://127.0.0.1:1", "")),
+        ] {
+            assert_eq!(split_upstream(upstream), Ok(parts));
+        }
+        for (upstream, why) in [
+            (
+                "https://host.test/?next=/codex",
+                "query or fragment present",
+            ),
+            ("https://host.test/#/codex", "query or fragment present"),
+            ("ftp://host.test/codex", "not an http(s) url"),
+            ("https:///codex", "empty authority"),
+            ("https://user:pw@host.test/codex", "credentials in the url"),
+        ] {
+            assert_eq!(split_upstream(upstream), Err(why), "{upstream}");
+        }
+    }
+
+    /// A server that answers every request with `status` and `body`.
+    async fn answering(status: u16, body: &'static str) -> String {
+        let answer = move || async move { (http::StatusCode::from_u16(status).unwrap(), body) };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(
+            async move { axum::serve(listener, axum::Router::new().fallback(answer)).await },
+        );
+        url
+    }
+
+    #[tokio::test]
+    async fn only_a_successful_answer_is_a_document() {
+        let client = reqwest::Client::new();
+        let body = read(client.get(answering(200, "{}").await)).await;
+        assert!(matches!(body, Ok(body) if &body[..] == b"{}"));
+        // A document next to an error status is not a reading.
+        let refused = read(client.get(answering(403, "{}").await)).await;
+        assert!(matches!(refused, Err(NoBody::Status(status)) if status == 403));
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_names_its_class_and_not_its_address() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = format!("http://{}/secret", listener.local_addr().unwrap());
+        drop(listener);
+        let failed = read(reqwest::Client::new().get(closed)).await;
+        assert!(matches!(
+            failed,
+            Err(NoBody::Transport("could not connect to the upstream"))
+        ));
+    }
+}

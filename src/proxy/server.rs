@@ -7886,6 +7886,46 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_revoked_key_takes_no_further_edit() {
+        let dir = TempDir::new();
+        let state = endpoint_state(&dir.path().join("llmux.json"), Vec::new());
+        let (key, _) = state
+            .issue_client_key("pc-a", None, crate::config::ClientKeyKind::Default, false)
+            .expect("issue");
+        state.revoke_client_key(&key.id).expect("revoke");
+        for edit in [
+            state.revoke_client_key(&key.id).map(drop),
+            state.set_client_key_suspended(&key.id, false).map(drop),
+            state.rotate_client_key(&key.id).map(drop),
+        ] {
+            assert!(matches!(edit, Err(KeyAdminError::NotFound)), "{edit:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_config_write_says_why() {
+        use crate::config::ConfigError;
+        for (err, status, reason) in [
+            (ConfigError::AccountConflict, 409, "account changed"),
+            (
+                ConfigError::NoConfigDir,
+                503,
+                "config persistence disabled; cannot pause account",
+            ),
+            (
+                ConfigError::PersistenceUnavailable,
+                500,
+                "config write failed: no config path — persistence unavailable",
+            ),
+        ] {
+            let response = config_refused(err, "pause account");
+            assert_eq!(response.status(), status, "{reason}");
+            let body = response_json(response).await;
+            assert_eq!(body["error"]["message"], reason, "{body}");
+        }
+    }
+
     /// Last-active-admin guard: with no legacy key configured, the final
     /// admin client key can be neither suspended nor revoked (fail-open /
     /// self-lockout guard); a second admin unblocks the first.

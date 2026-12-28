@@ -313,6 +313,21 @@ pub async fn send(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_working_folder_is_private_and_new() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("llmux-sdk-dir-{}", ulid::Ulid::new()));
+        private_dir(&path).await.expect("created");
+        let mode = std::fs::metadata(&path).expect("made").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert!(
+            private_dir(&path).await.is_err(),
+            "never an existing folder"
+        );
+        std::fs::remove_dir(&path).expect("cleanup");
+    }
+
     /// The SDK pin lives in three places that must move together: the
     /// installer's cache key and manifest check here, the bridge manifest and
     /// lockfile it installs, and the bridge's own constant. Bumped together

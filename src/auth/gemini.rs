@@ -1049,6 +1049,24 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn g6_a_refused_refresh_keeps_only_the_start_of_a_long_answer() {
+        let page: &'static str = Box::leak("<html>".repeat(ERROR_BODY_CAP).into_boxed_str());
+        for status in [400, 403] {
+            let (addr, _) = mock_server(routes(vec![("/token", vec![(status, page)])])).await;
+            let url = format!("http://{addr}/token");
+            let err = refresh_gemini(&reqwest::Client::new(), &oauth(), &url, "rt")
+                .await
+                .expect_err("refused");
+            let (AuthError::RefreshPermanent { body, .. } | AuthError::TokenEndpoint { body, .. }) =
+                err
+            else {
+                panic!("{status}: {err}");
+            };
+            assert!(body.len() <= ERROR_BODY_CAP + '…'.len_utf8(), "{status}");
+        }
+    }
+
     // ---- G6: 5xx retried ----
     #[tokio::test]
     async fn g6_refresh_retries_a_5xx_then_succeeds() {

@@ -856,4 +856,17 @@ mod tests {
             serde_json::json!({"type":"error","error":{"type":"invalid_request_error","message":"nope"}})
         );
     }
+
+    #[test]
+    fn the_reason_of_an_upstream_error_is_found_in_every_shape() {
+        use serde_json::json;
+        for (body, reason) in [
+            (json!({"error": {"message": "a"}, "detail": "b"}), Some("a")),
+            (json!({"detail": "b", "message": "c"}), Some("b")),
+            (json!({"message": "c"}), Some("c")),
+            (json!({"error": "text"}), None),
+        ] {
+            assert_eq!(error_message(&body), reason, "{body}");
+        }
+    }
 }
