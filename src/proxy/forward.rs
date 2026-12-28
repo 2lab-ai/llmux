@@ -45,10 +45,20 @@ use crate::provider::{
 use crate::routing::BackendGroup;
 use crate::scheduler::select::{self, Decision};
 use crate::scheduler::{
-    affinity, headers as rl_headers, AccountFingerprint, AccountId, Lane, PoolId, PoolSnapshot,
-    DEFAULT_HEURISTIC_COOLDOWN,
+    affinity, headers as rl_headers, AccountFingerprint, AccountId, AccountLease, Lane, PoolId,
+    PoolSnapshot, DEFAULT_HEURISTIC_COOLDOWN,
 };
 use crate::tui::{ActivityEvent, TokenCounts};
+
+mod convert;
+mod lease;
+mod limits;
+mod outgoing;
+
+use convert::{gemini_converter_keys, restore_late_phases, translate_converter};
+use lease::Ready;
+use limits::{Tries, Walk};
+use outgoing::{Answered, Outgoing};
 
 /// Hop-by-hop headers stripped from the client request before forwarding
 /// (FR1; the set teamclaude strips).
@@ -68,90 +78,12 @@ pub const HOP_BY_HOP_HEADERS: [&str; 9] = [
 /// itself, with the request's number: the dashboard does not log it again.
 pub(crate) const NO_ANSWER: &str = "transient error on";
 
-/// 429s with `retry-after` at or under this wait on the SAME account.
-const SAME_ACCOUNT_WAIT_MAX: Duration = Duration::from_secs(5);
-
-/// Bound on same-account 429 waits per request.
-const MAX_SAME_ACCOUNT_WAITS: u32 = 2;
-
 /// OAuth tokens expiring within this window are refreshed before use.
 const REFRESH_AHEAD_MS: u64 = 5 * 60 * 1000;
 
 /// `retry-after` surfaced to the client when the pool is exhausted and no
 /// reset is known (Node default).
 const DEFAULT_CLIENT_RETRY_AFTER_SECS: u64 = 60;
-
-/// When the pool is only cooldown-blocked and the soonest park expires within
-/// this bound, wait it out inside the request instead of failing (issue #71
-/// F5). Bounds each INDIVIDUAL grace park — longer recoveries belong to the
-/// client's own retry (the transient 502 tells it to).
-const MAX_EXHAUST_PARK: Duration = Duration::from_secs(3);
-
-/// Total in-request grace-park budget (issue #71 F5, extended). A single park
-/// proved insufficient under a multi-second org-level 429 burst (2026-07-10
-/// incident: one fable-5 request swept all 8 claude accounts in ~5s, the one
-/// 3s grace park woke into a still-parked pool, and the client saw 502 pairs).
-/// Cooldowns free account by account, so riding out such a burst takes
-/// CONSECUTIVE short parks; they accumulate up to this budget before the
-/// request falls back to the deliberate transient 502 (unchanged semantics —
-/// that 502 stays the terminal answer once waiting stops being cheap).
-const EXHAUST_PARK_BUDGET: Duration = Duration::from_secs(20);
-
-/// Grace-park policy for a cooldown-blocked pool (issue #71 F5 + budget):
-/// park only while recovery is imminent (`min_expiry` within
-/// [`MAX_EXHAUST_PARK`]) AND completing THIS park keeps the request within its
-/// [`EXHAUST_PARK_BUDGET`]. The budget is a hard cap on TOTAL parked time, so
-/// the check is pre-emptive: `already_parked + min_expiry` must fit. We refuse
-/// (rather than clamp to the remaining budget) because `min_expiry` is the
-/// soonest a cooldown lifts — a shorter sleep would wake into a still-locked
-/// pool, pure waste that only delays the transient 502. Pure, so the budget
-/// policy is unit-testable without a 20-second sleep.
-fn should_park_exhausted(min_expiry: Duration, already_parked: Duration) -> bool {
-    min_expiry <= MAX_EXHAUST_PARK && already_parked + min_expiry <= EXHAUST_PARK_BUDGET
-}
-
-/// Grace-park policy for a COMPLETED retry-after-less 429 sweep (2026-07-13T23:01Z
-/// incident). A non-Fable burst never reaches the cooldown-blocked path above:
-/// `heuristic_degraded_mode_in` keeps leasing through the Heuristic cooldowns the
-/// sweep just recorded, so the pool never goes `Exhausted` and `should_park_
-/// exhausted`'s trigger never fires — the request instead hammers all in-group
-/// accounts 429→switch→429 with no sleep and 502s in seconds, while the upstream
-/// burst clears ~20-30s later (measured: 1 opus-4-8 request, 8 accounts, 13 hops
-/// in ~8s). Once the forward loop detects the completed sweep it paces for
-/// [`sweep_park_duration`]: the full [`DEFAULT_HEURISTIC_COOLDOWN`] (the soonest
-/// a heuristic park lifts) plus a clock margin.
-/// Same budget philosophy as [`should_park_exhausted`]: park only while the
-/// accumulated parked time stays within [`EXHAUST_PARK_BUDGET`], and REFUSE
-/// (never clamp) past it — a shorter sleep would just wake into a still-bursting
-/// pool. The check adds the full [`sweep_park_duration`] (the park actually
-/// taken), not the bare cooldown: the budget is shared with the grace parks
-/// above, so `already_parked` can sit anywhere and the cap must hold exactly.
-/// Pure, so the budget cutoff is unit-testable without an 8-second sleep.
-fn should_park_swept(already_parked: Duration) -> bool {
-    already_parked + sweep_park_duration() <= EXHAUST_PARK_BUDGET
-}
-
-/// Extra time a completed-sweep park waits past the heuristic cooldown it is
-/// pacing on (issue #199). The cooldown is recorded and checked on the WALL
-/// clock (`cooldown_until = SystemTime::now() + DEFAULT_HEURISTIC_COOLDOWN`,
-/// then `cooldown_until > SystemTime::now()` in the eligibility gate), but the
-/// park sleeps on tokio's MONOTONIC clock. The two drift: on the dev Mac
-/// (2026-10-14, six 8s windows) the wall clock advanced 107-109us LESS than the
-/// monotonic clock per 8s (~13.5 ppm), so a park of exactly the cooldown could
-/// wake while the wall clock still read the account as cooling, and the reprobe
-/// re-detected the sweep after one hop instead of two. 50ms sits far above
-/// that lag and above the NTP slew bound (500 ppm x 8s = 4ms), and is noise
-/// against an 8s pace. A wall-clock STEP (manual set, NTP step) is not covered;
-/// no finite margin could be.
-const SWEEP_PARK_CLOCK_MARGIN: Duration = Duration::from_millis(50);
-
-/// Length of one completed-sweep park: [`DEFAULT_HEURISTIC_COOLDOWN`] plus
-/// [`SWEEP_PARK_CLOCK_MARGIN`], so the wall-clock cooldowns the sweep recorded
-/// have expired when the monotonic sleep ends. Pure, so the invariant is
-/// unit-testable without an 8-second sleep.
-fn sweep_park_duration() -> Duration {
-    DEFAULT_HEURISTIC_COOLDOWN + SWEEP_PARK_CLOCK_MARGIN
-}
 
 /// Classification of an upstream response/failure, driving the retry
 /// decision table in the architecture doc.
@@ -1537,10 +1469,43 @@ fn invalid_request_response(
     account: &AccountId,
     message: &str,
 ) -> Response {
+    own_error(
+        state,
+        ctx,
+        account,
+        (StatusCode::BAD_REQUEST, "invalid_request_error"),
+        message,
+    )
+}
+
+/// The 502 of a request that llmux could not bring to an answer.
+fn bad_gateway(
+    state: &AppState,
+    ctx: &mut ForwardContext,
+    account: &AccountId,
+    message: &str,
+) -> Response {
+    own_error(
+        state,
+        ctx,
+        account,
+        (StatusCode::BAD_GATEWAY, "proxy_error"),
+        message,
+    )
+}
+
+/// An error that is llmux's own, not the backend's: logged, finished, answered.
+fn own_error(
+    state: &AppState,
+    ctx: &mut ForwardContext,
+    account: &AccountId,
+    (status, kind): (StatusCode, &str),
+    message: &str,
+) -> Response {
     ctx.log(format!("=== ERROR ===\n{message}"));
     ctx.flush_log(state);
-    ctx.emit_finished(state, Some(account), StatusCode::BAD_REQUEST, None);
-    error_response(StatusCode::BAD_REQUEST, "invalid_request_error", message)
+    ctx.emit_finished(state, Some(account), status, None);
+    error_response(status, kind, message)
 }
 
 /// Which translator's compatibility check [`compatibility_gate`] runs.
@@ -1554,6 +1519,23 @@ enum CompatTarget {
     },
     /// The gemini Cloud Code translation (`/v1/messages` only).
     Gemini,
+}
+
+impl CompatTarget {
+    /// Only the endpoints these accounts actually serve are gated; anything else
+    /// falls through to the 501. Gemini runs its own translator's check on
+    /// `/v1/messages` only (its count stays the legacy local estimate).
+    fn of(served: BackendGroup, path: &str, count_tokens: bool) -> Option<Self> {
+        let messages = path == "/v1/messages";
+        match responses_flavor(served) {
+            Some(flavor) if count_tokens || messages => Some(Self::Responses {
+                flavor,
+                count_tokens,
+            }),
+            None if served == BackendGroup::Gemini && messages => Some(Self::Gemini),
+            _ => None,
+        }
+    }
 }
 
 /// The pre-refresh compatibility gate for one codex/grok/gemini request.
@@ -1623,14 +1605,7 @@ fn compatibility_gate(
         // taxonomy for it.
         Err(err) => {
             let message = format!("{group} request validation failed: {err}");
-            ctx.log(format!("=== ERROR ===\n{message}"));
-            ctx.flush_log(state);
-            ctx.emit_finished(state, Some(account), StatusCode::BAD_GATEWAY, None);
-            return Err(Box::new(error_response(
-                StatusCode::BAD_GATEWAY,
-                "proxy_error",
-                &message,
-            )));
+            return Err(Box::new(bad_gateway(state, ctx, account, &message)));
         }
     };
     if ctx
@@ -2299,60 +2274,19 @@ async fn wait_for_first_main(state: &AppState, tenant: Option<&str>, body: &serd
     }
 }
 
-/// The upstream request for a native-ingress body on the backend that serves
-/// it natively ([`ingress::native_group`]), with the endpoint it goes to and
-/// how its answer is relayed (`translate_stream`): Responses goes to the
-/// Codex subscription gateway as Responses and is relayed byte for byte
-/// (`None`); a Gemini API body goes to Cloud Code in its envelope and is
-/// relayed through the transform relay (`Some(true)`), whose
-/// [`TranslateConverter::GenAi`] unwraps the Cloud Code frames and reads the
-/// usage on the way.
-fn native_request(
-    state: &AppState,
-    native: &ingress::NativeInput,
-    credential: &AccountCredential,
-) -> Result<(ProviderRequest, String, Option<bool>), ProviderError> {
-    match native {
-        ingress::NativeInput::Responses(input) => state
-            .codex
-            .build_responses_request(input, credential)
-            .map(|req| (req, state.codex.endpoint().to_string(), None)),
-        ingress::NativeInput::GenAi { model, body, .. } => state
-            .gemini
-            .build_native_request(model, super::genai::effort(body), body, credential)
-            .map(|req| (req, state.gemini.endpoint().to_string(), Some(true))),
-    }
-}
-
+/// Attempts until one has an answer for the client. Each leases an account, makes
+/// its login and the request ready, sends, and reads what the status says
+/// ([`classify`]); what one attempt leaves for the next is in [`Tries`]. The steps
+/// are in [`lease`], [`outgoing`] and [`limits`], the table in
+/// `.prd/02-architecture.md` (§Attempts of one request).
 async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Response {
     let snapshot = state.pool.snapshot();
-    let accounts = snapshot.accounts.len();
-    // Claude Code's per-session "quota" status ping (classify kind `quota`)
-    // gets ONE attempt, no pool sweep and no grace park (Z 2026-07-15,
-    // startup-set bug): the ratelimit headers it wants are per-account anyway,
-    // so failing over 9 accounts for a status probe only fanned one client
-    // ping into a 429 row per account on every session start.
-    let status_probe = ctx.kind.as_deref() == Some("quota");
-    let max_switches = if status_probe { 0 } else { accounts.max(1) };
-    let mut switches = 0usize;
-    let mut same_account_waits = 0u32;
-    // In-request grace parks when the pool is only cooldown-blocked and
-    // recovery is imminent (issue #71 F5): each park waits out the soonest
-    // cooldown (at most MAX_EXHAUST_PARK) and a request may park REPEATEDLY —
-    // an org-level 429 burst frees accounts one by one, so a single park wakes
-    // into a still-parked pool (2026-07-10 incident). The accumulated parked
-    // time is capped by EXHAUST_PARK_BUDGET; past it (or when recovery is not
-    // imminent) the request takes the deliberate transient-502 fallback below.
-    let mut exhaust_parked = Duration::ZERO;
-    let mut exhaust_parks = 0u32;
+    let mut tries = Tries::new(
+        ctx.kind.as_deref() == Some("quota"),
+        snapshot.accounts.len(),
+    );
     // Accounts already granted their one forced post-401 refresh.
     let mut force_refreshed: HashSet<AccountId> = HashSet::new();
-    // Accounts this request has hit with a retry-after-LESS 429 (the None
-    // branch below). When this set covers every leasable candidate the request
-    // has swept the whole pool and must pace, not hammer (2026-07-13 incident;
-    // see `should_park_swept`). Only retry-after-less 429s populate it —
-    // retry-after 429s and other errors are unrelated.
-    let mut swept: HashSet<AccountId> = HashSet::new();
 
     // The pools this request walks, in order (`.prd/28` rule 2, trace T1 3b):
     // read ONCE from the live routing, so an order written mid-request binds
@@ -2390,10 +2324,12 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
     state.trigger_idle_probes(group);
 
     loop {
-        // Live params for every attempt: a setting changed while this request
-        // waited between attempts (save mode turned on, a ceiling moved) must
-        // bind its next lease, as a pause does through the pool state.
-        let params = state.select_params();
+        let walk = Walk {
+            order: &order,
+            group,
+            scope,
+            params: state.select_params(),
+        };
         // 1. Walk the pools: lease the first lane that can serve — the account
         // that holds the request's reasoning when it can serve there (issue
         // #392), else the lane's current (evaluate on demand when none). Every
@@ -2406,88 +2342,18 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .holders(sent_back)
         });
-        let lease = match acquire_walk(state, &order, group, &params, scope, &swept, &holders) {
-            Ok(lease) => {
-                // Forensics for the multi-park path: one quiet line per park
-                // episode when the pool recovered after grace park(s) — never
-                // one line per park.
-                if exhaust_parks > 0 {
-                    tracing::debug!(
-                        parks = exhaust_parks,
-                        parked_ms = exhaust_parked.as_millis() as u64,
-                        "pool recovered after in-request exhaustion grace park(s)"
-                    );
-                    // Reset the episode counter (not the budget) so a later
-                    // fallback logs only its own episode.
-                    exhaust_parks = 0;
+        let lease = match acquire_walk(state, &walk, &tries.swept, &holders) {
+            Ok(lease) => lease,
+            Err(info) => match limits::no_lease(state, ctx, &mut tries, info) {
+                Ok(wait) => {
+                    tokio::time::sleep(wait).await;
+                    continue;
                 }
-                lease
-            }
-            Err(info) => match info.kind {
-                select::ExhaustionKind::CooldownBlocked {
-                    min_expiry,
-                    upstream_mandated: false,
-                } => {
-                    // Transient park, NOT quota exhaustion: the pool recovers
-                    // in seconds. While recovery is imminent, wait it out
-                    // in-request (issue #71 F5) — repeatedly, because a burst
-                    // frees accounts one by one — accumulating parked time up
-                    // to EXHAUST_PARK_BUDGET. Budget spent or recovery not
-                    // imminent → the same transient 502 as the switch-cap
-                    // exit below, so the client retries promptly instead of
-                    // honoring a bogus half-hour retry-after. A status probe
-                    // never parks — the harness wants an answer now, not in
-                    // ~5s, and it retries on its own cadence anyway.
-                    if !status_probe && should_park_exhausted(min_expiry, exhaust_parked) {
-                        exhaust_parked += min_expiry;
-                        exhaust_parks += 1;
-                        tokio::time::sleep(min_expiry).await;
-                        continue;
-                    }
-                    if exhaust_parks > 0 {
-                        tracing::info!(
-                            id = ctx.activity_id,
-                            parks = exhaust_parks,
-                            parked_ms = exhaust_parked.as_millis() as u64,
-                            "exhaustion grace parks did not outlast the burst; answering transient 502"
-                        );
-                    }
-                    ctx.log(
-                        "=== ERROR ===\nall eligible accounts transiently rate-limited".to_string(),
-                    );
-                    ctx.flush_log(state);
-                    state.emit(ActivityEvent::Error {
-                        context: Some("scheduler".into()),
-                        message: format!(
-                            "{} eligible account(s) transiently rate-limited; recovers in ~{}s",
-                            info.eligible,
-                            min_expiry.as_secs().max(1)
-                        ),
-                    });
-                    ctx.emit_finished(state, None, StatusCode::BAD_GATEWAY, None);
-                    return transient_response(
-                        "upstream is temporarily rate-limiting (not a usage limit)",
-                    );
-                }
-                _ => {
-                    // Real exhaustion (quota windows) or upstream-mandated
-                    // retry-after parks: a 429 carrying the honest wait —
-                    // `info.retry_after` is the soonest recovery over the
-                    // walked lanes ([`combine_exhaustion`]): mandated park
-                    // expiries and window resets.
-                    ctx.log("=== ERROR ===\nall accounts exhausted".to_string());
-                    ctx.flush_log(state);
-                    state.emit(ActivityEvent::Error {
-                        context: Some("scheduler".into()),
-                        message: format!("all {} in-scope account(s) exhausted", info.eligible),
-                    });
-                    ctx.emit_finished(state, None, StatusCode::TOO_MANY_REQUESTS, None);
-                    return exhausted_response(info.retry_after, info.eligible);
-                }
+                Err(response) => return *response,
             },
         };
+        tries.leased();
         let account = lease.account_id().clone();
-        let mut credential = lease.credential().clone();
         // The lane that served the lease, recorded under the lease's own
         // lock: every later scheduler call for this request uses it (trace T1
         // 3d), and the activity rows name its pool.
@@ -2496,7 +2362,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // Routing invariant ([`lease_mismatch`]): a mismatch is a routing bug
         // (the scheduler handed back an out-of-walk, out-of-pool or
         // out-of-group account), never served.
-        let leased_group = BackendGroup::from_kind(credential.kind());
+        let leased_group = BackendGroup::from_kind(lease.credential().kind());
         let mismatch = lease_mismatch(
             &account,
             &lane,
@@ -2511,63 +2377,21 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 account = %account, ?group, ?leased_group, ?lane,
                 "routing bug: leased account does not match the request's lanes"
             );
-            ctx.log(format!("=== ERROR ===\nrouting bug: {mismatch}"));
-            ctx.flush_log(state);
             drop(lease);
-            ctx.emit_finished(
+            ctx.log(format!("routing bug: {mismatch}"));
+            return own_error(
                 state,
-                Some(&account),
-                StatusCode::INTERNAL_SERVER_ERROR,
-                None,
-            );
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "proxy_error",
+                ctx,
+                &account,
+                (StatusCode::INTERNAL_SERVER_ERROR, "proxy_error"),
                 "internal routing error: account/group mismatch",
             );
         }
-        if let Some(home) = holders.first().filter(|home| **home != account) {
-            tracing::info!(
-                id = ctx.activity_id, %home, %account, pool = %lane.pool,
-                "request served away from the account that holds its reasoning; that reasoning is not read"
-            );
-        }
-        // One-line routing trace: model → group → pool → account.
-        tracing::info!(
-            id = ctx.activity_id,
-            model = ctx.model.as_deref().unwrap_or("<none>"),
-            group = group.map(|g| g.as_str()).unwrap_or("legacy"),
-            pool = %lane.pool,
-            account = %account,
-            "routing: model={} -> group={} -> pool={} -> account={}",
-            ctx.model.as_deref().unwrap_or("<none>"),
-            group.map(|g| g.as_str()).unwrap_or("legacy"),
-            lane.pool,
-            account,
-        );
-        // Served (group, model, effort, fast) for in-flight attribution
-        // (req11), see `ForwardContext::routed_meta`.
-        let FinishedMeta {
-            group: served_group,
-            model: served_model,
-            effort: served_effort,
-            fast: served_fast,
-        } = ctx.routed_meta(state, BackendGroup::from_kind(credential.kind()));
-        state.emit(ActivityEvent::RequestRouted {
-            id: ctx.activity_id,
-            account: account.0.clone(),
-            group: served_group,
-            model: served_model,
-            effort: served_effort,
-            fast: served_fast,
-            pool: Some(lane.pool.0.clone()),
-        });
+        lease::announce(state, ctx, group, &lease, holders.first());
 
-        // The group that will serve this request. Computed HERE — before the
-        // refresh — because the compatibility gate below needs it; step 4
-        // reuses the same value (a token refresh never changes a credential's
-        // kind).
-        let served = group.unwrap_or_else(|| BackendGroup::from_kind(credential.kind()));
+        // The group that will serve this request. A token refresh never changes
+        // a credential's kind.
+        let served = group.unwrap_or(leased_group);
         // Backstop for the early Claude Code → gemini gate: routing off (the
         // served group comes from the leased credential) and
         // `on_empty_group="fallback"` (the resolved group differs from the
@@ -2580,629 +2404,109 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         let request_path = ctx.path_query.split('?').next().unwrap_or("").to_string();
         let count_tokens = super::classify::is_token_count(&request_path);
 
-        // 2. Responses compatibility gate (codex/grok), BEFORE the refresh:
-        // a request the flavor cannot carry is answered locally, so a doomed
-        // request never spends a token grant or an upstream call. The count
-        // path is answered here too — it makes no upstream call, so it must
-        // not refresh either (a local estimate is not worth a token grant).
-        // Only the two endpoints these accounts actually serve are gated;
-        // anything else keeps falling through to the 501 in step 4. Gemini
-        // runs its own translator's check on `/v1/messages` only (its count
-        // stays the legacy local estimate in step 4), which also answers a
-        // body the adapter refuses before any refresh or project lookup.
-        let gate = match responses_flavor(served) {
-            Some(flavor) if count_tokens || request_path == "/v1/messages" => {
-                Some(CompatTarget::Responses {
-                    flavor,
-                    count_tokens,
-                })
+        // 2. Compatibility gate, BEFORE the refresh: a request the backend
+        // cannot carry is answered locally, so a doomed request never spends a
+        // token grant, a project lookup or an upstream call. A count makes no
+        // upstream call at all, so it must not refresh either.
+        if let Some(target) = CompatTarget::of(served, &request_path, count_tokens) {
+            let check = match compatibility_gate(state, ctx, &account, served, target) {
+                Ok(check) => check,
+                Err(response) => return *response,
+            };
+            if let Some(prompt) = check.count_prompt {
+                ctx.served_by = Some(served);
+                drop(lease);
+                return match count_prompt(prompt).await {
+                    Ok(estimate) => translate_count_tokens_response(
+                        state,
+                        ctx,
+                        &account,
+                        served,
+                        Some(estimate),
+                    ),
+                    Err(_) => bad_gateway(state, ctx, &account, "local token estimate unavailable"),
+                };
             }
-            None if served == BackendGroup::Gemini && request_path == "/v1/messages" => {
-                Some(CompatTarget::Gemini)
-            }
-            _ => None,
-        };
-        if let Some(target) = gate {
-            match compatibility_gate(state, ctx, &account, served, target) {
-                Ok(check) => {
-                    if let Some(prompt) = check.count_prompt {
-                        ctx.served_by = Some(served);
-                        drop(lease);
-                        let Ok(estimate) = count_prompt(prompt).await else {
-                            ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                            return error_response(
-                                StatusCode::BAD_GATEWAY,
-                                "proxy_error",
-                                "local token estimate unavailable",
-                            );
-                        };
-                        return translate_count_tokens_response(
-                            state,
-                            ctx,
-                            &account,
-                            served,
-                            Some(estimate),
-                        );
-                    }
-                    ctx.compatibility = Some(check.report);
-                }
-                Err(response) => {
-                    drop(lease);
-                    return *response;
-                }
-            }
+            ctx.compatibility = Some(check.report);
         }
-
-        // A legacy retry can switch providers. Only this lease's translation,
-        // report and capture hints belong to the attempt we are about to send.
-        let mut translated = None;
         // Validate and send against the same model and effort, even if the
         // operator changes the pin while this lease refreshes its token.
         let grok_shape =
             (ctx.native.is_some() && served == BackendGroup::Grok).then(|| state.grok.shape());
-        if let Some(native) = &ctx.native {
-            ctx.served_by = Some(served);
-            ctx.native_account = None;
-            ctx.native_upstream = None;
-            ctx.gemini_converter = None;
-            ctx.compatibility = None;
-            let mode = if ctx.responses_input().is_some() {
-                match compatibility_mode(&ctx.headers) {
-                    Ok(mode) => mode,
-                    Err(detail) => return invalid_request_response(state, ctx, &account, &detail),
-                }
-            } else {
-                CompatibilityMode::Compat
+        let translated =
+            match outgoing::messages_of(state, ctx, served, &account, grok_shape.as_ref()) {
+                Ok(translated) => translated,
+                Err(response) => return *response,
             };
-            let mut report = responses_request::CompatibilityReport::default();
-            if ingress::native_group(native) != Some(served) {
-                let prepared = match ingress::messages_request(native, served, &state.gemini) {
-                    Ok(prepared) => prepared,
-                    Err(detail) => return invalid_request_response(state, ctx, &account, &detail),
-                };
-                report = prepared.report;
-                if let (Some(shape), Some(requested)) = (
-                    grok_shape.as_ref(),
-                    native
-                        .responses()
-                        .and_then(|input| input.pointer("/reasoning/effort"))
-                        .and_then(serde_json::Value::as_str),
-                ) {
-                    let (_, effective) =
-                        crate::provider::grok::effective_request_meta(&prepared.body, shape);
-                    if effective.as_deref().unwrap_or("none") != requested {
-                        report.warn("reasoning.effort");
-                    }
-                }
-                translated = Some(prepared.body);
-            } else if ctx
-                .responses_input()
-                .is_some_and(|v| !v["max_output_tokens"].is_null())
-            {
-                // Already validated by Responses decode; native Codex omits it.
-                report.omit("max_output_tokens");
-            }
-            if !report.is_empty() {
-                let report = report.finish();
-                if mode == CompatibilityMode::Strict {
-                    return invalid_request_response(
-                        state,
-                        ctx,
-                        &account,
-                        &format!("backend cannot preserve: {}", report.warnings.join(",")),
-                    );
-                }
-                log_loss(ctx, served, &report);
-                ctx.compatibility = Some(report);
-            }
-        }
+        // A native answer goes back as it is.
+        let serves_native = ctx.native.is_some() && translated.is_none();
 
-        // 3. Proactive refresh: oauth-style tokens (anthropic oauth AND
-        // codex chatgpt tokens) expiring within 5 minutes.
-        if let Some(expires_at_ms) = refreshable_expiry(&credential) {
-            if expiring_soon(expires_at_ms) {
-                match refresh_credential(
-                    state,
-                    &account,
-                    &credential,
-                    lease.fingerprint(),
-                    "request_expiry_refresh",
-                )
-                .await
-                {
-                    RefreshOutcome::Refreshed(fresh) => credential = fresh,
-                    // A re-login replaced this account's credential mid-refresh
-                    // (relogin-trace B2): re-lease so the request goes out with
-                    // what the pool holds NOW, counted like any other retry so
-                    // the loop stays bounded.
-                    RefreshOutcome::Superseded => {
-                        drop(lease);
-                        switches += 1;
-                        if switches > max_switches {
-                            ctx.flush_log(state);
-                            ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                            return error_response(
-                                StatusCode::BAD_GATEWAY,
-                                "proxy_error",
-                                "account retries exhausted (credential replaced during refresh)",
-                            );
-                        }
-                        continue;
-                    }
-                    // No OAuth client configured: nothing was sent and the
-                    // account is fine. Still-valid token → serve with it;
-                    // already expired → answer with the fix, never bench.
-                    RefreshOutcome::Misconfigured { message } => {
-                        state.emit(ActivityEvent::Error {
-                            context: Some("refresh".into()),
-                            message: format!("{account}: {message}"),
-                        });
-                        if expires_at_ms <= now_epoch_ms() {
-                            ctx.log(format!("=== ERROR ===\n{message}"));
-                            ctx.flush_log(state);
-                            ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                            drop(lease);
-                            return error_response(
-                                StatusCode::BAD_GATEWAY,
-                                "proxy_error",
-                                &message,
-                            );
-                        }
-                    }
-                    RefreshOutcome::Permanent {
-                        detail,
-                        status,
-                        cause,
-                    } => {
-                        // Only bench if the dead refresh token is still the
-                        // account's live credential (relogin-trace B1).
-                        state.record_auth_failure(
-                            &account,
-                            lease.fingerprint(),
-                            Some(status),
-                            "proactive refresh permanently rejected",
-                            cause,
-                        );
-                        state.emit(ActivityEvent::Error {
-                            context: Some("refresh".into()),
-                            message: format!(
-                                "{account}: refresh token dead ({detail}); re-login required"
-                            ),
-                        });
-                        drop(lease);
-                        switches += 1;
-                        if switches > max_switches {
-                            ctx.flush_log(state);
-                            ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                            return error_response(
-                                StatusCode::BAD_GATEWAY,
-                                "proxy_error",
-                                "account retries exhausted (token refresh failed)",
-                            );
-                        }
-                        continue;
-                    }
-                    // Transient refresh failure: try the old token; a 401
-                    // lands in the forced-refresh path below.
-                    RefreshOutcome::Failed { .. } => {}
-                }
-            }
-        }
-
-        // 3b. Lazy gemini project (docs/gemini/spec.md §R5): an imported
-        // account has no Cloud Code project until its first request resolves
-        // one via `loadCodeAssist`. Runs AFTER the refresh so the lookup
-        // carries a live access token, and only for a request that goes
-        // upstream (count_tokens is a local estimate, other paths are 501s).
+        // 3. The account's login.
         let goes_upstream = ctx.native.is_some() || request_path == "/v1/messages";
-        let project = if goes_upstream {
-            let lookup = gemini_project::ProjectLookup {
-                client: &state.client,
-                upstream: &state.config.gemini.upstream,
-                user_agent: &state.config.gemini.user_agent,
-                pool: &state.pool,
-                config_path: state.config_path.as_deref(),
-            };
-            gemini_project::ensure_project(&lookup, &account, &credential).await
-        } else {
-            GeminiProject::Ready
-        };
-        match project {
-            GeminiProject::Ready => {}
-            GeminiProject::Resolved {
-                credential: fresh, ..
-            } => credential = fresh,
-            // A re-login replaced the credential mid-lookup: re-lease, the
-            // same bounded retry as a superseded refresh.
-            GeminiProject::Superseded => {
+        let credential = match lease::ready(state, ctx, &lease, goes_upstream).await {
+            Ok(Ready::Go(credential)) => credential,
+            Ok(Ready::LeaseAgain(why)) => {
                 drop(lease);
-                switches += 1;
-                if switches > max_switches {
-                    ctx.flush_log(state);
-                    ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        "proxy_error",
-                        "account retries exhausted (credential replaced during project lookup)",
-                    );
+                if tries.switch() {
+                    continue;
                 }
-                continue;
+                return bad_gateway(state, ctx, &account, why);
             }
-            // Never benched: the account may be fine and the lookup a blip.
-            GeminiProject::Failed(err) => {
-                let message = gemini_project::failure_message(&err);
-                ctx.log(format!("=== ERROR ===\n{message}"));
-                ctx.flush_log(state);
-                state.emit(ActivityEvent::Error {
-                    context: Some("upstream".into()),
-                    message: format!("{account}: {message}"),
-                });
-                ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                drop(lease);
-                return error_response(StatusCode::BAD_GATEWAY, "proxy_error", &message);
-            }
-        }
+            Err(response) => return *response,
+        };
 
         // 4. Non-anthropic accounts (codex, grok, openrouter, gemini) serve the
-        // Messages API only: count_tokens is answered locally with an
-        // estimate (no upstream equivalent); any other endpoint is a clear
+        // Messages API only: a count_tokens the gate did not answer gets the
+        // local estimate (no upstream equivalent), any other endpoint a clear
         // 501.
         //
-        // With routing ON the translate path is driven by the request's GROUP
-        // — which, by the invariant asserted above, always matches the leased
-        // credential's kind. With routing OFF (`group` is `None`) it falls
-        // back to the legacy credential check (translate accounts stay the
-        // cross-group overflow pool). `served` was resolved before the refresh
-        // (the compatibility gate needed it).
-        //
-        // Two INDEPENDENT questions, each owned by an exhaustive predicate on
-        // `BackendGroup` so a new group cannot answer one and silently
-        // inherit the other (see routing.rs — that conflation already cost one
-        // defect in this very feature).
-        //   - needs_body_translation: codex/grok/gemini. OpenRouter serves the
-        //     Anthropic Messages format natively, so it rides the passthrough
-        //     branch below with a different endpoint, credential and a
-        //     `model`-field rewrite — no converter, no SSE transform.
-        //   - serves_messages_only: every non-anthropic group, openrouter
-        //     included — no count_tokens sibling upstream.
-        let is_translate = served.needs_body_translation();
-        let messages_only = served.serves_messages_only();
-        // Record the served provider so the activity log can show the right
+        // `served` records the provider, so the activity log can show the right
         // group/model/effort even on the legacy (routing-off) path.
         ctx.served_by = Some(served);
-        if messages_only && ctx.native.is_none() {
-            let path = request_path.as_str();
+        if served.serves_messages_only() && ctx.native.is_none() {
             if count_tokens {
-                // OpenRouter and gemini: the Responses flavors already
-                // answered their count above (pre-refresh), so this arm is
-                // the unchanged legacy estimate for the groups the
-                // compatibility policy does not cover.
                 drop(lease);
                 return translate_count_tokens_response(state, ctx, &account, served, None);
             }
-            if path != "/v1/messages" {
+            if request_path != "/v1/messages" {
                 drop(lease);
-                ctx.log(format!(
-                    "=== ERROR ===\n{served} account cannot serve {path}"
-                ));
-                ctx.flush_log(state);
-                ctx.emit_finished(state, Some(&account), StatusCode::NOT_IMPLEMENTED, None);
-                return error_response(
-                    StatusCode::NOT_IMPLEMENTED,
-                    "not_supported_error",
-                    &format!("{served} accounts only serve /v1/messages (requested {path})"),
+                return own_error(
+                    state,
+                    ctx,
+                    &account,
+                    (StatusCode::NOT_IMPLEMENTED, "not_supported_error"),
+                    &format!(
+                        "{served} accounts only serve /v1/messages (requested {request_path})"
+                    ),
                 );
             }
         }
 
-        // 5. Rewrite + send via the provider hooks (codex: translate the
-        // Anthropic body into a Responses API request).
-        let rewrite_error = |state: &AppState, ctx: &mut ForwardContext, err: String| {
-            ctx.log(format!("=== ERROR ===\nprovider rewrite failed: {err}"));
-            ctx.flush_log(state);
-            error_response(
-                StatusCode::BAD_GATEWAY,
-                "proxy_error",
-                &format!("request rewrite failed: {err}"),
-            )
+        // 5. Send.
+        let outgoing = match Outgoing::build(
+            state,
+            ctx,
+            served,
+            &account,
+            &credential,
+            translated,
+            grok_shape.as_ref(),
+        ) {
+            Ok(outgoing) => outgoing,
+            Err(response) => return *response,
         };
-        // `Some(client_stream)` marks the translate (codex/grok) transform
-        // path; `None` is the untouched byte-identity passthrough.
-        let mut translate_stream: Option<bool> = None;
-        // A native-ingress body goes to its native backend as it is
-        // ([`ingress::native_group`]); every other backend is handed its
-        // Messages translation and takes the same arm a Messages client would.
-        let serves_native = ctx.native.is_some() && translated.is_none();
-        // `Some` when a Claude conversation goes out as a message thread.
-        let mut threaded: Option<Threaded> = None;
-        let mut shortened: Option<Shortened> = None;
-        let (upstream_req, endpoint) = if let Some(native) = &ctx.native {
-            if let Some(body) = translated {
-                if served == BackendGroup::Claude {
-                    let mut body = body;
-                    shape_claude_sdk_body(&mut body);
-                    (
-                        ProviderRequest {
-                            method: Method::POST,
-                            path: "/v1/messages".into(),
-                            headers: HeaderMap::new(),
-                            body: Bytes::from(body.to_string()),
-                        },
-                        "claude-agent-sdk".into(),
-                    )
-                } else if served == BackendGroup::Codex {
-                    // The Gemini API on codex: its Messages translation takes
-                    // the Messages ingress's codex arm (the Responses ingress
-                    // never lands here — codex is its native backend).
-                    match state
-                        .codex
-                        .build_request(body.to_string().as_bytes(), &credential)
-                    {
-                        Ok((req, client_stream)) => {
-                            translate_stream = Some(client_stream);
-                            (req, state.codex.endpoint().to_string())
-                        }
-                        Err(err) => {
-                            return invalid_request_response(
-                                state,
-                                ctx,
-                                &account,
-                                &err.to_string(),
-                            );
-                        }
-                    }
-                } else if let Some(shape) = &grok_shape {
-                    match state.grok.build_request_with_shape(
-                        body.to_string().as_bytes(),
-                        &credential,
-                        shape,
-                    ) {
-                        Ok((req, _)) => {
-                            translate_stream = Some(true);
-                            (req, state.grok.endpoint().to_string())
-                        }
-                        Err(err) => {
-                            return invalid_request_response(
-                                state,
-                                ctx,
-                                &account,
-                                &err.to_string(),
-                            );
-                        }
-                    }
-                } else if served == BackendGroup::Gemini {
-                    // Responses → Messages → gemini adapter, the grok shape
-                    // (docs/gemini/spec.md §R5). Explicit so a gemini
-                    // credential can never fall into the openrouter arm below.
-                    match state
-                        .gemini
-                        .build_request(body.to_string().as_bytes(), &credential)
-                    {
-                        Ok((req, _)) => {
-                            ctx.gemini_converter = Some(gemini_converter_keys(state, &body));
-                            translate_stream = Some(true);
-                            (req, state.gemini.endpoint().to_string())
-                        }
-                        Err(ProviderError::InvalidRequest(message)) => {
-                            return invalid_request_response(state, ctx, &account, &message);
-                        }
-                        Err(err) => {
-                            ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                            return rewrite_error(state, ctx, err.to_string());
-                        }
-                    }
-                } else {
-                    // OpenRouter's Anthropic endpoint takes the translated
-                    // Messages body at `/v1/messages` — never at the client's
-                    // own path (`/v1/responses`, `/v1beta/models/…`) — with
-                    // Messages headers instead of the client's.
-                    let mut headers = HeaderMap::new();
-                    headers.insert(
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_static("application/json"),
-                    );
-                    headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
-                    let req = ProviderRequest {
-                        method: Method::POST,
-                        path: "/v1/messages".into(),
-                        headers,
-                        body: Bytes::from(body.to_string()),
-                    };
-                    match messages_request(&*state.openrouter, req, &credential) {
-                        Ok(req) => (req, state.openrouter.endpoint().to_string()),
-                        Err(err) => {
-                            ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                            return rewrite_error(state, ctx, err.to_string());
-                        }
-                    }
-                }
-            } else {
-                match native_request(state, native, &credential) {
-                    Ok((req, endpoint, relay)) => {
-                        translate_stream = relay;
-                        (req, endpoint)
-                    }
-                    Err(err) => {
-                        ctx.emit_finished(state, Some(&account), StatusCode::BAD_REQUEST, None);
-                        return error_response(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request_error",
-                            &err.to_string(),
-                        );
-                    }
-                }
-            }
-        } else if is_translate {
-            let built = match served {
-                BackendGroup::Codex => {
-                    let request = match ctx.auto_classifier.as_ref().map(|r| (r, &r.target)) {
-                        Some((route, Target::Codex(shape))) => state
-                            .codex
-                            .build_request_with_shape(&route.body, &credential, shape),
-                        _ => state.codex.build_request(ctx.codex_body(), &credential),
-                    };
-                    request.map(|out| (out, state.codex.endpoint().to_string()))
-                }
-                BackendGroup::Grok => {
-                    let request =
-                        match ctx.auto_classifier.as_ref().map(|r| (r, &r.target)) {
-                            Some((route, Target::Grok(shape))) => state
-                                .grok
-                                .build_request_with_shape(&route.body, &credential, shape),
-                            _ => state.grok.build_request(&ctx.body, &credential),
-                        };
-                    request.map(|out| (out, state.grok.endpoint().to_string()))
-                }
-                // A body the adapter refuses was already a local 400 at the
-                // step-2 gate (same translation), before any refresh.
-                BackendGroup::Gemini => {
-                    let built = state.gemini.build_request(&ctx.body, &credential);
-                    if built.is_ok() {
-                        let body = serde_json::from_slice::<serde_json::Value>(&ctx.body)
-                            .unwrap_or(serde_json::Value::Null);
-                        ctx.gemini_converter = Some(gemini_converter_keys(state, &body));
-                    }
-                    built.map(|out| (out, state.gemini.endpoint().to_string()))
-                }
-                BackendGroup::Claude | BackendGroup::OpenRouter => {
-                    unreachable!("is_translate excludes claude and openrouter")
-                }
-            };
-            match built {
-                Ok(((req, client_stream), endpoint)) => {
-                    translate_stream = Some(client_stream);
-                    (req, endpoint)
-                }
-                Err(err) => {
-                    ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                    return rewrite_error(state, ctx, err.to_string());
-                }
-            }
-        } else if served == BackendGroup::OpenRouter {
-            match messages_request(&*state.openrouter, ctx.as_sent(), &credential) {
-                Ok(req) => (req, state.openrouter.endpoint().to_string()),
-                Err(err) => {
-                    ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                    return rewrite_error(state, ctx, err.to_string());
-                }
-            }
-        } else {
-            match messages_request(&*state.provider, ctx.as_sent(), &credential) {
-                Ok(mut req) => {
-                    threaded = Threaded::new(state, ctx, &account, &credential, &mut req);
-                    shortened = Shortened::new(state, ctx, &mut req);
-                    (req, state.provider.endpoint().to_string())
-                }
-                Err(err) => {
-                    ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                    return rewrite_error(state, ctx, err.to_string());
-                }
-            }
-        };
-        // Raw-io 4-payload capture (UI-8): whenever the proxy REWRITES the
-        // payload the upstream request differs from the client's, so the
-        // rewritten half must be kept for the raw viewer. That is true of the
-        // translate path AND of openrouter — which is not a translator but
-        // still swaps the `model` field, drops the anthropic-only betas, and
-        // targets a different host with a different credential. Gating this on
-        // `is_translate` alone would render an openrouter exchange as the
-        // 2-payload byte-identity view and hide what actually went on the
-        // wire, which is exactly the evidence a model-routing incident needs.
-        // The anthropic passthrough stays 2-payload (its `normalize_body` is a
-        // client-annotation strip, not a routing decision), except on a
-        // message thread and for a shortened progress request, where most of
-        // the conversation stays behind.
-        let rewrites_payload = is_translate
-            || served == BackendGroup::OpenRouter
-            || threaded.is_some()
-            || shortened.is_some();
-        let keep_upstream = rewrites_payload && ctx.raw_io_path(state).is_some();
-        let mut upstream_meta = keep_upstream.then(|| UpstreamMeta::of(&endpoint, &upstream_req));
-        if ctx.log_enabled {
-            ctx.log(format!(
-                "=== REQUEST (account: {account}, switches: {switches}) ===\n{} {}{}\n{}",
-                upstream_req.method,
-                endpoint.trim_end_matches('/'),
-                upstream_req.path,
-                format_headers(&upstream_req.headers)
-            ));
-        }
-        if ctx.native.is_some() {
-            ctx.native_account = Some(account.0.clone());
-            ctx.native_upstream = Some(crate::proxy::raw_io::UpstreamRaw {
-                url: Some(format!(
-                    "{}{}",
-                    endpoint.trim_end_matches('/'),
-                    upstream_req.path
-                )),
-                request_body: Some(crate::proxy::raw_io::bounded_body(
-                    &upstream_req.body,
-                    state.config.raw_io.max_body_bytes,
-                )),
-                request_headers: Some(redacted_header_pairs(&upstream_req.headers)),
-                ..Default::default()
-            });
-        }
-        ctx.dispatched = Some(std::time::Instant::now());
-        let mut sdk_account_rejected = false;
-        let send_result = if endpoint == "claude-agent-sdk" {
-            match crate::provider::claude_sdk::send(
-                &upstream_req.body,
-                &credential,
-                state.provider.endpoint(),
-            )
-            .await
-            {
-                Ok(sdk) => {
-                    sdk_account_rejected = sdk.account_rejected;
-                    Ok(sdk.response)
-                }
-                Err(detail) => {
-                    ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                    return error_response(StatusCode::BAD_GATEWAY, "proxy_error", &detail);
-                }
-            }
-        } else if let Some(threaded) = &mut threaded {
-            let sent = threaded
-                .send(state, ctx, &endpoint, upstream_req, &account)
-                .await;
-            sent.map(|(response, req)| {
-                if keep_upstream {
-                    upstream_meta = Some(UpstreamMeta::of(&endpoint, &req));
-                }
-                response
-            })
-        } else if let Some(shortened) = shortened {
-            let sent = shortened.send(state, ctx, &endpoint, upstream_req).await;
-            sent.map(|(response, req)| {
-                if keep_upstream {
-                    upstream_meta = Some(UpstreamMeta::of(&endpoint, &req));
-                }
-                response
-            })
-        } else {
-            let priority = ctx.priority();
-            state
-                .uplinks
-                .send(&endpoint, &upstream_req, priority, &mut ctx.dispatched)
-                .await
-        };
-
-        let mut response = match send_result {
-            Ok(response) => response,
-            // No answer is no verdict on the account: it stays in the pool, and
-            // the client sends the request again.
-            Err(err) => {
-                tracing::warn!(id = ctx.activity_id, account = %account, error = %err, "transient upstream error");
-                ctx.log(format!("=== ERROR ===\ntransient: {err}"));
-                ctx.flush_log(state);
-                state.emit(ActivityEvent::Error {
-                    context: Some("upstream".into()),
-                    message: format!("{NO_ANSWER} {account}: {err}"),
-                });
-                ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                return transient_response(&err.to_string());
-            }
+        let answered = outgoing
+            .send(state, ctx, &account, &credential, tries.switches)
+            .await;
+        let Answered {
+            mut response,
+            account_rejected,
+            converts,
+            threaded,
+            upstream,
+        } = match answered {
+            Ok(answered) => answered,
+            Err(response) => return *response,
         };
 
         // Only the local lease determines which protocol arrived. Never let
@@ -3216,7 +2520,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 HeaderValue::from_static("text/event-stream"),
             );
         }
-        // 4. Feed rate-limit evidence to the scheduler. If this evidence
+        // 6. Feed rate-limit evidence to the scheduler. If this evidence
         // just pushed the CURRENT account over a threshold, re-evaluate NOW
         // (FR3: selection runs when the current account becomes ineligible,
         // not on the next 60s tick) — so the next request lands on the new
@@ -3225,18 +2529,18 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         if !parsed.is_empty() {
             let now = SystemTime::now();
             state.pool.record_headers(&account, &parsed, now);
-            reevaluate_if_current_ineligible(state, &lane, &params, &account, now);
+            reevaluate_if_current_ineligible(state, &lane, &walk.params, &account, now);
         }
 
-        // 5. Taxonomy.
-        let signal = if sdk_account_rejected {
+        // 7. Taxonomy.
+        let signal = if account_rejected {
             UpstreamSignal::Persistent
         } else {
             classify(response.status(), response.headers())
         };
         match signal {
             UpstreamSignal::Relay => {
-                return match translate_stream {
+                return match converts {
                     Some(client_stream) => {
                         relay_translate(
                             state,
@@ -3246,265 +2550,26 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                             response,
                             client_stream,
                             served,
-                            upstream_meta,
+                            upstream,
                         )
                         .await
                     }
-                    None => {
-                        relay(
-                            state,
-                            ctx,
-                            lease,
-                            account,
-                            response,
-                            upstream_meta,
-                            threaded,
-                        )
-                        .await
-                    }
+                    None => relay(state, ctx, lease, account, response, upstream, threaded).await,
                 };
             }
             UpstreamSignal::RateLimited { retry_after } => {
-                let headers_log = format_headers(response.headers());
-                // Read ONCE: the condensed detail feeds the log/activity line,
-                // the raw body feeds the gemini `details[]` parse (which the
-                // condensed form drops). Same detail as `upstream_error_detail`.
-                let (detail, raw_body) = match response.bytes().await {
-                    Ok(body) => (condense_error_body(&body), body),
-                    Err(err) => (
-                        format!("<error body unreadable: {}>", error_chain(&err)),
-                        Bytes::new(),
-                    ),
-                };
-                ctx.log(format!(
-                    "=== RESPONSE 429 (retry-after: {retry_after:?}) ===\n{headers_log}\n{detail}"
-                ));
-                // Grok free-tier exhaustion (docs/grok/spec.md §R1, C9): no
-                // Retry-After header, but the body names the rolling 24h
-                // window. Header wins when present (unchanged path); the
-                // marker parks with an ESTIMATED probe-not-before — the true
-                // reset time is unknowable from the 429.
-                let retry_after = match retry_after {
-                    None if served == BackendGroup::Grok && grok_free_usage_exhausted(&detail) => {
-                        tracing::info!(
-                            id = ctx.activity_id,
-                            account = %account,
-                            "grok free usage exhausted; parking ~24h (estimated rolling window)"
-                        );
-                        Some(GROK_FREE_USAGE_COOLDOWN)
-                    }
-                    // Gemini states its wait in the BODY (RetryInfo), never in
-                    // a header; quota exhaustion without one parks ~1h
-                    // (ESTIMATED — the real reset is the model's quota
-                    // resetTime). docs/gemini/spec.md §R6.
-                    None if served == BackendGroup::Gemini => {
-                        let body = String::from_utf8_lossy(&raw_body);
-                        let wait = gemini_retry_after(&body);
-                        if wait.is_some() && gemini_stated_delay(&body).is_none() {
-                            tracing::info!(
-                                id = ctx.activity_id,
-                                account = %account,
-                                "gemini quota exhausted; parking ~1h (estimated, no retry delay)"
-                            );
-                        }
-                        wait
-                    }
-                    other => other,
-                };
-                let retry_note = match retry_after {
-                    Some(d) => format!(" · retry-after {}s", d.as_secs()),
-                    None => String::new(),
-                };
-                state.emit(ActivityEvent::Error {
-                    context: Some("upstream".into()),
-                    message: format!("429 from {account}: {detail}{retry_note}"),
-                });
-                match retry_after {
-                    Some(wait)
-                        if wait <= SAME_ACCOUNT_WAIT_MAX
-                            && same_account_waits < MAX_SAME_ACCOUNT_WAITS =>
-                    {
-                        // Short park: wait it out on the same account.
-                        same_account_waits += 1;
-                        drop(lease);
-                        tokio::time::sleep(wait).await;
-                        continue;
-                    }
-                    Some(wait) => {
-                        // Real rate limit with explicit timing: park exactly
-                        // that long, switch. Exhaustion here is a genuine "no
-                        // quota" 429 → tell the client when to come back. A
-                        // retry-after 429 still parks account-wide (W2), whether
-                        // or not the request was Fable.
-                        state.pool.record_429_classified(
-                            &account,
-                            Some(wait),
-                            ctx.model.as_deref(),
-                            SystemTime::now(),
-                        );
-                        drop(lease);
-                        switches += 1;
-                        if switches > max_switches {
-                            let snapshot = state.pool.snapshot();
-                            let now = SystemTime::now();
-                            // The served lane's own soonest recovery (trace T1
-                            // 3d), not the whole pool's.
-                            let retry = select::soonest_reset_in(&snapshot, &lane, now);
-                            // Honest count: these parks are upstream-mandated
-                            // (retry-after present), so the 429 stands — but
-                            // the message speaks for the in-scope accounts,
-                            // not the whole multi-group pool.
-                            let (_, eligible) = select::classify_exhaustion_in(
-                                &snapshot, &params, &lane, scope, now,
-                            );
-                            ctx.flush_log(state);
-                            ctx.emit_finished(
-                                state,
-                                Some(&account),
-                                StatusCode::TOO_MANY_REQUESTS,
-                                None,
-                            );
-                            return exhausted_response(retry, eligible.max(1));
-                        }
-                        continue;
-                    }
-                    None => {
-                        // No retry-after = transient/scope-blind limit (not
-                        // necessarily the account's whole quota). Scope-aware
-                        // classification (W2): a Fable request parks ONLY the
-                        // Fable scope (account keeps serving non-Fable) unless
-                        // the 7d window corroborates; a non-Fable request
-                        // parks account-wide as before. If EVERY account is
-                        // momentarily limited, return a transient 502 so the
-                        // client retries promptly — never a long "quota
-                        // exhausted" park on a server-side blip.
-                        let reason = state.pool.record_429_classified(
-                            &account,
-                            None,
-                            ctx.model.as_deref(),
-                            SystemTime::now(),
-                        );
-                        tracing::debug!(
-                            account = %account,
-                            model = ctx.model.as_deref().unwrap_or("<none>"),
-                            ?reason,
-                            "recorded scope-aware 429 cooldown"
-                        );
-                        drop(lease);
-                        // Sweep-detect (2026-07-13T23:01Z incident): a
-                        // retry-after-less 429 records a Heuristic cooldown, but
-                        // `heuristic_degraded_mode_in` leases straight through it, so
-                        // the pool never goes Exhausted and #83's grace-park path
-                        // is unreachable for a non-Fable burst — the request just
-                        // hammers every account with no sleep. Count the accounts
-                        // this request could still lease (ignoring the transient
-                        // heuristic cooldowns it is recording); once we have swept
-                        // all of them, pace on the heuristic cooldown instead of
-                        // burning the switch budget.
-                        swept.insert(account.clone());
-                        let sweep_snapshot = state.pool.snapshot();
-                        let sweep_now = SystemTime::now();
-                        // The bug is specific to an ACCOUNT-WIDE heuristic lockout:
-                        // only then does `heuristic_degraded_mode_in` keep leasing
-                        // through the cooldowns so the pool never exhausts. A Fable
-                        // request records a MODEL-SCOPED cooldown and leaves the
-                        // account-wide state eligible (mod.rs record_429_classified),
-                        // so it does NOT enter heuristic-degraded mode and is handled
-                        // by the #83 CooldownBlocked path above — don't hijack it.
-                        // Candidate count then confirms EVERY leasable account was
-                        // actually swept (an account another request already parked
-                        // is still leasable in degraded mode, so must be probed too).
-                        // Both checks span the request's WALK (`.prd/28` T1 3c):
-                        // pass 1 serves from any lane that can serve normally, so
-                        // only a walk with no such lane is locked out.
-                        let sweep_lanes = walk_lanes(&sweep_snapshot, &order, group);
-                        let (walk_degraded, candidates) = walk_sweep_state(
-                            &sweep_snapshot,
-                            &params,
-                            &sweep_lanes,
-                            scope,
-                            sweep_now,
-                        );
-                        // Deliberately a CARDINALITY compare (`swept.len() >=
-                        // candidates`), not a set-inclusion check that `swept`
-                        // ⊇ the exact candidate ids. When the guard holds,
-                        // heuristic-degraded mode is active, which by its own
-                        // definition means every in-scope candidate is CURRENTLY
-                        // heuristic-parked — evidence the burst is org-level, not
-                        // one bad account. At that point WHO did the parking is
-                        // irrelevant to the decision (this request or a sibling
-                        // under the same burst); all that matters is that the
-                        // whole candidate pool is transiently down. The only way
-                        // cardinality and true membership disagree is if a
-                        // candidate churned in/out between the per-429 snapshots
-                        // (a sibling recovers/parks an account mid-sweep); the
-                        // worst case is one unnecessary park (~8s) — strictly the
-                        // safe side (pace, never hammer), and self-correcting on
-                        // the next probe. A membership check would instead risk
-                        // MISSING completion under churn and resume hammering.
-                        let swept_whole_pool = walk_degraded && swept.len() >= candidates.max(1);
-                        if swept_whole_pool {
-                            if should_park_swept(exhaust_parked) {
-                                let park = sweep_park_duration();
-                                exhaust_parked += park;
-                                exhaust_parks += 1;
-                                // Reset the switch counter: the post-park reprobe
-                                // is a fresh attempt at a (hopefully) recovered
-                                // pool, not another hop in the sweep. Without this
-                                // the reprobe trips `switches > max_switches` and
-                                // 502s the very request we parked to rescue.
-                                switches = 0;
-                                tracing::info!(
-                                    id = ctx.activity_id,
-                                    parks = exhaust_parks,
-                                    parked_ms = exhaust_parked.as_millis() as u64,
-                                    candidates,
-                                    "429 burst swept every in-scope account; pacing on heuristic cooldown before reprobe"
-                                );
-                                tokio::time::sleep(park).await;
-                                // Keep `swept` intact: if the reprobe 429s again
-                                // the burst is still on and we re-detect the
-                                // completed sweep immediately (re-park within
-                                // budget, else the 502 below).
-                                continue;
-                            }
-                            // Budget spent: stop paying for parks and hand back the
-                            // same deliberate transient 502 as the #83 cooldown
-                            // path, so the client retries promptly instead of
-                            // honoring a bogus quota-exhausted wait.
-                            tracing::info!(
-                                id = ctx.activity_id,
-                                parks = exhaust_parks,
-                                parked_ms = exhaust_parked.as_millis() as u64,
-                                "429-burst sweep parks did not outlast the burst; answering transient 502"
-                            );
-                            ctx.log(
-                                "=== ERROR ===\nall eligible accounts transiently rate-limited"
-                                    .to_string(),
-                            );
-                            ctx.flush_log(state);
-                            state.emit(ActivityEvent::Error {
-                                context: Some("scheduler".into()),
-                                message: format!(
-                                    "{} eligible account(s) transiently rate-limited",
-                                    candidates.max(1)
-                                ),
-                            });
-                            ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                            return transient_response(
-                                "upstream is temporarily rate-limiting (not a usage limit)",
-                            );
-                        }
-                        switches += 1;
-                        if switches > max_switches {
-                            ctx.flush_log(state);
-                            ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                            return transient_response(
-                                "upstream is temporarily rate-limiting (not a usage limit)",
-                            );
-                        }
-                        continue;
-                    }
+                let answer = limits::rate_limited(
+                    state,
+                    ctx,
+                    &walk,
+                    &mut tries,
+                    lease,
+                    response,
+                    retry_after,
+                )
+                .await;
+                if let Some(answer) = answer {
+                    return answer;
                 }
             }
             UpstreamSignal::AuthRejected => {
@@ -3570,15 +2635,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                                 context: Some("refresh".into()),
                                 message: format!("{account}: {message}"),
                             });
-                            ctx.log(format!("=== ERROR ===\n{message}"));
-                            ctx.flush_log(state);
-                            ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                            drop(lease);
-                            return error_response(
-                                StatusCode::BAD_GATEWAY,
-                                "proxy_error",
-                                &message,
-                            );
+                            return bad_gateway(state, ctx, &account, &message);
                         }
                     }
                 }
@@ -3594,64 +2651,21 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     auth_cause,
                 );
                 drop(lease);
-                switches += 1;
-                if switches > max_switches {
-                    ctx.flush_log(state);
-                    ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        "proxy_error",
-                        "all accounts rejected authentication",
-                    );
+                if !tries.switch() {
+                    let why = "all accounts rejected authentication";
+                    return bad_gateway(state, ctx, &account, why);
                 }
-                continue;
             }
             UpstreamSignal::Transient => {
-                let status = response.status();
-                let headers_log = format_headers(response.headers());
-                let detail = upstream_error_detail(response).await;
-                tracing::warn!(id = ctx.activity_id, account = %account, %status, "upstream 5xx; closing client connection");
-                ctx.log(format!(
-                    "=== RESPONSE {status} (transient) ===\n{headers_log}\n{detail}"
-                ));
-                state.emit(ActivityEvent::Error {
-                    context: Some("upstream".into()),
-                    message: format!("{} from {account}: {detail}", status.as_u16()),
-                });
-                ctx.flush_log(state);
-                ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                return transient_response(&format!("upstream returned {status}"));
+                return lease::upstream_failed(state, ctx, &account, response).await;
             }
             UpstreamSignal::Persistent => {
-                let status = response.status();
-                let detail = upstream_error_detail(response).await;
-                tracing::warn!(id = ctx.activity_id, account = %account, %status, "SDK account rejected; switching");
-                ctx.log(format!(
-                    "=== RESPONSE {status} (account rejected) ===\n{detail}"
-                ));
-                state.emit(ActivityEvent::Error {
-                    context: Some("upstream".into()),
-                    message: format!("{status} from {account}: {detail}; switching account"),
-                });
-                state.record_auth_failure(
-                    &account,
-                    lease.fingerprint(),
-                    Some(status),
-                    "persistent provider account rejection",
-                    crate::auth_cause::AuthCause::AccountRejected,
-                );
+                lease::account_refused(state, ctx, &lease, response).await;
                 drop(lease);
-                switches += 1;
-                if switches > max_switches {
-                    ctx.flush_log(state);
-                    ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        "proxy_error",
-                        "persistent upstream errors on every account",
-                    );
+                if !tries.switch() {
+                    let why = "persistent upstream errors on every account";
+                    return bad_gateway(state, ctx, &account, why);
                 }
-                continue;
             }
         }
     }
@@ -3774,22 +2788,20 @@ fn lease_mismatch(
 /// the account inside it: a key's own pool still comes first.
 fn acquire_walk(
     state: &AppState,
-    order: &[PoolId],
-    group: Option<BackendGroup>,
-    params: &select::SelectParams,
-    scope: select::RequestScope,
+    walk: &Walk<'_>,
     swept: &HashSet<AccountId>,
     holders: &[AccountId],
-) -> Result<crate::scheduler::AccountLease, ExhaustInfo> {
+) -> Result<AccountLease, ExhaustInfo> {
     /// The order a lane is tried in: serves normally, then degraded with an
     /// unswept candidate, then degraded.
     const NORMAL: u8 = 0;
     const UNSWEPT: u8 = 1;
     const SWEPT: u8 = 2;
+    let (params, scope) = (&walk.params, walk.scope);
     let lanes: Vec<(Lane, u8)> = {
         let snapshot = state.pool.snapshot();
         let now = SystemTime::now();
-        walk_lanes(&snapshot, order, group)
+        walk_lanes(&snapshot, walk.order, walk.group)
             .into_iter()
             .map(|lane| {
                 let rank = if !select::heuristic_degraded_mode_in(&snapshot, params, &lane, now) {
@@ -4577,19 +3589,6 @@ async fn persist_tokens(
     }
 }
 
-/// A request for a backend that takes Messages as they are: what the backend
-/// cannot take is changed, and the client's credential replaced.
-fn messages_request(
-    provider: &impl Provider,
-    mut req: ProviderRequest,
-    credential: &AccountCredential,
-) -> Result<ProviderRequest, ProviderError> {
-    provider.prepare(&mut req);
-    strip_hop_by_hop(&mut req.headers);
-    provider.auth(&mut req, credential)?;
-    Ok(req)
-}
-
 /// How long a refusal of a thread may take to arrive. They are a few hundred
 /// bytes, and the client's own request waits for this.
 const REFUSAL_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -5051,224 +4050,6 @@ fn translate_count_tokens_response(
             .insert(TOKEN_COUNT_HEADER, HeaderValue::from_static("estimate"));
     }
     response
-}
-
-/// The stream converter behind [`relay_translate`]: one per request, picked
-/// by the served group. Codex, grok and the auto classifier speak Responses
-/// SSE; gemini speaks Cloud Code `streamGenerateContent` SSE. Both arms emit
-/// Anthropic SSE and expose the same accessor set, so the relay reads them
-/// through this one type.
-#[derive(Debug)]
-enum TranslateConverter {
-    Responses(Box<responses::ResponsesSseConverter>),
-    Gemini(Box<gemini::GeminiSseConverter>),
-    /// The Gemini API ingress served natively by the gemini group: Cloud
-    /// Code frames in, public genai frames out (not Anthropic SSE — the
-    /// ingress's `adapt` relays them as they are). Always streamed, so the
-    /// aggregate path never sees it.
-    GenAi(Box<super::genai::response::NativeStream>),
-}
-
-impl From<responses::ResponsesSseConverter> for TranslateConverter {
-    fn from(converter: responses::ResponsesSseConverter) -> Self {
-        Self::Responses(Box::new(converter))
-    }
-}
-
-impl From<gemini::GeminiSseConverter> for TranslateConverter {
-    fn from(converter: gemini::GeminiSseConverter) -> Self {
-        Self::Gemini(Box::new(converter))
-    }
-}
-
-impl TranslateConverter {
-    fn for_client(self, endpoint: crate::tui::Endpoint, safeguards: bool) -> Self {
-        match self {
-            Self::Responses(mut c) => {
-                c.endpoint = endpoint;
-                Self::Responses(Box::new(c.with_safeguards_requested(safeguards)))
-            }
-            Self::Gemini(mut c) => {
-                c.endpoint = endpoint;
-                Self::Gemini(Box::new(c.with_safeguards_requested(safeguards)))
-            }
-            Self::GenAi(c) => Self::GenAi(c),
-        }
-    }
-
-    /// The aggregated Messages JSON for a non-streaming client. `None` for
-    /// the native genai relay, which is never aggregated here.
-    fn into_message_json(self) -> Option<serde_json::Value> {
-        match self {
-            Self::Responses(c) => c.into_message_json(),
-            Self::Gemini(c) => c.into_message_json(),
-            Self::GenAi(_) => None,
-        }
-    }
-
-    /// Upstream error message, when the stream ended in an error.
-    fn error_message(&self) -> Option<&str> {
-        match self {
-            Self::Responses(c) => c.error_message(),
-            Self::Gemini(c) => c.error_message(),
-            Self::GenAi(c) => c.error_message(),
-        }
-    }
-
-    /// The provider refused the request itself, so a resend cannot help.
-    fn rejected(&self) -> bool {
-        matches!(self, Self::Responses(c) if c.rejected())
-    }
-
-    /// Verbatim upstream usage object, for the trace.
-    fn raw_usage(&self) -> Option<&serde_json::Value> {
-        match self {
-            Self::Responses(c) => c.raw_usage(),
-            Self::Gemini(c) => c.raw_usage(),
-            Self::GenAi(c) => c.raw_usage(),
-        }
-    }
-
-    /// Count of real upstream SSE events parsed so far.
-    fn events_seen(&self) -> u64 {
-        match self {
-            Self::Responses(c) => c.events_seen(),
-            Self::Gemini(c) => c.events_seen(),
-            Self::GenAi(c) => c.events_seen(),
-        }
-    }
-}
-
-impl sse::SseTransform for TranslateConverter {
-    fn on_event(&mut self, event: &str) -> Vec<u8> {
-        match self {
-            Self::Responses(c) => c.on_event(event),
-            Self::Gemini(c) => c.on_event(event),
-            Self::GenAi(c) => c.on_event(event),
-        }
-    }
-
-    fn on_unconfirmed(&mut self, event: &str, reason: sse::Unconfirmed) -> Vec<u8> {
-        match self {
-            Self::Responses(c) => c.on_unconfirmed(event, reason),
-            Self::Gemini(c) => c.on_unconfirmed(event, reason),
-            Self::GenAi(c) => c.on_unconfirmed(event, reason),
-        }
-    }
-
-    fn on_end(&mut self) -> Vec<u8> {
-        match self {
-            Self::Responses(c) => c.on_end(),
-            Self::Gemini(c) => c.on_end(),
-            Self::GenAi(c) => c.on_end(),
-        }
-    }
-
-    fn usage(&self) -> sse::StreamUsage {
-        match self {
-            Self::Responses(c) => c.usage(),
-            Self::Gemini(c) => c.usage(),
-            Self::GenAi(c) => c.usage(),
-        }
-    }
-}
-
-fn phase_session(
-    state: &AppState,
-    tenant: Option<&str>,
-    body: &serde_json::Value,
-) -> Option<responses::PhaseSession> {
-    let identity = super::auto_classifier::identity(tenant, body)?;
-    Some(responses::PhaseSession::new(
-        state.late_phases.clone(),
-        identity,
-    ))
-}
-
-fn restore_late_phases(state: &AppState, tenant: Option<&str>, body: Bytes) -> Bytes {
-    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return body;
-    };
-    if phase_session(state, tenant, &value).is_some_and(|session| session.restore(&mut value)) {
-        return Bytes::from(value.to_string());
-    }
-    body
-}
-
-/// The converter for one translate-path response, by served group: grok and
-/// gemini from their providers, codex (or the auto classifier's pinned
-/// model) otherwise. Gemini reuses the `(stamp, sessionId)` recorded at
-/// dispatch so streamed signatures land under the key the next turn reads.
-fn translate_converter(
-    state: &AppState,
-    ctx: &ForwardContext,
-    served: BackendGroup,
-) -> TranslateConverter {
-    // The Gemini API ingress on its native backend relays Cloud Code's own
-    // frames (unwrapped), never a Messages conversion.
-    if served == BackendGroup::Gemini
-        && matches!(ctx.native, Some(ingress::NativeInput::GenAi { .. }))
-    {
-        return TranslateConverter::GenAi(Box::default());
-    }
-    // Parsed once for every per-request knob below.
-    let body =
-        serde_json::from_slice::<serde_json::Value>(&ctx.body).unwrap_or(serde_json::Value::Null);
-    let converter = if served == BackendGroup::Gemini {
-        let (stamp, session_id) = ctx
-            .gemini_converter
-            .clone()
-            .unwrap_or_else(|| gemini_converter_keys(state, &body));
-        TranslateConverter::from(state.gemini.converter(stamp, session_id))
-    } else {
-        // A routed coding helper still uses its caller's tools. Only the
-        // monitor and tool-free utility prompts skip conversation replay.
-        let flavor = if served == BackendGroup::Grok {
-            responses::ResponsesFlavor::Grok
-        } else {
-            responses::ResponsesFlavor::Codex
-        };
-        let converter = match &ctx.auto_classifier {
-            Some(route) => responses::ResponsesSseConverter::with_model(route.meta().0)
-                .with_tag(flavor.label()),
-            None if served == BackendGroup::Grok => state.grok.converter(),
-            None => state.codex.converter(),
-        };
-        let claude_code = ctx.native.is_none() && claude_cli(&ctx.headers);
-        let replay = ctx.auto_classifier.is_none()
-            || body["tools"].as_array().is_some_and(|t| !t.is_empty());
-        let phase = replay && (claude_code || ctx.responses_input().is_some());
-        let session = if claude_code && phase && body["stream"] == true {
-            phase_session(state, ctx.tenant.as_deref(), &body)
-        } else {
-            None
-        };
-        let converter = if ctx.responses_input().is_some() {
-            converter.with_indexed_return()
-        } else {
-            converter.with_client_delivery(claude_code, session)
-        };
-        TranslateConverter::from(
-            converter
-                .with_reasoning_replay(
-                    (replay && responses::requests_thinking(&body)).then_some(flavor),
-                )
-                .with_phase_replay(phase.then_some(flavor)),
-        )
-    };
-    converter.for_client(
-        ctx.endpoint_origin,
-        responses::requests_tool_use_review(&body),
-    )
-}
-
-/// `(client model stamp, sessionId)` for the gemini converter answering a
-/// request built from the Anthropic Messages `body`.
-fn gemini_converter_keys(state: &AppState, body: &serde_json::Value) -> (String, String) {
-    (
-        state.gemini.client_model_stamp(body),
-        gemini::session_id_for(body),
-    )
 }
 
 /// Terminal relay for a translate-path (codex/grok/gemini) upstream response.
@@ -5899,6 +4680,9 @@ mod tests {
     use axum::routing::post;
     use axum::Router;
 
+    use super::convert::TranslateConverter;
+    use super::limits::sweep_park_duration;
+    use super::outgoing::messages_request;
     use super::*;
     use crate::provider::anthropic;
 
@@ -9025,107 +7809,6 @@ mod tests {
     }
 
     #[test]
-    fn exhaust_park_policy_parks_within_budget_only() {
-        // Imminent recovery, budget untouched → park (issue #71 F5).
-        assert!(should_park_exhausted(
-            Duration::from_secs(2),
-            Duration::ZERO
-        ));
-        // Consecutive parks keep going while the accumulated time stays under
-        // the budget — this is the 2026-07-10 incident fix (one park is not
-        // enough when a burst frees accounts one by one). Boundary: a park that
-        // lands the accumulated total EXACTLY on the budget is still allowed
-        // (17s + 3s == 20s).
-        assert!(should_park_exhausted(
-            MAX_EXHAUST_PARK,
-            EXHAUST_PARK_BUDGET - MAX_EXHAUST_PARK
-        ));
-        // But 1ms of overshoot is refused — the budget is a hard cap on TOTAL
-        // parked time, checked BEFORE the sleep (MUST-FIX ①): starting this 3s
-        // park would push the total to 20s + 1ms.
-        assert!(!should_park_exhausted(
-            MAX_EXHAUST_PARK,
-            EXHAUST_PARK_BUDGET - MAX_EXHAUST_PARK + Duration::from_millis(1)
-        ));
-        // With only 1ms of budget left, a full 3s park overshoots and is
-        // refused (this assertion was TRUE under the pre-check-order bug, which
-        // let the worst-case total reach ~23s).
-        assert!(!should_park_exhausted(
-            MAX_EXHAUST_PARK,
-            EXHAUST_PARK_BUDGET - Duration::from_millis(1)
-        ));
-        // Budget spent → the transient 502 fallback, exactly as before.
-        assert!(!should_park_exhausted(
-            Duration::from_secs(1),
-            EXHAUST_PARK_BUDGET
-        ));
-        assert!(!should_park_exhausted(
-            Duration::from_millis(100),
-            EXHAUST_PARK_BUDGET + Duration::from_secs(5)
-        ));
-        // Recovery not imminent → 502 regardless of remaining budget.
-        assert!(!should_park_exhausted(
-            MAX_EXHAUST_PARK + Duration::from_millis(1),
-            Duration::ZERO
-        ));
-    }
-
-    #[test]
-    fn swept_park_policy_paces_within_budget_then_refuses() {
-        // 2026-07-13T23:01Z incident: a completed retry-after-less 429 sweep
-        // paces for `sweep_park_duration()` — the 8s DEFAULT_HEURISTIC_COOLDOWN
-        // plus the 50ms SWEEP_PARK_CLOCK_MARGIN (issue #199) = 8.05s. The budget
-        // cutoff is unit-tested here so the 20s EXHAUST_PARK_BUDGET reject is
-        // proven WITHOUT three real 8s sleeps in an e2e test.
-        // First two parks fit (0+8.05 = 8.05, 8.05+8.05 = 16.1 ≤ 20).
-        assert!(should_park_swept(Duration::ZERO));
-        assert!(should_park_swept(sweep_park_duration()));
-        // Boundary: a park landing the total EXACTLY on the budget is allowed
-        // (11.95s + 8.05s == 20s).
-        assert!(should_park_swept(
-            EXHAUST_PARK_BUDGET - sweep_park_duration()
-        ));
-        // 1ms of overshoot is refused — the budget is a hard, pre-checked cap
-        // on TOTAL parked time (not clamped): starting this park would push the
-        // total past 20s.
-        assert!(!should_park_swept(
-            EXHAUST_PARK_BUDGET - sweep_park_duration() + Duration::from_millis(1)
-        ));
-        // A third park (16.1s already parked → 24.15s) overshoots → transient 502.
-        assert!(!should_park_swept(sweep_park_duration() * 2));
-        assert!(!should_park_swept(EXHAUST_PARK_BUDGET));
-    }
-
-    #[test]
-    fn swept_park_refuses_when_mixed_parks_leave_less_than_a_full_sweep_park() {
-        // Issue #199 follow-up: `exhaust_parked` is SHARED by the cooldown-blocked
-        // grace parks (`should_park_exhausted`, any length up to MAX_EXHAUST_PARK)
-        // and the completed-sweep parks, so `already` can land anywhere — here
-        // in (11.95s, 12s]. A sweep park lasts `sweep_park_duration()` (8.05s),
-        // so starting one from there would end at 20.001s-20.05s, past the 20s
-        // hard cap. A check against the bare 8s cooldown admitted it.
-        //   sweep park (8.05s) + grace park (3s) + grace park (0.901s) = 11.951s
-        let just_inside = sweep_park_duration() + MAX_EXHAUST_PARK + Duration::from_millis(901);
-        assert!(
-            just_inside + sweep_park_duration() > EXHAUST_PARK_BUDGET,
-            "precondition: this park would overshoot the budget"
-        );
-        assert!(
-            !should_park_swept(just_inside),
-            "already={just_inside:?}: a {:?} park would end past the {EXHAUST_PARK_BUDGET:?} cap",
-            sweep_park_duration()
-        );
-        //   sweep park (8.05s) + grace park (3s) + grace park (0.95s) = 12s
-        let upper_edge = sweep_park_duration() + MAX_EXHAUST_PARK + Duration::from_millis(950);
-        assert_eq!(upper_edge, Duration::from_secs(12));
-        assert!(
-            !should_park_swept(upper_edge),
-            "already={upper_edge:?}: a {:?} park would end past the {EXHAUST_PARK_BUDGET:?} cap",
-            sweep_park_duration()
-        );
-    }
-
-    #[test]
     fn sweep_park_outlasts_heuristic_cooldown_despite_wall_clock_lag() {
         // Issue #199: the heuristic cooldown a 429 records expires on the WALL
         // clock (`cooldown_until = now + DEFAULT_HEURISTIC_COOLDOWN`, compared
@@ -11232,16 +9915,13 @@ mod tests {
         state.pool.record_429(&AccountId("s".into()), None, now);
         let swept: HashSet<AccountId> = [AccountId("a".into())].into_iter().collect();
         let order = state.pool_routing.order_for("k-1");
-        let lease = acquire_walk(
-            &state,
-            &order,
-            Some(BackendGroup::Claude),
-            &state.select_params(),
-            select::RequestScope::NonFable,
-            &swept,
-            &[],
-        )
-        .expect("pass 2 serves");
+        let walk = Walk {
+            order: &order,
+            group: Some(BackendGroup::Claude),
+            scope: select::RequestScope::NonFable,
+            params: state.select_params(),
+        };
+        let lease = acquire_walk(&state, &walk, &swept, &[]).expect("pass 2 serves");
         assert_eq!(lease.account_id(), &AccountId("b".into()));
         assert_eq!(lease.lane().pool, PoolId::for_key("k-1"));
     }
@@ -11256,15 +9936,14 @@ mod tests {
         let order = state.pool_routing.order_for("local");
         let holder = AccountId("a".into());
         for (swept, served) in [(vec![], "a"), (vec![holder.clone()], "b")] {
-            let lease = acquire_walk(
-                &state,
-                &order,
-                Some(BackendGroup::Claude),
-                &state.select_params(),
-                select::RequestScope::NonFable,
-                &swept.into_iter().collect(),
-                std::slice::from_ref(&holder),
-            );
+            let walk = Walk {
+                order: &order,
+                group: Some(BackendGroup::Claude),
+                scope: select::RequestScope::NonFable,
+                params: state.select_params(),
+            };
+            let swept = swept.into_iter().collect();
+            let lease = acquire_walk(&state, &walk, &swept, std::slice::from_ref(&holder));
             let lease = lease.expect("an account serves");
             assert_eq!(lease.account_id(), &AccountId(served.into()));
         }
