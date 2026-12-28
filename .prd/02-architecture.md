@@ -305,7 +305,7 @@ answer), so there the end of the connection is the end.
 ### What holds it
 
 Every rule on this page was broken on purpose, one at a time, and at least one test
-failed for each (2026-12-29, 129 rules in `src/proxy/forward/`, `forward.rs`, `sse.rs`,
+failed for each (2026-12-29, 131 rules in `src/proxy/forward/`, `forward.rs`, `sse.rs`,
 `raw_io.rs`, `ingress.rs`, `threads.rs` and the scheduler). The contracts a change here
 must not break, with their tests in `src/proxy/forward.rs`, or where it says so in
 `tests/e2e.rs` and `tests/e2e/` (e2e), `src/proxy/sse.rs` (sse), `src/scheduler/mod.rs`
