@@ -160,7 +160,7 @@ fn run_blocking(args: RawIoArgs) -> Result<(), CliError> {
             .max(1);
             let store = open_store(&cmd.store)?;
             let done = store
-                .archive_cycle(crate::proxy::raw_io::now_ms(), hot_days, false)
+                .archive_cycle(crate::calendar::now_ms(), hot_days, false)
                 .map_err(store_err)?;
             print_json(&done)
         }

@@ -701,10 +701,7 @@ pub fn translate_request_with(
     session_id: &str,
     shape: &CodexShape,
 ) -> Result<(Value, bool), ProviderError> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = crate::calendar::now_secs();
     translate_request_at(body, session_id, shape, now)
 }
 

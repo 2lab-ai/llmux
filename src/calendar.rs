@@ -1,9 +1,29 @@
-//! Calendar dates and days since the Unix epoch (proleptic Gregorian), after
-//! Howard Hinnant's `civil_from_days` and `days_from_civil`, and the RFC3339
-//! timestamps built on them. llmux needs no more than this, so it carries no
-//! time crate.
+//! The clock as a number since the Unix epoch, calendar dates (proleptic
+//! Gregorian, after Howard Hinnant's `civil_from_days` and `days_from_civil`),
+//! and the RFC3339 timestamps built on them. llmux needs no more than this, so it
+//! carries no time crate.
 
 use std::time::{Duration, SystemTime};
+
+/// Milliseconds since the epoch, 0 for a time before it.
+pub(crate) fn epoch_ms(at: SystemTime) -> u64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Whole seconds since the epoch, 0 for a time before it.
+pub(crate) fn epoch_secs(at: SystemTime) -> u64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub(crate) fn now_ms() -> u64 {
+    epoch_ms(SystemTime::now())
+}
+
+pub(crate) fn now_secs() -> u64 {
+    epoch_secs(SystemTime::now())
+}
 
 /// Seconds → (days, hours, minutes, seconds).
 pub(crate) const fn split_secs(secs: u64) -> (u64, u64, u64, u64) {
@@ -117,6 +137,16 @@ pub(crate) fn parse_rfc3339(s: &str) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clock_counts_from_the_epoch_and_stops_there() {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_millis(1_781_269_509_942);
+        assert_eq!(epoch_ms(at), 1_781_269_509_942);
+        assert_eq!(epoch_secs(at), 1_781_269_509, "never rounded up");
+        let before = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
+        assert_eq!((epoch_ms(before), epoch_secs(before)), (0, 0));
+        assert!(now_ms() / 1000 >= now_secs() - 1);
+    }
 
     #[test]
     fn known_dates_both_ways() {

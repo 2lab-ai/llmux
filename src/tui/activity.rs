@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use super::event::{ActivityEvent, MissingCounts, SubUsage, TokenCounts};
-use crate::dashboard::epoch_ms;
+use crate::calendar::{epoch_ms, epoch_secs};
 
 /// Completed-entry ring capacity (matches teamclaude's 200-line log).
 pub(crate) const LOG_CAPACITY: usize = 200;
@@ -793,9 +793,7 @@ struct WindowedBuckets {
 /// Epoch-hour index for `now`, clamped on a pre-epoch clock (skew defence —
 /// never panics).
 fn epoch_hour(now: SystemTime) -> u64 {
-    now.duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() / BUCKET_SECS)
-        .unwrap_or(0)
+    epoch_secs(now) / BUCKET_SECS
 }
 
 impl WindowedBuckets {
@@ -1769,9 +1767,7 @@ impl ActivityLog {
     /// force at that instant. The ONE day every per-day surface is keyed by:
     /// the usage tab, the tokens-per-day chart and the perf tab (#110).
     pub(crate) fn civil_day(&self, at: SystemTime) -> u64 {
-        let secs = at
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let secs = i64::try_from(epoch_secs(at)).unwrap_or(i64::MAX);
         let offset = self
             .usage_offset_override
             .unwrap_or_else(|| crate::tui::format::local_offset_secs(at));
@@ -1906,10 +1902,7 @@ impl ActivityLog {
     /// window. Buckets PAST `now` (a future-dated persisted record) are
     /// hidden on every granularity too — never rendered as top rows.
     pub(crate) fn usage_stats(&self, now: SystemTime) -> Vec<crate::dashboard::UsageStatDoc> {
-        let now_secs = now
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now_secs = crate::calendar::epoch_secs(now);
         let now_hour = now_secs / 3_600;
         let hour_floor = window_floor(now_hour, USAGE_HOURLY_RETAIN_HOURS);
         let now_offset = self
@@ -2594,10 +2587,7 @@ impl ActivityLog {
     /// Record one finished request into its per-second health bucket and
     /// prune buckets that have aged out of [`HEALTH_WINDOW`].
     fn push_health(&mut self, at: SystemTime, status: u16) {
-        let sec = at
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let sec = crate::calendar::epoch_secs(at);
         match self.health.back_mut() {
             // Same (or out-of-order, sub-second reordering) second: fold into
             // the newest bucket — delivery is chronological, so this only
@@ -2624,10 +2614,7 @@ impl ActivityLog {
     /// Reads filter by time (pruning happens on push), so a quiet log still
     /// ages out: a bucket counts only while `now - HEALTH_WINDOW <= at`.
     pub(crate) fn health_counts(&self, now: SystemTime) -> HealthCounts {
-        let now_sec = now
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now_sec = crate::calendar::epoch_secs(now);
         let horizon = now_sec.saturating_sub(HEALTH_WINDOW.as_secs());
         let mut total = HealthCounts::default();
         for &(sec, counts) in self.health.iter().rev() {
@@ -3950,13 +3937,7 @@ mod tests {
     #[test]
     fn sub_usage_round_trips_through_the_persisted_log() {
         // Millisecond-aligned: the persisted stamp is `ts_ms`.
-        let now = UNIX_EPOCH
-            + Duration::from_millis(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0),
-            );
+        let now = UNIX_EPOCH + Duration::from_millis(crate::calendar::now_ms());
         let event = finished_with_sub_usage(7);
         let record = PersistedRequest::from_event(&event, now).expect("record");
         let line = serde_json::to_string(&record).expect("line");
@@ -4721,12 +4702,7 @@ mod tests {
         let mut log = ActivityLog::new(LOG_CAPACITY);
         log.set_usage_offset(KST);
         // A recent day: perf retention is anchored to the wall clock.
-        let utc_day = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("after the epoch")
-            .as_secs()
-            / 86_400
-            - 2;
+        let utc_day = crate::calendar::now_secs() / 86_400 - 2;
         let at = at_day_hm(utc_day, 23, 30);
         log.apply(
             finished_full(
@@ -5115,10 +5091,7 @@ mod tests {
         );
         // A line just past the retention window prunes at the boundary.
         log.apply(ev(4), day(DAILY_RETAIN_DAYS + 1));
-        let today_epoch = now
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() / 86_400)
-            .unwrap_or(0);
+        let today_epoch = crate::calendar::epoch_secs(now) / 86_400;
         assert!(
             log.daily_perf()
                 .iter()

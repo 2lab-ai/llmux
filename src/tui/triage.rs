@@ -819,10 +819,7 @@ mod tests {
         let ends_in = |id: &str, hours: u64| {
             let mut a = account(id);
             let at = now() + Duration::from_secs(hours * 3_600);
-            a.login_expires_at_ms = at
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .map(|d| d.as_millis() as u64);
+            a.login_expires_at_ms = Some(crate::calendar::epoch_ms(at));
             a
         };
         let view = view_with(

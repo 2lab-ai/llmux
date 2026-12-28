@@ -579,10 +579,8 @@ impl DashboardView {
     /// Today as a day number of `daily_perf` and the day buckets: the daemon says
     /// which civil day it is; an older daemon's rows are keyed by UTC day.
     pub(crate) fn today(&self, now: SystemTime) -> u64 {
-        self.calendar_day.unwrap_or_else(|| {
-            now.duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() / 86_400)
-        })
+        self.calendar_day
+            .unwrap_or_else(|| crate::calendar::epoch_secs(now) / 86_400)
     }
 
     pub(crate) fn totals_for(&self, account: &str) -> Totals {

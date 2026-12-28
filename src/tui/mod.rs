@@ -1927,10 +1927,7 @@ impl App {
         let Some(setting) = crate::settings::find(&ack.key) else {
             return;
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let value = setting.show(&ack.value, now.as_secs());
+        let value = setting.show(&ack.value, crate::calendar::now_secs());
         self.set_status(if ack.applied {
             StatusMsg::ok(format!("{}: {value}", setting.name))
         } else {
@@ -2334,10 +2331,7 @@ impl App {
             let mask = self
                 .view(SystemTime::now())
                 .is_none_or(|v| v.email_anonymous);
-            let at_ms = entry
-                .at
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as u64);
+            let at_ms = crate::calendar::epoch_ms(entry.at);
             self.pending_raw = Some(RawFetchReq {
                 generation,
                 id,
@@ -2617,10 +2611,7 @@ impl App {
             window,
             models,
         } = req;
-        let now_ms = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
+        let now_ms = crate::calendar::now_ms();
         match &self.backend {
             Backend::Local(state) => {
                 let query = crate::key_usage::UsageQuery::new(window, now_ms).with_models(models);

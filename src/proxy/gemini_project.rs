@@ -216,6 +216,7 @@ async fn persist_project(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calendar::now_ms;
     use crate::config::{AccountConfig, Config};
     use std::sync::{Arc, Mutex};
 
@@ -238,13 +239,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
-    }
-
-    fn now_ms() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0)
     }
 
     fn gemini(token: &str, project: &str, expires_at_ms: u64) -> AccountCredential {

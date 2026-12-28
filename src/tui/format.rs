@@ -96,15 +96,12 @@ pub(crate) fn month_day(at: SystemTime, offset_secs: i64) -> String {
 
 /// (hour, minute, second) on the clock `offset_secs` from UTC.
 fn clock(at: SystemTime, offset_secs: i64) -> (u64, u64, u64) {
-    let day = local_secs(at, offset_secs).rem_euclid(86_400);
-    let (_, h, m, s) = split_secs(day as u64);
+    let (_, h, m, s) = split_secs(local_secs(at, offset_secs).rem_euclid(86_400) as u64);
     (h, m, s)
 }
 
 fn local_secs(at: SystemTime, offset_secs: i64) -> i64 {
-    let epoch = at
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let epoch = crate::calendar::epoch_secs(at);
     (epoch as i64).saturating_add(offset_secs)
 }
 
@@ -117,10 +114,7 @@ pub(crate) fn elapsed_secs(elapsed: Duration) -> String {
 /// database in std; libc has one). Non-unix targets degrade to UTC.
 #[cfg(unix)]
 pub(crate) fn local_offset_secs(at: SystemTime) -> i64 {
-    let secs = at
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let secs = crate::calendar::epoch_secs(at);
     let time: libc::time_t = match libc::time_t::try_from(secs) {
         Ok(time) => time,
         Err(_) => return 0,

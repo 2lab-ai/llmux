@@ -382,10 +382,7 @@ pub(crate) fn options(setting: &Setting) -> Vec<Choice> {
             });
         }
         Kind::Until => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
+            let now = crate::calendar::now_secs();
             for days in [1u64, 2, 3, 5, 7] {
                 let label = if days == 1 {
                     "for a day".to_string()
@@ -503,11 +500,7 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainCh
 }
 
 fn now_secs(look: &Look) -> u64 {
-    look.ctx
-        .now
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    crate::calendar::epoch_secs(look.ctx.now)
 }
 
 fn draw_list(frame: &mut Frame, area: Rect, look: &Look, main: &mut MainChrome) {

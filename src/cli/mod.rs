@@ -907,14 +907,6 @@ pub(crate) fn prompt_line(prompt: &str) -> Result<String, CliError> {
     Ok(line.trim().to_string())
 }
 
-/// Wall clock as epoch milliseconds (saturating at 0 before the epoch).
-pub(crate) fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

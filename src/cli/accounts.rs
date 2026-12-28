@@ -12,6 +12,7 @@
 //! reset.
 
 use crate::auth::codex_usage::ResetCredit;
+use crate::calendar::now_ms;
 use crate::config::{AccountCredential, Config};
 use crate::proxy::usage_controls::{
     applicability_warning, client_timeout, earliest_expiring, refused_before_spending,
@@ -20,8 +21,8 @@ use crate::proxy::usage_controls::{
 
 use super::daemon::{self, ServerProbe};
 use super::{
-    now_ms, prompt_line, resolve_endpoint, AccountsArgs, AccountsCommand, AccountsResetArgs,
-    CliError, Endpoint, RemoveArgs,
+    prompt_line, resolve_endpoint, AccountsArgs, AccountsCommand, AccountsResetArgs, CliError,
+    Endpoint, RemoveArgs,
 };
 
 /// Connect limit of the control calls. The answer itself may take several

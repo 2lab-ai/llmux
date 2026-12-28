@@ -111,7 +111,7 @@ pub fn me_json(view: &ViewInput<'_>) -> serde_json::Value {
             None
         };
         serde_json::json!({
-            "at": crate::proxy::server::epoch_secs(served.at),
+            "at": crate::calendar::epoch_secs(served.at),
             "group": served.group,
             "pool": walked.then(|| pool.0.clone()),
             "pool_label": walked.then(|| pool_label(&pool)),
@@ -181,10 +181,10 @@ fn member_json(
         // Null without a reading and once it has passed.
         "resets_at": week
             .filter(|w| !w.is_expired(now))
-            .map(|w| crate::proxy::server::epoch_secs(w.resets_at)),
+            .map(|w| crate::calendar::epoch_secs(w.resets_at)),
         "state": state_word(gate, current),
         "current": current,
-        "until": account.lend_until.map(crate::proxy::server::epoch_secs),
+        "until": account.lend_until.map(crate::calendar::epoch_secs),
     })
 }
 
@@ -435,7 +435,7 @@ mod tests {
             ]
         );
         let at = |secs: u64| now() + Duration::from_secs(secs);
-        let secs = crate::proxy::server::epoch_secs;
+        let secs = crate::calendar::epoch_secs;
         assert_eq!(
             order[0]["members"],
             serde_json::json!([
@@ -558,7 +558,7 @@ mod tests {
 
         let unlisted = [key_pool(), PoolId::shared()];
         let before = view_json_in(false, Some(&served), &snapshot, &unlisted, None);
-        let secs = crate::proxy::server::epoch_secs;
+        let secs = crate::calendar::epoch_secs;
         assert_eq!(
             before["last_served"],
             serde_json::json!({

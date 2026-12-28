@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
+
+use crate::calendar::epoch_ms;
 
 pub const PER_ACCOUNT_LIMIT: usize = 64;
 const TOTAL_LIMIT: usize = 2048;
@@ -66,12 +68,6 @@ impl AccountEvent {
             && self.reason == other.reason
             && self.effect == other.effect
     }
-}
-
-pub fn epoch_ms(at: SystemTime) -> u64 {
-    at.duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
-        .unwrap_or(0)
 }
 
 fn safe_text(text: &str, limit: usize) -> String {
@@ -309,6 +305,7 @@ fn write_history(path: &Path, events: &VecDeque<AccountEvent>) -> std::io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
     struct TestDir(PathBuf);
     impl TestDir {
         fn path(&self) -> &Path {

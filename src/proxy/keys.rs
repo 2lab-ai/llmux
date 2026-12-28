@@ -194,10 +194,7 @@ impl KeyRegistry {
     /// - anything else → denied. Keyless REMOTE is always denied, even when
     ///   no `proxy.api_key` is configured (keyless is loopback-only).
     pub fn resolve(&self, presented: Option<&str>, loopback: bool) -> Resolution {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = crate::calendar::now_ms();
         self.resolve_at(presented, loopback, now_ms)
     }
 

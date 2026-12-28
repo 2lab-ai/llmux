@@ -105,10 +105,7 @@ pub async fn run(args: KeyArgs, remote: Option<String>) -> Result<(), CliError> 
                         .and_then(|r| r.get("last_ms"))
                         .and_then(serde_json::Value::as_u64),
                 ) {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
+                    let now_ms = crate::calendar::now_ms();
                     let ago_min = now_ms.saturating_sub(last_ms) / 60_000;
                     println!(
                         "      the pre-rotation secret was sent {requests} times since the daemon \

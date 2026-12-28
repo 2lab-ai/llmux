@@ -68,14 +68,10 @@ impl Item {
 
 /// A finished request's identity: its millisecond and its number, which
 /// starts over with the daemon.
-type Key = (u128, u64);
+type Key = (u64, u64);
 
 fn key(entry: &Completed) -> Key {
-    let at = entry
-        .at
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
+    let at = crate::calendar::epoch_ms(entry.at);
     match &entry.body {
         CompletedBody::Request { id, .. } => (at, *id),
         CompletedBody::Note { text, .. } => {
