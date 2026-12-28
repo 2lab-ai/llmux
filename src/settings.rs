@@ -736,8 +736,9 @@ pub fn checked(config: &Config, key: &str, value: &Value) -> Result<Config, Stri
         check(setting, &value)?;
     }
     // Load takes the bare Flash id for the old default and moves it (#348).
-    // Picked here it is a choice, so store the spelling load keeps.
-    let value = if key == "gemini.default_model" && value == schema::LEGACY_GEMINI_MODEL {
+    // Picked here it is a choice, so store the spelling load keeps. `value` is
+    // the owned one from above, not the `&Value` parameter.
+    let value: Value = if key == "gemini.default_model" && value == schema::LEGACY_GEMINI_MODEL {
         Value::from(schema::KEPT_GEMINI_FLASH_MODEL)
     } else {
         value
