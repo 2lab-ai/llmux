@@ -426,7 +426,7 @@ async fn adapt_error(
     let status = response.status();
     let retry = response.headers().get(header::RETRY_AFTER).cloned();
     let content_type = response.headers().get(header::CONTENT_TYPE);
-    let json = content_type.is_some_and(|t| t.to_str().is_ok_and(|t| t.contains("json")));
+    let json = content_type.is_some_and(|t| t.to_str().is_ok_and(is_json));
     let received = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
         .unwrap_or_default();
@@ -461,6 +461,13 @@ async fn adapt_error(
         exchange.finish(status, sent, body.to_string().as_bytes(), &received[..]);
     }
     out
+}
+
+/// Whether a `content-type` names JSON, whatever its case and its parameters.
+fn is_json(content_type: &str) -> bool {
+    let kind = content_type.split(';').next().unwrap_or_default().trim();
+    let kind = kind.to_ascii_lowercase();
+    kind == "application/json" || kind.ends_with("+json")
 }
 
 #[cfg(test)]
@@ -933,7 +940,8 @@ mod tests {
         let config = crate::config::Config::default();
         let live = std::sync::Arc::new(crate::proxy::server::SettingsLive::from_config(&config));
         let nameless = "llmux upstream failure (429 Too Many Requests)";
-        let (as_json, as_text) = ("application/json; charset=utf-8", "text/plain");
+        let as_json = "application/json; charset=utf-8";
+        let as_text = "text/plain; name=quota.json";
         for (id, (kind, said, message, code)) in [
             (as_json, coded.to_string(), "Too big.", too_long.clone()),
             (
@@ -968,7 +976,7 @@ mod tests {
                 Value::Null,
             ),
             (
-                as_json,
+                "Application/Problem+JSON",
                 format!(r#"["internal",{}1{}]"#, "[".repeat(130), "]".repeat(130)),
                 nameless,
                 Value::Null,

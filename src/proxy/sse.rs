@@ -1509,8 +1509,13 @@ where
             }
         }
         timing.on_stream_end();
-        // Asked before `on_end`: only the upstream's own last event counts.
-        let answered = transform.done();
+        // An answer without its last event is dropped, and that cancels what a client
+        // that left no longer wants. First of all: `finish` writes files.
+        if transform.done() {
+            drain(stream);
+        } else {
+            drop(stream);
+        }
         let tail = Bytes::from(transform.on_end());
         if !tail.is_empty() && !timing.client_gone {
             if tx.send(Ok(tail.clone())).await.is_ok() {
@@ -1534,11 +1539,6 @@ where
             &transform,
             timing,
         );
-        // Any other stream is dropped here, and that cancels what the client no
-        // longer wants.
-        if answered {
-            drain(stream);
-        }
     });
     axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
 }
@@ -1709,6 +1709,8 @@ where
                 }
             }
         }
+        // Cancels what a client that left no longer wants, before anything is written.
+        drop(stream);
         timing.on_stream_end();
         for frame in events.frames(&[], true) {
             usage.observe_relay(&frame, &mut timing, boundary.as_mut());
