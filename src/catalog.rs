@@ -356,19 +356,17 @@ pub(crate) const SUPERSEDED_CLAUDE_IDS: &[(&str, &str)] = &[("claude-haiku-4-5",
 /// window (live `/v1/models` probe).
 ///
 /// It is deliberately NOT the astra arrangement, and the reason is catalog
-/// PRESENTATION, not the client's window: a bare `grok` submitted by Claude
-/// Code gets its 200k assumption either way (the client sizes off the
-/// submitted id, and alias ownership only decides the upstream slug — same
-/// correction as the codex comment below). What alias ownership WOULD change
-/// is what llmux advertises as the family default: the `[1M]` row would become
-/// the row `/llmux/models` names as the owner of `grok`, i.e. llmux would
-/// present the 1M-denominated id as the default face of the family. Since
-/// Claude Code turns that id into an 800k usable budget while xAI cuts off at
-/// 500,000 (a session past 500k is rejected UPSTREAM while the client still
-/// shows headroom), the conservative presentation wins: the base row is the
-/// advertised default, and the twin is something a user reaches for
-/// deliberately. Its display name carries the caveat (`(500k upstream)`) so
-/// the picker itself discloses the gap rather than the docs alone.
+/// PRESENTATION, not the client's window: Claude Code sizes a session by the
+/// id it submits, so alias ownership only decides the upstream slug (as in the
+/// codex comment below). What alias ownership WOULD change is what llmux
+/// advertises as the family default: the `[1M]` row would become the row
+/// `/llmux/models` names as the owner of `grok`, i.e. llmux would present the
+/// 1M-denominated id as the default face of the family. xAI cuts off at
+/// 500,000, and a client that `llmux run` did not start takes that id for 1M,
+/// so the conservative presentation wins: the base row is the advertised
+/// default, and the twin is something a user reaches for deliberately. Its
+/// display name carries the caveat (`(500k upstream)`) so the picker itself
+/// discloses the gap rather than the docs alone.
 const GROK_MODELS: &[(&str, &str, u64)] = &[
     ("grok-4.7", "Grok 4.7", 500_000),
     ("grok-4.7[1m]", "Grok 4.7 [1M] (500k upstream)", 500_000),
@@ -1185,14 +1183,13 @@ pub fn catalog(grok_pin: &str, openrouter_pin: &str) -> Vec<ModelEntry> {
     // what this catalog ADVERTISES: the provider normalizes the pin the same
     // way it normalizes a requested id (`strip_client_context_suffix` in
     // `crate::provider::grok`), so either pin reaches xAI as `grok-4.7`.
-    // Why no twin preference: not because of the client's window (a bare
-    // `grok` from Claude Code is a 200k session whoever owns the alias — the
-    // client sizes off the submitted id), but because ownership decides what
-    // llmux ADVERTISES as the family default. Preferring the twin would make
-    // the 1M-denominated id the face of the family in `/llmux/models` and the
-    // picker, and Claude Code reads that id as an 800k usable budget while
-    // xAI's real ceiling is 500,000. The conservative row is the better
-    // default face; the twin stays an informed opt-in.
+    // Why no twin preference: not because of the client's window (Claude Code
+    // sizes a session by the submitted id, whoever owns the alias), but because
+    // ownership decides what llmux ADVERTISES as the family default. Preferring
+    // the twin would make the 1M-denominated id the face of the family in
+    // `/llmux/models` and the picker, while xAI's real ceiling is 500,000. The
+    // conservative row is the better default face; the twin stays an informed
+    // opt-in.
     let mut pin_owned = false;
     for &(id, name, ctx) in GROK_MODELS {
         let owns_alias = id == grok_pin;
@@ -2663,9 +2660,7 @@ mod tests {
         // alias, the astra bare aliases belong to a `[1m]` twin — so they
         // RESOLVE to that row's upstream slug and to the 1M figure this
         // catalog advertises for it. That is catalog resolution only: Claude
-        // Code still gives a BARE `astra` its 200k assumption (it sizes off
-        // the submitted id), so the client-side 1M denominator needs
-        // `astra[1m]` or the `[1M]` picker row. `astra` moved to
+        // Code sizes a session by the submitted id. `astra` moved to
         // gpt-6.2-astra[1m] on 2026-11-18 and to gpt-6.3-astra[1m] on
         // 2026-12-13; the bare generation ids `gpt-6` / `gpt-6.3` sit on
         // their own generation's twin. The base rows keep their openai/codex

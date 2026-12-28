@@ -831,13 +831,9 @@ pub struct CodexConfig {
     #[serde(default = "default_codex_model")]
     pub default_model: String,
     /// When set, llmux reports THIS model name to the client (Claude Code) in
-    /// the response instead of the real codex model. Claude Code picks its
-    /// context-window denominator by a hardcoded model-name lookup
-    /// (unknown→200k, known 1M models→1,000,000) and offers no per-model
-    /// window override, so set this to a 1M-window model name (e.g.
-    /// `claude-opus-4-8`) to stop Claude Code cutting codex sessions off at
-    /// ~200k. Pair with the `CLAUDE_CODE_AUTO_COMPACT_WINDOW=272000` env var on
-    /// the Claude Code side to make auto-compaction fire at codex's real limit.
+    /// the response instead of the real codex model. The client's context
+    /// window follows the id it sends, not this name (docs/models.md, "Where
+    /// Claude Code compacts").
     /// None (default) = report the real codex model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_model: Option<String>,
@@ -973,8 +969,7 @@ pub struct GeminiConfig {
     /// load.
     #[serde(default = "default_gemini_model")]
     pub default_model: String,
-    /// When set, llmux reports THIS model name to the client instead of the
-    /// real gemini model (same contract as `codex.client_model`).
+    /// The model name in the response to a request that names no model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_model: Option<String>,
     /// `User-Agent` sent upstream. Cloud Code gates newer models on the

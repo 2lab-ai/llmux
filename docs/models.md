@@ -1199,7 +1199,8 @@ Not changed, recorded:
   matching the suffix; llmux does not, and whether Gemini 4 needs it is unknown.
 - **Claude Code's 1M assumption against grok's 500k.** On Claude Code 2.1.323 and later a bare
   `grok` session sizes itself at 1M while xAI cuts requests off at 500,000, so a long session can
-  be rejected upstream before the client compacts. Recorded; llmux does not guard it yet.
+  be rejected upstream before the client compacts. Recorded then; since 2026-12-29 `llmux run`
+  names the [real window](#where-claude-code-compacts).
 - **Codex `gpt-reserve`** is hidden and unpriced, and has no passthrough: a request naming it gets
   the codex pin.
 - **Codex Ultrafast** is not modelled: llmux sends only `service_tier: "priority"` (Fast), so it

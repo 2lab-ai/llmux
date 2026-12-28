@@ -237,6 +237,7 @@ Codex settings are configurable in the config file and adjustable live from the 
 | `codex.default_model` | Upstream Codex model slug; default `gpt-5.6-sol`. |
 | `codex.fast` | Sends `service_tier: "priority"` when true. |
 | `codex.reasoning_effort` | Optional: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` (`ultra` on `gpt-6.3-astra`, `gpt-6.2-sol`/`-astra`, `gpt-6.1-sol`/`-terra`, `gpt-6-astra`, `gpt-6-sol` and `gpt-5.6-sol`/`-terra`; `persistent` on `gpt-6.3-astra`, sent as `disabled` — [persistent effort](provider-compatibility.md#codex-persistent-effort)). `max`/`ultra` clamp to `xhigh` on models below the gpt-5.6 family; `persistent` runs as the model's strongest level on models without it. |
+| `codex.client_model` | Optional: the model name each answer to the client carries, instead of the real one. It does not move Claude Code's context window, which goes by the name the client sends ([where Claude Code compacts](models.md#where-claude-code-compacts)). |
 
 For Claude Code model-selection details, including `gpt-6.2-sol[1m]` and the long-context compaction workaround, see [operational-reference.md](operational-reference.md#selecting-the-codex-model-from-claude-code) and [faq.md](faq.md#gpt-55-stops-around-265k-context-what-should-i-do).
 
@@ -248,6 +249,7 @@ Grok settings are configurable in the config file and adjustable live on the das
 |---|---|---|
 | `grok.default_model` | `grok-4.7` | Upstream slug used when the client's model is not grok-shaped. Any `grok-*` slug is accepted, curated or not. |
 | `grok.reasoning_effort` | unset | Optional: `none`, `low`, `medium`, `high`, or `xhigh`; unset = bypass (the client's own effort rides through). The value is clamped against the effective model's level set at request time, so `xhigh` reaches the wire on `grok-4.6` and lands as `high` on `grok-4.5`. |
+| `grok.client_model` | unset | Like `codex.client_model`: the name in each answer, without any effect on the context window. |
 
 ## OpenRouter backend
 
@@ -268,7 +270,7 @@ Gemini models are served by Google's **Antigravity subscription backend** (Cloud
 |---|---|---|
 | `gemini.upstream` | `https://daily-cloudcode-pa.googleapis.com` | Cloud Code base URL; chat requests go to `{upstream}/v1internal:streamGenerateContent?alt=sse`. |
 | `gemini.default_model` | `gemini-helium-high` | The model requested when a name that is not gemini-shaped (or a request that names no model) lands on the gemini group, e.g. through the empty-group fallback. It does not move the `gemini` / `argon` / `neon` / `carbon` / `hydrogen` / `helium` aliases. The default was `gemini-3.8-flash-high` until 2026-12-27; Antigravity now serves that model on Enterprise plans only. A config that still holds exactly that old default is moved to the new default when it loads; any other value you set is kept. To keep Flash here on an Enterprise account, write `gemini-3.8-flash-high[1m]` (the same model; picking Flash High on the dashboard's Settings screen stores this spelling). Google asks Enterprise and Google Cloud pay-as-you-go accounts for Antigravity App 2.41.1 or CLI 1.5.32, and for an administrator to enable the model, before they get Helium; llmux sends 2.34.0, and whether Google checks it is not measured. |
-| `gemini.client_model` | unset | When set, llmux reports this model name to the client instead of the real gemini model. |
+| `gemini.client_model` | unset | The model name in the answer to a request that names no model, instead of the real gemini model. A request that names a model gets that model's catalog id back (`gemini` → `gemini-helium-high`). |
 | `gemini.user_agent` | `antigravity/hub/2.34.0 darwin/arm64` | `User-Agent` sent upstream. Cloud Code rejects newer models for hub versions below 2.23.0, and third parties report the Gemini 4 ids hidden or 404 below 2.29. The default was `antigravity/hub/2.23.1 darwin/arm64` until 2026-11-21 (Antigravity hub manifest 2.34.0, read that day). A config that still holds exactly that old default is moved to the new default when it loads; any other value you set is kept. |
 | `gemini.token_url` | `https://oauth2.googleapis.com/token` | Google OAuth token endpoint for refresh-token grants. |
 | `gemini.client_id` | unset | Client id of Antigravity's Google OAuth client. The `LLMUX_GEMINI_CLIENT_ID` environment variable overrides it. |
