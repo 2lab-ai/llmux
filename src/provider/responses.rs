@@ -4938,6 +4938,16 @@ mod tests {
                 "{events:?}"
             );
         }
+        // A stream that breaks off fails the turn, whatever waits behind the
+        // open item: nothing is cut short without an error.
+        let mut c =
+            ResponsesSseConverter::new().with_reasoning_replay(Some(ResponsesFlavor::Codex));
+        for event in [added(early), text] {
+            c.on_event(&format!("data: {event}"));
+        }
+        let end = String::from_utf8(c.on_end()).unwrap();
+        assert!(end.contains("event: error"), "{end}");
+        assert!(c.into_message_json().is_none());
         // The summary reaches the client while the item is still open.
         let mut c =
             ResponsesSseConverter::new().with_reasoning_replay(Some(ResponsesFlavor::Codex));

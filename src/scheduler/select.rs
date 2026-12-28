@@ -2052,6 +2052,16 @@ mod tests {
     }
 
     #[test]
+    fn a_fable_limit_moves_a_kept_fable_request_only() {
+        let snapshot = pool(vec![fable_cooling("a", 60), account("b")], Some("a"));
+        let (lane, accounts) = (Lane::shared(None), [id("a"), id("b")]);
+        for (scope, wanted) in [(RequestScope::Fable, "b"), (RequestScope::NonFable, "a")] {
+            let held = kept_account(&snapshot, &params(), &lane, &accounts, now(), scope);
+            assert_eq!(held, Some(&id(wanted)), "{scope:?}");
+        }
+    }
+
+    #[test]
     fn a_manual_switch_moves_a_kept_request() {
         let mut snapshot = pool(vec![account("a"), account("b")], Some("a"));
         let lane = Lane::shared(None);

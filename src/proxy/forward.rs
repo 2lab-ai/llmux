@@ -563,18 +563,6 @@ impl ForwardContext {
         }
     }
 
-    /// The accounts that can read the reasoning this request sends back, the
-    /// one holding most of it first ([`crate::scheduler::affinity`]).
-    fn reasoning_holders(&self, state: &AppState) -> Vec<AccountId> {
-        self.reasoning.as_ref().map_or_else(Vec::new, |sent_back| {
-            state
-                .reasoning
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .holders(sent_back)
-        })
-    }
-
     /// The Responses request body, on the Responses ingress only.
     fn responses_input(&self) -> Option<&serde_json::Value> {
         self.native
@@ -2405,7 +2393,13 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // #392), else the lane's current (evaluate on demand when none). Every
         // attempt starts at the first lane again, so a recovered subscription
         // is used again.
-        let holders = ctx.reasoning_holders(state);
+        let holders = ctx.reasoning.as_ref().map_or_else(Vec::new, |sent_back| {
+            state
+                .reasoning
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .holders(sent_back)
+        });
         let lease = match acquire_walk(state, &order, group, &params, scope, &swept, &holders) {
             Ok(lease) => {
                 // Forensics for the multi-park path: one quiet line per park
@@ -3911,11 +3905,11 @@ fn walk_sweep_state(
 }
 
 /// Lease the account of `holders` (those holding the request's reasoning, best
-/// first) that can serve in `lane` ([`select::kept_account`]), else the
-/// current account of `lane`; when that fails, run one selection
-/// pass in the lane and try once more. A heuristic-degraded lane's selection
-/// prefers a candidate this request has not 429'd (`swept`;
-/// [`select::pick_in_avoiding`]), so a lane the walk ranked for its unswept
+/// first) that can serve in `lane` ([`select::kept_account`]) and has not
+/// 429'd this request (`swept`), else the current account of `lane`; when that
+/// fails, run one selection pass in the lane and try once more. A
+/// heuristic-degraded lane's selection prefers an unswept candidate too
+/// ([`select::pick_in_avoiding`]), so a lane the walk ranked for its unswept
 /// candidate yields one. `Err` carries why the lane is exhausted plus the
 /// honest recovery hint ([`lane_exhaustion`]).
 fn acquire_lease_in(
@@ -3926,7 +3920,12 @@ fn acquire_lease_in(
     swept: &HashSet<AccountId>,
     holders: &[AccountId],
 ) -> Result<crate::scheduler::AccountLease, ExhaustInfo> {
-    if let Some(lease) = state.pool.lease_kept(lane, holders, params, scope) {
+    let untried: Vec<AccountId> = holders
+        .iter()
+        .filter(|holder| !swept.contains(holder))
+        .cloned()
+        .collect();
+    if let Some(lease) = state.pool.lease_kept(lane, &untried, params, scope) {
         return Ok(lease);
     }
     let now = SystemTime::now();
@@ -8271,9 +8270,14 @@ mod tests {
         axum::extract::Request::from_parts(parts, messages.to_string().into())
     }
 
+    fn codex_thought(sealed: &str) -> Scripted {
+        codex_answer(sealed, serde_json::json!([]))
+    }
+
     /// A Codex answer that thought: the reasoning item, then the text. The
     /// item is announced with a ciphertext that is not the reasoning yet.
-    fn codex_thought(sealed: &str) -> Scripted {
+    /// `changes` is what Codex did to the input.
+    fn codex_answer(sealed: &str, changes: serde_json::Value) -> Scripted {
         let reasoning = |sealed| {
             serde_json::json!({"type": "reasoning", "id": "rs_1", "summary": [],
                 "encrypted_content": sealed})
@@ -8290,7 +8294,8 @@ mod tests {
             serde_json::json!({"type": "response.output_item.done", "output_index": 1,
                 "item": message}),
             serde_json::json!({"type": "response.completed", "response": {"id": "resp_1",
-                "status": "completed", "usage": {"input_tokens": 9, "output_tokens": 3}}}),
+                "status": "completed", "input_transformations": changes,
+                "usage": {"input_tokens": 9, "output_tokens": 3}}}),
         ];
         Scripted::OkSseOwned {
             body: events
@@ -8371,6 +8376,36 @@ mod tests {
             assert_eq!(current, Some(&AccountId("b".into())), "{wire:?}: not moved");
             let idle = snapshot.accounts.iter().all(|a| a.in_flight == 0);
             assert!(idle, "{wire:?}: kept leases are released");
+        }
+    }
+
+    /// Codex says so only in its answer, so the log is where to find it.
+    #[tokio::test]
+    async fn reasoning_that_codex_did_not_read_is_logged_on_every_wire() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let left_out = serde_json::json!([
+            {"type": "reasoning", "id": "rs_0", "action": "removed", "reason": "prefix_mismatch"}]);
+        for wire in WIRES {
+            let shared = MockShared::default();
+            let state = two_codex_accounts(&shared).await;
+            let ask = |kept: &[&str]| codex_request(wire, "gpt-6.3-astra", kept);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+            let logs = tracing_subscriber::registry().with(crate::logging::ChannelLayer::new(tx));
+            let guard = tracing::subscriber::set_default(logs);
+            codex_turn(&shared, &state, [codex_thought("c1")], ask(&[])).await;
+            let script = [codex_answer("c2", left_out.clone())];
+            codex_turn(&shared, &state, script, ask(&["c1"])).await;
+            drop(guard);
+            let mut warnings = Vec::new();
+            while let Ok(line) = rx.try_recv() {
+                if line.message.contains("codex did not read reasoning") {
+                    warnings.push(line.text());
+                }
+            }
+            assert_eq!(warnings.len(), 1, "{wire:?}: {warnings:?}");
+            for part in ["account=a", "reasons=prefix_mismatch", "id="] {
+                assert!(warnings[0].contains(part), "{wire:?}: {}", warnings[0]);
+            }
         }
     }
 
@@ -11148,6 +11183,30 @@ mod tests {
         .expect("pass 2 serves");
         assert_eq!(lease.account_id(), &AccountId("b".into()));
         assert_eq!(lease.lane().pool, PoolId::for_key("k-1"));
+    }
+
+    /// The cooldown of an account that refused this request can end while the
+    /// request is still under way. One that did not refuse it comes first.
+    #[test]
+    fn a_reasoning_holder_that_refused_the_request_is_not_tried_again_first() {
+        let accounts = vec![oauth_account("a", "at-a"), oauth_account("b", "at-b")];
+        let state = pool_state("http://127.0.0.1:9", accounts, |_| {});
+        tick_moves_current(&state, "a", "b");
+        let order = state.pool_routing.order_for("local");
+        let holder = AccountId("a".into());
+        for (swept, served) in [(vec![], "a"), (vec![holder.clone()], "b")] {
+            let lease = acquire_walk(
+                &state,
+                &order,
+                Some(BackendGroup::Claude),
+                &state.select_params(),
+                select::RequestScope::NonFable,
+                &swept.into_iter().collect(),
+                std::slice::from_ref(&holder),
+            );
+            let lease = lease.expect("an account serves");
+            assert_eq!(lease.account_id(), &AccountId(served.into()));
+        }
     }
 
     /// The request loop's routing invariant (trace T1 3d): a lease from a lane
