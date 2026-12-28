@@ -657,34 +657,41 @@ Instructions, tools and parallel calls are the client itself, not the translatio
 rewrite another client's prompt or tools, so an answer can still differ from
 the Codex CLI's.
 
-**Side by side (2026-12-28).** `gpt-6.2-sol` at medium effort did two Python tasks, four times
-with each client, one run at a time and through the same accounts. Hidden tests graded the
-result. `cron` asks for a schedule library built from its specification, `ledger` for the
-repair of a small bookkeeping package.
+**Side by side (2026-12-28).** `gpt-6.2-sol` at medium effort did two Python tasks, one run at a
+time and through the same accounts. Hidden tests graded the result. `cron` asks for a schedule
+library built from its specification, `ledger` for the repair of a small bookkeeping package.
 
-| | Codex CLI 0.179.0 | Claude Code 2.1.358 through llmux | The same, llmux before 2026-12-28 |
+| | Codex CLI 0.179.0 | Claude Code 2.1.358 through llmux | The same, llmux without the kept reasoning |
 | --- | --- | --- | --- |
-| `cron`, tests passed of 44 | 12, 20, 24, 42 | 39, 40, 42, 43 | 34, 38, 40, 41 |
-| `ledger`, tests passed of 29 | 23, 27, 29, 29 | 28, 29, 29, 29 | 28, 28, 28, 29 |
+| `cron`, tests passed of 44, each run | 12, 20, 24, 42 | 39, 40, 42, 43 | 34, 38, 41 |
+| `ledger`, tests passed of 29, each run | 23, 27, 29, 29 | 28, 29, 29, 29 | 28, 28, 28 |
 | Earlier reasoning the model could read | all, until the account changed | all, until the account changed | none |
-| Main conversation, input from the prompt cache | 89–96% | 93–96% | 90–96% |
-| Mean list price of a run, `cron` and `ledger` | $0.14 and $0.16 | $0.27 and $0.52 | $0.18 and $0.34 |
+| Main conversation, input from the prompt cache | 89–96% | 93–96% | 92–96% |
+| Main conversation, mean list price, `cron` and `ledger` | $0.14 and $0.16 | $0.24 and $0.25 | $0.13 and $0.18 |
+| The same with its subagents | none started | $0.27 and $0.52 | $0.13 and $0.22 |
 
-- **The model does its work no worse in Claude Code than in its own client.** Four runs each
+The last column is llmux at 1890ac5, the `main` of that day without the change. llmux was
+updated on the test host during the comparison, so two runs on an older preview are left out
+(40 and 29 passed).
+
+- **The model does its work no worse in Claude Code than in its own client.** Three or four runs
   are too few to rank the two llmux columns.
 - **Claude Code costs more.** The model takes more and smaller steps with its tools, and it
-  starts subagents: about half of the `ledger` price. Runs with their reasoning kept took more
-  steps than runs without it (`ledger`: 30 to 37 against 15 to 28).
+  starts subagents: about half of the `ledger` price.
+- **Kept reasoning costs more too.** The model then works in more steps (`ledger`: 30 to 37
+  against 15 to 28), and the main conversation cost more in both tasks. The subagents are
+  mostly another matter: in every `ledger` run the first one started with the first answer,
+  before any reasoning could be sent back.
 - **Reasoning that is kept is used, mistakes included.** The model had to work out a number,
   run five commands and then write the number down. With its reasoning kept it copies the number
-  (9 to 20 tokens), as in the Codex CLI. Through the older llmux it had to work it out again
+  (9 to 20 tokens), as in the Codex CLI. Without it the model had to work the number out again
   (277 to 343 tokens). The second look has a good side: it was right 5 of 5 times, while 3 of
   the 5 copied numbers were wrong from the start (Codex CLI: 0 of 5).
-- **One skill is worth switching off for these models.** 12 of 13 subagents began by loading
-  Claude Code's own `claude-api` skill: 30,000 tokens that the tasks did not need. Its
-  description tells the model to read it whenever the prompt names Claude, and Claude Code's
-  prompt does. `"skillOverrides": {"claude-api": "off"}` in Claude Code's settings hides it,
-  from Claude models too (checked with 2.1.358).
+- **One skill is worth switching off for these models.** In all Claude Code runs together, 12 of
+  13 subagents began by loading Claude Code's own `claude-api` skill: 30,000 tokens that the
+  tasks did not need. Its description tells the model to read it whenever the prompt names
+  Claude, and Claude Code's prompt does. `"skillOverrides": {"claude-api": "off"}` in Claude
+  Code's settings hides it, from Claude models too (checked with 2.1.358).
 
 **Claude Code runs its own tools.** For `claude-cli/` Messages requests,
 including routed coding helpers, llmux waits to announce a tool until the
