@@ -18,8 +18,6 @@ use std::time::{Duration, SystemTime};
 
 use http::HeaderMap;
 
-use crate::calendar::days_from_civil;
-
 /// `anthropic-ratelimit-unified-status` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnifiedStatus {
@@ -179,84 +177,6 @@ pub(crate) fn parse_epoch_seconds(value: &str) -> Option<SystemTime> {
     }
     let offset = Duration::try_from_secs_f64(secs).ok()?;
     SystemTime::UNIX_EPOCH.checked_add(offset)
-}
-
-/// Minimal RFC3339 → `SystemTime` parser (UTC math, `Z` or `±HH:MM` offsets,
-/// optional fractional seconds). The usage endpoints' `resets_at` strings are RFC3339;
-/// pulling in chrono/time for one format is not worth the tree weight.
-/// Returns `None` on anything malformed or pre-epoch.
-pub(crate) fn parse_rfc3339(s: &str) -> Option<SystemTime> {
-    let b = s.as_bytes();
-    if b.len() < 20 {
-        return None;
-    }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: u32 = s.get(5..7)?.parse().ok()?;
-    let day: u32 = s.get(8..10)?.parse().ok()?;
-    let hour: u64 = s.get(11..13)?.parse().ok()?;
-    let minute: u64 = s.get(14..16)?.parse().ok()?;
-    let second: u64 = s.get(17..19)?.parse().ok()?;
-    if b[4] != b'-'
-        || b[7] != b'-'
-        || !(b[10] == b'T' || b[10] == b't')
-        || b[13] != b':'
-        || b[16] != b':'
-    {
-        return None;
-    }
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    if hour > 23 || minute > 59 || second > 60 {
-        return None;
-    }
-    // Leap second: clamp :60 to :59 rather than reject.
-    let second = second.min(59);
-
-    // Optional fractional seconds.
-    let mut idx = 19;
-    let mut nanos: u32 = 0;
-    if b.get(idx) == Some(&b'.') {
-        idx += 1;
-        let frac_start = idx;
-        while idx < b.len() && b[idx].is_ascii_digit() {
-            idx += 1;
-        }
-        if idx == frac_start {
-            return None;
-        }
-        let digits = &s[frac_start..idx];
-        let kept = digits.get(..digits.len().min(9))?;
-        let parsed: u32 = kept.parse().ok()?;
-        let scale = 10u32.pow(9 - kept.len() as u32);
-        nanos = parsed.checked_mul(scale)?;
-    }
-
-    // Offset: Z / z / ±HH:MM.
-    let offset_secs: i64 = match b.get(idx) {
-        Some(b'Z') | Some(b'z') if idx + 1 == b.len() => 0,
-        Some(sign @ (b'+' | b'-')) if idx + 6 == b.len() && b[idx + 3] == b':' => {
-            let oh: i64 = s.get(idx + 1..idx + 3)?.parse().ok()?;
-            let om: i64 = s.get(idx + 4..idx + 6)?.parse().ok()?;
-            if oh > 23 || om > 59 {
-                return None;
-            }
-            let total = oh * 3600 + om * 60;
-            if *sign == b'-' {
-                -total
-            } else {
-                total
-            }
-        }
-        _ => return None,
-    };
-
-    let days = days_from_civil(year, month, day);
-    let epoch = days * 86_400 + (hour * 3600 + minute * 60 + second) as i64 - offset_secs;
-    if epoch < 0 {
-        return None;
-    }
-    SystemTime::UNIX_EPOCH.checked_add(Duration::new(epoch as u64, nanos))
 }
 
 #[cfg(test)]
@@ -569,69 +489,5 @@ mod tests {
     #[test]
     fn empty_header_map_is_empty() {
         assert!(parse(&HeaderMap::new()).is_empty());
-    }
-
-    #[test]
-    fn rfc3339_zulu() {
-        // 2026-06-12T00:00:00Z == 1781222400 (independently computed).
-        assert_eq!(
-            parse_rfc3339("2026-06-12T00:00:00Z"),
-            Some(at(1_781_222_400))
-        );
-    }
-
-    #[test]
-    fn rfc3339_epoch_origin() {
-        assert_eq!(
-            parse_rfc3339("1970-01-01T00:00:00Z"),
-            Some(SystemTime::UNIX_EPOCH)
-        );
-    }
-
-    #[test]
-    fn rfc3339_fractional_seconds() {
-        assert_eq!(
-            parse_rfc3339("1970-01-01T00:00:01.5Z"),
-            Some(SystemTime::UNIX_EPOCH + Duration::new(1, 500_000_000))
-        );
-        assert_eq!(
-            parse_rfc3339("1970-01-01T00:00:00.000000001Z"),
-            Some(SystemTime::UNIX_EPOCH + Duration::new(0, 1))
-        );
-    }
-
-    #[test]
-    fn rfc3339_positive_offset() {
-        // 09:00 KST == 00:00 UTC.
-        assert_eq!(
-            parse_rfc3339("2026-06-12T09:00:00+09:00"),
-            Some(at(1_781_222_400))
-        );
-    }
-
-    #[test]
-    fn rfc3339_negative_offset() {
-        assert_eq!(parse_rfc3339("1970-01-01T00:00:00-01:30"), Some(at(5_400)));
-    }
-
-    #[test]
-    fn rfc3339_garbage_rejected() {
-        for bad in [
-            "",
-            "tomorrow",
-            "2026-13-01T00:00:00Z",
-            "2026-06-12T25:00:00Z",
-            "2026-06-12T00:00:00",      // no offset
-            "2026-06-12T00:00:00+9:00", // malformed offset
-            "1969-12-31T23:59:59Z",     // pre-epoch
-            "2026-06-12T00:00:00.Z",    // empty fraction
-        ] {
-            assert!(parse_rfc3339(bad).is_none(), "{bad:?} should be rejected");
-        }
-    }
-
-    #[test]
-    fn rfc3339_leap_second_clamped() {
-        assert_eq!(parse_rfc3339("1970-01-01T00:00:60Z"), Some(at(59)));
     }
 }

@@ -20,7 +20,7 @@ use std::io::Write as _;
 
 use serde_json::{json, Value};
 
-use crate::calendar::civil_from_days;
+use crate::calendar::{civil_from_days, split_secs};
 
 /// First `MAX` bytes of a section, on a UTF-8 char boundary, marked truncated.
 const PREVIEW_BYTES: usize = 2048;
@@ -278,9 +278,7 @@ fn now_rfc3339() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let days = secs / 86_400;
-    let tod = secs % 86_400;
-    let (h, mi, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+    let (days, h, mi, s) = split_secs(secs);
     let (y, m, d) = civil_from_days(days as i64);
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
 }

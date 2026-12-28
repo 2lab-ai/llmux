@@ -384,14 +384,11 @@ fn token_summary(account: &serde_json::Value, now: SystemTime) -> Option<String>
 
 /// "2h 13m" style uptime.
 fn format_uptime(secs: u64) -> String {
-    if secs >= 86_400 {
-        format!("{}d {}h", secs / 86_400, (secs % 86_400) / 3600)
-    } else if secs >= 3600 {
-        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
-    } else if secs >= 60 {
-        format!("{}m {}s", secs / 60, secs % 60)
-    } else {
-        format!("{secs}s")
+    match crate::calendar::split_secs(secs) {
+        (0, 0, 0, s) => format!("{s}s"),
+        (0, 0, m, s) => format!("{m}m {s}s"),
+        (0, h, m, _) => format!("{h}h {m}m"),
+        (d, h, _, _) => format!("{d}d {h}h"),
     }
 }
 

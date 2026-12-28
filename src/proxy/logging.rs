@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::calendar::civil_from_days;
+use crate::calendar::{civil_from_days, split_secs};
 
 /// Cap applied to logged bodies (request and response): first 8 KiB.
 pub const BODY_LOG_LIMIT: usize = 8 * 1024;
@@ -63,16 +63,10 @@ impl RequestLogger {
 /// time; we use UTC to avoid a timezone dependency — documented deviation.)
 pub fn file_name(at: SystemTime, request_id: u64) -> String {
     let elapsed = at.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = elapsed.as_secs();
     let ms = elapsed.subsec_millis();
-    let (year, month, day) = civil_from_days((secs / 86_400) as i64);
-    let tod = secs % 86_400;
-    format!(
-        "{year:04}{month:02}{day:02}_{:02}{:02}{:02}.{ms:03}_{request_id:05}.log",
-        tod / 3600,
-        (tod % 3600) / 60,
-        tod % 60
-    )
+    let (days, h, m, s) = split_secs(elapsed.as_secs());
+    let (year, month, day) = civil_from_days(days as i64);
+    format!("{year:04}{month:02}{day:02}_{h:02}{m:02}{s:02}.{ms:03}_{request_id:05}.log")
 }
 
 fn is_token_char(byte: u8) -> bool {

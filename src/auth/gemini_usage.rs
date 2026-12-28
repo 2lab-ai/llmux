@@ -29,7 +29,8 @@ use std::time::SystemTime;
 use serde_json::{json, Value};
 
 use super::usage_http::{self, NoBody};
-use crate::scheduler::headers::{parse_rfc3339, WindowReading};
+use crate::calendar::parse_rfc3339;
+use crate::scheduler::headers::WindowReading;
 use crate::scheduler::usage::{ScopedLimitReading, UsageSnapshot};
 use crate::scheduler::window::LimitSeverity;
 

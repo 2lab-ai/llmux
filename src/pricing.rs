@@ -196,16 +196,9 @@ pub struct RateChange {
 pub struct RateDay(pub u32);
 
 impl RateDay {
-    /// The UTC day of `y-m-d` (proleptic Gregorian; Howard Hinnant's
-    /// algorithm). For built-in dates, which are all after 1970.
+    /// The UTC day of `y-m-d`. For built-in dates, which are all after 1970.
     pub const fn ymd(y: i64, m: u32, d: u32) -> Self {
-        let y = if m <= 2 { y - 1 } else { y };
-        let era = if y >= 0 { y } else { y - 399 } / 400;
-        let yoe = y - era * 400;
-        let mp = if m > 2 { m as i64 - 3 } else { m as i64 + 9 };
-        let doy = (153 * mp + 2) / 5 + d as i64 - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        let days = era * 146_097 + doe - 719_468;
+        let days = crate::calendar::days_from_civil(y, m, d);
         Self(if days < 0 { 0 } else { days as u32 })
     }
 

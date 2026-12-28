@@ -20,8 +20,8 @@ use serde_json::{json, Value};
 use super::codex::jwt_payload;
 use super::oauth::{self, urlencode, OAuthTokens};
 use super::{refresh, AuthError};
+use crate::calendar::parse_rfc3339;
 use crate::config::{AccountConfig, AccountCredential};
-use crate::scheduler::headers::parse_rfc3339;
 
 /// Antigravity's installed-app Google OAuth client — the id + secret every
 /// authorize URL, code exchange and refresh grant carries. llmux ships NO
