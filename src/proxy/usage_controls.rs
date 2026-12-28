@@ -490,7 +490,7 @@ impl UsageControlStore {
     }
 
     /// Reload the crash receipts once per process, under the global registry
-    /// lock so it cannot interleave with a [`Self::mutate_pending`].
+    /// lock so it cannot interleave with a [`Self::commit_pending`].
     async fn ensure_loaded(&self, path: Option<&Path>) -> Result<(), UsageControlError> {
         let _guard = self.registry.lock().await;
         if self

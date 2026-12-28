@@ -21,7 +21,7 @@
 //! bookkeeping lives behind a `std::sync::Mutex` here (impure, but never held
 //! across an `.await` — `try_acquire` returns before any send). The actual
 //! send is the injectable [`Prober`] trait, so the gating is unit-testable
-//! without a network. The production [`ReqwestProber`] reuses the same
+//! without a network. The production [`crate::proxy::idle_probe::ReqwestProber`] reuses the same
 //! provider hooks + `reqwest::Client` the forward path uses.
 
 use std::collections::HashMap;

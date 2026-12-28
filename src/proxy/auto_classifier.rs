@@ -122,7 +122,7 @@ impl Sessions {
         }
         let model = hint.filter(|model| model.len() <= 128)?;
         let model = model.strip_suffix("[1m]").unwrap_or(model);
-        crate::catalog::catalog("", "", "")
+        crate::catalog::catalog("", "")
             .iter()
             .find(|m| m.id == model || m.aliases.iter().any(|a| a == model))
             .map(|m| BackendGroup::from_kind(m.group))
@@ -164,7 +164,6 @@ impl Sessions {
         &mut self,
         tenant: Option<&str>,
         body: &Value,
-        _kind: &str,
         group: BackendGroup,
         now: Instant,
     ) -> Option<BackendGroup> {
@@ -524,32 +523,31 @@ mod tests {
         let mut sessions = Sessions::default();
         let check = monitor(None, false);
         assert!(sessions
-            .observe(Some("t1"), &check, "security", BackendGroup::Claude, now)
+            .observe(Some("t1"), &check, BackendGroup::Claude, now)
             .is_none());
-        sessions.observe(Some("t1"), &main("sol"), "user", BackendGroup::Codex, now);
+        sessions.observe(Some("t1"), &main("sol"), BackendGroup::Codex, now);
         assert!(sessions
-            .observe(Some("t1"), &check, "security", BackendGroup::Claude, now)
+            .observe(Some("t1"), &check, BackendGroup::Claude, now)
             .is_some());
         assert!(sessions
-            .observe(Some("t2"), &check, "security", BackendGroup::Claude, now)
+            .observe(Some("t2"), &check, BackendGroup::Claude, now)
             .is_none());
         let mut other = check.clone();
         other["metadata"]["user_id"] = json!("other");
         assert!(sessions
-            .observe(Some("t1"), &other, "security", BackendGroup::Claude, now)
+            .observe(Some("t1"), &other, BackendGroup::Claude, now)
             .is_none());
         sessions.observe(
             Some("t1"),
             &main("claude-sonnet-5"),
-            "user",
             BackendGroup::Claude,
             now,
         );
         assert!(sessions
-            .observe(Some("t1"), &check, "security", BackendGroup::Claude, now)
+            .observe(Some("t1"), &check, BackendGroup::Claude, now)
             .is_none());
         assert!(Sessions::default()
-            .observe(Some("t1"), &check, "security", BackendGroup::Claude, now)
+            .observe(Some("t1"), &check, BackendGroup::Claude, now)
             .is_none());
     }
     #[test]
@@ -559,38 +557,23 @@ mod tests {
         let mut tool = main("sol");
         tool["messages"][0]["content"] =
             json!([{"type":"tool_result","tool_use_id":"x","content":"done"}]);
-        sessions.observe(Some("t"), &tool, "other", BackendGroup::Codex, now);
+        sessions.observe(Some("t"), &tool, BackendGroup::Codex, now);
         let mut subagent = main("claude-sonnet-5");
         subagent["system"][0]["text"] = json!("x-anthropic-billing-header: cc_is_subagent=true;");
-        sessions.observe(Some("t"), &subagent, "subagent", BackendGroup::Claude, now);
+        sessions.observe(Some("t"), &subagent, BackendGroup::Claude, now);
         let mut warmup = main("claude-sonnet-5");
         warmup["max_tokens"] = json!(1);
-        sessions.observe(Some("t"), &warmup, "user", BackendGroup::Claude, now);
-        for kind in [
-            "quota", "count", "compact", "audit", "suggest", "recap", "title", "sdk", "summary",
-        ] {
-            let mut control = main("claude-sonnet-5");
-            control["tools"] = json!([]);
-            sessions.observe(Some("t"), &control, kind, BackendGroup::Claude, now);
-        }
+        sessions.observe(Some("t"), &warmup, BackendGroup::Claude, now);
+        // A control request (quota, title, recap, …) carries no tools.
+        let mut control = main("claude-sonnet-5");
+        control["tools"] = json!([]);
+        sessions.observe(Some("t"), &control, BackendGroup::Claude, now);
         assert!(sessions
-            .observe(
-                Some("t"),
-                &monitor(None, false),
-                "security",
-                BackendGroup::Claude,
-                now
-            )
+            .observe(Some("t"), &monitor(None, false), BackendGroup::Claude, now)
             .is_some());
-        sessions.observe(Some("t"), &tool, "other", BackendGroup::Claude, now);
+        sessions.observe(Some("t"), &tool, BackendGroup::Claude, now);
         assert!(sessions
-            .observe(
-                Some("t"),
-                &monitor(None, false),
-                "security",
-                BackendGroup::Claude,
-                now
-            )
+            .observe(Some("t"), &monitor(None, false), BackendGroup::Claude, now)
             .is_none());
     }
     #[test]
@@ -600,25 +583,19 @@ mod tests {
         let mut agent = main("sol");
         agent["metadata"]["user_id"] =
             json!(r#"{"session_id":"s","account_uuid":"a","device_id":"d"}"#);
-        sessions.observe(Some("t"), &agent, "user", BackendGroup::Codex, now);
+        sessions.observe(Some("t"), &agent, BackendGroup::Codex, now);
         let mut check = monitor(None, false);
         check["metadata"]["user_id"] =
             json!(r#"{"device_id":"d","account_uuid":"b","session_id":"s"}"#);
         assert!(sessions
-            .observe(Some("t"), &check, "security", BackendGroup::Claude, now)
+            .observe(Some("t"), &check, BackendGroup::Claude, now)
             .is_some());
         assert!(sessions
-            .observe(None, &check, "security", BackendGroup::Claude, now)
+            .observe(None, &check, BackendGroup::Claude, now)
             .is_none());
         check["metadata"]["user_id"] = agent["metadata"]["user_id"].clone();
         assert!(sessions
-            .observe(
-                Some("t"),
-                &check,
-                "security",
-                BackendGroup::Claude,
-                now + TTL
-            )
+            .observe(Some("t"), &check, BackendGroup::Claude, now + TTL)
             .is_none());
         assert!(sessions.entries.is_empty());
     }
@@ -632,7 +609,6 @@ mod tests {
             sessions.observe(
                 Some("t"),
                 &agent,
-                "user",
                 BackendGroup::Codex,
                 now + Duration::from_millis(i as u64),
             );
@@ -644,7 +620,6 @@ mod tests {
             .observe(
                 Some("t"),
                 &check,
-                "security",
                 BackendGroup::Claude,
                 now + Duration::from_secs(10)
             )
@@ -666,13 +641,7 @@ mod tests {
         let mut sessions = Sessions::default();
         let title = json!({"model":"claude-haiku-5-5","metadata":{"user_id":"session"}});
         // Live 2026-11-12: the title starts 255 ms before the first main turn.
-        sessions.observe(
-            Some("t"),
-            &warmup("astra"),
-            "user",
-            BackendGroup::Codex,
-            now,
-        );
+        sessions.observe(Some("t"), &warmup("astra"), BackendGroup::Codex, now);
         assert_eq!(
             sessions.main_group(Some("t"), &title, None),
             Some(BackendGroup::Codex)
@@ -681,7 +650,6 @@ mod tests {
         sessions.observe(
             Some("t"),
             &warmup("claude-opus-5-5"),
-            "user",
             BackendGroup::Claude,
             now,
         );
@@ -692,7 +660,6 @@ mod tests {
         sessions.observe(
             Some("t"),
             &main("claude-opus-5-5"),
-            "user",
             BackendGroup::Claude,
             now,
         );
@@ -702,7 +669,6 @@ mod tests {
         fresh.observe(
             Some("t"),
             &warmup("claude-opus-5-5"),
-            "user",
             BackendGroup::Claude,
             now,
         );
@@ -711,10 +677,10 @@ mod tests {
         let mut other = Sessions::default();
         let mut tooled = warmup("astra");
         tooled["tools"] = json!([{"name":"Bash"}]);
-        other.observe(Some("t"), &tooled, "user", BackendGroup::Codex, now);
+        other.observe(Some("t"), &tooled, BackendGroup::Codex, now);
         let mut subagent = warmup("astra");
         subagent["system"][0]["text"] = json!("x-anthropic-billing-header: cc_is_subagent=true;");
-        other.observe(Some("t"), &subagent, "user", BackendGroup::Codex, now);
+        other.observe(Some("t"), &subagent, BackendGroup::Codex, now);
         assert!(other.entries.is_empty());
     }
     #[test]
@@ -736,7 +702,6 @@ mod tests {
         sessions.observe(
             Some("t"),
             &main("claude-opus-5-5"),
-            "user",
             BackendGroup::Claude,
             now,
         );
@@ -746,15 +711,9 @@ mod tests {
     fn grok_main_session_routes_its_monitor_and_hints_resolve_by_catalog_group() {
         let now = Instant::now();
         let mut sessions = Sessions::default();
-        sessions.observe(Some("t"), &main("grok"), "user", BackendGroup::Grok, now);
+        sessions.observe(Some("t"), &main("grok"), BackendGroup::Grok, now);
         assert_eq!(
-            sessions.observe(
-                Some("t"),
-                &monitor(None, false),
-                "security",
-                BackendGroup::Claude,
-                now
-            ),
+            sessions.observe(Some("t"), &monitor(None, false), BackendGroup::Claude, now),
             Some(BackendGroup::Grok)
         );
         let unknown = json!({"model":"claude-haiku-5-5"});

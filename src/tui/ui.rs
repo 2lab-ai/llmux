@@ -71,7 +71,7 @@ mod palette {
     /// (`text_secondary`) in the terminal's default foreground — as before
     /// the move to KeyHints — because ANSI grey labels are near-invisible on
     /// a light-background terminal. Its `selected()` is reverse video, which
-    /// reads with and without colour ([`super::selected_style`]).
+    /// reads with and without colour.
     pub(in crate::tui) const THEME: twolab_tui::Theme = twolab_tui::Theme {
         text_secondary: Color::Reset,
         ..twolab_tui::Theme::ansi()
@@ -3036,9 +3036,7 @@ pub(super) fn footer_card(
 /// Move a freshly built [`SelectList`](twolab_tui::select_list::SelectList)
 /// onto item `target` the way a person would — Down from the first enabled
 /// row — stopping at the first enabled row at or after it (or the last one).
-/// The list cannot be told its cursor (library gap), and a list moved down
-/// from the top scrolls the same way every time: the cursor's row is the
-/// window's last once it scrolls, which [`config_window_start`] relies on.
+/// The list cannot be told its cursor (library gap).
 fn select_at(list: &mut twolab_tui::select_list::SelectList, target: usize) {
     use twolab_tui::{Key, KeyInput};
     for _ in 0..list.items().len() {

@@ -164,7 +164,7 @@ impl TokenCounts {
 /// Tokens one request spent on a sub-inference that its top-level `tokens`
 /// leave out and that is billed at its OWN model's rates: an Anthropic
 /// `usage.iterations` entry such as an advisor call, a context compaction or
-/// a declined fallback hop ([`crate::proxy::sse::uncounted_iterations`]).
+/// a declined fallback hop ([`crate::proxy::sse::uncounted_iterations_with_speeds`]).
 /// Folded into that model's token/cost rows; never counted as a request.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SubUsage {

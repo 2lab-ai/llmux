@@ -40,7 +40,7 @@ pub struct StreamUsage {
     pub web_search_requests: Option<u64>,
     /// Anthropic `usage.iterations` entries the four counters above do NOT
     /// include, each billed at its own model's rates
-    /// ([`uncounted_iterations`]). Empty for every other upstream.
+    /// ([`uncounted_iterations_with_speeds`]). Empty for every other upstream.
     pub sub_usage: Vec<SubUsage>,
     /// Book the top-level counters under this model instead of the request's
     /// resolved id: an Anthropic fallback or a recognized Codex/Grok response id.
@@ -65,7 +65,7 @@ pub struct StreamUsage {
 }
 
 /// How the speed (Claude fast mode) of one sub-usage is decided (#278).
-/// "Each [fallback] entry names a `model` and can override ... `speed` for
+/// "Each \[fallback\] entry names a `model` and can override ... `speed` for
 /// that attempt only" (build-with-claude/refusals-and-fallback, read
 /// 2026-11-12), so a sub-usage has its own speed:
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,8 +399,19 @@ pub fn fallback_served_model(
         .map(str::to_string)
 }
 
+/// [`uncounted_iterations_with_speeds`] without the speeds.
+#[cfg(test)]
+pub fn uncounted_iterations(
+    usage: &serde_json::Value,
+    hops: &[FallbackHop],
+) -> Option<Vec<SubUsage>> {
+    uncounted_iterations_with_speeds(usage, hops)
+        .map(|subs| subs.into_iter().map(|(sub, _)| sub).collect())
+}
+
 /// The Anthropic `usage.iterations` entries the top-level `usage` counters do
-/// NOT include and Anthropic bills, as [`SubUsage`]s. `None` when `usage`
+/// NOT include and Anthropic bills, as [`SubUsage`]s, each with how its speed is
+/// decided ([`SubSpeed`]). `None` when `usage`
 /// carries no `iterations` array (every non-Anthropic upstream, and requests
 /// without an iterating feature).
 ///
@@ -426,17 +437,6 @@ pub fn fallback_served_model(
 ///
 /// An entry with no `type` or with confirmed all-zero counters is skipped. The entry's
 /// `model` is kept as reported; `None` means the request's own model.
-#[cfg(test)]
-pub fn uncounted_iterations(
-    usage: &serde_json::Value,
-    hops: &[FallbackHop],
-) -> Option<Vec<SubUsage>> {
-    uncounted_iterations_with_speeds(usage, hops)
-        .map(|subs| subs.into_iter().map(|(sub, _)| sub).collect())
-}
-
-/// [`uncounted_iterations`] with how each sub-usage's speed is decided
-/// ([`SubSpeed`]).
 pub fn uncounted_iterations_with_speeds(
     usage: &serde_json::Value,
     hops: &[FallbackHop],
@@ -789,7 +789,7 @@ pub(crate) fn event_json(event: &str) -> Option<serde_json::Value> {
 }
 
 /// Client adapters and native metering must agree on which records
-/// are keepalives. A premature [DONE] is neither a keepalive nor a terminal.
+/// are keepalives. A premature `[DONE]` is neither a keepalive nor a terminal.
 pub(super) fn decode_event(text: &str) -> Result<Option<serde_json::Value>, &'static str> {
     let Some(data) = event_data(text) else {
         return Ok(None);

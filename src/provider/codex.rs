@@ -316,12 +316,7 @@ impl CodexProvider {
 // Request translation: Anthropic Messages → Responses API
 // ---------------------------------------------------------------------------
 
-/// Translate an Anthropic Messages request body into a Responses API body.
-/// Returns `(upstream_body, client_requested_stream)` using [`CODEX_MODEL`]
-/// as the fallback. Content translation and the compatibility
-/// contract (images kept, `tool_choice` mapped, `max_tokens` omitted + reported,
-/// unsupported content rejected) live in
-/// [`super::responses_request`] — see `docs/responses-compatibility/spec.md`.
+/// [`translate_request_with`] the default [`CodexShape`].
 #[cfg(test)]
 pub fn translate_request(body: &Value, session_id: &str) -> Result<(Value, bool), ProviderError> {
     translate_request_with(body, session_id, &CodexShape::default())
@@ -703,12 +698,16 @@ pub fn effective_request_meta(body: &Value, shape: &CodexShape) -> (String, Opti
     (upstream_model, effort, fast)
 }
 
-/// Like [`translate_request`] but with an explicit request [`CodexShape`]
-/// (configurable model / fast tier / reasoning effort). Known-valid slugs in
+/// Translate an Anthropic Messages request body into a Responses API body.
+/// Returns `(upstream_body, client_requested_stream)`. `shape` is the
+/// configured model / fast tier / reasoning effort: known-valid slugs in
 /// the request pass through verbatim (`resolve_upstream_model`); everything
-/// else is rewritten to `shape.model`. Content translation + compatibility
-/// policy are [`super::responses_request`]'s under
-/// [`ResponsesFlavor::Codex`]. When `shape.fast`, `service_tier: "priority"` is added (the
+/// else is rewritten to `shape.model`. Content translation and the
+/// compatibility contract (images kept, `tool_choice` mapped, `max_tokens`
+/// omitted + reported, unsupported content rejected) are
+/// [`super::responses_request`]'s under [`ResponsesFlavor::Codex`] — see
+/// `docs/responses-compatibility/spec.md`.
+/// When `shape.fast`, `service_tier: "priority"` is added (the
 /// wire value the codex CLI sends for fast mode); configured effort overrides
 /// the client's `output_config.effort` ([`resolve_reasoning_effort`]).
 pub fn translate_request_with(

@@ -17,7 +17,7 @@
 //! config field. All side effects (running `brew`, reading versions, poking the
 //! Islands process) sit behind the [`Host`] trait, mirroring the repo idiom
 //! (`Prober` in `scheduler::idle_probe`, `UsageFetcher` in `scheduler::usage`)
-//! so every decision is unit-tested against a scripted [`FakeHost`] with no
+//! so every decision is unit-tested against a scripted `FakeHost` with no
 //! network, no brew, and no processes touched.
 
 use super::CliError;
@@ -100,7 +100,7 @@ pub struct Detected {
 }
 
 /// Injectable host: every side effect `channel`/`update` need. The production
-/// [`RealHost`] shells out with `std::process::Command`; [`FakeHost`] (tests)
+/// [`RealHost`] shells out with `std::process::Command`; `FakeHost` (tests)
 /// scripts the answers and records the mutating calls.
 pub trait Host {
     /// Names from `brew list --formula`, or `None` when brew is unavailable

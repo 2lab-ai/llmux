@@ -164,7 +164,7 @@ pub fn eligibility(
 ///
 /// `eligibility` is the public, non-degraded-cooldown form (`heuristic_degraded
 /// = false`) used everywhere display/status care about the real cooldown; the
-/// selection path ([`pick`], `commit_switch_in`, `lease_in`) calls this directly
+/// selection path ([`pick_in`], `commit_switch_in`, `lease_in`) calls this directly
 /// with the degraded flag when [`heuristic_degraded_mode_in`] holds.
 pub fn gate(
     account: &AccountSnapshot,
@@ -601,7 +601,7 @@ pub fn pick_in_avoiding(
         let best = eligible
             .iter()
             .copied()
-            .min_by(|a, b| fable_ranked(a, b, params, group, now));
+            .min_by(|a, b| fable_ranked(a, b, params, now));
         let chosen = match (anchor, best) {
             (Some(anchor), Some(best)) => {
                 // A COLD challenger can never be "clearly better" (review
@@ -893,7 +893,6 @@ fn fable_ranked(
     a: &AccountSnapshot,
     b: &AccountSnapshot,
     params: &SelectParams,
-    _group: Option<BackendGroup>,
     now: SystemTime,
 ) -> Ordering {
     let fable_reset = |x: &AccountSnapshot| live_reset(&x.fable_weekly().map(|s| s.window), now);
@@ -908,17 +907,6 @@ fn fable_ranked(
         .then_with(|| a.id.cmp(&b.id))
 }
 
-/// Ranking comparator: provider tier first (codex accounts are the overflow
-/// pool — they have no Anthropic quota windows and must never be auto-picked
-/// over a healthy anthropic account; manual TUI switch still works), then
-/// **higher [`account_score`]** (usable burst now × weekly-quota perishability,
-/// so among usable accounts the soonest-to-reset is preferred and a long-runway
-/// account is preserved), then soonest 7d reset as a deep tiebreak (known reset before unknown), then stable id.
-///
-/// Under a group filter (`group.is_some()`, routing on) the codex `tier`-last
-/// rule is a NO-OP: every candidate is already in the same group, so there is
-/// no cross-group overflow to demote. It is kept for the `None` (legacy) path
-/// where codex is the cross-group overflow tier.
 /// Ranking comparator selector: in heuristic-degraded mode every candidate is
 /// parked, so rank by soonest `cooldown_until` (the soonest-freed account is
 /// served first, per the lockout-recovery contract), tiebreaking on stable id.
@@ -944,6 +932,18 @@ fn ranked(
     rank(a, b, params, group, now)
 }
 
+/// Ranking comparator: provider tier first (codex accounts are the overflow
+/// pool — they have no Anthropic quota windows and must never be auto-picked
+/// over a healthy anthropic account; manual TUI switch still works), then
+/// **higher [`account_score`]** (usable burst now × weekly-quota perishability,
+/// so among usable accounts the soonest-to-reset is preferred and a long-runway
+/// account is preserved), then soonest 7d reset as a deep tiebreak (known reset
+/// before unknown), then stable id.
+///
+/// Under a group filter (`group.is_some()`, routing on) the codex `tier`-last
+/// rule is a NO-OP: every candidate is already in the same group, so there is
+/// no cross-group overflow to demote. It is kept for the `None` (legacy) path
+/// where codex is the cross-group overflow tier.
 fn rank(
     a: &AccountSnapshot,
     b: &AccountSnapshot,
@@ -996,7 +996,7 @@ pub fn selection_order(
 ///    scheduler would pick them next),
 /// 3. then ineligible accounts, grouped last, in stable config order.
 ///
-/// Pure over the same inputs as [`pick`] and reusing the same `eligibility`
+/// Pure over the same inputs as [`pick_in`] and reusing the same `eligibility`
 /// gate + `rank` comparator, so the TUI / status output can never disagree
 /// with the selector.
 ///

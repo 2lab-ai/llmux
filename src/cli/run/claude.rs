@@ -83,8 +83,8 @@ fn model_picker_settings(models: &[CatalogRow]) -> Option<String> {
 /// client sizes the session at 200k — llmux's catalog promise that the alias
 /// `opus` means `claude-opus-5-5[1m]` never gets a chance to apply. Exporting
 /// `ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-5[1m]` re-points the native
-/// record at the catalog's own id (measured: status line "Claude Opus 5.5
-/// [1M]", `/context` 221.2k/800k, versus 200k without it).
+/// record at the catalog's own id (measured: status line
+/// `Claude Opus 5.5 [1M]`, `/context` 221.2k/800k, versus 200k without it).
 ///
 /// Only the `_MODEL` variants are set. Claude Code also reads `_NAME`,
 /// `_DESCRIPTION` and `_SUPPORTED_CAPABILITIES` for these families; llmux
@@ -380,11 +380,7 @@ mod tests {
     /// row per catalog entry, in catalog order.
     #[test]
     fn model_picker_settings_round_trips_the_real_catalog() {
-        let entries = crate::catalog::catalog(
-            "grok-4.6",
-            "gpt-5.6-sol",
-            crate::catalog::OPENROUTER_DEFAULT_PIN,
-        );
+        let entries = crate::catalog::catalog("grok-4.6", crate::catalog::OPENROUTER_DEFAULT_PIN);
         let doc = serde_json::json!({ "models": entries }).to_string();
         let rows = serde_json::from_str::<CatalogResponse>(&doc)
             .expect("the served catalog parses as CLI catalog rows")
@@ -570,11 +566,7 @@ mod tests {
     /// Code's 200k denominator on clients older than 2.1.285.
     #[test]
     fn alias_env_covers_every_family_of_the_real_catalog() {
-        let entries = crate::catalog::catalog(
-            "grok-4.7",
-            "gpt-5.6-sol",
-            crate::catalog::OPENROUTER_DEFAULT_PIN,
-        );
+        let entries = crate::catalog::catalog("grok-4.7", crate::catalog::OPENROUTER_DEFAULT_PIN);
         let doc = serde_json::json!({ "models": entries }).to_string();
         let rows = serde_json::from_str::<CatalogResponse>(&doc)
             .expect("the served catalog parses as CLI catalog rows")

@@ -105,7 +105,7 @@ final class DashboardAnalyticsTests: XCTestCase {
     // MARK: - Client name shortening (activity client-name)
 
     func testClientNameLabelFirstTokenFirstFourChars() {
-        // The user-spec examples, verbatim (mirrors Rust `client_short_name`).
+        // The user-spec examples, verbatim.
         XCTAssertEqual(ClientNameLabel.short("Z (U0TESTUSER1)"), "Z")
         XCTAssertEqual(ClientNameLabel.short("luka (U0AAAAAAAAA)"), "luka")
         XCTAssertEqual(ClientNameLabel.short("angelo (U0BBBBBBBBB)"), "ange")
@@ -113,9 +113,8 @@ final class DashboardAnalyticsTests: XCTestCase {
     }
 
     func testClientNameLabelUnicodeAndEmpty() {
-        // Character (grapheme) clipping — the SAME unit as Rust's
-        // `client_short_name` (unicode-segmentation): a ZWJ family emoji is
-        // one Character and survives whole; Hangul keeps whole syllables.
+        // Character (grapheme) clipping: a ZWJ family emoji is one Character
+        // and survives whole; Hangul keeps whole syllables.
         XCTAssertEqual(ClientNameLabel.short("위대한이름 (U1)"), "위대한이")
         XCTAssertEqual(ClientNameLabel.short("한글"), "한글")
         XCTAssertEqual(ClientNameLabel.short("👨‍👩‍👧‍👦 (U1)"), "👨‍👩‍👧‍👦")

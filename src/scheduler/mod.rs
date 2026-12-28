@@ -948,7 +948,7 @@ impl PoolState {
     ///   ([`Self::record_429`]).
     /// - Non-Fable request (no retry-after) → account-wide heuristic park, as
     ///   today: a non-Fable failure IS whole-account corroboration.
-    /// - **Fable-family request (no retry-after) → a `ModelScoped("Fable")`
+    /// - **Fable-family request (no retry-after) → a Fable-only
     ///   cooldown FIRST, ALWAYS** — even when the snapshot says Fable looks
     ///   healthy (the `.prd/13` §2c anomaly), because a same-account non-Fable
     ///   200 proves the account isn't dead. The account-wide cooldown is left
@@ -1002,17 +1002,19 @@ impl PoolState {
         reason
     }
 
-    /// Record an auth failure (second 401 after a forced refresh, or a
-    /// failed refresh). Marks the account `AuthFailed` until re-login. An
-    /// auth failure on a manually pinned account ends the pin (issue #122).
+    /// [`Self::record_auth_failure_with`] an unknown cause.
     #[cfg(test)]
     pub fn record_auth_failure(&mut self, account: &AccountId, status: Option<http::StatusCode>) {
         self.record_auth_failure_with(account, status, None);
     }
 
-    /// [`Self::record_auth_failure`] that also records WHY (the classified
-    /// cause and when), so every surface can name the fix instead of a bare
-    /// status code. `None` keeps the cause unknown.
+    /// Record an auth failure (second 401 after a forced refresh, or a
+    /// failed refresh). Marks the account `AuthFailed` until re-login. An
+    /// auth failure on a manually pinned account ends the pin (issue #122).
+    ///
+    /// `failure` says WHY (the classified cause and when), so every surface
+    /// can name the fix instead of a bare status code. `None` keeps the cause
+    /// unknown.
     pub fn record_auth_failure_with(
         &mut self,
         account: &AccountId,
@@ -1807,8 +1809,8 @@ impl AccountPool {
             .map(AccountFingerprint::of)
     }
 
-    /// [`Self::record_usage`] gated on the fingerprint the caller read the
-    /// observation with (`.prd/16-codex-usage-controls.md`): the check and the
+    /// Record a usage reading if the account still has the fingerprint the
+    /// caller read it with (`.prd/16-codex-usage-controls.md`): the check and the
     /// merge happen under ONE write lock, so an account removed, re-added or
     /// re-credentialed during the fetch cannot receive its predecessor's
     /// reading. Returns `false` when the observation was DISCARDED.
@@ -1893,8 +1895,9 @@ impl AccountPool {
         self.write().update_credential(account, credential);
     }
 
-    /// [`Self::record_auth_failure`] gated on the fingerprint the caller read
-    /// the failing credential with (`docs/keys-history/relogin-trace.md` B1):
+    /// Record an auth failure if the account still has the fingerprint the
+    /// caller read the failing credential with
+    /// (`docs/keys-history/relogin-trace.md` B1):
     /// a 401 — or a dead refresh token — earned by a credential a re-login has
     /// since RETIRED must not bench the account that re-login healed. Check and
     /// mutation happen under ONE write lock. Returns `false` when the failure
@@ -1918,7 +1921,7 @@ impl AccountPool {
         true
     }
 
-    /// [`Self::update_credential`] gated the same way (relogin-trace B2): a
+    /// Install a refreshed credential, gated the same way (relogin-trace B2): a
     /// refresh that started from the retired credential must not overwrite the
     /// one the re-login installed. Returns `false` when the refreshed
     /// credential was DISCARDED.

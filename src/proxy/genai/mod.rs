@@ -243,7 +243,7 @@ pub(crate) fn metadata_request(model: &str, body: &Value) -> Bytes {
 /// that row, keeping the context window its discovery entry advertised.
 /// Every other id is served as sent.
 pub(crate) fn served_model(model: &str) -> String {
-    let rows = crate::catalog::catalog("", "", "");
+    let rows = crate::catalog::catalog("", "");
     let has = |id: &str| rows.iter().any(|row| row.id.eq_ignore_ascii_case(id));
     if !has(model) && !model.to_ascii_lowercase().ends_with("[1m]") {
         let suffixed = format!("{model}[1m]");

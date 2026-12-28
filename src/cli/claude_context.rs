@@ -33,7 +33,7 @@ fn known(model: &str) -> Option<String> {
         return None;
     }
     let base = model.strip_suffix("[1m]").unwrap_or(&model);
-    crate::catalog::catalog("", "", "")
+    crate::catalog::catalog("", "")
         .iter()
         .any(|entry| entry.id == model || entry.aliases.iter().any(|a| a == base))
         .then_some(model)

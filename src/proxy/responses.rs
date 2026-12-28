@@ -988,7 +988,7 @@ impl Converter {
     }
     /// Never expose a partial native data line: a synthetic failure appended
     /// to it would be part of that line, not a new event. A provider terminal
-    /// restores plain passthrough, including duplicate terminals and [DONE].
+    /// restores plain passthrough, including duplicate terminals and `[DONE]`.
     fn native_frame(
         &mut self,
         frame: super::sse::EventFrame,

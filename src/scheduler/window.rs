@@ -182,7 +182,7 @@ impl WindowDisplayState {
 
 /// Classify one window observation for display (issue #33), render-only.
 ///
-/// Mirrors the scheduler's own notion of "cold vs stale" ([`is_stale`] /
+/// Mirrors the scheduler's own notion of "cold vs stale" ([`QuotaWindow::is_stale`] /
 /// `select::usage_is_stale`): an *expired* observation carries no constraint
 /// and degrades to [`WindowDisplayState::Cold`] rather than reading as stale,
 /// so a long-idle account that has reset shows as cold, not falsely stale.

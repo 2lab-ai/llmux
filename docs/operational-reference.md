@@ -1314,7 +1314,6 @@ only the display, not scheduling priority or retry policy.
 | `account rejected` | the provider refused the account itself on a request | check the account's standing, then sign in again |
 | `access suspended` | the provider suspended the account (Google ToS on gemini) | resolve it with the provider, then sign in again to re-enable it; or `llmux remove` |
 | `usage forbidden` | the Claude usage endpoint answered 403 | sign in again |
-| `provider error` | a persistent non-auth provider error benched the account | check the provider and the daemon log; sign in again to retry |
 
 Where it shows:
 

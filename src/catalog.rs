@@ -884,8 +884,8 @@ fn is_id_or_dated(needle: &str, id: &str) -> bool {
 
 /// The known model catalog in canonical group order
 /// (`claude < codex < grok < openrouter < gemini`).
-/// `grok_pin` / `codex_pin` are the live provider model slugs; the entry whose
-/// id equals `grok_pin` additionally advertises the `"grok"` family alias. The
+/// `grok_pin` is the live provider model slug; the entry whose
+/// id equals it additionally advertises the `"grok"` family alias. The
 /// match is on the FULL id: a `[1m]` twin is never preferred over the base row
 /// its pin names, but pinning the suffixed id itself does put the alias on the
 /// twin (see [`GROK_MODELS`]).
@@ -896,10 +896,8 @@ fn is_id_or_dated(needle: &str, id: &str) -> bool {
 /// e.g. `grok-4.3`), a synthesized row is appended after the curated
 /// grok entries so the `"grok"` alias always has an owner: id = the pin, name =
 /// the pin verbatim, efforts from the thinking-level lookup (else empty),
-/// context null. `codex_pin` is unused for aliasing (a model-less codex request
-/// uses the pin directly, which is not an alias) — accepted for symmetry /
-/// future use.
-pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<ModelEntry> {
+/// context null.
+pub fn catalog(grok_pin: &str, openrouter_pin: &str) -> Vec<ModelEntry> {
     let mut entries = Vec::new();
 
     // ---- claude (user-curated 2026-07-27) ----
@@ -1292,7 +1290,7 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
 /// the launcher header. The proxy validates the hint against the same rows.
 pub(crate) static PICKER_ROWS: std::sync::LazyLock<Vec<ModelEntry>> =
     std::sync::LazyLock::new(|| {
-        catalog("", "", "")
+        catalog("", "")
             .into_iter()
             .filter(|r| r.max_context.is_some())
             .collect()
@@ -1400,7 +1398,7 @@ mod tests {
         // `or-north-mini-code` were retired (-2) on 2026-12-13; 72 after the
         // claude-opus-5-6 / claude-sonnet-5-6 pairs (+4) and the four
         // gemini-helium level rows (+4) landed on 2026-12-22.
-        let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.7", OPENROUTER_DEFAULT_PIN);
         assert_eq!(entries.len(), 72);
         let claude_ids: Vec<&str> = entries
             .iter()
@@ -1435,7 +1433,7 @@ mod tests {
 
     #[test]
     fn catalog_groups_in_canonical_order() {
-        let entries = catalog("grok-4.6", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.6", OPENROUTER_DEFAULT_PIN);
         let groups: Vec<&str> = entries.iter().map(|e| e.group).collect();
         let first_codex = groups.iter().position(|g| *g == "codex").unwrap();
         let first_grok = groups.iter().position(|g| *g == "grok").unwrap();
@@ -1458,7 +1456,7 @@ mod tests {
 
     #[test]
     fn g16_gemini_rows_ids_names_context_and_efforts() {
-        let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.7", OPENROUTER_DEFAULT_PIN);
         let gemini: Vec<(&str, &str, Option<u64>, &[&str])> = entries
             .iter()
             .filter(|e| e.group == "gemini")
@@ -1549,7 +1547,7 @@ mod tests {
     /// gemini row carries its level in the id, so every menu is empty.
     #[test]
     fn g16_gemini_level_rows_are_the_provider_family_levels() {
-        let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.7", OPENROUTER_DEFAULT_PIN);
         assert!(entries
             .iter()
             .filter(|e| e.group == "gemini")
@@ -1622,7 +1620,7 @@ mod tests {
 
     #[test]
     fn g16_gemini_aliases_are_owned_once() {
-        let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.7", OPENROUTER_DEFAULT_PIN);
         for (alias, owner) in [
             // `gemini` left Flash for Helium on 2026-12-27 (#348).
             ("gemini", "gemini-helium-high"),
@@ -1687,7 +1685,7 @@ mod tests {
 
     #[test]
     fn g16_gemini_entry_serializes_the_wire_contract() {
-        let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.7", OPENROUTER_DEFAULT_PIN);
         let json = serde_json::to_string(find(&entries, "gemini-4-argon-high")).unwrap();
         assert_eq!(
             json,
@@ -1712,7 +1710,7 @@ mod tests {
 
     #[test]
     fn claude_entries_carry_curated_efforts_and_context() {
-        let entries = catalog("grok-4.6", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.6", OPENROUTER_DEFAULT_PIN);
         for e in entries.iter().filter(|e| e.group == "claude") {
             if e.id == "claude-opus-4-6[1m]" {
                 continue; // no xhigh: see `opus_4_6_advertises_no_xhigh`
@@ -1887,7 +1885,7 @@ mod tests {
     /// medium / high / max, with `xhigh` falling back to `high`.
     #[test]
     fn opus_4_6_advertises_no_xhigh() {
-        let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.7", OPENROUTER_DEFAULT_PIN);
         assert_eq!(
             find(&entries, "claude-opus-4-6[1m]").efforts,
             &["low", "medium", "high", "max"]
@@ -2217,7 +2215,7 @@ mod tests {
 
     #[test]
     fn curated_grok_rows_carry_context_and_efforts() {
-        let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.7", OPENROUTER_DEFAULT_PIN);
         // grok-4.7: live /v1/models probe 2026-09-23 (ctx 500000, efforts
         // xhigh/high/medium/low with default high — no `none`).
         let g47 = find(&entries, "grok-4.7");
@@ -2266,7 +2264,7 @@ mod tests {
         // that llmux advertises the conservative row as the family default
         // rather than the id Claude Code reads as an 800k budget against
         // xAI's real 500,000 ceiling.
-        let pinned = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let pinned = catalog("grok-4.7", OPENROUTER_DEFAULT_PIN);
         assert_eq!(find(&pinned, "grok-4.7").aliases, vec!["grok".to_string()]);
         assert!(
             find(&pinned, "grok-4.7[1m]").aliases.is_empty(),
@@ -2279,7 +2277,7 @@ mod tests {
         // Pinning the SUFFIXED id is a different, explicit request: the match
         // is on the full id, so the twin owns the alias and the base row does
         // not. Still a curated row, so nothing is synthesized.
-        let pinned = catalog("grok-4.7[1m]", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let pinned = catalog("grok-4.7[1m]", OPENROUTER_DEFAULT_PIN);
         assert_eq!(
             find(&pinned, "grok-4.7[1m]").aliases,
             vec!["grok".to_string()],
@@ -2289,14 +2287,14 @@ mod tests {
         assert_eq!(pinned.len(), 72, "a curated pin synthesizes no row");
 
         // An older curated row can be pinned too — the alias moves to it.
-        let pinned = catalog("grok-4.6", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let pinned = catalog("grok-4.6", OPENROUTER_DEFAULT_PIN);
         assert_eq!(find(&pinned, "grok-4.6").aliases, vec!["grok".to_string()]);
         assert!(find(&pinned, "grok-4.7[1m]").aliases.is_empty());
         assert!(find(&pinned, "grok-4.7").aliases.is_empty());
         assert!(find(&pinned, "grok-4.5").aliases.is_empty());
 
         // The older curated row can be pinned too — the alias moves to it.
-        let pinned = catalog("grok-4.5", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let pinned = catalog("grok-4.5", OPENROUTER_DEFAULT_PIN);
         assert_eq!(find(&pinned, "grok-4.5").aliases, vec!["grok".to_string()]);
         assert!(find(&pinned, "grok-4.7[1m]").aliases.is_empty());
         assert!(find(&pinned, "grok-4.7").aliases.is_empty());
@@ -2304,7 +2302,7 @@ mod tests {
 
         // Out-of-catalog pin: alias moves to the synthesized row, and NO
         // curated row keeps it.
-        let pinned = catalog("grok-4.3", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let pinned = catalog("grok-4.3", OPENROUTER_DEFAULT_PIN);
         assert!(find(&pinned, "grok-4.7[1m]").aliases.is_empty());
         assert!(find(&pinned, "grok-4.7").aliases.is_empty());
         assert!(find(&pinned, "grok-4.6").aliases.is_empty());
@@ -2319,7 +2317,7 @@ mod tests {
             "grok-4.5",
             "grok-4.3",
         ] {
-            let entries = catalog(pin, "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+            let entries = catalog(pin, OPENROUTER_DEFAULT_PIN);
             let owners = entries
                 .iter()
                 .filter(|e| e.aliases.iter().any(|a| a == "grok"))
@@ -2339,7 +2337,7 @@ mod tests {
             ("grok-4.6", "grok-4.6"),
             ("grok-4.5", "grok-4.5"),
         ] {
-            let entries = catalog(pin, "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+            let entries = catalog(pin, OPENROUTER_DEFAULT_PIN);
             assert_eq!(entries.len(), 72, "pin {pin}");
             let owners: Vec<&str> = entries
                 .iter()
@@ -2354,7 +2352,7 @@ mod tests {
     /// backend rejects it. Neither spelling is advertised any more.
     #[test]
     fn gpt_5_5_is_not_in_the_catalog() {
-        let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.7", OPENROUTER_DEFAULT_PIN);
         for id in ["gpt-5.5", "gpt-5.5[1m]"] {
             assert!(
                 entries.iter().all(|e| e.id != id),
@@ -2367,7 +2365,7 @@ mod tests {
     fn out_of_catalog_pin_synthesizes_a_null_metadata_row() {
         // A pin outside the curated set (routable via provider passthrough)
         // gets exactly one synthesized owner of the "grok" alias.
-        let entries = catalog("grok-code-fast-1", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-code-fast-1", OPENROUTER_DEFAULT_PIN);
         assert_eq!(entries.len(), 73);
         let owners: Vec<&ModelEntry> = entries
             .iter()
@@ -2394,7 +2392,7 @@ mod tests {
     fn synthesized_pin_keeps_known_thinking_levels() {
         // A known reasoner pinned outside the curated set still gets its effort
         // menu from the thinking-level lookup, even though metadata is null.
-        let entries = catalog("grok-4.3", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.3", OPENROUTER_DEFAULT_PIN);
         assert_eq!(entries.len(), 73);
         // All four curated rows survive an out-of-catalog pin.
         assert_eq!(find(&entries, "grok-4.7[1m]").max_context, Some(500_000));
@@ -2411,7 +2409,7 @@ mod tests {
     fn gpt_5_6_sol_aliases_context_and_effort_count() {
         // `sol` moved to gpt-6.1-sol on 2026-10-06; the bare `gpt-5.6`
         // generation id stays here.
-        let entries = catalog("grok-4.6", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.6", OPENROUTER_DEFAULT_PIN);
         let sol = find(&entries, "gpt-5.6-sol");
         assert_eq!(sol.aliases, vec!["gpt-5.6".to_string()]);
         assert_eq!(sol.max_context, Some(272_000));
@@ -2430,7 +2428,7 @@ mod tests {
         // terra). The bare `gpt-6.1` generation id stays on 6.1-sol, whose
         // base row carries models.json's context_window — 500000 since
         // commit 6c0cee502d21 (2026-11-17) raised it from 272000.
-        let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.7", OPENROUTER_DEFAULT_PIN);
         let sol = find(&entries, "gpt-6.1-sol");
         assert_eq!(sol.aliases, vec!["gpt-6.1".to_string()]);
         assert_eq!(sol.max_context, Some(500_000));
@@ -2479,7 +2477,7 @@ mod tests {
         // models.json 500000; the `[1m]` twin the published 1,050,000 as
         // 1_000_000. `terra` moved here from gpt-5.6-terra on 2026-11-10 and
         // stays here: generation 6.2 ships no terra tier.
-        let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.7", OPENROUTER_DEFAULT_PIN);
         let terra = find(&entries, "gpt-6.1-terra");
         assert_eq!(terra.name, "GPT-6.1-Terra");
         assert_eq!(terra.aliases, vec!["terra".to_string()]);
@@ -2534,7 +2532,7 @@ mod tests {
         // gpt-6.1-sol and `astra` from gpt-6-astra[1m]; the new bare
         // `gpt-6.2` generation id names the flagship, sol. `astra` moved on
         // to gpt-6.3-astra[1m] on 2026-12-13; sol stays (6.3 has no sol).
-        let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.7", OPENROUTER_DEFAULT_PIN);
         for (id, name, ctx, aliases) in [
             (
                 "gpt-6.2-sol",
@@ -2592,7 +2590,7 @@ mod tests {
 
     #[test]
     fn only_gpt_6_3_astra_takes_audio() {
-        let entries = catalog("grok-4.7", "", "");
+        let entries = catalog("grok-4.7", "");
         for entry in &entries {
             let audio = entry.input_modalities.contains(&"audio");
             let base = entry.id.strip_suffix("[1m]").unwrap_or(&entry.id);
@@ -2608,7 +2606,7 @@ mod tests {
         assert!(!takes_audio("gpt-6.2-astra"));
         assert!(!takes_audio("astra"), "aliases resolve before the check");
         // An out-of-catalog OpenRouter pin claims nothing past text.
-        let stale = catalog("grok-4.7", "", "stealth/ox-alpha");
+        let stale = catalog("grok-4.7", "stealth/ox-alpha");
         assert_eq!(
             find(&stale, "or-stealth/ox-alpha").input_modalities,
             ["text"]
@@ -2625,7 +2623,7 @@ mod tests {
         // 6.3 ships only Astra, so `astra` moved here from gpt-6.2-astra[1m]
         // and the bare `gpt-6.3` sits beside it on the twin — the astra
         // arrangement `gpt-6` follows on gpt-6-astra[1m].
-        let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.7", OPENROUTER_DEFAULT_PIN);
         for (id, name, ctx, aliases) in [
             (
                 "gpt-6.3-astra[1m]",
@@ -2673,7 +2671,7 @@ mod tests {
         // their own generation's twin. The base rows keep their openai/codex
         // catalog window (272_000) and advertise NO aliases; six efforts on
         // every row.
-        let entries = catalog("grok-4.6", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.6", OPENROUTER_DEFAULT_PIN);
         for base in ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.3-astra"] {
             let astra = find(&entries, base);
             assert!(
@@ -2743,7 +2741,7 @@ mod tests {
         // rejected; terra: 555,029 accepted, no ceiling found). The base rows
         // keep the openai/codex catalog's 272,000 (re-read 2026-10-08) (the non-opt-in
         // denominator).
-        let entries = catalog("grok-4.6", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.6", OPENROUTER_DEFAULT_PIN);
         for (id, name) in [
             ("gpt-5.6-sol[1m]", "GPT-5.6-Sol [1M]"),
             ("gpt-5.6-terra[1m]", "GPT-5.6-Terra [1M]"),
@@ -2770,7 +2768,7 @@ mod tests {
 
     #[test]
     fn dropped_ids_are_absent() {
-        let entries = catalog("grok-4.6", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.6", OPENROUTER_DEFAULT_PIN);
         for gone in [
             "gpt-5.5-codex",
             "gpt-5-codex",
@@ -2793,7 +2791,7 @@ mod tests {
         // `or-dots-3-note` and `or-north-mini-code` followed on 2026-12-13
         // (not listed, 0 endpoints; dots was gone before its 2026-12-31
         // expiration date).
-        let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.7", OPENROUTER_DEFAULT_PIN);
         for (gone, slug) in [
             ("or-ox-alpha", "stealth/ox-alpha"),
             ("or-glm-5.2", "z-ai/glm-5.2:free"),
@@ -2857,7 +2855,7 @@ mod tests {
         // moves it to the new default), but a pin that reaches `catalog()` any
         // other way is treated like any other uncurated pin: the alias goes to
         // a synthesized null-metadata row.
-        let stale = catalog("grok-4.7", "gpt-5.6-sol", "stealth/ox-alpha");
+        let stale = catalog("grok-4.7", "stealth/ox-alpha");
         assert_eq!(stale.len(), entries.len() + 1);
         let synth = find(&stale, "or-stealth/ox-alpha");
         assert_eq!(synth.aliases, vec!["or".to_string()]);
@@ -2867,7 +2865,7 @@ mod tests {
 
     #[test]
     fn entry_serializes_with_all_required_fields() {
-        let entries = catalog("grok-4.5", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.5", OPENROUTER_DEFAULT_PIN);
         let value = serde_json::to_value(find(&entries, "grok-4.5")).unwrap();
         let obj = value.as_object().unwrap();
         // Required keys present (additive evolution may add more).
@@ -2892,7 +2890,7 @@ mod tests {
         );
 
         // Same contract for the newer curated row, pinned so it owns the alias.
-        let entries = catalog("grok-4.6", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
+        let entries = catalog("grok-4.6", OPENROUTER_DEFAULT_PIN);
         let json = serde_json::to_string(find(&entries, "grok-4.6")).unwrap();
         assert_eq!(
             json,

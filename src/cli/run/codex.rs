@@ -485,11 +485,7 @@ mod tests {
     /// row.
     #[test]
     fn codex_catalog_offers_gemini_4_levels_from_the_real_catalog() {
-        let entries = crate::catalog::catalog(
-            "grok-4.7",
-            "gpt-6.2-sol",
-            crate::catalog::OPENROUTER_DEFAULT_PIN,
-        );
+        let entries = crate::catalog::catalog("grok-4.7", crate::catalog::OPENROUTER_DEFAULT_PIN);
         let doc = serde_json::json!({ "models": entries }).to_string();
         let rows = serde_json::from_str::<super::super::CatalogResponse>(&doc)
             .expect("the served catalog parses as CLI catalog rows")
