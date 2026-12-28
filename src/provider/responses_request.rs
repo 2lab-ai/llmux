@@ -2454,14 +2454,15 @@ mod tests {
             json!({"type": "tool_result", "tool_use_id": id, "content": names})
         };
         let listed = json!({"type": "tool_result", "tool_use_id": "c2", "content": "No jobs."});
+        let thought = |sealed: &str| json!({"type": "thinking", "thinking": "", "signature": reasoning_signature(Codex, sealed)});
         [
             vec![json!({"role": "user", "content": "Go."})],
             vec![
-                json!({"role": "assistant", "content": [search("c1")]}),
+                json!({"role": "assistant", "content": [thought("r1"), search("c1")]}),
                 json!({"role": "user", "content": [found("c1", &["CronList"])]}),
             ],
             vec![
-                json!({"role": "assistant", "content": [
+                json!({"role": "assistant", "content": [thought("r2"),
                     {"type": "tool_use", "id": "c2", "name": "CronList", "input": {}}, search("c3")]}),
                 json!({"role": "user", "content": [
                     found("c3", &["CronList", "TaskStop"]), listed, {"type": "text", "text": "note"}]}),
@@ -2517,9 +2518,11 @@ mod tests {
             shape,
             [
                 "message",
+                "reasoning",
                 "function_call",
                 "function_call_output",
                 "additional_tools",
+                "reasoning",
                 "function_call",
                 "function_call",
                 // Results of parallel calls stay together.
@@ -2530,16 +2533,18 @@ mod tests {
                 "message",
             ]
         );
-        assert_eq!(input[2]["output"], "Loaded: CronList");
+        assert_eq!(input[1]["encrypted_content"], "r1");
+        assert_eq!(input[5]["encrypted_content"], "r2");
+        assert_eq!(input[3]["output"], "Loaded: CronList");
         let definition = json!({"type": "function", "name": "CronList", "description": "CronList.",
             "parameters": {"type": "object"}, "strict": false});
         assert_eq!(
-            input[3],
+            input[4],
             json!({"type": "additional_tools", "role": "developer", "tools": [definition]})
         );
-        assert_eq!(input[6]["output"], "Loaded: CronList\nLoaded: TaskStop");
-        assert_eq!(names(&input[8]["tools"]), ["TaskStop"], "each tool once");
-        assert_eq!(input[9]["role"], "user");
+        assert_eq!(input[8]["output"], "Loaded: CronList\nLoaded: TaskStop");
+        assert_eq!(names(&input[10]["tools"]), ["TaskStop"], "each tool once");
+        assert_eq!(input[11]["role"], "user");
     }
 
     /// Grok has no such item, so a loaded tool joins the end of `tools`.

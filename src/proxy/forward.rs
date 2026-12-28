@@ -515,8 +515,8 @@ impl ForwardContext {
                 let body = serde_json::from_slice(&self.body).unwrap_or_default();
                 Some(affinity::SentBack::to_codex(&body))
             }
-            (Some(BackendGroup::Codex), Some(native)) => {
-                native.responses().map(affinity::SentBack::to_codex)
+            (Some(BackendGroup::Codex), Some(_)) => {
+                self.responses_input().map(affinity::SentBack::to_codex)
             }
             (_, None) => affinity::SentBack::to_claude(self.model.as_deref()?, &self.body),
             _ => None,
