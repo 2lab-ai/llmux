@@ -832,9 +832,8 @@ pub struct CodexConfig {
     pub default_model: String,
     /// When set, llmux reports THIS model name to the client (Claude Code) in
     /// the response instead of the real codex model. The client's context
-    /// window does not follow it: Claude Code goes by the id it sends
-    /// (measured 2026-12-29 with 2.1.358; `llmux run` names the real windows,
-    /// docs/models.md "Where Claude Code compacts").
+    /// window follows the id it sends, not this name (docs/models.md, "Where
+    /// Claude Code compacts").
     /// None (default) = report the real codex model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_model: Option<String>,
@@ -970,9 +969,7 @@ pub struct GeminiConfig {
     /// load.
     #[serde(default = "default_gemini_model")]
     pub default_model: String,
-    /// When set, the answer to a request that names no model carries THIS
-    /// name instead of the real gemini model. Every other answer names the
-    /// model that was asked for.
+    /// The model name in the response to a request that names no model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_model: Option<String>,
     /// `User-Agent` sent upstream. Cloud Code gates newer models on the
