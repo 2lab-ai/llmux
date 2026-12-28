@@ -147,20 +147,24 @@ fn user_dir() -> Option<PathBuf> {
         .or_else(|| dirs::home_dir().map(|p| p.join(".claude")))
 }
 
-/// The settings files of a launch in `cwd`, in native precedence: user,
-/// project, local. `Err` when one of them cannot be read.
-fn settings_files(user_dir: &Path, cwd: &Path) -> Result<Vec<Value>, ()> {
+/// The settings files a launch in `cwd` loads, in native precedence: user,
+/// project, local, or those of them that `--setting-sources` names. `Err` when
+/// one of them cannot be read.
+fn settings_files(args: &[String], user_dir: &Path, cwd: &Path) -> Result<Vec<Value>, ()> {
+    let named = option(args, "--setting-sources");
     let project = cwd
         .ancestors()
         .find(|p| p.join(".git").exists())
         .unwrap_or(cwd);
     let mut settings = Vec::new();
-    for path in [
-        user_dir.join("settings.json"),
-        project.join(".claude/settings.json"),
-        project.join(".claude/settings.local.json"),
+    for (source, path) in [
+        ("user", user_dir.join("settings.json")),
+        ("project", project.join(".claude/settings.json")),
+        ("local", project.join(".claude/settings.local.json")),
     ] {
-        settings.extend(read_settings(&path)?);
+        if named.is_none_or(|named| named.split(',').any(|name| name.trim() == source)) {
+            settings.extend(read_settings(&path)?);
+        }
     }
     Ok(settings)
 }
@@ -181,12 +185,13 @@ pub(super) fn saved_compact_window(settings: &[Value], model: &str) -> Option<u6
             });
             own.or_else(|| file.get("autoCompactWindow"))
         })?
-        .as_u64()
+        .as_f64()
+        .map(|window| window as u64)
 }
 
 /// [`settings_files`] of a launch from here.
-pub(super) fn own_settings() -> Option<Vec<Value>> {
-    settings_files(&user_dir()?, &std::env::current_dir().ok()?).ok()
+pub(super) fn own_settings(args: &[String]) -> Option<Vec<Value>> {
+    settings_files(args, &user_dir()?, &std::env::current_dir().ok()?).ok()
 }
 
 fn resolve(
@@ -196,7 +201,7 @@ fn resolve(
     cwd: &Path,
     policy_paths: &[PathBuf],
 ) -> Option<String> {
-    let mut settings = settings_files(user_dir, cwd).ok()?;
+    let mut settings = settings_files(args, user_dir, cwd).ok()?;
     if let Some(raw) = option(args, "--settings") {
         let value = if raw.trim_start().starts_with('{') {
             serde_json::from_str(raw).ok()?
@@ -361,7 +366,7 @@ mod tests {
     #[test]
     fn the_nearest_settings_file_decides_the_users_window() {
         let user = json!({"autoCompactWindow": 800_000, "modelSettings": {
-            "grok[1m]": {"autoCompactWindow": 450_000}, "sol": {"effortLevel": "high"},
+            "grok[1m]": {"autoCompactWindow": 4.5e5}, "sol": {"effortLevel": "high"},
             "astra": {"autoCompactWindow": "auto"}}});
         let project = json!({"modelSettings": {"grok": {"autoCompactWindow": 300_000}}});
         for (settings, model, window) in [

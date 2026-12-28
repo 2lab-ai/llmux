@@ -56,8 +56,10 @@ const MIN_COMPACT_WINDOW: u64 = 100_000;
 /// Left alone, Claude Code assumes 1M for such a model, and under a name with
 /// `[1m]` it compacts only after the provider has refused the prompt (measured
 /// 2026-12-28 with 2.1.358). An entry holds for a name with and without
-/// `[1m]`; an alias needs its own. The document outranks the user's settings
-/// files, so a model for which `own` is not above the real window is left out.
+/// `[1m]`, so of two windows the larger one counts: the smaller would cost half
+/// the room, the larger at worst a refusal, as without an entry. An alias needs
+/// its own. The document outranks the user's settings files, so a model for
+/// which `own` is not above the real window is left out.
 fn compact_windows(
     models: &[CatalogRow],
     own: impl Fn(&str) -> Option<u64>,
@@ -103,10 +105,7 @@ fn model_picker_settings(models: &[CatalogRow], windows: BTreeMap<String, u64>) 
         .map(|row| PickerOption {
             model: row.id.clone(),
             label: row.name.clone(),
-            description: row_description(&CatalogRow {
-                max_context: served_window(row),
-                ..row.clone()
-            }),
+            description: row_description(row, served_window(row)),
         })
         .collect();
     if options.is_empty() {
@@ -234,7 +233,7 @@ async fn catalog_args(
         return (Vec::new(), env);
     }
     // With a settings file it cannot read, llmux could overrule the user.
-    let windows = own_settings()
+    let windows = own_settings(claude_args)
         .map(|own| compact_windows(&models, |model| saved_compact_window(&own, model)))
         .unwrap_or_default();
     match model_picker_settings(&models, windows) {
@@ -488,7 +487,7 @@ mod tests {
 
     #[test]
     fn each_unknown_model_compacts_in_the_window_its_provider_serves() {
-        let models: Vec<CatalogRow> = [
+        let models = [
             ("claude-opus-5-6[1m]", "claude", Some(1_000_000), "opus"),
             ("gpt-6.3-astra[1m]", "codex", Some(1_000_000), "astra"),
             ("gpt-6.3-astra", "codex", Some(272_000), "astra-base"),
@@ -498,13 +497,11 @@ mod tests {
             ("or-small", "openrouter", Some(64_000), "small"),
             ("or-unpublished", "openrouter", None, "unpublished"),
         ]
-        .into_iter()
         .map(|(id, group, window, alias)| CatalogRow {
             aliases: vec![alias.into()],
             codex_context_window: (group == "codex").then_some(872_000),
             ..row(id, id, &[], window, group)
-        })
-        .collect();
+        });
         let served = [
             ("astra", 872_000),
             ("astra-base", 872_000),
@@ -513,16 +510,21 @@ mod tests {
             ("grok-4.7", 500_000),
             ("or", 1_000_000),
             ("or-large", 1_000_000),
-        ];
-        let windows = |own: fn(&str) -> Option<u64>| -> Vec<(String, u64)> {
-            compact_windows(&models, own).into_iter().collect()
-        };
-        assert_eq!(windows(|_| None), served.map(|(m, w)| (m.to_string(), w)));
+        ]
+        .map(|(model, window)| (model.to_string(), window));
+        assert_eq!(compact_windows(&models, |_| None), BTreeMap::from(served));
         // The user's own window stays, unless the provider ends before it.
+        let own = |model: &str| Some(if model == "grok" { 450_000 } else { 800_000 });
         assert_eq!(
-            windows(|model| Some(if model == "grok" { 450_000 } else { 800_000 })),
-            [("grok-4.7".to_string(), 500_000)]
+            compact_windows(&models, own),
+            BTreeMap::from([("grok-4.7".to_string(), 500_000)])
         );
+        // Two rows of one name: the larger window, whichever comes first.
+        let twin = |id, window| row(id, id, &[], Some(window), "openrouter");
+        let (base, long) = (twin("or-x", 400_000), twin("or-x[1m]", 900_000));
+        for models in [[base.clone(), long.clone()], [long, base]] {
+            assert_eq!(compact_windows(&models, |_| None)["or-x"], 900_000);
+        }
 
         // The picker names the same window.
         let astra = BTreeMap::from([("astra".to_string(), 872_000)]);

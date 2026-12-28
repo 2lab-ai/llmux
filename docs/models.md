@@ -856,13 +856,14 @@ later), only its `context_window_size` still says 1000000.
   [Codex picker](#codex-model-picker), a little below what the ChatGPT backend was seen
   to refuse ([the codex rows](#the-codex-1m-rows)).
 - **Names.** An id and each of its aliases get an entry, and the entry also holds for
-  the name with `[1m]`. Claude models get none, because Claude Code knows them. A row
-  without a published window, or with one below 100,000 tokens (the least that Claude
-  Code takes), gets none either.
-- **Your own window stays.** If your settings files (user, project, local) already say a
-  window for the model that is not larger, llmux adds no entry. `--autocompact` and
-  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` always win. If one of the files cannot be read, llmux
-  names no windows at all.
+  the name with `[1m]`; should the two rows have different windows, the larger counts.
+  Claude models get no entry, because Claude Code knows them. A row without a published
+  window, or with one below 100,000 tokens (the least that Claude Code takes), gets none
+  either.
+- **Your own window stays.** If your settings files (user, project, local, or those that
+  `--setting-sources` names) already say a window for the model that is not larger, llmux
+  adds no entry. `--autocompact` and `CLAUDE_CODE_AUTO_COMPACT_WINDOW` always win. If one
+  of the files cannot be read, llmux names no windows at all.
 - **`/autocompact` in a running session** saves your size. For a model that has an entry
   Claude Code answers "a higher-priority override is active", and your size counts from
   the next `llmux run`.

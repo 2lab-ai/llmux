@@ -308,27 +308,65 @@ async fn claude_code_learns_where_each_model_ends() {
     let proxy = Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-cx")])).await;
     let dir = proxy._tmp.path();
     stub_client(dir, "claude");
-    std::fs::create_dir(dir.join(".claude")).unwrap();
-    let own =
-        r#"{"autoCompactWindow":800000,"modelSettings":{"grok":{"autoCompactWindow":450000}}}"#;
-    for (settings, windows) in [
-        ("{}", [Some(872_000), Some(500_000), Some(500_000)]),
+    let (home, project) = (dir.join("home"), dir.join("project"));
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    std::fs::create_dir(project.join(".git")).unwrap();
+    const ALL: [Option<u64>; 3] = [Some(872_000), Some(500_000), Some(500_000)];
+    let grok = |window: u64| json!({"modelSettings":{"grok":{"autoCompactWindow":window}}});
+    let mut user = grok(450_000);
+    user["autoCompactWindow"] = json!(800_000);
+    let [none, user, project_file, local] =
+        [json!({}), user, grok(600_000), grok(400_000)].map(|file| file.to_string());
+    let broken = "{broken".to_string();
+    for (files, args, windows) in [
+        ([&none, &none, &none], "", ALL),
         // The user's own windows stay, except where the provider ends before.
-        (own, [None, None, Some(500_000)]),
+        ([&user, &none, &none], "", [None, None, Some(500_000)]),
+        // The nearest file decides: its 600k are more than Grok has, its 400k less.
+        (
+            [&user, &project_file, &none],
+            "",
+            [None, Some(500_000), Some(500_000)],
+        ),
+        (
+            [&user, &project_file, &local],
+            "",
+            [None, None, Some(500_000)],
+        ),
+        // Only the files that this launch loads.
+        (
+            [&user, &project_file, &none],
+            "--setting-sources=user",
+            [None, None, Some(500_000)],
+        ),
+        (
+            [&user, &project_file, &local],
+            "--setting-sources=project, local",
+            [Some(872_000), None, Some(500_000)],
+        ),
         // What cannot be read could say anything.
-        ("{broken", [None; 3]),
+        ([&broken, &none, &none], "", [None; 3]),
+        ([&broken, &none, &none], "--setting-sources=project", ALL),
     ] {
-        std::fs::write(dir.join(".claude/settings.json"), settings).unwrap();
+        for (path, text) in [
+            (home.join(".claude/settings.json"), files[0]),
+            (project.join(".claude/settings.json"), files[1]),
+            (project.join(".claude/settings.local.json"), files[2]),
+        ] {
+            std::fs::write(path, text).unwrap();
+        }
         let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_llmux"))
-            .current_dir(dir)
+            .current_dir(&project)
             .env_clear()
             .env("PATH", dir)
-            .env("HOME", dir)
+            .env("HOME", &home)
             .env("TMPDIR", dir)
             .env("LLMUX_CONFIG", &proxy.config_path)
             .arg("--remote")
             .arg(proxy.addr.to_string())
             .args(["run", "--", "-p"])
+            .args((!args.is_empty()).then_some(args))
             .output()
             .await
             .unwrap();
@@ -342,7 +380,7 @@ async fn claude_code_learns_where_each_model_ends() {
         assert_eq!(
             ["gpt-6.3-astra", "grok", "grok-4.7"].map(window),
             windows,
-            "{settings}"
+            "{files:?} {args}"
         );
         assert_eq!(window("claude-opus-5-6"), None);
     }

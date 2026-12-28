@@ -130,7 +130,6 @@ struct CatalogRow {
     max_context: Option<u64>,
     /// What Codex serves. `max_context` of a codex row is the default of the
     /// Codex CLI, or the window of the API.
-    #[serde(default)]
     codex_context_window: Option<u64>,
     #[serde(default)]
     group: String,
@@ -156,7 +155,7 @@ struct CatalogResponse {
 /// A picker row's one-line description: backend group, the effort menu as a
 /// `first…last` range, and the context window as a plain integer (no thousands
 /// separators — the catalog's own figures read the same way in `docs/models.md`).
-fn row_description(row: &CatalogRow) -> String {
+fn row_description(row: &CatalogRow, window: Option<u64>) -> String {
     let mut parts = Vec::with_capacity(3);
     if !row.group.is_empty() {
         parts.push(row.group.clone());
@@ -166,7 +165,7 @@ fn row_description(row: &CatalogRow) -> String {
         (Some(first), Some(last)) => parts.push(format!("efforts {first}…{last}")),
         _ => {}
     }
-    if let Some(ctx) = row.max_context {
+    if let Some(ctx) = window {
         parts.push(format!("ctx {ctx}"));
     }
     parts.join(" · ")
