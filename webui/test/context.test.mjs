@@ -46,7 +46,7 @@ test('175k of 200k triggers the warning; crossing capacity does not enlarge it',
 });
 
 test('the latest measured main turn owns model, provider, effort and window after a switch', () => {
-  const side = ['count', 'quota', 'subagent', 'title', 'compact', 'recap', 'security', 'suggest', 'audit', 'summary', 'status'];
+  const side = ['count', 'quota', 'subagent', 'title', 'compact', 'recap', 'security', 'suggest', 'progress', 'audit', 'summary', 'status'];
   const c = card(...side.map((msg_kind, i) => row(20 + i, 'astra', 1, { msg_kind })),
     row(10, 'astra', 50, { status: 500 }), row(9, 'astra', 20, { aborted: true }),
     row(8, 'astra', 0), row(7, 'astra', 0, { tokens: null }),

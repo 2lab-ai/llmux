@@ -1702,6 +1702,27 @@ mod tests {
         assert_eq!(events, vec![MESSAGE_START.to_string()]);
     }
 
+    /// A long answer read back in one piece gives the same events as the
+    /// stream did, and does not take quadratic time (it took seconds).
+    #[test]
+    fn a_long_answer_in_one_chunk_equals_its_stream() {
+        let event = |i: usize| format!("event: content_block_delta\ndata: {{\"i\":{i}}}");
+        let whole: String = (0..50_000).map(|i| event(i) + "\n\n").collect();
+        let mut buf = EventBuffer::new();
+        let at_once = buf.push(format!("{whole}event: cut").as_bytes());
+        assert_eq!(at_once.len(), 50_000);
+        assert_eq!(at_once[49_999], event(49_999));
+        assert_eq!(buf.take_remainder().as_deref(), Some("event: cut"));
+
+        let mut buf = EventBuffer::new();
+        let streamed: Vec<String> = whole
+            .as_bytes()
+            .chunks(97)
+            .flat_map(|c| buf.push(c))
+            .collect();
+        assert!(streamed == at_once);
+    }
+
     #[test]
     fn event_split_mid_line_across_chunks() {
         let whole = format!("{MESSAGE_START}\n\n");

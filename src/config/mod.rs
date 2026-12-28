@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 
 pub use schema::{
     default_domain_abbrev, default_fable_weekly_max, normalize_pool_order, AccountConfig,
-    AccountCredential, AccountLimits, AccountPool, AgyConfig, ClientKey, ClientKeyKind,
-    CodexConfig, Config, EventBanner, GeminiConfig, GrokConfig, IdleProbeConfig, OpenRouterConfig,
-    PoolConfig, ProxyConfig, QuotaDisplay, RawIoConfig, RemoteConfig, RetiredDigest, RoutingConfig,
-    SchedulerConfig, SchedulerMode, TuiGradient, TuiTheme, Upsert, DEFAULT_CODEX_TOKEN_URL,
-    DEFAULT_MAX_REQUEST_BYTES, DEFAULT_PORT, DEFAULT_UPSTREAM,
+    AccountCredential, AccountLimits, AccountPool, AgyConfig, ClaudeThreads, ClientKey,
+    ClientKeyKind, CodexConfig, Config, EventBanner, GeminiConfig, GrokConfig, IdleProbeConfig,
+    OpenRouterConfig, PoolConfig, ProxyConfig, QuotaDisplay, RawIoConfig, RemoteConfig,
+    RetiredDigest, RoutingConfig, SchedulerConfig, SchedulerMode, TuiGradient, TuiTheme, Upsert,
+    DEFAULT_CODEX_TOKEN_URL, DEFAULT_MAX_REQUEST_BYTES, DEFAULT_PORT, DEFAULT_UPSTREAM,
 };
 
 /// Environment variable overriding the config file location.

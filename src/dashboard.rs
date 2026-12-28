@@ -26,7 +26,7 @@ use crate::tui::activity::{
     StatsWindow, Totals, UsageCoverage, WindowedRow,
 };
 use crate::tui::logs::LogConsole;
-use crate::tui::{ActivityEvent, LastSwitch, PollHealth, TokenCounts};
+use crate::tui::{ActivityEvent, PollHealth, TokenCounts};
 
 /// Completed-activity entries served in the document. Matches the hub ring
 /// ([`crate::tui::activity::LOG_CAPACITY`]) so the attach client can scroll
@@ -41,6 +41,16 @@ pub const RPM_WINDOW: Duration = Duration::from_secs(5 * 60);
 // ---------------------------------------------------------------------------
 // Hub: server-owned observability state
 // ---------------------------------------------------------------------------
+
+/// The last committed account switch, kept apart from the activity ring,
+/// which forgets.
+#[derive(Debug, Clone)]
+pub(crate) struct LastSwitch {
+    pub from: Option<String>,
+    pub to: String,
+    pub reason: Option<String>,
+    pub at: SystemTime,
+}
 
 /// Server-side fold of activity events + tracing lines. All mutations are
 /// sync and short (std Mutex, never held across an await) — same locking
@@ -68,6 +78,8 @@ struct HubState {
     /// rule as `persist_path`: a hub built with `default()` opens no database,
     /// so unit tests can never touch the user's real `usage.sqlite3`.
     usage_store: Option<std::sync::Arc<crate::key_usage::KeyUsageStore>>,
+    /// The requests of before this start are not all counted yet.
+    history_loading: bool,
     /// Each tenant's most recent served request, by tenant id — the
     /// `last_served` of `GET /llmux/me` (`.prd/28` trace T4 3d). Live folds
     /// only: hydrated history never passes [`DashboardHub::apply_classified`],
@@ -104,6 +116,7 @@ impl Default for DashboardHub {
                 console: LogConsole::new(crate::tui::logs::LOG_CONSOLE_CAPACITY),
                 persist_path: None,
                 usage_store: None,
+                history_loading: false,
                 last_served: HashMap::new(),
             }),
             account_history: crate::account_history::AccountHistory::default(),
@@ -151,7 +164,9 @@ impl DashboardHub {
             .and_then(|p| std::fs::metadata(p).ok())
             .map(|m| m.len())
             .unwrap_or(0);
-        self.lock().persist_path = path;
+        let mut state = self.lock();
+        state.persist_path = path;
+        state.history_loading = cut > 0;
         cut
     }
 
@@ -179,6 +194,7 @@ impl DashboardHub {
         let loaded = history.load_persisted_prefix(path, up_to, &self.pricing_overrides);
         let now = SystemTime::now();
         let mut state = self.lock();
+        state.history_loading = false;
         match loaded {
             Ok(()) => {
                 let merged = state.log.merge_history_behind(history);
@@ -248,10 +264,17 @@ impl DashboardHub {
     }
 
     /// Fold one proxy/scheduler event: last-switch + poller-health pane
-    /// state, then the activity log itself. A finished request's price class
-    /// is resolved here first ([`crate::pricing::classify_finished`]).
-    pub fn apply_event(&self, event: ActivityEvent, now: SystemTime) {
-        fold_event(self, event, now, false);
+    /// state, then the activity log itself.
+    pub fn apply_event(&self, mut event: ActivityEvent, now: SystemTime) {
+        let quote = self.quote(&mut event, now);
+        self.apply_classified(event, now, quote);
+    }
+
+    /// Resolve a finished request's price class and its cost ONCE (#278), so
+    /// the logged cost is the cost it is recorded and aggregated at.
+    fn quote(&self, event: &mut ActivityEvent, now: SystemTime) -> crate::pricing::RequestPrice {
+        crate::pricing::classify_finished(event, now);
+        event_price(event, &self.pricing_overrides)
     }
 
     /// [`Self::apply_event`] for an event whose price class is already
@@ -352,6 +375,20 @@ impl DashboardHub {
         self.lock().console.push(line);
     }
 
+    /// The daemon's own log from line `from` on (`GET /llmux/logs`).
+    pub fn logs_since(&self, from: u64, limit: usize) -> LogPageDoc {
+        let (lines, next) = self.lock().console.since(from, limit);
+        LogPageDoc {
+            pid: std::process::id(),
+            started_ms: started_ms(),
+            next,
+            lines: lines
+                .iter()
+                .map(|(seq, line)| LogLineDoc::numbered(*seq, line))
+                .collect(),
+        }
+    }
+
     /// Append an operator note ("config reloaded", …) to the activity log.
     pub fn push_note(&self, text: String, error: bool, now: SystemTime) {
         self.lock().log.push_note(text, error, now);
@@ -369,6 +406,7 @@ impl DashboardHub {
             poll_health: state.poll_health.clone(),
             account_history: self.account_history.snapshot(),
             health: state.log.health_counts(now),
+            history_loading: state.history_loading,
             in_flight: state.log.in_flight().to_vec(),
             completed: state.log.completed().take(ACTIVITY_TAIL).cloned().collect(),
             account_totals: state.log.totals_map(),
@@ -383,7 +421,20 @@ impl DashboardHub {
                 .iter()
                 .map(|&w| (w, state.log.windowed_rows(w, now)))
                 .collect(),
-            logs: state.console.tail(LOG_TAIL).cloned().collect(),
+            // For readers older than `/llmux/logs`: without the two lines
+            // every request writes, which would push out all others.
+            logs: {
+                let mut told: Vec<_> = state
+                    .console
+                    .newest()
+                    .filter(|l| !l.message.starts_with("routing:"))
+                    .filter(|l| l.message != "request finished")
+                    .take(LOG_TAIL)
+                    .cloned()
+                    .collect();
+                told.reverse();
+                told
+            },
             session_labels: state.log.session_labels(),
             daily_usage: state.log.daily_usage(),
             daily_perf: state.log.daily_perf(),
@@ -402,6 +453,7 @@ pub(crate) struct HubView {
     /// (glance-triage). From the log's dedicated sample deque, NOT the
     /// capacity-bounded completed ring.
     pub health: super::tui::activity::HealthCounts,
+    pub history_loading: bool,
     pub in_flight: Vec<InFlight>,
     /// Newest first (activity renders newest-top).
     pub completed: Vec<Completed>,
@@ -437,14 +489,12 @@ pub(crate) struct HubView {
 
 /// Consume the activity-event and tracing-line channels into the hub. The
 /// single consumer of both streams; spawned next to the listener in
-/// `proxy::server::serve` and aborted on shutdown. With `trace_events` each
-/// activity event is also rendered as a tracing line (daemon mode: keeps
-/// `server.log` carrying the request history the TUI would have shown).
+/// `proxy::server::serve` and aborted on shutdown. Each activity event is
+/// also traced, so the log carries the request history.
 pub async fn fold(
     hub: std::sync::Arc<DashboardHub>,
     mut events: tokio::sync::mpsc::Receiver<ActivityEvent>,
     logs: Option<tokio::sync::mpsc::Receiver<LogLine>>,
-    trace_events: bool,
 ) {
     let mut logs_open = logs.is_some();
     let mut logs = logs;
@@ -452,7 +502,7 @@ pub async fn fold(
         tokio::select! {
             event = events.recv() => {
                 match event {
-                    Some(event) => fold_event(&hub, event, SystemTime::now(), trace_events),
+                    Some(event) => fold_event(&hub, event, SystemTime::now()),
                     None => return, // every sender gone — server is down
                 }
             }
@@ -471,15 +521,10 @@ pub async fn fold(
     }
 }
 
-/// Fold one activity event at `now`: resolve a finished request's price
-/// class ONCE (#278), then its tracing line (daemon mode) and the hub, so the
-/// logged cost is the cost the request is recorded and aggregated at.
-fn fold_event(hub: &DashboardHub, mut event: ActivityEvent, now: SystemTime, trace_events: bool) {
-    crate::pricing::classify_finished(&mut event, now);
-    let quote = event_price(&event, &hub.pricing_overrides);
-    if trace_events {
-        trace_event(&event, quote);
-    }
+/// [`DashboardHub::apply_event`] with the event's line in the log.
+fn fold_event(hub: &DashboardHub, mut event: ActivityEvent, now: SystemTime) {
+    let quote = hub.quote(&mut event, now);
+    trace_event(&event, quote);
     hub.apply_classified(event, now, quote);
 }
 
@@ -658,8 +703,11 @@ fn trace_event(event: &ActivityEvent, quote: crate::pricing::RequestPrice) {
                 "usage polled"
             );
         }
+        ActivityEvent::Error { message, .. }
+            if message.starts_with(crate::proxy::forward::NO_ANSWER) => {}
         ActivityEvent::Error { context, message } => {
-            tracing::warn!(context = context.as_deref().unwrap_or("-"), %message, "proxy error");
+            // Not a field named `message`: that is the line's own text.
+            tracing::warn!(context = context.as_deref().unwrap_or("-"), error = %message, "proxy error");
         }
     }
 }
@@ -754,6 +802,10 @@ pub struct DashboardDoc {
     /// unavailable err surface — never as a fabricated healthy 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<HealthDoc>,
+    /// The daemon is still reading the requests of before its start: every
+    /// sum in this document is too low.
+    #[serde(default)]
+    pub history_loading: bool,
     /// Derived session titles (TUI UI-3 U2): client `user_id` → the first
     /// plain user-input excerpt seen for it. Additive: absent in older docs →
     /// empty map, rows just render without a session label.
@@ -1998,9 +2050,86 @@ impl UsageStatDoc {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogLineDoc {
-    /// "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE".
     pub level: String,
+    /// The whole line, for readers that only print it.
     pub text: String,
+    /// When it was logged; 0 from a daemon that did not say.
+    #[serde(default)]
+    pub at_ms: u64,
+    /// The parts of `text`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<(String, String)>,
+    /// Its number since the daemon started; only on `GET /llmux/logs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
+impl From<&LogLine> for LogLineDoc {
+    fn from(line: &LogLine) -> Self {
+        Self {
+            level: line.level.to_string(),
+            text: line.text(),
+            at_ms: epoch_ms(line.at),
+            target: line.target.clone(),
+            message: line.message.clone(),
+            fields: line.fields.clone(),
+            seq: None,
+        }
+    }
+}
+
+impl From<&LogLineDoc> for LogLine {
+    fn from(doc: &LogLineDoc) -> Self {
+        // An older daemon sends `text` only.
+        let message = if doc.message.is_empty() {
+            doc.text.clone()
+        } else {
+            doc.message.clone()
+        };
+        Self {
+            level: doc.level.parse().unwrap_or(tracing::Level::INFO),
+            at: std::time::UNIX_EPOCH
+                .checked_add(std::time::Duration::from_millis(doc.at_ms))
+                .unwrap_or(std::time::UNIX_EPOCH),
+            target: doc.target.clone(),
+            // A daemon from before `ChannelLayer` cleaned its lines.
+            message: crate::logging::printable(&message),
+            fields: doc.fields.clone(),
+        }
+    }
+}
+
+impl LogLineDoc {
+    fn numbered(seq: u64, line: &LogLine) -> Self {
+        Self {
+            seq: Some(seq),
+            ..Self::from(line)
+        }
+    }
+}
+
+/// The same number for as long as this process lives.
+fn started_ms() -> u64 {
+    static AT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *AT.get_or_init(crate::proxy::raw_io::now_ms)
+}
+
+/// One page of the daemon's log (`GET /llmux/logs?after=N`): the lines
+/// numbered `after` or later, oldest first, and the number to ask from next.
+/// Another `pid` or `started_ms` than last time means that the daemon was
+/// restarted and counts from 0.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogPageDoc {
+    pub pid: u32,
+    /// When this process first answered: a pid can come back.
+    #[serde(default)]
+    pub started_ms: u64,
+    pub next: u64,
+    pub lines: Vec<LogLineDoc>,
 }
 
 /// Server-process facts + config-derived display fields for one document.
@@ -2711,6 +2840,7 @@ pub(crate) fn dashboard_doc(
         client_keys: meta.client_keys.clone(),
         windowed: windowed_docs(hub),
         activity,
+        history_loading: hub.history_loading,
         health: Some(HealthDoc {
             requests: hub.health.requests,
             errors: hub.health.errors,
@@ -2723,14 +2853,7 @@ pub(crate) fn dashboard_doc(
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
-        logs: hub
-            .logs
-            .iter()
-            .map(|line| LogLineDoc {
-                level: line.level.to_string(),
-                text: line.text.clone(),
-            })
-            .collect(),
+        logs: hub.logs.iter().map(LogLineDoc::from).collect(),
         codex: meta.codex.clone(),
         grok: meta.grok.clone(),
         daily_usage: hub.daily_usage.clone(),
@@ -2887,6 +3010,40 @@ pub(crate) fn build_doc(state: &AppState, now: SystemTime) -> DashboardDoc {
 
 #[cfg(test)]
 mod tests {
+    /// The proxy logs a request without an answer itself. Every other error
+    /// is logged here, or nowhere.
+    #[test]
+    fn a_failure_the_proxy_has_logged_is_not_logged_again() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let subscriber = tracing_subscriber::registry().with(crate::logging::ChannelLayer::new(tx));
+        let error = |message: String| ActivityEvent::Error {
+            context: Some("upstream".into()),
+            message,
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            for message in [
+                format!("{} claude:a: no route", crate::proxy::forward::NO_ANSWER),
+                "429 from claude:a: slow down".into(),
+            ] {
+                trace_event(&error(message), Default::default());
+            }
+        });
+        let line = rx.try_recv().expect("the refusal");
+        assert_eq!(line.field("error"), Some("429 from claude:a: slow down"));
+        assert!(rx.try_recv().is_err(), "one line only");
+    }
+
+    /// A daemon from before the parts were sent has a level and one text.
+    #[test]
+    fn a_log_line_of_an_older_daemon_keeps_its_text() {
+        let old = r#"{"level":"WARN","text":"llmux::auth: refresh failed\u001b[2J n=3"}"#;
+        let doc: LogLineDoc = serde_json::from_str(old).expect("the old shape");
+        let line = LogLine::from(&doc);
+        assert_eq!(line.level, tracing::Level::WARN);
+        assert_eq!(line.text(), "llmux::auth: refresh failed [2J n=3");
+    }
+
     #[test]
     fn daily_perf_doc_wire_round_trip_preserves_every_field() {
         // Attach parity (perf telemetry v1): the perf rows an attach client
@@ -3133,7 +3290,10 @@ mod tests {
         );
         hub.push_log(LogLine {
             level: tracing::Level::INFO,
-            text: "proxy: proxy listening".into(),
+            at: now(),
+            target: "proxy".into(),
+            message: "proxy listening".into(),
+            fields: Vec::new(),
         });
         hub
     }
@@ -5033,7 +5193,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let subscriber = tracing_subscriber::registry().with(crate::logging::ChannelLayer::new(tx));
         tracing::subscriber::with_default(subscriber, || {
-            fold_event(&hub, event.clone(), now(), true);
+            fold_event(&hub, event.clone(), now());
             let custom = crate::pricing::ModelPrice {
                 input: 7.0,
                 ..crate::pricing::ModelPrice::zero()
@@ -5042,7 +5202,7 @@ mod tests {
             let custom_hub = DashboardHub::with_pricing_overrides(&overrides);
             let path = hydrate_tmp("overridden-price");
             custom_hub.arm_persistence(Some(path.clone()));
-            fold_event(&custom_hub, event, now(), true);
+            fold_event(&custom_hub, event, now());
             let line = std::fs::read_to_string(&path).unwrap();
             let stored: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert_eq!(stored["priced"], true);
@@ -5051,10 +5211,10 @@ mod tests {
             let _ = std::fs::remove_file(path);
         });
         let line = rx.try_recv().expect("request finished line");
-        assert!(line.text.contains("request finished"), "{}", line.text);
-        assert!(line.text.contains(" cost=0.4000"), "{}", line.text);
+        assert_eq!(line.message, "request finished");
+        assert_eq!(line.field("cost"), Some("0.4000"));
         let custom = rx.try_recv().expect("overridden request");
-        assert!(custom.text.contains(" cost=0.7000"), "{}", custom.text);
+        assert_eq!(custom.field("cost"), Some("0.7000"));
         let doc = seeded_free_doc(&hub);
         let row = doc
             .model_usage
@@ -6314,7 +6474,10 @@ mod tests {
         // AND appends to the same file past the cut.
         hub.apply_event(finished_for(3, "live"), now());
 
+        let loading = || hub.view(SystemTime::now()).history_loading;
+        assert!(loading(), "its sums are too low until then");
         hub.hydrate_persisted(Some(&path), cut);
+        assert!(!loading());
 
         let view = hub.view(now());
         assert_eq!(
@@ -6473,10 +6636,14 @@ mod tests {
         let bad = path.join("activity.jsonl"); // parent is a FILE → open fails
 
         let hub = DashboardHub::default();
+        // The file was there at the start and cannot be read any more.
+        assert!(hub.arm_persistence(Some(path.clone())) > 0);
         hub.apply_event(finished_for(1, "live"), now());
+        assert!(hub.view(now()).history_loading);
         hub.hydrate_persisted(Some(&bad), 999);
 
         let view = hub.view(now());
+        assert!(!view.history_loading, "nothing more will come");
         assert_eq!(view.global_totals.requests, 1, "live state untouched");
         match &view.completed[0].body {
             CompletedBody::Note { text, error } => {

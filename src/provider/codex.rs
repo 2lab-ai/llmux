@@ -243,7 +243,7 @@ impl CodexProvider {
         let session = body["prompt_cache_key"]
             .as_str()
             .filter(|key| !key.is_empty())
-            .and_then(|key| HeaderValue::from_str(key).ok())
+            .and_then(|key| HeaderValue::from_bytes(key.as_bytes()).ok())
             .map_or_else(|| HeaderValue::from_str(&self.session_id), Ok)
             .map_err(|err| ProviderError::Convert(err.to_string()))?;
         headers.insert("session-id", session);

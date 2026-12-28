@@ -2,7 +2,7 @@
 
 Optional: one main computer runs the daemon and holds the accounts; your other
 computers connect as clients. Per-computer usage shows up separately on the
-daemon's keys tab.
+daemon's Usage screen.
 
 The default is a local daemon on every computer, and nothing on this page
 applies until you turn remote mode on. In remote mode there is **one** llmux
@@ -101,5 +101,5 @@ In practice this means per-computer attribution for one person's machines;
 llmux is not for sharing accounts across people (see the README's [Compliance & caveats](../README.md#compliance--caveats)).
 
 Full key lifecycle — issue, suspend/resume, revoke, rotate, scopes
-(`default`, `account_manager`, `admin`), and the dashboard keys tab:
+(`default`, `account_manager`, `admin`), and the dashboard's client-key table:
 [operational-reference.md](operational-reference.md#multi-tenant-client-keys).

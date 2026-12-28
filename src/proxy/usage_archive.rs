@@ -504,7 +504,7 @@ mod tests {
             .unwrap()
             .execute(
                 "UPDATE usage SET tokens_in=0, status=502 WHERE ts_ms=?1",
-                [T0],
+                [T0 as i64],
             )
             .unwrap();
         let today = day_of(T0 + 2 * DAY);

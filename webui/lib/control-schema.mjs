@@ -109,7 +109,7 @@ const duration = v => {
 const operations = {
   'settings': ['/llmux/settings', Object.fromEntries(Object.entries(settings).map(([k, [,test]]) => [k,test])), []],
   'scheduler-mode': ['/llmux/scheduler-mode', { mode }],
-  'codex': ['/llmux/codex', { fast:bool, default_model:label, reasoning_effort:effort('minimal','max','persistent') }, []],
+  'codex': ['/llmux/codex', { fast:bool, default_model:label, reasoning_effort:effort('none','minimal','max','ultra','persistent') }, []],
   'grok': ['/llmux/grok', { reasoning_effort:effort('none') }],
   'add-account': ['/llmux/add-account', { name:apiLabel, api_key: v => label(v) && !/\s/.test(v) }],
   'account-limits': ['/llmux/account-limits', { account:label, seven_day_max:nullable(fraction), fable_weekly_max:nullable(fraction) }],

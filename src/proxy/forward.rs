@@ -21,6 +21,7 @@
 //!   lease.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::response::Response;
@@ -33,6 +34,7 @@ use super::ingress;
 use super::logging::BODY_LOG_LIMIT;
 use super::server::AppState;
 use super::sse::{self, SseTransform as _};
+use super::threads;
 use crate::catalog::PICKER_ROWS as CONTEXT_ROWS;
 use crate::config::AccountCredential;
 use crate::provider::{
@@ -60,6 +62,10 @@ pub const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "proxy-authorization",
     "proxy-authenticate",
 ];
+
+/// How the event of a request that got no answer begins. The proxy logs it
+/// itself, with the request's number: the dashboard does not log it again.
+pub(crate) const NO_ANSWER: &str = "transient error on";
 
 /// 429s with `retry-after` at or under this wait on the SAME account.
 const SAME_ACCOUNT_WAIT_MAX: Duration = Duration::from_secs(5);
@@ -1275,6 +1281,14 @@ struct UpstreamMeta {
 }
 
 impl UpstreamMeta {
+    fn of(endpoint: &str, req: &ProviderRequest) -> Self {
+        Self {
+            url: format!("{}{}", endpoint.trim_end_matches('/'), req.path),
+            headers: redacted_header_pairs(&req.headers),
+            body: req.body.clone(),
+        }
+    }
+
     /// Join this request half with the upstream RESPONSE half observed at the
     /// terminal capture point. `response_body` must already be bounded
     /// (`raw_io::bounded_body` / `bounded_body_streamed`).
@@ -1586,21 +1600,29 @@ fn compatibility_gate(
         )));
     }
     if !report.warnings.is_empty() {
-        // Structured, greppable, and fed by the SAME lists the response
-        // headers carry — the operator-side half of the machine-readable
-        // warning (never a user-visible error).
-        tracing::warn!(
-            provider = %group,
-            request_id = ctx.request_id,
-            omitted = %report.omitted_fields.join(","),
-            warnings = %report.warnings.join(","),
-            "compatibility: serving a lossy request"
-        );
+        log_loss(ctx, group, &report);
     }
     Ok(CompatibilityCheck {
         count_prompt,
         report,
     })
+}
+
+/// The operator's half of the machine-readable warning, from the SAME lists
+/// the response headers carry. Never an error the user sees.
+fn log_loss(
+    ctx: &ForwardContext,
+    provider: BackendGroup,
+    report: &responses_request::CompatibilityReport,
+) {
+    tracing::warn!(
+        %provider,
+        id = ctx.activity_id,
+        request_id = ctx.request_id,
+        omitted = %report.omitted_fields.join(","),
+        warnings = %report.warnings.join(","),
+        "compatibility: serving a lossy request"
+    );
 }
 
 /// The compatibility headers for one report, as `(name, value)` pairs. Empty
@@ -2344,6 +2366,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     }
                     if exhaust_parks > 0 {
                         tracing::info!(
+                            id = ctx.activity_id,
                             parks = exhaust_parks,
                             parked_ms = exhaust_parked.as_millis() as u64,
                             "exhaustion grace parks did not outlast the burst; answering transient 502"
@@ -2404,6 +2427,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         );
         if let Some(mismatch) = mismatch {
             tracing::error!(
+                id = ctx.activity_id,
                 account = %account, ?group, ?leased_group, ?lane,
                 "routing bug: leased account does not match the request's lanes"
             );
@@ -2424,6 +2448,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         }
         // One-line routing trace: model → group → pool → account.
         tracing::info!(
+            id = ctx.activity_id,
             model = ctx.model.as_deref().unwrap_or("<none>"),
             group = group.map(|g| g.as_str()).unwrap_or("legacy"),
             pool = %lane.pool,
@@ -2581,9 +2606,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                         &format!("backend cannot preserve: {}", report.warnings.join(",")),
                     );
                 }
-                tracing::warn!(provider = %served, request_id = ctx.request_id,
-                    omitted = %report.omitted_fields.join(","), warnings = %report.warnings.join(","),
-                    "compatibility: serving a lossy request");
+                log_loss(ctx, served, &report);
                 ctx.compatibility = Some(report);
             }
         }
@@ -2804,6 +2827,8 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // ([`ingress::native_group`]); every other backend is handed its
         // Messages translation and takes the same arm a Messages client would.
         let serves_native = ctx.native.is_some() && translated.is_none();
+        // `Some` when a Claude conversation goes out as a message thread.
+        let mut threaded: Option<Threaded> = None;
         let (upstream_req, endpoint) = if let Some(native) = &ctx.native {
             if let Some(body) = translated {
                 if served == BackendGroup::Claude {
@@ -2961,7 +2986,10 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             }
         } else {
             match build_upstream_request(state, ctx, &credential).await {
-                Ok(req) => (req, state.provider.endpoint().to_string()),
+                Ok(mut req) => {
+                    threaded = Threaded::new(state, ctx, &account, &credential, &mut req);
+                    (req, state.provider.endpoint().to_string())
+                }
                 Err(err) => {
                     ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
                     return rewrite_error(state, ctx, err.to_string());
@@ -2978,17 +3006,12 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // 2-payload byte-identity view and hide what actually went on the
         // wire, which is exactly the evidence a model-routing incident needs.
         // The anthropic passthrough stays 2-payload (its `normalize_body` is a
-        // client-annotation strip, not a routing decision).
-        let rewrites_payload = is_translate || served == BackendGroup::OpenRouter;
-        let upstream_meta = if rewrites_payload && ctx.raw_io_path(state).is_some() {
-            Some(UpstreamMeta {
-                url: format!("{}{}", endpoint.trim_end_matches('/'), upstream_req.path),
-                headers: redacted_header_pairs(&upstream_req.headers),
-                body: upstream_req.body.clone(),
-            })
-        } else {
-            None
-        };
+        // client-annotation strip, not a routing decision), except on a
+        // message thread, where most of the conversation stays behind.
+        let rewrites_payload =
+            is_translate || served == BackendGroup::OpenRouter || threaded.is_some();
+        let keep_upstream = rewrites_payload && ctx.raw_io_path(state).is_some();
+        let mut upstream_meta = keep_upstream.then(|| UpstreamMeta::of(&endpoint, &upstream_req));
         if ctx.log_enabled {
             ctx.log(format!(
                 "=== REQUEST (account: {account}, switches: {switches}) ===\n{} {}{}\n{}",
@@ -3033,6 +3056,16 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     return error_response(StatusCode::BAD_GATEWAY, "proxy_error", &detail);
                 }
             }
+        } else if let Some(threaded) = &mut threaded {
+            let sent = threaded
+                .send(state, ctx, &endpoint, upstream_req, &account)
+                .await;
+            sent.map(|(response, req)| {
+                if keep_upstream {
+                    upstream_meta = Some(UpstreamMeta::of(&endpoint, &req));
+                }
+                response
+            })
         } else {
             send_upstream(state, &endpoint, &upstream_req).await
         };
@@ -3041,12 +3074,12 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             Ok(response) => response,
             Err(err) => match classify_send_error(&err) {
                 UpstreamSignal::Transient => {
-                    tracing::warn!(account = %account, error = %err, "transient upstream error");
+                    tracing::warn!(id = ctx.activity_id, account = %account, error = %err, "transient upstream error");
                     ctx.log(format!("=== ERROR ===\ntransient: {err}"));
                     ctx.flush_log(state);
                     state.emit(ActivityEvent::Error {
                         context: Some("upstream".into()),
-                        message: format!("transient error on {account}: {err}"),
+                        message: format!("{NO_ANSWER} {account}: {err}"),
                     });
                     ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
                     return transient_response(&err.to_string());
@@ -3056,7 +3089,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     // health-degrading event is record_auth_failure — it
                     // doubles as the generic "errored, needs attention"
                     // marker; a credential update heals it), switch.
-                    tracing::warn!(account = %account, error = %err, "persistent upstream error; switching");
+                    tracing::warn!(id = ctx.activity_id, account = %account, error = %err, "persistent upstream error; switching");
                     ctx.log(format!("=== ERROR ===\npersistent: {err}"));
                     // Guarded: this verdict belongs to the credential the lease
                     // pinned, not to whatever replaced it (relogin-trace B1).
@@ -3128,7 +3161,18 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                         )
                         .await
                     }
-                    None => relay(state, ctx, lease, account, response, upstream_meta).await,
+                    None => {
+                        relay(
+                            state,
+                            ctx,
+                            lease,
+                            account,
+                            response,
+                            upstream_meta,
+                            threaded,
+                        )
+                        .await
+                    }
                 };
             }
             UpstreamSignal::RateLimited { retry_after } => {
@@ -3151,6 +3195,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 let retry_after = match retry_after {
                     None if served == BackendGroup::Grok && grok_free_usage_exhausted(&detail) => {
                         tracing::info!(
+                            id = ctx.activity_id,
                             account = %account,
                             "grok free usage exhausted; parking ~24h (estimated rolling window)"
                         );
@@ -3165,6 +3210,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                         let wait = gemini_retry_after(&body);
                         if wait.is_some() && gemini_stated_delay(&body).is_none() {
                             tracing::info!(
+                                id = ctx.activity_id,
                                 account = %account,
                                 "gemini quota exhausted; parking ~1h (estimated, no retry delay)"
                             );
@@ -3317,6 +3363,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                                 // 502s the very request we parked to rescue.
                                 switches = 0;
                                 tracing::info!(
+                                    id = ctx.activity_id,
                                     parks = exhaust_parks,
                                     parked_ms = exhaust_parked.as_millis() as u64,
                                     candidates,
@@ -3334,6 +3381,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                             // path, so the client retries promptly instead of
                             // honoring a bogus quota-exhausted wait.
                             tracing::info!(
+                                id = ctx.activity_id,
                                 parks = exhaust_parks,
                                 parked_ms = exhaust_parked.as_millis() as u64,
                                 "429-burst sweep parks did not outlast the burst; answering transient 502"
@@ -3470,7 +3518,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 let status = response.status();
                 let headers_log = format_headers(response.headers());
                 let detail = upstream_error_detail(response).await;
-                tracing::warn!(account = %account, %status, "upstream 5xx; closing client connection");
+                tracing::warn!(id = ctx.activity_id, account = %account, %status, "upstream 5xx; closing client connection");
                 ctx.log(format!(
                     "=== RESPONSE {status} (transient) ===\n{headers_log}\n{detail}"
                 ));
@@ -3485,7 +3533,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             UpstreamSignal::Persistent => {
                 let status = response.status();
                 let detail = upstream_error_detail(response).await;
-                tracing::warn!(account = %account, %status, "SDK account rejected; switching");
+                tracing::warn!(id = ctx.activity_id, account = %account, %status, "SDK account rejected; switching");
                 ctx.log(format!(
                     "=== RESPONSE {status} (account rejected) ===\n{detail}"
                 ));
@@ -4509,6 +4557,118 @@ async fn send_upstream(
     builder.send().await
 }
 
+/// How long a refusal of a thread may take to arrive. They are a few hundred
+/// bytes, and the client's own request waits for this.
+const REFUSAL_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A Claude request that goes out on a message thread ([`threads`]).
+struct Threaded {
+    known: Arc<threads::Threads>,
+    turn: threads::Turn,
+    plan: threads::Plan,
+    /// The request as it would go out without a thread.
+    whole: ProviderRequest,
+}
+
+impl Threaded {
+    /// Put `req` on a thread when it can go on one. `None` leaves it as it is.
+    fn new(
+        state: &AppState,
+        ctx: &ForwardContext,
+        account: &AccountId,
+        credential: &AccountCredential,
+        req: &mut ProviderRequest,
+    ) -> Option<Self> {
+        let path = ctx.path_query.split('?').next();
+        let wanted = threads::wanted(
+            state.config.proxy.claude_threads,
+            credential,
+            state.provider.endpoint(),
+        );
+        if !wanted || path != Some("/v1/messages") {
+            return None;
+        }
+        let turn = threads::Turn::read(
+            &req.body,
+            &req.headers,
+            ctx.kind.as_deref(),
+            ctx.tenant.as_deref(),
+        )?;
+        let known = Arc::clone(&state.threads);
+        let plan = known.plan(&turn, account, std::time::Instant::now());
+        let planned = Self {
+            known,
+            turn,
+            plan,
+            whole: req.clone(),
+        };
+        *req = planned.request();
+        Some(planned)
+    }
+
+    /// The request for the current [`Self::plan`].
+    fn request(&self) -> ProviderRequest {
+        let mut req = self.whole.clone();
+        if let Some(body) = self.turn.body(&self.plan, &self.whole.body) {
+            req.body = body;
+            threads::add_beta(&mut req.headers);
+        }
+        req
+    }
+
+    /// Send, and send again when the API refuses the thread, at the latest with
+    /// the client's own request ([`threads::after_refusal`]): three requests at
+    /// most. The refusal comes before the model runs, so all it costs is a
+    /// round trip. Returns the answer and the request that got it.
+    async fn send(
+        &mut self,
+        state: &AppState,
+        ctx: &mut ForwardContext,
+        endpoint: &str,
+        mut req: ProviderRequest,
+        account: &AccountId,
+    ) -> Result<(reqwest::Response, ProviderRequest), reqwest::Error> {
+        loop {
+            let response = send_upstream(state, endpoint, &req).await?;
+            let status = response.status();
+            if status.is_success() {
+                self.known
+                    .count_answered(&self.plan, self.whole.body.len(), req.body.len());
+                // The answer can stream for minutes; the conversation is not
+                // needed for that.
+                self.turn.release();
+                self.whole.body = Bytes::new();
+                return Ok((response, req));
+            }
+            // Without a thread the error is about the client's own request.
+            if self.plan == threads::Plan::Whole || !matches!(status.as_u16(), 400 | 404) {
+                return Ok((response, req));
+            }
+            // An error that breaks off or never ends is still a refusal.
+            let body = tokio::time::timeout(REFUSAL_READ_TIMEOUT, response.bytes()).await;
+            let body = body.ok().and_then(Result::ok).unwrap_or_default();
+            let next = threads::after_refusal(&self.plan, &body);
+            ctx.log(format!(
+                "=== THREAD REFUSED {status} ===\n{}",
+                condense_error_body(&body)
+            ));
+            self.known.count_refused(req.body.len());
+            tracing::debug!(%account, sent = ?self.plan, ?next, "message thread refused");
+            self.plan = next;
+            req = self.request();
+        }
+    }
+
+    /// Remember a finished answer, so the next turn can go on from it.
+    fn record(self, account: &AccountId, body: &[u8], streamed: bool) {
+        if let Some(answer) = threads::Answer::read(body, streamed) {
+            let now = std::time::Instant::now();
+            self.known
+                .record(&self.turn, account, &self.plan, answer, now);
+        }
+    }
+}
+
 /// Headers stripped from the upstream response before relaying. We never
 /// decompress (accept-encoding was dropped on the way up), so
 /// `content-encoding` passes through untouched; `content-length` is
@@ -4553,6 +4713,7 @@ async fn relay(
     account: AccountId,
     response: reqwest::Response,
     upstream_meta: Option<UpstreamMeta>,
+    threaded: Option<Threaded>,
 ) -> Response {
     let status = response.status();
     // Two header sets, deliberately: `headers` is what the CLIENT receives
@@ -4589,6 +4750,11 @@ async fn relay(
         let raw_io_group = relay.activity.meta.group.clone();
         let raw_io_model = relay.activity.meta.model.clone();
         let raw_io_max_body = state.config.raw_io.max_body_bytes;
+        // A thread goes on only from an answer that was read to its end.
+        let tee_limit = match &threaded {
+            Some(_) => raw_io_max_body.max(threads::ANSWER_BYTES),
+            None => raw_io_max_body,
+        };
         // The upstream RESPONSE half is byte-identical to the client's here (no
         // transform), so it is filled from the same tee; only the REQUEST half
         // differs, and that is the half worth keeping.
@@ -4600,9 +4766,18 @@ async fn relay(
         sse::passthrough_body(
             response,
             BODY_LOG_LIMIT,
-            raw_io_max_body,
+            tee_limit,
             std::time::Duration::from_secs(state.config.proxy.forward_idle_timeout_secs),
             move |mut usage, captured, raw_captured, error, timing: sse::StreamTiming| {
+                // First: the client may already be sending its next turn.
+                if let Some(threaded) = threaded {
+                    let whole = raw_captured.total() == raw_captured.bytes().len();
+                    if status.is_success() && error.is_none() && whole {
+                        threaded.record(&account, raw_captured.bytes(), true);
+                    }
+                }
+                let raw_kept = raw_captured.bytes();
+                let raw_kept = &raw_kept[..raw_kept.len().min(raw_io_max_body)];
                 usage.mark_sub_speeds(&requested_speed);
                 // Provider failure = transport break OR a protocol-level SSE
                 // `error` event (arrives under a clean HTTP 200).
@@ -4630,7 +4805,7 @@ async fn relay(
                             .unwrap_or(u64::MAX),
                     ),
                     &relay.raw_io_request,
-                    raw_captured.bytes(),
+                    raw_kept,
                     raw_captured.total(),
                     raw_io_max_body,
                     relay.raw_io_req_headers,
@@ -4639,7 +4814,7 @@ async fn relay(
                         m.into_raw(
                             raw_io_max_body,
                             Some(crate::proxy::raw_io::bounded_body_streamed(
-                                raw_captured.bytes(),
+                                raw_kept,
                                 raw_captured.total(),
                             )),
                             raw_io_upstream_res_headers,
@@ -4682,6 +4857,9 @@ async fn relay(
                 return transient_response(&format!("upstream body read failed: {err}"));
             }
         };
+        if let Some(threaded) = threaded.filter(|_| status.is_success()) {
+            threaded.record(&account, &bytes, false);
+        }
         let usage = usage_from_json_body(&bytes);
         state.totals.record_usage(&account, &usage);
         ctx.log(format!(
@@ -5080,7 +5258,7 @@ async fn relay_translate(
             && status == StatusCode::FORBIDDEN
             && gemini_tos_suspended(&bytes)
         {
-            tracing::warn!(account = %account, "gemini 403: Google suspended Antigravity access (ToS); benching");
+            tracing::warn!(id = ctx.activity_id, account = %account, "gemini 403: Google suspended Antigravity access (ToS); benching");
             state.record_auth_failure(
                 &account,
                 lease.fingerprint(),

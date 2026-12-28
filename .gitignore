@@ -12,8 +12,8 @@ dist/*.backup.app/
 # linked worktrees (DEV.md convention)
 .worktrees/
 
-# Agent SDK bridge development dependencies
-/bridge/node_modules/
+# Installed JavaScript packages and their caches (bridge, web console)
+node_modules/
 scripts/dbms/pgdata/
 __pycache__/
 

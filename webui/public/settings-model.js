@@ -53,7 +53,7 @@ export function rows(doc, reset = 'countdown') {
       locked: codex.locked || (!models.length && '선택할 모델을 읽을 수 없습니다.') });
   add('providers', 'CodexEffort', 'reasoning_effort', 'Codex 추론 강도',
     '직접 선택하면 요청에 지정된 추론 강도보다 우선합니다.', c.effort ?? '',
-    { ...codex, type:'select', options:effort(['minimal','low','medium','high','xhigh','max','persistent']) });
+    { ...codex, type:'select', options:effort(['none','minimal','low','medium','high','xhigh','max','ultra','persistent']) });
   add('providers', 'CodexFast', 'fast', 'Codex 빠른 응답',
     '우선 처리 등급으로 요청합니다.', c.fast, codex);
   add('providers', 'CodexUpstream', 'codex_upstream', 'Codex 서버 주소',

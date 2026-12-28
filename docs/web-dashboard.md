@@ -185,7 +185,7 @@ fresh redemption could spend another credit. See [usage controls](operational-re
 ## Administrator settings
 
 Open **설정** (`/settings`), search for an option and review changes before
-saving. The groups cover the [TUI Config actions](operational-reference.md#config-tab-the-config-editor).
+saving. The groups cover the [settings of the terminal dashboard](operational-reference.md#settings).
 
 | Applies | Controls |
 |---|---|

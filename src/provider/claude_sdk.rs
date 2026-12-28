@@ -4,6 +4,7 @@ use std::{path::PathBuf, process::Stdio, sync::OnceLock, time::Duration};
 
 use bytes::Bytes;
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
@@ -66,11 +67,16 @@ fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 
 fn cache_path() -> Result<PathBuf, String> {
     dirs::cache_dir()
-        .map(|p| {
-            p.join("llmux")
-                .join(format!("claude-agent-sdk-{SDK_VERSION}"))
-        })
+        .map(|p| p.join("llmux").join(install_name(LOCK)))
         .ok_or_else(|| "Cannot locate Claude Agent SDK cache directory".into())
+}
+
+/// One directory per lock file: an update of any package in it must reach
+/// hosts that already have this SDK version installed.
+fn install_name(lock: &str) -> String {
+    let hash = Sha256::digest(lock);
+    let hash: String = hash[..6].iter().map(|b| format!("{b:02x}")).collect();
+    format!("claude-agent-sdk-{SDK_VERSION}-{hash}")
 }
 
 /// Lazy, serialized provisioning on the daemon host. No account credentials are
@@ -326,5 +332,13 @@ mod tests {
             SDK_VERSION
         );
         assert!(SCRIPT.contains(&format!("export const SDK_VERSION = '{SDK_VERSION}';")));
+    }
+
+    #[test]
+    fn an_update_of_any_package_installs_again() {
+        let updated = LOCK.replacen("\"version\": \"", "\"version\": \"9", 1);
+        assert_ne!(updated, LOCK);
+        assert_ne!(install_name(&updated), install_name(LOCK));
+        assert!(install_name(LOCK).starts_with("claude-agent-sdk-0."));
     }
 }

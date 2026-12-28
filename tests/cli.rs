@@ -1222,9 +1222,20 @@ fn server_exits_at_the_drain_deadline_with_a_connection_still_open() {
         assert!(Instant::now() < deadline, "server never listened on {port}");
         std::thread::sleep(Duration::from_millis(50));
     };
-    // A request that never finishes: declares a 100-byte body, sends 7.
-    hang.write_all(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\npartial")
-        .expect("send partial request");
+    // A request that never finishes: declares a 100-byte body, sends 7. The
+    // server answers `100 Continue` when it starts to read the body. Without
+    // waiting for that, the shutdown can come before the server has seen this
+    // request at all, and then there is nothing to drain.
+    hang.write_all(
+        b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n",
+    )
+    .expect("send partial request");
+    hang.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("hang read timeout");
+    let mut interim = [0; 25];
+    hang.read_exact(&mut interim).expect("100 Continue");
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    hang.write_all(b"partial").expect("send part of the body");
 
     // Ask for shutdown through the control plane, like `llmux stop` does.
     let mut ctl = TcpStream::connect(("127.0.0.1", port)).expect("control connect");

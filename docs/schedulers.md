@@ -54,7 +54,7 @@ Save mode spends only the weekly quota that would be lost before a time you choo
 - **When it ends:** at the cutoff, on its own. Held accounts serve again with no further step.
 - **Accounts with no weekly reading:** a Grok account on a monthly plan reports no 7-day window, so it is held while save mode lasts. A Codex account learns its window only from traffic or an idle probe, so an account held only because its reset is unknown is still probed — the probe may show its week ends before the cutoff and release it. With `proxy.idle_probe.enabled = false` such an account stays held until the cutoff. An account held with a known reset — a 7-day reading after the cutoff, or a week that already reset (the next one ends a full week from now) — is never probed: a probe would spend the quota save mode keeps and could not release it.
 - **When nothing can serve:** the 429 `retry-after` is never later than the cutoff, because the held accounts serve again then.
-- **Where you see it:** a held account's status reads `saved · 7d resets in 3d4h`. `/llmux/status` carries `save_mode: {until, active, held}`. The TUI config tab shows `save mode` under scheduler.
+- **Where you see it:** a held account's status reads `saved · 7d resets in 3d4h`. `/llmux/status` carries `save_mode: {until, active, held}`. The dashboard's Settings screen has it as `Save quota`.
 
 ## Pools
 

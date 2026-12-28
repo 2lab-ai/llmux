@@ -89,21 +89,29 @@ pub(crate) fn refreshed_marker(last_refresh_ms: Option<u64>, now: SystemTime) ->
     Some(format!("\u{21bb}{}", age_unit(ago)))
 }
 
-/// Wall-clock HH:MM:SS in UTC for activity-log timestamps. UTC (not local)
-/// because std has no timezone database and pulling chrono in for a log
-/// prefix isn't worth the dependency.
-pub(crate) fn clock_hms_utc(at: SystemTime) -> String {
-    let secs = at
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let day = secs % 86_400;
+/// `14:05:09` on the clock `offset_secs` from UTC.
+pub(crate) fn clock_hms(at: SystemTime, offset_secs: i64) -> String {
+    let day = local_secs(at, offset_secs).rem_euclid(86_400);
     format!(
         "{:02}:{:02}:{:02}",
         day / 3_600,
         (day % 3_600) / 60,
         day % 60
     )
+}
+
+/// `12/24` on the calendar `offset_secs` from UTC, as [`month_day_hm`]
+/// writes it.
+pub(crate) fn month_day(at: SystemTime, offset_secs: i64) -> String {
+    let (_, month, day) = civil_from_days(local_secs(at, offset_secs).div_euclid(86_400));
+    format!("{month}/{day}")
+}
+
+fn local_secs(at: SystemTime, offset_secs: i64) -> i64 {
+    let epoch = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    (epoch as i64).saturating_add(offset_secs)
 }
 
 /// Elapsed seconds with one decimal, for in-flight entries: "3.2s".
@@ -207,22 +215,16 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year + i64::from(month <= 2), month, day)
 }
 
-/// Short display form of a client display name for the activity Name column
-/// (activity client-name): the FIRST whitespace-separated token, clipped to
-/// its first 4 GRAPHEME CLUSTERS — the same unit Swift's `String.prefix`
-/// counts in `ClientNameLabel.short`, so a family emoji or decomposed
-/// Hangul shortens identically on every client (scalar-based `chars()`
-/// would tear a ZWJ cluster and diverge). "Z (U0TESTUSER1)" → "Z",
-/// "luka (U0…)" → "luka", "angelo (U0…)" → "ange", "local" → "loca".
-/// Empty input stays empty.
-pub(crate) fn client_short_name(name: &str) -> String {
-    use unicode_segmentation::UnicodeSegmentation;
-    name.split_whitespace()
-        .next()
-        .unwrap_or("")
-        .graphemes(true)
-        .take(4)
-        .collect()
+/// (year, month, day) → days since the epoch: the inverse of
+/// [`civil_from_days`].
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400; // [0, 399]
+    let mp = i64::from(if month > 2 { month - 3 } else { month + 9 });
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe - 719_468
 }
 
 /// Countdown to a deadline as `Nd Nh Nm Ns` — leading zero units are omitted,
@@ -412,11 +414,14 @@ mod tests {
     }
 
     #[test]
-    fn clock_is_utc_hms() {
+    fn the_clock_and_the_date_are_local() {
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(3_661);
-        assert_eq!(clock_hms_utc(at), "01:01:01");
+        assert_eq!(clock_hms(at, 0), "01:01:01");
+        assert_eq!(clock_hms(at, 9 * 3_600), "10:01:01", "on the local clock");
         let midnight = SystemTime::UNIX_EPOCH + Duration::from_secs(2 * 86_400);
-        assert_eq!(clock_hms_utc(midnight), "00:00:00");
+        assert_eq!(clock_hms(midnight, 0), "00:00:00");
+        assert_eq!(month_day(midnight, 0), "1/3");
+        assert_eq!(month_day(midnight, -3_600), "1/2", "the local calendar");
     }
 
     #[test]
@@ -501,41 +506,4 @@ mod tests {
     }
 
     // ---- activity Name column shortening (user spec, verbatim examples) ----
-
-    #[test]
-    fn client_short_name_first_token_first_four_chars() {
-        assert_eq!(client_short_name("Z (U0TESTUSER1)"), "Z");
-        assert_eq!(client_short_name("luka (U0AAAAAAAAA)"), "luka");
-        assert_eq!(client_short_name("angelo (U0BBBBBBBBB)"), "ange");
-        assert_eq!(client_short_name("local"), "loca");
-    }
-
-    #[test]
-    fn client_short_name_multibyte_never_splits_a_char() {
-        // 4 GRAPHEMES, not bytes/scalars: a Hangul name keeps whole syllables.
-        assert_eq!(client_short_name("위대한이름 (U1)"), "위대한이");
-        assert_eq!(client_short_name("한글"), "한글");
-    }
-
-    #[test]
-    fn client_short_name_counts_grapheme_clusters_like_swift() {
-        // A ZWJ family emoji is ONE grapheme (7 scalars). Scalar-based
-        // clipping would tear it after 4 scalars ("👨\u{200d}👩\u{200d}")
-        // and diverge from Swift's Character-based prefix(4) — the cluster
-        // must survive whole.
-        assert_eq!(client_short_name("👨‍👩‍👧‍👦 (U1)"), "👨‍👩‍👧‍👦");
-        assert_eq!(client_short_name("👨‍👩‍👧‍👦x둘셋넷 (U1)"), "👨‍👩‍👧‍👦x둘셋");
-        // Decomposed Hangul (conjoining jamo): 한+글 as 6 scalars is 2
-        // graphemes — kept whole, matching Swift.
-        assert_eq!(
-            client_short_name("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}"),
-            "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}"
-        );
-    }
-
-    #[test]
-    fn client_short_name_empty_and_whitespace_are_empty() {
-        assert_eq!(client_short_name(""), "");
-        assert_eq!(client_short_name("   "), "");
-    }
 }

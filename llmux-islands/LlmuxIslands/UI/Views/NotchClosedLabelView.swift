@@ -2,7 +2,7 @@
 //  NotchClosedLabelView.swift
 //  LlmuxIslands
 //
-//  Closed-island label (todo.md items 1–2). Replaces the plain black box with
+//  Closed-island label (.prd/islands-todo/ssot.md items 1–2). Replaces the plain black box with
 //
 //      Llmux Islands [mascot] [claude]{n} [codex]{m} [grok]{k} [gemini]{g}
 //

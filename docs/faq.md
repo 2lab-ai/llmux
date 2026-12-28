@@ -12,7 +12,7 @@ The TUI (`llmux dashboard`) shows the same windows. See [llmux-islands.md](llmux
 
 ## What would my subscription usage cost at API prices?
 
-Run `llmux dashboard` and press `U`. The usage tab shows an API-price estimate per model for each hour, day or month. It is an estimate, not your bill.
+Run `llmux dashboard` and press `4`. The Usage screen shows an API-price estimate per model for each hour, day or month. It is an estimate, not your bill.
 
 llmux prices each request on its own, using the provider's published API rates:
 
@@ -22,10 +22,10 @@ llmux prices each request on its own, using the provider's published API rates:
 What the estimate leaves out:
 
 - Requests that did not go through llmux. It does not read the session logs of Claude Code or Codex.
-- Models with no known rate. They show `—`, and the total is marked as incomplete.
+- Models with no known rate. They show `no price`, and the total is marked as incomplete (`$12.40+`).
 - Long-context rates on requests recorded before 2026-11-12. Those keep the standard rates.
 
-The rates ship with each llmux release. You can replace them with the [`pricing` setting](configuration.md#reference-price-overrides-pricing). See [per-request price classes](models.md#per-request-price-classes) for every rate and the date it was read, and the [usage tab](operational-reference.md#usage-tab-calendar-usage--cost) for how to read the table.
+The rates ship with each llmux release. You can replace them with the [`pricing` setting](configuration.md#reference-price-overrides-pricing). See [per-request price classes](models.md#per-request-price-classes) for every rate and the date it was read, and the [Usage screen](operational-reference.md#usage) for how to read the table.
 
 ## Can I track the subscriptions I already have without another monthly fee?
 
@@ -58,6 +58,13 @@ Moving to another provider is always your explicit choice, through `/model` or a
 ## Does llmux keep Claude Code and Codex settings, hooks or skills in sync?
 
 No. Each client keeps its own configuration; llmux routes model traffic only. A shared cross-CLI configuration is an idea, not a shipped feature.
+
+## Does llmux send the whole conversation on every turn?
+
+Not for Claude. Claude Code sends all of it to llmux, and llmux sends Anthropic only the new messages while the API keeps
+the rest. After a pause of more than five minutes, or when the conversation changed, the whole of it goes out once more.
+[Details and how to turn it off](operational-reference.md#claude-conversations-send-only-what-is-new). Codex and Grok get
+the whole conversation every time.
 
 ## Which features need the preview channel?
 
