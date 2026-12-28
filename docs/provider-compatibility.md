@@ -715,7 +715,9 @@ that produced it, so llmux
 [keeps the conversation there](schedulers.md#conversations-kept-on-their-account), for the
 Codex CLI as well (tests
 `a_codex_conversation_stays_with_its_reasoning_when_the_current_moves` and
-`…_leaves_on_a_429_and_returns_to_most_of_its_reasoning`, 2026-12-28). Other prior `thinking` blocks
+`…_leaves_on_a_429_and_returns_to_most_of_its_reasoning`, 2026-12-28). When Codex does
+not read reasoning it was sent, the daemon log says
+`codex did not read reasoning this request sent back` and why. Other prior `thinking` blocks
 (Anthropic-signed, the other gateway's) are still dropped; multi-turn text and tool
 transcripts are unaffected. A request that does not ask for thinking gets no new
 thinking block; signed blocks already in its history are still replayed. Beyond that switch, the top-level `thinking` config is

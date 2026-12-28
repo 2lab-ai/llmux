@@ -39,7 +39,7 @@ There is no 5-hour window (2026-11-10): no provider reports one any more, so llm
 
 ## Conversations kept on their account
 
-Two providers tie a model's private reasoning to the account that produced it. On another account they drop it with no error, and the model answers without its earlier reasoning. Back on the first account they read it again.
+Two providers tie a model's private reasoning to the account that produced it. On another account they drop it with no error, and the model answers without its earlier reasoning. Back on the first account they read it again. Codex names the loss in its answer: the daemon log then says `codex did not read reasoning this request sent back`, reason `organization_mismatch`.
 
 | Conversation on | What is tied | Which models can read it | Source |
 |---|---|---|---|

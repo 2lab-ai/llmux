@@ -544,9 +544,17 @@ impl ForwardContext {
     ) -> impl FnMut(&str) + Send + 'static {
         let mut answer = self.reasoning.as_ref().map(affinity::Answer::to);
         let (reasoning, account) = (Arc::clone(&state.reasoning), account.clone());
+        let id = self.activity_id;
         move |event| {
-            let produced = answer.as_mut().map(|answer| answer.on_event(event));
-            if let Some(produced) = produced.filter(|p| !p.is_empty()) {
+            let Some(answer) = answer.as_mut() else {
+                return;
+            };
+            if event.contains("input_transformations") {
+                let ended = super::sse::event_json(event).unwrap_or_default();
+                log_left_out(id, &account, &ended["response"]);
+            }
+            let produced = answer.on_event(event);
+            if !produced.is_empty() {
                 reasoning
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1676,6 +1684,20 @@ fn log_loss(
         warnings = %report.warnings.join(","),
         "compatibility: serving a lossy request"
     );
+}
+
+/// A model that lost its reasoning still answers, only worse. The backend's
+/// note in the answer is the one sign of it.
+fn log_left_out(id: u64, account: &AccountId, response: &serde_json::Value) {
+    let reasons = affinity::left_out(response);
+    if !reasons.is_empty() {
+        tracing::warn!(
+            id,
+            %account,
+            reasons = %reasons.join(","),
+            "codex did not read reasoning this request sent back"
+        );
+    }
 }
 
 /// The compatibility headers for one report, as `(name, value)` pairs. Empty
@@ -8210,20 +8232,29 @@ mod tests {
         /// A Messages client that asked for one JSON answer.
         MessagesJson,
         CodexCli,
+        /// A Responses client that asked for one JSON answer. llmux still
+        /// streams from Codex, and puts the answer together itself.
+        ResponsesJson,
     }
 
-    const WIRES: [Wire; 3] = [Wire::ClaudeCode, Wire::MessagesJson, Wire::CodexCli];
+    const WIRES: [Wire; 4] = [
+        Wire::ClaudeCode,
+        Wire::MessagesJson,
+        Wire::CodexCli,
+        Wire::ResponsesJson,
+    ];
 
     /// A turn that sends `kept` back the way the client was given it.
     fn codex_request(wire: Wire, model: &str, kept: &[&str]) -> axum::extract::Request {
-        if wire == Wire::CodexCli {
+        if matches!(wire, Wire::CodexCli | Wire::ResponsesJson) {
             let mut input = vec![serde_json::json!({"role": "user", "content": "hi"})];
             for sealed in kept {
                 input.push(serde_json::json!({"type": "reasoning", "summary": [],
                     "encrypted_content": sealed}));
                 input.push(serde_json::json!({"role": "user", "content": "go on"}));
             }
-            let body = serde_json::json!({"model": model, "stream": true, "input": input});
+            let stream = wire == Wire::CodexCli;
+            let body = serde_json::json!({"model": model, "stream": stream, "input": input});
             let mut request = client_request(&body.to_string());
             *request.uri_mut() = "/v1/responses".parse().expect("uri");
             return request;
@@ -8239,17 +8270,22 @@ mod tests {
         axum::extract::Request::from_parts(parts, messages.to_string().into())
     }
 
-    /// A Codex answer that thought: the reasoning item, then the text.
+    /// A Codex answer that thought: the reasoning item, then the text. The
+    /// item is announced with a ciphertext that is not the reasoning yet.
     fn codex_thought(sealed: &str) -> Scripted {
-        let reasoning = serde_json::json!({"type": "reasoning", "id": "rs_1", "summary": [],
-            "encrypted_content": sealed});
+        let reasoning = |sealed| {
+            serde_json::json!({"type": "reasoning", "id": "rs_1", "summary": [],
+                "encrypted_content": sealed})
+        };
         let message = serde_json::json!({"type": "message", "id": "msg_1", "role": "assistant",
             "status": "completed", "content": [{"type": "output_text", "text": "ok"}]});
         let events = [
             serde_json::json!({"type": "response.created",
                 "response": {"id": "resp_1", "status": "in_progress"}}),
+            serde_json::json!({"type": "response.output_item.added", "output_index": 0,
+                "item": reasoning("announced")}),
             serde_json::json!({"type": "response.output_item.done", "output_index": 0,
-                "item": reasoning}),
+                "item": reasoning(sealed)}),
             serde_json::json!({"type": "response.output_item.done", "output_index": 1,
                 "item": message}),
             serde_json::json!({"type": "response.completed", "response": {"id": "resp_1",
@@ -8300,7 +8336,7 @@ mod tests {
         let body = String::from_utf8(response_body(response).await).expect("text");
         let given = ["llmux-rs1:codex:", "\"encrypted_content\":\""]
             .iter()
-            .find_map(|lead| Some(body.split_once(lead)?.1.split_once('"')?.0.to_string()));
+            .find_map(|lead| Some(body.rsplit_once(lead)?.1.split_once('"')?.0.to_string()));
         let last = bearers(shared).pop().expect("an upstream call");
         (last.trim_start_matches("Bearer at-").to_string(), given)
     }
@@ -8341,15 +8377,15 @@ mod tests {
     /// one in the Codex CLI are placed by the same rule, 429 included.
     #[tokio::test]
     async fn a_codex_conversation_leaves_on_a_429_and_returns_to_most_of_its_reasoning() {
-        for wire in WIRES {
+        // With and without a time to come back: both park the account.
+        let limits = WIRES.map(|w| (w, Some(60))).into_iter();
+        for (wire, retry_after) in limits.chain(WIRES.map(|w| (w, None))) {
             let shared = MockShared::default();
             let state = two_codex_accounts(&shared).await;
             let ask = |kept: &[&str]| codex_request(wire, "gpt-6.3-astra", kept);
             codex_turn(&shared, &state, [codex_thought("c1")], ask(&[])).await;
             codex_turn(&shared, &state, [codex_thought("c2")], ask(&["c1"])).await;
-            let limited = Scripted::Rate {
-                retry_after: Some(60),
-            };
+            let limited = Scripted::Rate { retry_after };
             let script = [limited, codex_thought("c3")];
             let moved = codex_turn(&shared, &state, script, ask(&["c1", "c2"])).await;
             assert_eq!(moved, ("b".into(), Some("c3".into())), "{wire:?}");

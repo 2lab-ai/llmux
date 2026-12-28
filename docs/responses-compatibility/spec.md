@@ -283,6 +283,11 @@ either way. The announcement now only keeps the block's place among the items
 (`reasoning_is_signed_by_its_finished_item`), and the live run with Claude Code 2.1.358
 shows every item kept, also after a tool search.
 
+**What Codex left out is logged.** A finished answer lists it in `input_transformations`.
+llmux logs `codex did not read reasoning this request sent back` with the reasons:
+`prefix_mismatch` (the history before the item changed), `organization_mismatch` (another
+account), or [another one from OpenAI's list](https://developers.openai.com/api/docs/guides/reasoning).
+
 **`prompt_cache_key` and `session-id` are keyed by the shared prefix (issue #240,
 2026-11-10).** codex sends one key as both — the codex CLI's source notes that "ChatGPT
 derives cache affinity from the Responses session-id header". The key is

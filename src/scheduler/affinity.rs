@@ -196,7 +196,7 @@ impl Answer {
 
     /// The blocks of a whole (non-streamed) Claude answer. Its `model` is the
     /// one that finished the turn; a fallback turn began with the first hop's
-    /// `from`.
+    /// `from`. Codex always streams, also for a client that asked for JSON.
     pub fn whole(mut self, message: &Value) -> Vec<Produced> {
         let content = message.get("content").and_then(Value::as_array);
         let blocks = || content.into_iter().flatten();
@@ -206,6 +206,18 @@ impl Answer {
         }
         blocks().filter_map(|block| self.block(block)).collect()
     }
+}
+
+/// Why Codex did not read reasoning that a request sent back, one reason per
+/// item it left out. It answers 200 all the same and says so only here.
+pub fn left_out(response: &Value) -> Vec<&str> {
+    let changes = response["input_transformations"].as_array();
+    changes
+        .into_iter()
+        .flatten()
+        .filter(|change| change["type"] == "reasoning" && change["action"] == "removed")
+        .map(|change| change["reason"].as_str().unwrap_or("unknown"))
+        .collect()
 }
 
 #[derive(Debug)]
@@ -348,6 +360,13 @@ mod tests {
         assert_eq!(answer.on_event(&signed("s1")), [(block("s1"), OPUS)]);
         let redacted = start(json!({"type": "redacted_thinking", "data": "s2"}));
         assert_eq!(answer.on_event(&redacted), [(block("s2"), OPUS)]);
+        // The model that answered counts, not the one that was asked.
+        let served = r#"data: {"type":"message_start","message":{"model":"claude-sonnet-5-6"}}"#;
+        assert!(answer.on_event(served).is_empty());
+        assert_eq!(answer.on_event(&signed("s3")), [(block("s3"), SONNET)]);
+        let older = r#"data: {"type":"message_start","message":{"model":"claude-opus-5-5"}}"#;
+        assert!(answer.on_event(older).is_empty());
+        assert!(answer.on_event(&signed("s4")).is_empty());
     }
 
     /// The Codex CLI sends the item back, Claude Code the thinking block llmux
@@ -398,6 +417,24 @@ mod tests {
         let whole = json!({"type": "response.completed", "response": {"output": output}});
         let both = [(block("c1"), CODEX), (block("c3"), CODEX)];
         assert_eq!(answer.on_event(&event(whole)), both);
+    }
+
+    /// The shape of a live answer (gpt-6.2-sol, 2026-12-28).
+    #[test]
+    fn an_answer_names_the_reasoning_it_left_out() {
+        let change = |ty: &str, action: &str, reason: &str| json!({"type": ty, "id": "rs_1", "action": action, "reason": reason});
+        let answer = json!({"status": "completed", "input_transformations": [
+            change("reasoning", "removed", "prefix_mismatch"),
+            change("reasoning", "kept", "other"),
+            change("message", "removed", "other"),
+            change("reasoning", "removed", "organization_mismatch"),
+            {"type": "reasoning", "action": "removed"},
+        ]});
+        let reasons = ["prefix_mismatch", "organization_mismatch", "unknown"];
+        assert_eq!(left_out(&answer), reasons);
+        for nothing in [json!({"input_transformations": []}), json!({}), Value::Null] {
+            assert!(left_out(&nothing).is_empty(), "{nothing}");
+        }
     }
 
     /// Claude and Codex conversations never place each other.
