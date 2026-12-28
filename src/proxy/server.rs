@@ -8436,6 +8436,8 @@ mod tests {
             let before = std::fs::read(&path).unwrap();
             let r = inject_account_endpoint(State(state), stale).await;
             assert_eq!(r.status(), StatusCode::CONFLICT);
+            let message = &response_json(r).await["error"]["message"];
+            assert_eq!(message, "account name or identity already exists");
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }
     }
@@ -8454,6 +8456,8 @@ mod tests {
             .unwrap();
             let r = add_account_endpoint(State(state.clone()), axum::extract::Json(guarded)).await;
             assert_eq!(r.status(), StatusCode::CONFLICT);
+            let message = &response_json(r).await["error"]["message"];
+            assert_eq!(message, "account name or identity already exists");
             assert_eq!(std::fs::read(&path).unwrap(), before);
             let (_, outcome) = state.add_apikey_account(Some("taken"), "new-key").unwrap();
             assert_eq!(outcome, crate::config::Upsert::Updated);
