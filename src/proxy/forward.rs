@@ -40,8 +40,7 @@ use super::uplink::{Priority, SendError};
 use crate::catalog::PICKER_ROWS as CONTEXT_ROWS;
 use crate::config::AccountCredential;
 use crate::provider::{
-    anthropic, gemini, responses, responses_request, AnthropicRequest, Provider as _,
-    ProviderError, ProviderRequest,
+    gemini, responses, responses_request, Provider, ProviderError, ProviderRequest,
 };
 use crate::routing::BackendGroup;
 use crate::scheduler::select::{self, Decision};
@@ -113,7 +112,7 @@ fn should_park_exhausted(min_expiry: Duration, already_parked: Duration) -> bool
 
 /// Grace-park policy for a COMPLETED retry-after-less 429 sweep (2026-07-13T23:01Z
 /// incident). A non-Fable burst never reaches the cooldown-blocked path above:
-/// `heuristic_degraded_mode` keeps leasing through the Heuristic cooldowns the
+/// `heuristic_degraded_mode_in` keeps leasing through the Heuristic cooldowns the
 /// sweep just recorded, so the pool never goes `Exhausted` and `should_park_
 /// exhausted`'s trigger never fires — the request instead hammers all in-group
 /// accounts 429→switch→429 with no sleep and 502s in seconds, while the upstream
@@ -238,20 +237,6 @@ pub fn strip_hop_by_hop(headers: &mut HeaderMap) {
     }
     headers.remove(header::ACCEPT_ENCODING);
     headers.remove(header::CONTENT_LENGTH);
-}
-
-/// Rewrite client headers for upstream: strip client `x-api-key` /
-/// `authorization`, strip hop-by-hop headers, drop `accept-encoding`
-/// (avoid decompression mismatch), inject the leased credential.
-///
-/// This is the proxy-generic strip composed with the provider-specific
-/// credential injection — the production path runs the same two steps via
-/// the `Provider` trait (`strip_hop_by_hop` + `Provider::auth`).
-pub fn rewrite_headers(headers: &mut HeaderMap, credential: &AccountCredential) {
-    strip_hop_by_hop(headers);
-    if let Err(err) = anthropic::inject_credential(headers, credential) {
-        tracing::warn!(error = %err, "credential injection failed; request goes out unauthenticated");
-    }
 }
 
 /// The free-tier rolling window cli-chat-proxy advertises ("Usage resets
@@ -801,6 +786,16 @@ impl ForwardContext {
             response_headers.map(redacted_header_pairs),
             upstream,
         );
+    }
+
+    /// The request as the client sent it.
+    fn as_sent(&self) -> ProviderRequest {
+        ProviderRequest {
+            method: self.method.clone(),
+            path: self.path_query.clone(),
+            headers: self.headers.clone(),
+            body: self.body.clone(),
+        }
     }
 
     /// Who goes first when the line to the upstream is full.
@@ -3013,9 +3008,24 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     // Messages body at `/v1/messages` — never at the client's
                     // own path (`/v1/responses`, `/v1beta/models/…`) — with
                     // Messages headers instead of the client's.
-                    match build_openrouter_messages_request(state, &body, &credential).await {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+                    let req = ProviderRequest {
+                        method: Method::POST,
+                        path: "/v1/messages".into(),
+                        headers,
+                        body: Bytes::from(body.to_string()),
+                    };
+                    match messages_request(&*state.openrouter, req, &credential) {
                         Ok(req) => (req, state.openrouter.endpoint().to_string()),
-                        Err(err) => return rewrite_error(state, ctx, err.to_string()),
+                        Err(err) => {
+                            ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
+                            return rewrite_error(state, ctx, err.to_string());
+                        }
                     }
                 }
             } else {
@@ -3081,7 +3091,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 }
             }
         } else if served == BackendGroup::OpenRouter {
-            match build_openrouter_request(state, ctx, &credential).await {
+            match messages_request(&*state.openrouter, ctx.as_sent(), &credential) {
                 Ok(req) => (req, state.openrouter.endpoint().to_string()),
                 Err(err) => {
                     ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
@@ -3089,7 +3099,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 }
             }
         } else {
-            match build_upstream_request(state, ctx, &credential).await {
+            match messages_request(&*state.provider, ctx.as_sent(), &credential) {
                 Ok(mut req) => {
                     threaded = Threaded::new(state, ctx, &account, &credential, &mut req);
                     shortened = Shortened::new(state, ctx, &mut req);
@@ -3424,7 +3434,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                         drop(lease);
                         // Sweep-detect (2026-07-13T23:01Z incident): a
                         // retry-after-less 429 records a Heuristic cooldown, but
-                        // `heuristic_degraded_mode` leases straight through it, so
+                        // `heuristic_degraded_mode_in` leases straight through it, so
                         // the pool never goes Exhausted and #83's grace-park path
                         // is unreachable for a non-Fable burst — the request just
                         // hammers every account with no sleep. Count the accounts
@@ -3436,7 +3446,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                         let sweep_snapshot = state.pool.snapshot();
                         let sweep_now = SystemTime::now();
                         // The bug is specific to an ACCOUNT-WIDE heuristic lockout:
-                        // only then does `heuristic_degraded_mode` keep leasing
+                        // only then does `heuristic_degraded_mode_in` keep leasing
                         // through the cooldowns so the pool never exhausts. A Fable
                         // request records a MODEL-SCOPED cooldown and leaves the
                         // account-wide state eligible (mod.rs record_429_classified),
@@ -3973,7 +3983,7 @@ fn acquire_lease_in(
     }
     let now = SystemTime::now();
     // Heuristic-degraded selection MUST go through `pick`, not the sticky
-    // fast-path. `lease_for` deliberately ignores the 7d ceiling for the
+    // fast-path. `lease_in` deliberately ignores the 7d ceiling for the
     // sticky current; in degraded mode it also drops the Heuristic cooldown
     // gate, so the sticky current could be re-leased even when it is over its
     // real quota (7d) — bypassing the ceiling `pick` enforces — and the
@@ -4608,73 +4618,17 @@ async fn persist_tokens(
     }
 }
 
-/// Run the provider hooks: Anthropic wire → unified → provider wire, strip
-/// hop-by-hop, inject the credential. For [`AnthropicPassthrough`] every
-/// conversion is identity over refcounted `Bytes` (zero-copy fast path).
-async fn build_upstream_request(
-    state: &AppState,
-    ctx: &ForwardContext,
+/// A request for a backend that takes Messages as they are: what the backend
+/// cannot take is changed, and the client's credential replaced.
+fn messages_request(
+    provider: &impl Provider,
+    mut req: ProviderRequest,
     credential: &AccountCredential,
-) -> Result<ProviderRequest, crate::provider::ProviderError> {
-    let wire = AnthropicRequest {
-        method: ctx.method.clone(),
-        path: ctx.path_query.clone(),
-        headers: ctx.headers.clone(),
-        body: ctx.body.clone(),
-    };
-    let unified = state.provider.request_out(wire)?;
-    let mut upstream_req = state.provider.request_in(unified)?;
-    strip_hop_by_hop(&mut upstream_req.headers);
-    state.provider.auth(&mut upstream_req, credential).await?;
-    Ok(upstream_req)
-}
-
-/// The openrouter twin of [`build_upstream_request`]: the same four provider
-/// hooks, but through [`AppState::openrouter`] so the request gets the
-/// OpenRouter base URL, a `Bearer sk-or-…` credential, and the `or-…` →
-/// upstream-slug `model` rewrite. Still a PASSTHROUGH — the Messages body
-/// leaves in the Anthropic wire format it arrived in.
-async fn build_openrouter_request(
-    state: &AppState,
-    ctx: &ForwardContext,
-    credential: &AccountCredential,
-) -> Result<ProviderRequest, crate::provider::ProviderError> {
-    let wire = AnthropicRequest {
-        method: ctx.method.clone(),
-        path: ctx.path_query.clone(),
-        headers: ctx.headers.clone(),
-        body: ctx.body.clone(),
-    };
-    let unified = state.openrouter.request_out(wire)?;
-    let mut upstream_req = state.openrouter.request_in(unified)?;
-    strip_hop_by_hop(&mut upstream_req.headers);
-    state.openrouter.auth(&mut upstream_req, credential).await?;
-    Ok(upstream_req)
-}
-
-/// [`build_openrouter_request`] for a Messages body translated from a native
-/// ingress: `POST /v1/messages` with Messages headers only.
-async fn build_openrouter_messages_request(
-    state: &AppState,
-    body: &serde_json::Value,
-    credential: &AccountCredential,
-) -> Result<ProviderRequest, crate::provider::ProviderError> {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
-    let wire = AnthropicRequest {
-        method: Method::POST,
-        path: "/v1/messages".into(),
-        headers,
-        body: Bytes::from(body.to_string()),
-    };
-    let unified = state.openrouter.request_out(wire)?;
-    let mut upstream_req = state.openrouter.request_in(unified)?;
-    state.openrouter.auth(&mut upstream_req, credential).await?;
-    Ok(upstream_req)
+) -> Result<ProviderRequest, ProviderError> {
+    provider.prepare(&mut req);
+    strip_hop_by_hop(&mut req.headers);
+    provider.auth(&mut req, credential)?;
+    Ok(req)
 }
 
 /// How long a refusal of a thread may take to arrive. They are a few hundred
@@ -5345,7 +5299,7 @@ fn translate_converter(
     };
     converter.for_client(
         ctx.endpoint_origin,
-        responses::requests_tool_use_review_value(&body),
+        responses::requests_tool_use_review(&body),
     )
 }
 
@@ -5987,6 +5941,7 @@ mod tests {
     use axum::Router;
 
     use super::*;
+    use crate::provider::anthropic;
 
     /// #283 on the JSON path: the refusal shape of
     /// build-with-claude/refusals-and-fallback ("What a refusal looks like",
@@ -7260,8 +7215,21 @@ mod tests {
             + 3_600_000
     }
 
+    /// `headers` as they leave for the Anthropic API.
+    fn sent_headers(headers: HeaderMap, credential: &AccountCredential) -> HeaderMap {
+        let req = ProviderRequest {
+            method: Method::POST,
+            path: "/v1/messages".into(),
+            headers,
+            body: Bytes::new(),
+        };
+        let provider = anthropic::AnthropicPassthrough::new("http://127.0.0.1:9");
+        let sent = messages_request(&provider, req, credential);
+        sent.expect("the credential fits the provider").headers
+    }
+
     #[test]
-    fn rewrite_strips_hop_by_hop_client_auth_and_encoding_then_injects_bearer() {
+    fn a_request_leaves_without_hop_by_hop_headers_and_client_auth() {
         let mut headers = HeaderMap::new();
         for name in HOP_BY_HOP_HEADERS {
             headers.insert(
@@ -7276,7 +7244,7 @@ mod tests {
         headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
         headers.insert("content-type", HeaderValue::from_static("application/json"));
 
-        rewrite_headers(&mut headers, &oauth_credential("at-x"));
+        let headers = sent_headers(headers, &oauth_credential("at-x"));
 
         for name in HOP_BY_HOP_HEADERS {
             assert!(headers.get(name).is_none(), "{name} must be stripped");
@@ -7300,15 +7268,13 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_injects_x_api_key_for_apikey_accounts() {
+    fn an_apikey_account_sends_x_api_key() {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", HeaderValue::from_static("Bearer client"));
-        rewrite_headers(
-            &mut headers,
-            &AccountCredential::Apikey {
-                api_key: "sk-ant-api03-k".into(),
-            },
-        );
+        let credential = AccountCredential::Apikey {
+            api_key: "sk-ant-api03-k".into(),
+        };
+        let headers = sent_headers(headers, &credential);
         assert_eq!(headers.get("x-api-key").expect("key"), "sk-ant-api03-k");
         assert!(headers.get("authorization").is_none());
     }
@@ -8137,7 +8103,10 @@ mod tests {
             .find(|acct| acct.id.0 == "a")
             .expect("a");
         assert!(a.cooldown_until.is_some(), "a parked by record_429");
-        assert_eq!(snapshot.legacy_current(), Some(&AccountId("b".into())));
+        assert_eq!(
+            snapshot.current_in(&Lane::shared(None), select::RequestScope::NonFable),
+            Some(&AccountId("b".into()))
+        );
     }
 
     // ---- issue #392: 5.6 reasoning is read where it was produced ----
@@ -8218,7 +8187,10 @@ mod tests {
             .pool
             .evaluate(None, &state.select_params(), SystemTime::now());
         assert_eq!(
-            state.pool.snapshot().legacy_current(),
+            state
+                .pool
+                .snapshot()
+                .current_in(&Lane::shared(None), select::RequestScope::NonFable),
             Some(&AccountId(to.into()))
         );
     }
@@ -8256,7 +8228,7 @@ mod tests {
 
             let snapshot = state.pool.snapshot();
             assert_eq!(
-                snapshot.legacy_current(),
+                snapshot.current_in(&Lane::shared(None), select::RequestScope::NonFable),
                 Some(&AccountId("b".into())),
                 "a kept conversation never moves the current account"
             );
@@ -8584,7 +8556,10 @@ mod tests {
             snapshot.accounts[0].cooldown_until.is_none(),
             "short wait does not park"
         );
-        assert_eq!(snapshot.legacy_current(), Some(&AccountId("a".into())));
+        assert_eq!(
+            snapshot.current_in(&Lane::shared(None), select::RequestScope::NonFable),
+            Some(&AccountId("a".into()))
+        );
     }
 
     #[tokio::test]
@@ -8708,7 +8683,10 @@ mod tests {
             ),
             "! 401 token rejected"
         );
-        assert_eq!(snapshot.legacy_current(), Some(&AccountId("b".into())));
+        assert_eq!(
+            snapshot.current_in(&Lane::shared(None), select::RequestScope::NonFable),
+            Some(&AccountId("b".into()))
+        );
     }
 
     /// An API key is never refreshed: its 401 benches it as `key rejected`,
@@ -9350,7 +9328,7 @@ mod tests {
     async fn non_fable_opus_429_burst_paces_on_cooldown_then_200_not_instant_502() {
         // 2026-07-13T23:01Z incident: a NON-Fable request (claude-opus-4-8)
         // records ACCOUNT-WIDE heuristic cooldowns on a retry-after-less 429,
-        // but `heuristic_degraded_mode` keeps leasing straight through them, so
+        // but `heuristic_degraded_mode_in` keeps leasing straight through them, so
         // the pool never reaches CooldownBlocked exhaustion and the #83
         // grace-park budget is unreachable. Production saw one opus-4-8 request
         // sweep 8 accounts 13× in ~8s and 502 the client, while the upstream
@@ -9501,7 +9479,7 @@ mod tests {
         // clock lags it (issue #199: an exact-8s park sometimes woke with the
         // second account still cooling, and this test saw 4 attempts). The
         // post-park reprobe therefore re-cools ONE account (still eligible),
-        // then must switch to re-cool the OTHER before `heuristic_degraded_mode`
+        // then must switch to re-cool the OTHER before `heuristic_degraded_mode_in`
         // re-engages and the sweep is re-detected. So each re-establishment is
         // TWO upstream attempts, not one → 6 total attempts across 2 real parks,
         // not the 4 a "one-probe-per-park" model would predict.
@@ -9606,7 +9584,7 @@ mod tests {
     #[test]
     fn degraded_mode_does_not_bypass_7d_ceiling_via_sticky_current() {
         // Regression: in heuristic-degraded mode `acquire_lease` used to try the
-        // sticky fast-path FIRST. `lease_for` ignores the 7d ceiling for the
+        // sticky fast-path FIRST. `lease_in` ignores the 7d ceiling for the
         // sticky current and, in degraded mode, also drops the Heuristic cooldown
         // gate — so a current that is BOTH Heuristic-cooled AND over its quota
         // got re-leased, bypassing the ceiling `pick` enforces and never reaching
@@ -9623,7 +9601,10 @@ mod tests {
         // `test_state` ran one evaluate over cold/healthy accounts → stable id
         // order makes "a" the sticky current.
         assert_eq!(
-            state.pool.snapshot().legacy_current(),
+            state
+                .pool
+                .snapshot()
+                .current_in(&Lane::shared(None), select::RequestScope::NonFable),
             Some(&AccountId("a".into())),
             "a is the sticky current"
         );

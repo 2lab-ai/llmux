@@ -452,18 +452,11 @@ impl AggBlock {
     }
 }
 
-/// Whether an Anthropic Messages request body asks for server-side tool-use
+/// Whether an Anthropic Messages request asks for server-side tool-use
 /// review: a top-level `safeguards` array carrying a `dangerous_tool_use`
 /// entry (Claude Code auto mode). Anything else — absent, not an array, no
-/// such entry, or a body that is not JSON — is `false`.
-pub fn requests_tool_use_review(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .is_some_and(|body| requests_tool_use_review_value(&body))
-}
-
-/// [`requests_tool_use_review`] over an already-parsed body.
-pub fn requests_tool_use_review_value(body: &Value) -> bool {
+/// such entry — is `false`.
+pub fn requests_tool_use_review(body: &Value) -> bool {
     body.get("safeguards")
         .and_then(Value::as_array)
         .is_some_and(|entries| {
@@ -6280,21 +6273,20 @@ mod tests {
 
     #[test]
     fn tool_use_review_detector_reads_only_a_dangerous_tool_use_safeguard() {
-        assert!(!requests_tool_use_review(br#"{"model":"x"}"#), "absent");
-        assert!(
-            !requests_tool_use_review(br#"{"safeguards":{"type":"dangerous_tool_use"}}"#),
-            "not an array"
-        );
-        assert!(!requests_tool_use_review(br#"{"safeguards":[]}"#), "empty");
-        assert!(
-            !requests_tool_use_review(br#"{"safeguards":[{"type":"other"}]}"#),
-            "no dangerous_tool_use"
-        );
-        assert!(!requests_tool_use_review(b"not json"), "non-JSON");
-        assert!(!requests_tool_use_review(b""), "empty body");
-        assert!(requests_tool_use_review(
-            br#"{"safeguards":[{"type":"other"},{"type":"dangerous_tool_use","classifier_context":{}}]}"#
-        ));
+        for (body, asks) in [
+            (json!({"model": "x"}), false),
+            (json!({"safeguards": {"type": "dangerous_tool_use"}}), false),
+            (json!({"safeguards": []}), false),
+            (json!({"safeguards": [{"type": "other"}]}), false),
+            (Value::Null, false),
+            (
+                json!({"safeguards": [{"type": "other"},
+                    {"type": "dangerous_tool_use", "classifier_context": {}}]}),
+                true,
+            ),
+        ] {
+            assert_eq!(requests_tool_use_review(&body), asks, "{body}");
+        }
     }
 
     /// The streamed `safeguard_results` keys are EXACTLY the ids announced in
