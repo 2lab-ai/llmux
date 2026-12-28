@@ -33,6 +33,13 @@ src/
     usage.rs           # /api/oauth/usage poller (Claude OAuth only, backoff ladder)
   proxy/
     server.rs          # axum listener, /llmux/* control endpoints, background tasks
+    forward/           # the steps of a request, see "Attempts of one request"
+      arrival.rs       # its body, and the model when that is not the one it names
+      limits.rs        # 429s: what is waited out, who is parked, when it is given up
+      lease.rs         # who serves, is the login good, what an answer says about the account
+      outgoing.rs      # one place per backend that shapes its request, and the sending
+      relay.rs         # the way back: verbatim or converted, one end for every stream
+      convert.rs       # which stream converter an answer gets
     forward.rs         # request rewrite, provider dispatch, retry taxonomy, refresh choke point
     ingress.rs         # client protocol per request: origin, decode, error envelope, native backend, return adapt
     auto_classifier.rs # bounded main-session context + monitor verdict adapter
@@ -40,6 +47,7 @@ src/
     responses.rs       # OpenAI ingress validation, transcript/tool conversion, SSE/JSON output
     sse.rs             # passthrough + transform relay; SseTransform trait
     logging.rs         # optional request logs, credential masking
+    raw_io.rs raw_store.rs # both sides of an exchange (`Exchange`), and where they are kept
   provider/
     mod.rs             # Provider trait: the backends that take Messages as they are
     anthropic.rs       # Anthropic API: body unchanged but for Claude Code's own annotations
@@ -189,6 +197,29 @@ has no usage poller, so staleness does not gate it; quota thresholds still gate 
 7. Finish activity, record totals, update DashboardHub; persist `endpoint` through TUI/native
    projections. SDK raw upstream legs are labeled bridge transport, not private vendor HTTP.
 
+### Which code serves whom
+
+Five backends, three client protocols. "Translated" always means into one Messages body,
+so a backend has one place that shapes a request for it (`Outgoing::shape`).
+
+| Backend | Messages client | Responses client | Gemini API client |
+|---|---|---|---|
+| Claude | as it is (`Provider`) | translated, sent by the Agent SDK | the same |
+| OpenRouter | as it is, another `model` (`Provider`) | translated, then as on the left | the same |
+| Codex | `responses_request` up, `responses` back | as it is | translated, then as in Messages |
+| Grok | the same two, `ResponsesFlavor::Grok` | translated, then as on the left | the same |
+| Gemini | its own builder and converter; not for Claude Code | translated, then as on the left | as it is, in the Cloud Code envelope |
+
+The `Provider` trait is the seam of the backends that take Messages as they are, and only
+of those (decision A of #103, 2026-12-29). The others speak another protocol and stream
+through a converter, so the trait's hooks on a whole body do not fit them. They are picked
+by a match on the backend group in `Outgoing::shape` and `convert::translate_converter`. A
+new group does not compile until the first of them names it.
+
+Besides the daemon, the same binary is a client of a remote one
+([remote CLI](13-remote-cli.md)). `GET /llmux/models` is the catalog every launcher and
+picker reads ([`catalog.rs`](../src/catalog.rs), [models](../docs/models.md)).
+
 ## Error taxonomy (forward.rs)
 
 | Upstream signal | Action |
@@ -201,6 +232,112 @@ has no usage poller, so staleness does not gate it; quota thresholds still gate 
 | Persistent provider error | Mark account error or return provider-shaped error, depending on retryability. |
 | Codex non-2xx with Messages ingress | Wrap body as Anthropic error event/body; never relay raw Codex JSON to Claude Code. |
 | Codex 2xx stream without content-type with Messages ingress | Treat as SSE by contract. The live backend omits `content-type`; malformed streams terminate with Anthropic `error`. |
+
+## Attempts of one request
+
+`run_taxonomy_loop` (`forward.rs`) repeats an attempt until one has an answer for the
+client. One attempt goes through these steps, each in the module that owns it:
+
+| Step | Where | Ends the request with |
+|---|---|---|
+| 1. Lease an account of the first lane that can serve | `acquire_walk`, `limits::no_lease`, `lease::misrouted` | 429 or 502, nobody can serve |
+| 2. Can the backend carry the request? | `compatibility_gate`, `outgoing::messages_of` | 400, or the local token count |
+| 3. Is the login good? | `lease::ready` | 502, no OAuth client or no Cloud Code project |
+| 4. Does the backend have this endpoint? | the loop | 501, or the local token count |
+| 5. Shape the request for the backend and send it | `Outgoing::build`, `Outgoing::send` | 400 or 502, not built; 502, no answer |
+| 6. Give the limit headers to the scheduler | `reevaluate_if_current_ineligible` | |
+| 7. Read the status | `classify`, then the tables below | the answer, relayed |
+
+Steps 1 to 3 come before any upstream call: a request that cannot be served costs no
+token grant and no quota.
+
+What one attempt leaves for the next, and what bounds it:
+
+| State | Owner | Grows with | Bound |
+|---|---|---|---|
+| `switches` | `limits::Tries` | an account left behind | one per account of the pool, none for a quota ping |
+| `same_account_waits` | `limits::Tries` | a short `retry-after` waited out | 2 |
+| `parked` | `limits::Tries` | a wait for a cooldown (3 s at most), a pause after a burst (8.05 s) | 20 s together |
+| `swept` | `limits::Tries` | an account that answered 429 without a time | the candidates of the walk |
+| `force_refreshed` | the loop | a forced refresh after a 401 | one per account |
+
+What happens next. "Next account" counts as a switch; when none is left the client gets
+the answer in brackets.
+
+| Signal | When | The account | Next |
+|---|---|---|---|
+| nobody to lease | a quota window is used up, or an upstream named the wait | | 429 with the soonest reset |
+| | all are cooling down, the first for 3 s at most, time left | | wait, new attempt |
+| | the same, but longer, no time left, or a quota ping | | 502 |
+| 429 with a wait of 5 s at most | first or second time | free, not parked | wait, same account |
+| 429 with a wait | longer, or the third time | parked that long | next account (429, the lane's soonest reset) |
+| 429 without one | somebody was not asked yet | cools down 8 s, for a Fable request in the Fable scope only | next account (502) |
+| | all were asked and the walk is locked out, time left | the same | pause, `switches` starts over |
+| | the same, no time left | the same | 502 |
+| login expires in 5 min | refreshed | new token | go on |
+| | another login is in the pool by now | | lease again (502) |
+| | the refresh token is dead | benched with the cause | next account (502) |
+| | refresh failed for now, or no OAuth client and the token is still good | | go on with the old token |
+| 401 | first for this account, a token | one forced refresh | same request again |
+| | that refresh failed for now | login kept | 502 |
+| | the refresh is dead, a second 401, or a key | benched with the cause | next account (502) |
+| 5xx, or no answer | | no verdict | 502 and `Connection: close`: the client sends it again |
+| the SDK's verdict on the account | | benched | next account (502) |
+| anything else | | | relayed |
+
+Grok and Gemini name a wait in the body (`limits::wait_in_body`); it counts like a
+`retry-after`. A 502 means "send it again" and never carries a long wait; a 429 always
+says how long.
+
+An answer goes back through `relay` (its own bytes) or `relay_translate` (a converter in
+between). They stay two functions; what they share is the end. `RelayCapture::finish`
+counts the usage, stores the raw record, writes the request log, publishes the row and
+lets go of the account, in this order, for every stream. A native ingress converts once
+more, so its raw record and its row wait for `ingress::adapt`.
+
+A converted answer is whole with its last event, as it is for the Codex CLI. The client
+goes on and the account is free then. The rest of the connection is read in the
+background, for a second at most, so that it can be used again; that it breaks or never
+ends is no failure. One that breaks before the last event is an error event in a stream,
+and a 502 where the client waits for one piece. Gemini names no last event (counts can
+follow the finished answer), so there the end of the connection is the end. When the
+client leaves before the last event, the connection is dropped at once, also while the
+model thinks and has no word for the client.
+
+### What holds it
+
+Every rule on this page was broken on purpose, one at a time, and at least one test
+failed for each (2026-12-29, 141 rules in `src/proxy/forward/`, `forward.rs`, `sse.rs`,
+`raw_io.rs`, `ingress.rs`, `threads.rs` and the scheduler). The contracts a change here
+must not break, with their tests in `src/proxy/forward.rs`, or where it says so in
+`tests/e2e.rs` and `tests/e2e/` (e2e), `src/proxy/sse.rs` (sse), `src/scheduler/mod.rs`
+(scheduler) and `src/scheduler/select.rs` (select):
+
+| Contract | Tests that fail without it |
+|---|---|
+| A passed-through stream reaches the client byte for byte | `sse_stream_is_byte_identical_and_usage_recorded`, `sse_stream_passes_through_byte_identical_under_fragmentation` (e2e) |
+| The account is leased until the last byte and free after it | `every_wire_ends_with_one_row_one_log_and_one_record`, `idle_upstream_stall_aborts_stream_and_releases_lease` (e2e), `responses_disconnect_releases_lease_without_waiting_for_idle_timeout` (e2e) |
+| An account is never switched in the middle of an answer | `threshold_crossing_switches_next_request_but_not_in_flight` (e2e), `switch_to_does_not_cancel_in_flight_leases` (scheduler) |
+| One row, one request log and one raw record per request, whatever the client speaks | `every_wire_ends_with_one_row_one_log_and_one_record`, `a_stream_that_breaks_off_is_a_failure_with_a_reason`, `a_refusal_of_llmux_is_not_on_record_as_the_upstreams` |
+| An answer is whole with its last event: nobody waits for what the connection does later, and a break before it is a failure | `a_whole_answer_outlives_its_connection` (e2e), `what_follows_an_answer_is_read_without_the_client` (sse), `a_finished_gemini_answer_outlives_its_connection` (e2e), `translated_tool_bytes_need_confirmation_even_on_a_reset` (sse), `codex_failed_non_streaming_request_books_its_reported_usage` (e2e) |
+| A client that leaves in the middle of an answer cancels it at the provider | `an_answer_that_nobody_waits_for_is_cancelled` (sse), `a_client_that_leaves_ends_its_row_and_fails_nobody`, `responses_disconnect_releases_lease_without_waiting_for_idle_timeout` (e2e) |
+| A conversation goes on from a whole answer with a good status, also when the connection broke behind it, and from no other | `a_claude_conversation_sends_only_its_new_messages` (e2e), `a_turn_that_failed_is_continued_by_the_next_attempt` (e2e), `answers_that_must_not_be_continued_are_not_remembered` (`src/proxy/threads_tests.rs`) |
+| A raw record has the provider's headers next to the provider's own bytes and nowhere else, and there is none once the store is switched off, also for answers already on their way | `a_record_has_the_upstreams_headers_only_next_to_its_bytes` (e2e), `an_error_of_llmux_is_not_on_record_as_the_upstreams_answer` (e2e), `the_raw_switch_counts_when_the_answer_is_there`, `what_went_upstream_is_there_when_the_raw_store_is_switched_on` |
+| Waits in a request end after 20 s | `waits_for_a_cooldown_end_with_the_budget`, `non_fable_429_sweep_exhausts_park_budget_then_transient_502` |
+| A burst over every account is waited out, not hammered, and then served | `a_burst_across_lanes_sweeps_every_lane_then_paces`, `concurrent_non_fable_429_bursts_stay_within_aggregate_attempt_cap`, `fable_429_burst_rides_out_consecutive_grace_parks_to_200` |
+| A short wait stays with the account, twice, and frees it meanwhile | `short_429_waits_and_retries_same_account`, `the_third_short_429_in_a_row_moves_to_another_account`, `an_account_is_free_while_a_request_waits_out_its_429` |
+| A named wait parks the account that long and is told to the client | `long_429_parks_account_and_switches_to_next`, `exhausted_pool_returns_429_with_soonest_reset`, `grok_429_free_usage_exhausted_parks_a_day` (e2e) |
+| One forced refresh per 401; a dead login is benched with its cause | `first_401_forces_refresh_and_retries_same_account`, `second_401_marks_auth_failed_and_switches`, `auth_failure_status_survives_refresh_gateway` |
+| A request the backend cannot carry costs no refresh and no call | `grok_reports_real_losses_and_rejects_before_refresh` (e2e), `gemini_strict_mode_refuses_a_lossy_request_without_upstream` (e2e) |
+| A switch is committed only from the account the decision saw | `commit_switch_cas_aborts_on_changed_current` (scheduler) |
+| The current account stays unless another is clearly better | `stays_on_eligible_current_within_switch_margin` (select), `proactively_switches_off_eligible_current_for_clearly_more_perishable` (select) |
+
+What they cannot show:
+
+- *Low.* The loop asks `lease::misrouted` about every lease. The scheduler never hands out
+  a wrong one, so no test can reach that line; the check itself has a test.
+- *Low.* A provider that changes its protocol. The mock servers answer with recorded and
+  hand-written streams. A live check belongs to every model update.
 
 ## Config schema (v1)
 
@@ -280,6 +417,28 @@ The translator:
 - sends `stream: true`, `store: false` and the resolved model and effort. Codex alone requests
   encrypted reasoning and optionally priority. Its translated `prompt_cache_key` and `session-id`
   use the same tool or instruction prefix. Grok omits the key because its routing scope is unverified.
+
+Where the two backends differ. Everything else is the same code; what a user notices is in
+[provider compatibility](../docs/provider-compatibility.md).
+
+| | Codex | Grok | Where |
+|---|---|---|---|
+| Model | known ids as they are, aliases to the newest of their kind, else the pin | any `grok-…` as it is, else the pin | `resolve_upstream_model` of each adapter |
+| Effort | the configured one wins; `max` and `ultra` go up as `max` from 5.6 on, else as `xhigh`; `persistent` on 6.3 | the configured one wins; clamped to the model's own list; no field for `none` or an unlisted model | `resolve_reasoning_effort` of each |
+| Speed | `service_tier: "priority"` when `codex.fast` | none | `RequestPlan::priority_tier` |
+| Reasoning kept | asked for with `include`, and `context: "all_turns"` from 5.6 on | sent back as it came, nothing to ask for | `codex.rs::translate_request_at` |
+| Verbosity | `low`, as the Codex client sends | not sent | the same |
+| Cache key | `prompt_cache_key` and `session-id` from the shared prefix | none, its scope is unknown | `codex.rs::build_request_with_shape` |
+| `max_tokens` | left out and reported | `max_output_tokens`, with a warning | `responses_request.rs::convert` |
+| Images | PNG, JPEG, WebP, GIF | GIF goes up as PNG | `passthrough_media_types`, `converted_media_types` |
+| Audio | user messages | refused | `audio_data_url` |
+| Tools loaded by a search | added to the input where they were found | added to the tool list | `responses_request.rs::convert` |
+| Token estimate | with Codex's framing | text only | `Prompt::estimate` |
+| Headers | account id, `originator`, beta flag | the CLI's identity, only at its own proxy | `wire_request`, `grok.rs::build_request_with_shape` |
+| Native ingress | Responses goes up as it came | through Messages | `ingress::native_group` |
+
+Checked 2026-12-29 (#102): the differences are configuration of the shared core or facts
+about the backend. Nothing is left in two copies that a common function could hold.
 
 `cargo test --test e2e coding_turns::` compares both ingress paths on one synthetic read task.
 It also switches providers to check that tool outputs survive while foreign ciphertext does not.
@@ -403,12 +562,10 @@ one shared shape, so a further frontend is an added case:
   envelope; the key registry's denied/suspended/revoked answers keep the Anthropic
   `authentication_error` shape on every path except the Gemini API paths, which answer in
   the Google envelope. `native_group` names the backend that serves the input as it is
-  (Responses → Codex, Gemini API → gemini); every other backend gets
-  `messages_request(native, served)` and then the native-ingress arms: Claude through the
-  Agent SDK, Codex through its translate builder (reached by the Gemini API only, since Codex
-  is native on Responses), Grok and Gemini through theirs, anything else through OpenRouter
-  at `/v1/messages`. A Messages client takes different paths for the same groups (Claude
-  passthrough, the `is_translate` builders). The Gemini API module lives in
+  (Responses → Codex, Gemini API → gemini); every other backend gets the Messages body of
+  `messages_request(native, served)` and serves it like a Messages client's, except Claude,
+  which goes through the Agent SDK ([which code serves whom](#which-code-serves-whom)). The
+  Gemini API module lives in
   `src/proxy/genai/`; its native gemini answer goes through the transform relay's
   `NativeStream`, which unwraps the Cloud Code frames and reads the usage.
   `adapt` converts the response back at the client boundary, where a native request takes
@@ -417,9 +574,9 @@ one shared shape, so a further frontend is an added case:
 
 A new frontend plugs in at both halves: a `Frontend` case, a `launch` module and a flag in
 the `frontend` group; an `Endpoint` case in `ingress::origin`, a `NativeInput` variant and
-an arm in each ingress function. The compiler points at those arms and at the
-native-backend builder in `forward.rs`; it does not point at the sites listed in the
-`ingress.rs` module comment (translated-backend arms, the Responses-only checks, the relay's
+an arm in each ingress function. The compiler points at those arms and at
+`native_request` in `forward/outgoing.rs`; it does not point at the sites listed in the
+`ingress.rs` module comment (the Responses-only checks, the relay's
 native-stream handling, the auth gate's key extraction, the count-tokens path test,
 `translate_converter`'s body), which a new protocol checks by hand; that comment records
 what the Gemini API did at each. The persisted `Endpoint` names (`anthropic`, `open_ai`,

@@ -170,6 +170,8 @@ impl Proxy {
         // prunes it on startup and driven requests append to it — neither must
         // touch the user's real ~/.local/state/llmux/raw-io.jsonl.
         state.raw_io_path = Some(tmp.path().join("raw-io.jsonl"));
+        state.codex_trace_path = Some(tmp.path().join("codex-trace.jsonl"));
+        state.usage_control_state_path = Some(tmp.path().join("usage-resets.json"));
 
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(serve(state, Some(ready_tx)));
@@ -1407,53 +1409,110 @@ async fn codex_account_aggregates_non_streaming_requests() {
     assert_eq!(message["usage"]["output_tokens"], 11);
 }
 
-/// A non-streaming codex request whose upstream turn FAILS still books the
-/// usage the failure reported (#278): the client gets the 502, and the codex
-/// model row keeps the tokens the upstream burned instead of recording none.
+const CODEX_FAILED_SSE: &str = concat!(
+    "event: response.created\n",
+    r#"data: {"type":"response.created","response":{"id":"resp_f"}}"#,
+    "\n\n",
+    "event: response.failed\n",
+    r#"data: {"type":"response.failed","response":{"id":"resp_f","error":{"message":"boom"},"usage":{"input_tokens":40,"input_tokens_details":{"cached_tokens":30},"output_tokens":5}}}"#,
+    "\n\n",
+);
+
+/// The connection may break or stay open after the last event of an answer. The
+/// client waits for nothing by then. A whole answer does not become an error that
+/// would make it pay twice, and a failed one is told once.
+#[tokio::test]
+async fn a_whole_answer_outlives_its_connection() {
+    let whole = CODEX_RESPONSES_SSE.to_string();
+    let cut = ScriptedResponse::SseThenCut {
+        prefix: whole.clone(),
+    };
+    let stalled = ScriptedResponse::SseThenStall { prefix: whole };
+    let failed = ScriptedResponse::SseThenStall {
+        prefix: CODEX_FAILED_SSE.into(),
+    };
+    let requests =
+        ["gpt-6.2-sol", "grok-4.7"].map(|model| [true, false].map(|stream| (model, stream)));
+    for (then, ok) in [(cut, true), (stalled, true), (failed, false)] {
+        for (model, stream) in requests.into_iter().flatten() {
+            let mock = MockUpstream::spawn().await;
+            mock.push(then.clone());
+            let accounts = vec![codex_account("cx", "at-codex"), grok_routing_account(&mock)];
+            let mut config = codex_config(&mock, accounts);
+            config.grok.upstream = mock.base_url();
+            let proxy = Proxy::spawn_config(config).await;
+            let body = serde_json::json!({
+                "model": model,
+                "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            .to_string();
+            let answer = async {
+                let answer = post_messages(&reqwest::Client::new(), &proxy, &body).await;
+                let status = answer.status().as_u16();
+                (status, answer.text().await.expect("a body that ends"))
+            };
+            let (status, text) = tokio::time::timeout(Duration::from_secs(10), answer)
+                .await
+                .expect("the answer ends with its last event");
+            assert_eq!(status, if ok || stream { 200 } else { 502 }, "{text}");
+            assert_eq!(text.contains("tool_use"), ok, "{text}");
+            assert_eq!(text.matches("boom").count(), usize::from(!ok), "{text}");
+            let doc = accounting_doc(&proxy).await;
+            let row = finished_row(&doc);
+            assert_eq!(row["aborted"] == true, !ok, "{row}");
+            assert_eq!(row["tokens"]["output"], if ok { 11 } else { 5 }, "{row}");
+        }
+    }
+}
+
+/// The provider reported what the answer cost, then failed it or was cut off
+/// (#278). The client gets a 502 either way, and the cost is on the books.
 #[tokio::test]
 async fn codex_failed_non_streaming_request_books_its_reported_usage() {
-    const FAILED_SSE: &str = concat!(
-        "event: response.created\n",
-        r#"data: {"type":"response.created","response":{"id":"resp_f"}}"#,
-        "\n\n",
-        "event: response.failed\n",
-        r#"data: {"type":"response.failed","response":{"id":"resp_f","error":{"message":"boom"},"usage":{"input_tokens":40,"input_tokens_details":{"cached_tokens":30},"output_tokens":5}}}"#,
-        "\n\n",
-    );
-    let mock = MockUpstream::spawn().await;
-    mock.push(ScriptedResponse::sse_plain(FAILED_SSE, 16));
-    let proxy =
-        Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
-    let client = reqwest::Client::new();
-    let response = post_messages(
-        &client,
-        &proxy,
-        r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}"#,
-    )
-    .await;
-    assert_eq!(response.status(), 502);
-    response.bytes().await.unwrap();
-    let mut row = serde_json::Value::Null;
-    for _ in 0..200 {
-        let doc: serde_json::Value = get_dashboard(&proxy, Some(E2E_ADMIN_KEY))
-            .await
-            .json()
-            .await
-            .expect("dashboard json");
-        if let Some(found) = doc["model_usage"].as_array().and_then(|rows| {
-            rows.iter()
-                .find(|r| r["group"] == "codex" && r["errors"] == 1)
-                .cloned()
-        }) {
-            row = found;
-            break;
+    // Cut inside the last event: nothing says that the answer is whole.
+    let whole = CODEX_FAILED_SSE.replace("response.failed", "response.completed");
+    for answer in [
+        ScriptedResponse::sse_plain(CODEX_FAILED_SSE, 16),
+        ScriptedResponse::SseThenCut {
+            prefix: whole.trim_end().into(),
+        },
+    ] {
+        let mock = MockUpstream::spawn().await;
+        mock.push(answer);
+        let proxy =
+            Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
+        let client = reqwest::Client::new();
+        let response = post_messages(
+            &client,
+            &proxy,
+            r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), 502);
+        response.bytes().await.unwrap();
+        let mut row = serde_json::Value::Null;
+        for _ in 0..200 {
+            let doc: serde_json::Value = get_dashboard(&proxy, Some(E2E_ADMIN_KEY))
+                .await
+                .json()
+                .await
+                .expect("dashboard json");
+            if let Some(found) = doc["model_usage"].as_array().and_then(|rows| {
+                rows.iter()
+                    .find(|r| r["group"] == "codex" && r["errors"] == 1)
+                    .cloned()
+            }) {
+                row = found;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(row["requests"], 1, "{row}");
+        assert_eq!(row["tokens_in"], 10, "fresh = 40 - 30 cached: {row}");
+        assert_eq!(row["tokens_out"], 5, "{row}");
+        assert_eq!(row["cache_read"], 30, "{row}");
     }
-    assert_eq!(row["requests"], 1, "{row}");
-    assert_eq!(row["tokens_in"], 10, "fresh = 40 - 30 cached: {row}");
-    assert_eq!(row["tokens_out"], 5, "{row}");
-    assert_eq!(row["cache_read"], 30, "{row}");
 }
 
 async fn accounting_doc(proxy: &Proxy) -> serde_json::Value {
@@ -5026,6 +5085,56 @@ fn gemini_text_turn(text: &str) -> String {
     ])
 }
 
+/// Google names no last event: counts can follow the finished answer, so the end of
+/// the connection is its end. With a `finishReason` the answer is whole all the
+/// same when the connection breaks, and without one it is not.
+#[tokio::test]
+async fn a_finished_gemini_answer_outlives_its_connection() {
+    let answer = gemini_text_turn("hello");
+    let (half, _) = answer.split_once("\n\n").expect("two events");
+    let counts = gemini_sse(&[serde_json::json!({
+        "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 40,
+                          "thoughtsTokenCount": 2, "totalTokenCount": 51},
+    })]);
+    let whole = format!("{answer}{counts}");
+    let half = format!("{half}\n\n");
+    let cut = |prefix| ScriptedResponse::SseThenCut { prefix };
+    for (then, finished) in [
+        (ScriptedResponse::sse_plain(&whole, 64), true),
+        (cut(whole), true),
+        (cut(half), false),
+    ] {
+        for stream in [true, false] {
+            let mock = MockUpstream::spawn().await;
+            let proxy = Proxy::spawn_config(gemini_only_config(&mock)).await;
+            // The quota read of the start is not to take the scripted answer.
+            for _ in 0..500 {
+                if !mock.seen().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            mock.push(then.clone());
+            let body = serde_json::json!({
+                "model": "gemini",
+                "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}],
+            });
+            let answer = post_messages(&reqwest::Client::new(), &proxy, &body.to_string()).await;
+            let status = answer.status().as_u16();
+            let text = answer.text().await.expect("a body that ends");
+            assert_eq!(status, if finished || stream { 200 } else { 502 }, "{text}");
+            assert_eq!(text.contains("\"error\""), !finished, "{text}");
+            assert_eq!(text.contains("end_turn"), finished, "{text}");
+            assert_eq!(text.contains("\"output_tokens\":42"), finished, "{text}");
+            let doc = accounting_doc(&proxy).await;
+            let row = finished_row(&doc);
+            assert_eq!(row["aborted"] == true, !finished, "{row}");
+            assert_eq!(row["tokens"]["output"] == 42, finished, "{row}");
+        }
+    }
+}
+
 /// Assert the mock request is the Cloud Code stream call for `upstream_model`
 /// on `project`, sent with the Antigravity identity and `bearer`.
 fn assert_gemini_stream_call(
@@ -6085,6 +6194,30 @@ async fn gemini_429_quota_exhausted_parks_an_estimated_hour() {
         .filter(|r| r.path == GEMINI_STREAM_PATH)
         .collect();
     assert_eq!(streams.len(), 1, "parked, not retried");
+}
+
+/// Grok's used-up free allowance is a 429 that names its rolling 24-hour window
+/// only in the text (docs/grok/spec.md §R1): the account rests for a day.
+#[tokio::test]
+async fn grok_429_free_usage_exhausted_parks_a_day() {
+    let mock = MockUpstream::spawn().await;
+    let mut config = routing_config(&mock, vec![grok_routing_account(&mock)], "error");
+    config.grok.upstream = mock.base_url();
+    let proxy = Proxy::spawn_config(config).await;
+    mock.push(ScriptedResponse::ClientError {
+        status: 429,
+        body: r#"{"code":"subscription:free-usage-exhausted","error":"You have exhausted your included free usage. Usage resets over a rolling 24-hour window."}"#.into(),
+    });
+    let ask = r#"{"model":"grok-4.7","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    let client = reqwest::Client::new();
+    for _ in 0..2 {
+        let response = post_messages(&client, &proxy, ask).await;
+        assert_eq!(response.status(), 429);
+        let wait = response.headers()["retry-after"].to_str().expect("text");
+        let wait: u64 = wait.parse().expect("seconds");
+        assert!((86_300..=86_400).contains(&wait), "{wait}");
+    }
+    assert_eq!(mock.seen().len(), 1, "resting, not asked again");
 }
 
 /// S7.3 (G14): a 403 naming the Terms of Service benches the account; the
@@ -7430,7 +7563,6 @@ async fn responses_native_preserves_custom_tools_reasoning_and_usage() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    assert!(!response.headers().contains_key("x-llmux-native-responses"));
     assert_eq!(response.text().await.unwrap(), CODEX_RESPONSES_SSE);
     let requests = mock.seen();
     assert_eq!(requests.len(), 1);
@@ -8071,7 +8203,9 @@ async fn auto_classifier_failed_incomplete_and_oversize_streams_never_expose_ver
         "<severity>0</severity>{}",
         "x".repeat(1024 * 1024)
     ));
-    for body in [prefix.to_string(), failed, incomplete, oversized] {
+    // A valid verdict after a megabyte of nothing: more than llmux reads.
+    let padded = format!(": {}\n\n{completed}", "x".repeat(1024 * 1024));
+    for body in [prefix.to_string(), failed, incomplete, oversized, padded] {
         let mock = MockUpstream::spawn().await;
         mock.push(ScriptedResponse::sse_plain(
             &classifier_response_sse("Working."),
@@ -9976,7 +10110,6 @@ async fn a_record_has_the_upstreams_headers_only_next_to_its_bytes() {
         let mock = MockUpstream::spawn().await;
         let proxy =
             Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
-        let path = proxy._tmp.path().join("raw-io.jsonl");
         for (nth, client) in ["Claude Code", "Codex CLI", "agy"].into_iter().enumerate() {
             mock.push(answer.clone());
             let response = match client {
@@ -9990,16 +10123,7 @@ async fn a_record_has_the_upstreams_headers_only_next_to_its_bytes() {
                 _ => post_agy(&proxy, "gpt-6.2-sol", "streamGenerateContent", &agy).await,
             };
             let got = response.text().await.expect("answer");
-            let mut records = Vec::new();
-            for _ in 0..200 {
-                records = llmux::proxy::raw_io::load_all(&path);
-                if records.len() > nth {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert_eq!(records.len(), nth + 1, "{client}");
-            let record = records.into_iter().max_by_key(|r| r.id).expect("record");
+            let record = raw_records(&proxy, nth + 1).await.pop().expect("record");
             assert_eq!(record.response_body, got, "{client}");
             let upstream = record.upstream.expect("both sides");
             assert!(upstream.request_body.expect("sent").contains("\"input\""));
@@ -10025,6 +10149,93 @@ async fn a_record_has_the_upstreams_headers_only_next_to_its_bytes() {
             assert!(!has(&delivered, "connection"), "{client}: {delivered:?}");
         }
     }
+
+    // OpenRouter answers in Messages. That is on record as it came, for agy too.
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::Sse {
+        body: SSE_BODY.into(),
+        chunk_size: 13,
+        chunk_delay: Duration::from_millis(1),
+        seven_day: None,
+        content_type: true,
+        extra_headers: vec![(id.0.into(), id.1.into())],
+    });
+    let account = openrouter_account("or", "sk-or-v1-test");
+    let proxy = Proxy::spawn_config(openrouter_config(&mock, vec![account])).await;
+    let response = post_agy(&proxy, "or-nemotron-3-ultra", "streamGenerateContent", &agy).await;
+    let got = response.text().await.expect("answer");
+    let record = raw_records(&proxy, 1).await.remove(0);
+    assert_eq!(record.response_body, got);
+    let upstream = record.upstream.expect("both sides");
+    assert_eq!(upstream.response_body.as_deref(), Some(SSE_BODY));
+    let headers = upstream.response_headers.expect("next to its bytes");
+    assert!(headers.contains(&(id.0.into(), id.1.into())), "{headers:?}");
+}
+
+/// The raw records of `proxy`, the oldest first, once there are `n` of them.
+async fn raw_records(proxy: &Proxy, n: usize) -> Vec<llmux::proxy::raw_io::RawIoRecord> {
+    let path = proxy._tmp.path().join("raw-io.jsonl");
+    let mut records = Vec::new();
+    for _ in 0..500 {
+        records = llmux::proxy::raw_io::load_all(&path);
+        if records.len() >= n {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(records.len(), n);
+    records.sort_by_key(|r| r.id);
+    records
+}
+
+/// The provider did not answer, or with an error that llmux keeps to itself. What
+/// the client reads then are llmux's words, and no answer of the provider's is on
+/// record. What was sent is.
+#[tokio::test]
+async fn an_error_of_llmux_is_not_on_record_as_the_upstreams_answer() {
+    let mock = MockUpstream::spawn().await;
+    let mut silent = codex_config(&mock, vec![codex_account("cx", "at-codex")]);
+    silent.codex.upstream = "http://127.0.0.1:9".into();
+    let broken = codex_config(&mock, vec![codex_account("cx", "at-codex")]);
+    mock.push(ScriptedResponse::ClientError {
+        status: 500,
+        body: r#"{"error":{"message":"theirs"}}"#.into(),
+    });
+    for config in [silent, broken] {
+        let proxy = Proxy::spawn_config(config).await;
+        let response = reqwest::Client::new()
+            .post(proxy.url("/v1/responses"))
+            .json(&serde_json::json!({"model": "gpt-6.2-sol", "stream": true, "input": "hi"}))
+            .send()
+            .await
+            .expect("proxy reachable");
+        assert_eq!(response.status(), 502);
+        let got = response.text().await.expect("answer");
+        assert!(got.contains("transient upstream error"), "{got}");
+        let record = raw_records(&proxy, 1).await.remove(0);
+        assert_eq!(record.response_body, got);
+        let upstream = record.upstream.expect("it was sent");
+        assert!(upstream.request_body.expect("sent").contains("\"input\""));
+        assert_eq!(upstream.response_body, None);
+        assert_eq!(upstream.response_headers, None);
+    }
+}
+
+/// Whoever broke off in the middle of an answer is named, not always Codex.
+#[tokio::test]
+async fn a_cut_grok_answer_in_one_piece_names_grok() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::SseThenCut {
+        prefix: "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n".into(),
+    });
+    let mut config = codex_config(&mock, vec![grok_routing_account(&mock)]);
+    config.grok.upstream = mock.base_url();
+    let proxy = Proxy::spawn_config(config).await;
+    let body = r#"{"model":"grok-4.7","messages":[{"role":"user","content":"hi"}]}"#;
+    let response = post_messages(&reqwest::Client::new(), &proxy, body).await;
+    assert_eq!(response.status(), 502);
+    let got = response.text().await.expect("answer");
+    assert!(got.contains("grok upstream stream failed"), "{got}");
 }
 
 /// OpenRouter takes the Gemini API's Messages translation at `/v1/messages`
@@ -11149,10 +11360,10 @@ async fn bridged_responses_audio_history_is_placeholder_and_new_audio_refused() 
 // Claude message threads: only the new messages go upstream
 // ---------------------------------------------------------------------------
 
-/// A streamed answer with this id and text.
-fn claude_answer(id: &str, text: &str) -> ScriptedResponse {
+/// The events of an answer with this id and text.
+fn claude_events(id: &str, text: &str) -> String {
     let event = |name: &str, data: serde_json::Value| format!("event: {name}\ndata: {data}\n\n");
-    let body = [
+    [
         event(
             "message_start",
             serde_json::json!({"type": "message_start", "message": {"id": id, "usage": {"input_tokens": 5}}}),
@@ -11175,9 +11386,12 @@ fn claude_answer(id: &str, text: &str) -> ScriptedResponse {
         ),
         event("message_stop", serde_json::json!({"type": "message_stop"})),
     ]
-    .concat();
+    .concat()
+}
+
+fn claude_answer(id: &str, text: &str) -> ScriptedResponse {
     ScriptedResponse::Sse {
-        body,
+        body: claude_events(id, text),
         chunk_size: 64,
         chunk_delay: Duration::from_millis(1),
         seven_day: Some((0.10, 86_400)),
@@ -11206,9 +11420,16 @@ impl ClaudeChat {
     async fn say(&mut self, client: &reqwest::Client, proxy: &Proxy, text: &str) -> String {
         self.messages
             .push(serde_json::json!({"role": "user", "content": text}));
-        let response = post_messages(client, proxy, &self.body().to_string()).await;
+        let mut response = post_messages(client, proxy, &self.body().to_string()).await;
         assert_eq!(response.status(), 200);
-        let stream = response.text().await.expect("stream");
+        // Like Claude Code: the answer ends with `message_stop`, whatever its
+        // connection does after that.
+        let mut stream = Vec::new();
+        while let Ok(Some(chunk)) = response.chunk().await {
+            stream.extend(chunk);
+        }
+        let stream = String::from_utf8(stream).expect("text");
+        assert!(stream.contains("message_stop"), "{stream}");
         let answer: String = stream
             .lines()
             .filter_map(|l| l.strip_prefix("data: "))
@@ -11247,9 +11468,12 @@ fn sent_bodies(mock: &MockUpstream) -> Vec<serde_json::Value> {
 #[tokio::test]
 async fn a_claude_conversation_sends_only_its_new_messages() {
     let mock = MockUpstream::spawn().await;
-    for (id, text) in [("msg_1", "one"), ("msg_2", "two"), ("msg_3", "three")] {
-        mock.push(claude_answer(id, text));
-    }
+    mock.push(claude_answer("msg_1", "one"));
+    // The connection breaks behind the last event.
+    mock.push(ScriptedResponse::SseThenCut {
+        prefix: claude_events("msg_2", "two"),
+    });
+    mock.push(claude_answer("msg_3", "three"));
     let proxy = threaded_proxy(&mock).await;
     let client = reqwest::Client::new();
     let mut chat = ClaudeChat { messages: vec![] };
@@ -11279,19 +11503,7 @@ async fn a_claude_conversation_sends_only_its_new_messages() {
     }
 
     // The raw viewer keeps both: what the client sent and what went upstream.
-    let path = proxy._tmp.path().join("raw-io.jsonl");
-    let mut last = None;
-    for _ in 0..100 {
-        last = llmux::proxy::raw_io::load_all(&path).into_iter().last();
-        if last
-            .as_ref()
-            .is_some_and(|r| r.request_body.contains("third"))
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let last = last.expect("raw record");
+    let last = raw_records(&proxy, 3).await.pop().expect("raw record");
     assert!(last.request_body.len() > 40_000);
     let upstream = last.upstream.expect("upstream half");
     assert!(upstream.request_body.expect("body").len() < 400);
@@ -11410,29 +11622,34 @@ async fn a_lost_claude_thread_is_sent_again_whole_and_goes_on() {
 }
 
 /// An attempt that broke off is no reason to send megabytes: the client's next
-/// one still carries only the new message.
+/// one still carries only the new message. The status says that it failed, even
+/// next to a whole message.
 #[tokio::test]
 async fn a_turn_that_failed_is_continued_by_the_next_attempt() {
-    let mock = MockUpstream::spawn().await;
-    mock.push(claude_answer("msg_1", "one"));
     let failed = r#"{"type":"error","error":{"type":"api_error","message":"no"}}"#;
-    mock.push(ScriptedResponse::ClientError {
-        status: 500,
-        body: failed.into(),
-    });
-    mock.push(claude_answer("msg_2", "two"));
-    let proxy = threaded_proxy(&mock).await;
-    let client = reqwest::Client::new();
-    let mut chat = ClaudeChat { messages: vec![] };
-    chat.say(&client, &proxy, "first").await;
-    let second = serde_json::json!({"role": "user", "content": "second"});
-    chat.messages.push(second);
-    let body = chat.body().to_string();
-    assert_eq!(post_messages(&client, &proxy, &body).await.status(), 502);
-    assert_eq!(post_messages(&client, &proxy, &body).await.status(), 200);
-    assert_eq!(sent_threads(&mock), ["create", "continue", "continue"]);
-    let sent = sent_bodies(&mock);
-    assert_eq!(sent[2], sent[1]);
+    let message = r#"{"type":"message","id":"msg_no","role":"assistant","content":[],"stop_reason":"end_turn","usage":{}}"#;
+    for (status, body, got) in [(500, failed, 502), (422, message, 422)] {
+        let mock = MockUpstream::spawn().await;
+        mock.push(claude_answer("msg_1", "one"));
+        mock.push(ScriptedResponse::ClientError {
+            status,
+            body: body.into(),
+        });
+        mock.push(claude_answer("msg_2", "two"));
+        let proxy = threaded_proxy(&mock).await;
+        let client = reqwest::Client::new();
+        let mut chat = ClaudeChat { messages: vec![] };
+        chat.say(&client, &proxy, "first").await;
+        let second = serde_json::json!({"role": "user", "content": "second"});
+        chat.messages.push(second);
+        let body = chat.body().to_string();
+        let first = post_messages(&client, &proxy, &body).await;
+        assert_eq!(first.status(), got);
+        assert_eq!(post_messages(&client, &proxy, &body).await.status(), 200);
+        assert_eq!(sent_threads(&mock), ["create", "continue", "continue"]);
+        let sent = sent_bodies(&mock);
+        assert_eq!(sent[2], sent[1]);
+    }
 }
 
 /// What Claude Code asks for the line about a background agent.
@@ -11476,6 +11693,21 @@ async fn progress_questions_stay_whole_without_threads() {
     let sent = sent_bodies(&mock);
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0]["messages"], body["messages"]);
+}
+
+/// Nothing went to the client yet, so it can send its request again.
+#[tokio::test]
+async fn an_answer_in_one_piece_that_breaks_off_is_a_502() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::ClientErrorCut { status: 400 });
+    let proxy = Proxy::spawn(&mock.base_url(), vec![oauth_account("a", "at-a")]).await;
+    let body = r#"{"model":"claude-opus-5-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    let answer = post_messages(&reqwest::Client::new(), &proxy, body).await;
+    assert_eq!(answer.status(), 502);
+    assert_eq!(answer.headers()["connection"], "close");
+    let answer: serde_json::Value = answer.json().await.expect("json");
+    let message = answer["error"]["message"].as_str().expect("message");
+    assert!(message.contains("body read failed"), "{message}");
 }
 
 /// An error that is not about the request is no reason to send megabytes.
@@ -11527,6 +11759,15 @@ async fn a_progress_question_carries_the_last_steps_only() {
         body["messages"].as_array().expect("messages").last()
     );
     assert_eq!(sent_threads(&mock), ["none", "none", "none"]);
+
+    // The raw viewer shows the request that got each answer.
+    let went_up: Vec<serde_json::Value> = raw_records(&proxy, 2)
+        .await
+        .into_iter()
+        .map(|r| r.upstream.expect("not the client's own request"))
+        .map(|u| serde_json::from_str(&u.request_body.expect("body")).expect("json"))
+        .collect();
+    assert_eq!(went_up, [sent[0].clone(), sent[2].clone()]);
 }
 
 /// llmux changed the request, so a refusal may be its own doing: the client's

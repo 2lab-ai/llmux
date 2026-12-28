@@ -31,12 +31,9 @@ pub(super) fn messages_of(
         return Ok(None);
     };
     let translated = translate(state, native, &ctx.headers, served, grok_shape);
-    // A legacy retry can switch providers. Only this lease's translation,
-    // report and capture hints belong to the attempt we are about to send.
+    // A legacy retry can switch providers. Only this lease's translation and
+    // report belong to the attempt we are about to send.
     ctx.served_by = Some(served);
-    ctx.sent_to = None;
-    ctx.upstream = None;
-    ctx.gemini_converter = None;
     ctx.compatibility = None;
     match translated {
         Ok((body, report)) => {
@@ -312,7 +309,7 @@ impl Outgoing {
             url: format!("{}{}", endpoint.trim_end_matches('/'), req.path),
             request_headers: redacted_header_pairs(&req.headers),
             request: KeptBody::of(&req.body, state.config.raw_io.max_body_bytes),
-            response_headers: None,
+            reply: Reply::None,
         };
         let Self {
             endpoint,

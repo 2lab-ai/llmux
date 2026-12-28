@@ -1809,19 +1809,23 @@ impl SseTransform for ResponsesSseConverter {
         out
     }
 
+    fn done(&self) -> bool {
+        self.finished
+    }
+
     fn on_end(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         if !self.finished {
             // Never-started covers a 2xx whose body was not SSE at all
-            // (e.g. a plain JSON document): relay_codex trusts every 2xx to
+            // (e.g. a plain JSON document): the relay trusts every 2xx to
             // be a stream, so the converter must terminate it with a clean
             // Anthropic error event rather than ending silently.
-            let message = if self.started {
-                "upstream stream ended before response.completed"
+            if self.started {
+                self.fail(&mut out, "upstream stream ended before response.completed");
             } else {
-                "codex upstream returned no SSE events"
-            };
-            self.fail(&mut out, message);
+                let message = format!("{} upstream returned no SSE events", self.tag);
+                self.fail(&mut out, &message);
+            }
         }
         out
     }
@@ -1834,6 +1838,18 @@ impl SseTransform for ResponsesSseConverter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 200 without a stream is an error of the backend that sent it.
+    #[test]
+    fn a_body_without_events_names_its_backend() {
+        for tag in ["codex", "grok"] {
+            let mut converter = ResponsesSseConverter::new().with_tag(tag);
+            assert!(converter.on_event("{\"detail\":\"no stream\"}").is_empty());
+            let out = String::from_utf8(converter.on_end()).unwrap();
+            let named = format!("{tag} upstream returned no SSE events");
+            assert!(out.contains(&named), "{out}");
+        }
+    }
 
     // ---- count_tokens estimate ----
 

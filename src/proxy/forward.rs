@@ -33,7 +33,7 @@ use super::gemini_project::{self, GeminiProject};
 use super::ingress;
 use super::logging::{error_chain, BODY_LOG_LIMIT};
 use super::progress;
-use super::raw_io::{Exchange, KeptBody, UpstreamLeg};
+use super::raw_io::{Exchange, KeptBody, Reply, UpstreamLeg};
 use super::server::AppState;
 use super::sse::{self, SseTransform as _};
 use super::threads;
@@ -51,12 +51,15 @@ use crate::scheduler::{
 };
 use crate::tui::{ActivityEvent, TokenCounts};
 
+mod arrival;
 mod convert;
 mod lease;
 mod limits;
 mod outgoing;
 mod relay;
 
+pub(super) use arrival::read_body;
+use arrival::{gate_audio, harness_route, Arrival};
 use convert::{gemini_converter_keys, restore_late_phases, translate_converter};
 use lease::Ready;
 use limits::{Tries, Walk};
@@ -624,6 +627,7 @@ impl ForwardContext {
             request_headers: redacted_header_pairs(&self.headers),
             max_body,
             upstream: self.upstream.take(),
+            live: state.settings_live.clone(),
         })
     }
 
@@ -634,11 +638,13 @@ impl ForwardContext {
         self.native.is_none().then(|| self.exchange(state))?
     }
 
-    /// Put the upstream's response headers on record, for an answer whose own bytes
-    /// are recorded next to them.
-    fn note_answer(&mut self, headers: &HeaderMap) {
+    /// The upstream's answer goes to the client: in its own bytes, with these
+    /// `headers`, or converted (`None`).
+    fn note_reply(&mut self, headers: Option<&HeaderMap>) {
         if let Some(leg) = &mut self.upstream {
-            leg.response_headers = Some(redacted_header_pairs(headers));
+            leg.reply = headers.map_or(Reply::Converted, |headers| {
+                Reply::Verbatim(redacted_header_pairs(headers))
+            });
         }
     }
 
@@ -1263,23 +1269,6 @@ fn condense_error_body(body: &[u8]) -> String {
     }
 }
 
-/// True if an [`axum::body::to_bytes`] error was caused by the body exceeding
-/// the supplied length limit (vs. a genuine read/IO failure). axum wraps
-/// `http_body_util::LengthLimitError` as the `source()` of the returned error
-/// in that case (its documented detection contract); we walk the whole source
-/// chain so a future extra wrapper layer doesn't silently turn a 413 into a
-/// 400.
-pub(crate) fn is_length_limit_error(err: &axum::Error) -> bool {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
-    while let Some(cause) = source {
-        if cause.is::<http_body_util::LengthLimitError>() {
-            return true;
-        }
-        source = cause.source();
-    }
-    false
-}
-
 /// Anthropic-style JSON error response.
 pub(super) fn error_response(status: StatusCode, error_type: &str, message: &str) -> Response {
     (status, axum::Json(error_body(error_type, message))).into_response()
@@ -1698,139 +1687,30 @@ fn picker_table(headers: &HeaderMap) -> Option<&str> {
 /// streaming back, the account is pinned and errors propagate to the client
 /// (never switch mid-stream).
 pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response {
-    let endpoint_origin = ingress::origin(req.uri().path());
-    let started = std::time::Instant::now();
-    let activity_id = state.next_request_id();
-    // Tenant attribution id resolved by the auth gate (multi-tenant #22),
-    // riding the request as an extension. Always present on gated requests;
-    // `None` only in unit tests that bypass the middleware.
-    let tenant = req
-        .extensions()
-        .get::<crate::proxy::keys::Tenant>()
-        .map(|t| t.id.clone());
     let (parts, body) = req.into_parts();
-    let path_query = parts
-        .uri
-        .path_and_query()
-        .map(|pq| pq.as_str().to_string())
-        .unwrap_or_else(|| parts.uri.path().to_string());
-    // NOTE: RequestStarted is emitted AFTER the body is buffered + classified
-    // (below), not here, so the in-flight row carries its `kind` column and
-    // lines up with completed rows (TUI UI-6 item 1). Safe: a body-read failure
-    // early-returns with only a RequestFinished (which renders complete on its
-    // own), so no start is ever left dangling.
-    let body = match axum::body::to_bytes(body, state.config.proxy.max_request_bytes).await {
+    let arrival = Arrival::of(state, &parts);
+    let body = match read_body(body, state.config.proxy.max_request_bytes).await {
         Ok(body) => body,
-        Err(err) => {
-            // A body over `proxy.max_request_bytes` is rejected with 413 before
-            // it pins unbounded heap; a genuine read failure stays a 400. Both
-            // free the (bounded) buffer and leave the daemon up — other
-            // in-flight requests are independent.
-            let (status, error_type, message) = if is_length_limit_error(&err) {
-                (
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "invalid_request_error",
-                    format!(
-                        "request body exceeds the {}-byte limit",
-                        state.config.proxy.max_request_bytes
-                    ),
-                )
-            } else {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    format!("failed to read request body: {err}"),
-                )
-            };
-            state.emit(ActivityEvent::RequestFinished {
-                id: activity_id,
-                endpoint: endpoint_origin,
-                method: parts.method.to_string(),
-                path: path_query,
-                account: None,
-                pool: None,
-                status: status.as_u16(),
-                duration: started.elapsed(),
-                tokens: None,
-                group: None,
-                model: None,
-                context_model: None,
-                codex_context_window: None,
-                codex_session_id: None,
-                effort: None,
-                fast: Some(false),
-                ttfb_ms: None,
-                ttft_ms: None,
-                gen_ms: None,
-                aborted: false,
-                // Body never read → no metering identity; metered as unknown.
-                user_id: None,
-                kind: None,
-                excerpt: None,
-                tenant,
-                sub_usage: Vec::new(),
-                price_class: crate::pricing::PriceClass::NON_INFERENCE,
-            });
-            // The Gemini API answers in its own envelope; Messages and
-            // Responses keep the Anthropic shape they always had here.
-            if endpoint_origin == crate::tui::Endpoint::Google {
-                return ingress::error(endpoint_origin, status, &message);
-            }
-            return error_response(status, error_type, &message);
-        }
-    };
-    let early_error = |status: StatusCode, detail: &str| {
-        state.emit(ActivityEvent::RequestFinished {
-            id: activity_id,
-            endpoint: endpoint_origin,
-            method: parts.method.to_string(),
-            path: path_query.clone(),
-            account: None,
-            pool: None,
-            status: status.as_u16(),
-            duration: started.elapsed(),
-            tokens: None,
-            group: None,
-            model: crate::routing::model_from_body(&body),
-            context_model: None,
-            codex_context_window: None,
-            codex_session_id: None,
-            effort: None,
-            fast: Some(false),
-            ttfb_ms: None,
-            ttft_ms: None,
-            gen_ms: None,
-            aborted: false,
-            user_id: None,
-            kind: None,
-            excerpt: None,
-            tenant: tenant.clone(),
-            sub_usage: Vec::new(),
-            price_class: crate::pricing::PriceClass::NON_INFERENCE,
-        });
-        ingress::error(endpoint_origin, status, detail)
+        Err((status, detail)) => return arrival.refuse(state, status, &[], &detail),
     };
     let ingress_body = body.clone();
     // From here on `body` is the Messages-shaped body the shared routing,
     // metering and activity paths read; a non-Messages client's own body
     // rides along as its native input.
-    let (body, native) =
-        match ingress::decode(endpoint_origin, &parts.method, parts.uri.path(), &body) {
+    let (mut body, mut native) =
+        match ingress::decode(arrival.origin, &parts.method, parts.uri.path(), &body) {
             Ok(decoded) => decoded,
-            Err((status, detail)) => return early_error(status, &detail),
+            Err((status, detail)) => return arrival.refuse(state, status, &body, &detail),
         };
+    let messages = parts.method == Method::POST && parts.uri.path() == "/v1/messages";
     // Resolve only the opaque label on an assistant text block. The serving
     // adapter still checks provider ownership; raw capture keeps ingress_body.
-    let body = if native.is_none()
+    if messages
         && claude_cli(&parts.headers)
-        && parts.uri.path() == "/v1/messages"
-        && parts.method == Method::POST
         && std::str::from_utf8(&body).is_ok_and(|s| s.contains("ref:"))
     {
-        restore_late_phases(state, tenant.as_deref(), body)
-    } else {
-        body
-    };
+        body = restore_late_phases(state, arrival.tenant.as_deref(), body);
+    }
     let log_enabled = state.logger.is_some();
     // Parse the model once (body is buffered) and classify to a backend group.
     // Routing disabled ⇒ group = None (legacy single-slot path); the
@@ -1840,14 +1720,14 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
     // buffered body, same pattern as `model`. The auto-mode adapter also uses
     // its normalized session component to isolate the main-model context.
     let user_id = crate::routing::user_id_from_body(&body);
-    let codex_session_id = if endpoint_origin == crate::tui::Endpoint::OpenAi && user_id.is_none() {
-        picker_session(&parts.headers, tenant.as_deref())
+    let codex_session_id = if arrival.origin == crate::tui::Endpoint::OpenAi && user_id.is_none() {
+        picker_session(&parts.headers, arrival.tenant.as_deref())
     } else {
         None
     };
     // Message-kind + input excerpt (TUI UI-3 U1): same parse-once-at-entry
     // pattern; rides the RequestFinished event for the activity feed.
-    let classified = crate::proxy::classify::classify(&path_query, &body);
+    let classified = crate::proxy::classify::classify(&arrival.path_query, &body);
     // Superseded-id float (Haiku 4.5 → the `haiku` owner): the SAME predicate
     // the anthropic provider applies to these bytes, decided once here so the
     // activity record names the model that actually serves the request. The
@@ -1870,141 +1750,49 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         None
     };
     let mut auto_classifier = None;
-    if let Some(request_group) =
-        group.filter(|_| parts.method == Method::POST && parts.uri.path() == "/v1/messages")
-    {
-        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
-            let task = super::internal_requests::task(&value, classified.kind);
-            let hint = if matches!(
-                task,
-                Some(super::internal_requests::Task::Quota | super::internal_requests::Task::Title)
-            ) && super::internal_requests::fresh_launch(
-                parts
-                    .headers
-                    .get(super::internal_requests::LAUNCH_TIME_HEADER)
-                    .and_then(|h| h.to_str().ok()),
-                super::raw_io::now_ms(),
-            ) {
-                parts
-                    .headers
-                    .get(super::internal_requests::LAUNCH_MODEL_HEADER)
-                    .and_then(|v| v.to_str().ok())
-            } else {
-                None
-            };
-            // A title can start before its session's first main turn, with no
-            // warmup (after `/clear`): wait, bounded, for that main turn so the
-            // title follows the session's model. The launch hint above was
-            // judged at arrival, so the wait cannot expire it.
-            if task == Some(super::internal_requests::Task::Title) {
-                wait_for_first_main(state, tenant.as_deref(), &value).await;
-            }
-            let (monitor, main) = state
-                .auto_classifier_sessions
-                .lock()
-                .map(|mut sessions| {
-                    let monitor =
-                        sessions.observe(tenant.as_deref(), &value, request_group, started);
-                    (
-                        monitor,
-                        sessions.main_group(tenant.as_deref(), &value, hint),
-                    )
-                })
-                .unwrap_or((None, None));
-            // One rule (`.prd/27`): in a Codex or Grok main session, a
-            // recognized harness request naming a Claude tier is served by
-            // the main provider's model for that tier.
-            let grok_pin = state.grok.model();
-            let config = &state.config.claude_code;
-            let candidate = if let Some(main) = monitor {
-                super::internal_requests::monitor_target(&value, main, config, &grok_pin)
-                    .map(|target| super::auto_classifier::Route::monitor(&value, target))
-            } else if let Some(main) = main {
-                task.and_then(|task| {
-                    super::internal_requests::target(&value, task, main, config, &grok_pin)
-                        .map(|target| super::internal_requests::route(&value, task, target))
-                })
-            } else {
-                None
-            };
-            if let Some(candidate) = candidate {
-                match candidate {
-                    Ok(route) => {
-                        let (effective_model, effort, _) = route.meta();
-                        tracing::info!(requested_model = model.as_deref().unwrap_or("<none>"),
-                            target_alias = %route.target.body_model(), effective_model = %effective_model,
-                            effort = effort.as_deref().unwrap_or("<client>"), group = %route.group(),
-                            kind = classified.kind, reason = "non_claude_main_session_harness_request",
-                            "routing Claude Code harness request to the main provider's tier model");
-                        group = Some(route.group());
-                        auto_classifier = Some(route);
-                    }
-                    Err(message) => {
-                        state.emit(ActivityEvent::Error {
-                            context: Some("claude_code".into()),
-                            message: message.into(),
-                        });
-                        return error_response(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request_error",
-                            message,
-                        );
-                    }
-                }
-            }
-        }
-    }
-    // Audio input (`.prd/29-audio-input.md`): a clip reaches only a model
-    // whose catalog row lists `audio`, judged on the model that will serve
-    // the request — the harness reroute's target when there is one.
-    let mut native = native;
-    let mut body = body;
-    if crate::audio::may_carry_audio(&ingress_body) {
-        let (served, takes_audio) = audio_target(
-            state,
-            &body,
-            model.as_deref(),
-            group,
-            auto_classifier.as_ref(),
-        );
-        if let Some(ingress::NativeInput::Responses(input)) = native.as_mut() {
-            if let Err(detail) = crate::audio::gate_responses(input, &served, takes_audio) {
-                return early_error(StatusCode::BAD_REQUEST, &detail);
-            }
-        } else if native.is_none() && !takes_audio {
-            // An audio model's clips are checked by the Codex translator
-            // (format, size, user role); only a model without audio needs the
-            // body parsed here.
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
-                let helper = auto_classifier.is_some()
-                    || matches!(
-                        super::internal_requests::task(&value, classified.kind),
-                        Some(
-                            super::internal_requests::Task::Quota
-                                | super::internal_requests::Task::Title
-                                | super::internal_requests::Task::Status
-                        )
+    if let Some(asked) = group.filter(|_| messages) {
+        if let Ok(request) = serde_json::from_slice::<serde_json::Value>(&body) {
+            let (headers, kind) = (&parts.headers, classified.kind);
+            match harness_route(state, &arrival, headers, &request, asked, kind).await {
+                Ok(route) => auto_classifier = route,
+                Err(message) => {
+                    state.emit(ActivityEvent::Error {
+                        context: Some("claude_code".into()),
+                        message: message.into(),
+                    });
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        message,
                     );
-                let mut value = value;
-                match crate::audio::gate_messages(&mut value, &served, helper) {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        body = Bytes::from(value.to_string());
-                        if let Some(route) = auto_classifier.as_mut() {
-                            if let Ok(mut route_body) =
-                                serde_json::from_slice::<serde_json::Value>(&route.body)
-                            {
-                                if crate::audio::strip_audio(&mut route_body) {
-                                    route.body = Bytes::from(route_body.to_string());
-                                }
-                            }
-                        }
-                    }
-                    Err(detail) => return early_error(StatusCode::BAD_REQUEST, &detail),
                 }
             }
         }
     }
+    if let Some(route) = &auto_classifier {
+        let (effective_model, effort, _) = route.meta();
+        tracing::info!(requested_model = model.as_deref().unwrap_or("<none>"),
+            target_alias = %route.target.body_model(), effective_model = %effective_model,
+            effort = effort.as_deref().unwrap_or("<client>"), group = %route.group(),
+            kind = classified.kind, reason = "non_claude_main_session_harness_request",
+            "routing Claude Code harness request to the main provider's tier model");
+        group = Some(route.group());
+    }
+    if crate::audio::may_carry_audio(&ingress_body) {
+        let (kind, route) = (classified.kind, &mut auto_classifier);
+        let asked = (model.as_deref(), group);
+        if let Err(detail) = gate_audio(state, kind, asked, &mut native, &mut body, route) {
+            return arrival.refuse(state, StatusCode::BAD_REQUEST, &body, &detail);
+        }
+    }
+    let Arrival {
+        id: activity_id,
+        origin: endpoint_origin,
+        started,
+        path_query,
+        tenant,
+        ..
+    } = arrival;
     // Now that the body is classified, announce the in-flight row WITH its kind
     // so its `kind` column aligns with the completed rows (TUI UI-6 item 1).
     state.emit(ActivityEvent::RequestStarted {
@@ -2109,50 +1897,6 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
     }
 }
 
-/// The model that will serve this request and whether it takes audio
-/// (`.prd/29-audio-input.md`): the harness reroute's target, else the
-/// requested model's group — on codex the slug actually sent upstream
-/// (aliases and `[1m]` resolved). Only codex models take audio.
-fn audio_target(
-    state: &AppState,
-    body: &[u8],
-    model: Option<&str>,
-    group: Option<BackendGroup>,
-    route: Option<&super::auto_classifier::Route>,
-) -> (String, bool) {
-    if let Some(route) = route {
-        let (served, _, _) = route.meta();
-        let takes = route.group() == BackendGroup::Codex && crate::catalog::takes_audio(&served);
-        return (served, takes);
-    }
-    let group = group.unwrap_or_else(|| state.classifier.classify(model));
-    if group == BackendGroup::Codex {
-        let (served, _, _) = state.codex.request_meta(body);
-        let takes = crate::catalog::takes_audio(&served);
-        return (served, takes);
-    }
-    (model.unwrap_or("<none>").to_string(), false)
-}
-
-/// Poll (25 ms) until the request's session has a recorded main turn or
-/// warmup, at most [`super::auto_classifier::FIRST_MAIN_WAIT`]. Requests with
-/// no session identity and already-known sessions return at once. The lock is
-/// never held across an await.
-async fn wait_for_first_main(state: &AppState, tenant: Option<&str>, body: &serde_json::Value) {
-    let deadline = tokio::time::Instant::now() + super::auto_classifier::FIRST_MAIN_WAIT;
-    loop {
-        let awaiting = state
-            .auto_classifier_sessions
-            .lock()
-            .map(|sessions| sessions.awaiting_first_main(tenant, body))
-            .unwrap_or(false);
-        if !awaiting || tokio::time::Instant::now() >= deadline {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
 /// Attempts until one has an answer for the client. Each leases an account, makes
 /// its login and the request ready, sends, and reads what the status says
 /// ([`classify`]); what one attempt leaves for the next is in [`Tries`]. The steps
@@ -2203,6 +1947,9 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
     state.trigger_idle_probes(group);
 
     loop {
+        // The raw record shows what this attempt sent, or nothing.
+        ctx.sent_to = None;
+        ctx.upstream = None;
         let walk = Walk {
             order: &order,
             group,
@@ -2241,36 +1988,14 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // Routing invariant ([`lease_mismatch`]): a mismatch is a routing bug
         // (the scheduler handed back an out-of-walk, out-of-pool or
         // out-of-group account), never served.
-        let leased_group = BackendGroup::from_kind(lease.credential().kind());
-        let mismatch = lease_mismatch(
-            &account,
-            &lane,
-            lease.account_pool(),
-            leased_group,
-            group,
-            &order,
-        );
-        if let Some(mismatch) = mismatch {
-            tracing::error!(
-                id = ctx.activity_id,
-                account = %account, ?group, ?leased_group, ?lane,
-                "routing bug: leased account does not match the request's lanes"
-            );
-            drop(lease);
-            ctx.log(format!("routing bug: {mismatch}"));
-            return own_error(
-                state,
-                ctx,
-                &account,
-                (StatusCode::INTERNAL_SERVER_ERROR, "proxy_error"),
-                "internal routing error: account/group mismatch",
-            );
+        if let Some(answer) = lease::misrouted(state, ctx, &walk, &lease) {
+            return answer;
         }
         lease::announce(state, ctx, group, &lease, holders.first());
 
         // The group that will serve this request. A token refresh never changes
         // a credential's kind.
-        let served = group.unwrap_or(leased_group);
+        let served = group.unwrap_or_else(|| BackendGroup::from_kind(lease.credential().kind()));
         // Backstop for the early Claude Code → gemini gate: routing off (the
         // served group comes from the leased credential) and
         // `on_empty_group="fallback"` (the resolved group differs from the
@@ -2387,9 +2112,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
             Err(response) => return *response,
         };
 
-        // Only the local lease determines which protocol arrived. Never let
-        // a provider's header change metering or select the return adapter.
-        response.headers_mut().remove("x-llmux-native-responses");
+        // Only the lease says which protocol arrived, never a provider's header.
         if serves_native && response.status().is_success() {
             response.extensions_mut().insert(served);
             // The Codex subscription gateway can stream without a content type.
@@ -3564,7 +3287,8 @@ impl Threaded {
         }
     }
 
-    /// Remember a finished answer, so the next turn can go on from it.
+    /// Remember a finished answer, so the next turn can go on from it. An error,
+    /// or an answer that was cut, is none ([`threads::Answer::read`]).
     fn record(self, account: &AccountId, body: &[u8], streamed: bool) {
         if let Some(answer) = threads::Answer::read(body, streamed) {
             let now = std::time::Instant::now();
@@ -4267,8 +3991,7 @@ mod tests {
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/event-stream"),
         )]);
-        let relay =
-            ctx.take_relay_capture(&state, &AccountId("test".into()), StatusCode::OK, &sent);
+        let relay = ctx.take_relay_capture(&state, StatusCode::OK, &sent);
         assert!(ctx.sections.is_empty());
         assert!(relay.log_enabled);
         assert_eq!(relay.sections, ["request"]);
@@ -4311,14 +4034,14 @@ mod tests {
             crate::catalog::CODEX_WINDOWS_HEADER,
             HeaderValue::from_static("or-free=100000"),
         );
-        let account = AccountId("test".into());
         let none = HeaderMap::new();
         state
             .settings_live
             .raw_io_enabled
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        let relay = ctx.take_relay_capture(&state, &account, StatusCode::OK, &none);
+        let relay = ctx.take_relay_capture(&state, StatusCode::OK, &none);
         assert!(relay.raw.is_none());
+        assert_eq!(relay.kept(), 0, "a stream is not copied for nothing");
 
         state
             .settings_live
@@ -4329,7 +4052,7 @@ mod tests {
         ctx.path_query = "/v1/responses".into();
         ctx.codex_session_id = Some("picker-thread".into());
         ctx.dispatched = Some(ctx.started + Duration::from_millis(10));
-        let relay = ctx.take_relay_capture(&state, &account, StatusCode::OK, &none);
+        let relay = ctx.take_relay_capture(&state, StatusCode::OK, &none);
         assert!(relay.raw.is_none());
         assert_eq!(relay.activity.endpoint_origin, crate::tui::Endpoint::OpenAi);
         assert_eq!(relay.activity.path, ctx.path_query);
@@ -4760,11 +4483,7 @@ mod tests {
         };
         config.routing.on_empty_group = "fallback".to_string();
         config.proxy.idle_probe.enabled = false;
-        let pool = AccountPool::new(&config.accounts);
-        let mut state = AppState::new(config, pool, None, None).expect("state");
-        state.config_path = None;
-        state.activity_log_path = None;
-        state.raw_io_path = None;
+        let state = state_without_files(config);
         let ctx = ctx_for_group("grok-4.5", BackendGroup::Grok);
         let snapshot = state.pool.snapshot();
         let resolved =
@@ -4784,11 +4503,7 @@ mod tests {
         };
         config.routing.on_empty_group = "error".to_string();
         config.proxy.idle_probe.enabled = false;
-        let pool = AccountPool::new(&config.accounts);
-        let mut state = AppState::new(config, pool, None, None).expect("state");
-        state.config_path = None;
-        state.activity_log_path = None;
-        state.raw_io_path = None;
+        let state = state_without_files(config);
         let ctx = ctx_for_group("grok-4.5", BackendGroup::Grok);
         let snapshot = state.pool.snapshot();
         assert!(
@@ -4806,11 +4521,7 @@ mod tests {
             accounts: vec![oauth_account("a", "at-a"), grok_account("g", "at-g")],
             ..Default::default()
         };
-        let pool = AccountPool::new(&config.accounts);
-        let mut state = AppState::new(config, pool, None, None).expect("state");
-        state.config_path = None;
-        state.activity_log_path = None;
-        state.raw_io_path = None;
+        let state = state_without_files(config);
         state.pool.record_429_classified(
             &AccountId("g".into()),
             Some(Duration::from_secs(86_400)),
@@ -5146,19 +4857,6 @@ mod tests {
         assert!(headers.get("authorization").is_none());
     }
 
-    // PROXY-08: a non-length error (no `LengthLimitError` in its source chain)
-    // must NOT be classified as a length-limit hit — pins the 413-vs-400 branch
-    // so a generic body-read failure stays a 400, not a 413.
-    #[test]
-    fn is_length_limit_error_false_for_non_length_error() {
-        let io_err = std::io::Error::other("connection reset");
-        let err = axum::Error::new(io_err);
-        assert!(
-            !is_length_limit_error(&err),
-            "a plain IO error is not a length-limit error"
-        );
-    }
-
     // PROXY-04: hop-by-hop / framing headers are stripped from the upstream
     // response, but `content-encoding` passes through (we relay the compressed
     // body byte-for-byte).
@@ -5349,6 +5047,13 @@ mod tests {
             body: &'static str,
             hook: Hook,
         },
+        /// 200 `text/event-stream`: the headers and `first`, then `last` once the
+        /// test says so.
+        OkSseHeld {
+            first: &'static str,
+            go: Arc<tokio::sync::Notify>,
+            last: &'static str,
+        },
     }
 
     /// A test callback the mock upstream runs before answering. Manual `Debug`
@@ -5450,23 +5155,21 @@ mod tests {
                 bearer_response(auth.as_deref(), accept, body)
             }
             Scripted::RequireBearer { accept, body } => {
-                let authorized = auth
-                    .as_deref()
-                    .is_some_and(|a| accept.iter().any(|t| a == format!("Bearer {t}")));
-                if authorized {
-                    http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/json")
-                        .body(axum::body::Body::from(body))
-                        .expect("response")
-                } else {
-                    http::Response::builder()
-                        .status(401)
-                        .body(axum::body::Body::from(
-                            r#"{"type":"error","error":{"type":"authentication_error"}}"#,
-                        ))
-                        .expect("response")
-                }
+                bearer_response(auth.as_deref(), accept, body)
+            }
+            Scripted::OkSseHeld { first, go, last } => {
+                let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+                tokio::spawn(async move {
+                    let _ = tx.send(Ok(first.into())).await;
+                    go.notified().await;
+                    let _ = tx.send(Ok(last.into())).await;
+                });
+                let body = tokio_stream::wrappers::ReceiverStream::new(rx);
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from_stream(body))
+                    .expect("response")
             }
         }
     }
@@ -5537,6 +5240,19 @@ mod tests {
         }
     }
 
+    /// The daemon's state without any of its files: a driven request must never
+    /// touch the user's own config or the logs under `~/.local/state/llmux`.
+    fn state_without_files(config: Config) -> AppState {
+        let pool = AccountPool::new(&config.accounts);
+        let mut state = AppState::new(config, pool, None, None).expect("state");
+        state.config_path = None;
+        state.activity_log_path = None;
+        state.raw_io_path = None;
+        state.codex_trace_path = None;
+        state.usage_control_state_path = None;
+        state
+    }
+
     fn test_state(upstream: &str, accounts: Vec<AccountConfig>) -> AppState {
         let mut config = Config {
             upstream: upstream.to_string(),
@@ -5546,14 +5262,7 @@ mod tests {
         // Idle probing is always-on by default (#45); left enabled it would
         // spawn background max_tokens=1 probes that race this test's upstream.
         config.proxy.idle_probe.enabled = false;
-        let pool = AccountPool::new(&config.accounts);
-        let mut state = AppState::new(config, pool, None, None).expect("state");
-        state.config_path = None; // never touch the real user config in tests
-                                  // Never touch the user's real persistence logs in tests (same isolation
-                                  // discipline as `config_path`): a driven request must not append to the
-                                  // real activity / raw-io files under `~/.local/state/llmux`.
-        state.activity_log_path = None;
-        state.raw_io_path = None;
+        let state = state_without_files(config);
         state
             .pool
             .evaluate(None, &state.select_params(), SystemTime::now());
@@ -5670,44 +5379,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The raw store can be switched while a request waits for its answer. The
-    /// switch at the end decides, and what went upstream is there by then.
+    /// Two Codex accounts and a raw store of their own.
+    async fn codex_with_raw_store(shared: &MockShared, on: bool) -> (AppState, std::path::PathBuf) {
+        let mut state = two_codex_accounts(shared).await;
+        let dir = std::env::temp_dir().join(format!("llmux-switch-{}", ulid::Ulid::new()));
+        let path = dir.join("raw-io.jsonl");
+        state.raw_io_path = Some(path.clone());
+        let live = &state.settings_live.raw_io_enabled;
+        live.store(on, std::sync::atomic::Ordering::Relaxed);
+        (state, path)
+    }
+
+    /// Once the raw store is off nothing is written, whoever waits for an answer
+    /// that is on its way by then.
     #[tokio::test]
     async fn the_raw_switch_counts_when_the_answer_is_there() {
-        const ANSWER: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n";
-        for (wire, on) in [
-            (Wire::MessagesJson, false),
-            (Wire::ResponsesJson, false),
-            (Wire::ResponsesJson, true),
-        ] {
+        const CREATED: &str =
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n";
+        for wire in WIRES {
             let shared = MockShared::default();
-            let mut state = two_codex_accounts(&shared).await;
-            let dir = std::env::temp_dir().join(format!("llmux-switch-{}", ulid::Ulid::new()));
-            let path = dir.join("raw-io.jsonl");
-            state.raw_io_path = Some(path.clone());
-            let live = state.settings_live.clone();
-            let switch = move |to| {
-                let order = std::sync::atomic::Ordering::Relaxed;
-                live.raw_io_enabled.store(to, order);
+            let (state, path) = codex_with_raw_store(&shared, true).await;
+            let go = Arc::new(tokio::sync::Notify::new());
+            let held = Scripted::OkSseHeld {
+                first: CREATED,
+                go: go.clone(),
+                last: CODEX_DONE,
             };
-            switch(!on);
-            let script = Scripted::RequireBearerAfterHook {
-                accept: &["at-a"],
-                body: ANSWER,
-                hook: Hook(Arc::new(move || switch(on))),
+            shared.script.lock().expect("lock").push_back(held);
+            let off = || {
+                let live = &state.settings_live.raw_io_enabled;
+                live.store(false, std::sync::atomic::Ordering::Relaxed);
+                go.notify_one();
             };
-            shared.script.lock().expect("lock").push_back(script);
-            let response = forward(&state, codex_request(wire, "gpt-6.2-sol", &[])).await;
+            let asked = forward(&state, codex_request(wire, "gpt-6.2-sol", &[]));
+            let response = if matches!(wire, Wire::ClaudeCode | Wire::CodexCli) {
+                let response = asked.await;
+                off();
+                response
+            } else {
+                // The answer comes in one piece, so nothing says when its headers
+                // are there. A tenth of a second is long enough for them.
+                let later = async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    off();
+                };
+                tokio::join!(asked, later).0
+            };
             assert_eq!(response.status(), StatusCode::OK, "{wire:?}");
+            // The body ends after the record would have been written.
             let _ = response_body(response).await;
             let records = crate::proxy::raw_io::load_all(&path);
-            assert_eq!(records.len(), usize::from(on), "{wire:?}");
-            for record in records {
-                let upstream = record.upstream.expect("both sides");
-                assert!(upstream.request_body.expect("sent").contains("\"input\""));
-            }
-            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(records.len(), 0, "{wire:?}");
+            let _ = std::fs::remove_dir_all(path.parent().expect("a folder of its own"));
         }
+    }
+
+    /// Switched on while a native client waits, the record still has both sides.
+    #[tokio::test]
+    async fn what_went_upstream_is_there_when_the_raw_store_is_switched_on() {
+        let shared = MockShared::default();
+        let (state, path) = codex_with_raw_store(&shared, false).await;
+        let live = state.settings_live.clone();
+        let on = move || {
+            let order = std::sync::atomic::Ordering::Relaxed;
+            live.raw_io_enabled.store(true, order);
+        };
+        let script = Scripted::RequireBearerAfterHook {
+            accept: &["at-a"],
+            body: CODEX_DONE,
+            hook: Hook(Arc::new(on)),
+        };
+        shared.script.lock().expect("lock").push_back(script);
+        let request = codex_request(Wire::ResponsesJson, "gpt-6.2-sol", &[]);
+        let response = forward(&state, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let records = crate::proxy::raw_io::load_all(&path);
+        let [record] = &records[..] else {
+            panic!("{records:?}");
+        };
+        let upstream = record.upstream.as_ref().expect("both sides");
+        let sent = upstream.request_body.as_ref().expect("sent");
+        assert!(sent.contains("\"input\""), "{sent}");
+        let _ = std::fs::remove_dir_all(path.parent().expect("a folder of its own"));
     }
 
     #[tokio::test]
@@ -6209,6 +5962,9 @@ mod tests {
         Wire::ResponsesJson,
     ];
 
+    /// The shortest whole answer.
+    const CODEX_DONE: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[]}}\n\n";
+
     /// A turn that sends `kept` back the way the client was given it.
     fn codex_request(wire: Wire, model: &str, kept: &[&str]) -> axum::extract::Request {
         if matches!(wire, Wire::CodexCli | Wire::ResponsesJson) {
@@ -6310,6 +6066,249 @@ mod tests {
             .find_map(|lead| Some(body.rsplit_once(lead)?.1.split_once('"')?.0.to_string()));
         let last = bearers(shared).pop().expect("an upstream call");
         (last.trim_start_matches("Bearer at-").to_string(), given)
+    }
+
+    /// The one request log in `dir`, once it is written.
+    async fn request_log(dir: &std::path::Path) -> String {
+        for _ in 0..500 {
+            let mut files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+            if let Some(file) = files.next() {
+                let text = std::fs::read_to_string(file.path()).unwrap_or_default();
+                if !text.is_empty() {
+                    assert!(files.next().is_none(), "one log for one request");
+                    return text;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no request log");
+    }
+
+    /// However a Codex answer goes back, it ends one activity row, frees the
+    /// account, and leaves one request log and one raw record of both sides that
+    /// names who served.
+    #[tokio::test]
+    async fn every_wire_ends_with_one_row_one_log_and_one_record() {
+        for wire in WIRES {
+            let shared = MockShared::default();
+            let script = codex_thought("sealed");
+            shared.script.lock().expect("lock").push_back(script);
+            let mut state = two_codex_accounts(&shared).await;
+            let dir = std::env::temp_dir().join(format!("llmux-wire-{}", ulid::Ulid::new()));
+            let path = dir.join("raw-io.jsonl");
+            state.raw_io_path = Some(path.clone());
+            let logs = dir.join("logs");
+            let logger = crate::proxy::logging::RequestLogger::new(logs.clone());
+            state.logger = Some(Arc::new(logger.expect("log folder")));
+            let (events, mut rows) = tokio::sync::mpsc::channel(64);
+            state.events = Some(events);
+
+            let request = codex_request(wire, "gpt-6.2-sol", &[]);
+            let response = forward(&state, request).await;
+            assert_eq!(response.status(), StatusCode::OK, "{wire:?}");
+            let mut headers = redacted_header_pairs(response.headers());
+            let got = String::from_utf8(response_body(response).await).expect("text");
+
+            // The end of a stream is booked after its last byte.
+            let row = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let row = rows.recv().await.expect("a row");
+                    if matches!(row, ActivityEvent::RequestFinished { .. }) {
+                        break row;
+                    }
+                }
+            });
+            let ActivityEvent::RequestFinished {
+                account,
+                status,
+                tokens,
+                aborted,
+                ..
+            } = row.await.expect("the row ends")
+            else {
+                unreachable!()
+            };
+            assert_eq!(account.as_deref(), Some("a"), "{wire:?}");
+            assert_eq!((status, aborted), (200, false), "{wire:?}");
+            let tokens = tokens.expect("measured");
+            assert_eq!((tokens.input, tokens.output), (9, 3));
+
+            let log = request_log(&logs).await;
+            let mut rest = log.as_str();
+            for section in [
+                "=== REQUEST BODY (",
+                "=== REQUEST (account: a, switches: 0) ===",
+                "=== RESPONSE 200 OK",
+                "=== RESPONSE BODY (",
+            ] {
+                let (_, after) = rest.split_once(section).expect(section);
+                rest = after;
+            }
+            assert!(rest.contains("\"ok\""), "{wire:?}: the answer's text");
+
+            let mut records = Vec::new();
+            for _ in 0..500 {
+                records = crate::proxy::raw_io::load_all(&path);
+                if !records.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let [record] = &records[..] else {
+                panic!("{wire:?}: {} records", records.len());
+            };
+            assert_eq!(record.response_body, got, "{wire:?}");
+            assert_eq!(record.status, Some(200));
+            assert_eq!(record.group.as_deref(), Some("codex"));
+            assert_eq!(record.model.as_deref(), Some("gpt-6.2-sol"));
+            assert_eq!(record.account.as_deref(), Some("a"), "{wire:?}");
+            assert_eq!(record.pool.as_deref(), Some("shared"), "{wire:?}");
+            let mut sent = record.response_headers.clone().expect("captured");
+            sent.sort();
+            headers.sort();
+            assert_eq!(sent, headers, "{wire:?}: what the client got");
+            let upstream = record.upstream.as_ref().expect("both sides");
+            let body = |body: &Option<String>| body.clone().expect("captured");
+            assert!(body(&upstream.request_body).contains("\"input\""));
+            assert!(body(&upstream.response_body).contains("response.completed"));
+            let headers = upstream.response_headers.as_ref().expect("captured");
+            assert!(headers.iter().any(|(name, _)| name == "content-type"));
+
+            let in_use = || {
+                let accounts = state.pool.snapshot().accounts;
+                accounts.iter().map(|a| a.in_flight).sum::<u32>()
+            };
+            for _ in 0..500 {
+                if in_use() == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(in_use(), 0, "{wire:?}");
+            assert!(
+                !std::iter::from_fn(|| rows.try_recv().ok())
+                    .any(|e| matches!(e, ActivityEvent::RequestFinished { .. })),
+                "{wire:?}: one row"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The client got a 200 and half an answer. The row says that the provider
+    /// failed, and the log why.
+    #[tokio::test]
+    async fn a_stream_that_breaks_off_is_a_failure_with_a_reason() {
+        let shared = MockShared::default();
+        let started = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n";
+        let cut = Scripted::OkSse { body: started };
+        shared.script.lock().expect("lock").push_back(cut);
+        let mut state = two_codex_accounts(&shared).await;
+        let logs = std::env::temp_dir().join(format!("llmux-cut-{}", ulid::Ulid::new()));
+        let logger = crate::proxy::logging::RequestLogger::new(logs.clone());
+        state.logger = Some(Arc::new(logger.expect("log folder")));
+        let (events, mut rows) = tokio::sync::mpsc::channel(64);
+        state.events = Some(events);
+        let request = codex_request(Wire::CodexCli, "gpt-6.2-sol", &[]);
+        let response = forward(&state, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response_body(response).await;
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let row = rows.recv().await.expect("a row");
+                if let ActivityEvent::RequestFinished {
+                    status, aborted, ..
+                } = row
+                {
+                    break (status, aborted);
+                }
+            }
+        });
+        assert_eq!(ended.await.expect("the row ends"), (200, true));
+        let log = request_log(&logs).await;
+        assert!(log.contains("=== ERROR ===\nstream aborted: Responses stream ended"));
+        let _ = std::fs::remove_dir_all(&logs);
+    }
+
+    /// The trace (`codex.trace`) answers "did it hang or complete?" for a stream,
+    /// too, and does not blame the provider when the client left.
+    #[tokio::test]
+    async fn the_trace_says_how_a_converted_stream_ended() {
+        let delta = |i| {
+            let event = serde_json::json!({"type": "response.output_text.delta",
+                "delta": format!("chunk {i}")});
+            format!("event: response.output_text.delta\ndata: {event}\n\n")
+        };
+        let long = Scripted::OkSseOwned {
+            body: (0..64).map(delta).collect(),
+        };
+        let failed = Scripted::OkSse {
+            body: "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"boom\"}}}\n\n",
+        };
+        let dir = std::env::temp_dir().join(format!("llmux-trace-{}", ulid::Ulid::new()));
+        let path = dir.join("codex-trace.jsonl");
+        for (nth, (script, reads, outcome)) in [
+            (codex_thought("sealed"), true, "completed"),
+            (failed, true, "error"),
+            (long, false, "client_disconnect"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let shared = MockShared::default();
+            shared.script.lock().expect("lock").push_back(script);
+            let mut state = two_codex_accounts(&shared).await;
+            state.codex_trace_path = Some(path.clone());
+            let request = codex_request(Wire::ClaudeCode, "gpt-6.2-sol", &[]);
+            let response = forward(&state, request).await;
+            if reads {
+                let _ = response_body(response).await;
+            } else {
+                drop(response);
+            }
+            // Each request adds its line to the ones before it.
+            let mut lines = Vec::new();
+            for _ in 0..500 {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                lines = text.lines().map(str::to_string).collect();
+                if lines.len() > nth {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(lines.len(), nth + 1);
+            let line: serde_json::Value = serde_json::from_str(&lines[nth]).expect("json");
+            assert_eq!(line["outcome"]["type"], outcome, "{line}");
+            assert_eq!(line["model"], "gpt-6.2-sol");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// llmux's own refusal is nobody's answer: its record names no account and has
+    /// no upstream half, whoever was asked before.
+    #[tokio::test]
+    async fn a_refusal_of_llmux_is_not_on_record_as_the_upstreams() {
+        let shared = MockShared::default();
+        let limited = Scripted::Rate {
+            retry_after: Some(1800),
+        };
+        let script = [limited.clone(), limited];
+        shared.script.lock().expect("lock").extend(script);
+        let mut state = two_codex_accounts(&shared).await;
+        let dir = std::env::temp_dir().join(format!("llmux-refusal-{}", ulid::Ulid::new()));
+        let path = dir.join("raw-io.jsonl");
+        state.raw_io_path = Some(path.clone());
+        let request = codex_request(Wire::CodexCli, "gpt-6.2-sol", &[]);
+        let response = forward(&state, request).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(bearers(&shared).len(), 2, "both were asked");
+        let records = crate::proxy::raw_io::load_all(&path);
+        let [record] = &records[..] else {
+            panic!("{} records", records.len());
+        };
+        assert_eq!(record.status, Some(429));
+        assert_eq!((&record.account, &record.pool), (&None, &None));
+        assert_eq!(record.upstream, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -6438,6 +6437,53 @@ mod tests {
             "short wait does not park"
         );
         assert_eq!(state.pool.shared_current(), Some(AccountId("a".into())));
+    }
+
+    /// Waiting for an account does not count as using it: the scheduler and the
+    /// dashboard would see work where there is none.
+    #[tokio::test]
+    async fn an_account_is_free_while_a_request_waits_out_its_429() {
+        let shared = MockShared::default();
+        let wait = Scripted::Rate {
+            retry_after: Some(1),
+        };
+        shared.script.lock().expect("lock").push_back(wait);
+        let upstream = spawn_mock(shared.clone()).await;
+        let state = test_state(&upstream, vec![oauth_account("a", "at-a")]);
+        let request = {
+            let state = state.clone();
+            tokio::spawn(async move { forward(&state, client_request("{}")).await.status() })
+        };
+        let freed = async {
+            while bearers(&shared).is_empty() || state.pool.snapshot().accounts[0].in_flight > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let freed = tokio::time::timeout(Duration::from_secs(10), freed);
+        freed.await.expect("asked, then free");
+        assert_eq!(bearers(&shared).len(), 1, "still waiting");
+        assert_eq!(request.await.expect("no panic"), StatusCode::OK);
+        assert_eq!(bearers(&shared).len(), 2);
+    }
+
+    /// "In a moment" is believed twice. The third time the account rests and
+    /// another one is asked.
+    #[tokio::test]
+    async fn the_third_short_429_in_a_row_moves_to_another_account() {
+        let shared = MockShared::default();
+        let soon = Scripted::Rate {
+            retry_after: Some(1),
+        };
+        shared
+            .script
+            .lock()
+            .expect("lock")
+            .extend([soon.clone(), soon.clone(), soon]);
+        let state = two_accounts(&shared).await;
+        let answer = forward(&state, client_request("{}")).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let asked = ["a", "a", "a", "b"].map(|account| format!("Bearer at-{account}"));
+        assert_eq!(bearers(&shared), asked);
     }
 
     #[tokio::test]
@@ -6970,6 +7016,74 @@ mod tests {
             text.contains("temporarily rate-limiting"),
             "transient wording expected, got: {text}"
         );
+    }
+
+    /// A pool that never recovers is waited for as long as the budget lasts, not
+    /// forever.
+    #[test]
+    fn waits_for_a_cooldown_end_with_the_budget() {
+        let state = test_state("http://127.0.0.1:9", vec![oauth_account("a", "at-a")]);
+        let mut ctx = ctx_for_group("claude-opus-4-8", BackendGroup::Claude);
+        let mut tries = Tries::new(false, 1);
+        let mut wait = || {
+            let info = ExhaustInfo {
+                retry_after: None,
+                kind: select::ExhaustionKind::CooldownBlocked {
+                    min_expiry: Duration::from_secs(3),
+                    upstream_mandated: false,
+                },
+                eligible: 1,
+            };
+            limits::no_lease(&state, &mut ctx, &mut tries, info)
+        };
+        for _ in 0..6 {
+            assert_eq!(wait().ok(), Some(Duration::from_secs(3)));
+        }
+        let answer = wait().expect_err("a seventh is more than 20 seconds");
+        assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    /// Claude Code asks "quota" when a session starts, only for the limit headers,
+    /// and asks again by itself. One account gets the question, and nobody waits
+    /// (2026-07-15: each session start left a 429 row on every account).
+    #[tokio::test]
+    async fn a_quota_ping_asks_one_account_and_never_waits() {
+        const PING: &str = r#"{"model":"claude-fable-5","max_tokens":1,
+            "messages":[{"role":"user","content":"quota"}]}"#;
+        let shared = MockShared::default();
+        let limited = Scripted::Rate { retry_after: None };
+        shared.script.lock().expect("lock").push_back(limited);
+        let state = two_accounts(&shared).await;
+        let answer = forward(&state, client_request(PING)).await;
+        assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(bearers(&shared).len(), 1, "not the second account");
+
+        // A wait the provider names is told to the client.
+        let shared = MockShared::default();
+        let limited = Scripted::Rate {
+            retry_after: Some(1800),
+        };
+        shared.script.lock().expect("lock").push_back(limited);
+        let state = two_accounts(&shared).await;
+        let answer = forward(&state, client_request(PING)).await;
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!((1_790..=1_800).contains(&retry_after_secs(&answer)));
+        assert_eq!(bearers(&shared).len(), 1);
+
+        // Both cool down, for one more second: worth a wait for a real request.
+        let shared = MockShared::default();
+        let state = two_accounts(&shared).await;
+        for account in ["a", "b"] {
+            state.pool.record_429_classified(
+                &AccountId(account.into()),
+                None,
+                Some("claude-fable-5"),
+                SystemTime::now() - Duration::from_secs(7),
+            );
+        }
+        let answer = forward(&state, client_request(PING)).await;
+        assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+        assert!(bearers(&shared).is_empty());
     }
 
     #[test]
@@ -7544,15 +7658,60 @@ mod tests {
         assert!(class.us_inference, "{class:?}");
     }
 
-    /// Drive one JSON request through the proxy and return its finished
-    /// event, classified as the dashboard hub records it.
+    /// The Messages JSON `whole` as the API streams it.
+    fn as_stream(whole: &str) -> String {
+        let whole: serde_json::Value = serde_json::from_str(whole).expect("json");
+        let mut start = whole.clone();
+        start["content"] = serde_json::json!([]);
+        start["usage"] = serde_json::json!({
+            "input_tokens": whole["usage"]["input_tokens"], "output_tokens": 1});
+        let mut events = vec![serde_json::json!({"type": "message_start", "message": start})];
+        for (index, block) in whole["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            events.push(
+                serde_json::json!({"type": "content_block_start", "index": index,
+                "content_block": block}),
+            );
+            events.push(serde_json::json!({"type": "content_block_stop", "index": index}));
+        }
+        events.push(serde_json::json!({"type": "message_delta",
+            "delta": {"stop_reason": whole["stop_reason"]}, "usage": whole["usage"]}));
+        events.push(serde_json::json!({"type": "message_stop"}));
+        events
+            .iter()
+            .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap_or("")))
+            .collect()
+    }
+
+    /// Drive one request through the proxy, answered with `response` and once more
+    /// with the same answer as a stream. Both must book the same; returns the
+    /// finished event, classified as the dashboard hub records it.
     async fn finished_through_proxy(response: &'static str, request: &str) -> ActivityEvent {
+        let whole = finished_with(Scripted::Ok { body: response }, request).await;
+        let body = as_stream(response);
+        let streamed = finished_with(Scripted::OkSseOwned { body }, request).await;
+        let booked = |event: &ActivityEvent| match event {
+            ActivityEvent::RequestFinished {
+                model,
+                tokens,
+                fast,
+                sub_usage,
+                price_class,
+                ..
+            } => format!("{model:?} {tokens:?} {fast:?} {sub_usage:?} {price_class:?}"),
+            _ => unreachable!(),
+        };
+        assert_eq!(booked(&whole), booked(&streamed), "whole and streamed");
+        streamed
+    }
+
+    async fn finished_with(answer: Scripted, request: &str) -> ActivityEvent {
         let shared = MockShared::default();
-        shared
-            .script
-            .lock()
-            .expect("lock")
-            .push_back(Scripted::Ok { body: response });
+        shared.script.lock().expect("lock").push_back(answer);
         let upstream = spawn_mock(shared.clone()).await;
         let mut state = test_state(&upstream, vec![oauth_account("a", "at-a")]);
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
@@ -7716,12 +7875,11 @@ mod tests {
             BODY_LOG_LIMIT,
             0,
             |_: &str| {},
-            move |usage, excerpt, delivered, received, error, converter, timing| {
+            move |usage, excerpt, delivered, received, error, _, timing| {
                 let _ = tx.send(StreamEnd {
                     usage,
                     timing,
                     error,
-                    unconverted: converter.error_message().is_some(),
                     excerpt: ("test", excerpt),
                     delivered,
                     received: Some(received),
@@ -7762,11 +7920,8 @@ mod tests {
         let body = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"boom\"}}}\n\n".to_string();
         let end = run_transform(body, false).await;
         assert!(!end.timing.client_gone);
-        assert!(
-            end.unconverted,
-            "protocol failure preserved by the converter"
-        );
-        assert!(end.provider_failed());
+        assert!(end.error.is_none(), "the transport is fine");
+        assert!(end.provider_failed(), "the converter says so to the client");
         assert!(
             end.timing.first_content.is_none(),
             "no content delta before the failure"
@@ -7790,6 +7945,9 @@ mod tests {
         body.push_str(
             "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n",
         );
+        // The same when the one thing it did not take was the whole answer.
+        let whole = run_transform(CODEX_DONE.into(), true).await;
+        assert!(whole.timing.client_gone);
         let mut end = run_transform(body, true).await;
         assert!(end.timing.client_gone, "the receiver was dropped");
         assert_eq!(
@@ -7800,16 +7958,14 @@ mod tests {
         // Whatever the converter thinks of the truncation WE caused, a client
         // disconnect is never a provider failure (RequestFinished.aborted).
         end.error = Some("broken off".into());
-        end.unconverted = true;
         end.timing.saw_error_event = true;
         assert!(!end.provider_failed());
-        // Each of the three alone is one while the client is there.
+        // Each of the two alone is one while the client is there.
         end.timing.client_gone = false;
-        for one in 0..3 {
-            end.error = (one == 0).then(|| "broken off".into());
-            end.unconverted = one == 1;
-            end.timing.saw_error_event = one == 2;
-            assert!(end.provider_failed(), "signal {one}");
+        for event in [false, true] {
+            end.error = (!event).then(|| "broken off".into());
+            end.timing.saw_error_event = event;
+            assert!(end.provider_failed(), "event {event}");
         }
     }
 
@@ -8160,11 +8316,7 @@ mod tests {
         config.gemini.upstream = upstream.to_string();
         config.gemini.token_url = format!("{upstream}/gemini-token");
         config.proxy.idle_probe.enabled = false;
-        let pool = AccountPool::new(&config.accounts);
-        let mut state = AppState::new(config, pool, None, None).expect("state");
-        state.config_path = None;
-        state.activity_log_path = None;
-        state.raw_io_path = None;
+        let mut state = state_without_files(config);
         state.gemini_oauth = None;
         state
             .pool
@@ -8233,6 +8385,21 @@ mod tests {
             "no upstream call"
         );
         assert!(state.pool.snapshot().accounts[0].healthy, "never benched");
+    }
+
+    /// A token that is about to expire serves for as long as it is good.
+    #[tokio::test]
+    async fn gemini_token_still_good_serves_without_an_oauth_client() {
+        let shared = MockShared::default();
+        let upstream = spawn_mock(shared.clone()).await;
+        let state = unconfigured_gemini_state(&upstream, now_epoch_ms() + 60_000);
+
+        let _ = forward(&state, gemini_request()).await;
+
+        let seen = shared.seen.lock().expect("lock").clone();
+        assert_eq!(seen.len(), 1, "the request itself, no token grant");
+        assert_ne!(seen[0].path, "/gemini-token");
+        assert_eq!(seen[0].authorization.as_deref(), Some("Bearer at-g"));
     }
 
     /// A gemini 401 asks for ONE forced refresh; without the OAuth client
@@ -8328,12 +8495,7 @@ mod tests {
         };
         config.proxy.idle_probe.enabled = false;
         configure(&mut config);
-        let pool = AccountPool::new(&config.accounts);
-        let mut state = AppState::new(config, pool, None, None).expect("state");
-        state.config_path = None;
-        state.activity_log_path = None;
-        state.raw_io_path = None;
-        state
+        state_without_files(config)
     }
 
     /// `request` as the auth gate hands it on for tenant `id`.
@@ -8895,17 +9057,118 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A request that cannot go on is one row, never left open, and an answer that
+    /// its client can read.
+    #[tokio::test]
+    async fn a_refused_request_is_one_row_and_speaks_the_clients_protocol() {
+        use axum::body::Body;
+        let big = format!(r#"{{"model":"m","input":"{}"}}"#, "x".repeat(200));
+        let big = || Body::from(big.clone());
+        let limit = "request body exceeds the 100-byte limit";
+        let part = Ok(Bytes::from_static(b"{"));
+        let broken = tokio_stream::iter([part, Err(std::io::Error::other("reset"))]);
+        for (path, body, status, answer) in [
+            (
+                "/v1/messages",
+                big(),
+                413,
+                serde_json::json!({"type": "error",
+                    "error": {"type": "invalid_request_error", "message": limit}}),
+            ),
+            (
+                "/v1/responses",
+                big(),
+                413,
+                serde_json::json!({"error": {"type": "invalid_request_error",
+                    "message": limit, "code": null, "param": null}}),
+            ),
+            (
+                "/v1beta/models/gemini:generateContent",
+                big(),
+                413,
+                serde_json::json!({"error": {"code": 413, "message": limit,
+                    "status": "INVALID_ARGUMENT"}}),
+            ),
+            (
+                "/v1/responses",
+                Body::from(r#"{"model":"m","input":5}"#),
+                400,
+                serde_json::json!({"error": {"type": "invalid_request_error",
+                    "message": "input must be a string or array", "code": null,
+                    "param": null}}),
+            ),
+            (
+                "/v1/responses",
+                Body::from_stream(broken),
+                400,
+                serde_json::json!({"error": {"type": "invalid_request_error",
+                    "message": "failed to read request body: reset", "code": null,
+                    "param": null}}),
+            ),
+        ] {
+            let mut state = test_state("http://127.0.0.1:9", vec![oauth_account("a", "at-a")]);
+            state.config.proxy.max_request_bytes = 100;
+            let (events, mut rows) = tokio::sync::mpsc::channel(64);
+            state.events = Some(events);
+            let mut request = client_request("").map(|_| body);
+            *request.uri_mut() = path.parse().expect("uri");
+            let response = forward(&state, request).await;
+            assert_eq!(response.status().as_u16(), status, "{path}");
+            let got: serde_json::Value =
+                serde_json::from_slice(&response_body(response).await).expect("json");
+            assert_eq!(got, answer, "{path}");
+            let rows: Vec<ActivityEvent> = std::iter::from_fn(|| rows.try_recv().ok()).collect();
+            let [ActivityEvent::RequestFinished {
+                status: ended,
+                account: None,
+                ..
+            }] = &rows[..]
+            else {
+                panic!("{path}: {rows:?}");
+            };
+            assert_eq!(*ended, status, "{path}");
+        }
+    }
+
+    /// A retry can land on another backend. When that one refuses the request, the
+    /// answer must not name what the first one would have lost.
+    #[test]
+    fn a_refusal_does_not_name_the_losses_of_an_earlier_attempt() {
+        let state = test_state("http://127.0.0.1:9", vec![]);
+        let mut ctx = ctx_for_group("grok-4.7", BackendGroup::Grok);
+        let input = serde_json::json!({"model": "grok-4.7", "input": 5});
+        ctx.native = Some(ingress::NativeInput::Responses(input));
+        let mut earlier = responses_request::CompatibilityReport::default();
+        earlier.omit("text.format");
+        ctx.compatibility = Some(earlier);
+        let grok = BackendGroup::Grok;
+        let refused = outgoing::messages_of(&state, &mut ctx, grok, &AccountId("a".into()), None);
+        let status = refused.err().map(|answer| answer.status());
+        assert_eq!(status, Some(StatusCode::BAD_REQUEST));
+        assert!(ctx.compatibility.is_none());
+    }
+
     /// What a backend cannot take is refused before the request gets this far.
     /// Should the builder find it all the same, it is still the client's 400, and
     /// any other failure llmux's own 502.
-    #[test]
-    fn a_request_that_cannot_be_built_says_whose_fault_it_is() {
+    #[tokio::test]
+    async fn a_request_that_cannot_be_built_says_whose_fault_it_is() {
         let state = test_state("http://127.0.0.1:9", vec![]);
         let codex = codex_account("a", "at-a").credential;
         let hi = serde_json::json!([{"role": "user", "content": "hi"}]);
-        for (credential, messages, status) in [
-            (&codex, "no list".into(), StatusCode::BAD_REQUEST),
-            (&oauth_credential("at-a"), hi, StatusCode::BAD_GATEWAY),
+        for (credential, messages, status, kind) in [
+            (
+                &codex,
+                "no list".into(),
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+            ),
+            (
+                &oauth_credential("at-a"),
+                hi,
+                StatusCode::BAD_GATEWAY,
+                "proxy_error",
+            ),
         ] {
             let mut ctx = ctx_for_group("gpt-6.2-sol", BackendGroup::Codex);
             let body = serde_json::json!({"model": "gpt-6.2-sol", "messages": messages});
@@ -8918,7 +9181,11 @@ mod tests {
                 Some(body),
                 None,
             );
-            assert_eq!(built.err().map(|answer| answer.status()), Some(status));
+            let answer = *built.err().expect("not built");
+            assert_eq!(answer.status(), status);
+            let answer: serde_json::Value =
+                serde_json::from_slice(&response_body(answer).await).expect("json");
+            assert_eq!(answer["error"]["type"], kind, "{answer}");
         }
     }
 
@@ -8934,6 +9201,14 @@ mod tests {
             api_key,
             label: "or".into(),
         };
+        let gemini = AccountCredential::Gemini {
+            email: "g@example.com".into(),
+            access_token: "at\nbroken".into(),
+            refresh_token: "rt".into(),
+            expires_at_ms: far_future_ms(),
+            project_id: "proj-1".into(),
+            last_refresh_ms: None,
+        };
         let responses = r#"{"model":"or-free","input":"hi"}"#;
         for (credential, path, body) in [
             (claude, "/v1/messages", OPUS),
@@ -8945,12 +9220,21 @@ mod tests {
                 "/v1/responses",
                 r#"{"model":"gpt-6.2-sol","input":"hi"}"#,
             ),
+            // The same for agy on its own.
+            (
+                gemini,
+                "/v1beta/models/neon:streamGenerateContent",
+                r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            ),
         ] {
             let account = AccountConfig {
                 name: "a".into(),
                 credential,
             };
-            let mut state = test_state("http://127.0.0.1:9", vec![account]);
+            let nowhere = "http://127.0.0.1:9";
+            let mut state = pool_state(nowhere, vec![account], |c| {
+                c.gemini.upstream = nowhere.into()
+            });
             let (tx, mut rx) = tokio::sync::mpsc::channel(64);
             state.events = Some(tx);
             let mut request = client_request(body);
@@ -9210,6 +9494,32 @@ mod tests {
             .is_some_and(|m| m.contains("outside the request's walk")));
         assert!(check(&key, &key.pool, BackendGroup::Codex)
             .is_some_and(|m| m.contains("but request routed to")));
+    }
+
+    #[test]
+    fn a_misrouted_lease_is_an_error_and_never_served() {
+        let account = oauth_account("s", "at-s");
+        let state = pool_state("http://127.0.0.1:9", vec![account], |_| {});
+        let (group, scope) = (Some(BackendGroup::Claude), select::RequestScope::NonFable);
+        let params = state.select_params();
+        let lease = acquire_lease(&state, group, &params, scope).expect("lease");
+        let mut ctx = ctx_for_group("claude-opus-4-8", BackendGroup::Claude);
+        for (pool, answer) in [
+            (PoolId::shared(), None),
+            (
+                PoolId::for_key("k-1"),
+                Some(StatusCode::INTERNAL_SERVER_ERROR),
+            ),
+        ] {
+            let walk = Walk {
+                order: &[pool],
+                group,
+                scope,
+                params,
+            };
+            let refused = lease::misrouted(&state, &mut ctx, &walk, &lease);
+            assert_eq!(refused.map(|r| r.status()), answer);
+        }
     }
 
     /// A 7d reading for `account` resetting `resets_in` from now.

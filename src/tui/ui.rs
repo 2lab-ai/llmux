@@ -1664,18 +1664,16 @@ fn raw_header_line(name: &str, value: &str) -> Line<'static> {
     ])
 }
 
-/// Header block for one side of the exchange: each captured pair, or a single
-/// dim placeholder when the record predates header capture.
+/// Header block for one side of the exchange: each captured pair, or a single dim
+/// placeholder. A record has none when they would describe other bytes than its own
+/// (`raw_io::Reply`), or when it is older than their capture.
 fn raw_header_lines(headers: Option<&[(String, String)]>) -> Vec<Line<'static>> {
     match headers {
         Some(pairs) if !pairs.is_empty() => {
             pairs.iter().map(|(n, v)| raw_header_line(n, v)).collect()
         }
         Some(_) => vec![Line::from(Span::styled("(no headers)", dim()))],
-        None => vec![Line::from(Span::styled(
-            "(not captured — record predates header capture)",
-            dim(),
-        ))],
+        None => vec![Line::from(Span::styled("(not captured)", dim()))],
     }
 }
 

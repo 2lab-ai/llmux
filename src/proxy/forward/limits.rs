@@ -530,7 +530,7 @@ mod tests {
 
     #[test]
     fn swept_park_refuses_when_mixed_parks_leave_less_than_a_full_sweep_park() {
-        // Issue #199 follow-up: `exhaust_parked` is SHARED by the cooldown-blocked
+        // Issue #199 follow-up: `Tries::parked` is SHARED by the cooldown-blocked
         // grace parks (`should_park_exhausted`, any length up to MAX_EXHAUST_PARK)
         // and the completed-sweep parks, so `already` can land anywhere — here
         // in (11.95s, 12s]. A sweep park lasts `sweep_park_duration()` (8.05s),

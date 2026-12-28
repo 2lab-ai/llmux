@@ -29,6 +29,7 @@ impl Fixture {
         let pool = AccountPool::new(&config.accounts);
         let mut app = AppState::new(config, pool, None, None).unwrap();
         app.config_path = Some(path);
+        app.usage_control_state_path = None;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let service = router(app.clone()).into_make_service_with_connect_info::<SocketAddr>();

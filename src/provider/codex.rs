@@ -2977,7 +2977,7 @@ mod tests {
 
     #[test]
     fn json_body_instead_of_sse_terminates_with_clean_error_event() {
-        // relay_codex trusts every 2xx to be SSE; a plain JSON body yields
+        // The relay trusts every 2xx to be SSE; a plain JSON body yields
         // zero parseable events (the EventBuffer hands the whole document
         // over as one terminal remainder with no `data:` lines). The
         // converter must end the client stream with a clean Anthropic error

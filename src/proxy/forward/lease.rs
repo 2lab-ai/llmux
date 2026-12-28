@@ -3,6 +3,33 @@
 
 use super::*;
 
+/// The client's answer when the leased account is none of the request's lanes'
+/// ([`lease_mismatch`]).
+pub(super) fn misrouted(
+    state: &AppState,
+    ctx: &mut ForwardContext,
+    walk: &Walk<'_>,
+    lease: &AccountLease,
+) -> Option<Response> {
+    let (account, lane, group) = (lease.account_id(), lease.lane(), walk.group);
+    let leased = BackendGroup::from_kind(lease.credential().kind());
+    let pool = lease.account_pool();
+    let mismatch = lease_mismatch(account, lane, pool, leased, group, walk.order)?;
+    tracing::error!(
+        id = ctx.activity_id,
+        %account, ?group, leased_group = ?leased, ?lane,
+        "routing bug: leased account does not match the request's lanes"
+    );
+    ctx.log(format!("routing bug: {mismatch}"));
+    Some(own_error(
+        state,
+        ctx,
+        account,
+        (StatusCode::INTERNAL_SERVER_ERROR, "proxy_error"),
+        "internal routing error: account/group mismatch",
+    ))
+}
+
 /// Tell the log and the activity feed who serves the request (req11: the served
 /// group, model, effort and speed, [`ForwardContext::routed_meta`]). `home`
 /// holds the reasoning that the request sends back.

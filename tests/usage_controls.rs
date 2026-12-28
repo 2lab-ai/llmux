@@ -488,6 +488,7 @@ impl Proxy {
         state.config_path = Some(config_path);
         state.activity_log_path = Some(tmp.path().join("activity.jsonl"));
         state.raw_io_path = Some(tmp.path().join("raw-io.jsonl"));
+        state.codex_trace_path = None;
         // Pending redemption receipts land in the tempdir, NEVER in the user's
         // real ~/.local/state/llmux — same isolation rule as the logs above.
         state.usage_control_state_path =

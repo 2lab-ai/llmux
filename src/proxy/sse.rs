@@ -1397,7 +1397,15 @@ pub trait SseTransform: Send {
         Vec::new()
     }
 
-    /// Upstream ended (cleanly or not) — flush any termination events.
+    /// The answer has had its last event: nothing after it matters to the client
+    /// or to the bill, so neither waits for the connection to end.
+    fn done(&self) -> bool {
+        false
+    }
+
+    /// Upstream ended (cleanly or not) — flush any termination events. An answer
+    /// that is not whole must end with an error event here, unless it had one: the
+    /// relay takes an answer without one for whole.
     fn on_end(&mut self) -> Vec<u8>;
 
     /// Provider measurements, independent of client delivery.
@@ -1412,7 +1420,7 @@ pub trait SseTransform: Send {
 /// the passthrough pump.
 ///
 /// `finish` receives the transform's usage, THREE independent observe-only
-/// buffers, the upstream error if one aborted the stream, the finished
+/// buffers, the upstream error if one cut the answer short, the finished
 /// transform, and the timing, which knows whether the client disconnected:
 /// - `captured` — the first `capture_limit` emitted bytes (short debug log
 ///   excerpt).
@@ -1420,7 +1428,8 @@ pub trait SseTransform: Send {
 ///   full-payload tee).
 /// - `upstream_captured` — the first `raw_capture_limit` UPSTREAM bytes,
 ///   verbatim as they arrived BEFORE transformation (the raw viewer's
-///   api→proxy payload; 4-payload UI-8).
+///   api→proxy payload; 4-payload UI-8). They end with the answer: a `[DONE]`
+///   that comes after it is not waited for.
 ///
 /// The first two are filled from the same emitted output, capped
 /// independently; the third observes the inbound chunks. Each emitted chunk is
@@ -1456,7 +1465,15 @@ where
         let mut timing = StreamTiming::default();
         let mut stream = Box::pin(upstream.bytes_stream());
         'pump: loop {
-            let next = stream.next().await;
+            // A model can think for minutes without a word for the client. When that
+            // one has left, no failed send would tell.
+            let next = tokio::select! {
+                _ = tx.closed() => {
+                    timing.client_gone = true;
+                    break;
+                }
+                next = stream.next() => next,
+            };
             let (chunk, eof) = match next {
                 Some(Ok(chunk)) => {
                     timing.on_chunk();
@@ -1487,11 +1504,13 @@ where
                 capture(&mut captured, &bytes, capture_limit);
                 raw_captured.push(&bytes);
             }
-            if eof {
+            if eof || transform.done() {
                 break;
             }
         }
         timing.on_stream_end();
+        // Asked before `on_end`: only the upstream's own last event counts.
+        let answered = transform.done();
         let tail = Bytes::from(transform.on_end());
         if !tail.is_empty() && !timing.client_gone {
             if tx.send(Ok(tail.clone())).await.is_ok() {
@@ -1502,13 +1521,10 @@ where
                 timing.client_gone = true;
             }
         }
-        // An HTTP body error can discard an SSE failure still queued in
-        // hyper. The finish callback always gets the actual transport error.
-        if let Some(err) = &error {
-            if !timing.client_gone && !timing.saw_error_event {
-                let _ = tx.send(Err(std::io::Error::other(err.clone()))).await;
-            }
-        }
+        // An answer is whole with its last event, whatever the connection does
+        // after that. Before it, the transform has just ended with an error
+        // event: a broken body on top could overtake that event in hyper.
+        let error = error.filter(|_| timing.saw_error_event);
         finish(
             transform.usage(),
             captured,
@@ -1518,8 +1534,29 @@ where
             &transform,
             timing,
         );
+        // Any other stream is dropped here, and that cancels what the client no
+        // longer wants.
+        if answered {
+            drain(stream);
+        }
     });
     axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+}
+
+/// How long [`drain`] waits for the end of a connection. Of 696 recorded answers of
+/// the Codex backend none took more than 0.2 s (2026-12-28). When a provider keeps
+/// its connections open, no more of them are held here than there were answers in
+/// the last second.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Read what comes after an answer. A connection that was not read to its end is
+/// closed, and the next request would have to open a new one.
+pub(super) fn drain<T, E>(
+    mut rest: impl tokio_stream::Stream<Item = Result<T, E>> + Unpin + Send + 'static,
+) {
+    tokio::spawn(tokio::time::timeout(DRAIN, async move {
+        while let Some(Ok(_)) = rest.next().await {}
+    }));
 }
 
 fn capture(captured: &mut Vec<u8>, chunk: &[u8], limit: usize) {
@@ -1690,6 +1727,97 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Not every relayed stream comes through [`crate::proxy::uplink`] with its own
+    /// limit: the Agent SDK's does not.
+    #[tokio::test]
+    async fn a_stream_that_goes_silent_is_given_up() {
+        let silent = tokio_stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b": hi\n\n"))])
+            .chain(tokio_stream::pending());
+        let response = http::Response::new(reqwest::Body::wrap_stream(silent));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let body = passthrough_body(
+            response.into(),
+            64,
+            64,
+            Duration::from_millis(50),
+            |_: &str| {},
+            move |_, bytes, _, error, _| {
+                let _ = tx.send((bytes, error));
+            },
+        );
+        let client = axum::body::to_bytes(body, 64);
+        let client = tokio::time::timeout(Duration::from_secs(5), client).await;
+        assert!(client.expect("not waited for").is_err(), "not an end");
+        let (bytes, error) = rx.await.expect("the relay ends");
+        assert_eq!(bytes, b": hi\n\n");
+        assert_eq!(
+            error.as_deref(),
+            Some("upstream idle timeout: no bytes for 0.05s")
+        );
+    }
+
+    /// A converted answer over a connection that the test holds open.
+    fn over_open_connection(
+        events: &'static [u8],
+    ) -> (
+        tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+        axum::body::Body,
+    ) {
+        let (connection, rest) = tokio::sync::mpsc::channel(1);
+        let stream = tokio_stream::iter([Ok(Bytes::from_static(events))])
+            .chain(tokio_stream::wrappers::ReceiverStream::new(rest));
+        let body = transform_body(
+            http::Response::new(reqwest::Body::wrap_stream(stream)).into(),
+            crate::provider::responses::ResponsesSseConverter::new(),
+            64,
+            0,
+            |_: &str| {},
+            |_, _, _, _, _, _, _| {},
+        );
+        (connection, body)
+    }
+
+    const DONE: &[u8] = b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n";
+    const DELTA: &[u8] = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
+
+    /// The client has its answer, and goes on, while the connection is still open.
+    /// The rest is read all the same, so that the connection is used again, but not
+    /// for long.
+    #[tokio::test]
+    async fn what_follows_an_answer_is_read_without_the_client() {
+        let soon = Duration::from_secs(5);
+        let (connection, body) = over_open_connection(DONE);
+        let client = axum::body::to_bytes(body, 8192);
+        let body = tokio::time::timeout(soon, client)
+            .await
+            .expect("the last event ends it")
+            .expect("body");
+        assert!(body.ends_with(b"data: {\"type\":\"message_stop\"}\n\n"));
+        for _ in 0..3 {
+            let late = Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            connection.send(late).await.expect("somebody reads");
+        }
+        let given_up = tokio::time::timeout(soon, connection.closed());
+        given_up
+            .await
+            .expect("a connection that stays open is let go");
+    }
+
+    /// The client left in the middle of an answer, while the model says nothing.
+    /// Reading on would let the provider finish what nobody wants, at the account's
+    /// cost.
+    #[tokio::test]
+    async fn an_answer_that_nobody_waits_for_is_cancelled() {
+        let (connection, body) = over_open_connection(DELTA);
+        let mut body = body.into_data_stream();
+        body.next().await.expect("an event").expect("bytes");
+        drop(body);
+        let at_once = DRAIN / 2;
+        tokio::time::timeout(at_once, connection.closed())
+            .await
+            .expect("the connection is dropped");
+    }
 
     const MESSAGE_START: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}";
     const MESSAGE_DELTA: &str =
@@ -2056,11 +2184,13 @@ mod tests {
         use crate::provider::responses::ResponsesSseConverter;
         let start = b"data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"r\"}}\n\n";
         let end = br#"data: {"type":"response.completed","sequence_number":1,"response":{"id":"r","status":"completed","output":[{"type":"function_call","call_id":"cut","name":"read","status":"completed","arguments":"{\"note\":\"X\"}"}],"usage":{"input_tokens":23,"output_tokens":7}}}"#;
-        for (reset, invalid, separator) in [
-            (true, false, ""),
-            (false, true, "\n\n"),
-            (false, false, "\r"),
-            (false, false, "\r\r"),
+        for (reset, invalid, separator, valid) in [
+            (true, false, "", false),
+            (false, true, "\n\n", false),
+            (false, false, "\r", false),
+            (false, false, "\r\r", true),
+            // The answer was whole before the connection broke.
+            (true, false, "\n\n", true),
         ] {
             let mut wire = [start.as_slice(), end.as_slice(), separator.as_bytes()].concat();
             if invalid {
@@ -2084,17 +2214,17 @@ mod tests {
                 8192,
                 0,
                 |_: &str| {},
-                move |usage, bytes, _, _, _, converter, _| {
-                    let _ = tx.send((usage, bytes, converter.error_message().is_some()));
+                move |usage, bytes, _, _, error, converter, _| {
+                    let _ = tx.send((usage, bytes, error, converter.error_message().is_some()));
                 },
             );
             let delivered = axum::body::to_bytes(body, 8192)
                 .await
                 .expect("do not hide the SSE failure behind a broken HTTP body");
-            let (usage, bytes, failed) = rx.await.unwrap();
+            let (usage, bytes, error, failed) = rx.await.unwrap();
             assert_eq!(delivered.as_ref(), bytes);
+            assert_eq!(error.is_some(), reset && !valid, "{error:?}");
             let text = std::str::from_utf8(&bytes).unwrap();
-            let valid = separator == "\r\r";
             assert_eq!(text.contains("\"cut\""), valid, "{text}");
             assert_eq!(text.matches("event: error").count(), usize::from(!valid));
             assert_eq!(failed, !valid);

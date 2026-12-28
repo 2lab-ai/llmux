@@ -259,7 +259,7 @@ pub struct SettingsLive {
 }
 
 impl SettingsLive {
-    fn from_config(config: &Config) -> Self {
+    pub(super) fn from_config(config: &Config) -> Self {
         Self {
             tui_effects: AtomicBool::new(config.tui_effects),
             tui_theme_new: AtomicBool::new(
@@ -518,6 +518,9 @@ pub struct AppState {
     /// `None` disables capture. Tests override the state-dir default with a
     /// temporary path to keep requests out of the user's store.
     pub raw_io_path: Option<PathBuf>,
+    /// Codex/Grok/Gemini request trace (`codex.trace`,
+    /// [`super::codex_trace`]). `None` writes none.
+    pub codex_trace_path: Option<PathBuf>,
     /// Activity feed emit side. The proxy / poller / refresher `try_send` and
     /// drop on full — best-effort observability, never backpressure (see
     /// `tui::event`). The matching receiver is folded into [`Self::hub`] by
@@ -723,6 +726,7 @@ impl AppState {
             gemini_oauth: config.gemini.oauth_client().ok(),
             activity_log_path: crate::cli::daemon::activity_log_path(),
             raw_io_path: crate::cli::daemon::raw_io_path(),
+            codex_trace_path: crate::cli::daemon::codex_trace_path(),
             bound_port: Arc::new(AtomicU16::new(config.proxy.port)),
             email_anonymous: Arc::new(AtomicBool::new(config.email_anonymous)),
             settings_live,
@@ -5900,22 +5904,9 @@ async fn shutdown(State(state): State<AppState>) -> Response {
 /// travel upstream.
 async fn oauth_token_relay(State(state): State<AppState>, req: axum::extract::Request) -> Response {
     let (parts, body) = req.into_parts();
-    let body = match axum::body::to_bytes(body, state.config.proxy.max_request_bytes).await {
+    let body = match forward::read_body(body, state.config.proxy.max_request_bytes).await {
         Ok(body) => body,
-        Err(err) => {
-            // Same ingress cap as the main forward path: an over-cap body is
-            // rejected 413 before buffering; a genuine read failure stays 400.
-            if forward::is_length_limit_error(&err) {
-                return relay_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    &format!(
-                        "request body exceeds the {}-byte limit",
-                        state.config.proxy.max_request_bytes
-                    ),
-                );
-            }
-            return relay_error(StatusCode::BAD_REQUEST, &format!("body read failed: {err}"));
-        }
+        Err((status, detail)) => return relay_error(status, &detail),
     };
     let path_query = parts
         .uri

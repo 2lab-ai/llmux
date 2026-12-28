@@ -140,11 +140,23 @@ Besides a normal completion:
   the provider's words and status, and its `retry-after`. Credentials in it are
   masked. An error page that is no JSON is quoted, up to 2,000 characters; until
   2026-12-29 a Responses client only read "llmux upstream failure" there. The
-  message names the provider that served, also for Grok and Gemini.
+  message names the provider that served, also for Grok and Gemini. What llmux
+  refuses itself has the same shape; until 2026-12-29 a Responses client got the
+  Anthropic one for a body over `proxy.max_request_bytes`.
 - **A request that llmux cannot send.** When the request is at fault, the client
   gets a 400 that names the field. When llmux is, as with a stored credential
   that does not fit into a header, it gets a 502 `proxy_error`. Until 2026-12-29
   the Codex CLI got a 400 for both.
+- **A connection that outlives or loses its answer.** An answer from Codex or
+  Grok ends with its last event, as in the Codex CLI. What the connection does
+  after that is not waited for and is no failure. Until 2026-12-29 every step
+  waited for the provider to close the connection, up to
+  `proxy.forward_idle_timeout_secs` when it did not, and an answer in one piece
+  whose connection broke then was a 502.
+- **A client that leaves.** Its answer is cancelled at the provider at once, as
+  in the Codex CLI. Until 2026-12-29 a converted answer went on until there was
+  a word to deliver, so a model that was still thinking used up quota for
+  nobody.
 - **An `error` event from Codex.** Responses clients receive it as sent, and
   the provider's own ending decides the outcome. If the stream stops without
   one, or sends a bare `[DONE]`, llmux adds `response.failed` with the code and

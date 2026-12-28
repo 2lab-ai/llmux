@@ -951,8 +951,10 @@ the configured size/redaction limits.
   is shown on the viewer's last line for 5 seconds. Inside tmux or GNU screen the OSC 52
   escape is wrapped in the multiplexer's passthrough so it reaches your
   terminal (tmux 3.3 or later also needs `set -g allow-passthrough on`).
-- `Esc`/`q`/`Enter` closes. Records written by a daemon predating a field
-  render it as "(not captured)"; passthrough records carry no upstream
+- `Esc`/`q`/`Enter` closes. What a record does not have reads
+  "(not captured)": a field that an older daemon did not store, or the
+  provider's headers where they would describe other bytes
+  ([when](ai-debugger.md#open-it)). Passthrough records carry no upstream
   half by design.
 
 ## Scheduling model

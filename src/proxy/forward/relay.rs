@@ -31,8 +31,6 @@ pub(super) struct StreamEnd {
     pub timing: StreamTiming,
     /// The transport broke, or the stream stopped before its last event.
     pub error: Option<String>,
-    /// The converter could not make a whole message of it.
-    pub unconverted: bool,
     /// The first bytes the client got, for the request log, with a word on what
     /// they are.
     pub excerpt: (&'static str, Vec<u8>),
@@ -43,13 +41,12 @@ pub(super) struct StreamEnd {
 }
 
 impl StreamEnd {
-    /// Whether the PROVIDER failed: a transport break, a message the converter
-    /// could not finish, or an SSE `error` event, which comes under a clean 200.
+    /// Whether the PROVIDER failed: a transport break, or an SSE `error` event
+    /// under a clean 200, which is also how a converter ends half a message.
     /// Never after the client hung up: everything seen then describes our own
     /// cancellation.
     pub fn provider_failed(&self) -> bool {
-        !self.timing.client_gone
-            && (self.error.is_some() || self.unconverted || self.timing.saw_error_event)
+        !self.timing.client_gone && (self.error.is_some() || self.timing.saw_error_event)
     }
 }
 
@@ -58,11 +55,10 @@ impl ForwardContext {
     pub(super) fn take_relay_capture(
         &mut self,
         state: &AppState,
-        account: &AccountId,
         status: StatusCode,
         headers: &HeaderMap,
     ) -> RelayCapture {
-        let mut activity = self.activity(state, Some(account));
+        let mut activity = self.activity(state, self.sent_to.as_ref());
         // A native ingress converts once more. Its row waits for that.
         activity.delivery =
             (self.native.is_some() && status.is_success() && state.events.is_some())
@@ -99,7 +95,7 @@ impl ForwardContext {
 impl RelayCapture {
     /// How much of a stream to keep for the raw record: nothing without one, so
     /// that no relay pins megabytes only to drop them.
-    fn kept(&self) -> usize {
+    pub fn kept(&self) -> usize {
         self.raw.as_ref().map_or(0, |(raw, _)| raw.max_body)
     }
 
@@ -169,6 +165,8 @@ pub(super) async fn relay(
     threaded: Option<Threaded>,
 ) -> Response {
     let headers = sanitize_response_headers(response.headers());
+    // What came with an error status is no turn to go on from, whatever it says.
+    let threaded = threaded.filter(|_| response.status().is_success());
     ctx.log(format!(
         "=== RESPONSE {} ===\n{}",
         response.status(),
@@ -197,10 +195,10 @@ fn relay_stream(
 ) -> Response {
     let account = lease.account_id().clone();
     let status = response.status();
-    ctx.note_answer(response.headers());
-    let relay = ctx.take_relay_capture(state, &account, status, &headers);
+    ctx.note_reply(Some(response.headers()));
+    let relay = ctx.take_relay_capture(state, status, &headers);
     let delivery = relay.activity.delivery.clone();
-    // A thread goes on only from an answer that was read to its end.
+    // A thread goes on from the whole answer.
     let kept = match &threaded {
         Some(_) => relay.kept().max(threads::ANSWER_BYTES),
         None => relay.kept(),
@@ -215,19 +213,18 @@ fn relay_stream(
         Duration::from_secs(state.config.proxy.forward_idle_timeout_secs),
         ctx.note_reasoning(state, &account),
         move |mut usage, excerpt, delivered, error, timing| {
-            // First: the client may already be sending its next turn.
+            // First: the client may already be sending its next turn. With
+            // `message_stop` it has its answer, also when the connection breaks
+            // behind it. Should one ask again, this answer is not in its request,
+            // so nothing goes on from here.
             if let Some(threaded) = threaded {
-                let whole = delivered.total() == delivered.bytes().len();
-                if status.is_success() && error.is_none() && whole {
-                    threaded.record(&account, delivered.bytes(), true);
-                }
+                threaded.record(&account, delivered.bytes(), true);
             }
             usage.mark_sub_speeds(&requested_speed);
             let end = StreamEnd {
                 usage,
                 timing,
                 error,
-                unconverted: false,
                 excerpt: ("streamed", excerpt),
                 delivered,
                 received: None,
@@ -263,7 +260,7 @@ async fn relay_whole(
             return transient_response(&format!("upstream body read failed: {err}"));
         }
     };
-    if let Some(threaded) = threaded.filter(|_| status.is_success()) {
+    if let Some(threaded) = threaded {
         threaded.record(account, &bytes, false);
     }
     if let Some(sent_back) = &ctx.reasoning {
@@ -282,7 +279,7 @@ async fn relay_whole(
         body_excerpt(&bytes)
     ));
     ctx.flush_log(state);
-    ctx.note_answer(&upstream_headers);
+    ctx.note_reply(Some(&upstream_headers));
     ctx.store_raw(state, status, &headers, &bytes, bytes.as_ref().into());
     ctx.emit_finished(state, Some(account), status, Some(usage));
     drop(lease);
@@ -332,7 +329,7 @@ pub(super) async fn relay_translate(
         _ => (state.config.codex.trace, ctx.codex_meta(state).0),
     };
     let trace = CodexTrace::from_request(
-        traced,
+        state.codex_trace_path.clone().filter(|_| traced),
         ctx.activity_id,
         &ctx.path_query,
         Some(model),
@@ -345,9 +342,8 @@ pub(super) async fn relay_translate(
     ));
     let monitor = ctx.auto_classifier.as_ref().is_some_and(|r| r.is_monitor());
     // The record of a native client has the answer as it is after this conversion.
-    if ctx.native.is_none() {
-        ctx.note_answer(response.headers());
-    }
+    let own = ctx.native.is_none().then(|| response.headers());
+    ctx.note_reply(own);
     // What this request lost in translation.
     let mut headers = HeaderMap::new();
     apply_compatibility_headers(&mut headers, ctx.compatibility.as_ref());
@@ -365,7 +361,7 @@ pub(super) async fn relay_translate(
     } else if client_stream && !monitor {
         conversion.stream(response)
     } else {
-        conversion.document(response, client_stream).await
+        conversion.document(response, client_stream, monitor).await
     }
 }
 
@@ -442,15 +438,11 @@ impl Conversion<'_> {
         } else {
             "api_error"
         };
-        let body = error_body(kind, &format!("{served} upstream: {excerpt}"));
-        let out = (status, axum::Json(&body)).into_response();
-        ctx.store_raw(
-            state,
-            status,
-            out.headers(),
-            body.to_string().as_bytes(),
-            bytes.as_ref().into(),
-        );
+        let body = error_body(kind, &format!("{served} upstream: {excerpt}")).to_string();
+        let json = [(header::CONTENT_TYPE, "application/json")];
+        let out = (status, json, axum::body::Body::from(body.clone())).into_response();
+        let received = bytes.as_ref().into();
+        ctx.store_raw(state, status, out.headers(), body.as_bytes(), received);
         ctx.emit_finished(state, Some(account), status, None);
         out
     }
@@ -473,7 +465,7 @@ impl Conversion<'_> {
             HeaderValue::from_static("text/event-stream"),
         );
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        let relay = ctx.take_relay_capture(state, account, StatusCode::OK, &headers);
+        let relay = ctx.take_relay_capture(state, StatusCode::OK, &headers);
         let delivery = relay.activity.delivery.clone();
         let body = sse::transform_body(
             response,
@@ -488,6 +480,8 @@ impl Conversion<'_> {
                     trace.write_client_disconnect(seen, took);
                 } else if let Some(error) = &error {
                     trace.write_error(&format!("stream aborted: {error}"), seen, took);
+                } else if let Some(error) = converter.error_message() {
+                    trace.write_error(error, seen, took);
                 } else {
                     trace.write_completed(converter.raw_usage(), seen, took);
                 }
@@ -495,7 +489,6 @@ impl Conversion<'_> {
                     usage,
                     timing,
                     error,
-                    unconverted: converter.error_message().is_some(),
                     excerpt: ("translate→anthropic", excerpt),
                     delivered,
                     received: Some(received),
@@ -507,7 +500,12 @@ impl Conversion<'_> {
     }
 
     /// The whole upstream stream through the converter, then one Messages JSON.
-    async fn document(self, response: reqwest::Response, client_stream: bool) -> Response {
+    async fn document(
+        self,
+        response: reqwest::Response,
+        client_stream: bool,
+        monitor: bool,
+    ) -> Response {
         let Self {
             state,
             ctx,
@@ -517,7 +515,6 @@ impl Conversion<'_> {
             mut headers,
         } = self;
         let account = lease.account_id();
-        let monitor = ctx.auto_classifier.as_ref().is_some_and(|r| r.is_monitor());
         let mut converter = translate_converter(state, ctx, served);
         let mut note_reasoning = ctx.note_reasoning(state, account);
         let max_body = state.config.raw_io.max_body_bytes;
@@ -550,6 +547,10 @@ impl Conversion<'_> {
                 frame.show(&mut note_reasoning);
                 timing.on_payload(&frame.transform(&mut converter, false));
             }
+            if converter.done() {
+                sse::drain(stream);
+                break;
+            }
         }
         timing.on_stream_end();
         for frame in events.frames(&[], true) {
@@ -561,7 +562,8 @@ impl Conversion<'_> {
         let class = served_class(usage.unbilled_refusal, usage.us_inference);
         let seen = converter.events_seen();
         let took = ctx.started.elapsed().as_millis();
-        if let Some(err) = transport_error {
+        // As in `sse::transform_body`, a whole answer stays one.
+        if let Some(err) = transport_error.filter(|_| timing.saw_error_event) {
             // No body has gone to the client, but the provider may already have
             // reported billable usage. Keep the transient HTTP failure either way.
             let message = format!("{served} upstream stream failed: {err}");
@@ -622,9 +624,6 @@ impl Conversion<'_> {
                     .unwrap_or_else(|| format!("{served} upstream produced no response"));
                 ctx.log(format!("=== ERROR ===\n{message}"));
                 trace.write_error(&message, seen, took);
-                // A failed or cut-short turn still bills the usage it reported.
-                // on_end can also detect a failure after the final upstream chunk.
-                timing.saw_error_event = true;
                 let (status, kind) = if rejected {
                     (StatusCode::BAD_REQUEST, "invalid_request_error")
                 } else {
@@ -633,9 +632,10 @@ impl Conversion<'_> {
                 error_response(status, kind, &message)
             }
         };
-        let aborted = timing.saw_error_event;
+        // A failed or cut-short turn still bills the usage it reported.
+        let failed = !result.status().is_success();
         ctx.activity(state, Some(account))
-            .finish(result.status(), usage, class, timing, aborted);
+            .finish(result.status(), usage, class, timing, failed);
         ctx.flush_log(state);
         result
     }
