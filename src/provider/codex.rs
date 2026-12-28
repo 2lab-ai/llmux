@@ -760,6 +760,12 @@ fn translate_request_at(
         }
     }
     upstream["text"]["verbosity"] = Value::String(NATIVE_VERBOSITY.into());
+    // The Codex client asks for the reasoning of every turn on these models
+    // (`use_responses_lite` in openai/codex `models.json` @ rust-v0.179.0).
+    // It is also what the backend chose by itself on 2026-12-29.
+    if supports_extended_efforts(&upstream_model) {
+        upstream["reasoning"]["context"] = Value::String("all_turns".into());
+    }
     Ok((upstream, client_stream))
 }
 
@@ -1539,7 +1545,7 @@ mod tests {
     }
 
     #[test]
-    fn shape_default_omits_tier_and_reasoning() {
+    fn shape_default_omits_tier_and_effort() {
         // Unknown model id → pinned default; no tier/effort emitted.
         let body =
             json!({ "model": "unknown-model", "messages": [{"role":"user","content":"hi"}] });
@@ -1550,7 +1556,7 @@ mod tests {
             upstream.get("service_tier").is_none(),
             "no tier when not fast"
         );
-        assert!(upstream.get("reasoning").is_none(), "no effort by default");
+        assert!(upstream["reasoning"]["effort"].is_null(), "none by default");
     }
 
     #[test]
@@ -1565,7 +1571,7 @@ mod tests {
             };
             let (upstream, _) = translate_request_with(&body, "s", &shape).expect("translate");
             assert!(
-                upstream.get("reasoning").is_none(),
+                upstream["reasoning"]["effort"].is_null(),
                 "effort {e:?} should be treated as unset"
             );
         }
@@ -1800,13 +1806,15 @@ mod tests {
     }
 
     #[test]
-    fn translated_turns_use_the_native_client_verbosity() {
+    fn translated_turns_ask_for_what_the_native_client_asks_for() {
         let schema = json!({"type":"json_schema","schema":{"type":"object","properties":{}}});
-        for model in [
-            "gpt-6.3-astra",
-            "gpt-6.2-sol",
-            "gpt-6.1-terra",
-            "gpt-6-luna",
+        for (model, context) in [
+            ("gpt-6.3-astra", json!("all_turns")),
+            ("gpt-6.2-sol", json!("all_turns")),
+            ("gpt-6.1-terra", json!("all_turns")),
+            ("gpt-6-luna", json!("all_turns")),
+            ("gpt-5.6-sol", json!("all_turns")),
+            ("gpt-5.5", Value::Null),
         ] {
             for format in [None, Some(&schema)] {
                 let mut body = json!({"model":model,"messages":[{"role":"user","content":"hi"}]});
@@ -1815,6 +1823,7 @@ mod tests {
                 }
                 let (upstream, _) = translate_request(&body, "s").unwrap();
                 assert_eq!(upstream["text"]["verbosity"], "low", "{model}");
+                assert_eq!(upstream["reasoning"]["context"], context, "{model}");
                 assert_eq!(upstream["text"].get("format").is_some(), format.is_some());
             }
         }
