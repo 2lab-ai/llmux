@@ -1855,8 +1855,8 @@ impl AppState {
     }
 }
 
-/// [`run`] over a pre-built [`AppState`]: prime usage state, run the initial
-/// selection, spawn the poller + evaluation tick, bind, and serve.
+/// Prime usage state, run the initial selection, spawn the poller +
+/// evaluation tick, bind, and serve.
 ///
 /// `ready` (when given) receives the actual bound address once listening —
 /// the seam for `proxy.port = 0` callers (e2e tests) that need the
@@ -2889,7 +2889,7 @@ fn auth_error(status: StatusCode, message: &str) -> Response {
 ///   exception is `GET /llmux/me` ([`is_key_holder_view`]): any live issued
 ///   key reads its own pools there; keyless `local` still gets 403.
 ///
-/// The resolved [`Tenant`] rides the request as an extension; the forward
+/// The resolved [`super::keys::Tenant`] rides the request as an extension; the forward
 /// path records its `id` on the activity event, which is what makes
 /// per-tenant metering land (P1 minimal attribution).
 async fn client_auth(
@@ -3056,11 +3056,7 @@ fn agy_default_model(state: &AppState) -> String {
 /// The Gemini API model list agy discovers (`GET /v1beta/models`), from the
 /// catalog ([`super::genai::discovery`]).
 fn genai_discovery(state: &AppState) -> Vec<serde_json::Value> {
-    let rows = crate::catalog::catalog(
-        &state.grok.model(),
-        &state.codex.model(),
-        state.openrouter.model(),
-    );
+    let rows = crate::catalog::catalog(&state.grok.model(), state.openrouter.model());
     super::genai::discovery::models(&rows, &agy_default_model(state))
 }
 
@@ -3120,11 +3116,7 @@ async fn genai_post(State(state): State<AppState>, req: axum::extract::Request) 
 }
 
 async fn openai_models_endpoint(State(state): State<AppState>) -> Response {
-    let rows = crate::catalog::catalog(
-        &state.grok.model(),
-        &state.codex.model(),
-        state.openrouter.model(),
-    );
+    let rows = crate::catalog::catalog(&state.grok.model(), state.openrouter.model());
     axum::Json(serde_json::json!({"object":"list","data": rows.iter().map(|row| serde_json::json!({"id":row.id,"object":"model","created":0,"owned_by":row.group,"input_modalities":row.input_modalities})).collect::<Vec<_>>()})).into_response()
 }
 
@@ -4241,11 +4233,7 @@ async fn grok_config_endpoint(
 /// the upstream proxy fallback; Anthropic exposes no root `/models`, and
 /// `/v1/models` is the OpenAI-shaped catalog for the Responses frontend.
 async fn models_endpoint(State(state): State<AppState>) -> Response {
-    let models = crate::catalog::catalog(
-        &state.grok.model(),
-        &state.codex.model(),
-        state.openrouter.model(),
-    );
+    let models = crate::catalog::catalog(&state.grok.model(), state.openrouter.model());
     // Public picker ceiling only. A particular launcher can supply a
     // smaller cached window; never infer picker use from ingress alone.
     let models: Vec<_> = models
@@ -5009,7 +4997,7 @@ async fn inject_account_endpoint(
 #[derive(serde::Deserialize)]
 struct LoginStartRequest {
     /// `"claude"`, `"codex"`, `"grok"`, `"openrouter"` or `"gemini"` (aliases
-    /// accepted, see [`LoginProvider::parse`]).
+    /// accepted, see [`super::login::LoginProvider`]).
     provider: String,
 }
 

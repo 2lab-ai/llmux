@@ -313,7 +313,7 @@ async fn passthrough_returns_identical_body_with_rewritten_auth() {
 /// 404s upstream (plain `claude-opus-4-8` 200s — its 1M window is the
 /// default). The passthrough provider must strip the `[1m]` annotation before
 /// the request leaves the proxy. This drives the full forward path (so it also
-/// proves the provider's `request_in` hook is wired in, not just the unit).
+/// proves the provider's `prepare` hook is wired in, not just the unit).
 #[tokio::test]
 async fn client_context_window_suffix_is_stripped_before_upstream() {
     const UPSTREAM_BODY: &str =

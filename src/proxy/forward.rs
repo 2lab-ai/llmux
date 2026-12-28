@@ -169,8 +169,8 @@ pub enum UpstreamSignal {
     /// 5xx / connect reset / timeout: transient — close the client
     /// connection (502 + `Connection: close`) and let the client retry.
     Transient,
-    /// Anything else persistent: mark the account errored, switch, retry
-    /// (bounded).
+    /// The provider refused the account itself (Claude SDK): mark it errored,
+    /// switch, retry (bounded).
     Persistent,
 }
 
@@ -187,13 +187,6 @@ pub fn classify(status: StatusCode, headers: &HeaderMap) -> UpstreamSignal {
     } else {
         UpstreamSignal::Relay
     }
-}
-
-/// A send failure has no upstream authentication verdict. Return a recoverable
-/// transport error without benching the account; actual 401s are handled by
-/// `classify` after a response arrives.
-pub fn classify_send_error(_err: &SendError) -> UpstreamSignal {
-    UpstreamSignal::Transient
 }
 
 /// The Messages body with the `x-llmux-effort` header applied (#349), or
@@ -669,7 +662,7 @@ impl ForwardContext {
 
     /// The raw-io capture target for this request, or `None` when capture is
     /// disabled (`config.raw_io.enabled == false`) or no state dir resolved
-    /// (`state.raw_io_path == None`). When `None`, [`capture_raw_io`] is a no-op
+    /// (`state.raw_io_path == None`). When `None`, [`Self::capture_raw_io`] is a no-op
     /// and no record is built — so capture is genuinely off the hot path.
     fn raw_io_path<'a>(&self, state: &'a AppState) -> Option<&'a std::path::Path> {
         // A native ingress captures both sides at the client boundary, after
@@ -2031,13 +2024,8 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
                 .auto_classifier_sessions
                 .lock()
                 .map(|mut sessions| {
-                    let monitor = sessions.observe(
-                        tenant.as_deref(),
-                        &value,
-                        classified.kind,
-                        request_group,
-                        started,
-                    );
+                    let monitor =
+                        sessions.observe(tenant.as_deref(), &value, request_group, started);
                     (
                         monitor,
                         sessions.main_group(tenant.as_deref(), &value, hint),
@@ -3202,48 +3190,19 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
 
         let mut response = match send_result {
             Ok(response) => response,
-            Err(err) => match classify_send_error(&err) {
-                UpstreamSignal::Transient => {
-                    tracing::warn!(id = ctx.activity_id, account = %account, error = %err, "transient upstream error");
-                    ctx.log(format!("=== ERROR ===\ntransient: {err}"));
-                    ctx.flush_log(state);
-                    state.emit(ActivityEvent::Error {
-                        context: Some("upstream".into()),
-                        message: format!("{NO_ANSWER} {account}: {err}"),
-                    });
-                    ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                    return transient_response(&err.to_string());
-                }
-                _ => {
-                    // Persistent: mark the account (the pool's only
-                    // health-degrading event is record_auth_failure — it
-                    // doubles as the generic "errored, needs attention"
-                    // marker; a credential update heals it), switch.
-                    tracing::warn!(id = ctx.activity_id, account = %account, error = %err, "persistent upstream error; switching");
-                    ctx.log(format!("=== ERROR ===\npersistent: {err}"));
-                    // Guarded: this verdict belongs to the credential the lease
-                    // pinned, not to whatever replaced it (relogin-trace B1).
-                    state.record_auth_failure(
-                        &account,
-                        lease.fingerprint(),
-                        None,
-                        "persistent provider send error; HTTP status may be unavailable",
-                        crate::auth_cause::AuthCause::ProviderError,
-                    );
-                    drop(lease);
-                    switches += 1;
-                    if switches > max_switches {
-                        ctx.flush_log(state);
-                        ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
-                        return error_response(
-                            StatusCode::BAD_GATEWAY,
-                            "proxy_error",
-                            &format!("upstream error after {switches} account attempts: {err}"),
-                        );
-                    }
-                    continue;
-                }
-            },
+            // No answer is no verdict on the account: it stays in the pool, and
+            // the client sends the request again.
+            Err(err) => {
+                tracing::warn!(id = ctx.activity_id, account = %account, error = %err, "transient upstream error");
+                ctx.log(format!("=== ERROR ===\ntransient: {err}"));
+                ctx.flush_log(state);
+                state.emit(ActivityEvent::Error {
+                    context: Some("upstream".into()),
+                    message: format!("{NO_ANSWER} {account}: {err}"),
+                });
+                ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
+                return transient_response(&err.to_string());
+            }
         };
 
         // Only the local lease determines which protocol arrived. Never let
@@ -4249,7 +4208,7 @@ fn collapse_and_truncate(text: &str, limit: usize) -> String {
     }
 }
 
-/// Refresh an oauth credential through the [`RefreshCoalescer`] (concurrent
+/// Refresh an oauth credential through the [`crate::auth::oauth::RefreshCoalescer`] (concurrent
 /// callers share one in-flight refresh), update the pool, and persist the
 /// new tokens via read-merge-write `config::update_path` (off the runtime's
 /// worker threads — file IO via `spawn_blocking`). `pub(crate)` because the
@@ -5826,8 +5785,8 @@ fn ms_since(start: std::time::Instant, at: std::time::Instant) -> u64 {
     u64::try_from(at.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Usage from a non-streaming JSON response body (`{"usage": {...}}`),
-/// best-effort like the Node `extractUsageFromBody`.
+/// Usage from a non-streaming JSON response body (`{"usage": {...}}`);
+/// empty when there is none.
 fn usage_from_json_body(body: &[u8]) -> sse::StreamUsage {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return sse::StreamUsage::default();
@@ -7353,23 +7312,6 @@ mod tests {
             ctx.kind = Some(kind.into());
             assert_eq!(ctx.priority(), priority, "{kind}");
         }
-    }
-
-    #[tokio::test]
-    async fn non_connect_send_error_is_transient() {
-        let state = test_state("ftp://127.0.0.1", Vec::new());
-        let request = ProviderRequest {
-            method: Method::GET,
-            path: "/".into(),
-            headers: HeaderMap::new(),
-            body: Bytes::new(),
-        };
-        let err = state
-            .uplinks
-            .send("ftp://127.0.0.1", &request, Priority::Now, &mut None)
-            .await
-            .expect_err("unsupported scheme");
-        assert_eq!(classify_send_error(&err), UpstreamSignal::Transient);
     }
 
     #[test]

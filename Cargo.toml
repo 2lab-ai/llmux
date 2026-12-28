@@ -61,13 +61,6 @@ toml = { version = "1.2", default-features = false, features = ["parse", "serde"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 ulid = "1.2.1"
-# Display-cell width for the fixed-width activity badge (UI-4 V5) — must
-# match ratatui's own column accounting (already in the tree via ratatui).
-unicode-width = "0.2.2"
-# Grapheme-cluster segmentation for the input modal's wrap accounting (UI-6
-# item 3) — measure/split by the SAME unit ratatui renders (e.g. an emoji +
-# VS16 is one 2-cell cluster, not two scalars). Already in the tree via ratatui.
-unicode-segmentation = "1.13"
 # Raw-io day archives (`proxy::raw_store`): long-window zstd catches the
 # conversation history every Claude Code request resends — measured 72-77x
 # on real raw-io vs 3.8x for per-record compression.

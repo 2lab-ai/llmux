@@ -87,7 +87,7 @@ fn validate_endpoint(raw: &str, field: &'static str) -> Result<String, AuthError
 
 /// Whether a persisted refresh endpoint may receive the refresh token:
 /// the x.ai boundary (https) or loopback (http(s)://127.0.0.1 / localhost /
-/// [::1] — used by tests and local mocks; loopback cannot exfiltrate
+/// `[::1]` — used by tests and local mocks; loopback cannot exfiltrate
 /// off-host).
 fn refresh_endpoint_allowed(raw: &str) -> bool {
     if validate_endpoint(raw, "token_endpoint").is_ok() {

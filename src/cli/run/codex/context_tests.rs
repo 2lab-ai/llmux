@@ -15,7 +15,7 @@ fn check(doc: &Value, slug: &str, window: u64, max: u64) {
 
 #[test]
 fn codex_windows_without_cache_distinguish_native_defaults_maxima_and_aliases() {
-    let entries = crate::catalog::catalog("grok-4.7", "", crate::catalog::OPENROUTER_DEFAULT_PIN);
+    let entries = crate::catalog::catalog("grok-4.7", crate::catalog::OPENROUTER_DEFAULT_PIN);
     let rows: Vec<CatalogRow> = serde_json::from_value(json!(entries)).unwrap();
     let out = codex_catalog(&rows, None);
     for row in rows.iter().filter(|r| r.group == "codex") {

@@ -634,16 +634,10 @@ pub struct ResponsesSseConverter {
     boundary: ResponseBoundary,
 }
 
-impl Default for ResponsesSseConverter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ResponsesSseConverter {
-    /// Converter stamping the fallback [`CODEX_MODEL`]. Used by tests; the
-    /// provider uses [`ResponsesSseConverter::with_model`].
-    pub fn new() -> Self {
+    /// [`Self::with_model`] the default Codex model.
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
         Self::with_model(super::codex::CODEX_MODEL.to_string())
     }
 

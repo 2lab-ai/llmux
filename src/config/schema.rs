@@ -352,7 +352,7 @@ impl Default for GptModelMapping {
 }
 impl ClaudeCodeConfig {
     pub fn validate(&self) -> Result<(), String> {
-        let models = crate::catalog::catalog("", "", "");
+        let models = crate::catalog::catalog("", "");
         for (field, value) in [
             ("gpt_model_mapping.opus", &self.gpt_model_mapping.opus),
             ("gpt_model_mapping.sonnet", &self.gpt_model_mapping.sonnet),
@@ -1600,14 +1600,7 @@ impl Config {
         removed
     }
 
-    /// Persist refreshed oauth tokens onto the account identified by
-    /// `ident` (matched against `account_uuid`/`account_id` first, then
-    /// `name`). `refresh_token: None` preserves the stored refresh token
-    /// (the token endpoint may omit a new one). `refreshed_at_ms` records
-    /// WHEN the refresh happened (epoch ms) for the dashboard's
-    /// "refreshed ago" display. Returns `false` when no oauth-style account
-    /// matches. Covers Anthropic `Oauth` and `Codex` credentials alike —
-    /// both rotate access/refresh tokens.
+    /// [`Self::update_oauth_tokens_if`] without a guard.
     #[cfg(test)]
     pub fn update_oauth_tokens(
         &mut self,
@@ -1628,8 +1621,15 @@ impl Config {
         )
     }
 
-    /// [`Self::update_oauth_tokens`] gated on the credential CURRENTLY stored
-    /// for `ident`: the tokens land only if `still_matches` accepts what is on
+    /// Persist refreshed oauth tokens onto the account identified by
+    /// `ident` (matched against `account_uuid`/`account_id` first, then
+    /// `name`). `refresh_token: None` preserves the stored refresh token
+    /// (the token endpoint may omit a new one). `refreshed_at_ms` records
+    /// WHEN the refresh happened (epoch ms) for the dashboard's
+    /// "refreshed ago" display. Covers Anthropic `Oauth` and `Codex`
+    /// credentials alike — both rotate access/refresh tokens.
+    ///
+    /// The tokens land only if `still_matches` accepts the credential on
     /// disk. Callers pass "is this still the credential my refresh started
     /// from?" (a `credential_digest` comparison), and because the check runs
     /// INSIDE the `config::update_path` read-merge-write closure, a re-login
@@ -1974,7 +1974,7 @@ mod claude_code_tests {
         // Every configured alias resolves through the same current catalog as
         // ordinary requests. No test pins a generation-specific model id.
         for alias in ["sol", "terra", "luna"] {
-            let entry = crate::catalog::catalog("", "", "")
+            let entry = crate::catalog::catalog("", "")
                 .into_iter()
                 .find(|m| m.group == "codex" && m.aliases.iter().any(|a| a == alias))
                 .unwrap();

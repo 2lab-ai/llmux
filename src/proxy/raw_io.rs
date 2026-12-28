@@ -48,8 +48,8 @@
 //!
 //! - **Non-streaming** (`relay` JSON path): request body + the full response
 //!   body (it is already materialized to relay it).
-//! - **Codex** (`relay_codex`, streaming and non-streaming): request body + the
-//!   bytes EMITTED to the client (the converter's Anthropic-SSE output for
+//! - **Translated** (`relay_translate`, streaming and non-streaming): request
+//!   body + the bytes EMITTED to the client (the converter's Anthropic-SSE output for
 //!   streaming clients, the aggregated Messages JSON for non-streaming),
 //!   bounded by [`RESPONSE_CAP_BYTES`] / the relay's own capture limit.
 //! - **Claude streaming passthrough** (`relay` SSE path): request body + a
