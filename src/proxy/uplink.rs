@@ -7,11 +7,12 @@ use std::error::Error;
 use std::fmt;
 use std::future::Future as _;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use http::header::{HeaderValue, CONTENT_ENCODING};
 use http::Method;
 use http_body::{Body, Frame, SizeHint};
 use tokio::time::{Instant, Sleep};
@@ -45,6 +46,8 @@ const LOOK_AGAIN: Duration = Duration::from_millis(50);
 const LONG_WAIT: Duration = Duration::from_secs(1);
 /// How often a request goes out again when the server did not process it.
 const RESENDS: u32 = 2;
+/// The Codex CLI's level.
+const ZSTD_LEVEL: i32 = 3;
 
 /// When a request may go up while the line is full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +74,11 @@ pub struct Uplinks {
     client: reqwest::Client,
     silence: Duration,
     lines: Mutex<HashMap<String, Arc<Line>>>,
+    /// The upstream that gets compressed requests: OpenAI's own for Codex. The Codex
+    /// CLI compresses for that one by default (0.179.0, `EnableRequestCompression`).
+    zstd: String,
+    /// Whether it takes them, once it has shown that.
+    takes_zstd: OnceLock<bool>,
 }
 
 impl Uplinks {
@@ -80,11 +88,14 @@ impl Uplinks {
             client: client.build()?,
             silence,
             lines: Mutex::default(),
+            zstd: crate::config::schema::DEFAULT_CODEX_UPSTREAM.to_string(),
+            takes_zstd: OnceLock::new(),
         })
     }
 
-    /// Send `req` when it is its turn and set `sent` to that moment. The limit on silence starts again with every piece
-    /// that leaves, and holds for the answer until its last byte.
+    /// Send `req`, compressed where the upstream takes that. As long as nothing shows
+    /// that it does, a refused request goes out once more as it is: one that works
+    /// without llmux must work through it.
     pub async fn send(
         &self,
         endpoint: &str,
@@ -93,11 +104,51 @@ impl Uplinks {
         sent: &mut Option<std::time::Instant>,
     ) -> Result<reqwest::Response, SendError> {
         let endpoint = endpoint.trim_end_matches('/');
-        let line = Arc::clone(lock(&self.lines).entry(endpoint.to_string()).or_default());
         let body = match req.method {
             Method::GET | Method::HEAD => Bytes::new(),
             _ => req.body.clone(),
         };
+        let zstd = endpoint == self.zstd && self.takes_zstd.get() != Some(&false);
+        let packed = (zstd && !body.is_empty()).then(|| zstd::encode_all(&body[..], ZSTD_LEVEL));
+        let Some(Ok(small)) = packed else {
+            return self.send_body(endpoint, req, body, priority, sent).await;
+        };
+        let mut packed = req.clone();
+        let zstd = HeaderValue::from_static("zstd");
+        packed.headers.insert(CONTENT_ENCODING, zstd);
+        let response = self
+            .send_body(endpoint, &packed, small.into(), priority, sent)
+            .await?;
+        let status = response.status();
+        if status.is_success() && self.takes_zstd.set(true).is_ok() {
+            tracing::info!(endpoint, "the upstream takes compressed requests");
+        }
+        // Whatever says that the server could not read it.
+        let refused = matches!(status.as_u16(), 400 | 415 | 422) || status.is_server_error();
+        if !refused || self.takes_zstd.get().is_some() {
+            return Ok(response);
+        }
+        let plain = self
+            .send_body(endpoint, req, body, Priority::Now, sent)
+            .await?;
+        if plain.status().is_success() && self.takes_zstd.set(false).is_ok() {
+            tracing::warn!(endpoint, %status, "the upstream refused a compressed request, sending all of them plain from now on");
+        }
+        Ok(plain)
+    }
+
+    /// Send `body` with the rest of `req` when it is its turn, and set `sent` to that
+    /// moment. The limit on silence starts again with every piece that leaves, and
+    /// holds for the answer until its last byte.
+    async fn send_body(
+        &self,
+        endpoint: &str,
+        req: &ProviderRequest,
+        body: Bytes,
+        priority: Priority,
+        sent: &mut Option<std::time::Instant>,
+    ) -> Result<reqwest::Response, SendError> {
+        let line = Arc::clone(lock(&self.lines).entry(endpoint.to_string()).or_default());
         let url = format!("{endpoint}{}", req.path);
         let mut resends = 0;
         loop {

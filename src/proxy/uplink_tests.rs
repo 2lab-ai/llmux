@@ -263,6 +263,96 @@ async fn a_request_the_server_did_not_process_goes_out_again() {
     }
 }
 
+/// What a server got: the encoding, the size on the line, and the request.
+type Got = Arc<Mutex<Vec<(Option<String>, usize, Bytes)>>>;
+
+/// A server that answers a request `bad` with 400, and with `unpacked` whatever is
+/// compressed when that is a status.
+async fn picky(unpacked: Option<u16>) -> (String, Got) {
+    let (listener, endpoint) = listen().await;
+    let got = Got::default();
+    let seen = Arc::clone(&got);
+    serve(listener, move |request, mut respond| {
+        let seen = Arc::clone(&seen);
+        async move {
+            let encoding = request.headers().get("content-encoding");
+            let encoding = encoding.map(|e| e.to_str().expect("text").to_string());
+            let mut body = Vec::new();
+            let mut data = request.into_body();
+            while let Some(Ok(part)) = data.data().await {
+                body.extend_from_slice(&part);
+                let _ = data.flow_control().release_capacity(part.len());
+            }
+            let size = body.len();
+            if encoding.is_some() {
+                body = zstd::decode_all(&body[..]).expect("zstd");
+            }
+            let bad = (body == b"bad").then_some(400);
+            let status = unpacked.filter(|_| encoding.is_some()).or(bad);
+            lock(&seen).push((encoding, size, body.into()));
+            let answer = http::Response::builder().status(status.unwrap_or(200));
+            let _ = respond.send_response(answer.body(()).expect("response"), true);
+        }
+    });
+    (endpoint, got)
+}
+
+/// Codex requests are JSON, and a long conversation is a megabyte of it.
+#[tokio::test]
+async fn a_request_to_openai_is_compressed_and_no_other() {
+    let (endpoint, got) = picky(None).await;
+    let mut uplinks = uplinks(Duration::from_secs(5));
+    assert_eq!(uplinks.zstd, "https://chatgpt.com/backend-api/codex");
+    drop(send(&uplinks, &endpoint, MB).await.expect("answer"));
+    uplinks.zstd = endpoint.clone();
+    drop(send(&uplinks, &endpoint, MB).await.expect("answer"));
+    let got = lock(&got);
+    let [(None, plain, first), (Some(encoding), packed, second)] = &got[..] else {
+        panic!("{} requests", got.len());
+    };
+    assert_eq!(*plain, MB);
+    assert_eq!(encoding, "zstd");
+    assert!(*packed < MB / 100, "{packed}");
+    assert_eq!(first, second);
+}
+
+/// Nothing here can ask OpenAI. Should it refuse, llmux finds out with the first
+/// request and nobody notices. Once it has taken one, a 400 is about the request.
+#[tokio::test]
+async fn a_refused_compressed_request_goes_out_plain() {
+    let (zstd, plain) = (Some("zstd".to_string()), None);
+    let takes = (&["bad", "good", "bad"][..], &[400, 200, 400][..]);
+    let refuses = (
+        &["bad", "good", "good", "bad"][..],
+        &[400, 200, 200, 400][..],
+    );
+    let falls_back = vec![&zstd, &plain, &zstd, &plain, &plain, &plain];
+    for (refusal, (asked, answers), sent) in [
+        (None, takes, vec![&zstd, &plain, &zstd, &zstd]),
+        (Some(415), refuses, falls_back.clone()),
+        (Some(500), refuses, falls_back),
+    ] {
+        let (endpoint, got) = picky(refusal).await;
+        let mut uplinks = uplinks(Duration::from_secs(5));
+        uplinks.zstd = endpoint.clone();
+        let mut statuses = Vec::new();
+        for body in asked {
+            let request = ProviderRequest {
+                body: Bytes::from_static(body.as_bytes()),
+                ..post(0)
+            };
+            let answer = uplinks
+                .send(&endpoint, &request, Priority::First, &mut None)
+                .await;
+            statuses.push(answer.expect("answer").status().as_u16());
+        }
+        assert_eq!(statuses, answers, "{refusal:?}");
+        let got = lock(&got);
+        let encodings: Vec<_> = got.iter().map(|(encoding, ..)| encoding).collect();
+        assert_eq!(encodings, sent, "{refusal:?}");
+    }
+}
+
 /// Over a line that carries 400 KB per second for all requests together.
 #[tokio::test]
 async fn large_requests_take_turns_over_http2() {

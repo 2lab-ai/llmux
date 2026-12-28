@@ -394,6 +394,8 @@ On a slow line, such as a phone hotspot, llmux keeps the uploads small and lets 
   than 5 MB. The line may be worded differently; it comes sooner and reads far fewer tokens. To get no such lines at all, set
   `CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES=1` for Claude Code.
 - **A turn that broke off** is sent again as new messages only, not as the whole conversation.
+- **Requests to Codex** are compressed, as the Codex CLI does it: 2.6 times smaller on two days of real requests. Only for OpenAI's
+  own address; another `codex.upstream` gets them plain. The raw viewer shows the request before that.
 - **When the line is full,** requests of 256 KB or more wait for their turn. llmux sees that from the server taking longer to
   confirm what it got. On a fast line hardly anybody waits. A conversation that you follow goes before agents in the background, and
   safety checks never wait. After more than a second, `server.log` has a line `large request waited for its turn on a full line`,
