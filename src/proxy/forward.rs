@@ -6141,16 +6141,19 @@ mod tests {
         let failed = Scripted::OkSse {
             body: "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"boom\"}}}\n\n",
         };
-        for (script, reads, outcome) in [
+        let dir = std::env::temp_dir().join(format!("llmux-trace-{}", ulid::Ulid::new()));
+        let path = dir.join("codex-trace.jsonl");
+        for (nth, (script, reads, outcome)) in [
             (codex_thought("sealed"), true, "completed"),
             (failed, true, "error"),
             (long, false, "client_disconnect"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let shared = MockShared::default();
             shared.script.lock().expect("lock").push_back(script);
             let mut state = two_codex_accounts(&shared).await;
-            let dir = std::env::temp_dir().join(format!("llmux-trace-{}", ulid::Ulid::new()));
-            let path = dir.join("codex-trace.jsonl");
             state.codex_trace_path = Some(path.clone());
             let request = codex_request(Wire::ClaudeCode, "gpt-6.2-sol", &[]);
             let response = forward(&state, request).await;
@@ -6159,19 +6162,22 @@ mod tests {
             } else {
                 drop(response);
             }
-            let mut line = String::new();
+            // Each request adds its line to the ones before it.
+            let mut lines = Vec::new();
             for _ in 0..500 {
-                line = std::fs::read_to_string(&path).unwrap_or_default();
-                if !line.is_empty() {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                lines = text.lines().map(str::to_string).collect();
+                if lines.len() > nth {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let line: serde_json::Value = serde_json::from_str(&line).expect("one line");
+            assert_eq!(lines.len(), nth + 1);
+            let line: serde_json::Value = serde_json::from_str(&lines[nth]).expect("json");
             assert_eq!(line["outcome"]["type"], outcome, "{line}");
             assert_eq!(line["model"], "gpt-6.2-sol");
-            let _ = std::fs::remove_dir_all(&dir);
         }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// llmux's own refusal is nobody's answer: its record names no account and has

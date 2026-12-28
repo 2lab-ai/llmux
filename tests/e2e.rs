@@ -1409,47 +1409,57 @@ async fn codex_account_aggregates_non_streaming_requests() {
     assert_eq!(message["usage"]["output_tokens"], 11);
 }
 
+const CODEX_FAILED_SSE: &str = concat!(
+    "event: response.created\n",
+    r#"data: {"type":"response.created","response":{"id":"resp_f"}}"#,
+    "\n\n",
+    "event: response.failed\n",
+    r#"data: {"type":"response.failed","response":{"id":"resp_f","error":{"message":"boom"},"usage":{"input_tokens":40,"input_tokens_details":{"cached_tokens":30},"output_tokens":5}}}"#,
+    "\n\n",
+);
+
 /// The connection may break or stay open after the last event of an answer. The
-/// answer is whole by then: the client waits for nothing, and does not get an
-/// error that would make it pay twice.
+/// client waits for nothing by then. A whole answer does not become an error that
+/// would make it pay twice, and a failed one is told once.
 #[tokio::test]
 async fn a_whole_answer_outlives_its_connection() {
-    let prefix = CODEX_RESPONSES_SSE.to_string();
+    let whole = CODEX_RESPONSES_SSE.to_string();
     let cut = ScriptedResponse::SseThenCut {
-        prefix: prefix.clone(),
+        prefix: whole.clone(),
     };
-    let stalled = ScriptedResponse::SseThenStall { prefix };
-    for (stream, then) in [
-        (true, cut.clone()),
-        (false, cut),
-        (true, stalled.clone()),
-        (false, stalled),
-    ] {
-        let mock = MockUpstream::spawn().await;
-        mock.push(then);
-        let proxy =
-            Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")])).await;
-        let body = serde_json::json!({
-            "model": "claude-sonnet-4-5",
-            "stream": stream,
-            "messages": [{"role": "user", "content": "hi"}],
-        });
-        let answer = async {
-            let answer = post_messages(&reqwest::Client::new(), &proxy, &body.to_string()).await;
-            assert_eq!(answer.status(), 200, "stream {stream}");
-            answer.text().await.expect("the body ends as it should")
-        };
-        let text = tokio::time::timeout(Duration::from_secs(10), answer)
-            .await
-            .expect("the answer ends with its last event");
-        assert!(text.contains("tool_use"), "{text}");
-        assert!(!text.contains("error"), "{text}");
-        let usage = &accounting_doc(&proxy).await["model_usage"][0];
-        assert_eq!(
-            (&usage["requests"], &usage["errors"]),
-            (&1.into(), &0.into())
-        );
-        assert_eq!(usage["tokens_out"], 11, "{usage}");
+    let stalled = ScriptedResponse::SseThenStall { prefix: whole };
+    let failed = ScriptedResponse::SseThenStall {
+        prefix: CODEX_FAILED_SSE.into(),
+    };
+    for (then, ok) in [(cut, true), (stalled, true), (failed, false)] {
+        for stream in [true, false] {
+            let mock = MockUpstream::spawn().await;
+            mock.push(then.clone());
+            let proxy =
+                Proxy::spawn_config(codex_config(&mock, vec![codex_account("cx", "at-codex")]))
+                    .await;
+            let body = serde_json::json!({
+                "model": "claude-sonnet-4-5",
+                "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            .to_string();
+            let answer = async {
+                let answer = post_messages(&reqwest::Client::new(), &proxy, &body).await;
+                let status = answer.status().as_u16();
+                (status, answer.text().await.expect("a body that ends"))
+            };
+            let (status, text) = tokio::time::timeout(Duration::from_secs(10), answer)
+                .await
+                .expect("the answer ends with its last event");
+            assert_eq!(status, if ok || stream { 200 } else { 502 }, "{text}");
+            assert_eq!(text.contains("tool_use"), ok, "{text}");
+            assert_eq!(text.matches("boom").count(), usize::from(!ok), "{text}");
+            let doc = accounting_doc(&proxy).await;
+            let row = finished_row(&doc);
+            assert_eq!(row["aborted"] == true, !ok, "{row}");
+            assert_eq!(row["tokens"]["output"], if ok { 11 } else { 5 }, "{row}");
+        }
     }
 }
 
@@ -1457,18 +1467,10 @@ async fn a_whole_answer_outlives_its_connection() {
 /// (#278). The client gets a 502 either way, and the cost is on the books.
 #[tokio::test]
 async fn codex_failed_non_streaming_request_books_its_reported_usage() {
-    const FAILED_SSE: &str = concat!(
-        "event: response.created\n",
-        r#"data: {"type":"response.created","response":{"id":"resp_f"}}"#,
-        "\n\n",
-        "event: response.failed\n",
-        r#"data: {"type":"response.failed","response":{"id":"resp_f","error":{"message":"boom"},"usage":{"input_tokens":40,"input_tokens_details":{"cached_tokens":30},"output_tokens":5}}}"#,
-        "\n\n",
-    );
     // Cut inside the last event: nothing says that the answer is whole.
-    let whole = FAILED_SSE.replace("response.failed", "response.completed");
+    let whole = CODEX_FAILED_SSE.replace("response.failed", "response.completed");
     for answer in [
-        ScriptedResponse::sse_plain(FAILED_SSE, 16),
+        ScriptedResponse::sse_plain(CODEX_FAILED_SSE, 16),
         ScriptedResponse::SseThenCut {
             prefix: whole.trim_end().into(),
         },

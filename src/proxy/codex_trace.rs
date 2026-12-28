@@ -300,6 +300,10 @@ mod tests {
         .into_bytes()
     }
 
+    fn messages_trace(body: &[u8]) -> CodexTrace {
+        CodexTrace::from_request(Some("unused".into()), 1, "/v1/messages", None, body)
+    }
+
     #[test]
     fn from_request_breaks_down_input_per_section() {
         let t = CodexTrace::from_request(
@@ -353,7 +357,7 @@ mod tests {
         })
         .to_string()
         .into_bytes();
-        let t = CodexTrace::from_request(Some("unused".into()), 1, "/v1/messages", None, &body);
+        let t = messages_trace(&body);
         assert_eq!(t.tools.len(), 2);
         assert_eq!(t.tools[0]["name"], json!("slack_post_message"));
         assert_eq!(t.tools[1]["name"], json!("read"));
@@ -380,7 +384,7 @@ mod tests {
             .map(|i| json!({"name": format!("tool_{i:03}"), "description": "x".repeat(i + 1)}))
             .collect();
         let body = json!({ "tools": tools }).to_string().into_bytes();
-        let t = CodexTrace::from_request(Some("unused".into()), 1, "/v1/messages", None, &body);
+        let t = messages_trace(&body);
         assert_eq!(t.tools.len(), MAX_TOOLS + 1, "MAX_TOOLS rows + 1 roll-up");
         let last = t.tools.last().expect("roll-up row");
         assert_eq!(last["name"], json!("…(+5 more)"));
@@ -397,14 +401,13 @@ mod tests {
     #[test]
     fn tools_breakdown_empty_when_no_tools() {
         let body = json!({"messages": []}).to_string().into_bytes();
-        let t = CodexTrace::from_request(Some("unused".into()), 1, "/v1/messages", None, &body);
+        let t = messages_trace(&body);
         assert!(t.tools.is_empty(), "no tools[] ⇒ empty breakdown");
     }
 
     #[test]
     fn from_request_tolerates_unparseable_body() {
-        let t =
-            CodexTrace::from_request(Some("unused".into()), 1, "/v1/messages", None, b"not json{");
+        let t = messages_trace(b"not json{");
         assert_eq!(t.system_tokens_est, 0);
         assert_eq!(t.tools_count, 0);
         assert_eq!(t.messages_count, 0);
@@ -419,13 +422,7 @@ mod tests {
         let request = json!({"tools":[tool], "messages":[{"role":"assistant","content":[
             {"type":"tool_use", "name":"read", "id":"1", "input":{(key):42}}
         ]}]});
-        let trace = CodexTrace::from_request(
-            Some("unused".into()),
-            1,
-            "/v1/messages",
-            None,
-            request.to_string().as_bytes(),
-        );
+        let trace = messages_trace(request.to_string().as_bytes());
         assert_eq!(
             trace.tools_tokens_est,
             request["tools"].to_string().chars().count() as u64 / 4
