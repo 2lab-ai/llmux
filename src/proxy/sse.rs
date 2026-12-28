@@ -426,6 +426,7 @@ pub fn fallback_served_model(
 ///
 /// An entry with no `type` or with confirmed all-zero counters is skipped. The entry's
 /// `model` is kept as reported; `None` means the request's own model.
+#[cfg(test)]
 pub fn uncounted_iterations(
     usage: &serde_json::Value,
     hops: &[FallbackHop],
@@ -719,6 +720,7 @@ impl EventBuffer {
     }
 
     /// At EOF observers can still recover usage from a final JSON record.
+    #[cfg(test)]
     pub fn take_remainder(&mut self) -> Option<String> {
         let frame = self.frames(&[], true).next()?;
         let text = frame.text().ok()?;
@@ -934,6 +936,7 @@ fn plain_item(item: &serde_json::Value) -> bool {
 }
 
 /// Usage from one complete Messages or Responses event, best-effort.
+#[cfg(test)]
 pub fn extract_usage(event: &str) -> Option<StreamUsage> {
     usage_in_event(&event_json(event)?)
 }

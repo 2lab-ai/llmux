@@ -385,7 +385,7 @@ Rust (`llmux`):
 - `src/auth/grok_usage.rs` — NEW (2026-09-17): billing URL derivation, `GET
   /billing?format=credits`, weekly/monthly window mapping (§R3)
 - `src/auth/mod.rs` — export
-- `src/scheduler/usage.rs` — `UsageFetcher::fetch_grok`, grok arm in `poll_account`,
+- `src/scheduler/usage.rs` — `UsageFetcher::fetch_grok`, grok arm in `poll`,
   grok accounts in the poll schedule (§R3)
 - `src/proxy/usage_controls.rs` — `provider_of` → `"grok"`, grok arm in `read_usage`,
   grok in the all-accounts refresh filter (§R3)

@@ -642,11 +642,6 @@ impl UsageDb {
         Ok(Self { conn, path })
     }
 
-    /// Where this store lives (`:memory:` for the ephemeral one).
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
     /// Record one finished request. `Ok(false)` = an identical identity was
     /// already stored (the import/live overlap case), inserted nothing.
     pub fn insert(&self, row: &UsageRow) -> Result<bool, UsageError> {
@@ -1478,12 +1473,6 @@ impl KeyUsageStore {
         Self::start(db, Some(path.display().to_string()))
     }
 
-    /// An ephemeral store (tests, or a daemon with no durable location).
-    pub fn in_memory() -> Result<Arc<Self>, UsageError> {
-        let db = UsageDb::open_in_memory()?;
-        Self::start(db, None)
-    }
-
     fn start(db: UsageDb, path: Option<String>) -> Result<Arc<Self>, UsageError> {
         let db = Arc::new(Mutex::new(db));
         let (tx, rx) = std::sync::mpsc::channel::<UsageRow>();
@@ -1589,6 +1578,7 @@ impl KeyUsageStore {
     }
 
     /// Stored row count (blocking).
+    #[cfg(test)]
     pub fn row_count(&self) -> Result<u64, UsageError> {
         lock(&self.db).row_count()
     }

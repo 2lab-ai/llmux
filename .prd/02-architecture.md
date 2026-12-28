@@ -23,7 +23,6 @@ src/
     oauth.rs           # Claude PKCE flow, token exchange, refresh (coalesced)
     codex.rs           # Codex auth.json import + OpenAI token refresh
     profile.rs         # /api/oauth/profile client (email, uuid, tier)
-    credentials.rs     # ~/.claude/.credentials.json import
   scheduler/
     mod.rs             # AccountPool: owns state, applies events, leases
     select.rs          # PURE: eligibility + ranking + selection_order + blocking_reason
@@ -40,15 +39,14 @@ src/
     sse.rs             # passthrough + transform relay; SseTransform trait
     logging.rs         # optional request logs, credential masking
   provider/
-    mod.rs             # Provider trait + UnifiedRequest/Response types
-    anthropic.rs       # passthrough impl (identity hooks, zero-copy fast path)
+    mod.rs             # Provider trait: the backends that take Messages as they are
+    anthropic.rs       # Anthropic API: body unchanged but for Claude Code's own annotations
     codex.rs           # native Responses + Messages translation to Codex subscription gateway
     claude_sdk.rs      # embedded SDK bootstrap, typed errors, private request process group
     grok.rs openrouter.rs # Grok subscription Responses and OpenRouter Messages
     gemini.rs          # Gemini Cloud Code transport and thought signatures
     responses_request.rs # shared Messages validation and Responses request conversion
     responses.rs       # shared Responses event and aggregate conversion
-    stubs.rs           # public trait examples, not the Gemini transport
   dashboard.rs         # DashboardHub + DashboardDoc (/llmux/dashboard contract)
   key_usage.rs         # durable per-tenant keys usage: SQLite store (bundled), exact
                        # rolling-window + model-filter queries, one-time activity.jsonl
@@ -238,7 +236,7 @@ has no usage poller, so staleness does not gate it; quota thresholds still gate 
 }
 ```
 
-`migrate.rs` reads teamclaude's `~/.config/teamclaude.json`; `credentials.rs` reads
+`migrate.rs` reads teamclaude's `~/.config/teamclaude.json` and Claude Code's
 `~/.claude/.credentials.json`; `auth/codex.rs` reads Codex CLI `~/.codex/auth.json`.
 
 ## Shared Codex / Grok translation details (incoming Messages)

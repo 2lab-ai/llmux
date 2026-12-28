@@ -560,16 +560,6 @@ where
         })
 }
 
-impl TuiTheme {
-    /// The config, wire and Config tab spelling.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TuiTheme::Classic => "classic",
-            TuiTheme::New => "new",
-        }
-    }
-}
-
 /// Built-in domain abbreviations for the accounts table (`domain_abbrev`).
 /// Empty: the binary ships no deployment's domain; each operator lists their
 /// own in the config file.
@@ -1618,6 +1608,7 @@ impl Config {
     /// "refreshed ago" display. Returns `false` when no oauth-style account
     /// matches. Covers Anthropic `Oauth` and `Codex` credentials alike —
     /// both rotate access/refresh tokens.
+    #[cfg(test)]
     pub fn update_oauth_tokens(
         &mut self,
         ident: &str,
@@ -1818,8 +1809,7 @@ fn default_openrouter_upstream() -> String {
     "https://openrouter.ai/api".to_string()
 }
 
-/// Default free-model pin the bare `or` alias resolves to. Must stay in sync
-/// with `provider::openrouter::OPENROUTER_DEFAULT_MODEL`.
+/// Default free-model pin the bare `or` alias resolves to.
 fn default_openrouter_model() -> String {
     crate::catalog::OPENROUTER_DEFAULT_PIN.to_string()
 }

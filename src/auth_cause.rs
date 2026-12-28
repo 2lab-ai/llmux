@@ -60,6 +60,7 @@ pub struct AuthFailure {
 
 impl AuthCause {
     /// Every cause, for exhaustive tests and docs.
+    #[cfg(test)]
     pub const ALL: [AuthCause; 11] = [
         AuthCause::LoginExpired,
         AuthCause::LoginRotated,

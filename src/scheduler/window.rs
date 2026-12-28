@@ -178,16 +178,6 @@ impl WindowDisplayState {
             WindowDisplayState::PollDegraded => "poll-degraded",
         }
     }
-
-    /// A single-glyph marker for the dense table cells.
-    pub fn glyph(self) -> char {
-        match self {
-            WindowDisplayState::Populated => '●',
-            WindowDisplayState::Cold => '○',
-            WindowDisplayState::Stale => '◑',
-            WindowDisplayState::PollDegraded => '!',
-        }
-    }
 }
 
 /// Classify one window observation for display (issue #33), render-only.
@@ -418,10 +408,8 @@ mod tests {
                 WindowDisplayState::PollDegraded,
             ],
         );
-        // Labels/glyphs are distinct too, so the render is legible.
+        // The labels are distinct too, so the render is legible.
         let labels: std::collections::HashSet<_> = states.iter().map(|s| s.label()).collect();
         assert_eq!(labels.len(), 4, "all four labels must be distinct");
-        let glyphs: std::collections::HashSet<_> = states.iter().map(|s| s.glyph()).collect();
-        assert_eq!(glyphs.len(), 4, "all four glyphs must be distinct");
     }
 }

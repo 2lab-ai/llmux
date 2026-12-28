@@ -288,8 +288,11 @@ async fn dashboard_account(proxy: &Proxy, name: &str) -> serde_json::Value {
 /// Seed an exhausted cached weekly window, as a grok account looked before
 /// this feature existed (or after a quota reset upstream).
 fn seed_exhausted(pool: &AccountPool, name: &str) {
-    pool.record_usage(
-        &AccountId(name.to_string()),
+    let account = AccountId(name.to_string());
+    let fingerprint = pool.fingerprint(&account).expect("in the pool");
+    pool.record_usage_if(
+        &account,
+        &fingerprint,
         &UsageSnapshot {
             seven_day: Some(WindowReading {
                 utilization: 1.0,

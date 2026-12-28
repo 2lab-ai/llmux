@@ -59,7 +59,7 @@ impl Fixture {
     fn key(&self, name: &str) -> (String, String) {
         let (k, s) = self
             .app
-            .issue_client_key(name, None, ClientKeyKind::Default)
+            .issue_client_key(name, None, ClientKeyKind::Default, false)
             .unwrap();
         (k.id, s)
     }

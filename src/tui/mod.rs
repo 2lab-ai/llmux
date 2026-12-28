@@ -802,9 +802,6 @@ pub struct RemoteOptions {
     pub base_url: String,
     /// Proxy api key, sent as `x-api-key` (loopback is exempt; harmless).
     pub api_key: Option<String>,
-    /// Daemon pid from the probe, for the header marker before the first
-    /// document arrives.
-    pub pid: Option<u32>,
 }
 
 /// Where the dashboard data comes from.

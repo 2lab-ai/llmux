@@ -100,7 +100,12 @@ fn an_account_whose_five_hour_headers_read_full_still_serves() {
     );
     assert!(
         !matches!(
-            pool.evaluate(None, &params(), now),
+            pool.evaluate_in(
+                &llmux::scheduler::Lane::shared(None),
+                &params(),
+                now,
+                llmux::scheduler::select::RequestScope::NonFable
+            ),
             Decision::Exhausted { .. }
         ),
         "the pool still serves"
@@ -117,7 +122,9 @@ fn a_usage_poll_five_hour_reading_never_gates() {
     let usage = usage::parse_usage_body(body.as_bytes()).expect("a body with five_hour parses");
     let pool = AccountPool::new(&[oauth("a")]);
     let now = SystemTime::now();
-    pool.record_usage(&AccountId("a".into()), &usage, now);
+    let account = AccountId("a".into());
+    let fingerprint = pool.fingerprint(&account).expect("in the pool");
+    assert!(pool.record_usage_if(&account, &fingerprint, &usage, now));
     let snapshot = pool.snapshot();
     assert_eq!(
         select::eligibility(&snapshot.accounts[0], &params(), now, false),
