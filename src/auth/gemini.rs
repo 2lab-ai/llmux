@@ -1056,10 +1056,10 @@ mod tests {
             let err = refresh_gemini(&reqwest::Client::new(), &oauth(), &url, "rt")
                 .await
                 .expect_err("refused");
-            let (AuthError::RefreshPermanent { body, .. } | AuthError::TokenEndpoint { body, .. }) =
-                err
-            else {
-                panic!("{status}: {err}");
+            let body = match err {
+                AuthError::RefreshPermanent { body, .. } if status == 400 => body,
+                AuthError::TokenEndpoint { body, .. } if status == 403 => body,
+                other => panic!("{status}: {other}"),
             };
             assert!(body.starts_with("start-"), "{status}: {body}");
             assert!(!body.contains("end"), "{status}");

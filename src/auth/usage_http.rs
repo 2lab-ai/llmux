@@ -51,23 +51,18 @@ pub(super) fn split_upstream(upstream: &str) -> Result<(&str, &str), &'static st
     if raw.contains(['?', '#']) {
         return Err("query or fragment present");
     }
-    let lower = raw.to_ascii_lowercase();
-    let scheme = if lower.starts_with("https://") {
-        8
-    } else if lower.starts_with("http://") {
-        7
-    } else {
-        return Err("not an http(s) url");
-    };
-    let path = raw[scheme..].find('/').map_or(raw.len(), |at| scheme + at);
-    let authority = &raw[scheme..path];
+    let (_, rest) = raw
+        .split_once("://")
+        .filter(|(scheme, _)| matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https"))
+        .ok_or("not an http(s) url")?;
+    let (authority, _) = rest.split_once('/').unwrap_or((rest, ""));
     if authority.is_empty() {
         return Err("empty authority");
     }
     if authority.contains('@') {
         return Err("credentials in the url");
     }
-    Ok(raw.split_at(path))
+    Ok(raw.split_at(raw.len() - rest.len() + authority.len()))
 }
 
 #[cfg(test)]
@@ -129,10 +124,13 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n{}")
                 .await;
         });
+        // A port nobody listens on any more.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refused = closed.local_addr().unwrap().to_string();
+        drop(closed);
         for (address, class) in [
-            // A privileged port: no test beside this one can listen on it.
-            ("127.0.0.1:1", "could not connect to the upstream"),
-            (cut.as_str(), "upstream response could not be read"),
+            (refused, "could not connect to the upstream"),
+            (cut, "upstream response could not be read"),
         ] {
             let request = reqwest::Client::new().get(format!("http://{address}/secret"));
             let failed = read(request).await;
