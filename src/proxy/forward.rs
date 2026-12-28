@@ -46,7 +46,7 @@ use crate::provider::{
 use crate::routing::BackendGroup;
 use crate::scheduler::select::{self, Decision};
 use crate::scheduler::{
-    headers as rl_headers, AccountFingerprint, AccountId, Lane, PoolId, PoolSnapshot,
+    affinity, headers as rl_headers, AccountFingerprint, AccountId, Lane, PoolId, PoolSnapshot,
     DEFAULT_HEURISTIC_COOLDOWN,
 };
 use crate::tui::{ActivityEvent, TokenCounts};
@@ -494,6 +494,10 @@ struct ForwardContext {
     /// turn's `build_request` derives — on the Responses ingress `body` is
     /// only the metadata summary (last user text), not that Messages body.
     gemini_converter: Option<(String, String)>,
+    /// The private reasoning this request sends back, when its model can read
+    /// it only on the account that produced it (issue #392). Set once the
+    /// serving group is known ([`Self::reasoning_sent_back`]).
+    reasoning: Option<affinity::SentBack>,
 }
 
 impl ForwardContext {
@@ -515,6 +519,51 @@ impl ForwardContext {
             })
             .as_deref()
             .unwrap_or(&self.body)
+    }
+
+    /// `None` when nothing ties the request to an account. The Responses and
+    /// Gemini ingresses never return Claude's signed blocks, and the Gemini
+    /// one no Codex reasoning either.
+    fn reasoning_sent_back(&self, group: Option<BackendGroup>) -> Option<affinity::SentBack> {
+        match (group, &self.native) {
+            (Some(BackendGroup::Codex), None) => {
+                let body = serde_json::from_slice(&self.body).unwrap_or_default();
+                Some(affinity::SentBack::to_codex(&body))
+            }
+            (Some(BackendGroup::Codex), Some(native)) => {
+                native.responses().map(affinity::SentBack::to_codex)
+            }
+            (_, None) => affinity::SentBack::to_claude(self.model.as_deref()?, &self.body),
+            _ => None,
+        }
+    }
+
+    /// Notes which account produced each block of reasoning in an answer,
+    /// before the client has it, so the request that sends it back finds it.
+    fn note_reasoning(
+        &self,
+        state: &AppState,
+        account: &AccountId,
+    ) -> impl FnMut(&str) + Send + 'static {
+        let mut answer = self.reasoning.as_ref().map(affinity::Answer::to);
+        let (reasoning, account) = (Arc::clone(&state.reasoning), account.clone());
+        let id = self.activity_id;
+        move |event| {
+            let Some(answer) = answer.as_mut() else {
+                return;
+            };
+            if event.contains("input_transformations") {
+                let ended = super::sse::event_json(event).unwrap_or_default();
+                log_left_out(id, &account, &ended["response"]);
+            }
+            let produced = answer.on_event(event);
+            if !produced.is_empty() {
+                reasoning
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .note(produced, &account);
+            }
+        }
     }
 
     /// The Responses request body, on the Responses ingress only.
@@ -1648,6 +1697,20 @@ fn log_loss(
     );
 }
 
+/// A model that lost its reasoning still answers, only worse. The backend's
+/// note in the answer is the one sign of it.
+fn log_left_out(id: u64, account: &AccountId, response: &serde_json::Value) {
+    let reasons = affinity::left_out(response);
+    if !reasons.is_empty() {
+        tracing::warn!(
+            id,
+            %account,
+            reasons = %reasons.join(","),
+            "codex did not read reasoning this request sent back"
+        );
+    }
+}
+
 /// The compatibility headers for one report, as `(name, value)` pairs. Empty
 /// when nothing was lost — a faithful request carries no headers at all, so
 /// their PRESENCE is the signal.
@@ -2132,6 +2195,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         compatibility: None,
         auto_classifier,
         gemini_converter: None,
+        reasoning: None,
     };
     if log_enabled && !ctx.body.is_empty() {
         ctx.log(format!(
@@ -2322,6 +2386,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         Ok(group) => group,
         Err(response) => return *response,
     };
+    ctx.reasoning = ctx.reasoning_sent_back(group);
 
     // Fable-scope classification of this request (fable-usage W2): a Fable
     // request is additionally gated by an account's Fable-scoped cooldown /
@@ -2346,10 +2411,19 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // waited between attempts (save mode turned on, a ceiling moved) must
         // bind its next lease, as a pause does through the pool state.
         let params = state.select_params();
-        // 1. Walk the pools: lease the current account of the first lane that
-        // can serve (evaluate on demand when none). Every attempt starts at
-        // the first lane again, so a recovered subscription is used again.
-        let lease = match acquire_walk(state, &order, group, &params, scope, &swept) {
+        // 1. Walk the pools: lease the first lane that can serve — the account
+        // that holds the request's reasoning when it can serve there (issue
+        // #392), else the lane's current (evaluate on demand when none). Every
+        // attempt starts at the first lane again, so a recovered subscription
+        // is used again.
+        let holders = ctx.reasoning.as_ref().map_or_else(Vec::new, |sent_back| {
+            state
+                .reasoning
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .holders(sent_back)
+        });
+        let lease = match acquire_walk(state, &order, group, &params, scope, &swept, &holders) {
             Ok(lease) => {
                 // Forensics for the multi-park path: one quiet line per park
                 // episode when the pool recovered after grace park(s) — never
@@ -2467,6 +2541,12 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "proxy_error",
                 "internal routing error: account/group mismatch",
+            );
+        }
+        if let Some(home) = holders.first().filter(|home| **home != account) {
+            tracing::info!(
+                id = ctx.activity_id, %home, %account, pool = %lane.pool,
+                "request served away from the account that holds its reasoning; that reasoning is not read"
             );
         }
         // One-line routing trace: model → group → pool → account.
@@ -3721,7 +3801,8 @@ fn lease_mismatch(
 /// 429-swept (`swept`), else the first one — so a burst across lanes probes
 /// every lane's candidates once and the sweep paces, as it does in one lane.
 /// When every lane failed, `Err` is the walk's ONE combined answer
-/// ([`combine_exhaustion`]).
+/// ([`combine_exhaustion`]). `holders` never changes which lane serves, only
+/// the account inside it: a key's own pool still comes first.
 fn acquire_walk(
     state: &AppState,
     order: &[PoolId],
@@ -3729,6 +3810,7 @@ fn acquire_walk(
     params: &select::SelectParams,
     scope: select::RequestScope,
     swept: &HashSet<AccountId>,
+    holders: &[AccountId],
 ) -> Result<crate::scheduler::AccountLease, ExhaustInfo> {
     /// The order a lane is tried in: serves normally, then degraded with an
     /// unswept candidate, then degraded.
@@ -3757,7 +3839,7 @@ fn acquire_walk(
     let mut failed = Vec::with_capacity(lanes.len());
     for pass in [NORMAL, UNSWEPT, SWEPT] {
         for (lane, _) in lanes.iter().filter(|(_, rank)| *rank == pass) {
-            match acquire_lease_in(state, lane, params, scope, swept) {
+            match acquire_lease_in(state, lane, params, scope, swept, holders) {
                 Ok(lease) => return Ok(lease),
                 Err(info) => failed.push(info),
             }
@@ -3865,10 +3947,12 @@ fn walk_sweep_state(
     (degraded && !serves_normally, candidates)
 }
 
-/// Lease the current account of `lane`; when that fails, run one selection
-/// pass in the lane and try once more. A heuristic-degraded lane's selection
-/// prefers a candidate this request has not 429'd (`swept`;
-/// [`select::pick_in_avoiding`]), so a lane the walk ranked for its unswept
+/// Lease the account of `holders` (those holding the request's reasoning, best
+/// first) that can serve in `lane` ([`select::kept_account`]) and has not
+/// 429'd this request (`swept`), else the current account of `lane`; when that
+/// fails, run one selection pass in the lane and try once more. A
+/// heuristic-degraded lane's selection prefers an unswept candidate too
+/// ([`select::pick_in_avoiding`]), so a lane the walk ranked for its unswept
 /// candidate yields one. `Err` carries why the lane is exhausted plus the
 /// honest recovery hint ([`lane_exhaustion`]).
 fn acquire_lease_in(
@@ -3877,7 +3961,16 @@ fn acquire_lease_in(
     params: &select::SelectParams,
     scope: select::RequestScope,
     swept: &HashSet<AccountId>,
+    holders: &[AccountId],
 ) -> Result<crate::scheduler::AccountLease, ExhaustInfo> {
+    let untried: Vec<AccountId> = holders
+        .iter()
+        .filter(|holder| !swept.contains(holder))
+        .cloned()
+        .collect();
+    if let Some(lease) = state.pool.lease_kept(lane, &untried, params, scope) {
+        return Ok(lease);
+    }
     let now = SystemTime::now();
     // Heuristic-degraded selection MUST go through `pick`, not the sticky
     // fast-path. `lease_for` deliberately ignores the 7d ceiling for the
@@ -4849,6 +4942,7 @@ async fn relay(
             BODY_LOG_LIMIT,
             tee_limit,
             std::time::Duration::from_secs(state.config.proxy.forward_idle_timeout_secs),
+            ctx.note_reasoning(state, &account),
             move |mut usage, captured, raw_captured, error, timing: sse::StreamTiming| {
                 // First: the client may already be sending its next turn.
                 if let Some(threaded) = threaded {
@@ -4945,6 +5039,14 @@ async fn relay(
         };
         if let Some(threaded) = threaded.filter(|_| status.is_success()) {
             threaded.record(&account, &bytes, false);
+        }
+        if let Some(sent_back) = &ctx.reasoning {
+            let message = serde_json::from_slice(&bytes).unwrap_or_default();
+            state
+                .reasoning
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .note(affinity::Answer::to(sent_back).whole(&message), &account);
         }
         let usage = usage_from_json_body(&bytes);
         state.totals.record_usage(&account, &usage);
@@ -5458,6 +5560,7 @@ async fn relay_translate(
             converter,
             BODY_LOG_LIMIT,
             raw_io_tee_limit,
+            ctx.note_reasoning(state, &account),
             move |usage,
                   captured,
                   raw_captured,
@@ -5579,6 +5682,7 @@ async fn relay_translate(
     // converter, then answer with the aggregated Messages JSON.
     use tokio_stream::StreamExt as _;
     let mut converter = translate_converter(state, ctx, served);
+    let mut note_reasoning = ctx.note_reasoning(state, &account);
     // Cloned before `bytes_stream()` consumes the response — the aggregate
     // raw-io capture below wants the upstream response headers.
     let upstream_headers = response.headers().clone();
@@ -5613,6 +5717,7 @@ async fn relay_translate(
                     tee.push(&chunk);
                 }
                 for frame in events.frames(&chunk, false) {
+                    frame.show(&mut note_reasoning);
                     timing.on_payload(&frame.transform(&mut converter, false));
                 }
             }
@@ -6328,6 +6433,7 @@ mod tests {
             compatibility: None,
             auto_classifier: None,
             gemini_converter: None,
+            reasoning: None,
         }
     }
 
@@ -8034,6 +8140,414 @@ mod tests {
         assert_eq!(snapshot.legacy_current(), Some(&AccountId("b".into())));
     }
 
+    // ---- issue #392: 5.6 reasoning is read where it was produced ----
+
+    /// A Messages request that sends back one thinking block per signature.
+    fn turn(model: &str, signatures: &[&str]) -> axum::extract::Request {
+        let (parts, body) = messages_turn(model, signatures);
+        axum::extract::Request::from_parts(parts, body.to_string().into())
+    }
+
+    fn messages_turn(
+        model: &str,
+        signatures: &[&str],
+    ) -> (http::request::Parts, serde_json::Value) {
+        let mut messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        for signature in signatures {
+            messages.push(serde_json::json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "", "signature": signature},
+                {"type": "text", "text": "ok"},
+            ]}));
+            messages.push(serde_json::json!({"role": "user", "content": "go on"}));
+        }
+        let body = serde_json::json!({"model": model, "max_tokens": 16, "messages": messages});
+        (client_request("").into_parts().0, body)
+    }
+
+    /// A non-streamed answer holding one signed thinking block.
+    fn thought(signature: &str) -> Scripted {
+        let body = serde_json::json!({"type": "message", "role": "assistant", "content": [
+            {"type": "thinking", "thinking": "", "signature": signature},
+            {"type": "text", "text": "ok"},
+        ]});
+        Scripted::Ok {
+            body: Box::leak(body.to_string().into_boxed_str()),
+        }
+    }
+
+    /// The same answer as a stream.
+    fn streamed_thought(signature: &str) -> Scripted {
+        let delta = serde_json::json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "signature_delta", "signature": signature}});
+        Scripted::OkSseOwned {
+            body: format!(
+                "event: content_block_delta\ndata: {delta}\n\n\
+                 event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+            ),
+        }
+    }
+
+    async fn two_accounts(shared: &MockShared) -> AppState {
+        let upstream = spawn_mock(shared.clone()).await;
+        test_state(
+            &upstream,
+            vec![oauth_account("a", "at-a"), oauth_account("b", "at-b")],
+        )
+    }
+
+    /// Send `request`, answered upstream by `script`; the account that served.
+    async fn served(
+        shared: &MockShared,
+        state: &AppState,
+        script: impl IntoIterator<Item = Scripted>,
+        request: axum::extract::Request,
+    ) -> String {
+        shared.script.lock().expect("lock").extend(script);
+        let response = forward(state, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        response_body(response).await;
+        let last = bearers(shared).pop().expect("an upstream call");
+        last.trim_start_matches("Bearer at-").to_string()
+    }
+
+    /// Make `to` score far higher than `from`, and run the 60 s tick.
+    fn tick_moves_current(state: &AppState, from: &str, to: &str) {
+        record_7d(state, from, 0.90);
+        record_7d(state, to, 0.05);
+        state
+            .pool
+            .evaluate(None, &state.select_params(), SystemTime::now());
+        assert_eq!(
+            state.pool.snapshot().legacy_current(),
+            Some(&AccountId(to.into()))
+        );
+    }
+
+    fn unpark(state: &AppState, account: &str) {
+        let id = AccountId(account.into());
+        let fingerprint = state.pool.fingerprint(&id).expect("account");
+        assert!(state
+            .pool
+            .clear_cooldown_if(&id, &fingerprint, SystemTime::now()));
+    }
+
+    #[tokio::test]
+    async fn a_5_6_conversation_stays_with_its_reasoning_when_the_current_moves() {
+        for answer in [thought, streamed_thought] {
+            let shared = MockShared::default();
+            let state = two_accounts(&shared).await;
+            let opus = "claude-opus-5-6";
+            let first = served(&shared, &state, [answer("s1")], turn(opus, &[])).await;
+            assert_eq!(first, "a");
+            tick_moves_current(&state, "a", "b");
+
+            // Its next turn, by alias too, goes back to `a`.
+            let next = served(&shared, &state, [], turn("opus[1m]", &["s1"])).await;
+            assert_eq!(next, "a");
+            // Nothing to keep: a new or compacted conversation, a block nobody
+            // here produced, and an older model all follow the current.
+            for request in [
+                turn(opus, &[]),
+                turn(opus, &["from elsewhere"]),
+                turn("claude-opus-5-5", &["s1"]),
+            ] {
+                assert_eq!(served(&shared, &state, [], request).await, "b");
+            }
+
+            let snapshot = state.pool.snapshot();
+            assert_eq!(
+                snapshot.legacy_current(),
+                Some(&AccountId("b".into())),
+                "a kept conversation never moves the current account"
+            );
+            assert!(
+                snapshot.accounts.iter().all(|a| a.in_flight == 0),
+                "kept leases are released"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_5_6_conversation_leaves_on_a_429_and_returns_to_most_of_its_reasoning() {
+        let shared = MockShared::default();
+        let state = two_accounts(&shared).await;
+        served(&shared, &state, [thought("s1")], turn("sonnet", &[])).await;
+        served(&shared, &state, [thought("s2")], turn("sonnet", &["s1"])).await;
+        // 429 on `a`: the same request is answered by `b`, and the
+        // conversation goes on there while `a` is parked.
+        let limited = Scripted::Rate {
+            retry_after: Some(60),
+        };
+        let script = [limited, thought("s3")];
+        let moved = served(&shared, &state, script, turn("sonnet", &["s1", "s2"])).await;
+        assert_eq!(moved, "b");
+        let all = ["s1", "s2", "s3"];
+        assert_eq!(served(&shared, &state, [], turn("sonnet", &all)).await, "b");
+        unpark(&state, "a");
+        assert_eq!(served(&shared, &state, [], turn("sonnet", &all)).await, "a");
+        // Compacted on `b`: what `a` produced is gone, so `b` keeps it, also
+        // when `a` is the current account.
+        tick_moves_current(&state, "b", "a");
+        let compacted = turn("sonnet", &["s3"]);
+        assert_eq!(served(&shared, &state, [], compacted).await, "b");
+    }
+
+    /// `/model` from Opus to Sonnet: Sonnet cannot read the Opus blocks on any
+    /// account, so only its own block decides.
+    #[tokio::test]
+    async fn a_sonnet_request_is_not_placed_by_opus_blocks() {
+        let shared = MockShared::default();
+        let state = two_accounts(&shared).await;
+        served(&shared, &state, [thought("o1")], turn("opus", &[])).await;
+        served(&shared, &state, [thought("o2")], turn("opus", &["o1"])).await;
+        tick_moves_current(&state, "a", "b");
+        let first = turn("sonnet", &["o1", "o2"]);
+        assert_eq!(served(&shared, &state, [thought("s1")], first).await, "b");
+        tick_moves_current(&state, "b", "a");
+        let next = turn("sonnet", &["o1", "o2", "s1"]);
+        assert_eq!(served(&shared, &state, [], next).await, "b");
+        let opus = turn("opus", &["o1", "o2", "s1"]);
+        assert_eq!(served(&shared, &state, [], opus).await, "a");
+    }
+
+    /// A key's own pool still comes first (`.prd/28` rule 3): reasoning
+    /// produced on a shared subscription does not hold the key there.
+    #[tokio::test]
+    async fn a_recovered_lent_subscription_serves_its_key_before_kept_reasoning() {
+        let shared = MockShared::default();
+        let upstream = spawn_mock(shared.clone()).await;
+        let state = pool_state(
+            &upstream,
+            vec![oauth_account("lent", "at-lent"), oauth_account("s", "at-s")],
+            |c| {
+                c.client_keys.push(live_key("k-1"));
+                assign(c, "lent", "key:k-1");
+            },
+        );
+        let k = |signatures: &[&str]| as_tenant(turn("opus", signatures), "k-1");
+        let limited = Scripted::Rate {
+            retry_after: Some(6),
+        };
+        let script = [limited, thought("s1")];
+        assert_eq!(served(&shared, &state, script, k(&[])).await, "s");
+        assert_eq!(served(&shared, &state, [], k(&["s1"])).await, "s");
+        unpark(&state, "lent");
+        assert_eq!(served(&shared, &state, [], k(&["s1"])).await, "lent");
+    }
+
+    // ---- the same for Codex, on both wires a client speaks ----
+
+    /// How a Codex conversation reaches llmux.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Wire {
+        ClaudeCode,
+        /// A Messages client that asked for one JSON answer.
+        MessagesJson,
+        CodexCli,
+        /// A Responses client that asked for one JSON answer. llmux still
+        /// streams from Codex, and puts the answer together itself.
+        ResponsesJson,
+    }
+
+    const WIRES: [Wire; 4] = [
+        Wire::ClaudeCode,
+        Wire::MessagesJson,
+        Wire::CodexCli,
+        Wire::ResponsesJson,
+    ];
+
+    /// A turn that sends `kept` back the way the client was given it.
+    fn codex_request(wire: Wire, model: &str, kept: &[&str]) -> axum::extract::Request {
+        if matches!(wire, Wire::CodexCli | Wire::ResponsesJson) {
+            let mut input = vec![serde_json::json!({"role": "user", "content": "hi"})];
+            for sealed in kept {
+                input.push(serde_json::json!({"type": "reasoning", "summary": [],
+                    "encrypted_content": sealed}));
+                input.push(serde_json::json!({"role": "user", "content": "go on"}));
+            }
+            let stream = wire == Wire::CodexCli;
+            let body = serde_json::json!({"model": model, "stream": stream, "input": input});
+            let mut request = client_request(&body.to_string());
+            *request.uri_mut() = "/v1/responses".parse().expect("uri");
+            return request;
+        }
+        let signatures: Vec<String> = kept
+            .iter()
+            .map(|sealed| format!("llmux-rs1:codex:{sealed}"))
+            .collect();
+        let signatures: Vec<&str> = signatures.iter().map(String::as_str).collect();
+        let (parts, mut messages) = messages_turn(model, &signatures);
+        messages["thinking"] = serde_json::json!({"type": "adaptive"});
+        messages["stream"] = (wire == Wire::ClaudeCode).into();
+        axum::extract::Request::from_parts(parts, messages.to_string().into())
+    }
+
+    fn codex_thought(sealed: &str) -> Scripted {
+        codex_answer(sealed, serde_json::json!([]))
+    }
+
+    /// A Codex answer that thought: the reasoning item, then the text. The
+    /// item is announced with a ciphertext that is not the reasoning yet.
+    /// `changes` is what Codex did to the input.
+    fn codex_answer(sealed: &str, changes: serde_json::Value) -> Scripted {
+        let reasoning = |sealed| {
+            serde_json::json!({"type": "reasoning", "id": "rs_1", "summary": [],
+                "encrypted_content": sealed})
+        };
+        let message = serde_json::json!({"type": "message", "id": "msg_1", "role": "assistant",
+            "status": "completed", "content": [{"type": "output_text", "text": "ok"}]});
+        let events = [
+            serde_json::json!({"type": "response.created",
+                "response": {"id": "resp_1", "status": "in_progress"}}),
+            serde_json::json!({"type": "response.output_item.added", "output_index": 0,
+                "item": reasoning("announced")}),
+            serde_json::json!({"type": "response.output_item.done", "output_index": 0,
+                "item": reasoning(sealed)}),
+            serde_json::json!({"type": "response.output_item.done", "output_index": 1,
+                "item": message}),
+            serde_json::json!({"type": "response.completed", "response": {"id": "resp_1",
+                "status": "completed", "input_transformations": changes,
+                "usage": {"input_tokens": 9, "output_tokens": 3}}}),
+        ];
+        Scripted::OkSseOwned {
+            body: events
+                .iter()
+                .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap_or("")))
+                .collect(),
+        }
+    }
+
+    /// Codex accounts `a` and `b`, with a Claude account beside them.
+    async fn two_codex_accounts(shared: &MockShared) -> AppState {
+        let upstream = spawn_mock(shared.clone()).await;
+        let accounts = vec![
+            codex_account("a", "at-a"),
+            codex_account("b", "at-b"),
+            oauth_account("claude", "at-claude"),
+        ];
+        pool_state(&upstream, accounts, |c| c.codex.upstream = upstream.clone())
+    }
+
+    fn tick_moves_codex(state: &AppState, from: &str, to: &str) {
+        record_7d(state, from, 0.90);
+        record_7d(state, to, 0.05);
+        let codex = BackendGroup::Codex;
+        let now = SystemTime::now();
+        state
+            .pool
+            .evaluate(Some(codex), &state.select_params(), now);
+        let current = state.pool.snapshot().current_for_group(codex).cloned();
+        assert_eq!(current, Some(AccountId(to.into())));
+    }
+
+    /// Send one turn; the account that served, and the reasoning the CLIENT
+    /// was given: it is what the next turn has to send back.
+    async fn codex_turn(
+        shared: &MockShared,
+        state: &AppState,
+        script: impl IntoIterator<Item = Scripted>,
+        request: axum::extract::Request,
+    ) -> (String, Option<String>) {
+        shared.script.lock().expect("lock").extend(script);
+        let response = forward(state, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = String::from_utf8(response_body(response).await).expect("text");
+        let given = ["llmux-rs1:codex:", "\"encrypted_content\":\""]
+            .iter()
+            .find_map(|lead| Some(body.rsplit_once(lead)?.1.split_once('"')?.0.to_string()));
+        let last = bearers(shared).pop().expect("an upstream call");
+        (last.trim_start_matches("Bearer at-").to_string(), given)
+    }
+
+    #[tokio::test]
+    async fn a_codex_conversation_stays_with_its_reasoning_when_the_current_moves() {
+        for wire in WIRES {
+            let shared = MockShared::default();
+            let state = two_codex_accounts(&shared).await;
+            let ask = |model, kept: &[&str]| codex_request(wire, model, kept);
+            let astra = "gpt-6.3-astra";
+            let first = codex_turn(&shared, &state, [codex_thought("c1")], ask(astra, &[])).await;
+            assert_eq!(first, ("a".into(), Some("c1".into())), "{wire:?}");
+            tick_moves_codex(&state, "a", "b");
+
+            // The next turn goes back to `a`, on another Codex model too: the
+            // reasoning belongs to the account, not to the model.
+            for model in [astra, "gpt-6.2-sol"] {
+                let script = [codex_thought("c2")];
+                let (next, _) = codex_turn(&shared, &state, script, ask(model, &["c1"])).await;
+                assert_eq!(next, "a", "{wire:?} {model}");
+            }
+            // Nothing to keep, or reasoning nobody here produced: the current.
+            for kept in [&[][..], &["from elsewhere"]] {
+                let script = [codex_thought("c3")];
+                let (free, _) = codex_turn(&shared, &state, script, ask(astra, kept)).await;
+                assert_eq!(free, "b", "{wire:?} {kept:?}");
+            }
+            let snapshot = state.pool.snapshot();
+            let current = snapshot.current_for_group(BackendGroup::Codex);
+            assert_eq!(current, Some(&AccountId("b".into())), "{wire:?}: not moved");
+            let idle = snapshot.accounts.iter().all(|a| a.in_flight == 0);
+            assert!(idle, "{wire:?}: kept leases are released");
+        }
+    }
+
+    /// Codex says so only in its answer, so the log is where to find it.
+    #[tokio::test]
+    async fn reasoning_that_codex_did_not_read_is_logged_on_every_wire() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let left_out = serde_json::json!([
+            {"type": "reasoning", "id": "rs_0", "action": "removed", "reason": "prefix_mismatch"}]);
+        for wire in WIRES {
+            let shared = MockShared::default();
+            let state = two_codex_accounts(&shared).await;
+            let ask = |kept: &[&str]| codex_request(wire, "gpt-6.3-astra", kept);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+            let logs = tracing_subscriber::registry().with(crate::logging::ChannelLayer::new(tx));
+            let guard = tracing::subscriber::set_default(logs);
+            codex_turn(&shared, &state, [codex_thought("c1")], ask(&[])).await;
+            let script = [codex_answer("c2", left_out.clone())];
+            codex_turn(&shared, &state, script, ask(&["c1"])).await;
+            drop(guard);
+            let mut warnings = Vec::new();
+            while let Ok(line) = rx.try_recv() {
+                if line.message.contains("codex did not read reasoning") {
+                    warnings.push(line.text());
+                }
+            }
+            assert_eq!(warnings.len(), 1, "{wire:?}: {warnings:?}");
+            for part in ["account=a", "reasons=prefix_mismatch", "id="] {
+                assert!(warnings[0].contains(part), "{wire:?}: {}", warnings[0]);
+            }
+        }
+    }
+
+    /// Both wires name the same block: a conversation begun in Claude Code and
+    /// one in the Codex CLI are placed by the same rule, 429 included.
+    #[tokio::test]
+    async fn a_codex_conversation_leaves_on_a_429_and_returns_to_most_of_its_reasoning() {
+        // With and without a time to come back: both park the account.
+        let limits = WIRES.map(|w| (w, Some(60))).into_iter();
+        for (wire, retry_after) in limits.chain(WIRES.map(|w| (w, None))) {
+            let shared = MockShared::default();
+            let state = two_codex_accounts(&shared).await;
+            let ask = |kept: &[&str]| codex_request(wire, "gpt-6.3-astra", kept);
+            codex_turn(&shared, &state, [codex_thought("c1")], ask(&[])).await;
+            codex_turn(&shared, &state, [codex_thought("c2")], ask(&["c1"])).await;
+            let limited = Scripted::Rate { retry_after };
+            let script = [limited, codex_thought("c3")];
+            let moved = codex_turn(&shared, &state, script, ask(&["c1", "c2"])).await;
+            assert_eq!(moved, ("b".into(), Some("c3".into())), "{wire:?}");
+            let all = ["c1", "c2", "c3"];
+            let script = [codex_thought("c4")];
+            let parked = codex_turn(&shared, &state, script, ask(&all)).await;
+            assert_eq!(parked.0, "b", "{wire:?}: `a` is still parked");
+            unpark(&state, "a");
+            let script = [codex_thought("c5")];
+            let back = codex_turn(&shared, &state, script, ask(&all)).await;
+            assert_eq!(back.0, "a", "{wire:?}: two of its three blocks are there");
+        }
+    }
+
     #[tokio::test]
     async fn short_429_waits_and_retries_same_account() {
         let shared = MockShared::default();
@@ -9452,6 +9966,7 @@ mod tests {
             converter,
             BODY_LOG_LIMIT,
             0,
+            |_: &str| {},
             move |_usage, _cap, _raw, _up, error, converter, client_gone, timing| {
                 let _ = tx.send((
                     timing,
@@ -9970,7 +10485,14 @@ mod tests {
         params: &select::SelectParams,
         scope: select::RequestScope,
     ) -> Result<crate::scheduler::AccountLease, ExhaustInfo> {
-        acquire_lease_in(state, &Lane::shared(group), params, scope, &HashSet::new())
+        acquire_lease_in(
+            state,
+            &Lane::shared(group),
+            params,
+            scope,
+            &HashSet::new(),
+            &[],
+        )
     }
 
     /// A live client key `id`, so its dedicated `key:<id>` pool exists.
@@ -10770,10 +11292,35 @@ mod tests {
             &state.select_params(),
             select::RequestScope::NonFable,
             &swept,
+            &[],
         )
         .expect("pass 2 serves");
         assert_eq!(lease.account_id(), &AccountId("b".into()));
         assert_eq!(lease.lane().pool, PoolId::for_key("k-1"));
+    }
+
+    /// The cooldown of an account that refused this request can end while the
+    /// request is still under way. One that did not refuse it comes first.
+    #[test]
+    fn a_reasoning_holder_that_refused_the_request_is_not_tried_again_first() {
+        let accounts = vec![oauth_account("a", "at-a"), oauth_account("b", "at-b")];
+        let state = pool_state("http://127.0.0.1:9", accounts, |_| {});
+        tick_moves_current(&state, "a", "b");
+        let order = state.pool_routing.order_for("local");
+        let holder = AccountId("a".into());
+        for (swept, served) in [(vec![], "a"), (vec![holder.clone()], "b")] {
+            let lease = acquire_walk(
+                &state,
+                &order,
+                Some(BackendGroup::Claude),
+                &state.select_params(),
+                select::RequestScope::NonFable,
+                &swept.into_iter().collect(),
+                std::slice::from_ref(&holder),
+            );
+            let lease = lease.expect("an account serves");
+            assert_eq!(lease.account_id(), &AccountId(served.into()));
+        }
     }
 
     /// The request loop's routing invariant (trace T1 3d): a lease from a lane

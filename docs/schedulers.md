@@ -10,6 +10,7 @@ this lifecycle; see [SDK error mapping](provider-compatibility.md#claude-agent-s
 - **Quota is finite and perishable.** Each account has a 7-day window that resets on a fixed timestamp; quota left unspent at a reset is gone.
 - **`default` spends perishable quota first.** It prefers an eligible account whose soon-to-reset quota would otherwise expire unused, but stays on the current account unless another scores clearly higher (>25%), so prompt caches survive. This is a scoring preference, not a promise to always use the soonest-expiring account.
 - **`round-robin` never switches proactively.** Fewest switches and best cache locality, at the cost of letting other accounts' quota expire.
+- **A Claude 5.6 or Codex conversation stays with its reasoning.** Opus 5.6, Sonnet 5.6 and the Codex models can read their earlier reasoning only on the account that produced it, so llmux sends the conversation back there while that account can serve, unless you switch accounts or the key's own pool comes first. See [Conversations kept on their account](#conversations-kept-on-their-account).
 - **You can pin or pause an account manually** (`p` in the TUI switcher; context menu in llmux-islands). Paused accounts are never selected.
 - **You can save next week's quota.** Save mode holds every account whose weekly quota would still be there after a time you choose, so only quota that would be lost by then is spent. See [Save mode](#save-mode).
 - **You can lend a subscription to one key.** Pools give a key its own subscriptions, used before the global ones. See [Pools](#pools).
@@ -35,6 +36,34 @@ Per-account overrides: `account_limits` in the config (TUI: `L` in the switcher,
 There is no 5-hour window (2026-11-10): no provider reports one any more, so llmux neither reads nor gates on it. A `five_hour` value in a usage response or a `five_hour_max` key in an older config is ignored. API-key and Grok accounts, whose per-minute token buckets used to fill that slot, are no longer throttled ahead of a 429: they react to the 429 and its `retry-after` only.
 
 **Fable scope:** Fable-family requests are additionally refused an account whose Fable weekly bucket is constraining (≥ `scheduler.fable_weekly_max`, default **0.98**, reset-aware) or Fable-cooling. Non-Fable traffic ignores Fable state entirely — a Fable-exhausted account still serves everything else. Full Fable lane mechanics: [fable-scheduling.md](fable-scheduling.md).
+
+## Conversations kept on their account
+
+Two providers tie a model's private reasoning to the account that produced it. On another account they drop it with no error, and the model answers without its earlier reasoning. Back on the first account they read it again. Codex names the loss in its answer: the daemon log then says `codex did not read reasoning this request sent back`, reason `organization_mismatch`.
+
+| Conversation on | What is tied | Which models can read it | Source |
+|---|---|---|---|
+| Claude Opus 5.6, Sonnet 5.6 | signed thinking blocks | Opus 5.6 its own and Sonnet 5.6's, Sonnet 5.6 only its own | [Anthropic: preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#account-bound-thinking) |
+| any Codex model | encrypted reasoning items | every Codex model on that account | [probes of 2026-11-10](responses-compatibility/spec.md#r4--prior-reasoning) |
+
+llmux notes which account produced each block. A client sends the blocks back with every request (Claude Code and the Codex CLI both do), so each request shows where its reasoning is. Only blocks the requested model can read count. In both modes, inside the pool that serves the request:
+
+- **It goes to the account that produced most of those blocks** (on a tie, the latest one) while that account can serve. A higher score elsewhere does not move it, and neither does a late usage reading.
+- **It moves when that account cannot serve:** failed login, pause, save mode, ended loan, a 429 park, or the weekly ceiling. It then goes to another account that produced some of its blocks, or to the pool's current one. Once the first can serve again, the conversation returns if that account still holds the most blocks. The daemon log line `request served away from the account that holds its reasoning` names both accounts.
+- **A request with nothing to keep is scheduled as usual:** a new conversation, or one just compacted, whose old blocks are gone. The same goes for a Messages client that did not ask Codex for thinking: it is given no reasoning to send back.
+- **A manual switch wins** while it holds (5 minutes). To move conversations for good, pause the old account.
+- **A key's [pool order](#pools) wins.** When a key's own subscription can serve again, its conversations go back to it, even if a shared one holds their reasoning.
+- **Other traffic is unchanged,** and a kept conversation never moves the current account.
+
+The cost: quota that is about to reset on another account can go unused while a conversation stays where it is.
+
+llmux remembers the last 65,536 blocks, as hashes and in memory only. After a daemon restart it no longer knows who produced the older ones, so a running conversation may move once.
+
+Not kept on an account:
+
+- **Fable 5.2, Sonnet 5.5 and Haiku 5.5.** Anthropic lists the same limit for them. llmux does not note their blocks: conversations on those models are scheduled as before, and their blocks do not count for a 5.6 request either.
+- **Claude through the Codex CLI or Antigravity,** which never send Claude's signed blocks back, and Codex models through Antigravity, which is given no Codex reasoning.
+- **Grok.** Its reasoning is replayed too, but nobody has measured whether another account can read it.
 
 ## `default` — quota-maximizing
 
