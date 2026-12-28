@@ -655,7 +655,36 @@ request (2026-12-15) and openai/codex `models.json` @ 219674a (read 2026-12-23).
 
 Instructions, tools and parallel calls are the client itself, not the translation. llmux does not
 rewrite another client's prompt or tools, so an answer can still differ from
-the Codex CLI's. No measurement here says by how much.
+the Codex CLI's.
+
+**Side by side (2026-12-28).** `gpt-6.2-sol` at medium effort did two Python tasks, four times
+with each client, one run at a time and through the same accounts. Hidden tests graded the
+result. `cron` asks for a schedule library built from its specification, `ledger` for the
+repair of a small bookkeeping package.
+
+| | Codex CLI 0.179.0 | Claude Code 2.1.358 through llmux | The same, llmux before 2026-12-28 |
+| --- | --- | --- | --- |
+| `cron`, tests passed of 44 | 12, 20, 24, 42 | 39, 40, 42, 43 | 34, 38, 40, 41 |
+| `ledger`, tests passed of 29 | 23, 27, 29, 29 | 28, 29, 29, 29 | 28, 28, 28, 29 |
+| Earlier reasoning the model could read | all, until the account changed | all, until the account changed | none |
+| Main conversation, input from the prompt cache | 89–96% | 93–96% | 90–96% |
+| Mean list price of a run, `cron` and `ledger` | $0.14 and $0.16 | $0.27 and $0.52 | $0.18 and $0.34 |
+
+- **The model does its work no worse in Claude Code than in its own client.** Four runs each
+  are too few to rank the two llmux columns.
+- **Claude Code costs more.** The model takes more and smaller steps with its tools, and it
+  starts subagents: about half of the `ledger` price. Runs with their reasoning kept took more
+  steps than runs without it (`ledger`: 30 to 37 against 15 to 28).
+- **Reasoning that is kept is used, mistakes included.** The model had to work out a number,
+  run five commands and then write the number down. With its reasoning kept it copies the number
+  (9 to 20 tokens), as in the Codex CLI. Through the older llmux it had to work it out again
+  (277 to 343 tokens). The second look has a good side: it was right 5 of 5 times, while 3 of
+  the 5 copied numbers were wrong from the start (Codex CLI: 0 of 5).
+- **One skill is worth switching off for these models.** 12 of 13 subagents began by loading
+  Claude Code's own `claude-api` skill: 30,000 tokens that the tasks did not need. Its
+  description tells the model to read it whenever the prompt names Claude, and Claude Code's
+  prompt does. `"skillOverrides": {"claude-api": "off"}` in Claude Code's settings hides it,
+  from Claude models too (checked with 2.1.358).
 
 **Claude Code runs its own tools.** For `claude-cli/` Messages requests,
 including routed coding helpers, llmux waits to announce a tool until the

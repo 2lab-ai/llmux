@@ -500,6 +500,14 @@ upstream body of #12873.
 | folded (before) | 26,524 → 26,910 chars | 22,016 / 73,303 (30.0%) |
 | in place (after) | 2,756 → 2,756 chars | 72,704 / 73,295 (99.2%) |
 
+**Moving them was tried and brings no better answers (2026-12-28).** Claude Code puts a note of
+2,200 tokens (environment, skills) behind the user's first words; the Codex CLI puts such notes
+before them. `gpt-6.2-sol` answered four questions that it had to work out without tools: 45 of
+60 right in place, 45 of 60 with the user's words last. Subagents then began less often with a
+skill from that note which the task did not need (19 of 46 against 39 of 46).
+[A Claude Code setting](../provider-compatibility.md#compared-with-the-native-codex-client)
+stops that altogether, so the order stays the client's.
+
 Gemini carries the same messages as tagged user text (no operator role in `contents`):
 [`gemini/spec.md`](../gemini/spec.md) §R3.
 
