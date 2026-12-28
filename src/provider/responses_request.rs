@@ -689,19 +689,6 @@ fn flush_message(input: &mut Vec<Value>, parts: &mut Vec<Value>, role: &str) {
     }
 }
 
-/// Tools that a run of results loaded, after the last of them. In `tools` they
-/// would change the prompt's start: Codex then drops the earlier reasoning
-/// (`prefix_mismatch`, gpt-6.2-sol) and reads nothing from its cache.
-fn flush_tools(input: &mut Vec<Value>, loaded: &mut Vec<Value>) {
-    if !loaded.is_empty() {
-        input.push(json!({
-            "type": "additional_tools",
-            "role": "developer",
-            "tools": std::mem::take(loaded),
-        }));
-    }
-}
-
 /// A required non-empty string field of a content block.
 fn nonempty_str<'a>(path: &str, block: &'a Value, field: &str) -> Result<&'a str, ProviderError> {
     block
@@ -763,9 +750,6 @@ fn convert_message(
                 let block_type = block.get("type").and_then(Value::as_str).ok_or_else(|| {
                     invalid(&bpath, "expected a content block with a string `type`")
                 })?;
-                if block_type != "tool_result" {
-                    flush_tools(input, &mut loaded);
-                }
                 match block_type {
                     "text" => {
                         let value = block.get("text").and_then(Value::as_str).ok_or_else(|| {
@@ -902,7 +886,11 @@ fn convert_message(
             ))
         }
     }
-    flush_tools(input, &mut loaded);
+    // In `tools` they would change the prompt's start: Codex then drops the
+    // earlier reasoning (`prefix_mismatch`, gpt-6.2-sol) and its cached prompt.
+    if !loaded.is_empty() {
+        input.push(json!({"type": "additional_tools", "role": "developer", "tools": loaded}));
+    }
     flush_text(&mut parts, &mut text, text_type);
     flush_message(input, &mut parts, out_role);
     Ok(())
