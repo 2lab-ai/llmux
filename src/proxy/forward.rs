@@ -10416,14 +10416,8 @@ mod tests {
         }
     }
 
-    /// The account changes while its refresh runs, and keeps its refresh
-    /// token: the file was reloaded with a newer access token, or its Cloud
-    /// Code project was found. The token is spent once, and the new ones go to
-    /// the account as it is now. Dropping them would lose the login.
-    #[tokio::test]
-    async fn an_account_that_changes_during_its_refresh_gets_the_new_tokens() {
-        let (url, grants) = token_endpoint(StatusCode::OK, NEW_TOKENS).await;
-        let gemini = |project: &str| AccountConfig {
+    fn gemini(project: &str) -> AccountConfig {
+        AccountConfig {
             name: "a".into(),
             credential: AccountCredential::Gemini {
                 email: "a@example.com".into(),
@@ -10433,7 +10427,58 @@ mod tests {
                 project_id: project.into(),
                 last_refresh_ms: None,
             },
-        };
+        }
+    }
+
+    /// A daemon with `account` in the pool and in its config file, whose
+    /// refreshes go to `token_url`. The directory is the caller's to remove.
+    fn state_with_config_file(
+        account: AccountConfig,
+        token_url: &str,
+    ) -> (AppState, std::path::PathBuf, std::path::PathBuf) {
+        let mut state = test_state("http://127.0.0.1:9", vec![account]);
+        state.refresher = Arc::new(crate::proxy::refresh::RefreshCoalescer::with_token_url(
+            token_url,
+        ));
+        state.config.gemini.token_url = token_url.into();
+        state.gemini_oauth = Some(crate::auth::gemini::GeminiOAuthClient {
+            id: "id".into(),
+            secret: "secret".into(),
+        });
+        let (dir, config_path) = seeded_config(&state);
+        state.config_path = Some(config_path.clone());
+        (state, dir, config_path)
+    }
+
+    /// Google sends no new refresh token: the account keeps the one it has,
+    /// and spends it again as soon as the next refresh is due.
+    #[tokio::test]
+    async fn a_refresh_token_that_does_not_rotate_is_kept_and_used_again() {
+        const ACCESS_TOKEN_ONLY: &str = r#"{"access_token":"at-new","expires_in":60}"#;
+        let (url, grants) = token_endpoint(StatusCode::OK, ACCESS_TOKEN_ONLY).await;
+        let (state, dir, config_path) = state_with_config_file(gemini("proj-1"), &url);
+        let id = AccountId("a".into());
+        for grant in 1..=2 {
+            let outcome = refreshing(&state, &id).await.unwrap();
+            assert!(matches!(outcome, RefreshOutcome::Refreshed(_)));
+            assert_eq!(grants.load(SeqCst), grant);
+            let in_pool = state.pool.credential(&id).expect("account");
+            let json = serde_json::to_value(&in_pool).unwrap();
+            assert_eq!(json["access_token"], "at-new");
+            assert_eq!(json["refresh_token"], "rt-a");
+            let on_disk = crate::config::load_path(&config_path).expect("config");
+            assert_eq!(on_disk.accounts[0].credential, in_pool);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The account changes while its refresh runs, and keeps its refresh
+    /// token: the file was reloaded with a newer access token, or its Cloud
+    /// Code project was found. The token is spent once, and the new ones go to
+    /// the account as it is now. Dropping them would lose the login.
+    #[tokio::test]
+    async fn an_account_that_changes_during_its_refresh_gets_the_new_tokens() {
+        let (url, grants) = token_endpoint(StatusCode::OK, NEW_TOKENS).await;
         for (before, after) in [
             (
                 oauth_account("a", "at-a"),
@@ -10442,17 +10487,7 @@ mod tests {
             (gemini(""), gemini("proj-1")),
         ] {
             grants.store(0, SeqCst);
-            let mut state = test_state("http://127.0.0.1:9", vec![before]);
-            state.refresher = Arc::new(crate::proxy::refresh::RefreshCoalescer::with_token_url(
-                url.clone(),
-            ));
-            state.config.gemini.token_url = url.clone();
-            state.gemini_oauth = Some(crate::auth::gemini::GeminiOAuthClient {
-                id: "id".into(),
-                secret: "secret".into(),
-            });
-            let (dir, config_path) = seeded_config(&state);
-            state.config_path = Some(config_path.clone());
+            let (state, dir, config_path) = state_with_config_file(before, &url);
             let id = AccountId("a".into());
 
             let first = refreshing(&state, &id);
@@ -10487,7 +10522,7 @@ mod tests {
     async fn change_under_the_lock_during_a_refresh(
         change: fn(&AppState, &std::path::Path),
     ) -> (Vec<RefreshOutcome>, AccountCredential, AccountCredential) {
-        let (url, _) = token_endpoint(StatusCode::OK, NEW_TOKENS).await;
+        let (url, grants) = token_endpoint(StatusCode::OK, NEW_TOKENS).await;
         let mut state = test_state("http://127.0.0.1:9", vec![oauth_account("a", "at-a")]);
         state.refresher = Arc::new(crate::proxy::refresh::RefreshCoalescer::with_token_url(url));
         let (dir, config_path) = seeded_config(&state);
@@ -10500,7 +10535,10 @@ mod tests {
             std::thread::spawn(move || {
                 let _held = crate::config::write_lock();
                 locked.send(()).unwrap();
-                // The grant takes 200 ms.
+                while grants.load(SeqCst) == 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // The answer takes 200 ms; then the refresh waits for the lock.
                 std::thread::sleep(Duration::from_millis(600));
                 change(&state, &path);
             })

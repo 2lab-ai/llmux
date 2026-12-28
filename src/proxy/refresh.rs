@@ -129,11 +129,13 @@ impl RefreshCoalescer {
                 let mut jobs = self.jobs();
                 jobs.list
                     .retain(|job| job.is_running() || job.just_failed());
-                let known = jobs.list.iter().find(|job| {
-                    job.account == *account
-                        && job.refresh_token == refresh_token
-                        && (job.is_running() || job.credential == *credential)
-                });
+                let spends_it =
+                    |job: &&Job| job.account == *account && job.refresh_token == refresh_token;
+                let mut same_token = jobs.list.iter().filter(spends_it);
+                // A running job first: its tokens are worth more than the
+                // failure that another one left.
+                let known = same_token.clone().find(|job| job.is_running());
+                let known = known.or_else(|| same_token.find(|job| job.credential == *credential));
                 if let Some(job) = known {
                     (job.done.clone(), job.credential == *credential)
                 } else if jobs.closed {
@@ -354,6 +356,22 @@ mod tests {
         assert_eq!(starts.load(Ordering::SeqCst), 2);
     }
 
+    /// The token endpoint was corrected after a failure, and a refresh with it
+    /// is running. A request from before the correction waits for its tokens
+    /// instead of taking the failure that is still kept.
+    #[tokio::test]
+    async fn a_running_job_comes_before_a_kept_failure() {
+        let refresher = RefreshCoalescer::new();
+        let starts = Arc::default();
+        refresh_with(&refresher, "token", "old", &starts, OUTAGE).await;
+        let (_, old) = tokio::join!(
+            refresh_with(&refresher, "token", "new", &starts, refreshed()),
+            refresh_with(&refresher, "token", "old", &starts, refreshed()),
+        );
+        assert!(matches!(old, RefreshOutcome::Refreshed(_)));
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+    }
+
     /// A failure answers the callers of the next minute too; a success does
     /// not, because it belongs to a credential the pool no longer has.
     #[tokio::test(start_paused = true)]
@@ -428,7 +446,8 @@ mod tests {
         let waited = tokio::time::timeout(Duration::from_millis(50), refresher.settle()).await;
         assert!(waited.is_err(), "still running");
         refresher.abort();
-        let outcome = caller.await.expect("caller");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), caller).await;
+        let outcome = outcome.expect("the job is stopped").expect("caller");
         assert!(matches!(outcome, RefreshOutcome::Failed { status: None }));
     }
 

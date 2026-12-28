@@ -1705,11 +1705,11 @@ impl Config {
     ///
     /// The tokens land only if `still_matches` accepts the credential on
     /// disk. Callers pass "does it still have the refresh token my refresh
-    /// spent?", and because the check runs
-    /// INSIDE the `config::update_path` read-merge-write closure, a re-login
-    /// that lands between the pool CAS and this write cannot be overwritten —
-    /// the disk half of `docs/keys-history/relogin-trace.md` B3. Returns
-    /// `false` when no account matched OR the guard refused.
+    /// spent?", and because the check runs INSIDE the `config::update_path`
+    /// read-merge-write closure, a re-login that lands between the pool CAS
+    /// and this write cannot be overwritten — the disk half of
+    /// `docs/keys-history/relogin-trace.md` B3. Returns `false` when no
+    /// account matched OR the guard refused.
     #[allow(clippy::too_many_arguments)]
     pub fn update_oauth_tokens_if(
         &mut self,

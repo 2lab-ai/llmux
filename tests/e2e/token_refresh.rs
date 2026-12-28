@@ -263,6 +263,7 @@ async fn a_401_right_after_a_refresh_does_not_burn_the_new_refresh_token() {
         let response = post_messages(&reqwest::Client::new(), &proxy, &kind.request()).await;
         assert_eq!(response.status(), 200, "{kind:?}");
         assert_eq!(mock.token_hits(), 1, "{kind:?}");
+        assert_eq!(turns(&mock), ["Bearer at-refreshed"; 2], "{kind:?}");
         assert_eq!(in_pool(&proxy.pool, "a"), refreshed(), "{kind:?}");
     }
 }
