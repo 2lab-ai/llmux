@@ -7,10 +7,10 @@ import { recoverMessages } from '../lib/transcript.mjs';
 // The WebUI is shipped as browser ES modules even on Node versions that
 // default to CommonJS for .js in a tree without a package.json.
 const moduleURL = new URL('../public/shell.js', import.meta.url);
-const { destination, viewsFor, taskGroups, taskQuery, readFilters, pageOf, activityRows,
+const shell = await import('data:text/javascript;base64,' + readFileSync(moduleURL).toString('base64'));
+const { destination, viewsFor, taskGroups, taskQuery, readFilters, pageOf, activityRows, validSid,
   sessionIdOf, transport, sessionChanged, sourceOf, boardCard, requestOrigin, taskTime, recentActivity,
-  statusGroups, ownerOptions } =
-  await import('data:text/javascript;base64,' + readFileSync(moduleURL).toString('base64'));
+  statusGroups, ownerOptions } = shell;
 const sid = '10000000-0000-4000-b000-111122223333';
 const admin = { role: 'admin', isAdmin: true, user: { name: 'A' }, csrf: 'one' };
 const member = { role: 'member', isAdmin: false };
@@ -59,6 +59,138 @@ test('tasks starts in kanban, and list is a stable explicit preference in the UR
     assert.equal(list.layout,'list');
     assert.equal(readFilters(taskQuery(list),admin).layout,'list');
   }
+});
+
+test('managed task links restore only for administrators and never come from user metadata', () => {
+  const key = 'c-a1234567-1234-8678-9234-567812345678';
+  const url = new URL('https://example.org/activity?session=' + key);
+  assert.equal(destination(admin, url).session, key);
+  for (const who of [member, manager]) assert.equal(destination(who, url).session, null);
+  assert.equal(sessionIdOf({ sid: key }), key);
+  assert.equal(sessionIdOf({ user_id: JSON.stringify({ session_id: key }) }), null);
+  assert.equal(sessionIdOf({ user_id: `session_${key}` }), null);
+  assert.equal(sessionIdOf({ user_id: `legacy_session_${sid}` }), sid);
+  for (const bad of ['c-' + key, key.toUpperCase(), key + 'a', 'a'.repeat(36), 'c-' + '-'.repeat(36)]) {
+    assert.equal(validSid(bad), false);
+    assert.equal(sessionIdOf({ sid: bad }), null);
+  }
+});
+
+test('task list and board show measured context and separate the client from the model', () => {
+  const context = { window: {}, icon: () => '', ...shell };
+  const source = name => readFileSync(new URL('../public/' + name + '.js', import.meta.url), 'utf8');
+  runInNewContext(source('core'), context);
+  runInNewContext(source('provider'), context);
+  context.window.X.mark = (name, group) => `[${context.window.X.providerOf(name, group)}]`;
+  const render = runInNewContext(source('tasks').replace(/^import [^;]+;/gm, '').replace(/^export /gm, '') + '\ntaskRow', context);
+  const key = 'c-a1234567-1234-8678-9234-567812345678';
+  const row = { sid: key, client: 'Codex', kind: 'Codex', model: 'grok-4.7', group: 'grok', status: 'waiting',
+    requests: 2, tokens_in: 900000, tokens_out: 5000, context: { used: 300000, window: 500000, pct: 0.6 } };
+  const html = render(row, true, 0);
+  assert.ok(html.includes(`data-open-session="${key}"`));
+  assert.match(html, /\[openai\]Codex/);
+  assert.match(html, /\[grok\]grok-4.7/);
+  assert.match(html, /컨텍스트 60%/);
+  assert.match(html, /905\.0k/);
+  const high = { ...row, costEst: 0.75, costIncomplete: true, context: { used: 550000, window: 500000, pct: 1.1 }, flags: [{ id: 'context', text: '컨텍스트 110%', tone: 'danger' }] };
+  assert.match(render(high, true, 0), /\$0\.750\+\? · 일부 비용 미포함/);
+  assert.equal(render(high, true, 0).match(/컨텍스트 110%/g).length, 1);
+  const card = boardCard(high, true);
+  assert.equal(card.contextPct, 110);
+  assert.equal(card.contextLevel, 'danger');
+  assert.equal(card.lead.glyph, 'openai');
+  assert.equal(boardCard({ ...row, kind: 'Antigravity', client: 'Antigravity' }, true).lead.glyph, 'gemini');
+  assert.equal(readFilters(new URLSearchParams('source=Antigravity'), true).source, 'Antigravity');
+  assert.equal(boardCard(row, false).contextPct, undefined);
+  assert.equal(boardCard({ ...row, context: null }, true).contextPct, undefined);
+  assert.doesNotMatch(render(high, false, 0), /컨텍스트|data-open-session|grok-4.7|비용|\$/);
+});
+
+function detailRenderer() {
+  const nodes = new Map();
+  const element = () => ({ isConnected: true, show() {}, setAttribute() {}, querySelectorAll: () => [],
+    replaceChildren() { this.runs = []; }, append(node) { this.runs.push(...node.data.runs); },
+    addEventListener(type, fn) { this[type] = fn; } });
+  const get = id => {
+    if (!nodes.has(id)) nodes.set(id, element());
+    return nodes.get(id);
+  };
+  const context = { window: {}, document: { getElementById: get, createElement: element, addEventListener() {} }, requestAnimationFrame() {} };
+  const source = name => readFileSync(new URL('../public/' + name + '.js', import.meta.url), 'utf8');
+  for (const name of ['core', 'ccview']) runInNewContext(source(name), context);
+  context.window.X.watchMarks = () => {};
+  const create = runInNewContext(source('detail').replace(/^export /gm, '') + '\ncreateDetail', context);
+  return { get, create };
+}
+
+test('admin drawer and terminal use the selected window, not session totals or a compaction countdown', async () => {
+  const { get, create } = detailRenderer();
+  const key = 'c-a1234567-1234-8678-9234-567812345678';
+  const parts = { input: 300000, cacheRead: 150000, cacheWrite: 45000, output: 5000 };
+  const card = { sid: key, client: 'Codex', model: 'gpt-6.3-astra', tokens_in: 1500000, tokens_out: 5000,
+    context: { model: 'gpt-6.3-astra[1m]', parts, used: 500000, window: 600000, pct: 5 / 6 },
+    flags: [{ id: 'context', text: '컨텍스트 83%', tone: 'warn' }] };
+  const calls = [];
+  const detail = create({ get: async path => { calls.push(path); return { card }; } }, () => {}, () => 'host');
+  detail.open(key);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['/api/session/' + key]);
+  assert.equal(get('p-error').hidden, true);
+  assert.match(get('t-ov').innerHTML, /컨텍스트 83%/);
+  assert.doesNotMatch(get('t-ov').innerHTML, /곧 자동 압축/);
+  assert.deepEqual(structuredClone(get('ov-ctx').data), { model: card.context.model, window: 600000, parts });
+  get('p-tabs')['ui-change']({ detail: { value: 'cc' } });
+  assert.match(get('p-cc').innerHTML, /Context used \(estimate\): 83%/);
+  card.context = null; card.flags = [];
+  await detail.refresh(true);
+  assert.doesNotMatch(get('p-cc').innerHTML, /Context used|auto-compact/);
+  assert.doesNotMatch(get('t-ov').innerHTML, /ui-context-window/);
+});
+
+test('admin overview, log, terminal and a loaded request page reflect incomplete and revised quotes', async () => {
+  const { get, create } = detailRenderer();
+  const partial = { id: 3, at_ms: 3000, cost_usd: 0.75, priced: false, cost: 0.75, costIncomplete: true,
+    tokens: { input: 10, output: 0, missing: { output: true } } };
+  const rows = [partial, { id: 2, at_ms: 2000, cost: 0, cost_usd: 0, costIncomplete: true, tokens: null },
+    { id: 1, at_ms: 1000, cost: 0, cost_usd: 0, costIncomplete: false, tokens: { input: 0, output: 0 } }];
+  const instruction = { i: 1, cost: 0.75, costIncomplete: true, requests: 3, tools: {}, toolCount: 0 };
+  const card = { sid, costEst: 0.75, costIncomplete: true };
+  const chat = { entries: [{ kind: 'assistant', gi: 1, text: 'done', req: partial }] };
+  let priceVersion = 'a';
+  const detail = create({ get: async path => path.includes('/requests?')
+    ? { rows: path.includes('after=') ? [] : rows, total: 3 }
+    : { v: priceVersion, priceVersion, card, chat, requestCount: 3, overview: { instructions: [instruction], files: [] } },
+  }, () => {}, () => 'host');
+  const changeTab = value => get('p-tabs')['ui-change']({ detail: { value } });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  detail.open(sid);
+  await settle();
+  const metric = () => get('ov-stats').data.metrics.find(m => m.key === 'cost');
+  assert.equal(metric().value, 0.75);
+  assert.match(metric().label, /일부/);
+  assert.match(get('t-ov').innerHTML, /\$0\.750\+\?/);
+  changeTab('cc');
+  assert.match(get('p-cc').innerHTML, /\$0\.750\+\?/);
+  changeTab('log');
+  assert.equal(get('p-log').data.groups[0].meta.at(-1).value, '$0.750+?');
+  changeTab('req');
+  await settle();
+  const [part, unknown, free] = get('p-runs').runs;
+  assert.equal(part.costUsd, 0.75);
+  assert.equal(part.tokens.output, undefined);
+  assert.equal(part.tokens.input, 10);
+  assert.ok(part.notes.some(n => n.value === '일부 비용 미포함'));
+  assert.equal(unknown.costUsd, undefined);
+  assert.equal(unknown.tokens, undefined);
+  assert.equal(free.costUsd, 0);
+  assert.equal(free.tokens.output, 0);
+  assert.equal(free.approx, false);
+  // A repriced request is behind the 'after' cursor, not a new row.
+  priceVersion = 'b';
+  rows[1] = { ...rows[1], costIncomplete: false };
+  await detail.refresh(true);
+  await settle();
+  assert.equal(get('p-runs').runs[1].costUsd, 0);
 });
 
 test('filter URLs round-trip public selections and never serialize prompt search or private parameters', () => {
@@ -113,7 +245,7 @@ const flagged = [
     flags: [{ id: 'context', text: '컨텍스트 93%', tone: 'danger' }] },
 ];
 test('board cards show each flag first with its tone, and mark only active work', () => {
-  const [cost, calm, stuck, past] = flagged.map(boardCard);
+  const [cost, calm, stuck, past] = flagged.map(c => boardCard(c, true));
   assert.deepEqual(cost.metrics.slice(0, 2).map(({ text, tone }) => ({ text, tone })),
     [{ text: '1시간 $31', tone: 'danger' }, { text: '지시 후 4시간째', tone: 'warn' }]);
   // The kit tints only the glyph of a warn metric, so a flag without one would read as plain text.
@@ -257,12 +389,62 @@ test('controlled Korean errors retain retry guidance and unstructured input neve
   await assert.rejects(transport(admin, { send: unknown }).get('/api/dashboard'), err => !err.message.includes('secret'));
 });
 
-test('request actions keep distinct focus targets when polling changes row order and duration', () => {
+test('a partial price stays visible on the board without marking a known zero incomplete', () => {
+  const partial = { costEst: 0.75, costIncomplete: true, flags: [{ id: 'cost', text: '1시간 $25' }] };
+  const card = boardCard(partial, true);
+  assert.equal(card.costUsd, 0.75);
+  assert.ok(card.metrics.some(m => m.text === '일부 비용 미포함'));
+  const unknown = boardCard({ ...partial, costEst: 0 }, true);
+  assert.equal(unknown.costUsd, undefined);
+  assert.ok(unknown.metrics.some(m => m.text.includes('—')));
+  for (const restricted of [boardCard(partial), boardCard(partial, false)]) {
+    assert.equal(restricted.costUsd, undefined);
+    assert.doesNotMatch(JSON.stringify(restricted), /비용|0\.75|\$25|costUsd/);
+  }
+  const free = boardCard({ costEst: 0, costIncomplete: false }, true);
+  assert.equal(free.costUsd, 0);
+  assert.ok(!free.metrics.some(m => m.text === '일부 비용 미포함'));
+});
+
+test('the board says when a cost uses a default rate, to administrators only', () => {
+  const says = (card, admin) => boardCard(card, admin).metrics.some(m => m.text === '기본 단가 포함');
+  const estimate = { costEst: 5, group_rate: true };
+  assert.equal(says(estimate, true), true);
+  assert.equal(says({ ...estimate, group_rate: false }, true), false);
+  assert.equal(says({ ...estimate, costEst: 0 }, true), false);
+  assert.doesNotMatch(JSON.stringify(boardCard(estimate, false)), /단가|costUsd/);
+});
+
+function requestRenderer() {
   // Exercise the actual row renderer without loading the browser-only icon bundle.
   const source = readFileSync(new URL('../public/activity.js', import.meta.url), 'utf8');
   const context = { window:{}, icon:() => '', requestOrigin, sessionIdOf };
   runInNewContext(readFileSync(new URL('../public/core.js', import.meta.url), 'utf8'), context);
-  const render = runInNewContext(source.replace(/^import .*;$/gm, '').replace(/^export /gm, '') + '\nrequestRow', context);
+  return runInNewContext(source.replace(/^import .*;$/gm, '').replace(/^export /gm, '') + '\n({requestRow, copyText})', context);
+}
+
+test('the request table and copied rows distinguish partial prices, unknowns and measured zero', () => {
+  const { requestRow, copyText } = requestRenderer();
+  for (const [priced, cost_usd, tokens, output, cost] of [
+    [false, 0.5, { input: 120, output: 0, missing: { output: true } }, '—', '$0.500+?'],
+    [false, 0.1, { input: 0, output: 2, missing: { input: true } }, '2', '$0.100+?'],
+    [false, 0, null, '—', '—'],
+    [true, 0, null, '—', '$0.000'],
+    [true, 0, { input: 0, output: 0 }, '0', '$0.000'],
+  ]) {
+    const row = { id: 4, at: 1000, at_ms: 1000, status: 200, priced, cost_usd, tokens };
+    const html = requestRow(row, 0, true);
+    assert.ok(html.includes(`<td class="req-cost">${cost}</td>`));
+    assert.ok(html.includes(`<td class="req-output">${output}<`));
+    if (tokens?.missing?.input) assert.doesNotMatch(html, /<dt>입력<\/dt>/);
+    if (tokens?.missing?.output) assert.doesNotMatch(html, /<dt>출력<\/dt>/);
+    if (tokens?.input === 0 && !tokens.missing) assert.ok(html.includes('<dt>입력</dt><dd>0</dd>'));
+    assert.ok(copyText([row]).endsWith(`\t${output}\t${cost}`));
+  }
+});
+
+test('request actions keep distinct focus targets when polling changes row order and duration', () => {
+  const { requestRow: render } = requestRenderer();
   const row = { id:4, at:1000, at_ms:1000, sid, status:200, duration:30 };
   const targets = (record, index) => [...render(record, index, true).matchAll(/<button [^>]+>/g)]
     .map(([button]) => button.match(/data-request-target="([^"]+)"/)?.[1]);

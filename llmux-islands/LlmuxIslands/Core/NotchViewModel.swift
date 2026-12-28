@@ -1,18 +1,9 @@
-//
-//  NotchViewModel.swift
-//  ClaudeIsland
-//
-//  State management for the dynamic island
-//
-
 import AppKit
 import Combine
-import SwiftUI
 
 enum NotchStatus: Equatable {
     case closed
     case opened
-    case popping
 }
 
 enum NotchOpenReason {
@@ -39,14 +30,6 @@ enum NotchContentType: Equatable {
     case usage
     case stats
     case menu
-
-    var id: String {
-        switch self {
-        case .usage: return "usage"
-        case .stats: return "stats"
-        case .menu: return "menu"
-        }
-    }
 
     var sharedCoreValue: String {
         switch self {
@@ -76,7 +59,6 @@ class NotchViewModel: ObservableObject {
     // MARK: - Geometry
 
     let geometry: NotchGeometry
-    let spacing: CGFloat = 12
     let hasPhysicalNotch: Bool
 
     var deviceNotchRect: CGRect { geometry.deviceNotchRect }
@@ -128,12 +110,6 @@ class NotchViewModel: ObservableObject {
         let minHeight: CGFloat = 350
         let maxHeight = max(minHeight, screenRect.height - 72)
         return min(max(desired, minHeight), maxHeight)
-    }
-
-    // MARK: - Animation
-
-    var animation: Animation {
-        .easeOut(duration: 0.25)
     }
 
     // MARK: - Private
@@ -318,7 +294,7 @@ class NotchViewModel: ObservableObject {
                 // Clicking the notch while opened closes the island.
                 notchClose()
             }
-        case .closed, .popping:
+        case .closed:
             if geometry.isPointInNotch(location) {
                 notchOpen(reason: .click)
             }
@@ -385,16 +361,6 @@ class NotchViewModel: ObservableObject {
     func enterDemoHold() {
         contentType = .usage
         notchOpen(reason: .boot)
-    }
-
-    func notchPop() {
-        guard status == .closed else { return }
-        status = .popping
-    }
-
-    func notchUnpop() {
-        guard status == .popping else { return }
-        status = .closed
     }
 
     func toggleMenu() {

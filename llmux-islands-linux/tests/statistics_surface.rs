@@ -161,8 +161,8 @@ fn optional_and_additive_values_render_as_unavailable_instead_of_zero() {
     let qml = read("qml/Statistics.qml");
 
     for helper in [
-        "function arrayOrEmpty",
-        "function objectOrEmpty",
+        "IslandValues.arrayOrEmpty(",
+        "IslandValues.objectOrEmpty(",
         "function hasValue",
         "function optionalNumber",
         "function optionalTime",

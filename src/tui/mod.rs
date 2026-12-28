@@ -31,7 +31,7 @@ pub(crate) mod triage;
 mod ui;
 pub(crate) mod view;
 
-pub use event::{ActivityEvent, Endpoint, SubUsage, TokenCounts};
+pub use event::{ActivityEvent, Endpoint, MissingCounts, SubUsage, TokenCounts};
 
 /// Bound for the proxy→dashboard activity channel (`try_send` +
 /// drop-on-full on the sender side, so a stalled dashboard never
@@ -587,9 +587,8 @@ fn modal_mouse(
     false
 }
 
-/// Content state of the raw viewer: the fetch is asynchronous (a backwards
-/// scan of a possibly-huge `raw-io.jsonl`, or an HTTP round-trip in attach
-/// mode), so the modal opens Loading and resolves to Ready/Failed.
+/// Local store lookups and remote HTTP requests run asynchronously, so the
+/// raw viewer opens Loading and resolves to Ready/Failed.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RawModalState {
     Loading,
@@ -5461,6 +5460,43 @@ mod tests {
         );
     }
 
+    /// The hidden kinds are drawn first, not in the order of their counts: a
+    /// click folds the kind whose name is under the pointer.
+    #[test]
+    fn a_click_on_a_kind_of_log_line_folds_that_kind() {
+        let mut app = remote_app();
+        let view = ui::tests_support::view();
+        let line = |message: &str| crate::logging::LogLine {
+            level: tracing::Level::WARN,
+            at: SystemTime::now(),
+            target: "llmux::test".into(),
+            message: message.into(),
+            fields: Vec::new(),
+        };
+        let mut lines = vec![line("poll failed"); 3];
+        lines.extend(vec![line("request finished"); 2]);
+        lines.push(line("login refused"));
+        app.screens.logs.before(lines);
+        app.screen = Screen::Logs;
+        let screen = render_app(&mut app, &view, 120, 30);
+        let at = |screen: &str, name: &str| {
+            let (y, row) = screen
+                .lines()
+                .enumerate()
+                .find(|(_, row)| row.contains(" hidden  "))
+                .expect("the row of kinds");
+            (row.find(name).expect("its name") as u16, y as u16)
+        };
+        let (x, y) = at(&screen, "poll failed 3");
+        assert!(at(&screen, "request finished 2").0 < x, "hidden ones first");
+        click(&mut app, &view, x, y);
+        let screen = render_app(&mut app, &view, 120, 30);
+        let shown = at(&screen, "shown  ").0;
+        assert!(at(&screen, "poll failed 3").0 < shown);
+        assert!(at(&screen, "request finished 2").0 < shown);
+        assert!(at(&screen, "login refused 1").0 > shown);
+    }
+
     /// Where a target of this frame is.
     fn find(app: &App, pick: impl Fn(&ui::ClickTarget) -> bool) -> (u16, u16) {
         app.hits
@@ -6595,6 +6631,9 @@ mod tests {
                 errors: 0,
                 tokens_in: 1,
                 tokens_out: 1,
+                missing: Default::default(),
+                priced: true,
+                group_rate: false,
                 cost_usd: 0.0,
                 first_ms: 1,
                 last_ms: 2,
@@ -6608,6 +6647,9 @@ mod tests {
                     cache_creation: 0,
                     cache_creation_extended: 0,
                     web_search_requests: 0,
+                    missing: Default::default(),
+                    priced: true,
+                    group_rate: false,
                     cost_usd: 0.0,
                     price_classes: Vec::new(),
                 }],

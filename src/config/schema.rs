@@ -76,12 +76,8 @@ pub struct Config {
     /// config written before this field loads with an empty map.
     #[serde(default)]
     pub pricing: HashMap<String, ModelPrice>,
-    /// Raw input/output payload capture (Feature B). When `enabled` (the
-    /// default), the proxy appends one JSON line per request — the raw request
-    /// and response bodies — to `$XDG_STATE_HOME/llmux/raw-io.jsonl`, pruned to
-    /// `retention_days`. Best-effort: capture never affects the request path.
-    /// See [`RawIoConfig`]. Additive: a config written before this field loads
-    /// with the defaults (capture on, 90-day retention).
+    /// Best-effort request/response capture in the day-partitioned store.
+    /// Enabled by default; older days are archived, not deleted.
     #[serde(default)]
     pub raw_io: RawIoConfig,
     /// Render account emails masked on DISPLAY surfaces (the TUI and
@@ -648,8 +644,7 @@ impl Default for Config {
 /// best-effort — it never blocks, mutates, or slows the bytes forwarded to the
 /// client, and every IO/serialization error is swallowed (see
 /// [`crate::proxy::raw_io`]). All fields are additive (`#[serde(default)]`), so
-/// a config written before this section existed loads with capture ON and a
-/// 90-day window.
+/// a config written before this section existed loads with capture ON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawIoConfig {
     /// Master switch. When `true` (the default), each request appends one
@@ -983,7 +978,9 @@ pub struct GeminiConfig {
     #[serde(default = "default_gemini_upstream")]
     pub upstream: String,
     /// Model id the gemini provider requests upstream when the client's
-    /// requested model is not gemini-shaped (empty-group fallback).
+    /// requested model is not gemini-shaped (empty-group fallback). Default
+    /// [`DEFAULT_GEMINI_MODEL`]; the pre-2026-12-27 default is migrated at
+    /// load.
     #[serde(default = "default_gemini_model")]
     pub default_model: String,
     /// When set, llmux reports THIS model name to the client instead of the
@@ -1762,10 +1759,25 @@ fn default_gemini_upstream() -> String {
     "https://daily-cloudcode-pa.googleapis.com".to_string()
 }
 
-/// Default gemini model id — the backend's `defaultAgentModelId`
-/// (`fetchAvailableModels`, live 2026-10-15).
+/// Default gemini model id, the row the `gemini` alias names: Antigravity's
+/// default model for Free, Google AI Plus and Pro trial accounts, on every
+/// plan (https://antigravity.google/docs/models, read 2026-12-27; #348).
+pub(crate) const DEFAULT_GEMINI_MODEL: &str = "gemini-helium-high";
+
+/// The default until 2026-12-27. Every config written before then serialized
+/// it, and Antigravity now serves Gemini 3.8 Flash on Enterprise plans only,
+/// so `crate::config::load_path` moves a persisted value EXACTLY equal to it
+/// to [`DEFAULT_GEMINI_MODEL`].
+pub(crate) const LEGACY_GEMINI_MODEL: &str = "gemini-3.8-flash-high";
+
+/// The spelling of [`LEGACY_GEMINI_MODEL`] that load keeps: its `[1m]` row,
+/// the same upstream model. What a person picks on the Settings screen is
+/// stored this way (`crate::settings::checked`), so the choice is not taken
+/// for the old default and moved.
+pub(crate) const KEPT_GEMINI_FLASH_MODEL: &str = "gemini-3.8-flash-high[1m]";
+
 fn default_gemini_model() -> String {
-    "gemini-3.8-flash-high".to_string()
+    DEFAULT_GEMINI_MODEL.to_string()
 }
 
 /// Default gemini `User-Agent`: the Antigravity hub identity at the public
@@ -1876,7 +1888,6 @@ fn default_idle_probe_stale_after_secs() -> u64 {
     900
 }
 
-/// Default raw-io retention window: 90 days (per Feature B).
 fn default_raw_io_retention_days() -> u64 {
     0
 }

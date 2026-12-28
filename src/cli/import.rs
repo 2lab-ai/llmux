@@ -3,22 +3,16 @@
 //! the Antigravity CLI token store, or inline JSON.
 //! Works offline, with one exception: an Antigravity store whose access
 //! token is still valid gets its Cloud Code project resolved with one
-//! `loadCodeAssist` call (a failure only warns). Profile enrichment is a TODO
-//! until `auth` lands.
+//! `loadCodeAssist` call (a failure only warns).
 
 use crate::config::migrate;
 use crate::config::{AccountCredential, Config, Upsert};
 
 use super::{CliError, ImportArgs};
 
-/// Detect the source shape (teamclaude config vs claudeAiOauth envelope vs
-/// inline JSON), convert to `AccountConfig`s, and upsert by
-/// `account_uuid`/name (FR2).
-///
-/// TODO(auth): once `auth::profile::fetch_profile` is implemented, enrich
-/// oauth accounts whose `account_uuid` is empty (uuid, email-as-name,
-/// tier). Until then imports still work offline — names default from file
-/// content or to `account-N`, and dedup falls back to name matching.
+/// Collect accounts, assign missing names and upsert by identity, then name (FR2).
+/// Unlike login, import doesn't fetch a Claude profile. Without an `account_uuid`,
+/// Claude OAuth accounts are matched by their supplied or generated `account-N` name.
 pub async fn run(args: ImportArgs) -> Result<(), CliError> {
     let imported = collect_accounts(&args).await?;
     if imported.is_empty() {

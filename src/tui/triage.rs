@@ -25,7 +25,7 @@ pub(crate) const STORM_MIN_EVENTS: u64 = 10;
 
 /// Generic error storm: at least this many errors AND at least half of the
 /// window's requests failing.
-pub(crate) const ERROR_STORM_MIN: u64 = 10;
+pub(crate) const ERROR_STORM_MIN: u64 = 5;
 
 /// An account whose quota should have been read this long ago is not being
 /// read.
@@ -124,21 +124,19 @@ pub(crate) fn health_verdict(view: &DashboardView, now: SystemTime) -> Vec<Condi
             account: account.map(|a| a.id.0.clone()),
         });
     };
-    let minutes = |n: u64, what: &str| format!("{n} requests {what} in 5 minutes");
     if let Some(h) = view.health {
         if h.s429 >= STORM_MIN_EVENTS {
             found(
                 VerdictLevel::Fail,
-                minutes(h.s429, "refused for a limit"),
+                format!("{} requests refused for a limit in 5 minutes", h.s429),
                 None,
             );
-        } else if h.s5xx >= STORM_MIN_EVENTS {
-            found(
-                VerdictLevel::Fail,
-                minutes(h.s5xx, "failed at the provider"),
-                None,
-            );
-        } else if h.errors >= ERROR_STORM_MIN && h.errors * 2 >= h.requests {
+        } else if h.s5xx >= STORM_MIN_EVENTS
+            || (h.errors >= ERROR_STORM_MIN && h.errors * 2 >= h.requests)
+        {
+            // Many server errors are news whatever their share. Whose fault
+            // it is, is not said: a 502 is also what a client gets when this
+            // computer could not reach the provider.
             let text = format!(
                 "{} of {} requests failed in 5 minutes",
                 h.errors, h.requests
@@ -192,6 +190,10 @@ pub(crate) fn health_verdict(view: &DashboardView, now: SystemTime) -> Vec<Condi
     if let Some((account, left)) = ending {
         let text = format!("A login ends in {}", super::screens::pace::span(left));
         found(VerdictLevel::Warn, text, Some(account));
+    }
+    if view.history_loading {
+        let text = "Still reading old requests, the sums are too low".to_string();
+        found(VerdictLevel::Warn, text, None);
     }
     // No telemetry is no evidence of health.
     if view.health.is_none() {
@@ -730,6 +732,31 @@ mod tests {
         assert_eq!(
             found(&failing)[0].1,
             "10 of 20 requests failed in 5 minutes"
+        );
+        let unreached = HealthCounts {
+            s5xx: 36,
+            ..counts(500, 36, 0)
+        };
+        let unreached = view_with(pool(vec![account("a")]), unreached);
+        assert_eq!(
+            found(&unreached)[0].1,
+            "36 of 500 requests failed in 5 minutes"
+        );
+    }
+
+    /// After a start the day's cost is a few cents until the old requests are
+    /// read: the header says so, or it looks like the truth.
+    #[test]
+    fn sums_that_are_too_low_are_said_to_be() {
+        let mut view = view_with(pool(vec![account("a")]), HealthCounts::default());
+        assert_eq!(found(&view), vec![]);
+        view.history_loading = true;
+        assert_eq!(
+            found(&view),
+            vec![(
+                VerdictLevel::Warn,
+                "Still reading old requests, the sums are too low".into()
+            )]
         );
     }
 

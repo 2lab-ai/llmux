@@ -2,9 +2,8 @@
 //! fields, camelCase), Claude Code's `~/.claude/.credentials.json`
 //! (`claudeAiOauth` envelope), and inline JSON blobs.
 //!
-//! Kept self-contained on purpose: `auth::credentials` covers the same
-//! envelope for the *auth* layer, but its implementation is still
-//! mid-flight and importing must work without it (and without network).
+//! The `claudeAiOauth` parser stays independent of `auth::credentials`:
+//! it accepts both teamclaude and llmux field names and works offline.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -82,8 +81,8 @@ pub fn import_teamclaude_config(path: &Path) -> Result<TeamclaudeImport, ConfigE
 }
 
 /// Parse Claude Code's `~/.claude/.credentials.json` (`claudeAiOauth`
-/// envelope) into a single unnamed oauth account. The caller assigns a
-/// default name and (once `auth::profile` lands) enriches `account_uuid`.
+/// envelope) into a single OAuth account. The caller supplies a default name
+/// if needed; a missing `account_uuid` stays empty.
 pub fn import_claude_credentials(path: &Path) -> Result<Vec<AccountConfig>, ConfigError> {
     let value = read_json(path)?;
     if value.get("claudeAiOauth").is_none() {

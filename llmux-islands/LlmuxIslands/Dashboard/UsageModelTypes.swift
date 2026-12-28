@@ -1,41 +1,19 @@
 import Foundation
 
-// Value types lifted verbatim from agent-island's Services/Usage layer, kept as
-// the DTOs the dashboard tiles (UsageTiles.swift) bind to. In llmux-islands the
-// data is synthesized from the llmux HTTP API (Llmux/IslandUsageModel) instead
-// of the original cauth/credential pipeline, so the fetcher/profile/credential
-// machinery is dropped and only these plain value types remain.
-//
-// CheckUsageOutput / CLIUsageInfo / BucketUsageInfo live in Dashboard/UsageModels.swift.
-
-// from Services/Usage/ProfileStore.swift
-struct UsageProfile: Codable, Equatable, Identifiable {
-    let name: String
-    let claudeAccountId: String?
-    let codexAccountId: String?
-    let geminiAccountId: String?
-    var id: String { name }
-}
-
-// from Services/Usage/AccountStore.swift
-enum UsageService: String, Codable {
+enum UsageProvider: Hashable {
     case claude
     case codex
+    case grok
     case gemini
-}
 
-// from Services/Usage/UsageFetcher.swift
-struct UsageIdentities: Sendable {
-    let claudeEmail: String?
-    let claudeTier: String?
-    let claudeIsTeam: Bool?
-    let codexEmail: String?
-    let geminiEmail: String?
-
-    static let empty = UsageIdentities(
-        claudeEmail: nil, claudeTier: nil, claudeIsTeam: nil,
-        codexEmail: nil, geminiEmail: nil
-    )
+    var displayName: String {
+        switch self {
+        case .claude: "Claude"
+        case .codex: "Codex"
+        case .grok: "Grok"
+        case .gemini: "Gemini"
+        }
+    }
 }
 
 struct TokenRefreshInfo: Sendable {
@@ -43,59 +21,49 @@ struct TokenRefreshInfo: Sendable {
     let lifetimeSeconds: TimeInterval
 }
 
-struct UsageTokenRefresh: Sendable {
-    let claude: TokenRefreshInfo?
-    let codex: TokenRefreshInfo?
-    let gemini: TokenRefreshInfo?
-
-    static let empty = UsageTokenRefresh(claude: nil, codex: nil, gemini: nil)
+/// Percentages use 0...100. Fable's reset-aware limit is independent of the account's.
+struct TileUsage: CompactUsageInput {
+    let sevenDayPercent: Double?
+    let sevenDayReset: Date?
+    let fableWeeklyPercent: Double?
+    let fableWeeklyReset: Date?
+    let fableWeeklyConstraining: Bool?
 }
 
-enum UsageIssueKind: Sendable, Equatable {
-    case cauthUnavailable
-    case cauthExecutionFailed
-    case cauthOutputInvalid
-    case credentialsMissing
-}
-
-struct UsageIssue: Sendable, Equatable {
-    let kind: UsageIssueKind
-    let message: String
-    let technicalDetails: String?
-}
-
-struct UsageSnapshot: Sendable, Identifiable {
-    let profileName: String
-    let output: CheckUsageOutput?
-    let identities: UsageIdentities
-    let tokenRefresh: UsageTokenRefresh
-    let fetchedAt: Date?
-    let isStale: Bool
-    let errorMessage: String?
-    let issue: UsageIssue?
-
-    var id: String { profileName }
-}
-
-// from UI/Views/UsageDashboardView.swift (view-model helper)
-struct UsageAccountIdSet: Sendable, Equatable {
-    let claude: String?
-    let codex: String?
-    let gemini: String?
-
-    static let empty = UsageAccountIdSet(claude: nil, codex: nil, gemini: nil)
-    var hasAny: Bool { claude != nil || codex != nil || gemini != nil }
-    func matches(profile: UsageProfile) -> Bool {
-        claude == profile.claudeAccountId &&
-            codex == profile.codexAccountId &&
-            gemini == profile.geminiAccountId
+struct UsageAccountTile: Identifiable {
+    // Only the snapshot fixture supplies tier badges. The daemon reports no plan.
+    enum Tier: String {
+        case pro = "Pro"
+        case max5 = "Max5"
+        case max20 = "Max20"
     }
-}
 
-// Minimal stub for the dropped Claude-Code-token feature. The lifted tile takes
-// this as an optional; llmux-islands never sets it, so the fields suffice for
-// the tile's `isSet` / `isEnabled` reads.
-struct ClaudeCodeTokenStatus {
-    let isSet: Bool
-    let isEnabled: Bool
+    var id: String { accountId }
+    let provider: UsageProvider
+    let accountId: String
+    let label: String
+    let email: String?
+    let tier: Tier?
+    let tokenRefresh: TokenRefreshInfo?
+    let usage: TileUsage?
+    let errorMessage: String?
+    /// Canonical shared-core state is retained for native behavior and future
+    /// projections even though the preserved pre-renewal UI does not add new
+    /// badges for these fields.
+    var current: Bool = false
+    /// Operator pause: rendered sepia + context-menu Resume.
+    var paused: Bool = false
+    var healthy: Bool = true
+    var status: String = "active"
+    var inFlight: Int = 0
+    /// Subscription pool (`.prd/28`): `shared`, `key:<id>` or a named pool
+    /// (nil from a daemon without pools), its label, and the loan's end.
+    var pool: String? = nil
+    var poolLabel: String? = nil
+    var poolUntil: Date? = nil
+    var revision: String? = nil
+    var connection = UUID()
+    var selection: AccountSelection {
+        .init(handle: accountId, label: label, revision: revision, connection: connection)
+    }
 }

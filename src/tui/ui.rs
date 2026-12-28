@@ -2511,33 +2511,28 @@ pub(super) fn e2e_tps(tokens: Option<&TokenCounts>, duration: Duration) -> Optio
     Some(output as f64 / secs)
 }
 
-/// A finished request's per-request TOTALS (#278): every token it spent —
-/// its own top-level counters plus its sub-usages (advisor / compaction /
-/// billed fallback attempt) — and its API-equivalent cost with each
-/// sub-usage at its own model's rates, each in its own price class (#278),
-/// from the built-in rate table (the render path holds no config overrides).
-/// The cost is `None` unless `(group, model)` is known.
-pub(super) fn request_totals(
-    tokens: &TokenCounts,
+/// What a finished request cost at API prices, with the models it asked in
+/// turn (#278). The daemon's own quote knows the configured prices; only a
+/// record from before quotes is priced here, at the built-in rates. `None`:
+/// nothing was measured or charged, a refused request for example.
+pub(super) fn request_cost(
+    tokens: Option<&TokenCounts>,
     sub_usage: &[crate::tui::SubUsage],
     group: Option<&str>,
     model: Option<&str>,
     class: crate::pricing::PriceClass,
-) -> (u64, Option<f64>) {
-    let total = tokens
-        .total()
-        .saturating_add(crate::tui::SubUsage::total(sub_usage));
-    let cost = group.zip(model).map(|(group, model)| {
-        crate::pricing::request_cost_usd(
-            group,
-            model,
-            class,
-            tokens,
-            sub_usage,
-            &std::collections::HashMap::new(),
-        )
-    });
-    (total, cost)
+    price: Option<crate::pricing::RequestPrice>,
+) -> Option<kit::Cost> {
+    let none = std::collections::HashMap::new();
+    let quote = price
+        .or_else(|| {
+            let group = group?;
+            Some(crate::pricing::request_price(
+                group, model, class, tokens, sub_usage, &none,
+            ))
+        })
+        .unwrap_or_default();
+    (tokens.is_some() || quote.priced || quote.usd > 0.0).then(|| quote.into())
 }
 
 /// Style for a message-kind tag (TUI UI-3 U1): plain user turns read as the
@@ -2755,30 +2750,26 @@ pub(super) fn model_total(m: &ModelUsageDoc) -> u64 {
         .saturating_add(m.cache_creation.unwrap_or(0))
 }
 
-/// API-equivalent USD cost for one model row (item #4): the server-computed
-/// [`ModelUsageDoc::cost_usd`] (issue #62 S1), which already reflects the
-/// daemon's pricing overrides. Docs from daemons that predate the field carry
-/// the serde default `0.0` — for those, when the row has tokens, fall back to
-/// pricing the token parts locally so the `$` column stays useful during a
-/// rolling upgrade. The fallback holds no config overrides (empty map = the
-/// built-in default rate table); an unknown/zero-rate `(group, model)` still
-/// yields `None`: no rate is known, and the `$` cell says `—` rather than a
-/// credible `$0`. The row's price-class shares (#278) price at their own
-/// rates, so a row of unbilled refusals (#283) stays `$0`.
-pub(super) fn model_cost(m: &ModelUsageDoc) -> Option<f64> {
-    if m.cost_usd > 0.0 {
-        return Some(m.cost_usd);
+/// A model row's cost at API prices. The daemon computes it with the configured
+/// prices and says whether all of it has one. A document from a daemon older
+/// than that carries no `priced`, and one older still no cost at all: its row
+/// is priced here from its tokens at the built-in rates, each price class at
+/// its own (#278), so a row of unbilled refusals stays `$0`.
+pub(super) fn model_cost(m: &ModelUsageDoc) -> kit::Cost {
+    let mut cost = kit::Cost::default();
+    if m.priced.is_some() || m.cost_usd > 0.0 {
+        cost.add(m.cost_usd, m.priced.unwrap_or(true), m.group_rate);
+    } else if model_total(m) > 0 || m.web_search_requests.unwrap_or(0) > 0 {
+        let usd = crate::pricing::aggregate_cost(
+            &m.group,
+            &m.model,
+            &m.token_counts(),
+            &crate::pricing::ClassSplit::from_shares(&m.price_classes),
+            &std::collections::HashMap::new(),
+        );
+        cost.add(usd.unwrap_or(0.0), usd.is_some(), false);
     }
-    if m.tokens_in.saturating_add(m.tokens_out) == 0 {
-        return Some(0.0);
-    }
-    crate::pricing::aggregate_cost(
-        &m.group,
-        &m.model,
-        &m.token_counts(),
-        &crate::pricing::ClassSplit::from_shares(&m.price_classes),
-        &std::collections::HashMap::new(),
-    )
+    cost
 }
 
 /// A footer keybar fitted to `width` cells by twolab-tui's
@@ -3310,6 +3301,7 @@ pub(crate) mod tests_support {
             named_pools: Vec::new(),
             auth_history: Default::default(),
             health: Default::default(),
+            history_loading: false,
             session_labels: Default::default(),
             pid: 1,
             uptime: Duration::from_secs(1),
@@ -3506,6 +3498,8 @@ mod tests {
 
     fn model_row(group: &str, model: &str, tokens_in: u64, tokens_out: u64) -> ModelUsageDoc {
         ModelUsageDoc {
+            non_inference_requests: 0,
+            missing: Default::default(),
             group: group.into(),
             model: model.into(),
             requests: 3,
@@ -3524,6 +3518,8 @@ mod tests {
             endpoints: Vec::new(),
             // Old-daemon default: tests exercise the local pricing fallback.
             cost_usd: 0.0,
+            priced: None,
+            group_rate: false,
             sub_cost_usd: 0.0,
             price_classes: Vec::new(),
         }
@@ -4611,9 +4607,9 @@ mod tests {
         let mut m = model_row("claude", "claude-opus-4-8", 200_000, 100_000);
         m.cache_read = Some(40_000);
         m.cache_creation = None;
-        let cost = model_cost(&m).expect("opus has a rate");
-        assert!((cost - (1.0 + 2.5 + 0.02)).abs() < 1e-9, "got {cost}");
-        assert_eq!(kit::money(cost), "$3.52");
+        let cost = model_cost(&m);
+        assert!((cost.usd - (1.0 + 2.5 + 0.02)).abs() < 1e-9, "{cost:?}");
+        assert_eq!(cost.text(), "$3.52");
     }
 
     #[test]
@@ -4623,19 +4619,32 @@ mod tests {
         let mut m = model_row("claude", "claude-opus-4-8", 200_000, 100_000);
         m.cache_read = Some(40_000);
         m.cost_usd = 9.99;
-        assert!((model_cost(&m).expect("server cost") - 9.99).abs() < 1e-12);
+        assert_eq!(model_cost(&m).text(), "$9.99");
         // Old-daemon doc (serde default 0.0) with tokens → local pricing
         // fallback (same math as `model_cost_matches_pricing_table`).
         m.cost_usd = 0.0;
-        assert!((model_cost(&m).expect("local rate") - 3.52).abs() < 1e-9);
+        assert_eq!(model_cost(&m).text(), "$3.52");
         // No tokens at all (e.g. an in-flight-only row) → $0, no lookup.
         let mut idle = model_row("claude", "claude-opus-4-8", 0, 0);
         idle.cache_read = None;
-        assert_eq!(model_cost(&idle), Some(0.0));
+        assert_eq!(model_cost(&idle).text(), "$0");
         // Tokens under a group nothing prices (an uncurated openrouter
         // model) and no server cost: unknown, never a free `$0`.
         let unpriced = model_row("openrouter", "vendor/unlisted-model", 1_000, 10);
-        assert_eq!(model_cost(&unpriced), None);
+        assert_eq!(model_cost(&unpriced).text(), "no price");
+        // A daemon that says so knows better than the built-in rates: a
+        // configured price of zero is free, and a part of a sum is a part.
+        for (usd, priced, group_rate, text) in [
+            (0.0, true, false, "$0"),
+            (0.0, false, false, "no price"),
+            (4.0, false, false, "$4.00+"),
+            (4.0, true, true, "~$4.00"),
+        ] {
+            m.cost_usd = usd;
+            m.priced = Some(priced);
+            m.group_rate = group_rate;
+            assert_eq!(model_cost(&m).text(), text);
+        }
     }
 
     /// #278: the local fallback prices a row's price-class shares at their
@@ -4655,7 +4664,7 @@ mod tests {
             tokens: all,
             cost_usd: 0.0,
         }];
-        assert_eq!(model_cost(&m), Some(0.0));
+        assert_eq!(model_cost(&m).text(), "$0");
         // Half of it long-context (5x on Haiku 5.5): 100k x $0.10 + 100k x
         // $0.50.
         m.price_classes = vec![crate::pricing::ClassShare {
@@ -4669,8 +4678,8 @@ mod tests {
             },
             cost_usd: 0.0,
         }];
-        let cost = model_cost(&m).expect("priced");
-        assert!((cost - (0.01 + 0.05)).abs() < 1e-12, "got {cost}");
+        let cost = model_cost(&m);
+        assert!((cost.usd - (0.01 + 0.05)).abs() < 1e-12, "{cost:?}");
     }
 
     #[test]
@@ -4705,15 +4714,15 @@ mod tests {
         let none = std::collections::HashMap::new();
         let cost = crate::pricing::cost_usd("claude", "claude-opus-5-5", &own, &none)
             + crate::pricing::cost_usd("claude", "claude-fable-5-1", &inner, &none);
-        let (total, usd) = request_totals(
-            &own,
+        let quoted = request_cost(
+            Some(&own),
             std::slice::from_ref(&advisor),
             Some("claude"),
             Some("claude-opus-5-5"),
             crate::pricing::PriceClass::STANDARD,
+            None,
         );
-        assert_eq!(total, 150 + 2_400);
-        assert!(usd.is_some_and(|usd| (usd - cost).abs() < 1e-9));
+        assert!(quoted.is_some_and(|c| (c.usd - cost).abs() < 1e-9 && !c.partial));
 
         let mut view = view();
         let mut entry = screens::feed::tests::request(5, 200, "claude-opus-5-5", "s");
@@ -5222,6 +5231,8 @@ mod tests {
         use crate::scheduler::{AccountId, AccountSnapshot};
 
         let mut view = view_with(vec![crate::dashboard::ModelUsageDoc {
+            non_inference_requests: 0,
+            missing: Default::default(),
             group: "claude".into(),
             model: "claude-opus-4-8".into(),
             requests: 1,
@@ -5246,6 +5257,8 @@ mod tests {
             efforts: Vec::new(),
             endpoints: Vec::new(),
             cost_usd: 0.0,
+            priced: None,
+            group_rate: false,
             sub_cost_usd: 0.0,
             price_classes: Vec::new(),
         }]);
@@ -5296,6 +5309,7 @@ mod tests {
             fast: false,
             kind: None,
             user_id: None,
+            codex_session_id: None,
             tenant: None,
             excerpt: None,
             client_name: None,
@@ -5316,6 +5330,9 @@ mod tests {
                     tokens: None,
                     group: Some("claude".into()),
                     model: Some("claude-opus-4-8".into()),
+                    context_model: None,
+                    codex_context_window: None,
+                    codex_session_id: None,
                     effort: None,
                     fast: Some(false),
                     ttfb_ms: None,
@@ -5327,6 +5344,7 @@ mod tests {
                     excerpt: None,
                     tenant: None,
                     client_name: None,
+                    price: None,
                     sub_usage: Vec::new(),
                     price_class: crate::pricing::PriceClass::STANDARD,
                 },

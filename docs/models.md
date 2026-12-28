@@ -42,6 +42,7 @@ Each element of `models` is a `ModelEntry`:
 | `name`        | string              | Human-facing display name.                                    |
 | `efforts`     | array of strings    | Accepted `reasoning.effort` values, low→high (may be empty).  |
 | `max_context` | integer or `null`   | Context window in tokens; `null` when unpublished.            |
+| `codex_context_window` | optional integer | Published picker ceiling for GPT rows, not a particular client's selected window. A base row's `max_context` gives its default. |
 | `group`       | string              | Backend group: `claude`, `codex`, `grok`, `openrouter`, or `gemini`. |
 | `input_modalities` | array of strings | What llmux delivers to the model: `text`, `image`, and `audio` on `gpt-6.3-astra` / `gpt-6.3-astra[1m]` only. An out-of-catalog OpenRouter pin claims `text` only. |
 
@@ -219,20 +220,21 @@ is not the user's, or `count_tokens` with audio is refused with the reason.
   Matching is trimmed and case-insensitive, and one trailing `[1m]` is stripped
   first, exactly as on the claude and codex paths.
 - **gemini aliases** — static, not a pin (the `GEMINI_MODELS` const in
-  `src/catalog.rs`): `gemini` resolves to `gemini-3.8-flash-high[1m]`; the
+  `src/catalog.rs`): `gemini` resolves to `gemini-helium-high` (to
+  `gemini-3.8-flash-high[1m]` until 2026-12-27); the
   Gemini 4 element aliases `neon` → `gemini-4-neon-high`, `hydrogen` →
   `gemini-4-hydrogen-high`, `argon` → `gemini-4-argon-high`, `carbon` →
   `gemini-4-carbon-high` and `helium` → `gemini-helium-high` (`neon`, `carbon`
   and `hydrogen` since 2026-11-21, all four on the `-high` row since the same
   day's reshape; `helium` since 2026-12-22). These six are fixed ids: a client
   effort never moves them. `gemini-3.8-flash` is listed on the
-  same Flash row but is the bare Flash family, so it takes the client effort
+  Flash High `[1m]` row but is the bare Flash family, so it takes the client effort
   (`-high` without one; the rule below). Unlike `grok` and `or`, no config key
   moves them:
   `gemini.default_model` only names the model used when a non-gemini name (or a
   request that names no model) lands on the gemini group. One trailing `[1m]` is
-  stripped (case-insensitively) before the request leaves llmux, so `-m gemini`
-  and `-m gemini-3.8-flash-high[1m]` both reach the backend as
+  stripped (case-insensitively) before the request leaves llmux, so
+  `-m gemini-3.8-flash-high[1m]` reaches the backend as
   `gemini-3.8-flash-high`. Claude Code is the exception: its request is refused
   locally (see [Gemini](#gemini)). **The level is part of the id for every
   Gemini model**: every gemini row names it (`gemini-3.8-flash-low`,
@@ -270,6 +272,9 @@ is not the user's, or `count_tokens` with audio is refused with the reason.
   `claude-sonnet-5-6[1m]` (both released 2026-12-21; Claude Code 2.1.354 moved
   its own `opus` and `sonnet` the same way), where the new `opus-5-6` /
   `sonnet-5-6` joined them, and the new `helium` joined the gemini aliases.
+  On 2026-12-27 `gemini` moved from `gemini-3.8-flash-high[1m]` to
+  `gemini-helium-high`, where `helium` already was: Google lists Flash for
+  Enterprise plans only.
   The version
   aliases `opus-5` / `opus-5-5` / `sonnet-5` / `sonnet-5-5` / `fable-5-1` and the bare generation ids
   `gpt-5.6` / `gpt-6` / `gpt-6.1` / `gpt-6.2` did NOT move — they stay on their generation, because floating a version-pinned
@@ -381,7 +386,7 @@ model it does not curate.
 | or-nemotron-3-ultra | or (pinned)  | NVIDIA Nemotron 3 Ultra (free) | medium, high              | 1000000     | openrouter |
 | or-nemotron-3.5-lightning | —      | NVIDIA Nemotron 3.5 Lightning (free) | —                   | 1000000     | openrouter |
 | or-gemma-4-31b      | —            | Google Gemma 4 31B (free) | —                              | 262144      | openrouter |
-| gemini-3.8-flash-high[1m] | gemini, gemini-3.8-flash | Gemini 3.8 Flash (High) [1M] | — | 1048576  | gemini |
+| gemini-3.8-flash-high[1m] | gemini-3.8-flash | Gemini 3.8 Flash (High) [1M] | —         | 1048576     | gemini |
 | gemini-3.8-flash-high | —          | Gemini 3.8 Flash (High) | —                                | 1048576     | gemini |
 | gemini-3.8-flash-medium[1m] | —    | Gemini 3.8 Flash (Medium) [1M] | —                         | 1048576     | gemini |
 | gemini-3.8-flash-medium | —        | Gemini 3.8 Flash (Medium) | —                              | 1048576     | gemini |
@@ -391,7 +396,7 @@ model it does not curate.
 | gemini-4-neon-xhigh | —            | Gemini 4 Neon (XHigh) | —                                  | 524288      | gemini |
 | gemini-4-neon-medium | —           | Gemini 4 Neon (Medium) | —                                 | 524288      | gemini |
 | gemini-4-neon-low   | —            | Gemini 4 Neon (Low) | —                                    | 524288      | gemini |
-| gemini-helium-high  | helium       | Gemini Helium (High) | —                                   | 524288      | gemini |
+| gemini-helium-high  | gemini, helium | Gemini Helium (High) | —                                 | 524288      | gemini |
 | gemini-helium-xhigh | —            | Gemini Helium (XHigh) | —                                  | 524288      | gemini |
 | gemini-helium-medium | —           | Gemini Helium (Medium) | —                                 | 524288      | gemini |
 | gemini-helium-low   | —            | Gemini Helium (Low) | —                                    | 524288      | gemini |
@@ -431,7 +436,7 @@ sends — the slug that reaches OpenRouter is the one in the
 [alias table](#alias-semantics), and every curated openrouter row is a free
 model (priced `$0` in and out; an UNCURATED openrouter model has no known
 rate and is reported unpriced, never as a free `$0`). The gemini aliases carry
-no "(pinned)": they are fixed rows — `gemini` on the Flash `[1m]` row, each
+no "(pinned)": they are fixed rows — `gemini` on the Helium `-high` row, each
 Gemini 4 alias on its model's `-high` row (see [Gemini](#gemini)).
 
 ### The grok `[1m]` twin
@@ -456,9 +461,8 @@ with Claude Code 2.1.330 through the daemon: `grok` and `grok[1m]` both report
 `modelUsage.contextWindow` 1000000. On a current client the bare `grok` therefore
 carries the same 500k caveat as the twin; llmux has no guard for it yet.
 
-That 800k readout is **wrong about the backend**: xAI still cuts the request off
-at 500,000, so a session driven past 500k is rejected upstream while the client
-still shows headroom. The twin is therefore an **explicit opt-in**, not the
+The old 800k readout **overstates the published 500k window**. Requests can
+be rejected while the client still shows headroom. The twin is an **explicit opt-in**, not the
 face llmux puts on the family:
 
 - with the default pin `grok-4.7` the `grok` alias stays on the BASE row, so
@@ -479,8 +483,8 @@ face llmux puts on the family:
   it normalises a requested one, so the request still reaches xAI as
   `grok-4.7` (and still finds its effort menu).
 
-This is deliberately NOT the astra arrangement: there the alias sits on the
-`[1m]` row because the 1M figure matches the backend, here it would not.
+The `astra` alias instead sits on a `[1m]` row based on the published API window,
+not a live test of the subscription backend.
 
 ### The codex `[1m]` rows
 
@@ -519,9 +523,8 @@ advertise no aliases. Note this is the
 CATALOG window, not Claude Code's: the client sizes off the submitted id, so a
 bare `astra` was a 200k session before Claude Code 2.1.323 (type `astra[1m]` or
 pick the `[1M]` picker row for the 1M denominator) and is a 1M one since
-(measured 2026-11-21 with 2.1.330: `modelUsage.contextWindow` 1000000). The catalog
-also lists an 872,000 `max_context_window` for astra, which llmux does not
-advertise.
+(measured 2026-11-21 with 2.1.330: `modelUsage.contextWindow` 1000000). The
+[Codex picker](#codex-model-picker) uses the separate 872,000 `max_context_window`.
 
 `gpt-6.1-sol[1m]`, `gpt-6-sol[1m]` and `gpt-6-luna[1m]` (added 2026-10-06)
 follow the same pattern as astra's twin — 1000000 advertised on the strength of
@@ -532,8 +535,8 @@ is an explicit opt-in. models.json lists 272,000 / 872,000 for `gpt-6-sol` and
 `gpt-6-luna`; for `gpt-6.1-sol` it listed the same until commit `6c0cee5`
 (2026-11-17) raised the context_window to 500,000, which the base row
 advertises since 2026-11-18 (the Codex models page says the same: "GPT-6.1 Sol
-uses a default context window of 500,000 tokens in Codex"). llmux does not
-advertise the 872,000 `max_context_window`.
+uses a default context window of 500,000 tokens in Codex"). Only the temporary
+Codex picker supplies the separate 872,000 `max_context_window`.
 
 `gpt-6.1-terra[1m]` (added 2026-11-10) follows the same pattern: 1000000
 advertised on the strength of OpenAI's published 1,050,000 window (128K
@@ -591,9 +594,10 @@ row picks the level. The twenty-four gemini rows:
   [#310](https://github.com/2lab-ai/llmux/issues/310)).
 
 The aliases `gemini`, `neon`, `hydrogen`, `argon`, `carbon` and `helium` are fixed ids:
-`gemini` → the Flash High `[1m]` twin (as on astra, and unlike [the grok
-twin](#the-grok-1m-twin): the backend's window is 1,048,576 tokens, so the 1M the
-suffix advertises is honest there); the other five → their model's `-high` row. A
+each names a `-high` row, `gemini` the Helium one it shares with `helium` (since
+2026-12-27; the Flash High `[1m]` twin before) and the other five their own model's. The Flash
+`[1m]` twins are honest, unlike [the grok twin](#the-grok-1m-twin): the backend's window is
+1,048,576 tokens. A
 bare family id (`gemini-3.8-flash`, which is also listed on the Flash twin, or
 `gemini-4-neon`) is not a row of its own but is accepted and takes the client
 effort ([the rule](#alias-semantics)). **Neon's window:** the API gives
@@ -607,25 +611,23 @@ These ids are served by the **Antigravity subscription backend** (Google Cloud
 Code `v1internal`, reached with an account added by `llmux login --gemini`),
 not by the public Gemini API. Google decides per account which ids it may use:
 
-- **Every Gemini 4 model needs a paid plan** ([Antigravity models](https://antigravity.google/docs/models),
-  read 2026-11-21):
+- **The plan decides the model** ([Antigravity models](https://antigravity.google/docs/models),
+  read 2026-12-27):
 
   | Model | Free | Plus | Pro | Ultra | Enterprise |
   | --- | --- | --- | --- | --- | --- |
-  | Gemini 3.8 Flash | ✓ | ✓ | ✓ | ✓ | ✓ |
-  | Gemini 4 Hydrogen | ✗ | ✗ | ✓ (non-trial Pro only) | ✓ | ✓ |
+  | Gemini Helium | ✓ | ✓ | ✓ | ✓ | ✓ |
+  | Gemini 4 Hydrogen | ✓ | ✓ | ✓ | ✓ | ✓ |
   | Gemini 4 Neon | ✗ | ✗ | ✓ (paid Pro, or a trial on eligible premium devices) | ✓ | ✓ |
-  | Gemini 4 Argon | ✗ | ✗ | ✓ (paid Pro, or a trial on eligible premium devices) | ✓ | ✓ |
-  | Gemini 4 Carbon | ✗ | ✗ | ✗ | ✓ | ✓ |
+  | Gemini 4 Carbon | ✗ | ✗ | ✓ (paid Pro, or a trial on eligible premium devices) | ✓ | ✓ |
+  | Gemini 3.8 Flash | ✗ | ✗ | ✗ | ✗ | ✓ |
+  | Gemini 4 Argon | ✗ | ✗ | ✗ | ✗ | ✓ |
 
-  The 2026-12-13 sweep read a different matrix on the same page — Gemini 3.8
-  Flash on Enterprise only, Hydrogen on every plan (the Free / Plus default),
-  Carbon on paid Pro, Argon deprecated and Enterprise only — with no dated
-  announcement. The 2026-12-22 sweep read the same matrix again, plus **Gemini
-  Helium on every plan** (Free, Plus, Pro, Ultra, Enterprise) as the Free / Plus
-  and Pro-trial default. Not yet acted on: it needs a `fetchAvailableModels` probe
-  on the daemon's account ([#348](https://github.com/2lab-ai/llmux/issues/348));
-  until then the `gemini` alias stays on Flash.
+  Until the 2026-12-13 sweep the page listed Flash on every plan and Hydrogen
+  from Pro up; Google gave no dated announcement of the change. On 2026-12-22 the
+  daemon's account answered 404 on Flash and 200 on Helium High, and on
+  2026-12-27 the `gemini` alias moved to Helium
+  ([#348](https://github.com/2lab-ai/llmux/issues/348)).
 
   On an account without the model Cloud Code answers 404 NOT_FOUND (measured
   for Argon on Google AI Plus, 2026-10-15 and again 2026-11-21), and llmux
@@ -664,8 +666,8 @@ Gemini 4 Carbon (GA 2026-11-10), Hydrogen (GA 2026-11-12) and Neon (GA
 through the daemon yet: its Google AI Free/Plus account can use none of them
 ([#244](https://github.com/2lab-ai/llmux/issues/244),
 [#310](https://github.com/2lab-ai/llmux/issues/310) stay open until a Pro or
-Ultra probe). Gemini Helium (GA 2026-12-18) got rows on 2026-12-22; it has not
-been served through the daemon either. Google names no Krypton or Oxygen model id,
+Ultra probe). Gemini Helium (GA 2026-12-18) got rows on 2026-12-22, and Helium High
+answered 200 through the daemon that day. Google names no Krypton or Oxygen model id,
 so there are no such aliases.
 
 ## Selecting a model
@@ -687,7 +689,7 @@ Code logs an `unrecognized_model` warning for non-Claude ids and still sends the
 request.
 
 Gemini is the exception: it is selectable from Codex only. In Codex,
-`-m gemini` selects `gemini-3.8-flash-high[1m]`, `-m neon` / `-m hydrogen` /
+`-m gemini` selects `gemini-helium-high`, `-m neon` / `-m hydrogen` /
 `-m argon` / `-m carbon` / `-m helium` select their model's `-high` row, and a level id picks
 another level (`llmux run --codex -- exec -m gemini-4-neon-xhigh '…'`). Codex's
 reasoning effort moves only a bare family id (`-m gemini-4-neon`). Claude Code, including a per-agent
@@ -697,6 +699,38 @@ Channel note: `haiku` → `claude-haiku-5-5[1m]` is on stable since v0.2.25
 (2026-10-08; [release availability](operational-reference.md#release-availability)).
 
 ## Codex model picker
+
+The **temporary Codex catalog** differs from the public `max_context` rows above.
+Checked 2026-12-15 against Codex 0.177.4, [models.json at 50c90d2e](https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/models-manager/models.json)
+and the [Codex models guide](https://learn.chatgpt.com/docs/models): the listed GPT-5.6 and GPT-6 family ids
+have a native `max_context_window` of **872,000**. Base `context_window` is **500,000** for
+6.2 Sol, 6.1 Sol and 6.1 Terra, **272,000** for the rest. `[1m]` selects the native maximum;
+`astra` follows its twin and `sol` its base. When the public base row lists the published
+**default**, the matching cache entry can raise or lower that default, within the native
+and cached maximum. Smaller served caps still apply. A fallback coding template does not
+set another model's window.
+These are client settings, not new measurements of the gateway or its compaction behavior.
+
+For the managed Codex picker, an explicit `-c model_context_window=…` (or `--config`)
+TOML integer wins. In isolated Codex 0.177.4 tests (2026-12-16), a trusted project window
+beat the active `-p NAME` / `--profile NAME` file (`$CODEX_HOME/NAME.config.toml`), which
+beat `$CODEX_HOME/config.toml` (default home: `~/.codex`). `--ignore-rules` did not skip
+project settings. `--ignore-user-config` skipped both user files and their trust grants,
+but an explicit project trust setting could still enable the project layer.
+
+Without an explicit window, llmux checks for a possible `.codex/config.toml` window from
+the working directory (`-C` / `--cd` included) towards the Git or home boundary, at most
+32 directories and four project layers. It does not decide which projects Codex trusts or
+send their values. A possible override, unsafe or unreadable layer, or exhausted search
+budget hides the [dashboard estimate](web-dashboard.md#numbers); unrelated settings do not.
+Config reads are limited to regular non-symlink files up to 1 MiB and simple profile names
+(letters, digits, `_`, `-`). Custom project boundaries and managed policy are not resolved.
+The selected window cannot exceed the generated row's maximum. This applies to curated
+alternate rows too, not unknown pins.
+
+On an isolated loopback test with Codex 0.177.4 (2026-12-16), base Astra at 500,000 reported 475,000 effective tokens in the
+client log; 800,000 with a 600,000 cached ceiling reported 570,000. The dashboard shows
+the configured windows (500,000 and 600,000), not that client-side reserve.
 
 `llmux run --codex` fetches `/llmux/models` and supplies a temporary Codex catalog
 with backend groups, effort menus and context windows (every gemini row has an
@@ -861,6 +895,79 @@ client-side denominator: pick the `[1M]` row in the picker, or type
 `/model astra[1m]` / `/model grok[1m]`. On a current one, mind the upstream
 ceiling a 1M session can overrun: xAI cuts grok off at
 [500k](#the-grok-1m-twin).
+
+## Model sweep: 2026-12-27
+
+Checked all four providers and OpenRouter against their current primary sources for
+2026-12-22 → 2026-12-27 (all fetched 2026-12-27). **No provider shipped a new text model**, and no
+row's price, context, max output or efforts drifted. One alias moved: `gemini` and
+`gemini.default_model` went from Gemini 3.8 Flash to Gemini Helium, because Antigravity serves Flash
+on Enterprise plans only ([#348](https://github.com/2lab-ai/llmux/issues/348)). Catalog size: 72
+curated rows, unchanged. soma-work needs no change: its family aliases already match the owners here.
+
+| Provider | Result | Sources checked |
+| --- | --- | --- |
+| Claude | No new id, no drift on the 19 rows, no alias move. The Claude Code model catalog (version 9031, was 8531) points `fable` at 5.2, `opus` at 5.6, `sonnet` at 5.6 and `haiku` at 5.5, as here. The bridge's Agent SDK 0.3.354 still meets every published floor (the highest is 2.1.354, for the 5.6 models). 0.3.358 / 2.1.358 (2026-12-24) is out; its JavaScript differs from 0.3.354 only in version strings and file names, and its types are identical, so the pin stays. | [models overview](https://platform.claude.com/docs/en/models/overview), [pricing](https://platform.claude.com/docs/en/about-claude/pricing), [release notes](https://platform.claude.com/docs/en/release-notes/overview), [deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations), [thinking types by model](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration#thinking-types-by-model), [Claude Code model config](https://code.claude.com/docs/en/model-config), [Claude Code changelog](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md), [Claude Code model catalog](https://downloads.claude.ai/model-catalog/v1/catalog.json), npm `@anthropic-ai/claude-agent-sdk` 0.3.354 and 0.3.358 |
+| Codex / OpenAI | No new id, no drift on the 21 rows, no alias move. `models.json` at `main` is still byte-identical to `219674a394f6`. OpenAI's release notes (2026-12-23) now say GPT-5.6 Sol and Terra are retired: Codex switches an affected thread to the replacement on the next message, except for Daybreak Blue users and, for Terra, workspaces with UAE inference residency. The backend still served both on 2026-12-24 (one account), so the rows stay until the next probe ([#350](https://github.com/2lab-ai/llmux/issues/350)). | [models.json](https://github.com/openai/codex/blob/main/codex-rs/models-manager/models.json), [API changelog](https://developers.openai.com/api/docs/changelog), [pricing](https://developers.openai.com/api/docs/pricing), [models](https://developers.openai.com/api/docs/models), [deprecations](https://developers.openai.com/api/docs/deprecations), [ChatGPT & Codex changelog](https://learn.chatgpt.com/docs/changelog), [model release notes](https://help.openai.com/en/articles/9624314-model-release-notes) |
+| Grok / xAI | No new id and no API price, context or effort drift. Grok 4.8 still has no xAI id, price or page. | [release notes](https://docs.grok.com/developers/release-notes), [models](https://docs.grok.com/developers/models), [pricing](https://docs.grok.com/developers/pricing), [Grok Build models](https://docs.grok.com/build/agents-window/models-and-pricing) |
+| Gemini / Google (Antigravity) | No new id and no drift on the 24 rows. **`gemini` → `gemini-helium-high`** (was `gemini-3.8-flash-high[1m]`), and `gemini.default_model` with it. The plan matrix lists Flash for Enterprise only for the third sweep in a row, and the business page now says it outright: "Gemini Enterprise only … Gemini Argon and Gemini 3.8 Flash." On 2026-12-22 the owner's account answered 404 NOT_FOUND on `gemini` and 200 on `helium`. Helium is "available on all plans and is the default model for Free, Google AI Plus, and standard Google AI Pro trial accounts". | [Gemini API changelog](https://aistudio.google.com/docs/changelog), [models](https://aistudio.google.com/docs/models), [pricing](https://aistudio.google.com/docs/pricing), [caching](https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes), [deprecations](https://aistudio.google.com/docs/deprecations#gemini-4-models), [Antigravity models](https://antigravity.google/docs/models), [Antigravity plans](https://antigravity.google/docs/plans), [Antigravity business models](https://antigravity.google/docs/business/models/), [Antigravity CLI releases](https://github.com/google-antigravity/antigravity-cli/releases) |
+| OpenRouter | All four curated slugs are listed, free and without an `expiration_date`, and no row changed. **The default `or` pin is down, by OpenRouter's own figures** (no request was sent): the one endpoint of `nvidia/nemotron-3-ultra-550b-a55b:free` reports `status: -5` and 0% uptime, and its page shows 0.00% for every hour since 2026-12-23 23:00 UTC. | [`GET /api/v1/models`](https://openrouter.ai/api/v1/models) (496 models, 18 at $0 / $0), `GET /api/v1/models/<slug>/endpoints` for every curated slug |
+
+What the `gemini` move changes:
+
+- `gemini` now has a 524,288-token window (Antigravity's "Up to 512K tokens" for Helium) instead of
+  1,048,576. The Flash rows and their `[1m]` twins stay and can still be named, for Enterprise
+  accounts.
+- **Enterprise accounts** had a working Flash behind `gemini`, and Google asks more of them for Helium:
+  App 2.41.1 or CLI 1.5.32, plus an administrator who enables the model. llmux sends 2.34.0; whether
+  Google checks it is not measured. If `gemini` is refused there, name `gemini-3.8-flash`.
+- A config that still holds exactly the old default `gemini-3.8-flash-high` moves to
+  `gemini-helium-high` when it loads; any other value is kept. Flash High picked on the Settings
+  screen is stored as `gemini-3.8-flash-high[1m]`, which load keeps
+  ([configuration](configuration.md#gemini-backend)).
+- **Past usage keeps its price.** A served gemini request is recorded under the level id that answered
+  (`gemini-3.8-flash-high`), not under the name the client typed, so old `gemini` requests stay at the
+  Flash rate. Only a request that no provider served keeps the bare name, and it has no tokens. The
+  price entry for the bare name follows the alias to Helium ($1.50 / $7.50 / $0.075); an unknown
+  gemini id still falls back to the Flash rate.
+
+Not changed, recorded:
+
+- **OpenRouter** ([#417](https://github.com/2lab-ai/llmux/issues/417)). The pin stays on Nemotron 3 Ultra for now: it is still listed, and it came back on
+  2026-12-22 after an outage of about 56 hours. Until it recovers, name `or-nemotron-3.5-lightning`
+  (same provider, 1,000,000 context, 100% uptime over the last day) instead of `or`. The next sweep should also read
+  `status` and `uptime_last_1d` from `/endpoints`; "listed, free, at least 1 endpoint" passed a model
+  that was down. Candidates, not added: `particle-ai/particle-1:free` (free since 2026-12-21 / 23,
+  1,048,576 context, efforts none to max), `prime-intellect/intellect-4:free` and
+  `recursive/flint-v1.1:free` (both still live).
+- **Claude.**
+  - Anthropic publishes which models refuse `thinking: {type: "disabled"}`: Fable 5.2, 5.1 and 5,
+    Opus 5.6 and 5.5, Sonnet 5.6 and 5.5. Haiku 5.5 and Opus 5 accept it up to `high` effort and
+    answer 400 at `xhigh` and `max`. Only Sonnet 5.5 accepts `between_tools`.
+    `THINKING_ALWAYS_ON` lists only the two 5.6 models
+    ([#394](https://github.com/2lab-ai/llmux/issues/394)).
+  - From 2027-02-16 Claude Code auto mode needs server-side safety checks, and its client-side checks
+    stop. Sessions with a non-Claude model lose the checks, so `auto_classifier_model` routing for
+    Codex and Grok sessions stops having requests to route
+    ([announcement](https://claude.com/changelog/auto-mode-changes-february-16), [#418](https://github.com/2lab-ai/llmux/issues/418)).
+  - npm `stable` of Claude Code is 2.1.352, below the 2.1.354 floor of the 5.6 models. Whether such a
+    client gets a 400 through llmux is not measured.
+- **Codex.** The default pin (`codex.default_model`) is still `gpt-5.6-sol`. It has to move before, or
+  together with, the 5.6 Sol and Terra rows (#350).
+- **Grok.** The Grok Build (subscription) pages differ from the API pages the rows follow: `grok-4.5`
+  cached input $0.50 (API $0.30), the `grok-4.7` long-context tier above 256k (API: from 200k), and
+  256k context for `grok-4.6` and `grok-4.5` (rows: 500000). Not measured on a live request.
+- **Gemini.**
+  - Two lines of the 2026-12-22 sweep need correcting. The Antigravity CLI has had seven releases
+    since 1.5.30 (1.5.31 on 2026-12-15 to 1.6.4 on 2026-12-24; Google's docs changelog lags behind its
+    GitHub releases). And one published gate does tie Helium to a client version, the Enterprise and
+    Google Cloud pay-as-you-go one above. No gate is published for personal plans, so the default
+    User-Agent stays 2.34.0.
+  - The cache-write rate from 2027-01-12 is in `src/pricing.rs`, but `src/provider/gemini.rs` reports
+    no cache-write tokens and Google publishes no usage field for them. From that day the displayed
+    cost is low by 0.25x the input rate on written tokens.
+  - Not measured: Helium xhigh, medium and low, and Hydrogen, on the owner's account; what
+    `fetchAvailableModels` lists there. The Argon rows stay for Enterprise accounts.
 
 ## Model sweep: 2026-12-22
 
@@ -1326,7 +1433,7 @@ served speed.
 
 | Fact | When | Rates |
 | --- | --- | --- |
-| Long context | The prompt (input + cache reads + cache writes) is over 272,000 tokens on a listed GPT row, 200,000 or more on `grok-4.5` / `grok-4.6` / `grok-4.7` / `grok-4.7-build` / `grok-4.7-build-fast` (and the grok fallback), over 100,000 on `claude-haiku-5-5`. Built-in data, not configurable. | The whole request at the long rates below. |
+| Long context | The prompt (input + cache reads + cache writes) is over 272,000 tokens on a listed GPT row, 200,000 or more on `grok-4.3` / `grok-4.5` / `grok-4.6` / `grok-4.7` / `grok-4.7-build` / `grok-4.7-build-fast` (and the grok fallback), over 100,000 on `claude-haiku-5-5`. Built-in data, not configurable. | The whole request at the long rates below. |
 | Fast | The request was served at the Fast tier: codex Fast mode (the requested `service_tier: "priority"`: the codex backend does not report the tier that served a request — it answered `"default"` to every priority request in llmux's raw-io capture) or Claude fast mode (the response's `usage.speed: "fast"`). | The Fast rates below; Claude fast mode is 2× every standard rate on Fable 5.2, Mythos 5.2, Opus 5.5, Opus 5 and Opus 4.8 ($16 / $80, $16 / $80, $8 / $40, $10 / $50, $10 / $50, cache rates doubled too). Rows with no fast price stay standard — Opus 5.6 among them: its fast mode is not GA on the Claude API or subscription plans (read 2026-12-22). |
 | US-only inference | The response's `usage.inference_geo` is `"us"` (claude group). | 1.1× every rate the other facts select (on top of fast mode, and of Haiku 5.5's long tier), on Claude 4.6 and later rows. |
 | Dated rates | The request's UTC day is on or after a built-in rate change (the pricing page names no time zone, so the change is at 00:00 UTC). | That change's rates. |
@@ -1354,6 +1461,7 @@ pages:
 | gpt-5.6-terra | > 272,000 | $4 / $0.40 / $5 / $10 / $18 | 2× Standard | 2× long |
 | gpt-5.6-luna | > 272,000 | $0.40 / $0.04 / $0.50 / $1 / $1.80 | 2× Standard | 2× long |
 | gpt-5.5 | > 272,000 | $10 / $1 / $10 (input rate) / $10 / $45 | $12.50 / $1.25 / $75 (2.5×) | long rates (none published) |
+| grok-4.3 ([xAI](https://docs.grok.com/developers/pricing), read 2026-12-18; below 200,000: $1.25 / $0.20 / $1.25 / — / $2.50) | ≥ 200,000 | $2.50 / $0.40 / $2.50 (input rate) / — / $5 | — | — |
 | grok-4.5 | ≥ 200,000 | $4 / $0.60 / $4 (input rate) / — / $12 | — | — |
 | grok-4.6, grok-4.7, grok-4.7-build | ≥ 200,000 | $4 / $1.00 / $4 (input rate) / — / $12 | — | — |
 | grok-4.7-build-fast (Grok 4.7 Fast, read 2026-11-21; below 200,000: $4 / $1.00 / $4 / — / $12) | ≥ 200,000 | $6 / $1.50 / $6 (input rate) / — / $18 | — | — |

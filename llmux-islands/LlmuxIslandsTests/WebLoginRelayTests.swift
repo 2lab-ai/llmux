@@ -81,8 +81,22 @@ final class WebLoginRelayTests: XCTestCase {
             XCTAssertFalse(html.contains(secret))
         }
         let record = await server.record()
-        XCTAssertEqual(record.calls, ["attach", "ready", "complete"])
+        assertCompletedRelay(record.calls)
         XCTAssertEqual(record.callback, "http://localhost:\(record.port)/callback?code=synthetic&state=" + RelayFixture.nonce)
+        try await assertReleased(record.port)
+    }
+
+    @MainActor
+    func testReturnAfterPollStillCompletesExactlyOnce() async throws {
+        let server = RelayFixture(scenario: .returnOnPoll)
+        let attempt = WebLoginRelayAttempt(request: try WebLoginRequest(raw: link()), transport: server,
+                                          pollInterval: 10_000_000)
+        try await attempt.run()
+        let output = try await server.browserResult()
+        XCTAssertEqual(output.statusCode, 200)
+        let record = await server.record()
+        assertCompletedRelay(record.calls)
+        XCTAssertTrue(record.calls.contains("status"))
         try await assertReleased(record.port)
     }
 
@@ -152,7 +166,7 @@ final class WebLoginRelayTests: XCTestCase {
         try await attempt.run()
         _ = try await server.browserResult()
         let record = await server.record()
-        XCTAssertEqual(record.calls, ["attach", "ready", "complete"])
+        assertCompletedRelay(record.calls)
         try await assertReleased(record.port)
     }
 
@@ -281,6 +295,14 @@ final class WebLoginRelayTests: XCTestCase {
         try await assertReleased(record.port)
     }
 
+    private func assertCompletedRelay(_ calls: [String], file: StaticString = #filePath, line: UInt = #line) {
+        // Polling can run while the loopback browser completes its request.
+        XCTAssertEqual(Array(calls.prefix(2)), ["attach", "ready"], file: file, line: line)
+        XCTAssertEqual(calls.last, "complete", file: file, line: line)
+        XCTAssertTrue(calls.dropFirst(2).dropLast().allSatisfy { $0 == "status" },
+                      "Unexpected relay sequence: \(calls)", file: file, line: line)
+    }
+
     private func assertReleased(_ port: UInt16) async throws {
         func canBind(_ family: Int32) -> Bool {
             guard let (fd, bound) = try? RemoteCallbackReceiver.listen(on: port, family: family) else { return false }
@@ -296,7 +318,7 @@ final class WebLoginRelayTests: XCTestCase {
 }
 
 private actor RelayFixture: WebLoginSending {
-    enum Scenario { case returnImmediately, wrongStateThenReturn, expired, pending, wrongPort, shortTimeout, invalidToken, lostCompleteResponse }
+    enum Scenario { case returnImmediately, returnOnPoll, wrongStateThenReturn, expired, pending, wrongPort, shortTimeout, invalidToken, lostCompleteResponse }
     static let nonce = String(repeating: "b", count: 43)
     static let token = String(repeating: "t", count: 43)
     struct BrowserResult: Sendable { let statusCode: Int; let headers: [String: String]; let data: Data }
@@ -368,8 +390,12 @@ private actor RelayFixture: WebLoginSending {
         return BrowserResult(statusCode: http.statusCode, headers: headers, data: data)
     }
     func pending(token: String) async throws {
+        XCTAssertEqual(token, Self.token)
         calls.append("status")
         if scenario == .expired { throw WebLoginError.ended }
+        if scenario == .returnOnPoll && browser == nil {
+            browser = Task { try await get(state: Self.nonce) }
+        }
     }
     func complete(token: String, callback: String) async throws {
         XCTAssertEqual(token, Self.token)

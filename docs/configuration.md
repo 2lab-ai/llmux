@@ -267,7 +267,7 @@ Gemini models are served by Google's **Antigravity subscription backend** (Cloud
 | Key | Default | Meaning |
 |---|---|---|
 | `gemini.upstream` | `https://daily-cloudcode-pa.googleapis.com` | Cloud Code base URL; chat requests go to `{upstream}/v1internal:streamGenerateContent?alt=sse`. |
-| `gemini.default_model` | `gemini-3.8-flash-high` | The model requested when a name that is not gemini-shaped (or a request that names no model) lands on the gemini group, e.g. through the empty-group fallback. It does not move the `gemini` / `argon` / `neon` / `carbon` / `hydrogen` / `helium` aliases. |
+| `gemini.default_model` | `gemini-helium-high` | The model requested when a name that is not gemini-shaped (or a request that names no model) lands on the gemini group, e.g. through the empty-group fallback. It does not move the `gemini` / `argon` / `neon` / `carbon` / `hydrogen` / `helium` aliases. The default was `gemini-3.8-flash-high` until 2026-12-27; Antigravity now serves that model on Enterprise plans only. A config that still holds exactly that old default is moved to the new default when it loads; any other value you set is kept. To keep Flash here on an Enterprise account, write `gemini-3.8-flash-high[1m]` (the same model; picking Flash High on the dashboard's Settings screen stores this spelling). Google asks Enterprise and Google Cloud pay-as-you-go accounts for Antigravity App 2.41.1 or CLI 1.5.32, and for an administrator to enable the model, before they get Helium; llmux sends 2.34.0, and whether Google checks it is not measured. |
 | `gemini.client_model` | unset | When set, llmux reports this model name to the client instead of the real gemini model. |
 | `gemini.user_agent` | `antigravity/hub/2.34.0 darwin/arm64` | `User-Agent` sent upstream. Cloud Code rejects newer models for hub versions below 2.23.0, and third parties report the Gemini 4 ids hidden or 404 below 2.29. The default was `antigravity/hub/2.23.1 darwin/arm64` until 2026-11-21 (Antigravity hub manifest 2.34.0, read that day). A config that still holds exactly that old default is moved to the new default when it loads; any other value you set is kept. |
 | `gemini.token_url` | `https://oauth2.googleapis.com/token` | Google OAuth token endpoint for refresh-token grants. |
@@ -285,6 +285,8 @@ The GCP project is stored per account, not here (see [Gemini accounts](#gemini-a
 reference rates ([models.md](models.md#current-claude-reference-prices)) per
 model. Keys are model ids, matched case-insensitively after the display suffix
 (`[1m]`) is stripped; an entry replaces the whole built-in row for that model.
+The standard Grok serving id `grok-4.7-build` takes its own override first, then
+`grok-4.7`'s. `grok-4.7-build-fast` is a separate tier and never inherits it.
 Rates are USD per million tokens:
 
 ```json
@@ -318,9 +320,13 @@ classifies as long, and never on a model with no built-in boundary. A
 the config loads. Built-in dated rate changes (Gemini 4 Argon and Carbon
 and `gpt-5.6-sol` from 2026-12-01, Gemini 3.8 Flash from 2027-01-01, Gemini 4
 cache writes from 2027-01-12) do not apply to an entry: it
-prices every day at its own rates. Each request's class is recorded with it,
-so changing an entry reprices history consistently: aggregates still equal
-the sum of their requests.
+prices every day at its own rates. Changing an entry reprices aggregate reports
+from the recorded token counts and price classes. Individual activity rows with
+a saved quote keep the amount and completeness recorded at request time. After
+an override change their sum can differ from the repriced aggregates.
+A zero-rate override supplies a known rate, not missing token counts. The
+client and tenant reports and filtered `keys` view keep `priced: false` if
+an inference lacks input or output, even when the known subtotal is zero.
 
 ```json
 "pricing": {
@@ -386,11 +392,12 @@ same contract: SQLite stays the live store, and once a day every finished
 local day is exported to `usage-archive/usage-YYYY-MM-DD[.N].jsonl.zst` with a
 `.manifest.json` beside it (verified before it is published; a day that
 changes later gets the next generation; nothing is deleted). The database runs
-in WAL mode so the export (one short indexed read per day, skipped when the
-day's fingerprint — export format version plus `count:sum:max` — is
-unchanged; a day an older binary exported in its own line format is exported
-again) never blocks metering writes;
-an export only runs once the file is in WAL mode, and one exporter at a time
+in WAL mode, so an export reads a short snapshot per day without blocking
+metering writes. The exporter skips a day when its format, row count,
+timestamp sum and maximum, and coverage revision all match. Correcting old
+usage metadata advances that day's revision even if no requests were added.
+The next export keeps the original archive and writes a new generation.
+Only one exporter at a time
 holds `usage-archive/.lock`. It runs in its own loop (first run a minute after
 startup, then every 10 minutes, once per local day), so a long raw-io seal
 backlog never delays it and it runs even with raw-io capture off. Decode with
@@ -476,7 +483,7 @@ Claude accounts dedupe by `account_uuid`; Codex accounts dedupe by `account_id`;
 - `llmux login --gemini` runs the Google OAuth flow in your browser, with the callback on `localhost:51121`. It needs the OAuth client configured first (`gemini.client_id` / `gemini.client_secret`, see [Gemini backend](#gemini-backend)); without it the command stops with the "not configured" message and imports nothing. If the flow itself fails (for example, the port is taken or there is no browser), it falls back to importing an existing Antigravity CLI login.
 - `llmux import` picks up an existing Antigravity CLI login from `~/.gemini/antigravity-cli/antigravity-oauth-token`.
 - Each account is named `gemini:<email>`. Its GCP project is resolved through Cloud Code (`loadCodeAssist`, with `onboardUser` as the fallback) and saved with the account. An imported login (from `llmux import` or the `--gemini` fallback) looks the project up at import time with one `loadCodeAssist` call, using the stored token and `gemini.user_agent`, when that token is still valid for more than 60 s; it never refreshes the token. If the token is about to expire or the lookup fails, the account is saved with an empty project; a failed lookup prints `warning: Cloud Code project not resolved yet (<error>); llmux resolves it on the first request or the next usage refresh`. The daemon then resolves it on whichever comes first: the first model request (after its token refresh), a manual usage refresh, or a scheduled usage poll. The two usage paths never refresh a token, so they look the project up only while the stored token is valid for more than the 5-minute refresh-ahead margin, and the startup usage pass never looks it up. Until the project is resolved the account has no usage reading.
-- **Argon needs Google AI Ultra or Enterprise.** Google lists Gemini 4 Argon for those plans only; on a Google AI Plus account `argon` / `gemini-4-argon` returns 404. Gemini 3.8 Flash works on Plus. See [models.md](models.md#gemini).
+- **Argon needs Google AI Ultra or Enterprise.** Google lists Gemini 4 Argon for those plans only; on a Google AI Plus account `argon` / `gemini-4-argon` returns 404. Gemini 3.8 Flash is on Enterprise plans only and returns 404 on Plus too (2026-12-22); Gemini Helium (`gemini`, `helium`) works on Plus. See [models.md](models.md#gemini).
 - Usage is one 7-day window, read from Cloud Code `fetchAvailableModels` (`quotaInfo.remainingFraction` and `resetTime`). A model row whose `remainingFraction` is unreadable is skipped and the other rows still count; the read fails only when every row is unreadable. There is no 5-hour window, and there are no resets to redeem.
 
 ### Downgrading past a new account type

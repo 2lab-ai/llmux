@@ -32,7 +32,7 @@ const KEEP: usize = 50_000;
 const TAIL: u64 = 4 << 20;
 /// Lines written for every request: folded until asked for. The Requests
 /// screen says the same, better.
-const ROUTINE: [&str; 2] = ["routing:", "request finished"];
+const ROUTINE: [&str; 3] = ["routing:", "request finished", "compatibility:"];
 
 /// Lines that say the same thing: where from, and the words before the first
 /// value.
@@ -191,12 +191,15 @@ impl Logs {
     }
 
     fn shows(&self, line: &LogLine) -> bool {
-        if !self.filter.is_empty() {
-            // A filter looks through folded kinds too.
+        // What is asked for by name is looked for in folded kinds too. A
+        // level names none: "warnings" are those that are not routine.
+        let named = |word: &str| !word.trim_start_matches('-').starts_with("level:");
+        if self.query.split_whitespace().any(named) {
             return self.filter.passes(|field, value| holds(line, field, value));
         }
         let kind = kind_of(line);
         !self.kinds.get(&kind).is_some_and(|t| folded(&kind, t))
+            && self.filter.passes(|field, value| holds(line, field, value))
     }
 
     fn follow(&mut self) {
@@ -787,6 +790,27 @@ mod tests {
         assert_eq!(shown(&logs), vec!["account switched"]);
     }
 
+    /// Codex requests of Claude Code each write a warning about what was
+    /// left out: `w` shows the warnings between them.
+    #[test]
+    fn a_level_alone_does_not_unfold_routine_warnings() {
+        let mut logs = Logs::default();
+        let text = "compatibility: serving a lossy request";
+        let lines = [
+            line(1, Level::WARN, text, Some(1)),
+            line(2, Level::WARN, "poll failed", None),
+            line(3, Level::INFO, "account switched", None),
+        ];
+        logs.page(page(1, 0, &lines));
+        assert_eq!(shown(&logs), ["poll failed", "account switched"]);
+        logs.set_query("level:warn");
+        assert_eq!(shown(&logs), ["poll failed"]);
+        logs.set_query("-level:error");
+        assert_eq!(shown(&logs), ["poll failed", "account switched"]);
+        logs.set_query("level:warn lossy");
+        assert_eq!(shown(&logs), [text]);
+    }
+
     #[test]
     fn it_follows_the_newest_line_until_moved_away() {
         let mut logs = busy();
@@ -866,8 +890,9 @@ mod tests {
         other
             .fields
             .push(("error".into(), "529 from claude:b: Overloaded".into()));
-        logs.page(page(1, 0, &[failed, words, other]));
-        logs.cursor.at = 1;
+        logs.page(page(1, 0, &[words, failed, other]));
+        assert_eq!(logs.len(), 3);
+        logs.cursor.at = 0;
         assert_eq!(logs.request(), Some(7));
         logs.cursor.at = 2;
         assert_eq!(logs.request(), None, "another account's");

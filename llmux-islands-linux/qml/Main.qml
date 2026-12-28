@@ -366,14 +366,14 @@ Kirigami.ApplicationWindow {
         }
     }
 
-    function providerInFlightSummary(includeIdle) {
+    function providerInFlightSummary() {
         var counts = windowState.provider_in_flight
         var providers = []
         if (counts !== null && typeof counts === "object") {
             var keys = Object.keys(counts).sort()
             for (var index = 0; index < keys.length; index += 1) {
                 var count = Number(counts[keys[index]])
-                if (isFinite(count) && count >= 0 && (includeIdle || count > 0)) {
+                if (isFinite(count) && count >= 0) {
                     providers.push(qsTr("%1 %2")
                         .arg(providerDisplayName(keys[index]))
                         .arg(Math.floor(count)))
@@ -382,7 +382,7 @@ Kirigami.ApplicationWindow {
         }
         if (providers.length > 0)
             return providers.join(" · ")
-        return includeIdle ? qsTr("No provider grouping available") : qsTr("Idle")
+        return qsTr("No provider grouping available")
     }
 
     function healthNeedsAttention() {
@@ -418,13 +418,9 @@ Kirigami.ApplicationWindow {
 
     function trayTooltip() {
         return qsTr("llmux Islands\nProviders: %1\nTotal: %2 in flight\nStatus: %3")
-            .arg(providerInFlightSummary(true))
+            .arg(providerInFlightSummary())
             .arg(totalInFlight)
             .arg(trayStatusText())
-    }
-
-    function compactProviderSummary() {
-        return providerInFlightSummary(false)
     }
 
     function beginStartupPresentation() {
@@ -696,7 +692,7 @@ Kirigami.ApplicationWindow {
                 }
                 Platform.MenuItem {
                     text: qsTr("Providers: %1 · Total: %2")
-                        .arg(root.providerInFlightSummary(true))
+                        .arg(root.providerInFlightSummary())
                         .arg(root.totalInFlight)
                     enabled: false
                 }

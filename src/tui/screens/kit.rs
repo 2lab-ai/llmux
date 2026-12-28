@@ -13,6 +13,7 @@ use ratatui::Frame;
 use twolab_tui::scrollbar::ScrollPos;
 use twolab_tui::text as cells;
 
+use crate::tui::format;
 use crate::tui::ui::{self, THEME};
 
 pub(crate) fn muted(text: impl Into<String>) -> Span<'static> {
@@ -548,6 +549,66 @@ pub(crate) fn money(usd: f64) -> String {
         format!("${usd:.4}")
     } else {
         "$0".into()
+    }
+}
+
+/// `1.2M`, `900+` when some requests did not report theirs, and a dash, never
+/// a zero, when none did.
+pub(crate) fn tokens(n: u64, missing: bool) -> String {
+    match (n, missing) {
+        (0, true) => "—".into(),
+        (_, true) => format!("{}+", format::human_count(n)),
+        _ => format::human_count(n),
+    }
+}
+
+/// Costs added up, with what is known about how good the sum is.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Cost {
+    pub usd: f64,
+    /// Some of it has no price: the sum is at least this.
+    pub partial: bool,
+    /// Some of it is priced as another model of the family or provider.
+    pub estimate: bool,
+}
+
+impl Cost {
+    /// A negative amount or one that is not a number comes from a broken
+    /// price override. It counts as no price, never as a discount.
+    pub(crate) fn add(&mut self, usd: f64, priced: bool, group_rate: bool) {
+        let valid = usd.is_finite() && usd >= 0.0;
+        if valid {
+            self.usd += usd;
+        }
+        self.partial |= !(valid && priced);
+        self.estimate |= group_rate;
+    }
+
+    pub(crate) fn merge(&mut self, other: Cost) {
+        self.add(other.usd, !other.partial, other.estimate);
+    }
+
+    /// Nothing of it has a price.
+    pub(crate) fn unknown(&self) -> bool {
+        self.partial && self.usd == 0.0
+    }
+
+    /// `$12.40`, `~$12.40` for an estimate, `$12.40+` for a part of the whole.
+    pub(crate) fn text(&self) -> String {
+        if self.unknown() {
+            return "no price".into();
+        }
+        let about = if self.estimate { "~" } else { "" };
+        let more = if self.partial { "+" } else { "" };
+        format!("{about}{}{more}", money(self.usd))
+    }
+}
+
+impl From<crate::pricing::RequestPrice> for Cost {
+    fn from(price: crate::pricing::RequestPrice) -> Self {
+        let mut cost = Cost::default();
+        cost.add(price.usd, price.priced, price.group_rate);
+        cost
     }
 }
 

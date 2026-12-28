@@ -10,8 +10,8 @@
 //!   its `{"response":…}` wrapper already removed by [`NativeStream`] in the
 //!   relay, `thoughtSignature`s and all. Relayed as they are.
 //!
-//! A Messages event always carries a `type`; a genai frame never does, so
-//! each event says which it is. Frames go out as `data: <json>\r\n\r\n` (the
+//! The leased backend selects the protocol for the whole response. Frames
+//! go out as `data: <json>\r\n\r\n` (the
 //! public API's framing); `generateContent` folds them into one response
 //! ([`Aggregate`]). Non-2xx answers become Google errors (`retry-after`
 //! kept); a stream that fails mid-way ends in an `{"error":…}` frame.
@@ -22,22 +22,13 @@ use http::{header, StatusCode};
 use serde_json::{json, Value};
 use tokio_stream::StreamExt;
 
-use super::super::sse::{EventBuffer, SseTransform, StreamUsage};
+use super::super::sse::{event_data, EventBuffer, SseTransform, StreamUsage, Unconfirmed};
 use super::{error, error_object, Method};
-use crate::proxy::ingress::Capture;
+use crate::proxy::ingress::{Capture, MessageTools, ToolUpdate};
 
 /// One genai SSE frame.
 fn frame(value: &Value) -> Vec<u8> {
     format!("data: {value}\r\n\r\n").into_bytes()
-}
-
-/// The concatenated `data:` payload of one SSE event (`None` for comments).
-fn event_data(event: &str) -> Option<String> {
-    let lines: Vec<&str> = event
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
-        .collect();
-    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// The Google error object for a mid-stream failure of `kind` (the
@@ -52,16 +43,35 @@ fn stream_error(kind: Option<&str>, message: &str) -> Value {
     json!({"error": error_object(status, message)})
 }
 
-/// One open Anthropic content block (text and thinking stream straight
-/// through; a tool call is held until its block stops).
+/// A Messages call is held until its block stops.
 #[derive(Debug)]
-enum Block {
-    Streamed,
-    ToolUse {
-        id: String,
-        name: String,
-        args: String,
-    },
+struct Call {
+    id: String,
+    name: String,
+    args: String,
+}
+
+// Bound both JSON payload and per-fragment overhead while waiting for message_stop.
+const MAX_HELD_PARTS: usize = 4096;
+const MAX_HELD_BYTES: usize = 1024 * 1024;
+
+/// Count compact JSON bytes (including escapes) without allocating a second
+/// copy of a potentially oversized part.
+#[derive(Debug)]
+struct HeldBudget(usize);
+
+impl std::fmt::Write for HeldBudget {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0 = self.0.checked_sub(s.len()).ok_or(std::fmt::Error)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Held {
+    part: Value,
+    /// A call that stopped without arguments. Only `tool_use` confirms it.
+    blank: bool,
 }
 
 /// Anthropic Messages SSE → genai frames. One per response.
@@ -69,12 +79,15 @@ enum Block {
 pub(crate) struct FromMessages {
     model: String,
     response_id: String,
-    blocks: std::collections::HashMap<u64, Block>,
-    input: u64,
-    cache_read: u64,
-    cache_creation: u64,
-    output: u64,
+    calls: std::collections::HashMap<u64, Call>,
+    message_tools: MessageTools,
+    tokens: crate::proxy::ingress::MessageUsage,
     stop_reason: Option<String>,
+    malformed_tool: Option<String>,
+    // Once a call is held, later parts must not overtake it.
+    held_parts: Vec<Held>,
+    held_budget: HeldBudget,
+    overflowed: bool,
     done: bool,
 }
 
@@ -83,12 +96,14 @@ impl FromMessages {
         Self {
             model: model.to_string(),
             response_id: format!("llmux-{}", ulid::Ulid::new().to_string().to_lowercase()),
-            blocks: std::collections::HashMap::new(),
-            input: 0,
-            cache_read: 0,
-            cache_creation: 0,
-            output: 0,
+            calls: std::collections::HashMap::new(),
+            message_tools: MessageTools::default(),
+            tokens: Default::default(),
             stop_reason: None,
+            malformed_tool: None,
+            held_parts: Vec::new(),
+            held_budget: HeldBudget(MAX_HELD_BYTES),
+            overflowed: false,
             done: false,
         }
     }
@@ -102,38 +117,66 @@ impl FromMessages {
     }
 
     fn usage(&self) -> Value {
-        let prompt = self.input + self.cache_read + self.cache_creation;
-        let mut usage = json!({
-            "promptTokenCount": prompt,
-            "candidatesTokenCount": self.output,
-            "totalTokenCount": prompt + self.output,
-        });
-        if self.cache_read > 0 {
-            usage["cachedContentTokenCount"] = json!(self.cache_read);
+        let prompt = self.tokens.prompt();
+        let mut usage = json!({});
+        for (field, count) in [
+            ("promptTokenCount", prompt),
+            ("candidatesTokenCount", self.tokens.output),
+            ("cachedContentTokenCount", self.tokens.read),
+            (
+                "totalTokenCount",
+                prompt
+                    .zip(self.tokens.output)
+                    .map(|(i, o)| i.saturating_add(o)),
+            ),
+        ] {
+            if let Some(n) = count {
+                usage[field] = n.into();
+            }
         }
         usage
     }
 
-    fn fail(&mut self, out: &mut Vec<Value>, kind: Option<&str>, message: &str) {
-        if !self.done {
-            self.done = true;
-            out.push(stream_error(kind, message));
+    fn part(&mut self, out: &mut Vec<Value>, part: Value) {
+        if !self.held_parts.is_empty()
+            || (self.malformed_tool.is_some() && part.get("functionCall").is_some())
+        {
+            self.hold(out, Held { part, blank: false });
+        } else {
+            out.push(self.content(part));
         }
     }
 
-    fn record_usage(&mut self, usage: &Value) {
-        let count = |key: &str| usage.get(key).and_then(Value::as_u64);
-        if let Some(input) = count("input_tokens") {
-            self.input = input;
+    fn hold(&mut self, out: &mut Vec<Value>, held: Held) {
+        use std::fmt::Write;
+        if self.held_parts.len() >= MAX_HELD_PARTS
+            || write!(self.held_budget, "{}", held.part).is_err()
+        {
+            self.overflowed = true;
+            self.fail(out, None, "Gemini held part buffer limit exceeded");
+            return;
         }
-        if let Some(read) = count("cache_read_input_tokens") {
-            self.cache_read = read;
+        self.held_parts.push(held);
+    }
+
+    /// Text always survives. `runs` decides which held calls do.
+    fn flush_held(&mut self, out: &mut Vec<Value>, runs: impl Fn(&Held) -> bool) {
+        for held in std::mem::take(&mut self.held_parts) {
+            if held.part.get("functionCall").is_none() || runs(&held) {
+                out.push(self.content(held.part));
+            }
         }
-        if let Some(created) = count("cache_creation_input_tokens") {
-            self.cache_creation = created;
-        }
-        if let Some(output) = count("output_tokens") {
-            self.output = output;
+    }
+
+    fn refused(&self) -> bool {
+        self.stop_reason.as_deref() == Some("refusal")
+    }
+
+    fn fail(&mut self, out: &mut Vec<Value>, kind: Option<&str>, message: &str) {
+        if !self.done {
+            self.flush_held(out, |_| false);
+            self.done = true;
+            out.push(stream_error(kind, message));
         }
     }
 
@@ -142,6 +185,10 @@ impl FromMessages {
         if self.done {
             return;
         }
+        let update = match self.message_tools.observe(v) {
+            Ok(update) => update,
+            Err(message) => return self.fail(out, None, message),
+        };
         let index = v["index"].as_u64().unwrap_or(0);
         match v["type"].as_str().unwrap_or("") {
             "message_start" => {
@@ -152,31 +199,33 @@ impl FromMessages {
                 if let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) {
                     self.response_id = id.to_string();
                 }
-                self.record_usage(&message["usage"]);
+                self.tokens.update(&message["usage"]);
             }
             "content_block_start" => {
                 let block = &v["content_block"];
-                let opened = match block["type"].as_str() {
+                match block["type"].as_str() {
                     Some("text") => {
                         if let Some(text) = block["text"].as_str().filter(|t| !t.is_empty()) {
-                            out.push(self.content(json!({"text": text})));
+                            self.part(out, json!({"text": text}));
                         }
-                        Block::Streamed
                     }
                     Some("thinking") => {
                         if let Some(text) = block["thinking"].as_str().filter(|t| !t.is_empty()) {
-                            out.push(self.content(json!({"text": text, "thought": true})));
+                            self.part(out, json!({"text": text, "thought": true}));
                         }
-                        Block::Streamed
                     }
-                    Some("tool_use") => Block::ToolUse {
-                        id: block["id"].as_str().unwrap_or("").to_string(),
-                        name: block["name"].as_str().unwrap_or("").to_string(),
-                        args: String::new(),
-                    },
-                    _ => return,
-                };
-                self.blocks.insert(index, opened);
+                    Some("tool_use") => {
+                        self.calls.insert(
+                            index,
+                            Call {
+                                id: block["id"].as_str().unwrap_or_default().to_owned(),
+                                name: block["name"].as_str().unwrap_or_default().to_owned(),
+                                args: String::new(),
+                            },
+                        );
+                    }
+                    _ => {}
+                }
             }
             "content_block_delta" => {
                 // Text and thinking deltas stand on their own (a relay that
@@ -186,49 +235,44 @@ impl FromMessages {
                 match delta["type"].as_str() {
                     Some("text_delta") => {
                         if let Some(text) = delta["text"].as_str().filter(|t| !t.is_empty()) {
-                            let frame = self.content(json!({"text": text}));
-                            out.push(frame);
+                            self.part(out, json!({"text": text}));
                         }
                     }
                     Some("thinking_delta") => {
                         if let Some(text) = delta["thinking"].as_str().filter(|t| !t.is_empty()) {
-                            let frame = self.content(json!({"text": text, "thought": true}));
-                            out.push(frame);
+                            self.part(out, json!({"text": text, "thought": true}));
                         }
                     }
                     Some("input_json_delta") => {
-                        if let Some(Block::ToolUse { args, .. }) = self.blocks.get_mut(&index) {
-                            args.push_str(delta["partial_json"].as_str().unwrap_or(""));
+                        if let (ToolUpdate::Fragment(part), Some(call)) =
+                            (update, self.calls.get_mut(&index))
+                        {
+                            call.args.push_str(part);
                         }
                     }
                     _ => {}
                 }
             }
             "content_block_stop" => {
-                if let Some(Block::ToolUse { id, name, args }) = self.blocks.remove(&index) {
-                    let args = if args.trim().is_empty() {
-                        Ok(json!({}))
-                    } else {
-                        serde_json::from_str::<Value>(&args)
-                    };
-                    match args {
-                        Ok(args) if args.is_object() => {
-                            let mut call = json!({"name": name, "args": args});
-                            if !id.is_empty() {
-                                call["id"] = json!(id);
-                            }
-                            out.push(self.content(json!({"functionCall": call})));
-                        }
-                        _ => self.fail(
+                if let (ToolUpdate::Stop(input), Some(Call { id, name, args })) =
+                    (update, self.calls.remove(&index))
+                {
+                    if input.is_blank(&args) {
+                        let part = json!({"functionCall":{"name": name, "id":id, "args":{}}});
+                        self.hold(out, Held { part, blank: true });
+                    } else if let Some(args) = input.finish(&args) {
+                        self.part(
                             out,
-                            None,
-                            &format!("malformed arguments for tool call {name:?}"),
-                        ),
+                            json!({"functionCall":{"name": name, "id":id, "args":args}}),
+                        );
+                    } else {
+                        // A later cap can explain truncated JSON, not turn it into a call.
+                        self.malformed_tool = Some(name);
                     }
                 }
             }
             "message_delta" => {
-                self.record_usage(&v["usage"]);
+                self.tokens.update(&v["usage"]);
                 if let Some(reason) = v["delta"]["stop_reason"].as_str() {
                     self.stop_reason = Some(reason.to_string());
                 }
@@ -239,6 +283,26 @@ impl FromMessages {
                     Some("refusal") => "SAFETY",
                     _ => "STOP",
                 };
+                // A cap or a refusal explains an unfinished call. A normal end
+                // does not, and only `tool_use` ends a turn for a blank one.
+                let unconfirmed = self.stop_reason.as_deref() != Some("tool_use")
+                    && self.held_parts.iter().any(|held| held.blank);
+                if finish == "STOP" && (unconfirmed || self.message_tools.unfinished()) {
+                    return self.fail(out, None, "unfinished tool block in completed response");
+                }
+                if let Some(name) = self.malformed_tool.take().filter(|_| finish == "STOP") {
+                    self.fail(
+                        out,
+                        None,
+                        &format!("malformed arguments for tool call {name:?}"),
+                    );
+                    return;
+                }
+                self.flush_held(out, |held| match finish {
+                    "STOP" => true,
+                    "MAX_TOKENS" => !held.blank,
+                    _ => false,
+                });
                 let mut last = self.content(json!({"text": ""}));
                 last["candidates"][0]["finishReason"] = json!(finish);
                 last["usageMetadata"] = self.usage();
@@ -267,6 +331,19 @@ fn is_terminal(frame: &Value) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|reason| !reason.is_empty())
         || frame.pointer("/promptFeedback/blockReason").is_some()
+}
+
+/// The usage of a frame that reports counts, without anything else it carries.
+fn usage_only(frame: &Value) -> Option<Value> {
+    let usage = frame.get("usageMetadata")?;
+    let counted = [
+        "promptTokenCount",
+        "candidatesTokenCount",
+        "thoughtsTokenCount",
+    ]
+    .iter()
+    .any(|key| usage[key].is_u64());
+    counted.then(|| json!({"usageMetadata": usage}))
 }
 
 /// `generateContent`: every frame of a stream folded into one response.
@@ -354,7 +431,7 @@ impl Aggregate {
 /// Convert the shared loop's response for a genai request of `method` back to
 /// the Gemini API, capturing both sides at this boundary when `capture` is set.
 pub(crate) async fn adapt(
-    response: Response,
+    mut response: Response,
     model: String,
     method: Method,
     capture: Option<Capture>,
@@ -362,6 +439,11 @@ pub(crate) async fn adapt(
     if !response.status().is_success() {
         return adapt_error(response, capture).await;
     }
+    let native = response.extensions().get::<crate::routing::BackendGroup>()
+        == Some(&crate::routing::BackendGroup::Gemini);
+    let delivery = response
+        .extensions_mut()
+        .remove::<crate::proxy::forward::ReturnActivity>();
     let mut headers = response.headers().clone();
     headers.remove(header::CONTENT_LENGTH);
     let streaming = method.streams();
@@ -385,26 +467,47 @@ pub(crate) async fn adapt(
         let mut converter = FromMessages::new(&model);
         let mut aggregate = Aggregate::default();
         let mut terminal = false;
-        loop {
+        let mut failed = false;
+        // Overflow is a local terminal error; don't wait for upstream EOF.
+        while !converter.overflowed {
             let next = tokio::select! { _ = tx.closed() => break, next = stream.next() => next };
-            let Some(Ok(chunk)) = next else {
-                break;
+            let (chunk, eof) = match next {
+                Some(Ok(chunk)) => (chunk, false),
+                _ => (Bytes::new(), true),
             };
             upstream_capture.push(&chunk);
             let mut frames = Vec::new();
-            for event in buffer.push(&chunk) {
-                let Some(data) = event_data(&event) else {
-                    continue;
-                };
-                let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
-                    continue;
-                };
-                if value.get("type").is_some() {
-                    converter.event(&value, &mut frames);
-                } else if !terminal {
-                    frames.push(value);
+            for record in buffer.frames(&chunk, eof) {
+                if failed || !record.complete || (terminal && !native) {
+                    break;
                 }
-                terminal |= frames.iter().any(is_terminal);
+                let value = match record.decode() {
+                    Ok(Some(value)) => value,
+                    Ok(None) => continue,
+                    // Nothing after a finished answer can turn it into a failure.
+                    Err(_) if terminal => continue,
+                    Err(message) => {
+                        converter.fail(&mut frames, None, message);
+                        failed = true;
+                        terminal = true;
+                        break;
+                    }
+                };
+                if terminal {
+                    // The answer is finished, but its final counts can follow.
+                    frames.extend(usage_only(&value));
+                    continue;
+                }
+                if native {
+                    frames.push(value);
+                } else {
+                    converter.event(&value, &mut frames);
+                }
+                terminal = frames.last().is_some_and(is_terminal);
+                failed = frames.last().is_some_and(|f| f.get("error").is_some());
+                if converter.overflowed {
+                    break;
+                }
             }
             let mut out = Vec::new();
             for value in &frames {
@@ -420,14 +523,21 @@ pub(crate) async fn adapt(
                     break;
                 }
             }
+            if eof {
+                break;
+            }
         }
         if !terminal {
+            failed = !tx.is_closed();
             let failure = json!({"error": error_object(
                 StatusCode::BAD_GATEWAY,
                 "upstream stream ended before a terminal response",
             )});
             if streaming {
-                let out = frame(&failure);
+                let mut remaining = Vec::new();
+                converter.flush_held(&mut remaining, |_| false);
+                remaining.push(failure);
+                let out: Vec<_> = remaining.iter().flat_map(frame).collect();
                 output_capture.push(&out);
                 let _ = tx.send(Ok(Bytes::from(out))).await;
             } else {
@@ -436,6 +546,10 @@ pub(crate) async fn adapt(
         }
         let mut status = StatusCode::OK;
         if !streaming {
+            if converter.refused() {
+                // Nothing was sent yet, so even a finished call can go.
+                aggregate.parts.retain(|p| p.get("functionCall").is_none());
+            }
             let body = match aggregate.finish() {
                 Ok(response) => response,
                 Err((failed, error)) => {
@@ -446,6 +560,9 @@ pub(crate) async fn adapt(
             let data = body.to_string();
             output_capture.push(data.as_bytes());
             let _ = tx.send(Ok(Bytes::from(data))).await;
+        }
+        if let Some(delivery) = delivery.filter(|_| failed) {
+            delivery.failed(status);
         }
         if let Some(capture) = capture {
             capture.finish(status, &upstream_capture, &output_capture, &capture_headers);
@@ -516,7 +633,7 @@ async fn adapt_error(response: Response, capture: Option<Capture>) -> Response {
 /// "traceId", …}`) in, public genai frames out — the `response` member
 /// unwrapped, every part (thoughts, `thoughtSignature`s, function calls with
 /// Google's ids) untouched. Usage is read the way the Messages converter
-/// reads it (last `usageMetadata` wins; fresh input = prompt − cached).
+/// reads it (last numeric `usageMetadata` wins; fresh input = prompt − cached).
 /// A stream that ends without a `finishReason` (or a blocked prompt) ends in
 /// an error frame.
 #[derive(Debug, Default)]
@@ -539,20 +656,6 @@ impl NativeStream {
 
     pub(crate) fn events_seen(&self) -> u64 {
         self.events
-    }
-
-    fn record_usage(&mut self, usage: &Value) {
-        let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-        let prompt = count("promptTokenCount");
-        let cached = count("cachedContentTokenCount").min(prompt);
-        self.raw_usage = Some(usage.clone());
-        self.usage = StreamUsage {
-            input_tokens: prompt - cached,
-            output_tokens: count("candidatesTokenCount")
-                .saturating_add(count("thoughtsTokenCount")),
-            cache_read_input_tokens: Some(cached),
-            ..StreamUsage::default()
-        };
     }
 
     fn fail(&mut self, message: &str, status: StatusCode) -> Vec<u8> {
@@ -594,11 +697,27 @@ impl SseTransform for NativeStream {
             return self.fail(&message, status);
         }
         let response = value.get("response").unwrap_or(&value);
-        if let Some(usage) = response.get("usageMetadata") {
-            self.record_usage(usage);
-        }
+        self.usage.observe_gemini(response, &mut self.raw_usage);
         self.terminal |= is_terminal(response);
         frame(response)
+    }
+
+    fn on_unconfirmed(&mut self, event: &str, reason: Unconfirmed) -> Vec<u8> {
+        if self.error.is_some() {
+            return Vec::new();
+        }
+        if crate::provider::gemini::accept_cloud_tail(
+            event,
+            reason,
+            &mut self.usage,
+            &mut self.raw_usage,
+        ) {
+            return self.on_event(event);
+        }
+        self.fail(
+            "invalid or interrupted Cloud Code record",
+            StatusCode::BAD_GATEWAY,
+        )
     }
 
     fn on_end(&mut self) -> Vec<u8> {
@@ -668,6 +787,33 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn incomplete_messages_usage_does_not_invent_gemini_totals() {
+        let mut c = FromMessages::new("m");
+        let mut out = Vec::new();
+        c.event(
+            &json!({"type":"message_start","message":{"usage":{"cache_read_input_tokens":7}}}),
+            &mut out,
+        );
+        assert_eq!(c.usage(), json!({"cachedContentTokenCount":7}));
+        c.event(
+            &json!({"type":"message_delta","usage":{"output_tokens":0}}),
+            &mut out,
+        );
+        assert_eq!(
+            c.usage(),
+            json!({"cachedContentTokenCount":7,"candidatesTokenCount":0})
+        );
+        c.event(
+            &json!({"type":"message_delta","usage":{"input_tokens":0,"cache_read_input_tokens":0}}),
+            &mut out,
+        );
+        assert_eq!(
+            c.usage(),
+            json!({"promptTokenCount":0,"candidatesTokenCount":0,"cachedContentTokenCount":0,"totalTokenCount":0})
+        );
+    }
+
     #[tokio::test]
     async fn messages_stream_becomes_genai_frames() {
         let out = adapt(
@@ -699,6 +845,225 @@ mod tests {
                    "candidatesTokenCount": 42, "totalTokenCount": 142})
         );
         assert_eq!(frames.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn damaged_argument_record_cannot_turn_into_an_empty_function_call() {
+        let begin = json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"cut","name":"inspect","input":{}}});
+        let stop = json!({"type":"content_block_stop","index":1});
+        let end = json!({"type":"message_stop"});
+        for damaged in [b"data: {".as_slice(), b"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\xff\"}}"] {
+            for method in [Method::GenerateContent, Method::StreamGenerateContent] {
+                let wire = [format!("data: {begin}\n\n").as_bytes(), damaged, format!("\n\ndata: {stop}\n\ndata: {end}\n\n").as_bytes()].concat();
+                let reply = adapt(Response::new(Body::from(wire)), "m".into(), method, None).await;
+                let body = body_of(reply).await;
+                assert!(!body.contains("functionCall") && body.contains("\"error\""), "{body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn capped_tool_preserves_partial_text_without_a_call_or_error() {
+        let mut events = turn("max_tokens");
+        // An interrupted JSON object, e.g. the invalidated suffix from a capped Responses turn.
+        events[11]["delta"]["partial_json"] = json!("\"ls\"}{");
+        for method in [Method::StreamGenerateContent, Method::GenerateContent] {
+            let out = adapt(messages_sse(&events), "m".into(), method, None).await;
+            assert_eq!(out.status(), StatusCode::OK);
+            let body = body_of(out).await;
+            assert!(
+                !body.contains("functionCall") && !body.contains("\"error\""),
+                "{body}"
+            );
+            assert!(body.contains("Hel") && body.contains("MAX_TOKENS"));
+            assert!(body.contains("\"totalTokenCount\":142"));
+        }
+    }
+
+    fn sibling_events() -> Vec<Value> {
+        let mut events = Vec::new();
+        for (index, id, args) in [
+            (0, "bad", "{"),
+            (1, "b", r#"{"n":1}"#),
+            (2, "c", r#"{"n":2}"#),
+        ] {
+            events.extend([
+                json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","name":"f","id":id}}),
+                json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":args}}),
+                json!({"type":"content_block_stop","index":index}),
+            ]);
+        }
+        events
+    }
+
+    fn held_siblings() -> FromMessages {
+        let mut converter = FromMessages::new("m");
+        let mut out = Vec::new();
+        for event in sibling_events() {
+            converter.event(&event, &mut out);
+            assert!(out.is_empty(), "premature release at {event}");
+        }
+        converter
+    }
+
+    fn assert_held_failure(converter: &mut FromMessages, out: &[Value]) {
+        assert!(out.last().is_some_and(|v| v["error"].is_object()));
+        for frame in out {
+            if let Some(parts) = frame["candidates"][0]["content"]["parts"].as_array() {
+                assert!(parts.iter().all(|part| part.get("functionCall").is_none()));
+            }
+        }
+        assert!(converter.held_parts.is_empty());
+        let mut late = Vec::new();
+        converter.event(
+            &json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"}}),
+            &mut late,
+        );
+        converter.event(&json!({"type":"message_stop"}), &mut late);
+        assert!(late.is_empty());
+    }
+
+    #[test]
+    fn held_siblings_require_message_stop_after_a_cap() {
+        for (reason, fail) in [
+            ("max_tokens", false),
+            ("model_context_window_exceeded", false),
+            ("max_tokens", true),
+            ("end_turn", false),
+        ] {
+            let mut converter = held_siblings();
+            let mut out = Vec::new();
+            for event in [
+                json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"tail"}}),
+                json!({"type":"message_delta","delta":{"stop_reason":reason}}),
+            ] {
+                converter.event(&event, &mut out);
+                assert!(out.is_empty(), "premature release at {event}");
+            }
+            if fail {
+                converter.event(
+                    &json!({"type":"error","error":{"message":"failed"}}),
+                    &mut out,
+                );
+            } else {
+                converter.event(&json!({"type":"message_stop"}), &mut out);
+            }
+            if fail || reason == "end_turn" {
+                assert_held_failure(&mut converter, &out);
+                assert_eq!(
+                    out[0]["candidates"][0]["content"]["parts"][0]["text"],
+                    "tail"
+                );
+            } else {
+                let part = |i: usize| &out[i]["candidates"][0]["content"]["parts"][0];
+                assert_eq!(out.len(), 4);
+                assert_eq!(
+                    part(0),
+                    &json!({"functionCall":{"name":"f","id":"b","args":{"n":1}}})
+                );
+                assert_eq!(
+                    part(1),
+                    &json!({"functionCall":{"name":"f","id":"c","args":{"n":2}}})
+                );
+                assert_eq!(part(2), &json!({"text":"tail"}));
+                assert_eq!(out[3]["candidates"][0]["finishReason"], "MAX_TOKENS");
+            }
+        }
+    }
+
+    #[test]
+    fn held_parts_limit_counts_calls_and_tiny_thoughts() {
+        let mut converter = held_siblings();
+        let mut out = Vec::new();
+        let thought =
+            json!({"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"x"}});
+        for _ in 2..MAX_HELD_PARTS {
+            converter.event(&thought, &mut out);
+        }
+        assert!(out.is_empty());
+        converter.event(&thought, &mut out);
+        assert_held_failure(&mut converter, &out);
+    }
+
+    #[test]
+    fn held_bytes_limit_includes_calls_and_escaped_text() {
+        let call_bytes = r#"{"functionCall":{"name":"f","id":"b","args":{"n":1}}}"#.len();
+        let remaining = MAX_HELD_BYTES - 2 * call_bytes - r#"{"text":"\n"}"#.len();
+        for extra in [0, 1] {
+            let mut converter = held_siblings();
+            let mut out = Vec::new();
+            let text = "x".repeat(remaining + extra) + "\n";
+            converter.event(
+                &json!({"type":"content_block_delta","delta":{"type":"text_delta","text":text}}),
+                &mut out,
+            );
+            if extra == 0 {
+                assert!(out.is_empty());
+            } else {
+                assert_held_failure(&mut converter, &out);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn held_overflow_stops_polling_upstream_without_message_stop() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let mut events = sibling_events();
+        events.push(json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"x".repeat(MAX_HELD_BYTES)}}));
+        let polled = Arc::new(AtomicBool::new(false));
+        let flag = polled.clone();
+        let next = tokio_stream::once(Ok(Bytes::new())).map(move |chunk| {
+            flag.store(true, Ordering::Relaxed);
+            chunk
+        });
+        let stream = messages_sse(&events)
+            .into_body()
+            .into_data_stream()
+            .chain(next);
+        let response = Response::new(Body::from_stream(stream));
+        let out = adapt(response, "m".into(), Method::GenerateContent, None).await;
+        assert!(!polled.load(Ordering::Relaxed));
+        assert_eq!(out.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body: Value = serde_json::from_str(&body_of(out).await).unwrap();
+        assert!(body["error"].is_object());
+    }
+
+    #[tokio::test]
+    async fn blank_and_refused_calls_follow_the_stop_reason() {
+        for (arguments, reason, runs, finish) in [
+            ("", "tool_use", true, "STOP"),
+            ("", "max_tokens", false, "MAX_TOKENS"),
+            ("", "refusal", false, "SAFETY"),
+            ("{\"path\":", "refusal", false, "SAFETY"),
+        ] {
+            let events = [
+                json!({"type":"message_start","message":{"usage":{"input_tokens":3}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"list_tasks","input":{}}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":arguments}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"after"}}),
+                json!({"type":"content_block_stop","index":1}),
+                json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":4}}),
+                json!({"type":"message_stop"}),
+            ];
+            for method in [Method::GenerateContent, Method::StreamGenerateContent] {
+                let body =
+                    body_of(adapt(messages_sse(&events), "m".into(), method, None).await).await;
+                let desc = format!("{arguments:?} {reason}: {body}");
+                assert!(!body.contains("\"error\""), "{desc}");
+                assert_eq!(body.contains("functionCall"), runs, "{desc}");
+                assert!(body.contains("after") && body.contains(finish), "{desc}");
+                assert!(body.contains("\"totalTokenCount\":7"), "{desc}");
+                if runs {
+                    assert!(body.contains("\"args\":{}"), "{desc}");
+                    assert!(body.find("functionCall") < body.find("after"), "{desc}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -834,6 +1199,35 @@ mod tests {
     /// Native gemini frames (already unwrapped by `NativeStream`) are relayed
     /// as they are — signatures included — and aggregate the same way.
     #[tokio::test]
+    async fn native_gemini_late_usage_survives_without_reopening_content() {
+        let usage = json!({"promptTokenCount":12,"cachedContentTokenCount":2,"candidatesTokenCount":3,"thoughtsTokenCount":4});
+        let stop = json!({"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8}});
+        let late = json!({"usageMetadata":usage});
+        let invalid = json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"late","args":{}}}]}}]});
+        let empty = json!({"usageMetadata":{}});
+        let error = json!({"error":{"code":500,"message":"late"}});
+        let text = [&stop, &late, &invalid, &empty, &error]
+            .map(|v| format!("data: {v}\n\n"))
+            .concat()
+            + "data: [DONE]\n\n";
+        for method in [Method::GenerateContent, Method::StreamGenerateContent] {
+            let mut response = Response::new(Body::from(text.clone()));
+            response
+                .extensions_mut()
+                .insert(crate::routing::BackendGroup::Gemini);
+            let output = body_of(adapt(response, "m".into(), method, None).await).await;
+            assert!(!output.contains("functionCall") && !output.contains("\"error\""));
+            if method.streams() {
+                assert_eq!(frames(&output), [stop.clone(), late.clone()]);
+            } else {
+                let json: Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(json["usageMetadata"], usage);
+                assert_eq!(json["candidates"][0]["finishReason"], "STOP");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn native_frames_pass_through_and_aggregate() {
         let native = [
             json!({"candidates":[{"content":{"role":"model","parts":[{"text":"pl","thought":true}]},"index":0}],"responseId":"r"}),
@@ -844,21 +1238,22 @@ mod tests {
             .iter()
             .map(|v| format!("data: {v}\r\n\r\n"))
             .collect();
+        let provider_stream = || {
+            let mut response = Response::new(Body::from(body.clone()));
+            response
+                .extensions_mut()
+                .insert(crate::routing::BackendGroup::Gemini);
+            response
+        };
         let out = adapt(
-            Response::new(Body::from(body.clone())),
+            provider_stream(),
             "m".into(),
             Method::StreamGenerateContent,
             None,
         )
         .await;
         assert_eq!(frames(&body_of(out).await), native.to_vec());
-        let out = adapt(
-            Response::new(Body::from(body)),
-            "m".into(),
-            Method::GenerateContent,
-            None,
-        )
-        .await;
+        let out = adapt(provider_stream(), "m".into(), Method::GenerateContent, None).await;
         let value: Value = serde_json::from_str(&body_of(out).await).unwrap();
         assert_eq!(
             value["candidates"][0]["content"]["parts"],
@@ -869,6 +1264,39 @@ mod tests {
         );
         assert_eq!(value["modelVersion"], "gemini-3.8-flash-high");
         assert_eq!(value["usageMetadata"]["promptTokenCount"], 5);
+    }
+
+    #[test]
+    fn wire_accounting_gemini_requires_a_numeric_counter_on_both_paths() {
+        use crate::provider::gemini::GeminiSseConverter;
+        for (metadata, output) in [
+            (Value::Null, None),
+            (json!({}), None),
+            (json!({"promptTokenCount":null}), None),
+            (
+                json!({"promptTokenCount":0,"candidatesTokenCount":0}),
+                Some(0),
+            ),
+            (json!({"thoughtsTokenCount":3}), Some(3)),
+        ] {
+            let frame = format!(
+                "data: {}",
+                json!({"response":{"usageMetadata":metadata,"candidates":[{"finishReason":"STOP"}]}})
+            );
+            let mut native = NativeStream::default();
+            let mut translated = GeminiSseConverter::with_model("m".into());
+            native.on_event(&frame);
+            translated.on_event(&frame);
+            let usage = native.usage();
+            assert_eq!(usage, translated.usage(), "{metadata}");
+            assert_eq!(usage.input_tokens, output.map(|_| 0), "{metadata}");
+            assert_eq!(usage.output_tokens, output, "{metadata}");
+            assert_eq!(
+                usage.cache_read_input_tokens,
+                output.map(|_| 0),
+                "{metadata}"
+            );
+        }
     }
 
     #[test]
@@ -886,11 +1314,14 @@ mod tests {
         );
         assert!(stream.on_end().is_empty(), "finishReason seen");
         let usage = stream.usage();
-        assert_eq!(usage.input_tokens, 40);
+        assert_eq!(usage.input_tokens, Some(40));
         assert_eq!(usage.cache_read_input_tokens, Some(60));
-        assert_eq!(usage.output_tokens, 8);
+        assert_eq!(usage.output_tokens, Some(8));
         assert_eq!(stream.events_seen(), 1);
         assert!(stream.raw_usage().is_some());
+        stream.on_event(r#"data: {"response":{"usageMetadata":{}}}"#);
+        assert_eq!(stream.usage(), usage);
+        assert_eq!(stream.raw_usage(), inner.get("usageMetadata"));
 
         let mut cut = NativeStream::default();
         cut.on_event(r#"data: {"response":{"candidates":[{"content":{"parts":[{"text":"x"}]}}]}}"#);

@@ -150,6 +150,11 @@ test('actual SDK sends a 500 once',{timeout:40000},async()=>{
  const result=await execute({...body,tools:[]},{status:500,error:{type:'api_error',message:'llmux: upstream failed'}});
  assert.equal(result.requests.length,1);assert.deepEqual(result.header,{status:500,error_code:'server_error'});
 });
+test('actual SDK says when a prompt is too long, so codex can compact',{timeout:40000},async()=>{
+ const result=await execute({...body,tools:[]},{status:400,error:{type:'invalid_request_error',message:'prompt is too long: 210000 tokens > 200000 maximum'}});
+ assert.deepEqual(result.header,{status:400,error_code:'invalid_request'});assert.equal(result.requests.length,1);
+ assert.deepEqual(JSON.parse(result.output.split('\n')[1]).error,{type:'invalid_request_error',message:'Prompt is too long.'});
+});
 test('actual SDK exhausted credit balance retains billing status',{timeout:40000},async()=>{
  const result=await execute({...body,tools:[]},{status:400,error:{type:'invalid_request_error',message:'Credit balance is too low'}});
  assert.deepEqual(result.header,{status:402,error_code:'billing_error'});

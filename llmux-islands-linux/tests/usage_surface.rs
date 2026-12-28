@@ -151,10 +151,10 @@ fn offline_empty_and_additive_contract_values_are_tolerated() {
     let qml = read("qml/Usage.qml");
 
     for helper in [
-        "function arrayOrEmpty",
-        "function objectOrEmpty",
+        "IslandValues.arrayOrEmpty(",
+        "IslandValues.objectOrEmpty(",
         "function hasValue",
-        "function hasOwn",
+        "IslandValues.hasOwn(",
         "function clampFraction",
         "function optionalText",
     ] {

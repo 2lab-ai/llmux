@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
+use super::kit::Cost;
 use crate::tui::activity::{self, Completed, CompletedBody};
 use crate::tui::ui;
 
@@ -18,41 +19,41 @@ pub(crate) const STRETCH: u64 = 32 << 20;
 #[derive(Debug, Clone)]
 pub(crate) struct Item {
     pub entry: Completed,
-    /// API-equivalent cost, sub-requests included; `None` = no known price.
-    pub usd: Option<f64>,
+    /// API-equivalent cost, sub-requests included; `None` = nothing was
+    /// measured or charged.
+    pub cost: Option<Cost>,
     /// The conversation it belongs to.
     pub session: Option<Arc<str>>,
 }
 
 impl Item {
     fn new(entry: Completed) -> Item {
-        let (usd, session) = match &entry.body {
+        let (cost, session) = match &entry.body {
             CompletedBody::Request {
                 tokens,
                 group,
                 model,
                 sub_usage,
                 price_class,
+                price,
                 user_id,
                 ..
             } => (
-                tokens.as_ref().and_then(|t| {
-                    ui::request_totals(
-                        t,
-                        sub_usage,
-                        group.as_deref(),
-                        model.as_deref(),
-                        *price_class,
-                    )
-                    .1
-                }),
+                ui::request_cost(
+                    tokens.as_ref(),
+                    sub_usage,
+                    group.as_deref(),
+                    model.as_deref(),
+                    *price_class,
+                    *price,
+                ),
                 user_id.as_deref().map(|id| session_id(id).into()),
             ),
             CompletedBody::Note { .. } => (None, None),
         };
         Item {
             entry,
-            usd,
+            cost,
             session,
         }
     }
@@ -136,7 +137,7 @@ pub(crate) fn read_back(path: &Path, end: Option<u64>) -> std::io::Result<Stretc
             .map_or(bytes.len(), |i| i + 1)
     };
     let mut log = activity::ActivityLog::new(usize::MAX);
-    log.replay(&String::from_utf8_lossy(&bytes[skip..]));
+    log.replay(&bytes[skip..], &Default::default());
     Ok(Stretch {
         entries: log.completed().cloned().collect(),
         titles: log.session_labels().into_iter().collect(),
@@ -277,6 +278,9 @@ pub(crate) mod tests {
                 }),
                 group: Some("claude".into()),
                 model: Some(model.into()),
+                context_model: None,
+                codex_context_window: None,
+                codex_session_id: None,
                 effort: Some("xhigh".into()),
                 fast: Some(false),
                 ttfb_ms: Some(900),
@@ -290,6 +294,7 @@ pub(crate) mod tests {
                 excerpt: Some(format!("question {secs}")),
                 tenant: Some("local".into()),
                 client_name: Some("local".into()),
+                price: None,
                 sub_usage: Vec::new(),
                 price_class: Default::default(),
             },

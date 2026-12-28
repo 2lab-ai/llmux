@@ -468,11 +468,13 @@ const GEMINI_HELIUM_CONTEXT: u64 = 524_288;
 /// still accepts it and picks the level from the client effort.
 ///
 /// `gemini` and the five Gemini 4 aliases are fixed ids, never moved by an
-/// effort: `gemini` → the high-thinking Flash `[1m]` twin (operator rule
-/// 2026-09-10, the astra arrangement — the backend's real window IS ~1M);
-/// `neon` / `helium` / `hydrogen` / `argon` / `carbon` → their model's
-/// `-high` row (`helium` since 2026-12-22).
-/// `gemini-3.8-flash` is also listed as an alias of the Flash twin, but it is
+/// effort, each on its model's `-high` row: `neon` / `helium` / `hydrogen` /
+/// `argon` / `carbon` on their own model (`helium` since 2026-12-22), and
+/// `gemini` on Helium with `helium`. `gemini` was the Flash `[1m]` twin until
+/// 2026-12-27 (#348): Google lists Gemini 3.8 Flash for Enterprise plans only
+/// (the owner's Plus account answered 404 on it), and Helium for every plan,
+/// as the default model for Free, Plus and Pro trials.
+/// `gemini-3.8-flash` is listed as an alias of the Flash twin, but it is
 /// the bare Flash family first, so a request naming it takes the client
 /// effort (`gemini-3.8-flash` + `low` → `gemini-3.8-flash-low`).
 /// Gemini 4 (Helium included) has no `[1m]` twins (Antigravity has none, Claude Code cannot
@@ -482,7 +484,7 @@ const GEMINI_HELIUM_CONTEXT: u64 = 524_288;
 pub(crate) const GEMINI_MODELS: &[(&str, &[&str], &str, u64)] = &[
     (
         "gemini-3.8-flash-high[1m]",
-        &["gemini", "gemini-3.8-flash"],
+        &["gemini-3.8-flash"],
         "Gemini 3.8 Flash (High) [1M]",
         GEMINI_CONTEXT,
     ),
@@ -550,10 +552,11 @@ pub(crate) const GEMINI_MODELS: &[(&str, &[&str], &str, u64)] = &[
     // on every plan as `gemini-helium-{xhigh,high,medium,low}` (no
     // `minimal`), labels "Gemini Helium (XHigh)" … "(Low)", default High —
     // the `agy models` sample and https://antigravity.google/docs/models,
-    // read 2026-12-22. A new family, so its own alias, `helium`.
+    // read 2026-12-22. A new family, so its own alias, `helium`; its High
+    // row also owns `gemini` since 2026-12-27 (#348).
     (
         "gemini-helium-high",
-        &["helium"],
+        &["gemini", "helium"],
         "Gemini Helium (High)",
         GEMINI_HELIUM_CONTEXT,
     ),
@@ -1256,6 +1259,43 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
     entries
 }
 
+/// Curated picker ids only. No user-supplied pin or cache text can enter
+/// the launcher header. The proxy validates the hint against the same rows.
+pub(crate) static PICKER_ROWS: std::sync::LazyLock<Vec<ModelEntry>> =
+    std::sync::LazyLock::new(|| {
+        catalog("", "", "")
+            .into_iter()
+            .filter(|r| r.max_context.is_some())
+            .collect()
+    });
+
+/// Session-only Codex provider header, used solely for dashboard estimates.
+pub(crate) const CODEX_WINDOWS_HEADER: &str = "x-llmux-codex-windows";
+
+/// Default and maximum from Codex 0.177.4 (models.json at 50c90d2e,
+/// 2026-12-15). These are picker limits, not the public API's window.
+pub(crate) fn codex_limits(base: &str) -> Option<(u64, u64)> {
+    let default = match base {
+        "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra" => 500_000,
+        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna"
+        | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => 272_000,
+        _ => return None,
+    };
+    Some((default, 872_000))
+}
+
+/// A base row publishes a default, not a cap. Only an unchanged known
+/// default admits larger picker overrides; smaller served caps still win.
+pub(crate) fn codex_picker_ceiling(id: &str, window: Option<u64>) -> Option<u64> {
+    let (default, max) = codex_limits(id.strip_suffix("[1m]").unwrap_or(id))?;
+    let window = window?;
+    Some(if !id.ends_with("[1m]") && window == default {
+        max
+    } else {
+        window.min(max)
+    })
+}
+
 fn codex_entry(
     id: &'static str,
     name: &'static str,
@@ -1555,7 +1595,8 @@ mod tests {
     fn g16_gemini_aliases_are_owned_once() {
         let entries = catalog("grok-4.7", "gpt-5.6-sol", OPENROUTER_DEFAULT_PIN);
         for (alias, owner) in [
-            ("gemini", "gemini-3.8-flash-high[1m]"),
+            // `gemini` left Flash for Helium on 2026-12-27 (#348).
+            ("gemini", "gemini-helium-high"),
             ("gemini-3.8-flash", "gemini-3.8-flash-high[1m]"),
             // A Gemini 4 alias is its model's High row: a fixed id.
             ("argon", "gemini-4-argon-high"),
@@ -1631,7 +1672,7 @@ mod tests {
         let json = serde_json::to_string(find(&entries, "gemini-helium-high")).unwrap();
         assert_eq!(
             json,
-            r#"{"id":"gemini-helium-high","aliases":["helium"],"name":"Gemini Helium (High)","efforts":[],"max_context":524288,"group":"gemini","input_modalities":["text","image"]}"#
+            r#"{"id":"gemini-helium-high","aliases":["gemini","helium"],"name":"Gemini Helium (High)","efforts":[],"max_context":524288,"group":"gemini","input_modalities":["text","image"]}"#
         );
         let json = serde_json::to_string(find(&entries, "gemini-3.8-flash-low")).unwrap();
         assert_eq!(

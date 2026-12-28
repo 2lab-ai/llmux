@@ -57,10 +57,44 @@ release smoke receipts do not establish live Grok/OpenRouter/Gemini parity. Ever
 row has an empty effort menu: the thinking level is the id (`gemini-3.8-flash-low`,
 `gemini-4-neon-xhigh`, one row per level, as in Antigravity's picker), and the Gemini
 adapter replays each tool call's thought signature on the next turn.
-Known limit: a Responses request served by Gemini carries no compatibility headers, and
-`X-Llmux-Compatibility: strict` does not refuse it, although `max_output_tokens`, a
-structured `text.format` and web_search tools are left out on that path. See the
-[frontend transport matrix](../provider-compatibility.md#frontend-transport-matrix).
+
+On Grok, `developer` and `system` input items stay in order as developer messages;
+only top-level `instructions` sets the prompt prefix. With function tools, Grok
+receives `parallel_tool_calls:false` even without an explicit `tool_choice`,
+function `strict`, and the original named JSON Schema `text.format`. A forwarded
+`max_output_tokens` carries the warning `max_output_tokens_semantics`: it is not
+a guaranteed total generation budget. Grok preserves known assistant phases
+(`commentary`, `partial_answer`, `final_answer`) on input and output. A missing
+phase does not delay later text deltas or validated tool arguments. If a phase
+arrives only in the terminal snapshot, `response.output_item.done` events wait
+so they carry the right labels in output order. A missing or unknown phase
+stays absent. The client sees `phase`, not the internal Messages extension.
+An unknown input phase is reported as `input.phase`.
+
+On Claude, Gemini and OpenRouter, llmux moves `developer` and `system` items to
+the prompt prefix. If they followed conversation content, the warning is
+`operator_position`. These routes also report `input.phase` as omitted.
+Claude's SDK and Gemini report `tools.strict` when a function requests
+`strict:true`; they cannot enforce that request.
+
+On translated routes `X-Llmux-Omitted-Fields` names dropped controls and
+`X-Llmux-Compatibility-Warnings` also lists changes in meaning. Foreign
+`reasoning_history` and `text.verbosity` are omitted. Codex persistent effort
+(`persistent` or `disabled`) maps to `max` subject to backend limits, with a
+`reasoning.effort` warning. Grok also warns when a model limit or configured
+override changes the requested effort (for example, `none` becomes `low` on
+Grok 4.7). A capped reply retains partial text and usage, but does not report
+an interrupted tool as completed. Grok, Gemini and OpenRouter omit `tools.web_search`
+and non-default `service_tier`. Gemini and OpenRouter also omit structured
+`text.format`; Gemini omits the output cap, function strictness and the ban on
+parallel calls.
+
+`text.format.type: "text"` is the default and needs no warning.
+Native Codex forwards `json_object` unchanged. The Claude SDK, Grok, Gemini
+and OpenRouter translations omit it and report `text.format` in both headers:
+the reply need not be JSON. Strict mode refuses it before refresh or dispatch.
+An invalid format type returns 400 in either mode. These are proxy behaviors,
+not live gateway guarantees (mock HTTP tests `translated_controls`, 2026-12-16).
 
 Claude's SDK cannot enforce `parallel_tool_calls:false`, non-auto/non-none
 `tool_choice`, `temperature`, `top_p` or an explicit non-default `service_tier`; these are explicit HTTP 400 errors.
@@ -96,6 +130,26 @@ has not been measured; this guide makes no claim about it.
   malformed and unknown explicit OpenAI credentials are rejected, including locally.
 - Send the full conversation with `store:false`; stored responses,
   `previous_response_id`, `conversation` and background jobs are not implemented.
+- On translated streams and JSON replies, usage updates are cumulative. A missing
+  counter keeps its previous value; an explicit zero resets it. `input_tokens`
+  includes fresh, cache-read and cache-write tokens. `input_tokens_details`
+  exposes `cached_tokens` and, when reported, `cache_write_tokens`.
+  `total_tokens` adds `output_tokens` once. Until both fresh input and output
+  have been measured, translated Responses returns `usage: null` rather than
+  presenting a partial subtotal as the complete turn. Native Codex usage stays native.
+- On OpenRouter and Claude SDK streams, ordinary functions start as `in_progress`.
+  Argument fragments arrive as the provider sends them. Wait for the validated
+  `response.output_item.done` before executing a tool. Custom tools, tool search
+  and internal conversions hold the argument wrapper until the block stops.
+- An interrupted call cannot complete. If it already appeared in the stream, its
+  slot stays `incomplete` with no arguments in the terminal snapshot. It gets
+  neither an arguments-done event nor an item-done event. An unpublished call
+  is omitted, including from aggregate JSON. Each streamed `output_index` still
+  points to its original item. Later calls wait for validation. A `message_stop`
+  confirming a token cap releases completed siblings before `response.incomplete`;
+  an error, disconnect or ordinary stop with a broken call discards held calls.
+  Previously confirmed calls may already have run. See the paused-upstream tests
+  in `translated_controls` (2026-12-16).
 - Errors after streaming starts end in `response.failed`. Invalid requests return
   400; client authentication returns 401, and upstream request errors retain their
   status. Malformed/truncated terminal streams fail aggregate JSON with 502.
