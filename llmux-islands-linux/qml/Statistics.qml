@@ -21,7 +21,6 @@ Basic.Page {
     property bool advancedVisible: false
     property bool receiptSnapshotMode: false
     property int selectedSection: 0
-    property alias snapshotReceiptTarget: receiptEvidenceSection
     signal dispatchRequested(string action, string payloadJson)
 
     readonly property var statistics: IslandValues.objectOrEmpty(uiState.statistics)

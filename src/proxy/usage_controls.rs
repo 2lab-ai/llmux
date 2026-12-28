@@ -392,14 +392,6 @@ struct PendingRegistry {
 const INVALIDATED_KEEP: usize = 4;
 
 impl UsageControlStore {
-    pub fn doc(&self, account: &str) -> Option<UsageControlDoc> {
-        self.meta
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(account)
-            .cloned()
-    }
-
     /// Snapshot of every account's metadata, for the dashboard document.
     pub fn all(&self) -> HashMap<String, UsageControlDoc> {
         self.meta.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -498,7 +490,7 @@ impl UsageControlStore {
     }
 
     /// Reload the crash receipts once per process, under the global registry
-    /// lock so it cannot interleave with a [`Self::mutate_pending`].
+    /// lock so it cannot interleave with a [`Self::commit_pending`].
     async fn ensure_loaded(&self, path: Option<&Path>) -> Result<(), UsageControlError> {
         let _guard = self.registry.lock().await;
         if self
@@ -735,11 +727,6 @@ struct Target {
 // ---------------------------------------------------------------------------
 
 impl AppState {
-    /// This account's daemon-owned control metadata (TUI/dashboard read).
-    pub fn usage_control_doc(&self, account: &str) -> Option<UsageControlDoc> {
-        self.usage_controls.doc(account)
-    }
-
     /// The redemption that BINDS this account right now — the id an operator
     /// must reuse to retry. A receipt left behind by a credential that has
     /// since been replaced is NOT this account's pending redemption and is
@@ -750,14 +737,6 @@ impl AppState {
             .pending_rows(account)
             .into_iter()
             .find(|p| p.binds(&identity))
-    }
-
-    /// Every receipt this daemon knows about, including reloaded ones and the
-    /// retained invalidated evidence of replaced credentials (each flagged by
-    /// `invalidated_at_ms`). Operator surface: raw, unfiltered.
-    pub async fn pending_resets(&self) -> Vec<PendingReset> {
-        let _ = self.hydrate_pending().await;
-        self.usage_controls.pending_all()
     }
 
     /// Reload persisted receipts (once per process) and re-derive what each

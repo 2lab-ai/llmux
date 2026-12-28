@@ -1734,8 +1734,6 @@ dependencies = [
  "tracing-subscriber",
  "twolab-tui",
  "ulid",
- "unicode-segmentation",
- "unicode-width 0.2.3",
  "zstd",
 ]
 
@@ -1762,7 +1760,6 @@ dependencies = [
  "llmux-islands-core",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tokio",
  "zeroize",
 ]

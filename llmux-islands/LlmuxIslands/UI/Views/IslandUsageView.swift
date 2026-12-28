@@ -207,10 +207,9 @@ struct IslandUsageView: View {
     }
 }
 
-/// exception-beacon: the open panel's first screen when (and only when) the
-/// beacon has something to say — the SAME resolver output as the closed chip,
-/// so what you glanced is what you get. Healthy state renders nothing (no
-/// section, no divider) and the tile grid below keeps full legibility (no
+/// NEEDS ATTENTION: the open panel's first screen when (and only when) an
+/// account needs something. Healthy state renders nothing (no section, no
+/// divider) and the tile grid below keeps full legibility (no
 /// dim — comparing healthy accounts' quota is a real workflow).
 ///
 /// Top-right controls: `_` sends the rows to the bottom of the panel (passed

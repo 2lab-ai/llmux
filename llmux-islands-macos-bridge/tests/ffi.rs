@@ -4,8 +4,7 @@ use std::slice;
 use llmux_islands_macos_bridge::{
     llmux_islands_bridge_abi_version, llmux_islands_bridge_apply_dashboard,
     llmux_islands_bridge_dispatch, llmux_islands_bridge_free, llmux_islands_bridge_new,
-    llmux_islands_bridge_state_json, llmux_islands_owned_bytes_free, LlmuxIslandsBridge,
-    LlmuxIslandsOwnedBytes, LlmuxIslandsStatus,
+    llmux_islands_owned_bytes_free, LlmuxIslandsBridge, LlmuxIslandsOwnedBytes, LlmuxIslandsStatus,
 };
 use serde_json::{json, Value};
 
@@ -129,7 +128,7 @@ fn fetch_request_id(effects: &Value) -> String {
 
 #[test]
 fn first_dispatch_is_decodable_and_dashboard_is_request_correlated() {
-    assert_eq!(llmux_islands_bridge_abi_version(), 1);
+    assert_eq!(llmux_islands_bridge_abi_version(), 2);
     let handle = new_bridge(&json!({
         "connection": {
             "endpoint_display": "https://user:must-not-leak@example.com/?api_key=hidden",
@@ -629,14 +628,25 @@ fn null_invalid_utf8_oversized_inputs_and_double_free_are_bounded() {
     // SAFETY: invalid_error was returned by the failed call.
     unsafe { take_string(&mut invalid_error) };
 
+    // An owned answer may be released twice.
     let mut current_state = empty_bytes();
-    let mut state_error = empty_bytes();
-    // SAFETY: The handle and outputs are live.
-    let status =
-        unsafe { llmux_islands_bridge_state_json(handle.0, &mut current_state, &mut state_error) };
+    let refresh = *br#"{"type":"app_started"}"#;
+    // SAFETY: The handle, input and outputs are live.
+    let status = unsafe {
+        llmux_islands_bridge_dispatch(
+            handle.0,
+            refresh.as_ptr(),
+            refresh.len(),
+            &mut current_state,
+            &mut effects,
+            &mut invalid_error,
+        )
+    };
     assert!(status == LlmuxIslandsStatus::Ok);
-    // SAFETY: current_state owns a live library allocation.
+    assert!(!current_state.ptr.is_null());
+    // SAFETY: Both outputs own live library allocations.
     unsafe {
+        llmux_islands_owned_bytes_free(&mut effects);
         llmux_islands_owned_bytes_free(&mut current_state);
         llmux_islands_owned_bytes_free(&mut current_state);
     }

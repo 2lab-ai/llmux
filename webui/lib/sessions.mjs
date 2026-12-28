@@ -12,8 +12,8 @@ import { cleanPrompt, promptOf } from './overview.mjs';
 export { promptOf };
 
 const HOME = os.homedir();
-export const SOMA_ROOT = process.env.SOMA_CLAUDE_ROOT || '/opt/soma-work/dev/.claude/projects';
-export const ROOTS = (process.env.TRANSCRIPT_ROOTS || [path.join(HOME, '.claude/projects'), SOMA_ROOT].join(','))
+const SOMA_ROOT = process.env.SOMA_CLAUDE_ROOT || '/opt/soma-work/dev/.claude/projects';
+const ROOTS = (process.env.TRANSCRIPT_ROOTS || [path.join(HOME, '.claude/projects'), SOMA_ROOT].join(','))
   .split(',').map(s => s.trim()).filter(Boolean);
 
 // Only display keys may include c-. Metadata, labels and local transcripts use bare UUIDs.
@@ -88,9 +88,9 @@ function addCost(bucket, row, sign) {
 }
 
 // Q4 thresholds (spec 26 §Goals 6).
-export const FLAGS = { burstCostHour: 25, burstReq10m: 150, longRunMs: 3 * HOUR, errorBurst: 3, contextPct: 0.8 };
+const FLAGS = { burstCostHour: 25, burstReq10m: 150, longRunMs: 3 * HOUR, errorBurst: 3, contextPct: 0.8 };
 
-export const shortName = (name) => String(name || '').replace(/\s*\(U[0-9A-Z]+\)\s*$/, '').trim() || name;
+const shortName = (name) => String(name || '').replace(/\s*\(U[0-9A-Z]+\)\s*$/, '').trim() || name;
 
 // Request order and cursors: (at_ms, id) is unique per row, so a cursor "at_ms:id" pins a position that
 // new requests arriving on top cannot shift (offset paging would repeat or skip rows on a live session).
@@ -308,8 +308,6 @@ export class SessionIndex {
     }
     return { cost, costIncomplete, group_rate };
   }
-
-  bucketCost(b) { return this.bucketQuote(b).cost; }
 
   touch(s, last, first) {
     if (!s.last_ms || last > s.last_ms) s.last_ms = last;

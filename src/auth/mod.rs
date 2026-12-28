@@ -4,7 +4,6 @@
 pub mod claude_resets;
 pub mod codex;
 pub mod codex_usage;
-pub mod credentials;
 pub mod gemini;
 pub mod gemini_usage;
 pub mod grok;

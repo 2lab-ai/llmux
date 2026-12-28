@@ -92,7 +92,7 @@ cooldown throws away.**
 ## Carrier 2 — attached to model turn-end responses
 
 Two sub-carriers, parsed at `src/scheduler/headers.rs:117` (headers) and
-`src/proxy/sse.rs:102` / `src/session.rs:115` (body usage).
+`src/proxy/sse.rs:102` / `src/proxy/raw_store.rs` (`tokens_from_response_body`) (body usage).
 
 ### 2a. Rate-limit response headers (success path — verbatim, haiku 200 on dev1, 2026-07-03)
 
@@ -125,7 +125,7 @@ anthropic-ratelimit-unified-overage-status: rejected
 
 - SSE: `message_start` → `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`;
   `message_delta` → `output_tokens` (`sse.rs:110-131`), accumulated in `StreamUsage`.
-- Non-stream: top-level `usage.input_tokens/output_tokens` (`session.rs:123-127`).
+- Non-stream: top-level `usage.input_tokens/output_tokens` (`tokens_from_response_body`).
 - Model id is recorded alongside on the activity record and joined at aggregation time keyed by
   `(group, normalize_model(model))` (`src/tui/activity.rs:792,897`) → per-model token totals
   already exist (`ModelUsageDoc`, `src/dashboard.rs:556`). **Token counts only — no quota %.**

@@ -578,11 +578,6 @@ impl ModelPrice {
         }
     }
 
-    /// The rate of extended-TTL cache writes: its own, else `cache_creation`.
-    pub fn extended_write_rate(&self) -> f64 {
-        self.cache_creation_extended.unwrap_or(self.cache_creation)
-    }
-
     /// This row with an extended-TTL cache-write rate.
     const fn with_extended(self, cache_creation_extended: f64) -> Self {
         Self {
@@ -689,6 +684,7 @@ impl ModelPrice {
 
     /// All-zero rate — the fallback for genuinely unknown (group, model) pairs.
     /// Yields `0.0` cost and never panics.
+    #[cfg(test)]
     pub const fn zero() -> Self {
         Self::new(0.0, 0.0, 0.0, 0.0)
     }
@@ -1566,14 +1562,15 @@ fn resolve_rate(group: &str, model: &str, overrides: &HashMap<String, ModelPrice
 /// A request or aggregate with a non-standard class must go through
 /// [`class_cost`] / [`request_cost_usd`] / [`aggregate_cost`]; this is what
 /// every record without class facts (history from before classes existed)
-/// prices at. See [`priced_cost`].
+/// prices at.
+#[cfg(test)]
 pub fn cost_usd(
     group: &str,
     model: &str,
     tokens: &TokenCounts,
     overrides: &HashMap<String, ModelPrice>,
 ) -> f64 {
-    priced_cost(group, model, tokens, overrides).unwrap_or(0.0)
+    class_cost(group, model, PriceClass::STANDARD, tokens, overrides).unwrap_or(0.0)
 }
 
 /// API-equivalent USD cost of ONE finished request: its top-level `tokens`
@@ -1582,6 +1579,7 @@ pub fn cost_usd(
 /// (`None` → `model`) in its own class. The figure every per-request view
 /// shows, so per-request costs add up to the per-model aggregates that book
 /// the same sub-usages under their models.
+#[cfg(test)]
 pub fn request_cost_usd(
     group: &str,
     model: &str,
@@ -1655,20 +1653,6 @@ pub(crate) fn request_price(
     quote
 }
 
-/// [`cost_usd`] without the `0.0` sentinel: `None` means "no rate known for
-/// this `(group, model)`", so a caller can never mistake a missing rate for a
-/// free request (usage-stats review — the `priced` flag and the cost must
-/// come from ONE lookup, not two calls that merely agree today). The
-/// standard class; see [`class_cost`].
-pub fn priced_cost(
-    group: &str,
-    model: &str,
-    tokens: &TokenCounts,
-    overrides: &HashMap<String, ModelPrice>,
-) -> Option<f64> {
-    class_cost(group, model, PriceClass::STANDARD, tokens, overrides)
-}
-
 /// API-equivalent USD cost of `tokens`, all of one price `class`, under
 /// `(group, model)`'s price; `None` = no rate known.
 ///
@@ -1716,7 +1700,7 @@ fn price_tokens(price: &ModelPrice, group: &str, class: PriceClass, tokens: &Tok
 /// non-standard class, per class. The standard remainder (`total` minus the
 /// split) prices at the standard rates and each class at its own, so the
 /// result is the sum of the per-request costs. `None` = no rate known. An
-/// empty split prices `total` exactly as [`priced_cost`] does.
+/// empty split prices `total` as one standard request.
 pub fn aggregate_cost(
     group: &str,
     model: &str,
@@ -1794,6 +1778,7 @@ impl ClassSplit {
         }
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -1803,15 +1788,8 @@ impl ClassSplit {
         self.0.iter()
     }
 
-    /// `total` minus every class here: the standard-class remainder.
-    pub fn standard_part(&self, total: &TokenCounts) -> TokenCounts {
-        self.0
-            .values()
-            .fold(*total, |rest, tokens| rest.saturating_sub(*tokens))
-    }
-
-    /// The split as document shares, each unpriced (`cost_usd` 0) — see
-    /// [`price_shares`].
+    /// The split as document shares, each unpriced (`cost_usd` 0) until
+    /// [`share_quote`] fills it.
     pub fn shares(&self) -> Vec<ClassShare> {
         self.0
             .iter()
@@ -1843,19 +1821,6 @@ pub struct ClassShare {
     pub tokens: TokenCounts,
     #[serde(default)]
     pub cost_usd: f64,
-}
-
-/// Price an aggregate given as `total` + document `shares`: fills each
-/// share's `cost_usd` and returns the aggregate's cost ([`aggregate_cost`]);
-/// `None` = no rate known (every share stays 0).
-pub fn price_shares(
-    group: &str,
-    model: &str,
-    total: &TokenCounts,
-    shares: &mut [ClassShare],
-    overrides: &HashMap<String, ModelPrice>,
-) -> Option<f64> {
-    share_quote(group, model, total, shares, overrides).map(|quote| quote.usd)
 }
 
 /// Unlike the public numeric helper this also carries the source used to
@@ -2177,7 +2142,7 @@ mod tests {
                 assert_eq!(quote.group_rate, group_rate, "{model}");
                 assert_eq!(quote.priced, per_m.is_some() && output.is_some(), "{model}");
                 assert_eq!(
-                    price_shares(group, model, &tokens, &mut [], &overrides),
+                    share_quote(group, model, &tokens, &mut [], &overrides).map(|q| q.usd),
                     per_m
                 );
             }
@@ -3301,7 +3266,7 @@ mod tests {
             );
         }
         let price = price_for("codex", "gpt-6.3-astra", &empty()).expect("priced");
-        assert_eq!(price.extended_write_rate(), 20.0, "12h write");
+        assert_eq!(price.standard().extended_write_rate(), 20.0, "12h write");
         // Boundaries: the variant needs its `-` (`gpt-6.3-astrax` is not
         // astra), a wider `gpt-6.30-` generation is not 6.3, and there is no
         // 6.3 sol / terra / luna to default to — those take the codex group
@@ -3652,13 +3617,13 @@ mod tests {
     }
 
     #[test]
-    fn priced_cost_matches_cost_usd() {
+    fn a_standard_request_costs_its_tokens_at_the_models_rates() {
         let tokens = tc(700, 300, Some(120), None);
-        let a = cost_usd("codex", "gpt-5.5", &tokens, &empty());
-        let b = priced_cost("codex", "gpt-5.5", &tokens, &empty()).expect("priced");
-        approx(a, b);
         // gpt-5.5: 700*5/1e6 + 300*30/1e6 + 120*0.5/1e6 = 0.0035 + 0.009 + 0.00006.
-        approx(b, 0.0035 + 0.009 + 0.000_06);
+        approx(
+            cost_usd("codex", "gpt-5.5", &tokens, &empty()),
+            0.0035 + 0.009 + 0.000_06,
+        );
     }
 
     #[test]
@@ -3892,7 +3857,13 @@ mod tests {
         // Only Anthropic's fee is modeled.
         approx(cost_usd("codex", "gpt-5.5", &searches(3), &empty()), 5.0);
         assert_eq!(
-            priced_cost("openrouter", "or-x/unknown", &searches(3), &empty()),
+            class_cost(
+                "openrouter",
+                "or-x/unknown",
+                PriceClass::STANDARD,
+                &searches(3),
+                &empty()
+            ),
             None
         );
     }
@@ -4442,16 +4413,14 @@ mod tests {
             tokens: total,
             cost_usd: 19.0,
         }];
-        assert_eq!(
-            price_shares(
-                "openrouter",
-                "vendor/unlisted",
-                &total,
-                &mut shares,
-                &empty()
-            ),
-            None
+        let quote = share_quote(
+            "openrouter",
+            "vendor/unlisted",
+            &total,
+            &mut shares,
+            &empty(),
         );
+        assert!(quote.is_none());
         assert_eq!(shares[0].cost_usd, 0.0);
     }
 
@@ -4501,8 +4470,8 @@ mod tests {
                 "{model}: {aggregate} != {sum}"
             );
             let mut shares = split.shares();
-            let quoted = price_shares(group, model, &total, &mut shares, &empty()).unwrap();
-            assert_eq!(quoted.to_bits(), aggregate.to_bits());
+            let quoted = share_quote(group, model, &total, &mut shares, &empty()).unwrap();
+            assert_eq!(quoted.usd.to_bits(), aggregate.to_bits());
             for share in shares {
                 assert_eq!(
                     share.cost_usd,
@@ -4510,14 +4479,14 @@ mod tests {
                 );
             }
             // Pricing the mixed total flat would understate it.
-            assert!(priced_cost(group, model, &total, &empty()).expect("priced") < sum);
+            assert!(cost_usd(group, model, &total, &empty()) < sum);
         }
         // No split: bit for bit the standard price of the total.
         let t = prompt(123_457, 5_555, 777);
         assert_eq!(
             aggregate_cost("codex", "gpt-6.1-sol", &t, &ClassSplit::default(), &empty())
                 .map(f64::to_bits),
-            priced_cost("codex", "gpt-6.1-sol", &t, &empty()).map(f64::to_bits)
+            Some(cost_usd("codex", "gpt-6.1-sol", &t, &empty()).to_bits())
         );
     }
 

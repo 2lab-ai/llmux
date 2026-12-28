@@ -125,8 +125,7 @@ vendor keys (item 2) matter more under the CJK-first default.
   (`docs/operational-reference.md:13`). Through OpenRouter, `or-<vendor>/<slug>` reaches about 400
   models (`docs/configuration.md:209`), from Claude Code natively and from Codex via
   Responses → Messages (`docs/provider-compatibility.md:20`). That is why the gap is 0.5. What is
-  missing: direct vendor keys and plans, presets, and a custom URL (`Local` is a stub,
-  `src/provider/stubs.rs:74-79`).
+  missing: direct vendor keys and plans, presets, and a custom URL.
 - **Shortest path [추론]:** generalize the OpenRouter provider. It is already a passthrough for an
   Anthropic Messages endpoint, with a configurable base URL (`openrouter.upstream`) and a Bearer key
   (`src/provider/openrouter.rs:183-187,218-250`; `docs/openrouter/spec.md`). The vendors publish

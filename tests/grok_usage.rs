@@ -288,8 +288,11 @@ async fn dashboard_account(proxy: &Proxy, name: &str) -> serde_json::Value {
 /// Seed an exhausted cached weekly window, as a grok account looked before
 /// this feature existed (or after a quota reset upstream).
 fn seed_exhausted(pool: &AccountPool, name: &str) {
-    pool.record_usage(
-        &AccountId(name.to_string()),
+    let account = AccountId(name.to_string());
+    let fingerprint = pool.fingerprint(&account).expect("in the pool");
+    pool.record_usage_if(
+        &account,
+        &fingerprint,
         &UsageSnapshot {
             seven_day: Some(WindowReading {
                 utilization: 1.0,
@@ -465,10 +468,8 @@ async fn underivable_grok_upstream_is_refused_without_upstream_io() {
 // Periodic poller
 // ---------------------------------------------------------------------------
 
-/// Grok accounts were never scheduled by the usage poller before this change
-/// (`poll_account` only handled `Oauth`), so an idle grok account's 7d gauge
-/// stayed empty. The daemon's startup priming pass now polls it — no explicit
-/// refresh, no inference request.
+/// The daemon's startup priming pass polls a grok account, so an idle one has
+/// a 7d gauge too — no explicit refresh, no inference request.
 #[tokio::test]
 async fn the_usage_poller_primes_grok_accounts_from_billing() {
     let mock = BillingMock::spawn().await;

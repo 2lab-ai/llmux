@@ -85,6 +85,7 @@ pub struct GrokShape {
     pub effort: Option<String>,
 }
 
+#[cfg(test)]
 impl Default for GrokShape {
     fn default() -> Self {
         Self {
@@ -117,6 +118,7 @@ pub struct GrokProvider {
 
 impl GrokProvider {
     /// Construct with the default request shape (pinned `grok-4.7`).
+    #[cfg(test)]
     pub fn new(base_url: impl Into<String>) -> Self {
         Self::with_shape(base_url, GrokShape::default())
     }
@@ -146,6 +148,7 @@ impl GrokProvider {
     }
 
     /// The reasoning effort this provider currently sends (activity log).
+    #[cfg(test)]
     pub fn effort(&self) -> Option<String> {
         self.shape.read().expect("grok shape lock").effort.clone()
     }

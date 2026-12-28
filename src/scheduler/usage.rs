@@ -75,7 +75,7 @@ pub enum UsageError {
 /// A grok billing failure becomes a poll failure. An HTTP status is lifted into
 /// [`UsageError::Status`] so both providers share ONE status-shaped failure for
 /// logging and the backoff ladder; the auth-failure VERDICT is per-source and
-/// lives in [`UsagePoller::poll_account`] (grok billing statuses never bench).
+/// lives in [`UsagePoller::poll`] (grok billing statuses never bench).
 impl From<GrokUsageError> for UsageError {
     fn from(err: GrokUsageError) -> Self {
         match err {
@@ -88,7 +88,7 @@ impl From<GrokUsageError> for UsageError {
 /// A gemini quota failure becomes a poll failure, exactly like grok's: an HTTP
 /// status is lifted into [`UsageError::Status`], everything else keeps its
 /// sanitized phrase. No gemini quota status benches (docs/gemini/spec.md §R6);
-/// see [`UsagePoller::poll_account`].
+/// see [`UsagePoller::poll`].
 impl From<GeminiUsageError> for UsageError {
     fn from(err: GeminiUsageError) -> Self {
         match err {
@@ -815,17 +815,9 @@ impl<F: UsageFetcher> UsagePoller<F> {
     /// Both outcomes are applied through the FINGERPRINT-GUARDED pool calls,
     /// so a verdict earned by a credential that was replaced mid-poll (a
     /// re-login) is discarded instead of landing on its successor.
-    pub async fn poll_account(
-        &self,
-        account: &AccountId,
-        now: SystemTime,
-    ) -> Result<(), UsageError> {
-        self.poll(account, now, true).await.result
-    }
-
-    /// [`Self::poll_account`]; `resolve_projects = false` (the startup
-    /// [`Self::prime`] pass) skips the gemini project lookup and keeps the
-    /// no-project skip.
+    ///
+    /// `resolve_projects = false` (the startup [`Self::prime`] pass) skips the gemini
+    /// project lookup and keeps the no-project skip.
     async fn poll(
         &self,
         account: &AccountId,
@@ -1052,7 +1044,7 @@ mod tests {
     }
 
     /// Never the production `cli-chat-proxy.grok.com` — the mock fetcher does
-    /// not dial, but the value is what `poll_account` forwards.
+    /// not dial, but the value is what `poll` forwards.
     const GROK_UPSTREAM: &str = "http://grok.invalid/v1";
 
     /// A gemini account; `project` empty = not yet resolved (offline import).
@@ -1961,7 +1953,7 @@ mod tests {
             config(),
         );
 
-        let _ = poller.poll_account(&id("a"), now()).await;
+        let _ = poller.poll(&id("a"), now(), true).await;
 
         assert!(
             pool.snapshot().accounts[0].healthy,
@@ -1987,7 +1979,8 @@ mod tests {
             config(),
         );
 
-        poller.poll_account(&id("a"), now()).await.expect("poll ok");
+        let poll = poller.poll(&id("a"), now(), true).await;
+        poll.result.expect("poll ok");
 
         assert!(
             pool.snapshot().accounts[0].seven_day.is_none(),

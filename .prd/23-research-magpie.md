@@ -23,8 +23,7 @@ a judgment [가설], not a measurement:
    magpie's tracker (client-agent support is larger overall, §3).
    llmux takes an Anthropic key (`login --api`) and an OpenRouter key (`login --openrouter --paste`,
    `docs/operational-reference.md:13`). It has no direct DeepSeek/Kimi/GLM/MiniMax/Qwen keys or
-   coding plans, no local models (Ollama, LM Studio), no relays, and no custom URL. `Local` is a stub
-   (`src/provider/stubs.rs:74-79`).
+   coding plans, no local models (Ollama, LM Studio), no relays, and no custom URL.
 3. **Reach.** A GUI dashboard (159 authors name one of magpie's screens in an issue title), Windows
    (178 distinct issue authors), other agents (106 on protocols llmux already serves, 129 that magpie
    wires through Chat Completions),
@@ -120,7 +119,7 @@ the rows the roadmap acts on.
 
 | magpie feature | llmux | llmux evidence / note |
 |---|---|---|
-| [6] 86 presets, any OpenAI/Anthropic-compatible URL, custom headers | **Partial** | Anthropic key + OpenRouter key (`docs/operational-reference.md:13`); any OpenRouter model via `or-<vendor>/<slug>` (`docs/configuration.md:209`); no direct vendor keys, no local, no custom URL (`Local` stub, `src/provider/stubs.rs:74-79`) |
+| [6] 86 presets, any OpenAI/Anthropic-compatible URL, custom headers | **Partial** | Anthropic key + OpenRouter key (`docs/operational-reference.md:13`); any OpenRouter model via `or-<vendor>/<slug>` (`docs/configuration.md:209`); no direct vendor keys, no local, no custom URL |
 | [13] user-defined routing groups (smart/order/rotate/pace/weight, nested) | Partial | model→group routing + in-group scheduler (`README.md:179-185`, `docs/schedulers.md`) |
 | [14] quota failover before first byte, rest until reset | Have | `01-spec.md:131-134` |
 | (cross-provider fallback when a group is exhausted) | **Missing** | all-exhausted → 429 + retry-after (`01-spec.md:132`) |

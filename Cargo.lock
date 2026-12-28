@@ -1477,8 +1477,6 @@ dependencies = [
  "tracing-subscriber",
  "twolab-tui",
  "ulid",
- "unicode-segmentation",
- "unicode-width",
  "zstd",
 ]
 

@@ -13,19 +13,8 @@
 use http::header::AUTHORIZATION;
 use http::{HeaderMap, HeaderName, HeaderValue};
 
-use super::{
-    AnthropicRequest, AnthropicResponse, Provider, ProviderError, ProviderRequest,
-    ProviderResponse, UnifiedRequest, UnifiedResponse,
-};
+use super::{Provider, ProviderError, ProviderRequest};
 use crate::config::AccountCredential;
-
-/// Free-model pin the bare `or` family alias resolves to when the config
-/// carries no explicit `openrouter.default_model`.
-///
-/// Must stay in sync with `config::schema::default_openrouter_model` (that
-/// function's doc comment points back here); it is duplicated rather than
-/// imported because the schema default is a private serde helper.
-pub const OPENROUTER_DEFAULT_MODEL: &str = crate::catalog::OPENROUTER_DEFAULT_PIN;
 
 /// Client auth header stripped on the way upstream (OpenRouter accepts BOTH
 /// `x-api-key` and `Authorization: Bearer`, so a client-supplied `x-api-key`
@@ -43,7 +32,7 @@ const ANTHROPIC_DIRECT_BROWSER: HeaderName =
 
 /// Resolve a client-supplied model to the slug OpenRouter should serve
 /// (spec §R3). `pin` is the live free-model pin (`config.openrouter
-/// .default_model`, default [`OPENROUTER_DEFAULT_MODEL`]).
+/// .default_model`, default [`crate::catalog::OPENROUTER_DEFAULT_PIN`]).
 ///
 /// Order, exactly as specified:
 /// 1. No model at all → the pin.
@@ -252,87 +241,28 @@ impl OpenRouterProvider {
     pub fn model(&self) -> &str {
         &self.default_model
     }
-
-    /// Upstream base URL (inherent twin of [`Provider::endpoint`], so callers
-    /// holding the concrete type need no trait import).
-    pub fn endpoint(&self) -> &str {
-        &self.base_url
-    }
 }
 
 impl Provider for OpenRouterProvider {
-    fn name(&self) -> &'static str {
-        "openrouter"
-    }
-
     fn endpoint(&self) -> &str {
         &self.base_url
-    }
-
-    /// Strip client-supplied `x-api-key` / `authorization`, inject the
-    /// account's OpenRouter key as a Bearer token.
-    async fn auth(
-        &self,
-        req: &mut ProviderRequest,
-        account: &AccountCredential,
-    ) -> Result<(), ProviderError> {
-        inject_credential(&mut req.headers, account)
-    }
-
-    /// Identity wrap. Extracts `model` and `stream` from the JSON body when
-    /// present without touching the body bytes; a non-JSON body simply yields
-    /// no flags. `model` extraction is shared with the proxy's routing path
-    /// (`routing::model_from_body`); `stream` stays local — same as the
-    /// Anthropic passthrough.
-    fn request_out(
-        &self,
-        anthropic_req: AnthropicRequest,
-    ) -> Result<UnifiedRequest, ProviderError> {
-        let model = crate::routing::model_from_body(&anthropic_req.body);
-        let stream = serde_json::from_slice::<serde_json::Value>(&anthropic_req.body)
-            .ok()
-            .and_then(|value| value.get("stream").and_then(serde_json::Value::as_bool))
-            .unwrap_or(false);
-        Ok(UnifiedRequest {
-            model,
-            stream,
-            wire: anthropic_req,
-        })
     }
 
     /// Resolve `model` to an OpenRouter slug (§R3, one parse) and drop the
     /// Claude-Code-specific beta headers (§R4); everything else — including
     /// `anthropic-version` — rides through untouched.
-    fn request_in(&self, unified: UnifiedRequest) -> Result<ProviderRequest, ProviderError> {
-        let wire = unified.wire;
-        let mut headers = wire.headers;
-        headers.remove(ANTHROPIC_BETA);
-        headers.remove(ANTHROPIC_DIRECT_BROWSER);
-        Ok(ProviderRequest {
-            method: wire.method,
-            path: wire.path,
-            headers,
-            body: normalize_body(wire.body, &self.default_model),
-        })
+    fn prepare(&self, req: &mut ProviderRequest) {
+        req.headers.remove(ANTHROPIC_BETA);
+        req.headers.remove(ANTHROPIC_DIRECT_BROWSER);
+        req.body = normalize_body(std::mem::take(&mut req.body), &self.default_model);
     }
 
-    /// Identity wrap.
-    fn response_in(
+    fn auth(
         &self,
-        provider_resp: ProviderResponse,
-    ) -> Result<UnifiedResponse, ProviderError> {
-        Ok(UnifiedResponse {
-            wire: AnthropicResponse {
-                status: provider_resp.status,
-                headers: provider_resp.headers,
-                body: provider_resp.body,
-            },
-        })
-    }
-
-    /// Identity unwrap.
-    fn response_out(&self, unified: UnifiedResponse) -> Result<AnthropicResponse, ProviderError> {
-        Ok(unified.wire)
+        req: &mut ProviderRequest,
+        account: &AccountCredential,
+    ) -> Result<(), ProviderError> {
+        inject_credential(&mut req.headers, account)
     }
 }
 
@@ -448,19 +378,25 @@ mod tests {
     use super::*;
     use http::Method;
 
-    const PIN: &str = OPENROUTER_DEFAULT_MODEL;
+    const PIN: &str = crate::catalog::OPENROUTER_DEFAULT_PIN;
 
     fn provider() -> OpenRouterProvider {
         OpenRouterProvider::new("https://openrouter.ai/api/v1", PIN)
     }
 
-    fn request(body: &str) -> AnthropicRequest {
-        AnthropicRequest {
+    fn request(body: &str) -> ProviderRequest {
+        ProviderRequest {
             method: Method::POST,
             path: "/v1/messages".to_string(),
             headers: HeaderMap::new(),
             body: bytes::Bytes::copy_from_slice(body.as_bytes()),
         }
+    }
+
+    /// `req` as it goes to OpenRouter.
+    fn prepared(mut req: ProviderRequest) -> ProviderRequest {
+        provider().prepare(&mut req);
+        req
     }
 
     /// The upstream `model` a client-supplied model actually turns into.
@@ -588,34 +524,12 @@ mod tests {
         );
     }
 
-    // ---- request_out / request_in ----
+    // ---- prepare ----
 
     #[test]
-    fn request_out_extracts_model_and_stream() {
-        let unified = provider()
-            .request_out(request(
-                r#"{"model":"or-nemotron-3-ultra","stream":true,"messages":[]}"#,
-            ))
-            .expect("unified");
-        assert_eq!(unified.model.as_deref(), Some("or-nemotron-3-ultra"));
-        assert!(unified.stream);
-    }
-
-    #[test]
-    fn request_out_tolerates_non_json_bodies() {
-        let unified = provider()
-            .request_out(request("not json"))
-            .expect("unified");
-        assert_eq!(unified.model, None);
-        assert!(!unified.stream);
-    }
-
-    #[test]
-    fn request_in_rewrites_the_body_model_and_keeps_everything_else() {
+    fn prepare_rewrites_the_body_model_and_keeps_everything_else() {
         let body = r#"{"model":"or-nemotron-3-ultra","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
-        let p = provider();
-        let unified = p.request_out(request(body)).expect("out");
-        let provider_req = p.request_in(unified).expect("in");
+        let provider_req = prepared(request(body));
         let upstream: serde_json::Value =
             serde_json::from_slice(&provider_req.body).expect("upstream json");
         assert_eq!(upstream["model"], "nvidia/nemotron-3-ultra-550b-a55b:free");
@@ -628,8 +542,7 @@ mod tests {
     /// Header hygiene: the Claude-Code beta flags go, `anthropic-version` and
     /// unrelated headers stay.
     #[test]
-    fn request_in_drops_claude_code_beta_headers_and_keeps_the_version() {
-        let p = provider();
+    fn prepare_drops_claude_code_beta_headers_and_keeps_the_version() {
         let mut req = request(r#"{"model":"or","messages":[]}"#);
         req.headers.insert(
             ANTHROPIC_BETA,
@@ -645,8 +558,7 @@ mod tests {
             HeaderName::from_static("content-type"),
             HeaderValue::from_static("application/json"),
         );
-        let unified = p.request_out(req).expect("out");
-        let provider_req = p.request_in(unified).expect("in");
+        let provider_req = prepared(req);
         assert!(provider_req.headers.get(ANTHROPIC_BETA).is_none());
         assert!(provider_req.headers.get(ANTHROPIC_DIRECT_BROWSER).is_none());
         assert_eq!(
@@ -662,24 +574,22 @@ mod tests {
     /// A body whose model already IS the resolved slug changes nothing — the
     /// refcounted byte-identity fast path.
     #[test]
-    fn request_in_is_byte_identical_when_the_model_is_already_resolved() {
+    fn prepare_is_byte_identical_when_the_model_is_already_resolved() {
         let body = r#"{"model":"nvidia/nemotron-3-ultra-550b-a55b:free","messages":[]}"#;
         let out = normalize_body(bytes::Bytes::from_static(body.as_bytes()), PIN);
         assert_eq!(out.as_ref(), body.as_bytes());
     }
 
     #[test]
-    fn request_in_passes_a_non_json_body_through_untouched() {
-        let p = provider();
-        let unified = p.request_out(request("not json")).expect("out");
-        let provider_req = p.request_in(unified).expect("in");
+    fn prepare_passes_a_non_json_body_through_untouched() {
+        let provider_req = prepared(request("not json"));
         assert_eq!(provider_req.body.as_ref(), b"not json");
     }
 
     /// A JSON body that is not an object has no `model` field to rewrite and
     /// must not panic on indexed assignment.
     #[test]
-    fn request_in_passes_a_non_object_json_body_through_untouched() {
+    fn prepare_passes_a_non_object_json_body_through_untouched() {
         let out = normalize_body(bytes::Bytes::from_static(b"[1,2,3]"), PIN);
         assert_eq!(out.as_ref(), b"[1,2,3]");
     }
@@ -687,7 +597,7 @@ mod tests {
     /// A model-less object gets the pin, mirroring `resolve_model(None, pin)`
     /// — OpenRouter requires the field.
     #[test]
-    fn request_in_inserts_the_pin_when_the_body_has_no_model() {
+    fn prepare_inserts_the_pin_when_the_body_has_no_model() {
         let out = normalize_body(bytes::Bytes::from_static(br#"{"messages":[]}"#), PIN);
         let upstream: serde_json::Value = serde_json::from_slice(&out).expect("json");
         assert_eq!(upstream["model"], "nvidia/nemotron-3-ultra-550b-a55b:free");
@@ -695,11 +605,10 @@ mod tests {
 
     // ---- auth (§R4) ----
 
-    #[tokio::test]
-    async fn auth_injects_bearer_and_strips_client_credentials() {
+    #[test]
+    fn auth_injects_bearer_and_strips_client_credentials() {
         let p = provider();
-        let unified = p.request_out(request("{}")).expect("out");
-        let mut req = p.request_in(unified).expect("in");
+        let mut req = prepared(request("{}"));
         req.headers
             .insert(X_API_KEY, HeaderValue::from_static("client-key"));
         req.headers
@@ -711,7 +620,6 @@ mod tests {
                 label: "llmux".into(),
             },
         )
-        .await
         .expect("auth");
         assert_eq!(
             req.headers.get(AUTHORIZATION).expect("bearer"),
@@ -774,26 +682,7 @@ mod tests {
     #[test]
     fn provider_identity_and_accessors() {
         let p = OpenRouterProvider::new("https://openrouter.ai/api/v1", "openrouter/free");
-        assert_eq!(p.name(), "openrouter");
         assert_eq!(p.endpoint(), "https://openrouter.ai/api/v1");
         assert_eq!(p.model(), "openrouter/free");
-        assert_eq!(Provider::endpoint(&p), "https://openrouter.ai/api/v1");
-    }
-
-    // ---- response hooks ----
-
-    #[test]
-    fn response_hooks_are_identity() {
-        let p = provider();
-        let unified = p
-            .response_in(ProviderResponse {
-                status: http::StatusCode::OK,
-                headers: HeaderMap::new(),
-                body: bytes::Bytes::from_static(b"{\"type\":\"message\"}"),
-            })
-            .expect("response_in");
-        let out = p.response_out(unified).expect("response_out");
-        assert_eq!(out.status, http::StatusCode::OK);
-        assert_eq!(out.body.as_ref(), b"{\"type\":\"message\"}");
     }
 }

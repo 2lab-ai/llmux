@@ -178,21 +178,11 @@ impl WindowDisplayState {
             WindowDisplayState::PollDegraded => "poll-degraded",
         }
     }
-
-    /// A single-glyph marker for the dense table cells.
-    pub fn glyph(self) -> char {
-        match self {
-            WindowDisplayState::Populated => '●',
-            WindowDisplayState::Cold => '○',
-            WindowDisplayState::Stale => '◑',
-            WindowDisplayState::PollDegraded => '!',
-        }
-    }
 }
 
 /// Classify one window observation for display (issue #33), render-only.
 ///
-/// Mirrors the scheduler's own notion of "cold vs stale" ([`is_stale`] /
+/// Mirrors the scheduler's own notion of "cold vs stale" ([`QuotaWindow::is_stale`] /
 /// `select::usage_is_stale`): an *expired* observation carries no constraint
 /// and degrades to [`WindowDisplayState::Cold`] rather than reading as stale,
 /// so a long-idle account that has reset shows as cold, not falsely stale.
@@ -418,10 +408,8 @@ mod tests {
                 WindowDisplayState::PollDegraded,
             ],
         );
-        // Labels/glyphs are distinct too, so the render is legible.
+        // The labels are distinct too, so the render is legible.
         let labels: std::collections::HashSet<_> = states.iter().map(|s| s.label()).collect();
         assert_eq!(labels.len(), 4, "all four labels must be distinct");
-        let glyphs: std::collections::HashSet<_> = states.iter().map(|s| s.glyph()).collect();
-        assert_eq!(glyphs.len(), 4, "all four glyphs must be distinct");
     }
 }

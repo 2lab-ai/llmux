@@ -40,7 +40,7 @@ pub struct StreamUsage {
     pub web_search_requests: Option<u64>,
     /// Anthropic `usage.iterations` entries the four counters above do NOT
     /// include, each billed at its own model's rates
-    /// ([`uncounted_iterations`]). Empty for every other upstream.
+    /// ([`uncounted_iterations_with_speeds`]). Empty for every other upstream.
     pub sub_usage: Vec<SubUsage>,
     /// Book the top-level counters under this model instead of the request's
     /// resolved id: an Anthropic fallback or a recognized Codex/Grok response id.
@@ -65,7 +65,7 @@ pub struct StreamUsage {
 }
 
 /// How the speed (Claude fast mode) of one sub-usage is decided (#278).
-/// "Each [fallback] entry names a `model` and can override ... `speed` for
+/// "Each \[fallback\] entry names a `model` and can override ... `speed` for
 /// that attempt only" (build-with-claude/refusals-and-fallback, read
 /// 2026-11-12), so a sub-usage has its own speed:
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,8 +399,19 @@ pub fn fallback_served_model(
         .map(str::to_string)
 }
 
+/// [`uncounted_iterations_with_speeds`] without the speeds.
+#[cfg(test)]
+pub fn uncounted_iterations(
+    usage: &serde_json::Value,
+    hops: &[FallbackHop],
+) -> Option<Vec<SubUsage>> {
+    uncounted_iterations_with_speeds(usage, hops)
+        .map(|subs| subs.into_iter().map(|(sub, _)| sub).collect())
+}
+
 /// The Anthropic `usage.iterations` entries the top-level `usage` counters do
-/// NOT include and Anthropic bills, as [`SubUsage`]s. `None` when `usage`
+/// NOT include and Anthropic bills, as [`SubUsage`]s, each with how its speed is
+/// decided ([`SubSpeed`]). `None` when `usage`
 /// carries no `iterations` array (every non-Anthropic upstream, and requests
 /// without an iterating feature).
 ///
@@ -426,16 +437,6 @@ pub fn fallback_served_model(
 ///
 /// An entry with no `type` or with confirmed all-zero counters is skipped. The entry's
 /// `model` is kept as reported; `None` means the request's own model.
-pub fn uncounted_iterations(
-    usage: &serde_json::Value,
-    hops: &[FallbackHop],
-) -> Option<Vec<SubUsage>> {
-    uncounted_iterations_with_speeds(usage, hops)
-        .map(|subs| subs.into_iter().map(|(sub, _)| sub).collect())
-}
-
-/// [`uncounted_iterations`] with how each sub-usage's speed is decided
-/// ([`SubSpeed`]).
 pub fn uncounted_iterations_with_speeds(
     usage: &serde_json::Value,
     hops: &[FallbackHop],
@@ -628,6 +629,13 @@ impl EventFrame {
             .into()
     }
 
+    /// Show a complete event to an observer. A cut or damaged one is not shown.
+    pub(super) fn show(&self, observer: &mut impl FnMut(&str)) {
+        if let (true, Ok(event)) = (self.complete, self.text()) {
+            observer(&event);
+        }
+    }
+
     pub(super) fn transform(&self, converter: &mut impl SseTransform, reset: bool) -> Vec<u8> {
         let Ok(text) = self.text() else {
             return converter.on_unconfirmed(&self.observation(), Unconfirmed::InvalidUtf8);
@@ -712,6 +720,7 @@ impl EventBuffer {
     }
 
     /// At EOF observers can still recover usage from a final JSON record.
+    #[cfg(test)]
     pub fn take_remainder(&mut self) -> Option<String> {
         let frame = self.frames(&[], true).next()?;
         let text = frame.text().ok()?;
@@ -780,7 +789,7 @@ pub(crate) fn event_json(event: &str) -> Option<serde_json::Value> {
 }
 
 /// Client adapters and native metering must agree on which records
-/// are keepalives. A premature [DONE] is neither a keepalive nor a terminal.
+/// are keepalives. A premature `[DONE]` is neither a keepalive nor a terminal.
 pub(super) fn decode_event(text: &str) -> Result<Option<serde_json::Value>, &'static str> {
     let Some(data) = event_data(text) else {
         return Ok(None);
@@ -927,6 +936,7 @@ fn plain_item(item: &serde_json::Value) -> bool {
 }
 
 /// Usage from one complete Messages or Responses event, best-effort.
+#[cfg(test)]
 pub fn extract_usage(event: &str) -> Option<StreamUsage> {
     usage_in_event(&event_json(event)?)
 }
@@ -1416,15 +1426,20 @@ pub trait SseTransform: Send {
 /// independently; the third observes the inbound chunks. Each emitted chunk is
 /// `tx.send`'d to the client FIRST; the copies are a side effect. Callers move
 /// the account lease into `finish` (never switch mid-stream).
-pub fn transform_body<T, F>(
+///
+/// `on_event` sees every complete upstream event before the client is sent
+/// what the transform made of it.
+pub fn transform_body<T, E, F>(
     upstream: reqwest::Response,
     mut transform: T,
     capture_limit: usize,
     raw_capture_limit: usize,
+    mut on_event: E,
     finish: F,
 ) -> axum::body::Body
 where
     T: SseTransform + 'static,
+    E: FnMut(&str) + Send + 'static,
     // `finish` also receives the finished transform (for converter-level detail
     // like the codex trace's raw usage / event count) and whether the relay
     // ended because the CLIENT disconnected (vs. upstream completing).
@@ -1460,6 +1475,7 @@ where
                 timing.on_stream_end();
             }
             for frame in events.frames(&chunk, eof) {
+                frame.show(&mut on_event);
                 let out = frame.transform(&mut transform, error.is_some());
                 if out.is_empty() {
                     continue;
@@ -1589,14 +1605,19 @@ impl RawCapture {
 /// on every received chunk; long legitimate LLM streams with quiet gaps below
 /// the ceiling pass through untouched. Defense in depth with the same limit in
 /// [`crate::proxy::uplink`].
-pub fn passthrough_body<F>(
+///
+/// `on_event` sees every complete upstream event before the chunk that
+/// completes it is sent to the client.
+pub fn passthrough_body<E, F>(
     upstream: reqwest::Response,
     capture_limit: usize,
     raw_capture_limit: usize,
     idle_timeout: Duration,
+    mut on_event: E,
     finish: F,
 ) -> axum::body::Body
 where
+    E: FnMut(&str) + Send + 'static,
     F: FnOnce(StreamUsage, Vec<u8>, RawCapture, Option<String>, StreamTiming) + Send + 'static,
 {
     let native_responses = upstream.extensions().get::<crate::routing::BackendGroup>()
@@ -1637,6 +1658,7 @@ where
                     timing.on_chunk();
                     for frame in events.frames(&chunk, false) {
                         usage.observe_relay(&frame, &mut timing, boundary.as_mut());
+                        frame.show(&mut on_event);
                     }
                     // Backpressure: bounded channel; client disconnect drops
                     // the receiver and we stop polling upstream. Send FIRST,
@@ -2066,6 +2088,7 @@ mod tests {
                 converter,
                 8192,
                 0,
+                |_: &str| {},
                 move |usage, bytes, _, _, _, converter, _, _| {
                     let _ = tx.send((usage, bytes, converter.error_message().is_some()));
                 },

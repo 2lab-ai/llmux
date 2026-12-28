@@ -9,8 +9,7 @@
 .tpanel { padding: 12px 2px 24px; }
 .tpanel .x-chat { border-radius: 12px; }
 .ov-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 18px; margin-top: 14px; }
-.ov-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
-@media (max-width: 900px) { .ov-grid, .ov-grid2 { grid-template-columns: 1fr; } }
+@media (max-width: 900px) { .ov-grid { grid-template-columns: 1fr; } }
 #panel .ui-section-head { margin: 14px 0 8px; font-size: 13px; }
 .ui-notice { margin-bottom: 8px; }
 .inslist { display: flex; flex-direction: column; gap: 6px; }

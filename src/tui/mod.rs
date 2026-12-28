@@ -522,8 +522,7 @@ pub(crate) struct Chrome {
 
 /// The click-opened account detail modal (.prd/19 rules 6–7). Holds the
 /// account's REAL id — never a display index, because the table reorders every
-/// frame (`display_order`) — plus the modal state (as [`InputModal`]). The
-/// body is rebuilt from `view.snapshot` each frame, so it never goes stale
+/// frame (`display_order`) — plus its scroll state. The body is rebuilt from `view.snapshot` each frame, so it never goes stale
 /// and the render pass closes it when the account leaves the pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AccountModal {
@@ -600,7 +599,7 @@ pub(crate) enum RawModalState {
     Ready(std::sync::Arc<ui::RawContent>),
 }
 
-/// The click-opened raw request/response viewer (UI-7). Unlike [`InputModal`]
+/// The click-opened raw request/response viewer (UI-7). Unlike [`AccountModal`]
 /// it owns its content (fetched once) — it never goes stale and survives the
 /// entry aging out of the activity ring.
 #[derive(Debug, Clone, PartialEq)]
@@ -609,9 +608,8 @@ pub(crate) struct RawModal {
     pub id: u64,
     /// Monotonic open-generation (UI-8): bumped every time a modal opens, so a
     /// stale background delivery (a slow raw fetch or a queued export) for a
-    /// PRIOR open can't land on the modal the user reopened. Keyed on this,
-    /// not just [`ActivityKey`] — the key omits the activity id and a
-    /// close→reopen of the SAME row would otherwise accept the old fetch.
+    /// PRIOR open can't land on the modal the user reopened: a close→reopen of
+    /// the SAME row would otherwise accept the old fetch.
     pub generation: u64,
     pub title: String,
     /// Index into the Ready content's tab list (2 or 4 tabs, UI-8); clamped
@@ -804,9 +802,6 @@ pub struct RemoteOptions {
     pub base_url: String,
     /// Proxy api key, sent as `x-api-key` (loopback is exempt; harmless).
     pub api_key: Option<String>,
-    /// Daemon pid from the probe, for the header marker before the first
-    /// document arrives.
-    pub pid: Option<u32>,
 }
 
 /// Where the dashboard data comes from.
@@ -2377,10 +2372,9 @@ impl App {
         self.raw_drag.release();
     }
 
-    /// Key handling while the account detail modal is open (.prd/19 rule 6) —
-    /// the same key set as [`Self::on_key_input_modal`]: Esc/q/Enter close,
-    /// the arrows/PgUp/PgDn/Home/End scroll, everything else is swallowed so
-    /// no key reaches the table beneath.
+    /// Key handling while the account detail modal is open (.prd/19 rule 6):
+    /// Esc/q/Enter close, the arrows/PgUp/PgDn/Home/End scroll, everything
+    /// else is swallowed so no key reaches the table beneath.
     fn on_key_account_modal(&mut self, code: KeyCode) {
         if let Some(modal) = self.account_modal.as_mut() {
             if modal_key(&mut modal.state, code) {
@@ -2597,10 +2591,9 @@ impl App {
     /// was closed or re-targeted while the fetch ran (stale delivery).
     fn apply_raw_load(&mut self, load: RawLoad) {
         if let Some(modal) = self.raw_modal.as_mut() {
-            // Gate on the open-generation, not the key: the key omits the
-            // activity id, so a close→reopen of the same row (or two same-ms
-            // requests) could otherwise let a stale fetch's late result — even
-            // a stale 404 — clobber the reopened modal.
+            // Gate on the open-generation, not on the row: a close→reopen of
+            // the same row could otherwise let a stale fetch's late result —
+            // even a stale 404 — clobber the reopened modal.
             if modal.generation == load.generation && matches!(modal.state, RawModalState::Loading)
             {
                 modal.state = match load.result {
@@ -3500,7 +3493,7 @@ impl App {
     /// Open the new-login provider picker, OR — on a headless client that
     /// cannot open a browser — refuse with the `llmux login` fallback instead
     /// of starting a flow that would hang on the callback. "Headless" is
-    /// decided by [`Self::can_open_browser`].
+    /// decided by [`can_open_browser`].
     fn open_new_login(&mut self) {
         if can_open_browser() {
             self.mode = Mode::NewLogin { idx: 0 };

@@ -55,6 +55,7 @@ pub struct AccountPlan {
 impl AccountPlan {
     /// A Claude plan known only by its `rate_limit_tier` (no organization
     /// data: the account type stays unknown).
+    #[cfg(test)]
     pub fn claude(rate_limit_tier: &str) -> Self {
         Self {
             label: crate::auth::plan::claude_label(rate_limit_tier),
@@ -115,6 +116,7 @@ impl PlanStore {
             .clone()
     }
 
+    #[cfg(test)]
     pub fn get(&self, account: &str) -> Option<AccountPlan> {
         self.inner
             .read()

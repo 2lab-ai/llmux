@@ -32,7 +32,7 @@ function diagnostics(a) {
 
 export function createAccount(page,receipts) {
   const {admin,edit} = page;
-  const {drawer,open,close,review,commit,fieldOf} = edit;
+  const {open,close,review,commit,fieldOf} = edit;
   async function refresh(name,show) {
     if (!admin) return;
     const reply = await page.post('refresh-usage',name ? {account:name} : {});

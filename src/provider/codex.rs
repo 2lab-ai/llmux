@@ -47,9 +47,7 @@ pub const CODEX_MODEL: &str = "gpt-5.6-sol";
 /// Request-shaping knobs for the Responses request, sourced from
 /// `config.codex`. They mirror exactly what the codex CLI sets on the wire:
 /// the model slug, `service_tier: "priority"` when `fast`, and a
-/// `reasoning.effort` value. [`Default`] reproduces the original behavior
-/// (pinned [`CODEX_MODEL`], no fast tier, backend-default effort) so existing tests
-/// and the bare `new` constructor are unaffected.
+/// `reasoning.effort` value.
 #[derive(Debug, Clone)]
 pub struct CodexShape {
     /// Model slug requested upstream.
@@ -67,6 +65,7 @@ pub struct CodexShape {
     pub effort: Option<String>,
 }
 
+#[cfg(test)]
 impl Default for CodexShape {
     fn default() -> Self {
         Self {
@@ -120,6 +119,7 @@ pub struct CodexProvider {
 impl CodexProvider {
     /// Construct with the default request shape (pinned [`CODEX_MODEL`]). Used by
     /// tests; production uses [`CodexProvider::with_shape`].
+    #[cfg(test)]
     pub fn new(base_url: impl Into<String>) -> Self {
         Self::with_shape(base_url, CodexShape::default())
     }
@@ -149,6 +149,7 @@ impl CodexProvider {
     }
 
     /// The reasoning effort this provider currently sends (for the activity log).
+    #[cfg(test)]
     pub fn effort(&self) -> Option<String> {
         self.shape.read().expect("codex shape lock").effort.clone()
     }
@@ -314,12 +315,8 @@ impl CodexProvider {
 // Request translation: Anthropic Messages → Responses API
 // ---------------------------------------------------------------------------
 
-/// Translate an Anthropic Messages request body into a Responses API body.
-/// Returns `(upstream_body, client_requested_stream)` using [`CODEX_MODEL`]
-/// as the fallback. Content translation and the compatibility
-/// contract (images kept, `tool_choice` mapped, `max_tokens` omitted + reported,
-/// unsupported content rejected) live in
-/// [`super::responses_request`] — see `docs/responses-compatibility/spec.md`.
+/// [`translate_request_with`] the default [`CodexShape`].
+#[cfg(test)]
 pub fn translate_request(body: &Value, session_id: &str) -> Result<(Value, bool), ProviderError> {
     translate_request_with(body, session_id, &CodexShape::default())
 }
@@ -700,12 +697,16 @@ pub fn effective_request_meta(body: &Value, shape: &CodexShape) -> (String, Opti
     (upstream_model, effort, fast)
 }
 
-/// Like [`translate_request`] but with an explicit request [`CodexShape`]
-/// (configurable model / fast tier / reasoning effort). Known-valid slugs in
+/// Translate an Anthropic Messages request body into a Responses API body.
+/// Returns `(upstream_body, client_requested_stream)`. `shape` is the
+/// configured model / fast tier / reasoning effort: known-valid slugs in
 /// the request pass through verbatim (`resolve_upstream_model`); everything
-/// else is rewritten to `shape.model`. Content translation + compatibility
-/// policy are [`super::responses_request`]'s under
-/// [`ResponsesFlavor::Codex`]. When `shape.fast`, `service_tier: "priority"` is added (the
+/// else is rewritten to `shape.model`. Content translation and the
+/// compatibility contract (images kept, `tool_choice` mapped, `max_tokens`
+/// omitted + reported, unsupported content rejected) are
+/// [`super::responses_request`]'s under [`ResponsesFlavor::Codex`] — see
+/// `docs/responses-compatibility/spec.md`.
+/// When `shape.fast`, `service_tier: "priority"` is added (the
 /// wire value the codex CLI sends for fast mode); configured effort overrides
 /// the client's `output_config.effort` ([`resolve_reasoning_effort`]).
 pub fn translate_request_with(
@@ -2004,14 +2005,15 @@ mod tests {
     /// #239: a reasoning item that carries `encrypted_content` comes back to a
     /// client that asked for thinking as ONE signed `thinking` block at the
     /// item's position (before the call it reasoned about) on the stream and
-    /// in the aggregate alike.
+    /// in the aggregate alike. The announcement has a ciphertext of its own,
+    /// which the backend cannot use later: the block carries the finished one.
     #[test]
     fn reasoning_comes_back_as_a_signed_thinking_block_before_its_call() {
         let events = [
             json!({"type": "response.created", "response": {"id": "r1", "model": "gpt-x"}}),
             json!({"type": "response.output_item.added", "output_index": 0,
                    "item": {"id": "rs_1", "type": "reasoning", "summary": [],
-                            "encrypted_content": "gAAAAA-opaque"}}),
+                            "encrypted_content": "gAAAAA-announced"}}),
             json!({"type": "response.output_item.done", "output_index": 0,
                    "item": {"id": "rs_1", "type": "reasoning", "summary": [],
                             "encrypted_content": "gAAAAA-opaque"}}),
@@ -2070,15 +2072,16 @@ mod tests {
     }
 
     /// #239 review: the reasoning block keeps its place even when a later item
-    /// is announced before the reasoning item finishes — queued at the
-    /// announcement, which carries the ciphertext. Also the legacy shape with
-    /// no item identity at all: queued at `done`, before the text that follows.
+    /// is announced before the reasoning item finishes. The announcement
+    /// reserves the place, the finished item fills it. Also the legacy shape
+    /// with no item identity at all: queued at `done`, before the text that
+    /// follows.
     #[test]
     fn reasoning_keeps_its_place_when_items_overlap_or_carry_no_identity() {
         let overlapping = [
             json!({"type": "response.created", "response": {"id": "r1"}}),
             json!({"type": "response.output_item.added", "output_index": 0,
-                   "item": {"id": "rs_1", "type": "reasoning", "encrypted_content": "enc-1"}}),
+                   "item": {"id": "rs_1", "type": "reasoning", "encrypted_content": "announced"}}),
             json!({"type": "response.output_item.added", "output_index": 1,
                    "item": {"id": "fc_1", "type": "function_call", "call_id": "call_1",
                             "name": "now", "arguments": ""}}),

@@ -132,7 +132,7 @@ pub(crate) fn is_reasoning_signature(signature: &str) -> bool {
 /// The `encrypted_content` inside `signature` when it was minted for
 /// `flavor`; `None` for any other signature, including another flavor's
 /// (one backend cannot read the other's ciphertext).
-fn replayable_reasoning(signature: &str, flavor: ResponsesFlavor) -> Option<&str> {
+pub(crate) fn replayable_reasoning(signature: &str, flavor: ResponsesFlavor) -> Option<&str> {
     signature
         .strip_prefix(REASONING_SIGNATURE_PREFIX)?
         .strip_prefix(flavor.label())?
@@ -358,6 +358,10 @@ impl Prompt {
         let count = |s: &str| encoder.count(s) as u64;
         let text = |value: &Value| value.as_str().map_or(0, count);
         let codex = self.flavor == ResponsesFlavor::Codex;
+        let codex_tool = |tool: &Value| {
+            let named = text(&tool["name"]) + text(&tool["description"]);
+            7 + named + count(&tool["parameters"].to_string())
+        };
         let mut total = count(&self.instructions);
         if codex && !self.instructions.is_empty() {
             total += 4;
@@ -382,16 +386,17 @@ impl Prompt {
                     total += text(&item["output"]);
                     total += if codex { 9 } else { text(&item["call_id"]) };
                 }
+                Some("additional_tools") => {
+                    let tools = item["tools"].as_array();
+                    total += tools.into_iter().flatten().map(codex_tool).sum::<u64>();
+                }
                 // Opaque reasoning is not text. Count-mode conversion rejects media.
                 _ => {}
             }
         }
         if let Some(tools) = self.tools {
             if codex {
-                for tool in tools {
-                    total += 7 + text(&tool["name"]) + text(&tool["description"]);
-                    total += count(&tool["parameters"].to_string());
-                }
+                total += tools.iter().map(codex_tool).sum::<u64>();
             } else {
                 total += count(&Value::Array(tools).to_string());
             }
@@ -423,6 +428,10 @@ fn convert(
         .and_then(Value::as_array)
         .ok_or_else(|| invalid("messages", "expected an array"))?;
 
+    let mut tools = match body.get("tools") {
+        None | Some(Value::Null) => Tools::default(),
+        Some(value) => convert_tools(value)?,
+    };
     let mut report = CompatibilityReport::default();
     let mut input: Vec<Value> = Vec::new();
     // Two channels, never mixed (spec §R8):
@@ -439,20 +448,14 @@ fn convert(
             message,
             flavor,
             count_tokens,
+            &mut tools,
             &mut input,
             &mut report,
         )?;
     }
     let instructions = build_instructions(body.get("system"))?;
 
-    let tools = match body.get("tools") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(value) => convert_tools(value)?,
-    };
-    let names: Vec<&str> = tools
-        .iter()
-        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
-        .collect();
+    let names = tools.callable();
     let mut tool_choice = None;
     let mut parallel_tool_calls = None;
     if let Some(choice) = body.get("tool_choice").filter(|v| !v.is_null()) {
@@ -460,6 +463,7 @@ fn convert(
         tool_choice = choice;
         parallel_tool_calls = parallel;
     }
+    let tools = tools.ready;
     let tools = if tools.is_empty() {
         // Validation above still ran (a named choice with no tools is an
         // error, not a silent drop); what is dropped here is only vacuous.
@@ -565,11 +569,11 @@ fn convert(
     })
 }
 
-fn strict_flag(value: &Value, path: &str, default: bool) -> Result<bool, ProviderError> {
-    match value.get("strict") {
+fn flag(value: &Value, path: &str, field: &str, default: bool) -> Result<bool, ProviderError> {
+    match value.get(field) {
         None | Some(Value::Null) => Ok(default),
-        Some(Value::Bool(strict)) => Ok(*strict),
-        Some(_) => Err(invalid(&format!("{path}.strict"), "expected a boolean")),
+        Some(Value::Bool(set)) => Ok(*set),
+        Some(_) => Err(invalid(&format!("{path}.{field}"), "expected a boolean")),
     }
 }
 
@@ -607,7 +611,7 @@ fn output_format(body: &Value) -> Result<Option<Value>, ProviderError> {
             ))
         }
     };
-    let strict = strict_flag(format, "output_config.format", true)?;
+    let strict = flag(format, "output_config.format", "strict", true)?;
     let mut result =
         json!({"type":"json_schema", "name":name, "schema":format["schema"], "strict":strict});
     if let Some(description) = format.get("description").filter(|v| !v.is_null()) {
@@ -699,6 +703,7 @@ fn convert_message(
     message: &Value,
     flavor: ResponsesFlavor,
     count_tokens: bool,
+    tools: &mut Tools,
     input: &mut Vec<Value>,
     report: &mut CompatibilityReport,
 ) -> Result<(), ProviderError> {
@@ -734,6 +739,7 @@ fn convert_message(
     };
     let mut parts: Vec<Value> = Vec::new();
     let mut text = String::new();
+    let mut loaded: Vec<Value> = Vec::new();
 
     match message.get("content") {
         None | Some(Value::Null) => {}
@@ -820,6 +826,12 @@ fn convert_message(
                             "call_id": call_id,
                             "output": output,
                         }));
+                        let definitions = tools.load(&bpath, block)?;
+                        match flavor {
+                            ResponsesFlavor::Codex => loaded.extend(definitions),
+                            // xAI has deferred tools for alpha users only.
+                            ResponsesFlavor::Grok => tools.ready.extend(definitions),
+                        }
                     }
                     // Prior-turn reasoning (spec §R4). A `thinking` block
                     // whose signature llmux minted from THIS backend's own
@@ -873,6 +885,11 @@ fn convert_message(
                 "expected a string or an array of content blocks",
             ))
         }
+    }
+    // In `tools` they would change the prompt's start: Codex then drops the
+    // earlier reasoning (`prefix_mismatch`, gpt-6.2-sol) and its cached prompt.
+    if !loaded.is_empty() {
+        input.push(json!({"type": "additional_tools", "role": "developer", "tools": loaded}));
     }
     flush_text(&mut parts, &mut text, text_type);
     flush_message(input, &mut parts, out_role);
@@ -1456,11 +1473,7 @@ fn tool_result_output(
     flavor: ResponsesFlavor,
     count_tokens: bool,
 ) -> Result<Value, ProviderError> {
-    let is_error = match block.get("is_error") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(_) => return Err(invalid(&format!("{path}.is_error"), "expected a boolean")),
-    };
+    let is_error = flag(block, path, "is_error", false)?;
 
     let mut texts: Vec<String> = Vec::new();
     let mut parts: Vec<Value> = Vec::new();
@@ -1490,6 +1503,10 @@ fn tool_result_output(
                         let url = image_data_url(&ipath, item, role, flavor, count_tokens)?;
                         has_image = true;
                         parts.push(json!({"type": "input_image", "image_url": url}));
+                    }
+                    "tool_reference" => {
+                        let name = nonempty_str(&ipath, item, "tool_name")?;
+                        push_text(format!("Loaded: {name}"), &mut parts, &mut texts);
                     }
                     other => {
                         return Err(invalid(
@@ -1525,19 +1542,68 @@ fn tool_result_output(
     }))
 }
 
+/// The request's function tools, by when the model may see them. Claude Code
+/// names its deferred tools (`defer_loading: true`) in the text only. The
+/// definition of one counts from the `tool_reference` that loads it.
+#[derive(Default)]
+struct Tools {
+    ready: Vec<Value>,
+    deferred: Vec<Value>,
+    loaded: Vec<String>,
+}
+
+impl Tools {
+    /// The definitions that the references in one `tool_result` load, each
+    /// tool once.
+    fn load(&mut self, path: &str, result: &Value) -> Result<Vec<Value>, ProviderError> {
+        let mut definitions = Vec::new();
+        let content = result["content"].as_array().into_iter().flatten();
+        for (index, item) in content.enumerate() {
+            if item["type"] != "tool_reference" {
+                continue;
+            }
+            let path = format!("{path}.content[{index}]");
+            let name = nonempty_str(&path, item, "tool_name")?;
+            if let Some(at) = self.deferred.iter().position(|tool| tool["name"] == name) {
+                definitions.push(self.deferred.remove(at));
+                self.loaded.push(name.to_owned());
+            } else if !self.callable().contains(&name) {
+                return Err(invalid(
+                    &format!("{path}.tool_name"),
+                    &format!("`{name}` is not among the request's tools"),
+                ));
+            }
+        }
+        Ok(definitions)
+    }
+
+    fn callable(&self) -> Vec<&str> {
+        let ready = self.ready.iter().filter_map(|tool| tool["name"].as_str());
+        ready
+            .chain(self.loaded.iter().map(String::as_str))
+            .collect()
+    }
+}
+
 /// Anthropic `tools[]` → Responses function tools. A nameless entry (a
 /// server-side tool type llmux cannot execute or forward) is an error: dropping
 /// it would leave the model announcing a capability that silently does not
 /// exist.
-fn convert_tools(tools: &Value) -> Result<Vec<Value>, ProviderError> {
+fn convert_tools(tools: &Value) -> Result<Tools, ProviderError> {
     let tools = tools
         .as_array()
         .ok_or_else(|| invalid("tools", "expected an array"))?;
-    let mut functions = Vec::with_capacity(tools.len());
+    let mut functions = Tools::default();
+    let mut searched_upstream = false;
     for (index, tool) in tools.iter().enumerate() {
         let path = format!("tools[{index}]");
         if !tool.is_object() {
             return Err(invalid(&path, "expected an object"));
+        }
+        let kind = tool["type"].as_str().unwrap_or_default();
+        if kind.starts_with("tool_search_tool_") {
+            searched_upstream = true;
+            continue;
         }
         let name = tool
             .get("name")
@@ -1570,8 +1636,18 @@ fn convert_tools(tools: &Value) -> Result<Vec<Value>, ProviderError> {
             }
         };
         function.insert("parameters".into(), parameters);
-        function.insert("strict".into(), json!(strict_flag(tool, &path, false)?));
-        functions.push(Value::Object(function));
+        function.insert("strict".into(), json!(flag(tool, &path, "strict", false)?));
+        let group = if flag(tool, &path, "defer_loading", false)? {
+            &mut functions.deferred
+        } else {
+            &mut functions.ready
+        };
+        group.push(Value::Object(function));
+    }
+    // Anthropic's own search has no counterpart here, and nothing else would
+    // load the deferred tools: the model gets them all.
+    if searched_upstream {
+        functions.ready.append(&mut functions.deferred);
     }
     Ok(functions)
 }
@@ -2363,6 +2439,178 @@ mod tests {
         .expect("arguments json");
         assert_eq!(arguments["source"]["type"], "url");
         assert_eq!(arguments["blocks"][0]["type"], "document");
+    }
+
+    /// Claude Code's tool search: `Go.`, then a search that loads CronList, a
+    /// call to it, and a second search that names it again next to TaskStop.
+    /// Each entry adds one request's worth of messages.
+    fn tool_search_turns() -> [Vec<Value>; 4] {
+        let search = |id: &str| json!({"type": "tool_use", "id": id, "name": "ToolSearch", "input": {"query": "q"}});
+        let found = |id: &str, names: &[&str]| {
+            let names: Vec<Value> = names
+                .iter()
+                .map(|name| json!({"type": "tool_reference", "tool_name": name}))
+                .collect();
+            json!({"type": "tool_result", "tool_use_id": id, "content": names})
+        };
+        let listed = json!({"type": "tool_result", "tool_use_id": "c2", "content": "No jobs."});
+        let thought = |sealed: &str| json!({"type": "thinking", "thinking": "", "signature": reasoning_signature(Codex, sealed)});
+        [
+            vec![json!({"role": "user", "content": "Go."})],
+            vec![
+                json!({"role": "assistant", "content": [thought("r1"), search("c1")]}),
+                json!({"role": "user", "content": [found("c1", &["CronList"])]}),
+            ],
+            vec![
+                json!({"role": "assistant", "content": [thought("r2"),
+                    {"type": "tool_use", "id": "c2", "name": "CronList", "input": {}}, search("c3")]}),
+                json!({"role": "user", "content": [
+                    found("c3", &["CronList", "TaskStop"]), listed, {"type": "text", "text": "note"}]}),
+            ],
+            vec![json!({"role": "assistant", "content": "done"})],
+        ]
+    }
+
+    /// The tools Claude Code sends with the first `turns` of them: a deferred
+    /// tool is in the list from the request that names it on.
+    fn tool_search_request(turns: usize) -> Value {
+        let tool = |name: &str| json!({"name": name, "description": format!("{name}."), "input_schema": {"type": "object"}});
+        let deferred = |name: &str| {
+            let mut tool = tool(name);
+            tool["defer_loading"] = json!(true);
+            tool
+        };
+        let mut tools = vec![tool("Bash")];
+        if turns > 1 {
+            tools.push(deferred("CronList"));
+        }
+        if turns > 2 {
+            tools.push(deferred("TaskStop"));
+        }
+        tools.extend([tool("ToolSearch"), deferred("DeferredToolPlaceholder")]);
+        let messages: Vec<Value> = tool_search_turns()[..turns].concat();
+        json!({"tools": tools, "messages": messages})
+    }
+
+    fn names(tools: &Value) -> Vec<&str> {
+        let tools = tools.as_array().into_iter().flatten();
+        tools.filter_map(|tool| tool["name"].as_str()).collect()
+    }
+
+    /// Codex keeps its reasoning and its cache only while the start of the
+    /// prompt stays the same, so a loaded tool goes where it was loaded and
+    /// every request begins with the one before it.
+    #[test]
+    fn a_deferred_tool_enters_a_codex_conversation_where_it_was_loaded() {
+        let requests = [1, 2, 3, 4].map(|turns| build(&tool_search_request(turns), Codex));
+        for pair in requests.windows(2) {
+            let (before, after) = (&pair[0], &pair[1]);
+            assert_eq!(before["tools"], after["tools"]);
+            let (before, after) = (&before["input"], &after["input"]);
+            let (before, after) = (before.as_array().unwrap(), after.as_array().unwrap());
+            assert_eq!(&after[..before.len()], &before[..]);
+        }
+        let last = &requests[3];
+        assert_eq!(names(&last["tools"]), ["Bash", "ToolSearch"]);
+        let input = last["input"].as_array().unwrap();
+        let shape: Vec<&str> = input.iter().filter_map(|i| i["type"].as_str()).collect();
+        assert_eq!(
+            shape,
+            [
+                "message",
+                "reasoning",
+                "function_call",
+                "function_call_output",
+                "additional_tools",
+                "reasoning",
+                "function_call",
+                "function_call",
+                // Results of parallel calls stay together.
+                "function_call_output",
+                "function_call_output",
+                "additional_tools",
+                "message",
+                "message",
+            ]
+        );
+        assert_eq!(input[1]["encrypted_content"], "r1");
+        assert_eq!(input[5]["encrypted_content"], "r2");
+        assert_eq!(input[3]["output"], "Loaded: CronList");
+        let definition = json!({"type": "function", "name": "CronList", "description": "CronList.",
+            "parameters": {"type": "object"}, "strict": false});
+        assert_eq!(
+            input[4],
+            json!({"type": "additional_tools", "role": "developer", "tools": [definition]})
+        );
+        assert_eq!(input[8]["output"], "Loaded: CronList\nLoaded: TaskStop");
+        assert_eq!(names(&input[10]["tools"]), ["TaskStop"], "each tool once");
+        assert_eq!(input[11]["role"], "user");
+    }
+
+    /// Grok has no such item, so a loaded tool joins the end of `tools`.
+    #[test]
+    fn a_deferred_tool_joins_groks_tools_once_it_is_loaded() {
+        for (turns, tools) in [
+            (1, &["Bash", "ToolSearch"][..]),
+            (2, &["Bash", "ToolSearch", "CronList"]),
+            (4, &["Bash", "ToolSearch", "CronList", "TaskStop"]),
+        ] {
+            let upstream = build(&tool_search_request(turns), Grok);
+            assert_eq!(names(&upstream["tools"]), tools);
+            let input = upstream["input"].as_array().unwrap();
+            assert!(input.iter().all(|item| item["type"] != "additional_tools"));
+        }
+    }
+
+    /// A client can leave the search to Anthropic's servers instead.
+    #[test]
+    fn deferred_tools_are_all_sent_when_only_anthropic_could_search_them() {
+        for flavor in [Codex, Grok] {
+            let mut body = tool_search_request(1);
+            let search = json!({"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"});
+            body["tools"][1] = search;
+            let sent = names(&build(&body, flavor)["tools"]).join(" ");
+            assert_eq!(sent, "Bash DeferredToolPlaceholder");
+        }
+    }
+
+    #[test]
+    fn a_deferred_tool_is_callable_and_counted_from_its_load_on() {
+        for flavor in [Codex, Grok] {
+            let choose = |turns: usize| {
+                let mut body = tool_search_request(turns);
+                body["tool_choice"] = json!({"type": "tool", "name": "CronList"});
+                body
+            };
+            build(&choose(2), flavor);
+            let mut early = choose(2);
+            early["messages"] = json!(tool_search_turns()[0]);
+            assert!(reject(&early, flavor).contains("tool_choice.name"));
+
+            let count = |body: &Value| prepare_count(body, flavor).expect("count").1.estimate();
+            let (body, mut unnamed) = (tool_search_request(2), tool_search_request(2));
+            unnamed["tools"][1]["description"] = json!("");
+            assert!(count(&body) > count(&unnamed), "the loaded one counts");
+            let mut waiting = tool_search_request(1);
+            waiting["tools"][2]["description"] = json!("long ".repeat(500));
+            assert_eq!(count(&tool_search_request(1)), count(&waiting));
+
+            for (change, path) in [
+                (
+                    json!("Unknown"),
+                    "messages[2].content[0].content[0].tool_name",
+                ),
+                (json!(null), "messages[2].content[0].content[0].tool_name"),
+            ] {
+                let mut body = tool_search_request(2);
+                body["messages"][2]["content"][0]["content"][0]["tool_name"] = change;
+                let message = reject(&body, flavor);
+                assert!(message.contains(path), "{message}");
+            }
+            let mut body = tool_search_request(2);
+            body["tools"][1]["defer_loading"] = json!("yes");
+            assert!(reject(&body, flavor).contains("tools[1].defer_loading"));
+        }
     }
 
     #[test]

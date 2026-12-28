@@ -14,18 +14,22 @@ int main(void) {
         llmux_islands_owned_bytes_free(&error);
         return 2;
     }
+    static const uint8_t action[] = "{\"type\":\"app_started\"}";
     LlmuxIslandsOwnedBytes state = {0};
-    if (llmux_islands_bridge_state_json(bridge, &state, &error) !=
-        LLMUX_ISLANDS_STATUS_OK) {
+    LlmuxIslandsOwnedBytes effects = {0};
+    if (llmux_islands_bridge_dispatch(bridge, action, sizeof(action) - 1, &state,
+                                      &effects, &error) != LLMUX_ISLANDS_STATUS_OK) {
         llmux_islands_owned_bytes_free(&error);
         llmux_islands_bridge_free(bridge);
         return 3;
     }
     if (state.ptr == NULL || state.len == 0) {
         llmux_islands_owned_bytes_free(&state);
+        llmux_islands_owned_bytes_free(&effects);
         llmux_islands_bridge_free(bridge);
         return 4;
     }
+    llmux_islands_owned_bytes_free(&effects);
     llmux_islands_owned_bytes_free(&state);
     llmux_islands_owned_bytes_free(&state);
     llmux_islands_bridge_free(bridge);

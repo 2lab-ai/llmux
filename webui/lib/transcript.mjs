@@ -18,7 +18,7 @@ const MAX_RESULT = 2400;
 const MID_TURN = /The user sent a new message while you were working:\s*([\s\S]*?)(?:\n\s*This is how Claude Code surfaces[\s\S]*)?$/;
 const clip = (s, n) => (s && s.length > n ? { text: s.slice(0, n), more: s.length - n } : { text: s || '', more: 0 });
 
-export function toolSummary(name, input) {
+function toolSummary(name, input) {
   input = input || {};
   const pick = (k) => (typeof input[k] === 'string' ? input[k] : '');
   switch (name) {

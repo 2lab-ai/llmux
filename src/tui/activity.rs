@@ -1484,22 +1484,7 @@ impl ActivityLog {
         }
     }
 
-    /// Replay a persisted activity log (req-persist A/C): read `path`
-    /// line-by-line and fold every parseable [`PersistedRequest`] back through
-    /// [`Self::apply_with_price`] at its original timestamp, rebuilding the cumulative
-    /// model/account aggregates and seeding the activity ring. Same fold as the
-    /// live path → the restored math is identical, no double-counting.
-    ///
-    /// Best-effort and total: a `None` path or missing file is a no-op; a line
-    /// that is not valid JSON, or whose `v` is not the current
-    /// [`PERSIST_VERSION`], is skipped (tolerating corruption and old formats);
-    /// nothing here panics. The ring's capacity still bounds the in-memory
-    /// `completed` view — replaying a huge log keeps the totals but only the
-    /// newest `capacity` request lines stay visible (req C keeps the FILE
-    /// complete; the ring is the display window).
-    /// Production hydration goes through [`Self::load_persisted_prefix`] (the
-    /// cut-bounded reader); this unbounded convenience wrapper remains for the
-    /// replay round-trip tests.
+    /// [`Self::load_persisted_prefix`] over the whole file.
     #[cfg(test)]
     pub(crate) fn load_persisted(&mut self, path: Option<&Path>) {
         let Some(path) = path else {
@@ -1509,9 +1494,21 @@ impl ActivityLog {
         let _ = self.load_persisted_prefix(path, u64::MAX, &HashMap::new());
     }
 
-    /// [`Self::load_persisted`] bounded to the FIRST `up_to` bytes of the file.
+    /// Replay a persisted activity log (req-persist A/C): read the FIRST
+    /// `up_to` bytes of `path` line-by-line and fold every parseable
+    /// [`PersistedRequest`] back through [`Self::apply_with_price`] at its
+    /// original timestamp, rebuilding the cumulative model/account aggregates
+    /// and seeding the activity ring. Same fold as the live path → the restored
+    /// math is identical, no double-counting.
     ///
-    /// This is the double-count guard for background hydration: the daemon arms
+    /// A line that is not valid JSON, or whose `v` is not the current
+    /// [`PERSIST_VERSION`], is skipped (tolerating corruption and old formats);
+    /// nothing here panics. The ring's capacity still bounds the in-memory
+    /// `completed` view — replaying a huge log keeps the totals but only the
+    /// newest `capacity` request lines stay visible (req C keeps the FILE
+    /// complete; the ring is the display window).
+    ///
+    /// `up_to` is the double-count guard for background hydration: the daemon arms
     /// persistence and starts appending LIVE finished requests to the same file
     /// while history is still loading, so the loader must only replay what
     /// existed BEFORE arming — the byte length captured at arm time. Appends
@@ -1808,8 +1805,8 @@ impl ActivityLog {
     /// buckets (usage-stats). `now` is the event fold time — the startup
     /// replay passes each record's PERSISTED timestamp, so history lands on
     /// its real hour/day/month. Day/month keys use the LOCAL civil calendar
-    /// at the offset in force at that instant (tests pin a fixed offset via
-    /// [`Self::set_usage_offset`]).
+    /// at the offset in force at that instant (tests pin a fixed
+    /// offset).
     fn record_usage(
         &mut self,
         group: &str,

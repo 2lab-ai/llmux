@@ -2,8 +2,8 @@
 //! fields, camelCase), Claude Code's `~/.claude/.credentials.json`
 //! (`claudeAiOauth` envelope), and inline JSON blobs.
 //!
-//! The `claudeAiOauth` parser stays independent of `auth::credentials`:
-//! it accepts both teamclaude and llmux field names and works offline.
+//! The `claudeAiOauth` parser accepts both teamclaude and llmux field names
+//! and works offline.
 
 use std::fs;
 use std::path::{Path, PathBuf};

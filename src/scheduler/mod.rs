@@ -6,6 +6,7 @@
 //! `AccountLease::drop` release synchronously. Decisions are NOT made here:
 //! `select::pick` is a pure function over a `PoolSnapshot`.
 
+pub mod affinity;
 pub mod headers;
 pub mod idle_probe;
 pub mod select;
@@ -40,7 +41,7 @@ const LEGACY_GROUP: BackendGroup = BackendGroup::Claude;
 ///
 /// 8s, not 30s: a retry-after-less 429 is a per-minute-window blip, so 30s
 /// over-parks. Paired with heuristic-degraded selection
-/// (`select::heuristic_degraded_mode`), which serves the soonest-freed account
+/// (`select::heuristic_degraded_mode_in`), which serves the soonest-freed account
 /// when an in-flight burst parks the whole group this way — so even this short
 /// park no longer hard-locks the pool.
 pub const DEFAULT_HEURISTIC_COOLDOWN: Duration = Duration::from_secs(8);
@@ -196,6 +197,7 @@ impl Lane {
     }
 }
 
+#[cfg(test)]
 impl From<Option<BackendGroup>> for Lane {
     fn from(group: Option<BackendGroup>) -> Self {
         Self::shared(group)
@@ -243,8 +245,6 @@ pub enum AccountHealth {
     Healthy,
     /// Refresh failed or upstream said 401 twice — needs re-login.
     AuthFailed,
-    /// Persistent non-auth error; message kept for status output.
-    Errored(String),
 }
 
 /// Why an account is cooling down — fresh usage data may self-heal a
@@ -255,39 +255,6 @@ pub enum CooldownSource {
     RetryAfter,
     /// Heuristic cooldown (no retry-after); clearable by fresh capacity.
     Heuristic,
-}
-
-/// The scope a cooldown applies to (fable-usage W2). The cooldown KEY is
-/// `Account × CooldownScope`: an account can hold an [`Self::AccountWide`]
-/// cooldown AND one-or-more [`Self::ModelScoped`] cooldowns at the same time,
-/// independently. `AccountWide` is realized by the account's existing
-/// `cooldown_until`/`cooldown_source` fields (unchanged behavior); `ModelScoped`
-/// entries live in [`AccountState::scoped_cooldowns`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CooldownScope {
-    /// The whole account is parked (RetryAfter park, whole-account exhaustion,
-    /// or a scope-blind / non-Fable 429).
-    AccountWide,
-    /// Only requests for a given model scope are parked (the String is the
-    /// scope label, e.g. "Fable"), matched case-insensitively via
-    /// [`Self::matches_label`]. Other scopes on the same account stay eligible.
-    ModelScoped(String),
-}
-
-impl CooldownScope {
-    /// The scope label for a [`Self::ModelScoped`], else `None`.
-    pub fn label(&self) -> Option<&str> {
-        match self {
-            CooldownScope::AccountWide => None,
-            CooldownScope::ModelScoped(label) => Some(label),
-        }
-    }
-
-    /// Whether this scope is the model scope `label` (case-insensitive). The
-    /// CENTRAL matcher — callers never compare scope strings by hand.
-    pub fn matches_label(&self, label: &str) -> bool {
-        matches!(self, CooldownScope::ModelScoped(l) if l.eq_ignore_ascii_case(label))
-    }
 }
 
 /// Classification of a 429 that drives cooldown scoping (fable-usage W2). A
@@ -315,21 +282,29 @@ pub enum Cooldown429Reason {
     Unknown,
 }
 
-/// One model-scoped cooldown entry on an account (fable-usage W2) — the
-/// `ModelScoped` half of the `Account × CooldownScope` key. Fable-scoped
-/// cooldowns are always heuristic in nature (a `retry-after` 429 parks
-/// account-wide instead), so no `CooldownSource` is stored; the `reason`
-/// records the classification.
+/// A cooldown for the requests of one model scope only (fable-usage W2). The
+/// account's other traffic stays eligible, and the account-wide
+/// `cooldown_until` is independent of it. These are always heuristic (a
+/// `retry-after` 429 parks account-wide instead), so no `CooldownSource` is
+/// stored; the `reason` records the classification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelScopedCooldown {
-    /// The scope this cooldown parks (always [`CooldownScope::ModelScoped`]).
-    pub scope: CooldownScope,
+    /// The scope label this cooldown parks, e.g. "Fable" ([`Self::parks`]).
+    pub label: String,
     /// When the scoped park expires.
     pub until: SystemTime,
     /// When it was set (parity with the account-wide `cooldown_set_at`).
     pub set_at: SystemTime,
     /// Why this scoped park was chosen — the scope-provenance guard.
     pub reason: Cooldown429Reason,
+}
+
+impl ModelScopedCooldown {
+    /// Whether it parks the scope `label` (case-insensitive). The CENTRAL
+    /// matcher — callers never compare scope labels by hand.
+    pub fn parks(&self, label: &str) -> bool {
+        self.label.eq_ignore_ascii_case(label)
+    }
 }
 
 /// Full per-account scheduler state.
@@ -350,9 +325,9 @@ pub struct AccountState {
     /// an entry whose window has reset reads as unconstrained via
     /// [`QuotaWindow::effective_utilization`], same as the account windows.
     pub scoped_limits: Vec<ScopedQuotaWindow>,
-    /// Model-scoped cooldowns (fable-usage W2), keyed by scope label — the
-    /// `ModelScoped` half of `Account × CooldownScope`. Independent of the
-    /// account-wide `cooldown_until` below: a Fable-scoped park here benches
+    /// Model-scoped cooldowns (fable-usage W2), one per scope label.
+    /// Independent of the account-wide `cooldown_until` below: a Fable-scoped
+    /// park here benches
     /// ONLY Fable requests while the account keeps serving non-Fable traffic.
     pub scoped_cooldowns: Vec<ModelScopedCooldown>,
     pub cooldown_until: Option<SystemTime>,
@@ -531,29 +506,24 @@ impl AccountState {
     /// Set (or refresh, keyed by scope label) one model-scoped cooldown
     /// (fable-usage W2). Never touches the account-wide cooldown — that is a
     /// separate, explicit step — so recording a Fable-scoped park here leaves
-    /// non-Fable traffic eligible. A `None` `until` (clock overflow) or an
-    /// `AccountWide` scope is a no-op.
+    /// non-Fable traffic eligible. A `None` `until` (clock overflow) is a no-op.
     fn set_scoped_cooldown(
         &mut self,
-        scope: CooldownScope,
+        label: &str,
         until: Option<SystemTime>,
         set_at: SystemTime,
         reason: Cooldown429Reason,
     ) {
-        let (Some(until), Some(label)) = (until, scope.label().map(str::to_string)) else {
+        let Some(until) = until else {
             return;
         };
         let entry = ModelScopedCooldown {
-            scope,
+            label: label.to_owned(),
             until,
             set_at,
             reason,
         };
-        match self
-            .scoped_cooldowns
-            .iter_mut()
-            .find(|c| c.scope.matches_label(&label))
-        {
+        match self.scoped_cooldowns.iter_mut().find(|c| c.parks(label)) {
             Some(existing) => *existing = entry,
             None => self.scoped_cooldowns.push(entry),
         }
@@ -582,7 +552,7 @@ impl AccountState {
 }
 
 /// The pool's mutable state. All mutations re-validate preconditions before
-/// applying (CAS pattern) — see `commit_switch`.
+/// applying (CAS pattern) — see `commit_switch_in`.
 #[derive(Debug, Clone, Default)]
 pub struct PoolState {
     pub accounts: Vec<AccountState>,
@@ -979,7 +949,7 @@ impl PoolState {
     ///   ([`Self::record_429`]).
     /// - Non-Fable request (no retry-after) → account-wide heuristic park, as
     ///   today: a non-Fable failure IS whole-account corroboration.
-    /// - **Fable-family request (no retry-after) → a `ModelScoped("Fable")`
+    /// - **Fable-family request (no retry-after) → a Fable-only
     ///   cooldown FIRST, ALWAYS** — even when the snapshot says Fable looks
     ///   healthy (the `.prd/13` §2c anomaly), because a same-account non-Fable
     ///   200 proves the account isn't dead. The account-wide cooldown is left
@@ -1019,7 +989,7 @@ impl PoolState {
             Cooldown429Reason::FableSuspectSnapshotMismatch
         };
         acct.set_scoped_cooldown(
-            CooldownScope::ModelScoped(crate::routing::FABLE_SCOPE_LABEL.to_string()),
+            crate::routing::FABLE_SCOPE_LABEL,
             now.checked_add(DEFAULT_HEURISTIC_COOLDOWN),
             now,
             reason,
@@ -1033,16 +1003,19 @@ impl PoolState {
         reason
     }
 
-    /// Record an auth failure (second 401 after a forced refresh, or a
-    /// failed refresh). Marks the account `AuthFailed` until re-login. An
-    /// auth failure on a manually pinned account ends the pin (issue #122).
+    /// [`Self::record_auth_failure_with`] an unknown cause.
+    #[cfg(test)]
     pub fn record_auth_failure(&mut self, account: &AccountId, status: Option<http::StatusCode>) {
         self.record_auth_failure_with(account, status, None);
     }
 
-    /// [`Self::record_auth_failure`] that also records WHY (the classified
-    /// cause and when), so every surface can name the fix instead of a bare
-    /// status code. `None` keeps the cause unknown.
+    /// Record an auth failure (second 401 after a forced refresh, or a
+    /// failed refresh). Marks the account `AuthFailed` until re-login. An
+    /// auth failure on a manually pinned account ends the pin (issue #122).
+    ///
+    /// `failure` says WHY (the classified cause and when), so every surface
+    /// can name the fix instead of a bare status code. `None` keeps the cause
+    /// unknown.
     pub fn record_auth_failure_with(
         &mut self,
         account: &AccountId,
@@ -1088,51 +1061,13 @@ impl PoolState {
     /// task already switched) and with `TargetIneligible` if the target
     /// stopped being eligible between selection and commit. Never cancels
     /// in-flight leases — they keep their pinned credential until Drop.
-    pub fn commit_switch(
-        &mut self,
-        group: Option<BackendGroup>,
-        expected_current: Option<&AccountId>,
-        target: &AccountId,
-        params: &select::SelectParams,
-        now: SystemTime,
-    ) -> Result<(), SwitchError> {
-        self.commit_switch_scoped(
-            group,
-            expected_current,
-            target,
-            params,
-            now,
-            select::RequestScope::NonFable,
-        )
-    }
-
-    /// Scope-aware [`Self::commit_switch`] (fable-usage W2): re-validates the
-    /// target through the SAME scope-aware gate the scope-aware selector used,
-    /// so a Fable request never commits an account its Fable-scoped cooldown /
-    /// preemptive exclusion would refuse. `RequestScope::NonFable` is exactly
-    /// the pre-W2 behavior.
-    pub fn commit_switch_scoped(
-        &mut self,
-        group: Option<BackendGroup>,
-        expected_current: Option<&AccountId>,
-        target: &AccountId,
-        params: &select::SelectParams,
-        now: SystemTime,
-        scope: select::RequestScope,
-    ) -> Result<(), SwitchError> {
-        self.commit_switch_in(
-            &Lane::shared(group),
-            expected_current,
-            target,
-            params,
-            now,
-            scope,
-        )
-    }
-
-    /// Lane-aware [`Self::commit_switch_scoped`]: the CAS reads and writes the
-    /// lane's own slot, and the target is re-validated with the lane's
-    /// headers-only / heuristic-degraded flags.
+    ///
+    /// Re-validates the target through the SAME gate the selector used, so a
+    /// Fable request never commits an account its Fable-scoped cooldown /
+    /// preemptive exclusion would refuse.
+    ///
+    /// The CAS reads and writes the lane's own slot, and the target is
+    /// re-validated with the lane's headers-only / heuristic-degraded flags.
     pub fn commit_switch_in(
         &mut self,
         lane: &Lane,
@@ -1316,21 +1251,9 @@ impl PoolSnapshot {
         lanes
     }
 
-    /// The manual operator pin for a (possibly legacy / group-less) slot
-    /// (issue #122) — same slot resolution as the current-slot readers.
-    pub fn manual_pin_for(&self, group: Option<BackendGroup>) -> Option<&ManualPin> {
-        self.manual_pin_in(&Lane::shared(group))
-    }
-
-    /// Lane-aware [`Self::manual_pin_for`].
+    /// The lane's manual operator pin (issue #122).
     pub fn manual_pin_in(&self, lane: &Lane) -> Option<&ManualPin> {
         self.manual_pin.get(&lane.slot())
-    }
-
-    /// The current account for the legacy / group-less path (routing
-    /// disabled): the [`LEGACY_GROUP`] slot of the `shared` lane.
-    pub fn legacy_current(&self) -> Option<&AccountId> {
-        self.current.get(&LaneSlot::shared(LEGACY_GROUP))
     }
 
     /// A single representative current account for scalar status output and
@@ -1361,25 +1284,6 @@ impl PoolSnapshot {
     /// and the switch prompt (a manual switch pins the target's own lane).
     pub fn is_current(&self, id: &AccountId) -> bool {
         self.current.values().any(|c| c == id) || self.fable_current.values().any(|c| c == id)
-    }
-
-    /// The current account for one backend group in a given request scope: the
-    /// `fable_current` slot for [`select::RequestScope::Fable`], the non-Fable
-    /// `current` slot otherwise. This is the scope-correct read the selector /
-    /// commit path key off; the group-only [`Self::current_for_group`] stays
-    /// the non-Fable/representative reader for display.
-    pub fn current_for_scope(
-        &self,
-        group: BackendGroup,
-        scope: select::RequestScope,
-    ) -> Option<&AccountId> {
-        self.current_in(&Lane::shared(Some(group)), scope)
-    }
-
-    /// Scope-aware [`Self::legacy_current`]: the [`LEGACY_GROUP`] slot in the
-    /// scope's own map (routing-disabled path).
-    pub fn legacy_current_scoped(&self, scope: select::RequestScope) -> Option<&AccountId> {
-        self.current_in(&Lane::shared(None), scope)
     }
 
     /// The current account of one lane in a given request scope (the lane's
@@ -1420,9 +1324,9 @@ pub struct AccountSnapshot {
     /// Model-scoped weekly limits (`limits[]` weekly_scoped rows from the
     /// usage poll), e.g. the "Fable" weekly gauge. Empty when never seen.
     pub scoped_limits: Vec<ScopedQuotaWindow>,
-    /// Active model-scoped cooldowns (fable-usage W2) — the `ModelScoped` half
-    /// of `Account × CooldownScope`, projected for the scope-aware selector and
-    /// for status/display to show "fable cooldown" distinct from a whole-account
+    /// Active model-scoped cooldowns (fable-usage W2), projected for the
+    /// selector and for status/display to show "fable cooldown" distinct from a
+    /// whole-account
     /// cooldown. Empty when no scoped park is set.
     pub scoped_cooldowns: Vec<ModelScopedCooldown>,
     pub cooldown_until: Option<SystemTime>,
@@ -1463,7 +1367,7 @@ impl AccountSnapshot {
     pub fn scoped_cooldown_active(&self, label: &str, now: SystemTime) -> bool {
         self.scoped_cooldowns
             .iter()
-            .any(|c| c.scope.matches_label(label) && c.until > now)
+            .any(|c| c.parks(label) && c.until > now)
     }
 
     /// The live Fable-scoped cooldown's expiry, if any — for the blocking
@@ -1471,7 +1375,7 @@ impl AccountSnapshot {
     pub fn fable_cooldown_until(&self, now: SystemTime) -> Option<SystemTime> {
         self.scoped_cooldowns
             .iter()
-            .find(|c| c.scope.matches_label(crate::routing::FABLE_SCOPE_LABEL) && c.until > now)
+            .find(|c| c.parks(crate::routing::FABLE_SCOPE_LABEL) && c.until > now)
             .map(|c| c.until)
     }
 
@@ -1515,12 +1419,6 @@ pub struct PoolSnapshot {
 #[derive(Clone)]
 pub struct AccountPool {
     inner: Arc<RwLock<PoolState>>,
-}
-
-impl std::fmt::Debug for AccountPool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AccountPool").finish_non_exhaustive()
-    }
 }
 
 /// No account is currently usable. Carries WHY (issue #71): a transient
@@ -1571,45 +1469,26 @@ impl AccountPool {
             .map(|a| a.credential.clone())
     }
 
-    /// Lease the CURRENT account for one request within `group` (or the
-    /// legacy single slot when `group` is `None`): clones its credential and
-    /// increments `in_flight`. The lease pins the account for the request's
-    /// lifetime — switching away never affects live leases. Errors when no
-    /// account is selected for the group or the current one is hard-down
+    /// Lease the CURRENT account of `lane`'s own slot for one request: clones
+    /// its credential and increments `in_flight`. The lease pins the account
+    /// for the request's lifetime — switching away never affects live leases.
+    /// Errors when no account is selected for the lane or the current one is
+    /// hard-down
     /// (auth failure / active cooldown); threshold drift is left to the
     /// evaluation tick, per session stickiness.
     ///
     /// `params` lets the usability check honor heuristic-degraded mode: when
-    /// the WHOLE group is parked by retry-after-less (Heuristic) 429s the
+    /// the WHOLE lane is parked by retry-after-less (Heuristic) 429s the
     /// selector picks the soonest-freed account, and this lease must accept it
     /// rather than re-reject it on the raw `cooldown_until`. RetryAfter parks
     /// and auth failure still refuse the lease.
-    pub fn lease_for(
-        &self,
-        group: Option<BackendGroup>,
-        params: &select::SelectParams,
-    ) -> Result<AccountLease, NoAccountAvailable> {
-        self.lease_for_scoped(group, params, select::RequestScope::NonFable)
-    }
-
-    /// Scope-aware [`Self::lease_for`] (fable-usage W2): a Fable request also
-    /// refuses the sticky current when that account holds a live Fable-scoped
-    /// cooldown or is preemptively Fable-excluded — so it rotates to a
-    /// Fable-eligible account instead of re-hitting the exhausted one.
-    /// `RequestScope::NonFable` is exactly the pre-W2 behavior (Fable state
-    /// ignored).
-    pub fn lease_for_scoped(
-        &self,
-        group: Option<BackendGroup>,
-        params: &select::SelectParams,
-        scope: select::RequestScope,
-    ) -> Result<AccountLease, NoAccountAvailable> {
-        self.lease_in(&Lane::shared(group), params, scope)
-    }
-
-    /// Lane-aware [`Self::lease_for_scoped`]: leases the sticky current of
-    /// `lane`'s own slot, and the lease records that lane (taken under the
-    /// same write lock as the lease itself).
+    ///
+    /// A Fable request also refuses the sticky current when that account holds
+    /// a live Fable-scoped cooldown or is preemptively Fable-excluded — so it
+    /// rotates to a Fable-eligible account instead of re-hitting the exhausted
+    /// one. Other requests ignore the Fable state.
+    ///
+    /// The lease records its lane, taken under the same write lock.
     pub fn lease_in(
         &self,
         lane: &Lane,
@@ -1679,15 +1558,46 @@ impl AccountPool {
         if unusable {
             return Err(no_account(&state));
         }
-        // Re-borrow mutably now that the immutable checks are done.
-        let Some(acct) = state.account_mut(&current) else {
-            return Err(NoAccountAvailable {
+        // Mutable now that the immutable checks are done.
+        self.lease_account(&mut state, lane, &current)
+            .ok_or(NoAccountAvailable {
                 kind: select::ExhaustionKind::WindowBlocked,
                 eligible: 0,
-            });
-        };
+            })
+    }
+
+    /// Lease, in `lane`, one of the accounts that hold a request's reasoning
+    /// (`accounts`, best first), when [`select::kept_account`] says it can
+    /// stay there. The lane's sticky current is neither read nor moved: one
+    /// conversation keeping its account never drags the rest of the traffic
+    /// along. Decision and lease happen under one write lock.
+    pub fn lease_kept(
+        &self,
+        lane: &Lane,
+        accounts: &[AccountId],
+        params: &select::SelectParams,
+        scope: select::RequestScope,
+    ) -> Option<AccountLease> {
+        if accounts.is_empty() {
+            return None;
+        }
+        let now = SystemTime::now();
+        let mut state = self.write();
+        let account = select::kept_account(&state.snapshot(), params, lane, accounts, now, scope)?;
+        self.lease_account(&mut state, lane, account)
+    }
+
+    /// Lease `account` from `lane`: the caller has already decided, under this
+    /// same write lock, that it may serve. `None` when it is not in the pool.
+    fn lease_account(
+        &self,
+        state: &mut PoolState,
+        lane: &Lane,
+        account: &AccountId,
+    ) -> Option<AccountLease> {
+        let acct = state.account_mut(account)?;
         acct.in_flight = acct.in_flight.saturating_add(1);
-        let lease = AccountLease {
+        Some(AccountLease {
             pool: Arc::clone(&self.inner),
             id: acct.id.clone(),
             credential: acct.credential.clone(),
@@ -1700,8 +1610,23 @@ impl AccountPool {
             // both under the same lock.
             lane: lane.clone(),
             account_pool: acct.pool.clone(),
-        };
-        Ok(lease)
+        })
+    }
+
+    /// [`Self::evaluate_in`] for a shared lane and a request that is not for Fable.
+    #[cfg(test)]
+    pub fn evaluate(
+        &self,
+        group: Option<BackendGroup>,
+        params: &select::SelectParams,
+        now: SystemTime,
+    ) -> select::Decision {
+        self.evaluate_in(
+            &Lane::shared(group),
+            params,
+            now,
+            select::RequestScope::NonFable,
+        )
     }
 
     /// Run the pure selector over a fresh snapshot and commit the resulting
@@ -1709,33 +1634,12 @@ impl AccountPool {
     /// ONLY entry point that changes `current` — called from the periodic
     /// re-evaluation tick and from the 429/ineligibility paths, never
     /// per-request. Snapshot, decision, and commit happen under ONE write
-    /// lock, so the CAS cannot race (the CAS in `commit_switch` still guards
+    /// lock, so the CAS cannot race (the CAS in `commit_switch_in` still guards
     /// direct external callers).
-    pub fn evaluate(
-        &self,
-        group: Option<BackendGroup>,
-        params: &select::SelectParams,
-        now: SystemTime,
-    ) -> select::Decision {
-        self.evaluate_scoped(group, params, now, select::RequestScope::NonFable)
-    }
-
-    /// Scope-aware [`Self::evaluate`] (fable-usage W2): runs the scope-aware
-    /// selector and commits with the SAME scope, so a Fable request selects and
-    /// pins a Fable-eligible account (avoiding Fable-cooling / Fable-critical
-    /// accounts) while non-Fable selection is unchanged.
-    pub fn evaluate_scoped(
-        &self,
-        group: Option<BackendGroup>,
-        params: &select::SelectParams,
-        now: SystemTime,
-        scope: select::RequestScope,
-    ) -> select::Decision {
-        self.evaluate_in(&Lane::shared(group), params, now, scope)
-    }
-
-    /// Lane-aware [`Self::evaluate_scoped`]: selects among `lane`'s members
-    /// and commits into the lane's own slot.
+    ///
+    /// Selects among `lane`'s members ([`select::pick_in`]) and commits into the
+    /// lane's own slot with the SAME scope, so a Fable request pins a
+    /// Fable-eligible account and leaves the other requests' account alone.
     pub fn evaluate_in(
         &self,
         lane: &Lane,
@@ -1793,20 +1697,12 @@ impl AccountPool {
 
     /// Manual switch to an explicit target (TUI `s`): validates eligibility
     /// via the same pure gate the selector uses and commits like
-    /// [`PoolState::commit_switch`] — snapshot, gate, and commit happen under
+    /// [`PoolState::commit_switch_in`] — snapshot, gate, and commit happen under
     /// ONE write lock, so the CAS against `current` cannot race. Lease-guard
     /// semantics are preserved: in-flight requests keep their pinned
     /// account/credential until Drop; only NEW leases land on the target.
-    pub fn switch_to(
-        &self,
-        target: &AccountId,
-        params: &select::SelectParams,
-        now: SystemTime,
-    ) -> Result<(), SwitchError> {
-        self.switch_to_checked(target, None, params, now)
-    }
-
-    /// [`Self::switch_to`] gated on the target's [`AccountFingerprint`]
+    ///
+    /// `expected` gates the switch on the target's [`AccountFingerprint`]
     /// (`.prd/16-codex-usage-controls.md` §Account identity/generation safety):
     /// an operation that read a credential BEFORE some IO passes the
     /// fingerprint it saw, and the commit is refused when the pool no longer
@@ -1893,6 +1789,7 @@ impl AccountPool {
         self.write().record_headers(account, parsed, now);
     }
 
+    #[cfg(test)]
     pub fn record_usage(&self, account: &AccountId, usage: &UsageSnapshot, now: SystemTime) {
         self.write().record_usage(account, usage, now);
     }
@@ -1907,8 +1804,8 @@ impl AccountPool {
             .map(AccountFingerprint::of)
     }
 
-    /// [`Self::record_usage`] gated on the fingerprint the caller read the
-    /// observation with (`.prd/16-codex-usage-controls.md`): the check and the
+    /// Record a usage reading if the account still has the fingerprint the
+    /// caller read it with (`.prd/16-codex-usage-controls.md`): the check and the
     /// merge happen under ONE write lock, so an account removed, re-added or
     /// re-credentialed during the fetch cannot receive its predecessor's
     /// reading. Returns `false` when the observation was DISCARDED.
@@ -1964,6 +1861,7 @@ impl AccountPool {
         self.write().reset_usage()
     }
 
+    #[cfg(test)]
     pub fn record_429(&self, account: &AccountId, retry_after: Option<Duration>, now: SystemTime) {
         self.write().record_429(account, retry_after, now);
     }
@@ -1982,16 +1880,19 @@ impl AccountPool {
             .record_429_classified(account, retry_after, model, now)
     }
 
+    #[cfg(test)]
     pub fn record_auth_failure(&self, account: &AccountId, status: Option<http::StatusCode>) {
         self.write().record_auth_failure(account, status);
     }
 
+    #[cfg(test)]
     pub fn update_credential(&self, account: &AccountId, credential: AccountCredential) {
         self.write().update_credential(account, credential);
     }
 
-    /// [`Self::record_auth_failure`] gated on the fingerprint the caller read
-    /// the failing credential with (`docs/keys-history/relogin-trace.md` B1):
+    /// Record an auth failure if the account still has the fingerprint the
+    /// caller read the failing credential with
+    /// (`docs/keys-history/relogin-trace.md` B1):
     /// a 401 — or a dead refresh token — earned by a credential a re-login has
     /// since RETIRED must not bench the account that re-login healed. Check and
     /// mutation happen under ONE write lock. Returns `false` when the failure
@@ -2015,7 +1916,7 @@ impl AccountPool {
         true
     }
 
-    /// [`Self::update_credential`] gated the same way (relogin-trace B2): a
+    /// Install a refreshed credential, gated the same way (relogin-trace B2): a
     /// refresh that started from the retired credential must not overwrite the
     /// one the re-login installed. Returns `false` when the refreshed
     /// credential was DISCARDED.
@@ -2100,8 +2001,7 @@ impl AccountPool {
                             // `PoolState::update_credential` does after a token
                             // refresh. Byte-identical credentials are no new
                             // evidence, so an unrelated reload never resurrects
-                            // a failed account; a non-auth `Errored` is not
-                            // something a credential can answer either.
+                            // a failed account.
                             if kept.health == AccountHealth::AuthFailed {
                                 kept.health = AccountHealth::Healthy;
                                 kept.auth_failure_status = None;
@@ -2530,12 +2430,17 @@ mod tests {
         let pool = AccountPool::new(&[oauth_account("a"), oauth_account("b")]);
         pool.evaluate(None, &params(), now());
         assert_eq!(
-            pool.evaluate_scoped(None, &params(), now(), select::RequestScope::Fable),
+            pool.evaluate_in(
+                &Lane::shared(None),
+                &params(),
+                now(),
+                select::RequestScope::Fable
+            ),
             Decision::Switch { to: id("a") },
             "fable slot seeds from the account current"
         );
         assert_eq!(
-            pool.lease_for_scoped(None, &params(), select::RequestScope::Fable)
+            pool.lease_in(&Lane::shared(None), &params(), select::RequestScope::Fable)
                 .expect("healthy current leases")
                 .id,
             id("a")
@@ -2543,19 +2448,24 @@ mod tests {
 
         pool.apply_paused(&std::collections::BTreeSet::from(["a".to_string()]));
         assert!(
-            pool.lease_for_scoped(None, &params(), select::RequestScope::Fable)
+            pool.lease_in(&Lane::shared(None), &params(), select::RequestScope::Fable)
                 .is_err(),
             "a paused fable current must refuse new leases"
         );
         // The fable-scope evaluation (now run by the periodic tick, issue
         // #121) moves the slot off the paused account…
         assert_eq!(
-            pool.evaluate_scoped(None, &params(), now(), select::RequestScope::Fable),
+            pool.evaluate_in(
+                &Lane::shared(None),
+                &params(),
+                now(),
+                select::RequestScope::Fable
+            ),
             Decision::Switch { to: id("b") }
         );
         // …and leases flow again.
         assert_eq!(
-            pool.lease_for_scoped(None, &params(), select::RequestScope::Fable)
+            pool.lease_in(&Lane::shared(None), &params(), select::RequestScope::Fable)
                 .expect("healed")
                 .id,
             id("b")
@@ -2573,17 +2483,22 @@ mod tests {
         // Make "b" clearly over the 7d ceiling — automatic selection would
         // never pick it, and the OLD manual switch would refuse it.
         pool.record_usage(&id("b"), &usage(Some(reading(1.0, NOW_SECS + 3600))), now());
-        pool.switch_to(&id("b"), &params(), now())
+        pool.switch_to_checked(&id("b"), None, &params(), now())
             .expect("operator override lands on an over-threshold account");
         // Pinned: the evaluation tick must NOT move off b, either scope.
         assert_eq!(pool.evaluate(None, &params(), now()), Decision::Stay);
         assert_eq!(
-            pool.evaluate_scoped(None, &params(), now(), select::RequestScope::Fable),
+            pool.evaluate_in(
+                &Lane::shared(None),
+                &params(),
+                now(),
+                select::RequestScope::Fable
+            ),
             Decision::Stay,
             "the fable slot followed the manual switch"
         );
         assert_eq!(
-            pool.lease_for_scoped(None, &params(), select::RequestScope::Fable)
+            pool.lease_in(&Lane::shared(None), &params(), select::RequestScope::Fable)
                 .expect("pinned account serves fable")
                 .id,
             id("b")
@@ -2604,7 +2519,8 @@ mod tests {
     fn pausing_a_pinned_account_clears_the_pin() {
         let pool = AccountPool::new(&[oauth_account("a"), oauth_account("b")]);
         pool.evaluate(None, &params(), now());
-        pool.switch_to(&id("b"), &params(), now()).expect("switch");
+        pool.switch_to_checked(&id("b"), None, &params(), now())
+            .expect("switch");
         // Pause b: the pin is hard-blocked AND cleared; the next evaluation
         // moves off b.
         pool.apply_paused(&std::collections::BTreeSet::from(["b".to_string()]));
@@ -2631,7 +2547,8 @@ mod tests {
         let pool = AccountPool::new(&[oauth_account("a"), oauth_account("b")]);
         pool.evaluate(None, &params(), now());
         pool.record_usage(&id("b"), &usage(Some(reading(1.0, NOW_SECS + 3600))), now());
-        pool.switch_to(&id("b"), &params(), now()).expect("switch");
+        pool.switch_to_checked(&id("b"), None, &params(), now())
+            .expect("switch");
         let later = now() + MANUAL_PIN_DURATION + Duration::from_secs(1);
         assert_eq!(
             pool.evaluate(None, &params(), later),
@@ -3287,14 +3204,16 @@ mod tests {
     }
 
     #[test]
-    fn cooldown_scope_matches_label_is_case_insensitive() {
-        let fable = CooldownScope::ModelScoped("Fable".into());
-        assert!(fable.matches_label("fable"));
-        assert!(fable.matches_label("FABLE"));
-        assert!(!fable.matches_label("Opus"));
-        assert_eq!(fable.label(), Some("Fable"));
-        assert_eq!(CooldownScope::AccountWide.label(), None);
-        assert!(!CooldownScope::AccountWide.matches_label("Fable"));
+    fn a_scoped_cooldown_parks_its_label_in_any_case() {
+        let fable = ModelScopedCooldown {
+            label: "Fable".into(),
+            until: now(),
+            set_at: now(),
+            reason: Cooldown429Reason::FableObservedCritical,
+        };
+        assert!(fable.parks("fable"));
+        assert!(fable.parks("FABLE"));
+        assert!(!fable.parks("Opus"));
     }
 
     #[test]
@@ -3328,7 +3247,9 @@ mod tests {
     }
 
     fn snap_legacy(pool: &AccountPool) -> Option<AccountId> {
-        pool.snapshot().legacy_current().cloned()
+        pool.snapshot()
+            .current_in(&Lane::shared(None), select::RequestScope::NonFable)
+            .cloned()
     }
 
     #[test]
@@ -3338,7 +3259,14 @@ mod tests {
             .current
             .insert(LaneSlot::shared(LEGACY_GROUP), id("a"));
         let err = state
-            .commit_switch(None, None, &id("b"), &params(), now())
+            .commit_switch_in(
+                &Lane::shared(None),
+                None,
+                &id("b"),
+                &params(),
+                now(),
+                select::RequestScope::NonFable,
+            )
             .unwrap_err();
         assert_eq!(
             err,
@@ -3353,7 +3281,14 @@ mod tests {
     fn commit_switch_rejects_unknown_target() {
         let mut state = PoolState::from_accounts(&[oauth_account("a")]);
         let err = state
-            .commit_switch(None, None, &id("ghost"), &params(), now())
+            .commit_switch_in(
+                &Lane::shared(None),
+                None,
+                &id("ghost"),
+                &params(),
+                now(),
+                select::RequestScope::NonFable,
+            )
             .unwrap_err();
         assert_eq!(err, SwitchError::UnknownAccount(id("ghost")));
     }
@@ -3364,7 +3299,14 @@ mod tests {
         // Target b 429s between selection and commit.
         state.record_429(&id("b"), Some(Duration::from_secs(60)), now());
         let err = state
-            .commit_switch(None, None, &id("b"), &params(), now())
+            .commit_switch_in(
+                &Lane::shared(None),
+                None,
+                &id("b"),
+                &params(),
+                now(),
+                select::RequestScope::NonFable,
+            )
             .unwrap_err();
         assert_eq!(
             err,
@@ -3384,7 +3326,14 @@ mod tests {
             .insert(LaneSlot::shared(LEGACY_GROUP), id("a"));
         let current = legacy(&state);
         state
-            .commit_switch(None, current.as_ref(), &id("b"), &params(), now())
+            .commit_switch_in(
+                &Lane::shared(None),
+                current.as_ref(),
+                &id("b"),
+                &params(),
+                now(),
+                select::RequestScope::NonFable,
+            )
             .unwrap();
         assert_eq!(legacy(&state), Some(id("b")));
     }
@@ -3402,8 +3351,8 @@ mod tests {
         // The fable slot starts empty, so the Fable CAS expects None (NOT "a") —
         // the non-Fable current does not block a first Fable pick.
         state
-            .commit_switch_scoped(
-                None,
+            .commit_switch_in(
+                &Lane::shared(None),
                 None,
                 &id("b"),
                 &params(),
@@ -3431,7 +3380,14 @@ mod tests {
             .fable_current
             .insert(LaneSlot::shared(LEGACY_GROUP), id("a"));
         state
-            .commit_switch(None, None, &id("b"), &params(), now())
+            .commit_switch_in(
+                &Lane::shared(None),
+                None,
+                &id("b"),
+                &params(),
+                now(),
+                select::RequestScope::NonFable,
+            )
             .expect("non-Fable commit succeeds against the empty non-Fable slot");
         assert_eq!(
             legacy(&state),
@@ -3485,7 +3441,13 @@ mod tests {
             }
         );
         assert!(snap_legacy(&pool).is_none());
-        assert!(pool.lease_for(None, &params()).is_err());
+        assert!(pool
+            .lease_in(
+                &Lane::shared(None),
+                &params(),
+                select::RequestScope::NonFable
+            )
+            .is_err());
         // After the park expires the account is selectable again.
         assert_eq!(
             pool.evaluate(None, &params(), at(NOW_SECS + 3)),
@@ -3500,12 +3462,15 @@ mod tests {
         assert_eq!(snap_legacy(&pool), Some(id("a")));
 
         // Eligible target: manual switch commits.
-        pool.switch_to(&id("b"), &params(), now()).unwrap();
+        pool.switch_to_checked(&id("b"), None, &params(), now())
+            .unwrap();
         assert_eq!(snap_legacy(&pool), Some(id("b")));
 
         // Ineligible target (parked by a 429): refused, current unchanged.
         pool.record_429(&id("a"), Some(Duration::from_secs(60)), now());
-        let err = pool.switch_to(&id("a"), &params(), now()).unwrap_err();
+        let err = pool
+            .switch_to_checked(&id("a"), None, &params(), now())
+            .unwrap_err();
         assert_eq!(
             err,
             SwitchError::TargetIneligible {
@@ -3516,7 +3481,9 @@ mod tests {
         assert_eq!(snap_legacy(&pool), Some(id("b")));
 
         // Unknown target: refused.
-        let err = pool.switch_to(&id("ghost"), &params(), now()).unwrap_err();
+        let err = pool
+            .switch_to_checked(&id("ghost"), None, &params(), now())
+            .unwrap_err();
         assert_eq!(err, SwitchError::UnknownAccount(id("ghost")));
     }
 
@@ -3524,10 +3491,17 @@ mod tests {
     fn switch_to_does_not_cancel_in_flight_leases() {
         let pool = AccountPool::new(&[oauth_account("a"), oauth_account("b")]);
         pool.evaluate(None, &params(), now());
-        let lease = pool.lease_for(None, &params()).unwrap();
+        let lease = pool
+            .lease_in(
+                &Lane::shared(None),
+                &params(),
+                select::RequestScope::NonFable,
+            )
+            .unwrap();
         assert_eq!(lease.account_id(), &id("a"));
 
-        pool.switch_to(&id("b"), &params(), now()).unwrap();
+        pool.switch_to_checked(&id("b"), None, &params(), now())
+            .unwrap();
         assert_eq!(snap_legacy(&pool), Some(id("b")));
         assert_eq!(
             pool.snapshot().accounts[0].in_flight,
@@ -3542,7 +3516,13 @@ mod tests {
     fn lease_pins_credential_across_switch_and_refresh() {
         let pool = AccountPool::new(&[oauth_account("a"), oauth_account("b")]);
         pool.evaluate(None, &params(), now());
-        let lease = pool.lease_for(None, &params()).unwrap();
+        let lease = pool
+            .lease_in(
+                &Lane::shared(None),
+                &params(),
+                select::RequestScope::NonFable,
+            )
+            .unwrap();
         assert_eq!(lease.account_id(), &id("a"));
         assert_eq!(pool.snapshot().accounts[0].in_flight, 1);
 
@@ -3583,7 +3563,13 @@ mod tests {
     fn lease_for_without_selection_reports_the_park() {
         let pool = AccountPool::new(&[oauth_account("a")]);
         pool.record_429(&id("a"), Some(Duration::from_secs(3600)), SystemTime::now());
-        let err = pool.lease_for(None, &params()).unwrap_err();
+        let err = pool
+            .lease_in(
+                &Lane::shared(None),
+                &params(),
+                select::RequestScope::NonFable,
+            )
+            .unwrap_err();
         assert!(
             matches!(
                 err.kind,
@@ -3603,7 +3589,13 @@ mod tests {
         pool.evaluate(None, &params(), now());
         // Park far in the future relative to the real clock used by lease_for.
         pool.record_429(&id("a"), Some(Duration::from_secs(3600)), SystemTime::now());
-        assert!(pool.lease_for(None, &params()).is_err());
+        assert!(pool
+            .lease_in(
+                &Lane::shared(None),
+                &params(),
+                select::RequestScope::NonFable
+            )
+            .is_err());
     }
 
     #[test]
@@ -3617,7 +3609,9 @@ mod tests {
         pool.reload_accounts(&[oauth_account("b"), oauth_account("c")]);
         let snapshot = pool.snapshot();
         assert!(
-            snapshot.legacy_current().is_none(),
+            snapshot
+                .current_in(&Lane::shared(None), select::RequestScope::NonFable)
+                .is_none(),
             "removed current is cleared"
         );
         let b = snapshot.accounts.iter().find(|a| a.id == id("b")).unwrap();
@@ -3670,23 +3664,6 @@ mod tests {
         assert!(
             !pool.snapshot().accounts[0].healthy,
             "byte-identical credentials are not a re-login"
-        );
-    }
-
-    /// A non-auth `Errored` account is not healed either: only `AuthFailed` is
-    /// the failure a new credential answers (same rule as
-    /// [`PoolState::update_credential`]).
-    #[test]
-    fn reload_with_changed_credential_keeps_non_auth_error() {
-        let pool = AccountPool::new(&[oauth_account("a")]);
-        pool.write().accounts[0].health = AccountHealth::Errored("upstream 500".into());
-
-        pool.reload_accounts(&[oauth_account_with_token("a", "at-a-relogin")]);
-
-        assert_eq!(
-            pool.read().accounts[0].health,
-            AccountHealth::Errored("upstream 500".into()),
-            "a credential swap says nothing about a non-auth error"
         );
     }
 
@@ -4068,7 +4045,13 @@ mod tests {
     fn lease_pins_the_fingerprint_of_the_credential_it_carries() {
         let pool = AccountPool::new(&[oauth_account("a")]);
         pool.evaluate(None, &params(), now());
-        let lease = pool.lease_for(None, &params()).expect("lease");
+        let lease = pool
+            .lease_in(
+                &Lane::shared(None),
+                &params(),
+                select::RequestScope::NonFable,
+            )
+            .expect("lease");
         assert_eq!(
             Some(lease.fingerprint()),
             pool.fingerprint(&id("a")).as_ref(),
@@ -4118,7 +4101,13 @@ mod tests {
     fn reload_with_changed_credential_keeps_leases_and_invalidates_generation() {
         let pool = AccountPool::new(&[oauth_account("a")]);
         pool.evaluate(None, &params(), now());
-        let lease = pool.lease_for(None, &params()).expect("lease");
+        let lease = pool
+            .lease_in(
+                &Lane::shared(None),
+                &params(),
+                select::RequestScope::NonFable,
+            )
+            .expect("lease");
         let before = pool.fingerprint(&id("a")).expect("fingerprint");
         pool.record_auth_failure(&id("a"), None);
 
@@ -4199,7 +4188,11 @@ mod tests {
         );
         // Lease for the codex group returns the codex account.
         let lease = pool
-            .lease_for(Some(BackendGroup::Codex), &params())
+            .lease_in(
+                &Lane::shared(Some(BackendGroup::Codex)),
+                &params(),
+                select::RequestScope::NonFable,
+            )
             .unwrap();
         assert_eq!(lease.account_id(), &id("cx"));
     }
@@ -4213,7 +4206,11 @@ mod tests {
             Decision::Exhausted { retry_after: None }
         );
         assert!(pool
-            .lease_for(Some(BackendGroup::Codex), &params())
+            .lease_in(
+                &Lane::shared(Some(BackendGroup::Codex)),
+                &params(),
+                select::RequestScope::NonFable
+            )
             .is_err());
         // The claude group is unaffected.
         assert_eq!(
@@ -4228,7 +4225,8 @@ mod tests {
         pool.evaluate(Some(BackendGroup::Claude), &params(), now());
         // Manually switching to the codex account sets the CODEX slot, leaving
         // the claude slot intact.
-        pool.switch_to(&id("cx"), &params(), now()).unwrap();
+        pool.switch_to_checked(&id("cx"), None, &params(), now())
+            .unwrap();
         let snapshot = pool.snapshot();
         assert_eq!(
             snapshot.current_for_group(BackendGroup::Claude),
@@ -4332,7 +4330,11 @@ mod tests {
         assert_eq!(lease.lane(), &lent);
         drop(lease);
         let lease = pool
-            .lease_for(Some(BackendGroup::Claude), &params())
+            .lease_in(
+                &Lane::shared(Some(BackendGroup::Claude)),
+                &params(),
+                select::RequestScope::NonFable,
+            )
             .expect("the shared lane leases its current");
         assert_eq!(lease.account_id(), &id("a"));
         assert_eq!(lease.lane(), &shared);
@@ -4356,7 +4358,14 @@ mod tests {
         let shared = Lane::shared(None);
         let lent = Lane::new(None, key_pool());
         state
-            .commit_switch(None, None, &id("a"), &params(), now())
+            .commit_switch_in(
+                &Lane::shared(None),
+                None,
+                &id("a"),
+                &params(),
+                now(),
+                select::RequestScope::NonFable,
+            )
             .expect("shared lane commit");
         state
             .commit_switch_in(
@@ -4378,7 +4387,7 @@ mod tests {
         let pool = AccountPool::new(&[oauth_account("a"), oauth_account("k")]);
         move_to(&pool, "k", key_pool());
         pool.evaluate(Some(BackendGroup::Claude), &params(), now());
-        pool.switch_to(&id("k"), &params(), now())
+        pool.switch_to_checked(&id("k"), None, &params(), now())
             .expect("switch to a key-pool account");
         let snapshot = pool.snapshot();
         let lent = Lane::new(Some(BackendGroup::Claude), key_pool());
@@ -4400,7 +4409,7 @@ mod tests {
             Some(&id("a"))
         );
         assert!(snapshot
-            .manual_pin_for(Some(BackendGroup::Claude))
+            .manual_pin_in(&Lane::shared(Some(BackendGroup::Claude)))
             .is_none());
     }
 
@@ -4497,7 +4506,7 @@ mod tests {
         pool.evaluate_in(&shared, &params(), now(), select::RequestScope::NonFable);
         pool.evaluate_in(&lent, &params(), now(), select::RequestScope::NonFable);
         pool.evaluate_in(&lent, &params(), now(), select::RequestScope::Fable);
-        pool.switch_to(&id("k"), &params(), now())
+        pool.switch_to_checked(&id("k"), None, &params(), now())
             .expect("pin the key lane");
         let snapshot = pool.snapshot();
         assert_eq!(
@@ -4546,9 +4555,17 @@ mod tests {
     fn apply_pools_keeps_a_legacy_slot_holding_another_group() {
         let pool = AccountPool::new(&[codex_account("cx")]);
         pool.evaluate(None, &params(), now());
-        assert_eq!(pool.snapshot().legacy_current(), Some(&id("cx")));
+        assert_eq!(
+            pool.snapshot()
+                .current_in(&Lane::shared(None), select::RequestScope::NonFable),
+            Some(&id("cx"))
+        );
         pool.apply_pools(&BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new());
-        assert_eq!(pool.snapshot().legacy_current(), Some(&id("cx")));
+        assert_eq!(
+            pool.snapshot()
+                .current_in(&Lane::shared(None), select::RequestScope::NonFable),
+            Some(&id("cx"))
+        );
     }
 
     // ---- read surfaces (`.prd/28` W18) ----
@@ -4650,7 +4667,7 @@ mod tests {
             pool.apply_pools(&BTreeMap::new(), &assigned, &live_keys(&["k-1"]));
         };
         lend_l_until(None);
-        pool.switch_to(&id("l"), &params(), SystemTime::now())
+        pool.switch_to_checked(&id("l"), None, &params(), SystemTime::now())
             .expect("pin l in its key lane");
         let lease = pool
             .lease_in(&lane, &params(), non_fable)
@@ -4697,7 +4714,7 @@ mod tests {
             "the pin no longer holds it"
         );
         assert_eq!(
-            pool.switch_to(&id("l"), &params(), SystemTime::now()),
+            pool.switch_to_checked(&id("l"), None, &params(), SystemTime::now()),
             Err(SwitchError::TargetIneligible {
                 account: id("l"),
                 reason: IneligibleReason::LendEnded,

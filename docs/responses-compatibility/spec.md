@@ -183,6 +183,40 @@ A tool entry with no `name` is refused. Dropping it (the old behavior) leaves th
 believing in a capability that silently does not exist; llmux cannot forward or execute a
 server-side tool, and will not invent one.
 
+**Deferred tools (since 2026-12-28).** Claude Code names most of its tools in the text only.
+When the model needs one, it calls `ToolSearch`; the next request then has the tool in `tools`
+with `defer_loading: true` and a `tool_reference` to it in the search result. A deferred tool
+goes upstream from the reference on, once:
+
+| Backend | A loaded tool | Why |
+| --- | --- | --- |
+| Codex | an [`additional_tools`](https://developers.openai.com/api/docs/guides/tools-tool-search) item after the results that loaded it | `tools` stays as it was, so the earlier reasoning and the cached prompt stay valid |
+| Grok | the end of `tools` | xAI has deferred tools for alpha users only ([one report](https://github.com/deepnoodle-ai/dashi/issues/421), 2026-12-02) |
+
+The result reads `Loaded: <name>`. A reference to a tool that is not in `tools` is a 400, and
+a deferred tool that nothing refers to is not sent (Claude Code adds such a placeholder).
+With Anthropic's server-side search (`tool_search_tool_*`) in `tools`, every tool is sent from
+the start: nothing here could run that search.
+After a compaction no reference is left. Claude Code then tells the model to load the tool
+again (2.1.358, local mock, 2026-12-28).
+
+Before, llmux refused the reference with a 400. Claude Code 2.1.358 tried again a few times, then
+turned its tool search off for the session: it put every tool in `tools` and rewrote the first
+message. The same task on the live gateway (`gpt-6.2-sol`, six requests, one run each):
+
+| | Before | Now |
+| --- | --- | --- |
+| Refused requests | 3 | 0 |
+| Reasoning items kept | 4 of 12 | 15 of 15 |
+| Input tokens not read from the cache | 23,844 | 7,071 |
+| Input of the last request (11 deferred tools) | 17,252 | 11,006 |
+
+A synthetic loop on 2026-12-28 loaded a tool this way and called it on every Codex model of
+the catalog, `gpt-5.6-luna` to `gpt-6.3-astra`, with its reasoning and cache kept. With the
+tool added to `tools` instead, `gpt-6.2-sol` dropped its reasoning (`prefix_mismatch`). Tests:
+`a_deferred_tool_enters_a_codex_conversation_where_it_was_loaded` and
+`a_deferred_tool_joins_groks_tools_once_it_is_loaded`. Not tried on the live Grok gateway.
+
 ### R3 — `max_tokens`
 
 Codex cannot take an output cap at all (the 400 above), so the field is omitted and named
@@ -210,8 +244,11 @@ the client and takes it back:
    `adaptive`), each reasoning item that carries `encrypted_content` becomes one `thinking`
    block at the item's position: empty `thinking`, and `signature`
    `llmux-rs1:<codex|grok>:<encrypted_content>`, streamed as a `signature_delta` before the
-   block closes and present in the non-stream aggregate. A client that did not ask for
-   thinking gets no thinking block, as on the Anthropic API.
+   block closes and present in the non-stream aggregate. The ciphertext is the finished
+   item's (`response.output_item.done`, or the terminal `output`): on Codex the announced one
+   does not hold the reasoning ([below](#the-announced-copy-is-empty-2026-12-28)), and it
+   counts only when no other one comes. A client that did not ask for thinking gets no
+   thinking block, as on the Anthropic API.
 2. **Request.** An assistant `thinking` block whose signature carries THIS backend's
    ciphertext goes upstream as `{"type":"reasoning","summary":[],"encrypted_content":…}` at
    its position, before the call it reasoned about. Every other `thinking` /
@@ -234,7 +271,7 @@ tool result.
 | reasoning replayed (with or without the item `id`) | `quincunx` ×3, 0 new reasoning tokens | `narthex` ×2, 41 and 74 reasoning tokens |
 | reasoning not replayed (before this change) | `oubliette`, then `orrery`: invented each time, 33 reasoning tokens | `catafalque`, then `apricity`; 631 and 1,494 reasoning tokens |
 | replayed to another model (`gpt-6-sol`, `gpt-6.1-sol`) | used (`quincunx`) | not probed |
-| replayed under another codex account | 200, silently ignored (same input tokens as no replay) | not probed |
+| replayed under another codex account | 200, ignored (same input tokens as no replay; `organization_mismatch` in the answer, 2026-12-28); since 2026-12-28 llmux [keeps the conversation on its account](../schedulers.md#conversations-kept-on-their-account) | not probed |
 
 A second codex probe removes word-choice bias: turn 1 picks a random 8-digit number in its
 reasoning. Replayed, turn 2 answered `58392017` three times out of three with 0 new
@@ -253,6 +290,37 @@ reasoning tokens, and still counted after a later user message (codex probe, sam
 the same as the codex CLI, which replays every reasoning item, and as Claude itself under
 `keep: "all"`. The ciphertext is ~8K characters per turn (median 7,928 over 91 codex
 items); the local `count_tokens` estimate skips `signature` values so it is not inflated.
+
+#### The announced copy is empty (2026-12-28)
+
+Codex sends the ciphertext of a reasoning item twice: when it announces the item
+(`response.output_item.added`) and when the item is finished (`response.output_item.done`).
+They are not the same. In 67 recorded answers all 53 items differed: the announced copy was
+1,508 characters every time, the finished one longer. Sent back in a small tool loop on the
+live gateway (medium effort, one run per model), only the finished copy carries the
+reasoning:
+
+| Model | Announced copy sent back | Finished copy sent back |
+| --- | --- | --- |
+| `gpt-6.3-astra` | removed, `prefix_mismatch`; 93 new reasoning tokens | kept; 0 |
+| `gpt-6.2-astra` | removed, `prefix_mismatch`; 115 | kept; 10 |
+| `gpt-6.2-sol` | removed, `prefix_mismatch`; 125 | kept; 0 |
+| `gpt-6.1-sol` | accepted, but 72 input tokens short; 100 | kept; 14 |
+| `gpt-6.1-terra` | accepted, but 70 short; 91 | kept; 0 |
+| `gpt-6-astra` | accepted, but 81 short; 109, and another answer (251, not 227) | kept; 10 |
+| `gpt-6-luna` | accepted, but 54 short; 112 | kept; 0 |
+| `gpt-5.6-sol` | accepted, but 89 short; 65 | kept; 0 |
+
+From b9298cd (2026-11-10) until 2026-12-28 llmux signed the block with the announced copy, so
+a Claude Code turn on Codex began every step without its earlier reasoning. Codex answers 200
+either way. The announcement now only keeps the block's place among the items
+(`reasoning_is_signed_by_its_finished_item`), and the live run with Claude Code 2.1.358
+shows every item kept, also after a [tool search](#r2--tools).
+
+**What Codex left out is logged.** A finished answer lists it in `input_transformations`.
+llmux logs `codex did not read reasoning this request sent back` with the reasons:
+`prefix_mismatch` (the history before the item changed), `organization_mismatch` (another
+account), or [another one from OpenAI's list](https://developers.openai.com/api/docs/guides/reasoning).
 
 **`prompt_cache_key` and `session-id` are keyed by the shared prefix (issue #240,
 2026-11-10).** codex sends one key as both — the codex CLI's source notes that "ChatGPT
@@ -431,6 +499,14 @@ upstream body of #12873.
 | --- | --- | --- |
 | folded (before) | 26,524 → 26,910 chars | 22,016 / 73,303 (30.0%) |
 | in place (after) | 2,756 → 2,756 chars | 72,704 / 73,295 (99.2%) |
+
+**Moving them was tried and brings no better answers (2026-12-28).** Claude Code puts a note of
+2,200 tokens (environment, skills) behind the user's first words; the Codex CLI puts such notes
+before them. `gpt-6.2-sol` answered four questions that it had to work out without tools: 45 of
+60 right in place, 45 of 60 with the user's words last. Subagents then began less often with a
+skill from that note which the task did not need (19 of 46 against 39 of 46).
+[A Claude Code setting](../provider-compatibility.md#compared-with-the-native-codex-client)
+stops that altogether, so the order stays the client's.
 
 Gemini carries the same messages as tagged user text (no operator role in `contents`):
 [`gemini/spec.md`](../gemini/spec.md) §R3.
