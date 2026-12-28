@@ -1041,6 +1041,7 @@ These are **subscription gateways**, not the public OpenAI or xAI API: Codex use
 | URL images, other media, unknown content blocks | Local HTTP 400; never fetched or silently dropped | Same |
 | `tool_choice` | `auto` → `"auto"`; `any` → `"required"`; `none` → `"none"`; `tool{name}` → `{"type":"function","name":name}` | Same |
 | Absent/empty tools | Omit `tools`, `tool_choice`, and `parallel_tool_calls` together (`auto`/`none` are vacuous) | Same |
+| Deferred tools (`defer_loading`; Claude Code's tool search) | Sent from the `tool_reference` that loads them on, as an `additional_tools` item in place, so earlier reasoning and the cached prompt stay valid ([details](responses-compatibility/spec.md#r2--tools)) | Sent from then on at the end of `tools` |
 | Positive-integer `max_tokens` | Omitted upstream; omission/warning `max_tokens`; strict mode returns 400 | Forwarded unchanged as `max_output_tokens`; warning `max_tokens_semantics`; strict mode returns 400 |
 | Prior assistant `thinking` / `redacted_thinking` | A block llmux signed `llmux-rs1:codex:` (Codex's own reasoning) is replayed as a `reasoning` item in place; any other is omitted with matching omission/warning names, and strict mode returns 400 | Same, for `llmux-rs1:grok:` |
 | Top-level `thinking` configuration | Validate shape, then omit with `thinking_config` omission/warning; strict mode returns 400 | Same |

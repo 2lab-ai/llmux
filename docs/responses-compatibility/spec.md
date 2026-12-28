@@ -183,6 +183,36 @@ A tool entry with no `name` is refused. Dropping it (the old behavior) leaves th
 believing in a capability that silently does not exist; llmux cannot forward or execute a
 server-side tool, and will not invent one.
 
+**Deferred tools (since 2026-12-28).** Claude Code names most of its tools in the text only.
+When the model needs one, it calls `ToolSearch`; the next request then has the tool in `tools`
+with `defer_loading: true` and a `tool_reference` to it in the search result. A deferred tool
+goes upstream from the reference on, once:
+
+| Backend | A loaded tool | Why |
+| --- | --- | --- |
+| Codex | an [`additional_tools`](https://developers.openai.com/api/docs/guides/tools-tool-search) item after the results that loaded it | `tools` stays as it was, so the earlier reasoning and the cached prompt stay valid |
+| Grok | the end of `tools` | xAI has deferred tools for alpha users only ([one report](https://github.com/deepnoodle-ai/dashi/issues/421), 2026-12-02) |
+
+The result reads `Loaded: <name>`. A reference to a tool that is not in `tools` is a 400, and
+a deferred tool that nothing refers to is not sent (Claude Code adds such a placeholder).
+
+Before, llmux refused the reference with a 400. Claude Code 2.1.358 tried again a few times, then
+turned its tool search off for the session: it put every tool in `tools` and rewrote the first
+message. The same task on the live gateway (`gpt-6.2-sol`, six requests, one run each):
+
+| | Before | Now |
+| --- | --- | --- |
+| Refused requests | 3 | 0 |
+| Reasoning items kept | 4 of 12 | 15 of 15 |
+| Input tokens not read from the cache | 23,844 | 7,071 |
+| Input of the last request (11 deferred tools) | 17,252 | 11,006 |
+
+A synthetic loop on 2026-12-28 loaded a tool this way and called it on every Codex model of
+the catalog, `gpt-5.6-luna` to `gpt-6.3-astra`, with its reasoning and cache kept. With the
+tool added to `tools` instead, `gpt-6.2-sol` dropped its reasoning (`prefix_mismatch`). Tests:
+`a_deferred_tool_enters_a_codex_conversation_where_it_was_loaded` and
+`a_deferred_tool_joins_groks_tools_once_it_is_loaded`. Not tried on the live Grok gateway.
+
 ### R3 — `max_tokens`
 
 Codex cannot take an output cap at all (the 400 above), so the field is omitted and named
@@ -281,7 +311,7 @@ From b9298cd (2026-11-10) until 2026-12-28 llmux signed the block with the annou
 a Claude Code turn on Codex began every step without its earlier reasoning. Codex answers 200
 either way. The announcement now only keeps the block's place among the items
 (`reasoning_is_signed_by_its_finished_item`), and the live run with Claude Code 2.1.358
-shows every item kept, also after a tool search.
+shows every item kept, also after a [tool search](#r2--tools).
 
 **What Codex left out is logged.** A finished answer lists it in `input_transformations`.
 llmux logs `codex did not read reasoning this request sent back` with the reasons:
