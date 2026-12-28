@@ -197,6 +197,7 @@ fn relay_stream(
 ) -> Response {
     let account = lease.account_id().clone();
     let status = response.status();
+    ctx.note_answer(response.headers());
     let relay = ctx.take_relay_capture(state, &account, status, &headers);
     let delivery = relay.activity.delivery.clone();
     // A thread goes on only from an answer that was read to its end.
@@ -234,7 +235,7 @@ fn relay_stream(
             relay.finish(lease, end);
         },
     );
-    answer(status, headers, body, delivery)
+    (status, headers, delivery.map(axum::Extension), body).into_response()
 }
 
 /// Read to its end before the client gets any of it, so that the log, the usage
@@ -249,6 +250,7 @@ async fn relay_whole(
 ) -> Response {
     let account = lease.account_id();
     let status = response.status();
+    let upstream_headers = response.headers().clone();
     let bytes = match response.bytes().await {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -280,26 +282,11 @@ async fn relay_whole(
         body_excerpt(&bytes)
     ));
     ctx.flush_log(state);
+    ctx.note_answer(&upstream_headers);
     ctx.store_raw(state, status, &headers, &bytes, bytes.as_ref().into());
     ctx.emit_finished(state, Some(account), status, Some(usage));
     drop(lease);
-    answer(status, headers, axum::body::Body::from(bytes), None)
-}
-
-/// `delivery` goes to `ingress::adapt` with the answer.
-fn answer(
-    status: StatusCode,
-    headers: HeaderMap,
-    body: axum::body::Body,
-    delivery: Option<ReturnActivity>,
-) -> Response {
-    let mut out = Response::new(body);
-    if let Some(delivery) = delivery {
-        out.extensions_mut().insert(delivery);
-    }
-    *out.status_mut() = status;
-    *out.headers_mut() = headers;
-    out
+    (status, headers, axum::body::Body::from(bytes)).into_response()
 }
 
 /// An answer in another protocol than the client's, with what its three ways back
@@ -357,10 +344,14 @@ pub(super) async fn relay_translate(
         format_headers(response.headers())
     ));
     let monitor = ctx.auto_classifier.as_ref().is_some_and(|r| r.is_monitor());
+    // The record of a native client has the answer as it is after this conversion.
+    if ctx.native.is_none() {
+        ctx.note_answer(response.headers());
+    }
     // What this request lost in translation.
     let mut headers = HeaderMap::new();
     apply_compatibility_headers(&mut headers, ctx.compatibility.as_ref());
-    headers.extend(quota_headers(ctx, response.headers()));
+    add_quota_headers(&mut headers, ctx, response.headers());
     let conversion = Conversion {
         state,
         ctx,
@@ -379,25 +370,24 @@ pub(super) async fn relay_translate(
 }
 
 /// The limits a codex answer to a quota ping came with, for the client that asked.
-fn quota_headers(ctx: &ForwardContext, upstream: &HeaderMap) -> HeaderMap {
-    let mut headers = HeaderMap::new();
+fn add_quota_headers(headers: &mut HeaderMap, ctx: &ForwardContext, upstream: &HeaderMap) {
     let codex = ctx
         .auto_classifier
         .as_ref()
         .is_some_and(|r| r.group() == BackendGroup::Codex);
-    if codex && ctx.kind.as_deref() == Some("quota") {
-        for (name, value) in upstream {
-            if name.as_str().starts_with("x-codex-") {
-                headers.insert(name.clone(), value.clone());
-            }
-        }
-        headers.insert("x-llmux-quota-source", HeaderValue::from_static("codex"));
-        headers.insert(
-            "x-llmux-quota-mode",
-            HeaderValue::from_static("availability"),
-        );
+    if !codex || ctx.kind.as_deref() != Some("quota") {
+        return;
     }
-    headers
+    for (name, value) in upstream {
+        if name.as_str().starts_with("x-codex-") {
+            headers.insert(name.clone(), value.clone());
+        }
+    }
+    headers.insert("x-llmux-quota-source", HeaderValue::from_static("codex"));
+    headers.insert(
+        "x-llmux-quota-mode",
+        HeaderValue::from_static("availability"),
+    );
 }
 
 impl Conversion<'_> {
@@ -475,16 +465,14 @@ impl Conversion<'_> {
             lease,
             served,
             trace,
-            headers: extra,
+            mut headers,
         } = self;
         let account = lease.account_id();
-        let mut headers = HeaderMap::new();
         headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/event-stream"),
         );
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        headers.extend(extra);
         let relay = ctx.take_relay_capture(state, account, StatusCode::OK, &headers);
         let delivery = relay.activity.delivery.clone();
         let body = sse::transform_body(
@@ -515,7 +503,7 @@ impl Conversion<'_> {
                 relay.finish(lease, end);
             },
         );
-        answer(StatusCode::OK, headers, body, delivery)
+        (headers, delivery.map(axum::Extension), body).into_response()
     }
 
     /// The whole upstream stream through the converter, then one Messages JSON.
@@ -526,14 +514,14 @@ impl Conversion<'_> {
             lease,
             served,
             trace,
-            headers: extra,
+            mut headers,
         } = self;
         let account = lease.account_id();
         let monitor = ctx.auto_classifier.as_ref().is_some_and(|r| r.is_monitor());
         let mut converter = translate_converter(state, ctx, served);
         let mut note_reasoning = ctx.note_reasoning(state, account);
-        let raw = ctx.relay_exchange(state);
-        let mut received = RawCapture::new(raw.as_ref().map_or(0, |raw| raw.max_body));
+        let max_body = state.config.raw_io.max_body_bytes;
+        let mut received = RawCapture::new(ctx.raw_io_path(state).map_or(0, |_| max_body));
         let mut events = sse::EventBuffer::new();
         let mut timing = StreamTiming::default();
         let mut stream = Box::pin(response.bytes_stream());
@@ -618,14 +606,16 @@ impl Conversion<'_> {
                 } else {
                     ("application/json", message.to_string())
                 };
-                let mut headers = HeaderMap::new();
                 headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.extend(extra);
-                if let Some(raw) = raw {
-                    let sent = redacted_header_pairs(&headers);
-                    raw.finish(StatusCode::OK, sent, body.as_bytes(), &received);
-                }
-                answer(StatusCode::OK, headers, axum::body::Body::from(body), None)
+                let delivered = body.as_bytes();
+                ctx.store_raw(
+                    state,
+                    StatusCode::OK,
+                    &headers,
+                    delivered,
+                    (&received).into(),
+                );
+                (headers, axum::body::Body::from(body)).into_response()
             }
             None => {
                 let message = error_message

@@ -136,6 +136,11 @@ Besides a normal completion:
 - **Another refusal by Codex.** `invalid_prompt`, the policy codes and the
   audio codes are `invalid_request_error` too. Claude Code shows the reason at
   once instead of resending the request.
+- **An error instead of an answer.** It has the shape of the client's protocol,
+  the provider's words and status, and its `retry-after`. Credentials in it are
+  masked. An error page that is no JSON is quoted, up to 2,000 characters; until
+  2026-12-29 a Responses client only read "llmux upstream failure" there. The
+  message names the provider that served, also for Grok and Gemini.
 - **A request that llmux cannot send.** When the request is at fault, the client
   gets a 400 that names the field. When llmux is, as with a stored credential
   that does not fit into a header, it gets a 502 `proxy_error`. Until 2026-12-29

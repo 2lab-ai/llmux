@@ -33,7 +33,7 @@ use super::gemini_project::{self, GeminiProject};
 use super::ingress;
 use super::logging::{error_chain, BODY_LOG_LIMIT};
 use super::progress;
-use super::raw_io::{Exchange, UpstreamLeg};
+use super::raw_io::{Exchange, KeptBody, UpstreamLeg};
 use super::server::AppState;
 use super::sse::{self, SseTransform as _};
 use super::threads;
@@ -609,6 +609,7 @@ impl ForwardContext {
     /// The raw record of this exchange, up to its answer.
     fn exchange(&mut self, state: &AppState) -> Option<Exchange> {
         let path = self.raw_io_path(state)?.to_path_buf();
+        let max_body = state.config.raw_io.max_body_bytes;
         let FinishedMeta { group, model, .. } = self.finished_meta(state);
         let account = self.sent_to.as_ref();
         Some(Exchange {
@@ -619,9 +620,9 @@ impl ForwardContext {
             account: account.map(|a| a.0.clone()),
             pool: self.pool_of(account),
             started: self.started,
-            request: self.ingress_body.clone(),
+            request: KeptBody::of(&self.ingress_body, max_body),
             request_headers: redacted_header_pairs(&self.headers),
-            max_body: state.config.raw_io.max_body_bytes,
+            max_body,
             upstream: self.upstream.take(),
         })
     }
@@ -631,6 +632,14 @@ impl ForwardContext {
     /// (`ingress::adapt`).
     fn relay_exchange(&mut self, state: &AppState) -> Option<Exchange> {
         self.native.is_none().then(|| self.exchange(state))?
+    }
+
+    /// Put the upstream's response headers on record, for an answer whose own bytes
+    /// are recorded next to them.
+    fn note_answer(&mut self, headers: &HeaderMap) {
+        if let Some(leg) = &mut self.upstream {
+            leg.response_headers = Some(redacted_header_pairs(headers));
+        }
     }
 
     /// Only the validated selection and exact Messages opt-in outlive dispatch.
@@ -4279,7 +4288,7 @@ mod tests {
         );
         let (raw, headers) = relay.raw.expect("the raw store is on");
         assert_eq!(Some(raw.path), state.raw_io_path);
-        assert_eq!(raw.request, ctx.ingress_body);
+        assert_eq!(raw.request, KeptBody::of(&ctx.ingress_body, raw.max_body));
         assert_eq!(
             raw.request_headers,
             [("x-api-key".into(), "•••redacted".into())]
@@ -7762,6 +7771,49 @@ mod tests {
             end.timing.saw_error_event = one == 2;
             assert!(end.provider_failed(), "signal {one}");
         }
+    }
+
+    /// The client hung up in the middle of an answer. Nobody failed, and its row
+    /// ends once.
+    #[tokio::test]
+    async fn a_client_that_leaves_ends_its_row_and_fails_nobody() {
+        use tokio_stream::StreamExt as _;
+        let delta = |i| {
+            let event = serde_json::json!({"type": "response.output_text.delta",
+                "delta": format!("chunk {i}")});
+            format!("event: response.output_text.delta\ndata: {event}\n\n")
+        };
+        let shared = MockShared::default();
+        let long = Scripted::OkSseOwned {
+            body: (0..64).map(delta).collect(),
+        };
+        shared.script.lock().expect("lock").push_back(long);
+        let mut state = two_codex_accounts(&shared).await;
+        let (events, mut rows) = tokio::sync::mpsc::channel(256);
+        state.events = Some(events);
+        let request = codex_request(Wire::ClaudeCode, "gpt-6.2-sol", &[]);
+        let mut body = forward(&state, request)
+            .await
+            .into_body()
+            .into_data_stream();
+        let first = body.next().await.expect("an event").expect("bytes");
+        assert!(!first.is_empty());
+        drop(body);
+
+        let mut ended = Vec::new();
+        // The row, and the time in which a second one would come.
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            while let Some(event) = rows.recv().await {
+                if let ActivityEvent::RequestFinished {
+                    status, aborted, ..
+                } = event
+                {
+                    ended.push((status, aborted));
+                }
+            }
+        })
+        .await;
+        assert_eq!(ended, [(200, false)]);
     }
 
     #[tokio::test]

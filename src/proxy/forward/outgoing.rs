@@ -301,8 +301,19 @@ impl Outgoing {
         credential: &AccountCredential,
         switches: usize,
     ) -> Result<Answered, Box<Response>> {
-        let kept =
-            ctx.raw_io_path(state).is_some() && (ctx.native.is_some() || self.is_rewritten());
+        // The record of a native client is made with its answer. The store may be
+        // turned on until then, so its request is there in any case.
+        let kept = if ctx.native.is_some() {
+            state.raw_io_path.is_some()
+        } else {
+            self.is_rewritten() && ctx.raw_io_path(state).is_some()
+        };
+        let leg = |req: &ProviderRequest, endpoint: &str| UpstreamLeg {
+            url: format!("{}{}", endpoint.trim_end_matches('/'), req.path),
+            request_headers: redacted_header_pairs(&req.headers),
+            request: KeptBody::of(&req.body, state.config.raw_io.max_body_bytes),
+            response_headers: None,
+        };
         let Self {
             endpoint,
             req,
@@ -321,7 +332,7 @@ impl Outgoing {
             ));
         }
         ctx.sent_to = Some(account.clone());
-        ctx.upstream = kept.then(|| upstream_leg(&endpoint, &req));
+        ctx.upstream = kept.then(|| leg(&req, &endpoint));
         ctx.dispatched = Some(std::time::Instant::now());
         let mut account_rejected = false;
         // The answer, and the request that got it when that is not `req`.
@@ -358,10 +369,7 @@ impl Outgoing {
         match sent {
             Ok((response, resent)) => {
                 if let Some(req) = resent.filter(|_| kept) {
-                    ctx.upstream = Some(upstream_leg(&endpoint, &req));
-                }
-                if let Some(leg) = &mut ctx.upstream {
-                    leg.response_headers = Some(redacted_header_pairs(response.headers()));
+                    ctx.upstream = Some(leg(&req, &endpoint));
                 }
                 Ok(Answered {
                     response,
@@ -394,16 +402,6 @@ pub(super) struct Answered {
     pub account_rejected: bool,
     pub converts: Option<bool>,
     pub threaded: Option<Threaded>,
-}
-
-/// `req` for the raw record, its credentials hidden.
-fn upstream_leg(endpoint: &str, req: &ProviderRequest) -> UpstreamLeg {
-    UpstreamLeg {
-        url: format!("{}{}", endpoint.trim_end_matches('/'), req.path),
-        request_headers: redacted_header_pairs(&req.headers),
-        request: req.body.clone(),
-        response_headers: None,
-    }
 }
 
 /// A Messages request of llmux's own making: never at the client's own path
