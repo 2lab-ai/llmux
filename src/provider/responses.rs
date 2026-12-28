@@ -10,6 +10,7 @@
 
 use serde_json::{json, Value};
 
+use super::messages_out::{self, unavailable_safeguard_results, BlockKind};
 use crate::proxy::sse::{
     event_data, event_json, responses_usage, ResponseBoundary, SseTransform, StreamUsage,
     Unconfirmed,
@@ -230,13 +231,6 @@ pub fn estimate_input_tokens(body: &Value) -> u64 {
 // ---------------------------------------------------------------------------
 // Response conversion: Responses SSE → Anthropic SSE
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BlockKind {
-    Text,
-    Thinking,
-    ToolUse,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockState {
@@ -541,43 +535,6 @@ pub(crate) fn digest_uuid(digest: [u8; 32]) -> String {
     )
 }
 
-/// The per-call `reason` on a translated backend's `unavailable` tool use: no
-/// reviewer exists behind this backend. Must never be `"truncated"` (the
-/// client does not fall back to its local classifier for it) or `"refused"`
-/// (the client takes its policy-refusal block path).
-const SAFEGUARD_UNAVAILABLE_REASON: &str = "unsupported";
-
-/// The `safeguard_results` answer to a `dangerous_tool_use` safeguard: the
-/// review is `available`, and each tool use in `ids` is per-call
-/// `unavailable` with [`SAFEGUARD_UNAVAILABLE_REASON`].
-///
-/// Two levels, two meanings. Behind a gateway Claude Code latches the WHOLE
-/// session to local classification when `safeguard_results` is missing, a
-/// tool id is absent from the map, or the session-level `status` is
-/// `unavailable` — so silence from a translated backend turns server-side
-/// review off for every later turn, the Anthropic ones included. A per-call
-/// `unavailable` (reason neither `"truncated"` nor `"refused"`) does not
-/// latch: the client's local classifier decides just that call, and the
-/// rest of the session keeps server review. A per-call `skipped` is NOT
-/// equivalent — measured live on Claude Code 2.1.286/2.1.287, the client
-/// treats it as "gave no verdict" and denies the action. No reviewer ever
-/// saw these calls, so never fabricate an `evaluated` verdict.
-pub(crate) fn unavailable_safeguard_results<'a>(ids: impl IntoIterator<Item = &'a str>) -> Value {
-    let tool_uses: serde_json::Map<String, Value> = ids
-        .into_iter()
-        .map(|id| {
-            (
-                id.to_string(),
-                json!({"type": "unavailable", "reason": SAFEGUARD_UNAVAILABLE_REASON}),
-            )
-        })
-        .collect();
-    json!([{
-        "type": "dangerous_tool_use",
-        "status": {"type": "available", "tool_uses": tool_uses},
-    }])
-}
-
 /// Stateful Responses→Anthropic SSE converter. One instance per upstream
 /// response; feed COMPLETE upstream events in, get well-formed Anthropic SSE
 /// bytes out (`event: <type>\ndata: <json>\n\n`, indexes sequenced).
@@ -758,38 +715,19 @@ impl ResponsesSseConverter {
         self.client_model.as_deref().unwrap_or(&self.model)
     }
 
-    fn emit(out: &mut Vec<u8>, event_type: &str, data: &Value) {
-        out.extend_from_slice(format!("event: {event_type}\ndata: {data}\n\n").as_bytes());
-    }
-
     fn ensure_started(&mut self, out: &mut Vec<u8>) {
         if self.started {
             return;
         }
         self.started = true;
         if self.message_id.is_empty() {
-            self.message_id = format!(
-                "msg_{}_{}",
-                self.tag,
-                ulid::Ulid::new().to_string().to_lowercase()
-            );
+            self.message_id = messages_out::message_id(self.tag);
         }
-        Self::emit(
+        messages_out::message_start(
             out,
-            "message_start",
-            &json!({
-                "type": "message_start",
-                "message": {
-                    "id": self.message_id,
-                    "type": "message",
-                    "role": "assistant",
-                    "model": self.client_facing_model(),
-                    "content": [],
-                    "stop_reason": null,
-                    "stop_sequence": null,
-                    "usage": StreamUsage::default().message_usage(self.endpoint),
-                },
-            }),
+            &self.message_id,
+            self.client_facing_model(),
+            StreamUsage::default().message_usage(self.endpoint),
         );
     }
 
@@ -1181,23 +1119,12 @@ impl ResponsesSseConverter {
                 }
                 start
             }
-            BlockKind::Thinking => json!({"type": "thinking", "thinking": "", "signature": ""}),
-            BlockKind::ToolUse => json!({
-                "type": "tool_use",
-                "id": block.tool_id,
-                "name": block.tool_name,
-                "input": {},
-            }),
+            BlockKind::Thinking => messages_out::thinking("", Some("")),
+            BlockKind::ToolUse => {
+                messages_out::tool_use(&block.tool_id, &block.tool_name, json!({}))
+            }
         };
-        Self::emit(
-            out,
-            "content_block_start",
-            &json!({
-                "type": "content_block_start",
-                "index": index,
-                "content_block": content_block,
-            }),
-        );
+        messages_out::block_start(out, index, content_block);
     }
 
     /// Emit only to the block's own live index. A block without one stays
@@ -1210,13 +1137,8 @@ impl ResponsesSseConverter {
         if tail.is_empty() {
             return;
         }
-        let delta = match self.blocks[pos].kind {
-            BlockKind::Text => json!({"type": "text_delta", "text": tail}),
-            BlockKind::Thinking => json!({"type": "thinking_delta", "thinking": tail}),
-            BlockKind::ToolUse => json!({"type": "input_json_delta", "partial_json": tail}),
-        };
         self.blocks[pos].emitted += tail.len();
-        self.delta(out, index, delta);
+        messages_out::block_delta(out, index, self.blocks[pos].kind.delta(&tail));
     }
 
     /// Flush and close whatever holds the single Messages wire slot.
@@ -1240,22 +1162,13 @@ impl ResponsesSseConverter {
                 segment.bytes.end = block.emitted;
             }
             if block.kind == BlockKind::ToolUse && block.snapshot && block.tool_args.is_empty() {
-                self.delta(
-                    out,
-                    index,
-                    json!({"type":"input_json_delta","partial_json":"{}"}),
-                );
+                messages_out::block_delta(out, index, block.kind.delta("{}"));
             }
             // The signature closes its block, as on the Anthropic wire: once,
             // and only after every thinking delta.
             if !self.blocks[pos].signature.is_empty() && !self.blocks[pos].signature_sent {
                 self.blocks[pos].signature_sent = true;
-                let signature = self.blocks[pos].signature.clone();
-                self.delta(
-                    out,
-                    index,
-                    json!({"type": "signature_delta", "signature": signature}),
-                );
+                messages_out::signature(out, index, &self.blocks[pos].signature);
             }
             let mut stop = json!({"type": "content_block_stop", "index": index});
             if matches!(self.phase_delivery, PhaseDelivery::IndexedReturn) {
@@ -1263,7 +1176,7 @@ impl ResponsesSseConverter {
                     stop[super::responses_request::PHASE_FIELD] = json!(phase);
                 }
             }
-            Self::emit(out, "content_block_stop", &stop);
+            messages_out::event(out, &stop);
         }
         if self.open_pos == Some(pos) {
             self.open_pos = None;
@@ -1406,14 +1319,6 @@ impl ResponsesSseConverter {
         }
     }
 
-    fn delta(&mut self, out: &mut Vec<u8>, index: usize, delta: Value) {
-        Self::emit(
-            out,
-            "content_block_delta",
-            &json!({"type": "content_block_delta", "index": index, "delta": delta}),
-        );
-    }
-
     fn fail(&mut self, out: &mut Vec<u8>, message: &str) {
         self.fail_with(
             out,
@@ -1437,14 +1342,7 @@ impl ResponsesSseConverter {
         } else {
             "api_error"
         };
-        Self::emit(
-            out,
-            "error",
-            &json!({
-                "type": "error",
-                "error": {"type": kind, "message": failure.message},
-            }),
-        );
+        messages_out::error(out, kind, &failure.message);
         // Stop delivery now, but the upstream may still report billable usage.
         self.error = Some(failure);
     }
@@ -1542,11 +1440,6 @@ impl ResponsesSseConverter {
             None => "end_turn",
         };
         self.stop_reason = Some(stop_reason.to_string());
-        let mut delta = json!({"stop_reason": stop_reason, "stop_sequence": null});
-        if self.safeguards_requested {
-            delta["safeguard_results"] =
-                unavailable_safeguard_results(self.announced_tool_ids.iter().map(String::as_str));
-        }
         let mut usage = self.usage.message_usage(self.endpoint);
         // Only the internal Grok → Messages → Responses leg needs this
         // breakdown. Reasoning already contributes to the output total.
@@ -1565,12 +1458,10 @@ impl ResponsesSseConverter {
                 }
             }
         }
-        Self::emit(
-            out,
-            "message_delta",
-            &json!({"type": "message_delta", "delta": delta, "usage": usage}),
-        );
-        Self::emit(out, "message_stop", &json!({"type": "message_stop"}));
+        let safeguards = self.safeguards_requested.then(|| {
+            unavailable_safeguard_results(self.announced_tool_ids.iter().map(String::as_str))
+        });
+        messages_out::message_end(out, stop_reason, safeguards, usage);
         self.finished = true;
     }
 
@@ -1647,11 +1538,8 @@ impl ResponsesSseConverter {
                 BlockKind::Text => (!block.text.is_empty() || !block.snapshot)
                     .then(|| block.text_block(&block.text)),
                 BlockKind::Thinking => {
-                    let mut thinking = json!({"type": "thinking", "thinking": block.text});
-                    if !block.signature.is_empty() {
-                        thinking["signature"] = Value::String(block.signature.clone());
-                    }
-                    Some(thinking)
+                    let signature = Some(block.signature.as_str()).filter(|s| !s.is_empty());
+                    Some(messages_out::thinking(&block.text, signature))
                 }
                 BlockKind::ToolUse => {
                     // Reaching here on a NORMAL completion means the arguments
@@ -1671,12 +1559,11 @@ impl ResponsesSseConverter {
                         );
                         return None;
                     };
-                    Some(json!({
-                        "type": "tool_use",
-                        "id": block.tool_id,
-                        "name": block.tool_name,
-                        "input": input,
-                    }))
+                    Some(messages_out::tool_use(
+                        &block.tool_id,
+                        &block.tool_name,
+                        input,
+                    ))
                 }
             })
             .collect();
@@ -1690,20 +1577,18 @@ impl ResponsesSseConverter {
                     .filter_map(|b| b["id"].as_str()),
             )
         });
-        let mut message = json!({
-            "id": if self.message_id.is_empty() {
-                format!("msg_{}_{}", self.tag, ulid::Ulid::new().to_string().to_lowercase())
-            } else {
-                self.message_id.clone()
-            },
-            "type": "message",
-            "role": "assistant",
-            "model": self.client_facing_model(),
-            "content": content,
-            "stop_reason": self.stop_reason.as_deref().unwrap_or("end_turn"),
-            "stop_sequence": null,
-            "usage": self.usage.message_usage(self.endpoint),
-        });
+        let id = if self.message_id.is_empty() {
+            messages_out::message_id(self.tag)
+        } else {
+            self.message_id.clone()
+        };
+        let mut message = messages_out::message(
+            &id,
+            self.client_facing_model(),
+            content,
+            Some(self.stop_reason.as_deref().unwrap_or("end_turn")),
+            self.usage.message_usage(self.endpoint),
+        );
         if let Some(results) = safeguard_results {
             message["safeguard_results"] = results;
         }

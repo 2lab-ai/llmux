@@ -13,7 +13,10 @@ use serde_json::Value;
 
 use super::responses::{self, RequestPlan};
 use super::responses_request::{self, ResponsesFlavor};
-use super::{strip_client_context_suffix, ProviderError, ProviderRequest};
+use super::{
+    bearer, json_body, secret_header, strip_client_context_suffix, wrong_credential, ProviderError,
+    ProviderRequest,
+};
 use crate::config::AccountCredential;
 
 // The shared Responses machinery moved to `super::responses` (R5,
@@ -24,10 +27,8 @@ pub use super::responses::{
     RESPONSES_PATH,
 };
 
-/// Fallback model slug when none is configured. The configurable default now
-/// lives in `config.codex.default_model`; this const is the compile-time
-/// fallback and the value [`CodexShape::default`] uses (so tests and the
-/// `new(base_url)` constructor preserve the original pinned behavior).
+/// The model when neither the request nor `config.codex.default_model` names
+/// one this backend serves.
 ///
 /// `gpt-5.6-sol` (2026-07-09 launch, flagship tier): probed against the
 /// ChatGPT-account codex backend — bare `gpt-5.6` and `gpt-5.6-codex` are
@@ -191,9 +192,7 @@ impl CodexProvider {
             ..
         } = credential
         else {
-            return Err(ProviderError::Auth(
-                "codex provider requires a codex credential".into(),
-            ));
+            return Err(wrong_credential(credential, "codex"));
         };
         Ok((account_id, access_token))
     }
@@ -206,12 +205,7 @@ impl CodexProvider {
         shape: &CodexShape,
     ) -> Result<(ProviderRequest, bool), ProviderError> {
         let auth = Self::codex_auth(credential)?;
-        // A body that is not JSON is the CLIENT's fault, not the provider's:
-        // typed as `InvalidRequest` so the proxy answers 400 locally instead of
-        // blaming the upstream with a 502.
-        let body: Value = serde_json::from_slice(anthropic_body).map_err(|err| {
-            ProviderError::InvalidRequest(format!("request body is not JSON: {err}"))
-        })?;
+        let body = json_body(anthropic_body)?;
         let (mut upstream_body, client_stream) =
             translate_request_with(&body, &self.session_id, shape)?;
         // Keyed by what goes on the wire: the translated tools/instructions.
@@ -226,14 +220,8 @@ impl CodexProvider {
         body: &Value,
     ) -> Result<ProviderRequest, ProviderError> {
         let mut headers = HeaderMap::new();
-        let bearer = HeaderValue::from_str(&format!("Bearer {access_token}"))
-            .map_err(|err| ProviderError::Auth(err.to_string()))?;
-        headers.insert(AUTHORIZATION, bearer);
-        headers.insert(
-            "chatgpt-account-id",
-            HeaderValue::from_str(account_id)
-                .map_err(|err| ProviderError::Auth(err.to_string()))?,
-        );
+        headers.insert(AUTHORIZATION, bearer(access_token)?);
+        headers.insert("chatgpt-account-id", secret_header(account_id)?);
         headers.insert(
             "openai-beta",
             HeaderValue::from_static("responses=experimental"),
