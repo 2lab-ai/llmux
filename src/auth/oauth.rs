@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::oneshot;
 
-use super::AuthError;
+use super::{refresh, AuthError};
 
 /// OAuth client id used by Claude Code / teamclaude.
 pub const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -40,11 +40,6 @@ const SUCCESS_REDIRECT: &str = "https://platform.claude.com/oauth/code/success?a
 
 /// Interactive login gives up after this long (teamclaude: 2 minutes).
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// Refresh retry policy: up to 2 retries (3 attempts) on 5xx / network
-/// errors, backing off through this ladder.
-const REFRESH_MAX_RETRIES: usize = 2;
-const REFRESH_RETRY_DELAYS_MS: [u64; 3] = [500, 1000, 2000];
 
 /// PKCE verifier + S256 challenge pair for one login attempt.
 #[derive(Debug, Clone)]
@@ -487,14 +482,8 @@ pub async fn exchange_code_with_state(
     Ok(parsed.into_tokens())
 }
 
-/// Refresh with an injectable endpoint (tests hit a local mock).
-///
-/// Retry taxonomy (teamclaude semantics):
-/// - 5xx / network errors: retry through [`REFRESH_RETRY_DELAYS_MS`],
-///   at most [`REFRESH_MAX_RETRIES`] retries.
-/// - 401 or an `invalid_grant` body: [`AuthError::RefreshPermanent`] —
-///   no retry, re-login required.
-/// - other non-2xx: [`AuthError::TokenEndpoint`], no retry.
+/// Refresh with an injectable endpoint (tests hit a local mock). What is sent
+/// again and what needs a new login: [`super::refresh`].
 pub async fn refresh_at(
     client: &reqwest::Client,
     token_url: &str,
@@ -505,57 +494,15 @@ pub async fn refresh_at(
         "refresh_token": refresh_token,
         "client_id": CLIENT_ID,
     });
-
-    let mut attempt = 0usize;
-    loop {
-        if attempt > 0 {
-            let index = (attempt - 1).min(REFRESH_RETRY_DELAYS_MS.len() - 1);
-            tokio::time::sleep(Duration::from_millis(REFRESH_RETRY_DELAYS_MS[index])).await;
-        }
-
-        let response = match client
+    let request = || {
+        client
             .post(token_url)
             .header(header::ACCEPT, "application/json, text/plain, */*")
             .json(&body)
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(err) => {
-                if attempt < REFRESH_MAX_RETRIES {
-                    attempt += 1;
-                    continue;
-                }
-                return Err(AuthError::Network(err.to_string()));
-            }
-        };
-
-        let status = response.status();
-        if status.is_success() {
-            let text = response
-                .text()
-                .await
-                .map_err(|err| AuthError::Network(err.to_string()))?;
-            let parsed: TokenResponse = serde_json::from_str(&text)?;
-            return Ok(parsed.into_tokens());
-        }
-
-        let body_text = response.text().await.unwrap_or_default();
-        if status == StatusCode::UNAUTHORIZED || body_text.contains("invalid_grant") {
-            return Err(AuthError::RefreshPermanent {
-                status,
-                body: body_text,
-            });
-        }
-        if status.is_server_error() && attempt < REFRESH_MAX_RETRIES {
-            attempt += 1;
-            continue;
-        }
-        return Err(AuthError::TokenEndpoint {
-            status,
-            body: body_text,
-        });
-    }
+    };
+    let text = refresh::send(request, refresh::is_dead).await?;
+    let parsed: TokenResponse = serde_json::from_str(&text)?;
+    Ok(parsed.into_tokens())
 }
 
 /// Wire shape of the token endpoint response (exchange and refresh).
@@ -926,7 +873,7 @@ mod tests {
         .await;
         let client = reqwest::Client::new();
         let err = refresh_at(&client, &url, "rt-old").await.unwrap_err();
-        assert_eq!(hits.load(Ordering::SeqCst), 1 + REFRESH_MAX_RETRIES);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
         assert!(matches!(err, AuthError::TokenEndpoint { status, .. }
             if status == StatusCode::INTERNAL_SERVER_ERROR));
     }

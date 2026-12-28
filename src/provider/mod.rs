@@ -10,12 +10,15 @@ pub mod claude_sdk;
 pub mod codex;
 pub mod gemini;
 pub mod grok;
+mod messages_out;
 pub mod openrouter;
 pub mod responses;
 // Private module behind `responses`: the Anthropic→Responses REQUEST
 // translation + its compatibility contract. Callers reach it through the
 // `responses` facade so there is one import path for the shared machinery.
 pub(crate) mod responses_request;
+
+use http::HeaderValue;
 
 use crate::config::AccountCredential;
 
@@ -52,6 +55,33 @@ pub enum ProviderError {
     /// the fault is in the request, not in the provider.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+}
+
+/// An account secret as a header value.
+fn secret_header(secret: &str) -> Result<HeaderValue, ProviderError> {
+    HeaderValue::from_str(secret).map_err(|err| ProviderError::Auth(err.to_string()))
+}
+
+/// `Bearer <token>` for the `Authorization` header.
+fn bearer(token: &str) -> Result<HeaderValue, ProviderError> {
+    secret_header(&format!("Bearer {token}"))
+}
+
+/// The credential belongs to another backend and must not leave with this
+/// request. The proxy picks the provider by the account's backend before this
+/// point, so reaching it is a routing bug.
+fn wrong_credential(credential: &AccountCredential, provider: &str) -> ProviderError {
+    ProviderError::Auth(format!(
+        "{} credential cannot authenticate against the {provider} provider",
+        credential.kind()
+    ))
+}
+
+/// The client's body. One that is not JSON is the CLIENT's fault, so the proxy
+/// answers 400 locally instead of blaming the upstream with a 502.
+fn json_body(body: &[u8]) -> Result<serde_json::Value, ProviderError> {
+    serde_json::from_slice(body)
+        .map_err(|err| ProviderError::InvalidRequest(format!("request body is not JSON: {err}")))
 }
 
 /// A request for a provider's base URL.

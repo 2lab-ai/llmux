@@ -235,7 +235,7 @@ impl RateDay {
 
 impl std::fmt::Display for RateDay {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (y, m, d) = crate::tui::format::civil_from_days(i64::from(self.0));
+        let (y, m, d) = crate::calendar::civil_from_days(i64::from(self.0));
         write!(f, "{y:04}-{m:02}-{d:02}")
     }
 }
@@ -4479,7 +4479,8 @@ mod tests {
                 );
             }
             // Pricing the mixed total flat would understate it.
-            assert!(cost_usd(group, model, &total, &empty()) < sum);
+            let flat = class_cost(group, model, PriceClass::STANDARD, &total, &empty());
+            assert!(flat.expect("priced") < sum);
         }
         // No split: bit for bit the standard price of the total.
         let t = prompt(123_457, 5_555, 777);

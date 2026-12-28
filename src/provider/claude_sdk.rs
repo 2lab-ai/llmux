@@ -1,6 +1,11 @@
 //! Claude Agent SDK transport for the OpenAI frontend. The official SDK owns
 //! Claude inference; client tool execution stays in Codex. See bridge/README.md.
-use std::{path::PathBuf, process::Stdio, sync::OnceLock, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::OnceLock,
+    time::Duration,
+};
 
 use bytes::Bytes;
 use serde_json::json;
@@ -65,6 +70,34 @@ fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+/// Start `command` with `directory` as its own: the directory goes away with
+/// the process. `missing` tells the operator what to install when it cannot
+/// start.
+async fn spawn_in(
+    command: &mut Command,
+    directory: &Path,
+    missing: &str,
+) -> Result<ProcessGuard, String> {
+    match command.spawn() {
+        Ok(child) => Ok(ProcessGuard {
+            child,
+            directory: Some(directory.to_path_buf()),
+        }),
+        Err(_) => {
+            let _ = tokio::fs::remove_dir_all(directory).await;
+            Err(missing.into())
+        }
+    }
+}
+
+/// Create `path` for this user only.
+async fn private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = tokio::fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path).await
+}
+
 fn cache_path() -> Result<PathBuf, String> {
     dirs::cache_dir()
         .map(|p| p.join("llmux").join(install_name(LOCK)))
@@ -114,16 +147,9 @@ pub async fn ensure_installed() -> Result<PathBuf, String> {
         .await
         .map_err(|_| "Cannot create Claude Agent SDK cache directory")?;
     let staging = parent.join(format!(".claude-sdk-install-{}", ulid::Ulid::new()));
-    tokio::fs::create_dir(&staging)
+    private_dir(&staging)
         .await
         .map_err(|_| "Cannot create SDK installation directory")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700))
-            .await
-            .map_err(|_| "Cannot secure SDK installation directory")?;
-    }
     tokio::fs::write(staging.join("package.json"), PACKAGE)
         .await
         .map_err(|_| "Cannot stage SDK package manifest")?;
@@ -140,17 +166,7 @@ pub async fn ensure_installed() -> Result<PathBuf, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let child = match npm.spawn() {
-        Ok(child) => child,
-        Err(_) => {
-            let _ = tokio::fs::remove_dir_all(&staging).await;
-            return Err("Claude Agent SDK requires Node.js 18.14+ and npm on the llmux daemon host; install them and retry".into());
-        }
-    };
-    let mut guard = ProcessGuard {
-        child,
-        directory: Some(staging.clone()),
-    };
+    let mut guard = spawn_in(&mut npm, &staging, "Claude Agent SDK requires Node.js 18.14+ and npm on the llmux daemon host; install them and retry").await?;
     let status = tokio::time::timeout(Duration::from_secs(300), guard.child.wait())
         .await
         .map_err(|_| {
@@ -210,16 +226,9 @@ pub async fn send(
         serde_json::from_slice(body).map_err(|_| "Invalid Claude SDK request JSON")?;
     let sdk = ensure_installed().await?;
     let directory = std::env::temp_dir().join(format!("llmux-agent-{}", ulid::Ulid::new()));
-    tokio::fs::create_dir(&directory)
+    private_dir(&directory)
         .await
         .map_err(|_| "Cannot create isolated Claude SDK directory")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
-            .await
-            .map_err(|_| "Cannot secure Claude SDK directory")?;
-    }
     let mut node = command(std::env::var_os("LLMUX_NODE").unwrap_or_else(|| "node".into()));
     node.current_dir(&directory)
         .env("HOME", &directory)
@@ -229,17 +238,7 @@ pub async fn send(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let child = match node.spawn() {
-        Ok(child) => child,
-        Err(_) => {
-            let _ = tokio::fs::remove_dir_all(&directory).await;
-            return Err("Claude Agent SDK requires Node.js 18.14+ on the llmux daemon host; install Node or set LLMUX_NODE".into());
-        }
-    };
-    let mut guard = ProcessGuard {
-        child,
-        directory: Some(directory.clone()),
-    };
+    let mut guard = spawn_in(&mut node, &directory, "Claude Agent SDK requires Node.js 18.14+ on the llmux daemon host; install Node or set LLMUX_NODE").await?;
     let mut stdin = guard
         .child
         .stdin
@@ -313,6 +312,21 @@ pub async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_working_folder_is_private_and_new() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("llmux-sdk-dir-{}", ulid::Ulid::new()));
+        private_dir(&path).await.expect("created");
+        let mode = std::fs::metadata(&path).expect("made").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert!(
+            private_dir(&path).await.is_err(),
+            "never an existing folder"
+        );
+        std::fs::remove_dir(&path).expect("cleanup");
+    }
 
     /// The SDK pin lives in three places that must move together: the
     /// installer's cache key and manifest check here, the bridge manifest and

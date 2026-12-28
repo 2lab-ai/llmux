@@ -58,7 +58,9 @@ test('a classified auth failure names its cause and fix', () => {
 test('every cause the daemon emits has a label and a fix in the web view', () => {
   const X = loadCore();
   const ids = daemonCauseIds();
-  assert.ok(ids.length >= 10, `parsed ${ids.length} cause ids`);
+  const rs = readFileSync(new URL('../../src/auth_cause.rs', import.meta.url), 'utf8');
+  const causes = /pub enum AuthCause \{([\s\S]*?)\n\}/.exec(rs)[1].match(/^ {4}\w+,$/gm);
+  assert.equal(ids.length, causes.length, 'every cause was read');
   for (const id of ids) {
     const label = X.accountState({ healthy: false, auth_failure_status: 400, auth_failure: { cause: id, at_ms: 1 } },
       { seven_day_max: 0.99 })[1];

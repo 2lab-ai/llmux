@@ -12,7 +12,9 @@ pub mod oauth;
 pub mod openrouter;
 pub mod plan;
 pub mod profile;
+mod refresh;
 pub mod remote;
+pub(crate) mod usage_http;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {

@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 use super::codex::jwt_payload;
 use super::oauth::{self, urlencode, OAuthTokens};
-use super::AuthError;
+use super::{refresh, AuthError};
 use crate::config::{AccountConfig, AccountCredential};
 use crate::scheduler::headers::parse_rfc3339;
 
@@ -74,10 +74,6 @@ pub const GEMINI_CALLBACK_PATH: &str = "/oauth-callback";
 /// login: `llmux login --gemini` and the TUI's `n` picker.
 pub const GEMINI_TOS_NOTE: &str = "note: Google states that using Antigravity through third-party \
 tools can lead to account suspension (see docs/gemini/spec.md).";
-
-/// Refresh retry policy, mirroring `grok::refresh_grok_at`.
-const REFRESH_MAX_RETRIES: usize = 2;
-const REFRESH_RETRY_DELAYS_MS: [u64; 3] = [500, 1000, 2000];
 
 /// `onboardUser` is a long-running operation polled until `done` (`auth.go`
 /// `OnboardUser`: 5 attempts, 2 s apart, 30 s per request).
@@ -165,7 +161,8 @@ pub(crate) async fn exchange_gemini_with_pkce(
         form_body.push_str("&code_verifier=");
         form_body.push_str(&urlencode(value));
     }
-    let response = post_form(client, token_endpoint(token_url), form_body)
+    let response = refresh::form(client, token_endpoint(token_url), &form_body)
+        .send()
         .await
         .map_err(|err| AuthError::Network(err.to_string()))?;
     let status = response.status();
@@ -183,11 +180,10 @@ pub(crate) async fn exchange_gemini_with_pkce(
 }
 
 /// One gemini token refresh: form-encoded `grant_type=refresh_token` +
-/// `refresh_token` + `client_id` + `client_secret`. Retry taxonomy follows
-/// grok (5xx/network retried through the ladder) with spec §R2's permanent
-/// set: 400, 401, or a body naming `invalid_grant` is
-/// [`AuthError::RefreshPermanent`] (re-login required). A response without
-/// `refresh_token` yields `None` — the caller keeps the stored one.
+/// `refresh_token` + `client_id` + `client_secret` ([`super::refresh`]).
+/// Google answers a dead or revoked refresh token with a 400, so any 400 needs
+/// a new login too (spec §R2). A response without `refresh_token` yields
+/// `None` — the caller keeps the stored one.
 pub async fn refresh_gemini(
     client: &reqwest::Client,
     oauth: &GeminiOAuthClient,
@@ -195,85 +191,26 @@ pub async fn refresh_gemini(
     refresh_token: &str,
 ) -> Result<OAuthTokens, AuthError> {
     let token_url = token_endpoint(token_url);
-    let form_body = format!(
+    let body = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={}&client_secret={}",
         urlencode(refresh_token),
         urlencode(&oauth.id),
         urlencode(&oauth.secret),
     );
-
-    let mut attempt = 0usize;
-    loop {
-        if attempt > 0 {
-            let index = (attempt - 1).min(REFRESH_RETRY_DELAYS_MS.len() - 1);
-            tokio::time::sleep(Duration::from_millis(REFRESH_RETRY_DELAYS_MS[index])).await;
+    let text = refresh::send(
+        || refresh::form(client, token_url, &body),
+        |status, body| status == StatusCode::BAD_REQUEST || refresh::is_dead(status, body),
+    )
+    .await
+    .map_err(|mut err| {
+        if let AuthError::RefreshPermanent { body, .. } | AuthError::TokenEndpoint { body, .. } =
+            &mut err
+        {
+            *body = capped(std::mem::take(body));
         }
-
-        let response = match post_form(client, token_url, form_body.clone()).await {
-            Ok(response) => response,
-            Err(err) => {
-                if attempt < REFRESH_MAX_RETRIES {
-                    attempt += 1;
-                    continue;
-                }
-                return Err(AuthError::Network(err.to_string()));
-            }
-        };
-
-        let status = response.status();
-        if status.is_success() {
-            let text = response
-                .text()
-                .await
-                .map_err(|err| AuthError::Network(err.to_string()))?;
-            return parse_token_response(&text);
-        }
-
-        let body_text = response.text().await.unwrap_or_default();
-        if refresh_is_permanent(status, &body_text) {
-            return Err(AuthError::RefreshPermanent {
-                status,
-                body: capped(body_text),
-            });
-        }
-        if status.is_server_error() && attempt < REFRESH_MAX_RETRIES {
-            attempt += 1;
-            continue;
-        }
-        return Err(AuthError::TokenEndpoint {
-            status,
-            body: capped(body_text),
-        });
-    }
-}
-
-/// Spec §R2: Google answers a dead/revoked refresh token with 400
-/// `invalid_grant`; 400/401 from the token endpoint cannot be fixed by a
-/// retry either way.
-fn refresh_is_permanent(status: StatusCode, body: &str) -> bool {
-    status == StatusCode::BAD_REQUEST
-        || status == StatusCode::UNAUTHORIZED
-        || body.contains("invalid_grant")
-}
-
-/// POST a form body to the token endpoint.
-async fn post_form(
-    client: &reqwest::Client,
-    token_url: &str,
-    form_body: String,
-) -> Result<reqwest::Response, reqwest::Error> {
-    // Form-encoded by hand: reqwest's `.form()` helper sits behind a cargo
-    // feature this crate does not enable.
-    client
-        .post(token_url)
-        .header(http::header::ACCEPT, "application/json")
-        .header(
-            http::header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded",
-        )
-        .body(form_body)
-        .send()
-        .await
+        err
+    })?;
+    parse_token_response(&text)
 }
 
 /// The configured token endpoint, or Google's when the config value is blank
@@ -1106,6 +1043,27 @@ mod tests {
                 !err.to_string().contains("rt-dead"),
                 "no token in the error"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn g6_a_refused_refresh_keeps_only_the_start_of_a_long_answer() {
+        let page = format!("start{}end", "-".repeat(ERROR_BODY_CAP));
+        let page: &'static str = Box::leak(page.into_boxed_str());
+        for status in [400, 403] {
+            let (addr, _) = mock_server(routes(vec![("/token", vec![(status, page)])])).await;
+            let url = format!("http://{addr}/token");
+            let err = refresh_gemini(&reqwest::Client::new(), &oauth(), &url, "rt")
+                .await
+                .expect_err("refused");
+            let body = match err {
+                AuthError::RefreshPermanent { body, .. } if status == 400 => body,
+                AuthError::TokenEndpoint { body, .. } if status == 403 => body,
+                other => panic!("{status}: {other}"),
+            };
+            assert!(body.starts_with("start-"), "{status}: {body}");
+            assert!(!body.contains("end"), "{status}");
+            assert!(body.len() <= ERROR_BODY_CAP + '…'.len_utf8(), "{status}");
         }
     }
 

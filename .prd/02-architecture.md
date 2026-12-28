@@ -22,6 +22,8 @@ src/
   auth/
     oauth.rs           # Claude PKCE flow, token exchange, refresh grant
     codex.rs           # Codex auth.json import + OpenAI token refresh
+    refresh.rs         # what every token refresh shares: retry, dead-login verdict, form request
+    usage_http.rs      # what every usage reader shares: bounded request, checked address
     profile.rs         # /api/oauth/profile client (email, uuid, tier)
   scheduler/
     mod.rs             # AccountPool: owns state, applies events, leases
@@ -48,6 +50,7 @@ src/
     gemini.rs          # Gemini Cloud Code transport and thought signatures
     responses_request.rs # shared Messages validation and Responses request conversion
     responses.rs       # shared Responses event and aggregate conversion
+    messages_out.rs    # the answer to a Messages client: stream events and whole message
   dashboard.rs         # DashboardHub + DashboardDoc (/llmux/dashboard contract)
   key_usage.rs         # durable per-tenant keys usage: SQLite store (bundled), exact
                        # rolling-window + model-filter queries, one-time activity.jsonl
@@ -57,6 +60,7 @@ src/
     view.rs            # DashboardView: single render input from live state or DashboardDoc
     ui.rs              # ratatui renderer, no fork between local/attach
     activity.rs logs.rs format.rs event.rs
+  calendar.rs          # days since the epoch <-> calendar date
   build_info.rs        # channel + build id from env (herdr pattern)
 bridge/
   claude-agent.mjs  # actual pinned SDK, full transcript replay and external tool boundary
@@ -247,7 +251,8 @@ has no usage poller, so staleness does not gate it; quota thresholds still gate 
 ## Shared Codex / Grok translation details (incoming Messages)
 
 `provider::responses_request` validates and converts Messages; `provider::responses` handles
-reverse SSE and JSON. Adapters own endpoints, credentials, models and effort. `ResponsesFlavor`
+reverse SSE and JSON, and like the Gemini converter writes them through
+`provider::messages_out`. Adapters own endpoints, credentials, models and effort. `ResponsesFlavor`
 (`Codex` / `Grok`) captures the actual subscription-gateway differences, not public-API parity.
 The translator:
 - puts only the top-level `system` in `instructions`, excluding a leading billing header.

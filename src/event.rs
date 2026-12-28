@@ -11,10 +11,12 @@
 //!
 //! std has no timezone database and chrono is too heavy for one offset, so the
 //! local-offset lookup for the compact form reuses libc via
-//! [`crate::tui::format::local_offset_secs`], while the civil-date math stays a
-//! small hand-rolled, injected-offset-testable core.
+//! [`crate::tui::format::local_offset_secs`]; the offset is a parameter of
+//! everything below it, so tests inject their own.
 
 use std::time::{Duration, SystemTime};
+
+use crate::calendar::days_from_civil;
 
 /// Parse an event timestamp (`from`/`to`) into its absolute instant.
 ///
@@ -132,24 +134,6 @@ fn parse_offset(s: &str) -> Option<i64> {
     let hh: i64 = digits[0..2].parse().ok()?;
     let mm: i64 = digits[2..4].parse().ok()?;
     Some(sign * (hh * 3_600 + mm * 60))
-}
-
-/// (year, month, day) → days since the Unix epoch (Howard Hinnant's civil
-/// algorithm). Kept local to this module (the TUI's `format` module and
-/// `scheduler::headers` carry their own small copies of the civil math rather
-/// than share a single helper) so this parser stays std-only and self-contained.
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 }.div_euclid(400);
-    let yoe = y - era * 400; // [0, 399]
-    let mp = if m > 2 {
-        i64::from(m) - 3
-    } else {
-        i64::from(m) + 9
-    }; // [0, 11]
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    era * 146_097 + doe - 719_468
 }
 
 #[cfg(test)]

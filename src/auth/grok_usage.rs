@@ -31,7 +31,7 @@
 
 use serde_json::Value;
 
-use super::codex_usage::CONTROL_TIMEOUT;
+use super::usage_http::{self, split_upstream, NoBody};
 use crate::provider::grok::{
     GROK_CLIENT_VERSION_HEADER, GROK_CLIENT_VERSION_VALUE, GROK_TOKEN_AUTH_HEADER,
     GROK_TOKEN_AUTH_VALUE,
@@ -82,6 +82,15 @@ impl GrokUsageError {
     }
 }
 
+impl From<NoBody> for GrokUsageError {
+    fn from(err: NoBody) -> Self {
+        match err {
+            NoBody::Transport(class) => Self::Transport(class),
+            NoBody::Status(status) => Self::Status { status },
+        }
+    }
+}
+
 /// One `GET /billing?format=credits` observation.
 ///
 /// `usage` carries ONLY what the document proves: the weekly period lands on
@@ -101,47 +110,18 @@ pub struct GrokBilling {
 /// Derive the billing URL from the configured grok upstream: same origin and
 /// path, with `/billing?format=credits` appended
 /// (`https://cli-chat-proxy.grok.com/v1` →
-/// `https://cli-chat-proxy.grok.com/v1/billing?format=credits`).
-///
-/// Refuses (rather than guesses) anything else: a non-HTTP scheme, userinfo in
-/// the authority, a query or fragment, an empty authority, or a path that does
-/// not end in `/v1`. A mock upstream therefore stays a mock — this never
-/// substitutes the production default.
+/// `https://cli-chat-proxy.grok.com/v1/billing?format=credits`). A path that
+/// does not end in `/v1` is refused, like everything [`split_upstream`]
+/// refuses.
 pub fn billing_url(upstream: &str) -> Result<String, GrokUsageError> {
-    let raw = upstream.trim();
-    if raw.contains('?') || raw.contains('#') {
-        return Err(GrokUsageError::UnsupportedUpstream(
-            "query or fragment present",
-        ));
-    }
-    let lower = raw.to_ascii_lowercase();
-    let scheme_len = if lower.starts_with("https://") {
-        8
-    } else if lower.starts_with("http://") {
-        7
-    } else {
-        return Err(GrokUsageError::UnsupportedUpstream("not an http(s) url"));
-    };
-    let (scheme, rest) = raw.split_at(scheme_len);
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, ""),
-    };
-    if authority.is_empty() {
-        return Err(GrokUsageError::UnsupportedUpstream("empty authority"));
-    }
-    if authority.contains('@') {
-        return Err(GrokUsageError::UnsupportedUpstream(
-            "credentials in the url",
-        ));
-    }
+    let (origin, path) = split_upstream(upstream).map_err(GrokUsageError::UnsupportedUpstream)?;
     let path = path.trim_end_matches('/');
     if !path.ends_with("/v1") {
         return Err(GrokUsageError::UnsupportedUpstream(
             "path does not end in /v1",
         ));
     }
-    Ok(format!("{scheme}{authority}{path}/billing?format=credits"))
+    Ok(format!("{origin}{path}/billing?format=credits"))
 }
 
 /// `GET {upstream}/billing?format=credits` for one grok account, with the
@@ -153,23 +133,14 @@ pub async fn fetch_billing(
     subject: &str,
 ) -> Result<GrokBilling, GrokUsageError> {
     let url = billing_url(upstream)?;
-    let response = client
+    let request = client
         .get(url)
         .bearer_auth(access_token)
         .header(GROK_TOKEN_AUTH_HEADER, GROK_TOKEN_AUTH_VALUE)
         .header(GROK_USER_ID_HEADER, subject)
         .header(GROK_CLIENT_VERSION_HEADER, GROK_CLIENT_VERSION_VALUE)
-        .header(http::header::ACCEPT, "application/json")
-        .timeout(CONTROL_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| transport(&e))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(GrokUsageError::Status { status });
-    }
-    let body = response.bytes().await.map_err(|e| transport(&e))?;
-    parse_billing(&body)
+        .header(http::header::ACCEPT, "application/json");
+    parse_billing(&usage_http::read(request).await?)
 }
 
 /// Parse the billing document.
@@ -261,20 +232,6 @@ fn scope_label(period_type: &str) -> String {
     } else {
         period_type.to_string()
     }
-}
-
-/// Transport failures reduced to a fixed phrase per class: `reqwest::Error`'s
-/// own `Display` can carry the request URL, so it never reaches a caller.
-fn transport(err: &reqwest::Error) -> GrokUsageError {
-    GrokUsageError::Transport(if err.is_timeout() {
-        "upstream request timed out"
-    } else if err.is_connect() {
-        "could not connect to the upstream"
-    } else if err.is_body() || err.is_decode() {
-        "upstream response could not be read"
-    } else {
-        "upstream request failed"
-    })
 }
 
 #[cfg(test)]

@@ -32,9 +32,8 @@ final class GlanceAttentionTests: XCTestCase {
         XCTAssertTrue(resolve([record("a", sevenDay: 0.10)]).isEmpty)
     }
 
-    func testAPollWithoutAnAnswerHasNoRowsUntilTheNextAnswer() {
-        let answer = [record("broken", status: "auth_failed")]
-        XCTAssertEqual([answer, nil, answer].map { resolve($0).count }, [1, 0, 1])
+    func testAPollWithoutAnAnswerHasNoRows() {
+        XCTAssertTrue(resolve(nil).isEmpty)
     }
 
     func testAuthComesBeforeLimitBeforeLowQuotaBeforeDegraded() {
@@ -139,6 +138,17 @@ final class GlanceAttentionTests: XCTestCase {
         XCTAssertEqual(noReset.first?.detail, "reset unknown — rotate accounts")
         let degraded = resolve([record("a", status: "degraded")])
         XCTAssertEqual(degraded.first?.detail, "reported by daemon — check llmux logs")
+    }
+
+    func testTwoAccountsWithOneLabelEachKeepTheirRow() {
+        // Masked names can be equal. The accounts are not, and an exhausted
+        // one says nothing about the other.
+        let rows = GlanceResolver.resolve(
+            records: [record("masked", sevenDay: 0.95), record("masked", sevenDay: 1.0)],
+            identity: { index, _ in "id\(index)" }
+        )
+        XCTAssertEqual(rows.map(\.kind), ["limit:7d", "low:7d"])
+        XCTAssertEqual(rows.map(\.identity), ["id1", "id0"])
     }
 
     // MARK: display-name mapping (demo mode)

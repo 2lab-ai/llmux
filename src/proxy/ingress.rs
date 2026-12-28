@@ -677,6 +677,13 @@ mod sibling_calls {
     }
 }
 
+/// The reason in an upstream's error body, wherever that backend puts it.
+pub(super) fn error_message(body: &serde_json::Value) -> Option<&str> {
+    ["/error/message", "/detail", "/message"]
+        .iter()
+        .find_map(|at| body.pointer(at)?.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,5 +855,18 @@ mod tests {
             body(anthropic).await,
             serde_json::json!({"type":"error","error":{"type":"invalid_request_error","message":"nope"}})
         );
+    }
+
+    #[test]
+    fn the_reason_of_an_upstream_error_is_found_in_every_shape() {
+        use serde_json::json;
+        for (body, reason) in [
+            (json!({"error": {"message": "a"}, "detail": "b"}), Some("a")),
+            (json!({"detail": "b", "message": "c"}), Some("b")),
+            (json!({"message": "c"}), Some("c")),
+            (json!({"error": "text"}), None),
+        ] {
+            assert_eq!(error_message(&body), reason, "{body}");
+        }
     }
 }

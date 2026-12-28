@@ -1875,7 +1875,7 @@ impl ActivityLog {
         }
         self.usage_daily.retain(|d, _| *d >= day_cutoff);
 
-        let (year, month, _) = crate::tui::format::civil_from_days(day as i64);
+        let (year, month, _) = crate::calendar::civil_from_days(day as i64);
         let month_key = u64::try_from(year.saturating_mul(12) + i64::from(month) - 1).unwrap_or(0);
         self.usage_monthly
             .entry(month_key)
@@ -1917,7 +1917,7 @@ impl ActivityLog {
             .unwrap_or_else(|| crate::tui::format::local_offset_secs(now));
         let today = crate::tui::format::local_civil_day(now_secs as i64, now_offset);
         let day_floor = window_floor(today, USAGE_DAILY_RETAIN_DAYS);
-        let (this_year, this_month, _) = crate::tui::format::civil_from_days(today as i64);
+        let (this_year, this_month, _) = crate::calendar::civil_from_days(today as i64);
         let month_ceil =
             u64::try_from(this_year.saturating_mul(12) + i64::from(this_month) - 1).unwrap_or(0);
         fn sorted(
@@ -1972,7 +1972,7 @@ impl ActivityLog {
                 .usage_offset_override
                 .unwrap_or_else(|| crate::tui::format::local_offset_secs(start));
             let local = (hour * 3_600) as i64 + offset;
-            let (_, month, day) = crate::tui::format::civil_from_days(local.div_euclid(86_400));
+            let (_, month, day) = crate::calendar::civil_from_days(local.div_euclid(86_400));
             let hh = local.rem_euclid(86_400) / 3_600;
             let label = format!("{month:02}-{day:02} {hh:02}h");
             for (key, cell) in sorted(cells) {
@@ -1986,7 +1986,7 @@ impl ActivityLog {
             if *day < day_floor {
                 break;
             }
-            let (y, m, d) = crate::tui::format::civil_from_days(*day as i64);
+            let (y, m, d) = crate::calendar::civil_from_days(*day as i64);
             let label = format!("{y}-{m:02}-{d:02}");
             for (key, cell) in sorted(cells) {
                 docs.push(row(UsageGran::Day, *day, label.clone(), key, cell));
@@ -4632,7 +4632,7 @@ mod tests {
             .collect()
     }
 
-    /// 2024-01-01 is epoch day 19_723 (pinned by `format::civil_from_days`
+    /// 2024-01-01 is epoch day 19_723 (pinned by `calendar::civil_from_days`
     /// tests). All usage tests bucket at a fixed +9h offset (KST — the
     /// interesting case: local day ≠ UTC day for evening traffic).
     const JAN1_2024: u64 = 19_723;

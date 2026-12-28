@@ -22,9 +22,13 @@ use http::{HeaderMap, HeaderValue, Method};
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 
-use super::responses::{self, unavailable_safeguard_results};
+use super::messages_out::{self, unavailable_safeguard_results, BlockKind};
+use super::responses;
 use super::responses_request::{system_message_text, without_billing_header, CompatibilityReport};
-use super::{strip_client_context_suffix, ProviderError, ProviderRequest, CLIENT_CONTEXT_SUFFIX};
+use super::{
+    bearer, json_body, strip_client_context_suffix, wrong_credential, ProviderError,
+    ProviderRequest, CLIENT_CONTEXT_SUFFIX,
+};
 use crate::config::{AccountCredential, GeminiConfig};
 use crate::proxy::sse::{event_data, event_json, SseTransform, StreamUsage, Unconfirmed};
 
@@ -437,10 +441,7 @@ impl GeminiProvider {
         credential: &AccountCredential,
     ) -> Result<(ProviderRequest, bool), ProviderError> {
         let (access_token, project_id) = credential_parts(credential)?;
-        // Client-side fault → `InvalidRequest` (HTTP 400 locally).
-        let body: Value = serde_json::from_slice(anthropic_body).map_err(|err| {
-            ProviderError::InvalidRequest(format!("request body is not JSON: {err}"))
-        })?;
+        let body = json_body(anthropic_body)?;
         let shape = self.shape();
         let session_id = session_id_for(&body);
         let (upstream_body, client_stream, _) =
@@ -556,9 +557,7 @@ fn credential_parts(credential: &AccountCredential) -> Result<(&str, &str), Prov
         ..
     } = credential
     else {
-        return Err(ProviderError::Auth(
-            "gemini provider requires a gemini credential".into(),
-        ));
+        return Err(wrong_credential(credential, "gemini"));
     };
     if project_id.trim().is_empty() {
         return Err(ProviderError::Auth(
@@ -575,9 +574,7 @@ fn stream_request(
     envelope: &Value,
 ) -> Result<ProviderRequest, ProviderError> {
     let mut headers = HeaderMap::new();
-    let bearer = HeaderValue::from_str(&format!("Bearer {access_token}"))
-        .map_err(|err| ProviderError::Auth(err.to_string()))?;
-    headers.insert(AUTHORIZATION, bearer);
+    headers.insert(AUTHORIZATION, bearer(access_token)?);
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
     let user_agent = HeaderValue::from_str(&shape.user_agent).map_err(|_| {
@@ -1504,13 +1501,6 @@ fn generation_config(body: &Value) -> Result<Value, ProviderError> {
     Ok(Value::Object(config))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BlockKind {
-    Text,
-    Thinking,
-    ToolUse,
-}
-
 /// One Anthropic content block, kept for the non-streaming aggregate.
 #[derive(Debug)]
 struct Block {
@@ -1633,10 +1623,6 @@ impl GeminiSseConverter {
         self.client_model.as_deref().unwrap_or(&self.model)
     }
 
-    fn emit(out: &mut Vec<u8>, event_type: &str, data: &Value) {
-        out.extend_from_slice(format!("event: {event_type}\ndata: {data}\n\n").as_bytes());
-    }
-
     fn ensure_started(&mut self, out: &mut Vec<u8>, response: &Value) {
         if self.started {
             return;
@@ -1648,27 +1634,13 @@ impl GeminiSseConverter {
             .filter(|id| !id.is_empty())
         {
             Some(id) => format!("msg_{id}"),
-            None => format!(
-                "msg_gemini_{}",
-                ulid::Ulid::new().to_string().to_lowercase()
-            ),
+            None => messages_out::message_id("gemini"),
         };
-        Self::emit(
+        messages_out::message_start(
             out,
-            "message_start",
-            &json!({
-                "type": "message_start",
-                "message": {
-                    "id": self.message_id,
-                    "type": "message",
-                    "role": "assistant",
-                    "model": self.client_facing_model(),
-                    "content": [],
-                    "stop_reason": null,
-                    "stop_sequence": null,
-                    "usage": StreamUsage::default().message_usage(self.endpoint),
-                },
-            }),
+            &self.message_id,
+            self.client_facing_model(),
+            StreamUsage::default().message_usage(self.endpoint),
         );
     }
 
@@ -1677,36 +1649,17 @@ impl GeminiSseConverter {
         self.next_index += 1;
         let content_block = match block.kind {
             BlockKind::Text => json!({"type": "text", "text": ""}),
-            BlockKind::Thinking => json!({"type": "thinking", "thinking": "", "signature": ""}),
-            BlockKind::ToolUse => json!({
-                "type": "tool_use",
-                "id": block.tool_id,
-                "name": block.tool_name,
-                "input": {},
-            }),
+            BlockKind::Thinking => messages_out::thinking("", Some("")),
+            BlockKind::ToolUse => {
+                messages_out::tool_use(&block.tool_id, &block.tool_name, json!({}))
+            }
         };
         if block.kind == BlockKind::ToolUse {
             self.announced_tool_ids.push(block.tool_id.clone());
         }
         self.blocks.push(block);
         self.open_index = Some(index);
-        Self::emit(
-            out,
-            "content_block_start",
-            &json!({
-                "type": "content_block_start",
-                "index": index,
-                "content_block": content_block,
-            }),
-        );
-    }
-
-    fn delta(out: &mut Vec<u8>, index: usize, delta: Value) {
-        Self::emit(
-            out,
-            "content_block_delta",
-            &json!({"type": "content_block_delta", "index": index, "delta": delta}),
-        );
+        messages_out::block_start(out, index, content_block);
     }
 
     /// Close the open block. A thinking block gets an EMPTY `signature_delta`
@@ -1721,17 +1674,9 @@ impl GeminiSseConverter {
             .last()
             .is_some_and(|block| block.kind == BlockKind::Thinking)
         {
-            Self::delta(
-                out,
-                index,
-                json!({"type": "signature_delta", "signature": ""}),
-            );
+            messages_out::signature(out, index, "");
         }
-        Self::emit(
-            out,
-            "content_block_stop",
-            &json!({"type": "content_block_stop", "index": index}),
-        );
+        messages_out::event(out, &json!({"type": "content_block_stop", "index": index}));
     }
 
     fn push_text(&mut self, out: &mut Vec<u8>, kind: BlockKind, text: &str) {
@@ -1747,11 +1692,7 @@ impl GeminiSseConverter {
         if let Some(block) = self.blocks.last_mut() {
             block.text.push_str(text);
         }
-        let delta = match kind {
-            BlockKind::Thinking => json!({"type": "thinking_delta", "thinking": text}),
-            _ => json!({"type": "text_delta", "text": text}),
-        };
-        Self::delta(out, index, delta);
+        messages_out::block_delta(out, index, kind.delta(text));
     }
 
     /// A `functionCall` part → one complete `tool_use` block (start, a single
@@ -1808,11 +1749,7 @@ impl GeminiSseConverter {
             },
         );
         if let Some(index) = self.open_index {
-            Self::delta(
-                out,
-                index,
-                json!({"type": "input_json_delta", "partial_json": args_json}),
-            );
+            messages_out::block_delta(out, index, BlockKind::ToolUse.delta(&args_json));
         }
         self.close_open(out);
     }
@@ -1833,14 +1770,7 @@ impl GeminiSseConverter {
         }
         self.finished = true;
         self.error = Some(message.to_string());
-        Self::emit(
-            out,
-            "error",
-            &json!({
-                "type": "error",
-                "error": {"type": "api_error", "message": message},
-            }),
-        );
+        messages_out::error(out, "api_error", message);
     }
 
     /// Terminal Anthropic tail: close the open block, `message_delta` (stop
@@ -1848,17 +1778,10 @@ impl GeminiSseConverter {
     fn complete(&mut self, out: &mut Vec<u8>, stop_reason: &str) {
         self.close_open(out);
         self.stop_reason = Some(stop_reason.to_string());
-        let mut delta = json!({"stop_reason": stop_reason, "stop_sequence": null});
-        if self.safeguards_requested {
-            delta["safeguard_results"] =
-                unavailable_safeguard_results(self.announced_tool_ids.iter().map(String::as_str));
-        }
-        Self::emit(
-            out,
-            "message_delta",
-            &json!({"type": "message_delta", "delta": delta, "usage": self.usage_json()}),
-        );
-        Self::emit(out, "message_stop", &json!({"type": "message_stop"}));
+        let safeguards = self.safeguards_requested.then(|| {
+            unavailable_safeguard_results(self.announced_tool_ids.iter().map(String::as_str))
+        });
+        messages_out::message_end(out, stop_reason, safeguards, self.usage_json());
         self.finished = true;
     }
 
@@ -1874,31 +1797,24 @@ impl GeminiSseConverter {
             .iter()
             .map(|block| match block.kind {
                 BlockKind::Text => json!({"type": "text", "text": block.text}),
-                BlockKind::Thinking => {
-                    json!({"type": "thinking", "thinking": block.text, "signature": ""})
+                BlockKind::Thinking => messages_out::thinking(&block.text, Some("")),
+                BlockKind::ToolUse => {
+                    messages_out::tool_use(&block.tool_id, &block.tool_name, block.input.clone())
                 }
-                BlockKind::ToolUse => json!({
-                    "type": "tool_use",
-                    "id": block.tool_id,
-                    "name": block.tool_name,
-                    "input": block.input,
-                }),
             })
             .collect();
-        let mut message = json!({
-            "id": if self.message_id.is_empty() {
-                format!("msg_gemini_{}", ulid::Ulid::new().to_string().to_lowercase())
-            } else {
-                self.message_id.clone()
-            },
-            "type": "message",
-            "role": "assistant",
-            "model": self.client_facing_model(),
-            "content": content,
-            "stop_reason": self.stop_reason.as_deref().unwrap_or("end_turn"),
-            "stop_sequence": null,
-            "usage": self.usage_json(),
-        });
+        let id = if self.message_id.is_empty() {
+            messages_out::message_id("gemini")
+        } else {
+            self.message_id.clone()
+        };
+        let mut message = messages_out::message(
+            &id,
+            self.client_facing_model(),
+            content,
+            Some(self.stop_reason.as_deref().unwrap_or("end_turn")),
+            self.usage_json(),
+        );
         if self.safeguards_requested {
             message["safeguard_results"] = unavailable_safeguard_results(
                 self.blocks

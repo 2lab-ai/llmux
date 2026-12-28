@@ -7,12 +7,11 @@
 
 use std::time::Duration;
 
-use http::StatusCode;
 use serde_json::Value;
 
 use super::codex::{jwt_exp_ms, jwt_payload};
 use super::oauth::{urlencode, OAuthTokens};
-use super::AuthError;
+use super::{refresh, AuthError};
 use crate::config::{AccountConfig, AccountCredential};
 
 /// OIDC discovery endpoint that resolves the device + token endpoints.
@@ -33,10 +32,6 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Upper bound for waiting on user authorization.
 const MAX_POLL_DURATION: Duration = Duration::from_secs(30 * 60);
-
-/// Refresh retry policy, mirroring `codex::refresh_codex_at`.
-const REFRESH_MAX_RETRIES: usize = 2;
-const REFRESH_RETRY_DELAYS_MS: [u64; 3] = [500, 1000, 2000];
 
 /// OAuth endpoints resolved from xAI OIDC discovery.
 #[derive(Debug, Clone)]
@@ -177,14 +172,7 @@ pub async fn request_device_code(
         urlencode(GROK_CLIENT_ID),
         urlencode(GROK_SCOPES),
     );
-    let response = client
-        .post(&discovery.device_authorization_endpoint)
-        .header(http::header::ACCEPT, "application/json")
-        .header(
-            http::header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded",
-        )
-        .body(form_body)
+    let response = refresh::form(client, &discovery.device_authorization_endpoint, &form_body)
         .send()
         .await
         .map_err(|err| AuthError::Network(err.to_string()))?;
@@ -259,14 +247,7 @@ pub async fn poll_token(
     );
 
     loop {
-        let response = client
-            .post(token_endpoint)
-            .header(http::header::ACCEPT, "application/json")
-            .header(
-                http::header::CONTENT_TYPE,
-                "application/x-www-form-urlencoded",
-            )
-            .body(form_body.clone())
+        let response = refresh::form(client, token_endpoint, &form_body)
             .send()
             .await
             .map_err(|err| AuthError::Network(err.to_string()))?;
@@ -348,9 +329,7 @@ fn parse_grok_token_response(value: &Value) -> Result<GrokTokenBundle, AuthError
 /// One Grok token refresh: POST form-encoded
 /// `grant_type=refresh_token&refresh_token=…&client_id=…` to
 /// `token_endpoint` (re-discovered when empty — the persisted endpoint can
-/// be blank on hand-edited configs). Same retry taxonomy as codex:
-/// 5xx/network retried through the ladder; 401 or `invalid_grant` is
-/// [`AuthError::RefreshPermanent`] (re-login required).
+/// be blank on hand-edited configs). See [`super::refresh`].
 pub async fn refresh_grok_at(
     client: &reqwest::Client,
     token_endpoint: &str,
@@ -374,66 +353,14 @@ pub async fn refresh_grok_at(
         );
         discover(client).await?.token_endpoint
     };
-    let form_body = format!(
+    let body = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={}",
         urlencode(refresh_token),
         urlencode(GROK_CLIENT_ID),
     );
-
-    let mut attempt = 0usize;
-    loop {
-        if attempt > 0 {
-            let index = (attempt - 1).min(REFRESH_RETRY_DELAYS_MS.len() - 1);
-            tokio::time::sleep(Duration::from_millis(REFRESH_RETRY_DELAYS_MS[index])).await;
-        }
-
-        let response = match client
-            .post(&token_endpoint)
-            .header(http::header::ACCEPT, "application/json")
-            .header(
-                http::header::CONTENT_TYPE,
-                "application/x-www-form-urlencoded",
-            )
-            .body(form_body.clone())
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(err) => {
-                if attempt < REFRESH_MAX_RETRIES {
-                    attempt += 1;
-                    continue;
-                }
-                return Err(AuthError::Network(err.to_string()));
-            }
-        };
-
-        let status = response.status();
-        if status.is_success() {
-            let text = response
-                .text()
-                .await
-                .map_err(|err| AuthError::Network(err.to_string()))?;
-            let value: Value = serde_json::from_str(&text)?;
-            return parse_grok_token_response(&value).map(|bundle| bundle.tokens);
-        }
-
-        let body_text = response.text().await.unwrap_or_default();
-        if status == StatusCode::UNAUTHORIZED || body_text.contains("invalid_grant") {
-            return Err(AuthError::RefreshPermanent {
-                status,
-                body: body_text,
-            });
-        }
-        if status.is_server_error() && attempt < REFRESH_MAX_RETRIES {
-            attempt += 1;
-            continue;
-        }
-        return Err(AuthError::TokenEndpoint {
-            status,
-            body: body_text,
-        });
-    }
+    let request = || refresh::form(client, &token_endpoint, &body);
+    let text = refresh::send(request, refresh::is_dead).await?;
+    parse_grok_token_response(&serde_json::from_str(&text)?).map(|bundle| bundle.tokens)
 }
 
 /// Identity claims from an id_token: `(email, sub)`, either may be empty.
