@@ -28,9 +28,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::usage_http;
 use crate::auth::codex_usage::{
     CodexUsageError, ConsumeResult, ResetCredit, ResetCredits, ResetEligibility, ResetOutcome,
-    CONTROL_TIMEOUT,
 };
 use crate::scheduler::usage::{parse_usage_body, UsageSnapshot};
 
@@ -324,24 +324,6 @@ pub fn parse_consume(body: &[u8]) -> Result<ConsumeResult, CodexUsageError> {
     })
 }
 
-fn transport(err: &reqwest::Error) -> CodexUsageError {
-    CodexUsageError::Transport(if err.is_timeout() {
-        "upstream request timed out"
-    } else if err.is_connect() {
-        "could not connect to upstream"
-    } else {
-        "upstream request failed"
-    })
-}
-
-async fn read_body(response: reqwest::Response) -> Result<bytes::Bytes, CodexUsageError> {
-    let status = response.status();
-    if !status.is_success() {
-        return Err(CodexUsageError::Status { status });
-    }
-    response.bytes().await.map_err(|e| transport(&e))
-}
-
 /// `GET {base}/api/oauth/usage?cedar_ember=1` — windows plus grants, one
 /// request. A pure read.
 pub async fn fetch_usage_with_resets(
@@ -354,16 +336,12 @@ pub async fn fetch_usage_with_resets(
         "{}/api/oauth/usage?cedar_ember=1",
         base_url.trim_end_matches('/')
     );
-    let response = client
+    let request = client
         .get(url)
         .bearer_auth(access_token)
         .header(http::header::ACCEPT, "application/json")
-        .header(http::header::USER_AGENT, claude_cli_user_agent(cli_version))
-        .timeout(CONTROL_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| transport(&e))?;
-    parse_usage_with_resets(&read_body(response).await?)
+        .header(http::header::USER_AGENT, claude_cli_user_agent(cli_version));
+    parse_usage_with_resets(&usage_http::read(request).await?)
 }
 
 /// `POST {base}/api/organizations/{org_uuid}/reset_rate_limits` — THE
@@ -388,18 +366,14 @@ pub async fn consume_reset_grant(
         "grant_id": grant_id,
         "request_id": request_id,
     });
-    let response = client
+    let request = client
         .post(url)
         .bearer_auth(access_token)
         .header(http::header::ACCEPT, "application/json")
         .header(http::header::CONTENT_TYPE, "application/json")
         .header(http::header::USER_AGENT, claude_cli_user_agent(cli_version))
-        .timeout(CONTROL_TIMEOUT)
-        .body(body.to_string())
-        .send()
-        .await
-        .map_err(|e| transport(&e))?;
-    parse_consume(&read_body(response).await?)
+        .body(body.to_string());
+    parse_consume(&usage_http::read(request).await?)
 }
 
 #[cfg(test)]

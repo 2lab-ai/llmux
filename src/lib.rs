@@ -7,6 +7,7 @@ pub mod audio;
 pub mod auth;
 pub mod auth_cause;
 pub mod build_info;
+mod calendar;
 pub mod catalog;
 pub mod cli;
 pub mod config;

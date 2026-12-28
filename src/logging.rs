@@ -129,7 +129,7 @@ fn parse_utc(stamp: &str) -> Option<SystemTime> {
     {
         return None;
     }
-    let days = crate::tui::format::days_from_civil(year, month as u32, day as u32);
+    let days = crate::calendar::days_from_civil(year, month as u32, day as u32);
     let secs = u64::try_from(days).ok()? * 86_400 + h * 3_600 + m * 60 + s;
     let micros = format!("{fraction:0<6}").get(..6)?.parse::<u64>().ok()?;
     Some(UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_micros(micros))

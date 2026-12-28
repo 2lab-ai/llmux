@@ -56,6 +56,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::raw_io::RawIoRecord;
+use crate::calendar::civil_from_days;
 
 /// Schema version recorded in each partition's `meta` table.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -128,18 +129,20 @@ pub(crate) fn day_key(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// Howard Hinnant's days→civil algorithm (proleptic Gregorian).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
+/// The days that have a partition file in `dir`, ascending.
+fn days_in(dir: &Path) -> Vec<String> {
+    let mut days: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let day = name.strip_suffix(".sqlite3")?.to_string();
+            is_day(&day).then_some(day)
+        })
+        .collect();
+    days.sort();
+    days
 }
 
 fn is_day(s: &str) -> bool {
@@ -752,18 +755,7 @@ impl RawStore {
 
     /// Hot partition days, ascending.
     pub fn hot_days(&self) -> Vec<String> {
-        let mut days: Vec<String> = fs::read_dir(&self.root)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                let day = name.strip_suffix(".sqlite3")?.to_string();
-                is_day(&day).then_some(day)
-            })
-            .collect();
-        days.sort();
-        days
+        days_in(&self.root)
     }
 
     /// Every parseable record in the hot partitions (insertion order per day).
@@ -852,7 +844,7 @@ impl RawStore {
         let mut out = Vec::new();
         let mut failures: Vec<String> = Vec::new();
         // 1. Crash leftovers: a sealed hot DB is the only copy until archived.
-        for day in self.sealing_days() {
+        for day in days_in(&self.dir("sealing")) {
             if self.stop_requested() {
                 break;
             }
@@ -898,21 +890,6 @@ impl RawStore {
             )));
         }
         Ok(out)
-    }
-
-    fn sealing_days(&self) -> Vec<String> {
-        let mut days: Vec<String> = fs::read_dir(self.dir("sealing"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                let day = name.strip_suffix(".sqlite3")?.to_string();
-                is_day(&day).then_some(day)
-            })
-            .collect();
-        days.sort();
-        days
     }
 
     /// Move the hot file of `day` into `sealing/` under the writer lock (the
@@ -1626,7 +1603,7 @@ impl RawStore {
         // A sealing copy whose archive is already published (crash before the
         // trash move) is counted through its manifest, not twice.
         paths.extend(
-            self.sealing_days()
+            days_in(&self.dir("sealing"))
                 .iter()
                 .filter(|d| self.archives_of(d).is_empty())
                 .map(|d| self.dir("sealing").join(format!("{d}.sqlite3"))),
@@ -2232,7 +2209,7 @@ mod tests {
             .expect("cycle");
         assert!(out.is_empty(), "nothing published under stop");
         assert!(store.archives_of(&day_of(T0)).is_empty());
-        let kept = store.sealing_days().len() + store.hot_days().len();
+        let kept = days_in(&store.dir("sealing")).len() + store.hot_days().len();
         assert_eq!(kept, 1, "the day is still on disk (hot or sealing)");
         // A fresh process (new store instance) finishes it once the old one
         // (and its day lock) is gone.

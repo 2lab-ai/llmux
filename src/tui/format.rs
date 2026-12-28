@@ -4,6 +4,8 @@
 
 use std::time::{Duration, SystemTime};
 
+use crate::calendar::civil_from_days;
+
 /// Utilization at/above which a gauge turns yellow.
 pub(crate) const GAUGE_YELLOW_AT: f64 = 0.70;
 /// Utilization at/above which a gauge turns red.
@@ -199,32 +201,6 @@ pub(crate) fn month_day_hm(at: SystemTime, offset_secs: i64) -> String {
 /// (pre-1970 west-of-UTC edge) clamp to day 0 — real traffic can't be there.
 pub(crate) fn local_civil_day(epoch_secs: i64, offset_secs: i64) -> u64 {
     u64::try_from(epoch_secs.saturating_add(offset_secs).div_euclid(86_400)).unwrap_or(0)
-}
-
-/// Days-since-epoch → (year, month, day), Howard Hinnant's civil algorithm.
-pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097); // [0, 146096]
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32; // [1, 12]
-    (year + i64::from(month <= 2), month, day)
-}
-
-/// (year, month, day) → days since the epoch: the inverse of
-/// [`civil_from_days`].
-pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400; // [0, 399]
-    let mp = i64::from(if month > 2 { month - 3 } else { month + 9 });
-    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    era * 146_097 + doe - 719_468
 }
 
 /// Countdown to a deadline as `Nd Nh Nm Ns` — leading zero units are omitted,
@@ -460,15 +436,6 @@ mod tests {
         // UTC+9 pushes it past the next local midnight.
         let in_30h = now + Duration::from_secs(30 * 3_600);
         assert_eq!(absolute_label(in_30h, now, 9 * 3_600), "06-14 15:00");
-    }
-
-    #[test]
-    fn civil_from_days_known_dates() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(19_723), (2024, 1, 1));
-        assert_eq!(civil_from_days(-1), (1969, 12, 31));
-        // Leap day.
-        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
     }
 
     // ---- event banner: remaining-time formatter ----
