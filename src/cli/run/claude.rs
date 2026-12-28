@@ -42,11 +42,6 @@ struct PickerSettings {
     model_settings: BTreeMap<String, serde_json::Value>,
 }
 
-/// What one conversation on `row` can hold.
-fn served_window(row: &CatalogRow) -> Option<u64> {
-    row.codex_context_window.or(row.max_context)
-}
-
 /// The window in which Claude Code keeps a conversation on each model it does
 /// not know: the one the provider serves.
 ///
@@ -56,24 +51,26 @@ fn served_window(row: &CatalogRow) -> Option<u64> {
 /// `[1m]`, so of two windows the larger one counts: the smaller would cost half
 /// the room, the larger at worst a refusal, as without an entry. An alias needs
 /// its own. The document outranks the user's settings files, so a model for
-/// which `own` is not above the real window is left out.
-fn compact_windows(
-    models: &[CatalogRow],
-    own: impl Fn(&str) -> Option<u64>,
-) -> BTreeMap<String, u64> {
+/// which `own` says no more than the real window is left out.
+fn compact_windows(models: &[CatalogRow], own: &[serde_json::Value]) -> BTreeMap<String, u64> {
     let mut windows = BTreeMap::new();
     for row in models {
-        let served = served_window(row)
-            .filter(|&served| served >= MIN_COMPACT_WINDOW)
-            .filter(|_| !matches!(row.group.as_str(), "" | "claude" | "gemini"));
-        let Some(served) = served else { continue };
+        let served = match row.group.as_str() {
+            "" | "claude" | "gemini" => None,
+            // An older daemon does not send it.
+            "codex" => row.codex_context_window,
+            _ => row.max_context,
+        };
+        let Some(served) = served.filter(|&served| served >= MIN_COMPACT_WINDOW) else {
+            continue;
+        };
         for name in std::iter::once(&row.id).chain(&row.aliases) {
             let name = name.strip_suffix("[1m]").unwrap_or(name);
             let window = windows.entry(name.to_owned()).or_insert(served);
             *window = served.max(*window);
         }
     }
-    windows.retain(|name, served| own(name).is_none_or(|own| own > *served));
+    windows.retain(|name, served| saved_compact_window(own, name).is_none_or(|own| own > *served));
     windows
 }
 
@@ -102,7 +99,7 @@ fn model_picker_settings(models: &[CatalogRow], windows: BTreeMap<String, u64>) 
         .map(|row| PickerOption {
             model: row.id.clone(),
             label: row.name.clone(),
-            description: row_description(row, served_window(row)),
+            description: row_description(row, row.codex_context_window.or(row.max_context)),
         })
         .collect();
     if options.is_empty() {
@@ -230,7 +227,7 @@ async fn catalog_args(
         return (Vec::new(), env);
     }
     let windows = match own_settings(claude_args) {
-        Some(own) => compact_windows(&models, |model| saved_compact_window(&own, model)),
+        Some(own) => compact_windows(&models, &own),
         None => {
             // An entry could overrule what the user wrote in it.
             eprintln!("warning: context windows not injected: a settings file of Claude Code cannot be read");
@@ -518,19 +515,23 @@ mod tests {
             ("or-large", 1_000_000),
         ]
         .map(|(model, window)| (model.to_string(), window));
-        assert_eq!(compact_windows(&models, |_| None), BTreeMap::from(served));
+        assert_eq!(compact_windows(&models, &[]), BTreeMap::from(served));
         // The user's own window stays, unless the provider ends before it.
-        let own = |model: &str| Some(if model == "grok" { 450_000 } else { 800_000 });
+        let own = serde_json::json!({"autoCompactWindow": 800_000,
+            "modelSettings": {"grok": {"autoCompactWindow": 500_000}}});
         assert_eq!(
-            compact_windows(&models, own),
+            compact_windows(&models, &[own]),
             BTreeMap::from([("grok-4.7".to_string(), 500_000)])
         );
         // Two rows of one name: the larger window, whichever comes first.
         let twin = |id, window| row(id, id, &[], Some(window), "openrouter");
         let (base, long) = (twin("or-x", 400_000), twin("or-x[1m]", 900_000));
         for models in [[base.clone(), long.clone()], [long, base]] {
-            assert_eq!(compact_windows(&models, |_| None)["or-x"], 900_000);
+            assert_eq!(compact_windows(&models, &[])["or-x"], 900_000);
         }
+        // From a daemon that does not say where Codex ends: `max_context` is not it.
+        let silent = row("gpt-6.2-sol", "", &[], Some(500_000), "codex");
+        assert!(compact_windows(&[silent], &[]).is_empty());
     }
 
     /// Gemini rows never reach Claude Code's picker (Google refuses Claude

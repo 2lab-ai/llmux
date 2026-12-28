@@ -377,7 +377,8 @@ mod tests {
                 "astra": {"autoCompactWindow": "auto"}, "luna": {"autoCompactWindow": 99_999}}}),
             json!({"modelSettings": {"grok": {"autoCompactWindow": 300_000},
                 "sol": {"autoCompactWindow": -1}, "luna": {"autoCompactWindow": 250_000.5}}}),
-            json!({"autoCompactWindow": 600_000}),
+            json!({"autoCompactWindow": 600_000, "modelSettings": {
+                "terra": {"autoCompactWindow": "auto"}}}),
         ];
         for (settings, model, window) in [
             (&files[..1], "grok", Some(450_000)),
@@ -385,6 +386,8 @@ mod tests {
             (&files[..1], "astra", None),
             (&files[..2], "grok", Some(300_000)),
             (&files[1..2], "terra", None),
+            (&files[..2], "terra", Some(800_000)),
+            (&files[..], "terra", None),
             // One for every model, in a nearer file than the model's own.
             (&files[..], "grok", Some(600_000)),
             // What Claude Code cannot use does not hide what it can.

@@ -321,9 +321,8 @@ async fn claude_code_learns_where_each_model_ends() {
     let (none, broken) = ("", "{broken");
     for (files, args, windows) in [
         ([none; 3], "", ALL),
-        // The user's own windows stay, except where the provider ends before.
-        ([user, none, none], "", [None, None, Some(500_000)]),
-        // The nearest file decides: its 600k are more than Grok has, its 400k less.
+        // The user's own windows stay, except where the provider ends before. The
+        // nearest file decides: its 600k are more than Grok has, its 400k less.
         (
             [user, project_file, none],
             "",
@@ -371,9 +370,10 @@ async fn claude_code_learns_where_each_model_ends() {
             .unwrap();
         let stdout = String::from_utf8(out.stdout).unwrap();
         let stderr = String::from_utf8(out.stderr).unwrap();
-        let document: Value = stdout
-            .lines()
-            .find_map(|line| serde_json::from_str(line).ok())
+        let mut handed = stdout.lines().skip_while(|arg| *arg != "--settings");
+        let document: Value = handed
+            .nth(1)
+            .and_then(|settings| serde_json::from_str(settings).ok())
             .unwrap_or_else(|| panic!("{stdout}{stderr}"));
         assert_ne!(document["modelPicker"]["options"][0]["model"], Value::Null);
         let warned = stderr.contains("context windows not injected");

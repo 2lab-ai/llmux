@@ -854,7 +854,8 @@ later), only its `context_window_size` still says 1000000.
 
 - **The value** is the window of the row. For codex it is the 872,000 of the
   [Codex picker](#codex-model-picker), a little below what the ChatGPT backend was seen
-  to refuse ([the codex rows](#the-codex-1m-rows)).
+  to refuse ([the codex rows](#the-codex-1m-rows)). A daemon too old to publish it gets
+  no codex entries.
 - **Names.** An id and each of its aliases get an entry, and the entry also holds for
   the name with `[1m]`; should the two rows have different windows, the larger counts.
   Claude models get no entry, because Claude Code knows them. A row without a published
