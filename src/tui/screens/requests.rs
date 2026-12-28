@@ -563,6 +563,18 @@ fn kind_cell(kind: Option<&str>) -> Line<'static> {
     Line::from(Span::styled(kind.to_string(), ui::kind_style(kind)))
 }
 
+/// How a request ended, when it did not end well.
+fn state(status: u16, aborted: bool) -> Span<'static> {
+    if is_failure(status) {
+        let style = Style::new().fg(THEME.fail).add_modifier(Modifier::BOLD);
+        Span::styled(status.to_string(), style)
+    } else if aborted || status == CLIENT_CLOSED_REQUEST {
+        colored("cut", THEME.warn)
+    } else {
+        Span::raw("")
+    }
+}
+
 /// One finished entry's cells. `above` is the session of the row above: a
 /// title is written once for a stretch of one conversation.
 fn cells(look: &Look, item: &Item, len: usize, above: Option<&str>) -> Vec<Line<'static>> {
@@ -587,18 +599,7 @@ fn cells(look: &Look, item: &Item, len: usize, above: Option<&str>) -> Vec<Line<
         return row;
     };
     let group = group.as_deref();
-    row[STATE] = Line::from(if *status == CLIENT_CLOSED_REQUEST {
-        colored("cut", THEME.warn)
-    } else if *status >= 400 {
-        Span::styled(
-            status.to_string(),
-            Style::new().fg(THEME.fail).add_modifier(Modifier::BOLD),
-        )
-    } else if *aborted {
-        colored("cut", THEME.warn)
-    } else {
-        Span::raw("")
-    });
+    row[STATE] = Line::from(state(*status, *aborted));
     row[MODEL] = look.model(group, model.as_deref(), effort.as_deref());
     if len > 1 {
         row[KIND] = kind_cell(kind.as_deref());
@@ -1362,6 +1363,14 @@ mod tests {
         ] {
             requests.set_query(query, &feed);
             assert_eq!(times(&feed, &requests), expected, "{query}");
+        }
+        for (status, aborted, shown) in [
+            (200, false, ""),
+            (200, true, "cut"),
+            (CLIENT_CLOSED_REQUEST, false, "cut"),
+            (502, false, "502"),
+        ] {
+            assert_eq!(state(status, aborted).content, shown, "{status}");
         }
     }
 

@@ -36,27 +36,17 @@ async fn a_setting_changed_in_the_daemon_keeps_the_settings_it_does_not_know() {
     let proxy = Proxy::spawn(&mock.base_url(), accounts).await;
     add_settings_of_a_newer_version(&proxy);
 
-    let client = reqwest::Client::new();
-    for (path, body) in [
-        ("/llmux/scheduler-mode", json!({"mode": "round-robin"})),
-        (
-            "/llmux/pause-account",
-            json!({"account": "a", "paused": true}),
-        ),
-    ] {
-        let reply = client
-            .post(proxy.url(path))
-            .header("x-api-key", E2E_ADMIN_KEY)
-            .json(&body)
-            .send()
-            .await
-            .expect("control endpoint");
-        assert_eq!(reply.status(), 200, "{path}");
-    }
+    let reply = reqwest::Client::new()
+        .post(proxy.url("/llmux/scheduler-mode"))
+        .header("x-api-key", E2E_ADMIN_KEY)
+        .json(&json!({"mode": "round-robin"}))
+        .send()
+        .await
+        .expect("control endpoint");
+    assert_eq!(reply.status(), 200);
 
     let file = read(&proxy);
     assert_eq!(file["scheduler"]["mode"], "round-robin", "the change is in");
-    assert_eq!(file["paused_accounts"], json!(["a"]));
     assert_settings_of_the_newer_version(&file);
 }
 

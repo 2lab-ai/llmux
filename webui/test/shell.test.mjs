@@ -119,7 +119,8 @@ function detailRenderer() {
   const source = name => readFileSync(new URL('../public/' + name + '.js', import.meta.url), 'utf8');
   for (const name of ['core', 'ccview']) runInNewContext(source(name), context);
   context.window.X.watchMarks = () => {};
-  const create = runInNewContext(source('detail').replace(/^export /gm, '') + '\ncreateDetail', context);
+  context.requestState = shell.requestState;
+  const create = runInNewContext(source('detail').replace(/^import .*;$/gm, '').replace(/^export /gm, '') + '\ncreateDetail', context);
   return { get, create };
 }
 
@@ -294,12 +295,9 @@ test('a cut raw record loses its newest messages, and the detail says so', () =>
   const source = readFileSync(new URL('../public/detail.js', import.meta.url), 'utf8');
   const context = { window: {} };
   runInNewContext(readFileSync(new URL('../public/core.js', import.meta.url), 'utf8'), context);
-  const recordSource = runInNewContext(source.replace(/^export /gm, '') + '\nrecordSource', context);
+  const recordSource = runInNewContext(source.replace(/^import .*;$/gm, '').replace(/^export /gm, '') + '\nrecordSource', context);
   assert.equal(recordSource({ source: 'raw-io', rawRef: { id: 7 }, truncated: chat.truncated }), 'llmux 원문 (가장 최근 요청 #7, 뒷부분 잘림)');
   assert.equal(recordSource({ source: 'raw-io', rawRef: { id: 7 } }), 'llmux 원문 (가장 최근 요청 #7)');
-  const requestFailed = runInNewContext(source.replace(/^export /gm, '') + '\nrequestFailed', { window: context.window });
-  for (const r of [{ status: 200 }, { status: 499 }, { status: 502 }, { status: 200, aborted: true }])
-    assert.equal(!!requestFailed(r), shell.requestState(r) === 'failed', JSON.stringify(r));
 });
 
 test('request filters distinguish inflight, failures, empty results and each ingress', () => {

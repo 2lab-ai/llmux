@@ -300,9 +300,15 @@ test('a request its client left is no error of the session', () => {
   const ix = new SessionIndex();
   const now = Date.now();
   const sid = '33333333-3333-4333-8333-333333333333';
-  [200, 499, 502].forEach((status, i) => ix.addRow({ id: i, at_ms: now - 1000 + i, tenant: 'local',
-    user_id: JSON.stringify({ session_id: sid }), msg_kind: 'user', model: 'm', status }));
+  const add = (status, i) => ix.addRow({ id: i, at_ms: now - 1000 + i, tenant: 'local',
+    user_id: JSON.stringify({ session_id: sid }), msg_kind: 'user', model: 'm', status });
+  const hours = () => [...ix.hourly.get('local').values()].reduce((a, b) => [a[0] + b.n, a[1] + b.err], [0, 0]);
+  Array(20).fill(499).forEach(add);
+  assert.deepEqual(ix.card(ix.get(sid)).flags.filter(f => f.id === 'errors'), []);
+  assert.deepEqual(hours(), [20, 0]);
+  [200, 502].forEach((status, i) => add(status, 100 + i));
   assert.equal(ix.card(ix.get(sid)).errors, 1);
+  assert.deepEqual(hours(), [22, 1]);
 });
 
 test('a session keeps its newest 4000 requests and counts the older ones it let go', () => {

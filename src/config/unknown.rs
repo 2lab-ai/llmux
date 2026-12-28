@@ -10,19 +10,35 @@ use serde_json::Value;
 
 use super::Config;
 
-/// Keys llmux itself retired: no version reads them any more, so the next
-/// save drops them.
-const RETIRED: [&str; 2] = ["event", "five_hour_max"];
-
 /// `config` as JSON, with the unknown keys of `file` at the places they had.
 /// `None` when it has none: then `config` is written as it is.
 pub(super) fn keep(file: &str, config: &Config) -> Result<Option<Value>, serde_json::Error> {
-    let file: Value = serde_json::from_str(file)?;
+    let mut file: Value = serde_json::from_str(file)?;
+    drop_retired(&mut file);
     // What this version reads from the file and would write back. A key that
     // is missing here is unknown, or at its default and means nothing.
     let known = serde_json::to_value(Config::deserialize(&file)?)?;
     let mut saved = serde_json::to_value(config)?;
     Ok(merge(&file, &known, &mut saved).then_some(saved))
+}
+
+/// Take out the keys llmux retired itself, each at the place it had: no
+/// version reads them any more, so they go with the next save.
+fn drop_retired(file: &mut Value) {
+    fn drop_key(section: &mut Value, key: &str) {
+        if let Some(section) = section.as_object_mut() {
+            section.remove(key);
+        }
+    }
+    drop_key(file, "event");
+    if let Some(scheduler) = file.get_mut("scheduler") {
+        drop_key(scheduler, "five_hour_max");
+    }
+    if let Some(Value::Object(accounts)) = file.get_mut("account_limits") {
+        for limits in accounts.values_mut() {
+            drop_key(limits, "five_hour_max");
+        }
+    }
 }
 
 /// Copy into `saved` what `file` has and `known` lacks; returns whether there
@@ -35,7 +51,7 @@ fn merge(file: &Value, known: &Value, saved: &mut Value) -> bool {
             for (key, value) in file {
                 match (known.get(key), saved.get_mut(key)) {
                     (Some(known), Some(saved)) => found |= merge(value, known, saved),
-                    (None, None) if !RETIRED.contains(&key.as_str()) => {
+                    (None, None) => {
                         saved.insert(key.clone(), value.clone());
                         found = true;
                     }
@@ -47,11 +63,11 @@ fn merge(file: &Value, known: &Value, saved: &mut Value) -> bool {
         // entry takes from the one of the file with the same identity.
         (Value::Array(file), Value::Array(known), Value::Array(saved)) => {
             for saved in saved {
-                let Some(id) = identity(saved).map(str::to_string) else {
-                    continue;
-                };
-                let mut pairs = file.iter().zip(known);
-                if let Some((file, known)) = pairs.find(|(_, k)| identity(k) == Some(&id)) {
+                let same = identity(saved).and_then(|id| {
+                    let mut entries = file.iter().zip(known);
+                    entries.find(|(_, known)| identity(known) == Some(id))
+                });
+                if let Some((file, known)) = same {
                     found |= merge(file, known, saved);
                 }
             }
@@ -146,7 +162,6 @@ mod tests {
         let file = json!({
             "account_limits": {"a": {"seven_day_max": 0.5, "new": 1}, "b": {"new": 2}},
             "scheduler": {"save_until": 1_800_000_000u64, "new": 3},
-            "remote": {"url": "https://example.com"},
         });
         let saved = save(&file, |c| {
             c.account_limits.remove("a");
@@ -160,10 +175,21 @@ mod tests {
 
     #[test]
     fn a_retired_key_goes_with_the_next_save() {
-        let file = json!({"event": {"id": "x"}, "scheduler": {"five_hour_max": 0.5}, "new": 1});
+        let account = json!({"name": "a", "type": "apikey", "api_key": "1", "event": "new"});
+        let file = json!({
+            "event": {"id": "x"},
+            "scheduler": {"five_hour_max": 0.5},
+            "account_limits": {"a": {"five_hour_max": 0.4, "seven_day_max": 0.7}},
+            "accounts": [account],
+        });
         let saved = save(&file, |_| {}).expect("one unknown key");
-        assert_eq!(saved["new"], 1);
         assert!(saved.get("event").is_none());
         assert!(saved["scheduler"].get("five_hour_max").is_none());
+        assert_eq!(
+            saved["account_limits"],
+            json!({"a": {"seven_day_max": 0.7}})
+        );
+        // Only where it was: the same name elsewhere is a setting of its own.
+        assert_eq!(saved["accounts"][0]["event"], "new");
     }
 }

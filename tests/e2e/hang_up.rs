@@ -40,9 +40,7 @@ async fn hang_up(
         .header("content-type", "application/json")
         .bearer_auth(E2E_ADMIN_KEY)
         .body(body.to_string());
-    let request = tokio::spawn(async move {
-        let _ = request.send().await;
-    });
+    let request = tokio::spawn(request.send());
     until("the request is in progress", proxy, |doc| {
         ready() && in_progress(doc) == 1
     })
@@ -154,4 +152,37 @@ async fn a_request_no_account_can_serve_ends_its_row() {
     let doc = accounting_doc(&proxy).await;
     assert_eq!(finished_row(&doc)["status"], 404);
     assert_eq!(in_progress(&doc), 0);
+}
+
+/// A streamed answer goes on after the handler has returned its headers. The
+/// row ends with the stream, and with what the provider metered.
+#[tokio::test]
+async fn a_streamed_request_ends_with_its_stream() {
+    let mock = MockUpstream::spawn().await;
+    mock.push(ScriptedResponse::Sse {
+        body: CODEX_RESPONSES_SSE.into(),
+        chunk_size: 400,
+        chunk_delay: Duration::from_millis(300),
+        seven_day: None,
+        content_type: true,
+        extra_headers: Vec::new(),
+    });
+    let config = codex_config(&mock, vec![codex_account("cx", "at-codex")]);
+    let proxy = Proxy::spawn_config(config).await;
+    let turn =
+        r#"{"model":"gpt-5.6-sol","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let mut reply = post_messages(&reqwest::Client::new(), &proxy, turn).await;
+    assert_eq!(reply.status(), 200);
+    assert!(reply.chunk().await.expect("chunk").is_some());
+    let doc = dashboard(&proxy).await;
+    assert_eq!(in_progress(&doc), 1, "still streaming: {}", doc["activity"]);
+
+    while reply.chunk().await.expect("chunk").is_some() {}
+    let doc = accounting_doc(&proxy).await;
+    assert_eq!(in_progress(&doc), 0);
+    let rows = doc["activity"]["completed"].as_array().expect("completed");
+    let rows: Vec<_> = rows.iter().filter(|r| r["kind"] == "request").collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["status"], 200);
+    assert_eq!(rows[0]["tokens"]["output"], 11, "{}", rows[0]);
 }
