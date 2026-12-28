@@ -925,8 +925,10 @@ What the `gemini` move changes:
   `gemini-helium-high` when it loads; any other value is kept. Flash High picked on the Settings
   screen is stored as `gemini-3.8-flash-high[1m]`, which load keeps
   ([configuration](configuration.md#gemini-backend)).
-- Usage recorded under the bare name `gemini` is now priced as Helium ($1.50 / $7.50 / $0.075). From
-  2027-01-01 Flash costs the same for input and output, and twice as much for cached reads. An unknown
+- **Past usage keeps its price.** A served gemini request is recorded under the level id that answered
+  (`gemini-3.8-flash-high`), not under the name the client typed, so old `gemini` requests stay at the
+  Flash rate. Only a request that no provider served keeps the bare name, and it has no tokens. The
+  price entry for the bare name follows the alias to Helium ($1.50 / $7.50 / $0.075); an unknown
   gemini id still falls back to the Flash rate.
 
 Not changed, recorded:

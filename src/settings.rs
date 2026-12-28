@@ -726,25 +726,22 @@ pub fn page(stored: &Config, running: &Config, config_path: Option<String>) -> S
 /// words for the person who typed it.
 pub fn checked(config: &Config, key: &str, value: &Value) -> Result<Config, String> {
     let setting = find(key).ok_or_else(|| format!("{key} is not a setting"))?;
-    let value = if value.is_null() && setting.unset.is_none() {
+    let mut chosen = if value.is_null() && setting.unset.is_none() {
         let default = serde_json::to_value(Config::default()).map_err(|e| e.to_string())?;
         value_in(&default, key)
     } else {
         value.clone()
     };
-    if !value.is_null() {
-        check(setting, &value)?;
+    if !chosen.is_null() {
+        check(setting, &chosen)?;
     }
     // Load takes the bare Flash id for the old default and moves it (#348).
-    // Picked here it is a choice, so store the spelling load keeps. `value` is
-    // the owned one from above, not the `&Value` parameter.
-    let value: Value = if key == "gemini.default_model" && value == schema::LEGACY_GEMINI_MODEL {
-        Value::from(schema::KEPT_GEMINI_FLASH_MODEL)
-    } else {
-        value
-    };
+    // Picked here it is a choice, so store the spelling load keeps.
+    if key == "gemini.default_model" && chosen == schema::LEGACY_GEMINI_MODEL {
+        chosen = Value::from(schema::KEPT_GEMINI_FLASH_MODEL);
+    }
     let mut json = serde_json::to_value(config).map_err(|e| e.to_string())?;
-    put(&mut json, key, value);
+    put(&mut json, key, chosen);
     let changed: Config =
         serde_json::from_value(json).map_err(|e| format!("{}: {e}", setting.name))?;
     changed.claude_code.validate()?;
