@@ -5372,6 +5372,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The raw store can be switched while a request waits for its answer. The
+    /// switch at the end decides, and what went upstream is there by then.
+    #[tokio::test]
+    async fn the_raw_switch_counts_when_the_answer_is_there() {
+        const ANSWER: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n";
+        for (wire, on) in [
+            (Wire::MessagesJson, false),
+            (Wire::ResponsesJson, false),
+            (Wire::ResponsesJson, true),
+        ] {
+            let shared = MockShared::default();
+            let mut state = two_codex_accounts(&shared).await;
+            let dir = std::env::temp_dir().join(format!("llmux-switch-{}", ulid::Ulid::new()));
+            let path = dir.join("raw-io.jsonl");
+            state.raw_io_path = Some(path.clone());
+            let live = state.settings_live.clone();
+            let switch = move |to| {
+                let order = std::sync::atomic::Ordering::Relaxed;
+                live.raw_io_enabled.store(to, order);
+            };
+            switch(!on);
+            let script = Scripted::RequireBearerAfterHook {
+                accept: &["at-a"],
+                body: ANSWER,
+                hook: Hook(Arc::new(move || switch(on))),
+            };
+            shared.script.lock().expect("lock").push_back(script);
+            let response = forward(&state, codex_request(wire, "gpt-6.2-sol", &[])).await;
+            assert_eq!(response.status(), StatusCode::OK, "{wire:?}");
+            let _ = response_body(response).await;
+            let records = crate::proxy::raw_io::load_all(&path);
+            assert_eq!(records.len(), usize::from(on), "{wire:?}");
+            for record in records {
+                let upstream = record.upstream.expect("both sides");
+                assert!(upstream.request_body.expect("sent").contains("\"input\""));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[tokio::test]
     async fn raw_io_disabled_writes_nothing() {
         // enabled = false ⇒ no record, and the request still succeeds.
