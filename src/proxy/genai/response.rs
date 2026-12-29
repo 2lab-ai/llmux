@@ -1047,7 +1047,7 @@ mod tests {
     /// answer so far for each of them took twelve seconds here.
     #[test]
     fn a_long_answer_is_joined_as_it_comes() {
-        const MANY: usize = 300_000;
+        const MANY: usize = 400_000;
         let start = std::time::Instant::now();
         let mut answer = Aggregate::default();
         let mut push = |part| answer.push(&json!({"candidates": [{"content": {"parts": [part]}}]}));

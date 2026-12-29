@@ -1817,8 +1817,7 @@ mod tests {
                 self: std::pin::Pin<&mut Self>,
                 _: &mut Context<'_>,
             ) -> Poll<Option<Self::Item>> {
-                let before = self.0.fetch_add(1, Relaxed);
-                Poll::Ready((before < ALL).then_some(Ok(())))
+                Poll::Ready((self.0.fetch_add(1, Relaxed) < ALL).then_some(Ok(())))
             }
         }
         let read = std::sync::Arc::new(AtomicUsize::new(0));

@@ -4796,6 +4796,7 @@ mod tests {
                 let index = v["index"].as_u64();
                 match v["type"].as_str().unwrap_or_default() {
                     "content_block_start" => {
+                        assert_eq!(index, Some(streamed.len() as u64), "{events:?}");
                         assert_eq!(open.replace(index), None, "{events:?}");
                         let mut block = v["content_block"].clone();
                         if block["signature"] == "" {

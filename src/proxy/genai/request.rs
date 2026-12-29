@@ -578,7 +578,7 @@ mod tests {
     /// ten seconds here.
     #[test]
     fn thousands_of_responses_find_their_calls() {
-        const MANY: usize = 60_000;
+        const MANY: usize = 100_000;
         let call = |i: usize| json!({"functionCall": {"name": "f", "id": format!("c{i}")}});
         let with_id = |i: usize| json!({"functionResponse": {"name": "f", "id": format!("c{i}")}});
         let without = json!({"functionResponse": {"name": "f"}});

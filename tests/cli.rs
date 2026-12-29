@@ -1218,21 +1218,25 @@ fn server_exits_at_the_drain_deadline_with_a_connection_still_open() {
     // waiting for that, the shutdown can come before the server has seen this
     // request at all, and then there is nothing to drain. Whoever else answers on
     // the port, or hangs up, is another test that looks for a free one.
-    let ask = || {
-        let mut hang = TcpStream::connect(("127.0.0.1", port)).ok()?;
-        let head = b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n";
-        hang.write_all(head).ok()?;
-        hang.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+    let ask = || -> std::io::Result<TcpStream> {
+        let mut hang = TcpStream::connect(("127.0.0.1", port))?;
+        hang.write_all(
+            b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n",
+        )?;
+        hang.set_read_timeout(Some(Duration::from_secs(10)))?;
         let mut interim = [0; 25];
-        hang.read_exact(&mut interim).ok()?;
-        (&interim == b"HTTP/1.1 100 Continue\r\n\r\n").then_some(hang)
+        hang.read_exact(&mut interim)?;
+        if &interim != b"HTTP/1.1 100 Continue\r\n\r\n" {
+            return Err(std::io::Error::other(interim.escape_ascii().to_string()));
+        }
+        Ok(hang)
     };
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut hang = loop {
-        if let Some(hang) = ask() {
-            break hang;
+        match ask() {
+            Ok(hang) => break hang,
+            Err(err) => assert!(Instant::now() < deadline, "no answer on {port}: {err}"),
         }
-        assert!(Instant::now() < deadline, "server never listened on {port}");
         std::thread::sleep(Duration::from_millis(50));
     };
     hang.write_all(b"partial").expect("send part of the body");

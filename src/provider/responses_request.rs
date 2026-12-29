@@ -1567,8 +1567,7 @@ impl Tools {
             }
             let path = format!("{path}.content[{index}]");
             let name = nonempty_str(&path, item, "tool_name")?;
-            let waiting = self.deferred.get_mut(name);
-            if let Some(definition) = waiting.and_then(VecDeque::pop_front) {
+            if let Some(definition) = self.deferred.get_mut(name).and_then(VecDeque::pop_front) {
                 definitions.push(definition);
                 self.callable.insert(name.to_owned());
             } else if !self.callable.contains(name) {
@@ -2586,7 +2585,7 @@ mod tests {
     fn no_tool_of_a_name_is_dropped() {
         let tool = |what: &str, deferred: bool| json!({"name": "f", "description": what, "defer_loading": deferred});
         let twice = json!([{"type": "tool_reference", "tool_name": "f"}, {"type": "tool_reference", "tool_name": "f"}]);
-        let body = json!({
+        let mut body = json!({
             "tools": [tool("ready", false), tool("first", true), tool("second", true)],
             "tool_choice": {"type": "tool", "name": "f"},
             "messages": [
@@ -2599,9 +2598,8 @@ mod tests {
         let loaded = &upstream["input"][2]["tools"];
         assert_eq!(loaded[0]["description"], "first");
         assert_eq!(loaded[1]["description"], "second");
-        let mut unloaded = body;
-        unloaded["messages"][1]["content"][0]["content"] = json!("nothing");
-        build(&unloaded, Codex);
+        body["messages"][1]["content"][0]["content"] = json!("nothing");
+        build(&body, Codex);
     }
 
     /// A client can send thousands of tools and name them all again. A search
