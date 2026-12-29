@@ -1877,14 +1877,11 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         .await
         {
             Ok(response) => response,
-            Err(_) => {
-                ctx.leased = None; // cancelled with the rest
-                error_response(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "api_error",
-                    "auto classifier timed out without a verdict",
-                )
-            }
+            Err(_) => error_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "api_error",
+                "auto classifier timed out without a verdict",
+            ),
         }
     } else {
         run_taxonomy_loop(state, ctx).await
@@ -1982,7 +1979,11 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     tokio::time::sleep(wait).await;
                     continue;
                 }
-                Err(response) => return *response,
+                Err(response) => {
+                    // Nobody serves it, whoever was asked before.
+                    ctx.leased = None;
+                    return *response;
+                }
             },
         };
         tries.leased();
@@ -3917,10 +3918,15 @@ mod tests {
         }
     }
 
-    /// Both ends drop the handler. A hang-up is nobody's failure, a panic is.
+    /// All three drop the handler: an answer, a hang-up, which is nobody's failure,
+    /// and a panic, which is.
     #[tokio::test]
     async fn a_dropped_request_ends_once_and_a_panic_ends_it_as_an_error() {
-        for (panics, expected) in [(false, 499), (true, 500)] {
+        for (answered, panics, expected) in [
+            (Some(StatusCode::NOT_FOUND), false, 404),
+            (None, false, 499),
+            (None, true, 500),
+        ] {
             let mut state = test_state("http://127.0.0.1:9", vec![oauth_account("a", "at-a")]);
             let logs = std::env::temp_dir().join(format!("llmux-dropped-{}", ulid::Ulid::new()));
             let logger = crate::proxy::logging::RequestLogger::new(logs.clone());
@@ -3931,7 +3937,12 @@ mod tests {
                 let mut ctx = ctx_for_group("claude-sonnet-4-5", BackendGroup::Claude);
                 ctx.log_enabled = true;
                 ctx.log("as far as it got".into());
-                let _open = OpenRequest { state: &state, ctx };
+                let mut open = OpenRequest { state: &state, ctx };
+                if let Some(status) = answered {
+                    open.ctx.end(&state, status);
+                    // A second log would get a name of its own.
+                    std::thread::sleep(Duration::from_millis(2));
+                }
                 assert!(!panics, "the handler breaks");
             });
             assert_eq!(std::panic::catch_unwind(handler).is_err(), panics);
@@ -3941,6 +3952,8 @@ mod tests {
             assert_eq!(status, expected);
             assert!(ended.try_recv().is_err(), "one end");
             assert_eq!(request_log(&logs).await, "as far as it got");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(std::fs::read_dir(&logs).expect("logs").count(), 1);
             let _ = std::fs::remove_dir_all(&logs);
         }
     }
@@ -6248,8 +6261,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// llmux's own refusal is nobody's answer: its record names no account and has
-    /// no upstream half, whoever was asked before.
+    /// llmux's own refusal is nobody's answer: its row and its record name no
+    /// account, and the record has no upstream half, whoever was asked before.
     #[tokio::test]
     async fn a_refusal_of_llmux_is_not_on_record_as_the_upstreams() {
         let shared = MockShared::default();
@@ -6258,11 +6271,25 @@ mod tests {
         };
         let script = [limited.clone(), limited];
         shared.script.lock().expect("lock").extend(script);
-        let (state, path) = codex_with_raw_store(&shared, true).await;
+        let (mut state, path) = codex_with_raw_store(&shared, true).await;
+        let (events, mut rows) = tokio::sync::mpsc::channel(64);
+        state.events = Some(events);
         let request = codex_request(Wire::CodexCli, "gpt-6.2-sol", &[]);
         let response = forward(&state, request).await;
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(bearers(&shared).len(), 2, "both were asked");
+        let ends: Vec<_> = std::iter::from_fn(|| rows.try_recv().ok())
+            .filter_map(|event| match event {
+                ActivityEvent::RequestFinished {
+                    account,
+                    pool,
+                    status,
+                    ..
+                } => Some((account, pool, status)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [(None, None, 429)]);
         let records = crate::proxy::raw_io::load_all(&path);
         let [record] = &records[..] else {
             panic!("{} records", records.len());
@@ -8358,10 +8385,20 @@ mod tests {
 
     /// A token endpoint that counts its grants and answers each after 200 ms.
     async fn token_endpoint(status: StatusCode, body: &'static str) -> (String, Arc<AtomicUsize>) {
+        token_endpoint_during(status, body, || {}).await
+    }
+
+    /// [`token_endpoint`] with something that happens while a grant is under way.
+    async fn token_endpoint_during(
+        status: StatusCode,
+        body: &'static str,
+        meanwhile: impl Fn() + Clone + Send + Sync + 'static,
+    ) -> (String, Arc<AtomicUsize>) {
         let grants = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&grants);
         let answer = move || {
             counted.fetch_add(1, SeqCst);
+            meanwhile();
             async move {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 (status, body)
@@ -8454,7 +8491,6 @@ mod tests {
             }
             account
         };
-        let (url, grants) = token_endpoint(StatusCode::OK, NEW_TOKENS).await;
         let shared = MockShared::default();
         let served = Scripted::RequireBearer {
             accept: &["at-relogin"],
@@ -8463,13 +8499,12 @@ mod tests {
         shared.script.lock().expect("lock").push_back(served);
         let upstream = spawn_mock(shared.clone()).await;
         let mut state = test_state(&upstream, vec![account("at-old", "rt-old", 1)]);
+        let pool = state.pool.clone();
+        let new = account("at-relogin", "rt-relogin", far_future_ms());
+        let login = move || pool.reload_accounts(std::slice::from_ref(&new));
+        let (url, _) = token_endpoint_during(StatusCode::OK, NEW_TOKENS, login).await;
         state.refresher = Arc::new(crate::proxy::refresh::RefreshCoalescer::with_token_url(url));
-        let login = async {
-            until(|| grants.load(SeqCst) == 1).await;
-            let new = account("at-relogin", "rt-relogin", far_future_ms());
-            state.pool.reload_accounts(&[new]);
-        };
-        let (response, ()) = tokio::join!(forward(&state, client_request("{}")), login);
+        let response = forward(&state, client_request("{}")).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(bearers(&shared), ["Bearer at-relogin"]);
     }

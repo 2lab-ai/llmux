@@ -170,8 +170,6 @@ pub(super) fn no_lease(
     tries: &mut Tries,
     info: ExhaustInfo,
 ) -> Result<Duration, Box<Response>> {
-    // Nobody serves it, whoever was asked before.
-    ctx.leased = None;
     let select::ExhaustionKind::CooldownBlocked {
         min_expiry,
         upstream_mandated: false,
