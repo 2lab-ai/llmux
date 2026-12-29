@@ -1876,9 +1876,9 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         .await
         {
             Ok(response) => response,
-            Err(_) => error_response(
-                StatusCode::GATEWAY_TIMEOUT,
-                "api_error",
+            Err(_) => own_error(
+                ctx,
+                (StatusCode::GATEWAY_TIMEOUT, "api_error"),
                 "auto classifier timed out without a verdict",
             ),
         }
@@ -3949,7 +3949,9 @@ mod tests {
             assert_eq!(status, expected);
             assert!(ended.try_recv().is_err(), "one end");
             assert_eq!(request_log(&logs).await, "as far as it got");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Every log is written by a task of its own.
+            let tasks = tokio::runtime::Handle::current().metrics();
+            until(|| tasks.num_alive_tasks() == 0).await;
             assert_eq!(std::fs::read_dir(&logs).expect("logs").count(), 1);
             let _ = std::fs::remove_dir_all(&logs);
         }
@@ -6283,15 +6285,18 @@ mod tests {
         let limited = Scripted::Rate { retry_after: None };
         shared.script.lock().expect("lock").push_back(limited);
         let mut state = two_accounts(&shared).await;
+        let logs = std::env::temp_dir().join(format!("llmux-cooldown-{}", ulid::Ulid::new()));
+        let logger = crate::proxy::logging::RequestLogger::new(logs.clone());
+        state.logger = Some(Arc::new(logger.expect("log folder")));
         let (events, mut rows) = tokio::sync::mpsc::channel(64);
         state.events = Some(events);
-        // `b` is free again in two and a half seconds: worth a wait.
-        let (b, fable) = (AccountId("b".into()), "claude-fable-5");
-        let limited = SystemTime::now() - Duration::from_millis(5_500);
-        state
-            .pool
-            .record_429_classified(&b, None, Some(fable), limited);
+        let b = AccountId("b".into());
         let waits = || {
+            // `b` is free again in two and a half seconds, which is worth a wait.
+            // Said at every look, so that a slow machine does not use them up.
+            let limited = SystemTime::now() - Duration::from_millis(5_500);
+            let fable = Some("claude-fable-5");
+            state.pool.record_429_classified(&b, None, fable, limited);
             let accounts = state.pool.snapshot().accounts;
             bearers(&shared).len() == 1 && accounts.iter().all(|a| a.in_flight == 0)
         };
@@ -6301,6 +6306,9 @@ mod tests {
             () = until(waits) => {}
         }
         assert_eq!(ends(&mut rows), [(None, None, 499)]);
+        let log = request_log(&logs).await;
+        assert!(log.contains("=== RESPONSE 429"), "{log}");
+        let _ = std::fs::remove_dir_all(&logs);
     }
 
     /// llmux's own refusal is nobody's answer: its row and its record name no

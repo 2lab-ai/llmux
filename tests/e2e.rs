@@ -163,8 +163,9 @@ impl Proxy {
 
         let pool = AccountPool::new(&config.accounts);
         let logs = tmp.path().join(REQUEST_LOGS);
-        let logger = logs.is_dir().then(|| RequestLogger::new(logs));
-        let logger = logger.map(|l| Arc::new(l.expect("log folder")));
+        let logger = logs
+            .is_dir()
+            .then(|| Arc::new(RequestLogger::new(logs).expect("log folder")));
         let mut state = AppState::new(config, pool.clone(), logger, None).expect("app state");
         // Persist refreshed tokens into the tempdir config, never the real
         // user config (AppState::new defaulted to the env-resolved path).
@@ -8399,13 +8400,18 @@ async fn auto_classifier_without_a_verdict_in_a_minute_leaves_its_row_and_its_lo
     let history = proxy.config_path.with_file_name("activity.jsonl");
     let history = std::fs::read_to_string(history).expect("history");
     let lines = history.lines().map(serde_json::from_str);
-    let lines: Vec<serde_json::Value> = lines.map(|l| l.expect("json")).collect();
-    let late: Vec<_> = lines.iter().filter(|l| l["status"] == 504).collect();
+    let lines = lines.map(|l| l.expect("json"));
+    let late: Vec<serde_json::Value> = lines
+        .filter(|l: &serde_json::Value| l["status"] == 504)
+        .collect();
     assert_eq!(late.len(), 1, "{history}");
     assert_eq!(late[0]["account"], "cx", "{}", late[0]);
     let logs = request_logs(&proxy, 2).await;
     assert!(logs[1].contains("security monitor"), "{}", logs[1]);
-    assert!(logs[1].contains("=== REQUEST (account: cx"), "{}", logs[1]);
+    let (_, asked) = logs[1]
+        .split_once("=== REQUEST (account: cx")
+        .expect("asked");
+    assert!(asked.contains("timed out without a verdict"), "{asked}");
 }
 
 /// Exercise Rust's real subprocess boundary without requiring npm or a paid
