@@ -7387,8 +7387,6 @@ mod tests {
 
     #[test]
     fn burst_of_exports_all_queue_none_dropped() {
-        // Two export actions before the event loop drains the queue must both
-        // run.
         let mut app = remote_app();
         let content = ui::RawContent {
             tabs: vec![ui::RawTabContent {

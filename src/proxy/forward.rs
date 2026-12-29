@@ -9904,8 +9904,7 @@ mod tests {
             .expect("seconds")
     }
 
-    /// The `retry-after` of a window-blocked 429: the soonest reset of the
-    /// request's own group. With routing off every account is one group.
+    /// With routing off every account is one group.
     #[tokio::test]
     async fn a_poolless_window_429_answers_the_reset_of_its_own_group() {
         let upstream = "http://127.0.0.1:9"; // never reached

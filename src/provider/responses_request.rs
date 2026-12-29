@@ -1,6 +1,5 @@
 //! Anthropic Messages → OpenAI-Responses **request** translation with an
-//! explicit compatibility contract (`docs/responses-compatibility/spec.md`),
-//! two rules:
+//! explicit compatibility contract (`docs/responses-compatibility/spec.md`).
 //!
 //! 1. **Convert what the endpoints actually accept.** Base64 images (top level
 //!    and nested in a `tool_result`), every `tool_choice` variant, and — on
@@ -15,9 +14,9 @@
 //!    [`ProviderError::InvalidRequest`] naming the JSON path (HTTP 400 locally,
 //!    no upstream call, no credential refresh). The only tolerated losses are
 //!    the ones the wire makes unavoidable — a codex `max_tokens`, the `thinking`
-//!    config, and reasoning this backend did not produce — and those are
-//!    reported in a [`CompatibilityReport`] the proxy turns into response
-//!    headers.
+//!    config, and `thinking` blocks without this backend's own ciphertext — and
+//!    those are reported in a [`CompatibilityReport`] the proxy turns into
+//!    response headers.
 //!
 //! Error strings carry the field PATH (`messages[2].content[1].source.data`)
 //! and never the payload itself: a 20 MiB base64 blob must not land in a log.
