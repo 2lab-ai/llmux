@@ -270,13 +270,18 @@ pub fn build_responses_body(
         ));
     }
 
+    let mut include = vec!["reasoning.encrypted_content"];
+    if flavor == ResponsesFlavor::Codex && prompt.tools.iter().flatten().any(is_hosted_search) {
+        // The pages that a search found. xAI lists them unasked.
+        include.push("web_search_call.action.sources");
+    }
     let mut upstream = json!({
         "model": plan.upstream_model,
         "instructions": prompt.instructions,
         "input": prompt.input,
         "store": false,
         "stream": true,
-        "include": ["reasoning.encrypted_content"],
+        "include": include,
     });
     if let Some(format) = prompt.output_format {
         upstream["text"] = json!({"format": format});
@@ -417,11 +422,11 @@ fn convert(
         .and_then(Value::as_array)
         .ok_or_else(|| invalid("messages", "expected an array"))?;
 
+    let mut report = CompatibilityReport::default();
     let mut tools = match body.get("tools") {
         None | Some(Value::Null) => Tools::default(),
-        Some(value) => convert_tools(value)?,
+        Some(value) => convert_tools(value, flavor, &mut report)?,
     };
-    let mut report = CompatibilityReport::default();
     let mut input: Vec<Value> = Vec::new();
     // Two channels, never mixed (spec §R8):
     // - top-level `system` → `instructions`, the same bytes on every turn of
@@ -447,7 +452,7 @@ fn convert(
     let mut tool_choice = None;
     let mut parallel_tool_calls = None;
     if let Some(choice) = body.get("tool_choice").filter(|v| !v.is_null()) {
-        let (choice, parallel) = convert_tool_choice(choice, &tools)?;
+        let (choice, parallel) = convert_tool_choice(choice, &tools, &mut report)?;
         tool_choice = choice;
         parallel_tool_calls = parallel;
     }
@@ -850,6 +855,11 @@ fn convert_message(
                                 "redacted_thinking"
                             }),
                         }
+                    }
+                    // The text of that turn says what its search found.
+                    "server_tool_use" if role == "assistant" => report.omit("server_tool_use"),
+                    "web_search_tool_result" if role == "assistant" => {
+                        report.omit("web_search_tool_result")
                     }
                     other => {
                         return Err(invalid(
@@ -1523,7 +1533,7 @@ fn tool_result_output(
     }))
 }
 
-/// The request's function tools, by when the model may see them. Claude Code
+/// The request's tools, by when the model may see them. Claude Code
 /// names its deferred tools (`defer_loading: true`) in the text only. The
 /// definition of one counts from the `tool_reference` that loads it.
 #[derive(Default)]
@@ -1563,11 +1573,43 @@ fn not_a_tool(path: &str, name: &str) -> ProviderError {
     invalid(path, &format!("`{name}` is not among the request's tools"))
 }
 
-/// Anthropic `tools[]` → Responses function tools. A nameless entry (a
-/// server-side tool type llmux cannot execute or forward) is an error: dropping
-/// it would leave the model announcing a capability that silently does not
-/// exist.
-fn convert_tools(tools: &Value) -> Result<Tools, ProviderError> {
+/// Anthropic's `web_search_*` tool, which its servers run, as the search that
+/// the servers of the backend run.
+fn hosted_search(tool: &Value, flavor: ResponsesFlavor) -> Value {
+    let given = |field: &str| tool.get(field).filter(|v| !v.is_null() && *v != &json!([]));
+    let blocked = match flavor {
+        ResponsesFlavor::Codex => "blocked_domains",
+        ResponsesFlavor::Grok => "excluded_domains",
+    };
+    let mut search = json!({"type": "web_search"});
+    if let Some(domains) = given("allowed_domains") {
+        search["filters"]["allowed_domains"] = domains.clone();
+    }
+    if let Some(domains) = given("blocked_domains") {
+        search["filters"][blocked] = domains.clone();
+    }
+    if let Some(place) = given("user_location") {
+        search["user_location"] = place.clone();
+    }
+    search
+}
+
+fn is_hosted_search(tool: &Value) -> bool {
+    tool["type"] == "web_search"
+}
+
+/// The other tools that Anthropic runs. As a function, a call would go to a
+/// client that cannot run it.
+const NOT_HOSTED: [&str; 3] = ["web_fetch_", "code_execution_", "advisor_"];
+
+/// Anthropic `tools[]` → Responses tools. A nameless entry is an error:
+/// dropping it would leave the model announcing a capability that silently
+/// does not exist.
+fn convert_tools(
+    tools: &Value,
+    flavor: ResponsesFlavor,
+    report: &mut CompatibilityReport,
+) -> Result<Tools, ProviderError> {
     let tools = tools
         .as_array()
         .ok_or_else(|| invalid("tools", "expected an array"))?;
@@ -1583,6 +1625,10 @@ fn convert_tools(tools: &Value) -> Result<Tools, ProviderError> {
             searched_upstream = true;
             continue;
         }
+        if NOT_HOSTED.iter().any(|tool| kind.starts_with(tool)) {
+            report.omit("server_tools");
+            continue;
+        }
         let name = tool
             .get("name")
             .and_then(Value::as_str)
@@ -1593,6 +1639,14 @@ fn convert_tools(tools: &Value) -> Result<Tools, ProviderError> {
                     "expected a non-empty string (server-side tools cannot be forwarded)",
                 )
             })?;
+        if kind.starts_with("web_search_") {
+            // No field for it is verified on either backend.
+            if tool.get("max_uses").is_some_and(|max| !max.is_null()) {
+                report.omit("web_search.max_uses");
+            }
+            ready.push((name, hosted_search(tool, flavor)));
+            continue;
+        }
         let mut function = Map::new();
         function.insert("type".into(), json!("function"));
         function.insert("name".into(), json!(name));
@@ -1643,9 +1697,12 @@ fn convert_tools(tools: &Value) -> Result<Tools, ProviderError> {
 /// `auto`→`"auto"`, `any`→`"required"`, `none`→`"none"`,
 /// `tool{name}`→ the flat `{"type":"function","name":…}` selector (live receipt:
 /// answered with a call to exactly that function on codex AND grok).
+/// xAI documents none for its own search. `"required"` means the same as long
+/// as the search is the only tool.
 fn convert_tool_choice(
     choice: &Value,
     tools: &Tools,
+    report: &mut CompatibilityReport,
 ) -> Result<(Option<Value>, Option<bool>), ProviderError> {
     if !choice.is_object() {
         return Err(invalid(
@@ -1694,7 +1751,14 @@ fn convert_tool_choice(
             if !tools.callable.contains(name) {
                 return Err(not_a_tool("tool_choice.name", name));
             }
-            json!({"type": "function", "name": name})
+            if name == "web_search" && tools.ready.iter().any(is_hosted_search) {
+                if tools.ready.len() > 1 {
+                    report.warn("tool_choice");
+                }
+                json!("required")
+            } else {
+                json!({"type": "function", "name": name})
+            }
         }
         other => {
             return Err(invalid(
@@ -2877,6 +2941,101 @@ mod tests {
         let body = json!({"messages": [{"role": "user", "content": "hi"}],
                           "tools": [{"type": "web_search_20250305"}]});
         assert!(reject(&body, Codex).contains("tools[0].name"));
+    }
+
+    /// Claude Code searches the web with this tool. As a function it came back as
+    /// a call that nobody runs, and the search ended without a result.
+    #[test]
+    fn a_web_search_runs_on_the_servers_of_the_backend() {
+        let search = |fields: Value| {
+            let mut tool = json!({"type": "web_search_20250305", "name": "web_search"});
+            for (field, value) in fields.as_object().unwrap() {
+                tool[field] = value.clone();
+            }
+            json!({"messages": [{"role": "user", "content": "hi"}], "tools": [tool]})
+        };
+        let place = json!({"type": "approximate", "country": "KR"});
+        for (flavor, blocked, asked) in
+            [(Codex, "blocked_domains", 2), (Grok, "excluded_domains", 1)]
+        {
+            let body = search(json!({"max_uses": 8, "blocked_domains": [], "user_location": null}));
+            let upstream = build(&body, flavor);
+            assert_eq!(upstream["tools"], json!([{"type": "web_search"}]));
+            let include = [
+                "reasoning.encrypted_content",
+                "web_search_call.action.sources",
+            ];
+            assert_eq!(upstream["include"], json!(include[..asked]));
+            assert_eq!(
+                report(&body, flavor).omitted_fields,
+                ["web_search.max_uses"]
+            );
+
+            let only = json!({"allowed_domains": ["a.example"]});
+            let mut body = search(only.clone());
+            body["tools"][0]["user_location"] = place.clone();
+            let sent = json!({"type": "web_search", "filters": only, "user_location": place});
+            assert_eq!(build(&body, flavor)["tools"][0], sent);
+            assert!(report(&body, flavor).is_empty());
+            let body = search(json!({"blocked_domains": ["b.example"]}));
+            let filters = &build(&body, flavor)["tools"][0]["filters"];
+            assert_eq!(filters, &json!({blocked: ["b.example"]}));
+        }
+    }
+
+    #[test]
+    fn a_forced_web_search_is_a_required_one() {
+        for flavor in [Codex, Grok] {
+            let mut body = tool_body(json!({"type": "tool", "name": "web_search"}));
+            body["tools"] = json!([{"type": "web_search_20250305", "name": "web_search"}]);
+            assert_eq!(build(&body, flavor)["tool_choice"], "required");
+            assert!(report(&body, flavor).is_empty());
+            // The model could take the other one.
+            let tools = body["tools"].as_array_mut().unwrap();
+            tools.push(json!({"name": "other"}));
+            assert_eq!(build(&body, flavor)["tool_choice"], "required");
+            assert_eq!(report(&body, flavor).warnings, ["tool_choice"]);
+            // The client's own tool of that name stays a function.
+            body["tools"] = json!([{"name": "web_search"}]);
+            let choice = json!({"type": "function", "name": "web_search"});
+            assert_eq!(build(&body, flavor)["tool_choice"], choice);
+        }
+    }
+
+    #[test]
+    fn a_tool_that_only_anthropic_runs_is_left_out_and_reported() {
+        let body = json!({"messages": [{"role": "user", "content": "hi"}], "tools": [
+            {"type": "web_fetch_20250910", "name": "web_fetch"},
+            {"type": "code_execution_20250825", "name": "code_execution"},
+            {"type": "advisor_20260301", "name": "advisor"},
+            {"type": "bash_20250124", "name": "bash"},
+            {"type": "custom", "name": "mine"},
+        ]});
+        for flavor in [Codex, Grok] {
+            // The client runs `bash`, although Anthropic wrote its schema.
+            assert_eq!(names(&build(&body, flavor)["tools"]), ["bash", "mine"]);
+            assert_eq!(report(&body, flavor).omitted_fields, ["server_tools"]);
+        }
+    }
+
+    #[test]
+    fn a_search_of_an_earlier_turn_is_left_out_and_reported() {
+        let mut body = json!({"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": [
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "q"}},
+            {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []},
+            {"type": "text", "text": "Found it."},
+        ]}]});
+        for flavor in [Codex, Grok] {
+            let input = &build(&body, flavor)["input"];
+            assert_eq!(input.as_array().unwrap().len(), 2);
+            assert_eq!(input[1]["content"][0]["text"], "Found it.");
+            assert_eq!(
+                report(&body, flavor).omitted_fields,
+                ["server_tool_use", "web_search_tool_result"]
+            );
+        }
+        body["messages"][1]["role"] = json!("user");
+        assert!(reject(&body, Codex).contains("messages[1].content[0].type"));
     }
 
     // ---- R3: max_tokens ----

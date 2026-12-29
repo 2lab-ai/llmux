@@ -88,6 +88,20 @@ pub(super) fn block_delta(out: &mut Vec<u8>, index: usize, delta: Value) {
     );
 }
 
+/// A block that is known whole. Clients read the input of a call from its delta.
+pub(super) fn whole_block(out: &mut Vec<u8>, index: usize, block: &Value) {
+    let mut start = block.clone();
+    let input = start.get_mut("input").map(Value::take);
+    if let Some(input) = input {
+        start["input"] = json!({});
+        block_start(out, index, start);
+        block_delta(out, index, BlockKind::ToolUse.delta(&input.to_string()));
+    } else {
+        block_start(out, index, start);
+    }
+    event(out, &json!({"type": "content_block_stop", "index": index}));
+}
+
 pub(super) fn signature(out: &mut Vec<u8>, index: usize, signature: &str) {
     block_delta(
         out,

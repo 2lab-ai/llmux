@@ -264,8 +264,11 @@ v1's image-drop and ignored-choice behavior. Anthropic/OpenRouter paths are unch
 - Preserve ordered PNG/JPEG base64 user images, including nested `tool_result.content`, as
   data-URI `input_image` items. Multimodal `function_call_output.output` uses an array.
   Require nonempty valid base64, supported MIME, decoded size ≤20 MiB, valid role/tool
-  structure; reject URL images (no fetch), other media, unknown blocks and nameless/server
+  structure; reject URL images (no fetch), other media, unknown blocks and nameless
   tools locally with 400/field path. Tool-result errors retain an explicit error-text marker.
+- Anthropic's `web_search_*` tool becomes xAI's `web_search` since 2026-12-29
+  ([spec §R2](../responses-compatibility/spec.md#r2--tools)). The other tools that Anthropic's
+  servers run are left out and reported.
 - Map `auto`→`auto`, `any`→`required`, `none`→`none`, `tool{name}`→flat named function selector;
   invert boolean `disable_parallel_tool_use`. Validate declared tool names/nonempty tools for
   `any`/`tool`. No tools means omit `tools`, `tool_choice`, `parallel_tool_calls` together.

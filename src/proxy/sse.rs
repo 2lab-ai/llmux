@@ -202,6 +202,9 @@ impl StreamUsage {
                 usage[field] = count.into();
             }
         }
+        if let Some(count) = self.web_search_requests {
+            usage["server_tool_use"] = serde_json::json!({"web_search_requests": count});
+        }
         usage
     }
 
