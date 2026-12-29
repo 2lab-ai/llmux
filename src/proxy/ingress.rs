@@ -942,11 +942,11 @@ mod tests {
         let config = crate::config::Config::default();
         let live = std::sync::Arc::new(crate::proxy::server::SettingsLive::from_config(&config));
         let nameless = "llmux upstream failure (429 Too Many Requests)";
-        let as_json = "application/json; charset=utf-8";
-        let as_text = "text/plain; name=\"réponse.json\"";
+        let as_json = Some("application/json; charset=utf-8");
+        let as_text = Some("text/plain; name=\"réponse.json\"");
         for (id, (kind, said, message, code)) in [
             (
-                "Application/Problem+JSON",
+                Some("Application/Problem+JSON"),
                 coded.to_string(),
                 "Too big.",
                 too_long.clone(),
@@ -964,7 +964,7 @@ mod tests {
                 Value::Null,
             ),
             (
-                "Text/HTML; charset=UTF-8",
+                Some("Text/HTML; charset=UTF-8"),
                 format!(" <h1>blocked</h1> {key}\n"),
                 "<h1>blocked</h1> sk-ant-api03-AA...",
                 Value::Null,
@@ -976,8 +976,9 @@ mod tests {
                 Value::Null,
             ),
             (as_text, String::new(), nameless, Value::Null),
+            (None, "try later".into(), "try later", Value::Null),
             (
-                "text/x-json",
+                Some("text/x-json"),
                 r#"{"debug":{"host":"internal""#.into(),
                 nameless,
                 Value::Null,
@@ -989,7 +990,7 @@ mod tests {
                 Value::Null,
             ),
             (
-                "application/xml",
+                Some("application/xml"),
                 "<debug>internal</debug>".into(),
                 nameless,
                 Value::Null,
@@ -1034,12 +1035,15 @@ mod tests {
                     }),
                     live: live.clone(),
                 };
-                let refusal = Response::builder()
+                let mut refusal = Response::builder()
                     .status(StatusCode::TOO_MANY_REQUESTS)
                     .header(header::RETRY_AFTER, "7")
-                    .header(header::CONTENT_TYPE, kind.as_bytes())
                     .body(axum::body::Body::from(said.clone()))
                     .unwrap();
+                if let Some(kind) = kind {
+                    let kind = kind.as_bytes().try_into().unwrap();
+                    refusal.headers_mut().insert(header::CONTENT_TYPE, kind);
+                }
                 let out = adapt(refusal, native, Some(exchange)).await;
                 assert_eq!(out.status(), StatusCode::TOO_MANY_REQUESTS);
                 assert_eq!(out.headers()[header::RETRY_AFTER], "7");

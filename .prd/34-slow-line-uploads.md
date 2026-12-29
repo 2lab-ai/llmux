@@ -50,6 +50,13 @@ The raw log keeps 8 MB of a request, so the progress lines were larger than that
    request, not in its time to the first byte.
 7. **A failure names its reason**: the whole chain of errors, how much was uploaded, and after how long. It is in `server.log`, in
    the dashboard, and in the 502 that the client gets.
+8. **Requests to OpenAI's own Codex backend are compressed** (zstd, level 3), as the Codex CLI does by default (0.179.0,
+   `EnableRequestCompression`). 3,181 recorded requests of two days: 413 MB become 157 MB. Every 64 KB costs a round trip, and
+   1,572 of them needed more than one, now 685. One that is refused (415, and 400 or 422 as long as none
+   was answered since the start) goes out again as it is, and when that works, all later ones do. `server.log` has a line when
+   llmux learns which it is.
+   The raw log has the request before the compression. Any other `codex.upstream` gets plain JSON, like the other providers:
+   Anthropic's API is reported to refuse zstd ([33](33-claude-threads.md)).
 
 There is no new setting.
 
@@ -123,10 +130,11 @@ process it (`GOAWAY` with `NO_ERROR`, or `REFUSED_STREAM`). `uplink` does that, 
 | refused → the client's own request | `Shortened::send` |
 | turn → `Continue`, as long as no next answer is recorded | `Threads::plan`, `Threads::record` |
 | `thread_already_continued`, `thread_continue_in_flight` → whole, no strike | `threads::after_refusal` |
-| endpoint → its line | `Uplinks::send` |
+| to OpenAI's Codex backend → zstd; refused before one was taken → plain | `Uplinks::send` |
+| endpoint → its line | `Uplinks::send_body` |
 | kind → priority | `ForwardContext::priority` |
 | size, priority → starts now, or waits | `Line::start` → `State::may_start` |
-| start → time of dispatch for TTFB | `Uplinks::send` → `ForwardContext::dispatched` |
+| start → time of dispatch for TTFB | `Uplinks::send_body` → `ForwardContext::dispatched` |
 | body → pieces; each piece → bytes left, time of the last move, round trip | `Pieces::poll_frame` → `State::moved` |
 | no move and no answer for the limit → `SendError` | `Upload::send`, `Upload::silence` |
 | error from reqwest → `SendError` with chain, uploaded part, time | `Upload::send` |

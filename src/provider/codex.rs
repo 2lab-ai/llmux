@@ -106,6 +106,12 @@ impl CodexShape {
 /// instructions), so requests that can reuse one cached prefix share a route.
 /// The per-process id remains the native Responses frontend's fallback.
 ///
+/// The CLI also sends back the header `x-codex-turn-state` and the routing cookies, so
+/// that a turn stays on one server. llmux does not, because nothing is lost without:
+/// of the tokens that the backend had just read, 0.7% were not taken from its prompt
+/// cache in Claude Code's requests (29M tokens), and 1.6% in the CLI's own (16M,
+/// 2026-12-29).
+///
 /// The shape is behind an `RwLock` so the dashboard can toggle fast/model/
 /// effort on a running daemon (req8.1) without a restart: requests take a
 /// read lock (uncontended on the hot path), the control endpoint takes a write
