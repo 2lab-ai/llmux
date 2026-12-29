@@ -33,4 +33,15 @@ QtObject {
         return value !== null && typeof value === "object"
                 && Object.prototype.hasOwnProperty.call(value, key)
     }
+
+    // The requests that run at each provider, by name. An idle provider says 0.
+    function inFlightText(counts) {
+        const names = {
+            claude: qsTr("Claude"), codex: qsTr("Codex"), grok: qsTr("Grok"),
+            gemini: qsTr("Gemini"), api: qsTr("API")
+        }
+        return Object.keys(counts).sort()
+                .map(name => qsTr("%1 %2").arg(names[name] || name).arg(counts[name])).join(" · ")
+                || qsTr("No provider grouping available")
+    }
 }

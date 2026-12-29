@@ -532,18 +532,8 @@ Basic.Page {
     }
 
     function providerCounters() {
-        var rows = []
-        var keys = Object.keys(providerInFlight).sort()
-        for (var index = 0; index < keys.length; index += 1) {
-            var count = Number(providerInFlight[keys[index]])
-            if (isFinite(count) && count > 0) {
-                rows.push({
-                    "provider": keys[index],
-                    "count": Math.floor(count)
-                })
-            }
-        }
-        return rows
+        return Object.keys(providerInFlight).sort().filter(name => providerInFlight[name] > 0)
+                .map(name => ({ provider: name, count: providerInFlight[name] }))
     }
 
     function visibleGauges(account) {

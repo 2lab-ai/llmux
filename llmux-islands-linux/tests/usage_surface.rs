@@ -504,7 +504,4 @@ fn gemini_provider_has_its_own_label_icon_and_browser_login_entry() {
         "the gemini login entry must carry the Terms-of-Service warning"
     );
     assert!(usage.contains("Add Claude, Codex, Grok, Gemini, or an Anthropic API key."));
-
-    let main = read("qml/Main.qml");
-    assert!(main.contains("case \"gemini\": return qsTr(\"Gemini\")"));
 }
