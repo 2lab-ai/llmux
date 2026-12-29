@@ -39,11 +39,10 @@ Item {
         }
 
         function test_trayTextListsIdleProviders() {
-            const text = counts => App.IslandValues.inFlightText(App.IslandValues.inFlight(counts))
+            const text = App.IslandValues.inFlightText
             compare(text({codex: 2, claude: 0}), "Claude 0 · Codex 2")
             compare(text({unknown: 4, grok: 1, gemini: 3, api: 0}), "API 0 · Gemini 3 · Grok 1 · unknown 4")
-            for (const none of [{}, null, undefined])
-                compare(text(none), "No provider grouping available")
+            compare(text({}), "No provider grouping available")
         }
 
         function test_pagesAcceptIndexedObjectsAndRefresh() {

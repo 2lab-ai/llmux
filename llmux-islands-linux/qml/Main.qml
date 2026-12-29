@@ -14,8 +14,8 @@ Kirigami.ApplicationWindow {
     readonly property var connection: uiState.connection || ({})
     readonly property var windowState: uiState.window || ({})
     readonly property string selectedSurface: uiState.navigation || "usage"
-    readonly property var inFlight: IslandValues.inFlight(windowState.provider_in_flight)
-    readonly property int totalInFlight: inFlight.reduce((total, provider) => total + provider.count, 0)
+    readonly property var inFlight: IslandValues.objectOrEmpty(windowState.provider_in_flight)
+    readonly property int totalInFlight: Object.values(inFlight).reduce((total, count) => total + count, 0)
     readonly property bool trayNeedsAttention: healthNeedsAttention()
     readonly property bool trayAvailable: trayLoader.item !== null
         && trayLoader.item.available === true
@@ -324,10 +324,6 @@ Kirigami.ApplicationWindow {
             root.x = Number(target.virtualX) + (Number(target.width) - root.width) / 2
             root.y = Number(target.virtualY)
         }
-    }
-
-    function providerCount(name) {
-        return inFlight.find(provider => provider.name === name)?.count ?? 0
     }
 
     function connectionLabel() {
@@ -817,10 +813,10 @@ Kirigami.ApplicationWindow {
                 visible: opacity > 0
                 active: visible && !root.reducedMotion
                 framed: false
-                claudeCount: root.providerCount("claude")
-                codexCount: root.providerCount("codex")
-                grokCount: root.providerCount("grok")
-                geminiCount: root.providerCount("gemini")
+                claudeCount: root.inFlight.claude || 0
+                codexCount: root.inFlight.codex || 0
+                grokCount: root.inFlight.grok || 0
+                geminiCount: root.inFlight.gemini || 0
                 offline: root.uiState.lifecycle === "offline" || root.uiState.lifecycle === "fatal"
             }
 
