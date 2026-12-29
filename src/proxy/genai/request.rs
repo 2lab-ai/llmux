@@ -59,10 +59,8 @@ impl OpenCalls {
     fn answer(&mut self, id: Option<&str>, name: &str) -> Option<String> {
         let with_id = id.and_then(|id| self.by_id.get_mut(id));
         let with_name = self.by_name.get_mut(name);
-        let mut lines = with_id.into_iter().chain(with_name);
-        lines.find_map(|line| {
-            let mut calls = std::iter::from_fn(|| line.pop_front());
-            calls.find_map(|call| self.ids[call].take())
+        with_id.into_iter().chain(with_name).find_map(|line| {
+            std::iter::from_fn(|| line.pop_front()).find_map(|call| self.ids[call].take())
         })
     }
 }
@@ -577,33 +575,44 @@ mod tests {
 
     /// By its id when it has one, else in the order of the calls to the same tool,
     /// and each call once. A search through all calls for each response took
-    /// seconds here.
+    /// ten seconds here.
     #[test]
     fn thousands_of_responses_find_their_calls() {
-        const MANY: usize = 20_000;
+        const MANY: usize = 60_000;
         let call = |i: usize| json!({"functionCall": {"name": "f", "id": format!("c{i}")}});
         let with_id = |i: usize| json!({"functionResponse": {"name": "f", "id": format!("c{i}")}});
-        let without = |_| json!({"functionResponse": {"name": "f"}});
+        let without = json!({"functionResponse": {"name": "f"}});
         let calls: Vec<Value> = (0..MANY).map(call).collect();
-        let answers = |more| -> Vec<Value> {
-            let odd = (1..MANY).step_by(2).rev().map(with_id);
-            odd.chain((0..MANY / 2 + more).map(without)).collect()
-        };
-        let body = |more| json!({"contents": [{"role": "model", "parts": calls}, {"role": "user", "parts": answers(more)}]});
-        let m = translate(body(0));
+        // Every other one by its id, from the last to the first, then the rest.
+        let order = || (1..MANY).step_by(2).rev().chain((0..MANY).step_by(2));
+        let mut answers: Vec<Value> = order().map(with_id).collect();
+        answers[MANY / 2..].fill(without.clone());
+        let body = |answers: &[Value]| json!({"contents": [{"role": "model", "parts": calls}, {"role": "user", "parts": answers}]});
+        let start = std::time::Instant::now();
+        let m = translate(body(&answers));
+        assert!(start.elapsed().as_secs() < 8);
         let results = m["messages"][1]["content"].as_array().unwrap();
-        let got: Vec<&str> = results
-            .iter()
-            .filter_map(|r| r["tool_use_id"].as_str())
-            .collect();
-        let odd = (1..MANY).step_by(2).rev();
-        let expected: Vec<String> = odd
-            .chain((0..MANY).step_by(2))
-            .map(|i| format!("c{i}"))
-            .collect();
-        assert!(got == expected);
-        let err = messages_request("m", &body(1), BackendGroup::Codex).unwrap_err();
+        let got = results.iter().filter_map(|r| r["tool_use_id"].as_str());
+        assert!(got.eq(order().map(|i| format!("c{i}"))));
+        answers.push(without);
+        let err = messages_request("m", &body(&answers), BackendGroup::Codex).unwrap_err();
         assert!(err.contains("answers no functionCall"), "{err}");
+    }
+
+    /// An id that has its answer already says nothing: the name decides.
+    #[test]
+    fn a_second_response_with_one_id_goes_to_the_next_call() {
+        let call = |id: &str| json!({"functionCall": {"name": "f", "id": id}});
+        let m = translate(json!({"contents": [
+            {"role": "model", "parts": [call("c0"), call("c1")]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"name": "f"}},
+                {"functionResponse": {"name": "f", "id": "c0"}},
+            ]},
+        ]}));
+        let results = &m["messages"][1]["content"];
+        assert_eq!(results[0]["tool_use_id"], "c0");
+        assert_eq!(results[1]["tool_use_id"], "c1");
     }
 
     /// A call that was given up does not get the result of a later one.

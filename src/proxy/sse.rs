@@ -1804,11 +1804,12 @@ mod tests {
         assert_eq!(start.elapsed().as_secs(), 1);
     }
 
-    /// Nor does one that never pauses keep its thread from anybody else.
-    #[tokio::test]
-    async fn reading_what_follows_lets_others_run() {
+    /// Also when there is always more to read at once. Others run in the meantime.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_never_pauses_is_let_go() {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         use std::task::{Context, Poll};
+        const ALL: usize = 100_000;
         struct NeverPauses(std::sync::Arc<AtomicUsize>);
         impl tokio_stream::Stream for NeverPauses {
             type Item = Result<(), ()>;
@@ -1817,14 +1818,19 @@ mod tests {
                 _: &mut Context<'_>,
             ) -> Poll<Option<Self::Item>> {
                 let before = self.0.fetch_add(1, Relaxed);
-                Poll::Ready((before < 10_000).then_some(Ok(())))
+                Poll::Ready((before < ALL).then_some(Ok(())))
             }
         }
         let read = std::sync::Arc::new(AtomicUsize::new(0));
         drain(NeverPauses(read.clone()));
-        tokio::task::yield_now().await;
-        let read = read.load(Relaxed);
-        assert!((1..10_000).contains(&read), "{read}");
+        while read.load(Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(DRAIN).await;
+        while std::sync::Arc::strong_count(&read) > 1 {
+            tokio::task::yield_now().await;
+        }
+        assert!(read.load(Relaxed) < ALL);
     }
 
     /// The client left in the middle of an answer, while the model says nothing.

@@ -1044,10 +1044,11 @@ mod tests {
     }
 
     /// Each piece is added at the end, up to the one with the signature. Copying the
-    /// answer so far for each of them took ten seconds here.
+    /// answer so far for each of them took twelve seconds here.
     #[test]
     fn a_long_answer_is_joined_as_it_comes() {
-        const MANY: usize = 100_000;
+        const MANY: usize = 300_000;
+        let start = std::time::Instant::now();
         let mut answer = Aggregate::default();
         let mut push = |part| answer.push(&json!({"candidates": [{"content": {"parts": [part]}}]}));
         for _ in 0..MANY {
@@ -1056,6 +1057,7 @@ mod tests {
         push(json!({"text": "", "thoughtSignature": "signed"}));
         push(json!({"text": "next"}));
         let whole = answer.finish().expect("an answer");
+        assert!(start.elapsed().as_secs() < 8);
         let long = json!({"text": "word ".repeat(MANY), "thoughtSignature": "signed"});
         let parts = &whole["candidates"][0]["content"]["parts"];
         assert!(parts == &json!([long, {"text": "next"}]));

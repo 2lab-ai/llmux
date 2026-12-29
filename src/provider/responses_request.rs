@@ -26,7 +26,7 @@
 //! Error strings carry the field PATH (`messages[2].content[1].source.data`)
 //! and never the payload itself: a 20 MiB base64 blob must not land in a log.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Write};
 
 use base64::Engine;
@@ -1548,9 +1548,11 @@ fn tool_result_output(
 #[derive(Default)]
 struct Tools {
     ready: Vec<Value>,
-    /// Every tool by its name, with the definition of one that is not loaded yet.
-    /// A client can send ten thousands of both, so nothing looks through a list.
-    by_name: HashMap<String, Option<Value>>,
+    /// The definitions that wait for their reference, by name: a client can send
+    /// ten thousands of both.
+    deferred: HashMap<String, VecDeque<Value>>,
+    /// The names of the ready and of the loaded ones.
+    callable: HashSet<String>,
 }
 
 impl Tools {
@@ -1565,28 +1567,20 @@ impl Tools {
             }
             let path = format!("{path}.content[{index}]");
             let name = nonempty_str(&path, item, "tool_name")?;
-            let waiting = self
-                .by_name
-                .get_mut(name)
-                .ok_or_else(|| not_a_tool(&format!("{path}.tool_name"), name))?;
-            definitions.extend(waiting.take());
+            let waiting = self.deferred.get_mut(name);
+            if let Some(definition) = waiting.and_then(VecDeque::pop_front) {
+                definitions.push(definition);
+                self.callable.insert(name.to_owned());
+            } else if !self.callable.contains(name) {
+                return Err(not_a_tool(&format!("{path}.tool_name"), name));
+            }
         }
         Ok(definitions)
-    }
-
-    fn is_callable(&self, name: &str) -> bool {
-        self.by_name.get(name).is_some_and(Option::is_none)
     }
 }
 
 fn not_a_tool(path: &str, name: &str) -> ProviderError {
     invalid(path, &format!("`{name}` is not among the request's tools"))
-}
-
-/// Anthropic's own search for deferred tools.
-fn searches_upstream(tool: &Value) -> bool {
-    let kind = tool["type"].as_str();
-    kind.is_some_and(|kind| kind.starts_with("tool_search_tool_"))
 }
 
 /// Anthropic `tools[]` → Responses function tools. A nameless entry (a
@@ -1597,16 +1591,16 @@ fn convert_tools(tools: &Value) -> Result<Tools, ProviderError> {
     let tools = tools
         .as_array()
         .ok_or_else(|| invalid("tools", "expected an array"))?;
-    let mut functions = Tools::default();
-    // Anthropic's own search has no counterpart here, and nothing else would
-    // load the deferred tools: the model gets them all.
-    let all_ready = tools.iter().any(searches_upstream);
+    let (mut ready, mut deferred) = (Vec::new(), Vec::new());
+    let mut searched_upstream = false;
     for (index, tool) in tools.iter().enumerate() {
         let path = format!("tools[{index}]");
         if !tool.is_object() {
             return Err(invalid(&path, "expected an object"));
         }
-        if searches_upstream(tool) {
+        let kind = tool["type"].as_str().unwrap_or_default();
+        if kind.starts_with("tool_search_tool_") {
+            searched_upstream = true;
             continue;
         }
         let name = tool
@@ -1641,16 +1635,28 @@ fn convert_tools(tools: &Value) -> Result<Tools, ProviderError> {
         };
         function.insert("parameters".into(), parameters);
         function.insert("strict".into(), json!(flag(tool, &path, "strict", false)?));
-        let function = Value::Object(function);
-        if flag(tool, &path, "defer_loading", false)? && !all_ready {
-            let waiting = functions.by_name.entry(name.into());
-            waiting.or_insert(Some(function));
+        let group = if flag(tool, &path, "defer_loading", false)? {
+            &mut deferred
         } else {
-            functions.by_name.insert(name.into(), None);
-            functions.ready.push(function);
-        }
+            &mut ready
+        };
+        group.push((name, Value::Object(function)));
     }
-    Ok(functions)
+    // Anthropic's own search has no counterpart here, and nothing else would
+    // load the deferred tools: the model gets them all.
+    if searched_upstream {
+        ready.append(&mut deferred);
+    }
+    let mut tools = Tools::default();
+    for (name, function) in ready {
+        tools.callable.insert(name.to_owned());
+        tools.ready.push(function);
+    }
+    for (name, function) in deferred {
+        let waiting = tools.deferred.entry(name.to_owned());
+        waiting.or_default().push_back(function);
+    }
+    Ok(tools)
 }
 
 /// Anthropic `tool_choice` → `(tool_choice, parallel_tool_calls)`.
@@ -1682,7 +1688,7 @@ fn convert_tool_choice(
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("tool_choice.type", "expected a string"))?;
     let requires_tools = |kind: &str| {
-        if tools.by_name.values().all(Option::is_some) {
+        if tools.callable.is_empty() {
             Err(invalid(
                 "tool_choice",
                 &format!("`{kind}` requires a non-empty `tools` array"),
@@ -1705,7 +1711,7 @@ fn convert_tool_choice(
                 .and_then(Value::as_str)
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| invalid("tool_choice.name", "expected a non-empty string"))?;
-            if !tools.is_callable(name) {
+            if !tools.callable.contains(name) {
                 return Err(not_a_tool("tool_choice.name", name));
             }
             json!({"type": "function", "name": name})
@@ -2567,16 +2573,42 @@ mod tests {
             let mut body = tool_search_request(1);
             let search = json!({"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"});
             body["tools"][1] = search;
+            // The deferred one comes first in the request, and last in what is sent.
+            body["tools"].as_array_mut().unwrap().rotate_right(1);
             let sent = names(&build(&body, flavor)["tools"]).join(" ");
             assert_eq!(sent, "Bash DeferredToolPlaceholder");
         }
     }
 
-    /// A client can send thousands of tools and name them all again: a search
-    /// through a list for each name took most of a minute here.
+    /// Several tools of one name: each reference loads the next one, and what was
+    /// ready from the start stays callable.
+    #[test]
+    fn no_tool_of_a_name_is_dropped() {
+        let tool = |what: &str, deferred: bool| json!({"name": "f", "description": what, "defer_loading": deferred});
+        let twice = json!([{"type": "tool_reference", "tool_name": "f"}, {"type": "tool_reference", "tool_name": "f"}]);
+        let body = json!({
+            "tools": [tool("ready", false), tool("first", true), tool("second", true)],
+            "tool_choice": {"type": "tool", "name": "f"},
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "c", "name": "f", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "content": twice}]},
+            ],
+        });
+        let upstream = build(&body, Codex);
+        assert_eq!(upstream["tools"][0]["description"], "ready");
+        let loaded = &upstream["input"][2]["tools"];
+        assert_eq!(loaded[0]["description"], "first");
+        assert_eq!(loaded[1]["description"], "second");
+        let mut unloaded = body;
+        unloaded["messages"][1]["content"][0]["content"] = json!("nothing");
+        build(&unloaded, Codex);
+    }
+
+    /// A client can send thousands of tools and name them all again. A search
+    /// through a list for each name took a minute here.
     #[test]
     fn thousands_of_tools_are_found_by_name() {
-        const MANY: usize = 20_000;
+        const MANY: usize = 40_000;
         let name = |i: usize| format!("tool-{i}");
         let tools: Vec<Value> = (0..MANY)
             .map(|i| json!({"name": name(i), "defer_loading": i % 2 == 0}))
@@ -2589,7 +2621,9 @@ mod tests {
             {"role": "assistant", "content": [{"type": "tool_use", "id": "c", "name": name(1), "input": {}}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "content": found}]},
         ]});
+        let start = std::time::Instant::now();
         let upstream = build(&body, Codex);
+        assert!(start.elapsed().as_secs() < 8);
         let ready: Vec<String> = (1..MANY).step_by(2).map(name).collect();
         assert!(names(&upstream["tools"]) == ready);
         let loaded: Vec<String> = (0..MANY).step_by(2).rev().map(name).collect();
