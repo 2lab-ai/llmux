@@ -1550,12 +1550,13 @@ where
 const DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Read what comes after an answer. A connection that was not read to its end is
-/// closed, and the next request would have to open a new one.
+/// closed, and the next request would have to open a new one. The time limit holds
+/// also when there is always more to read at once: the reads are cooperative.
 pub(super) fn drain<T, E>(
     mut rest: impl tokio_stream::Stream<Item = Result<T, E>> + Unpin + Send + 'static,
 ) {
     tokio::spawn(tokio::time::timeout(DRAIN, async move {
-        while let Some(Ok(_)) = rest.next().await {}
+        while let Some(Ok(_)) = tokio::task::coop::cooperative(rest.next()).await {}
     }));
 }
 
@@ -1779,9 +1780,9 @@ mod tests {
     /// The client has its answer, and goes on, while the connection is still open.
     /// The rest is read all the same, so that the connection is used again, but not
     /// for long.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn what_follows_an_answer_is_read_without_the_client() {
-        let soon = Duration::from_secs(5);
+        let (start, soon) = (tokio::time::Instant::now(), Duration::from_secs(5));
         let (connection, answer) = over_open_connection(DONE);
         let converter = crate::provider::responses::ResponsesSseConverter::new();
         let finish = |_, _, _, _, _, _: &_, _| {};
@@ -1800,6 +1801,35 @@ mod tests {
         given_up
             .await
             .expect("a connection that stays open is let go");
+        assert_eq!(start.elapsed().as_secs(), 1);
+    }
+
+    /// Also when there is always more to read at once. Others run in the meantime.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_never_pauses_is_let_go() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        use std::task::{Context, Poll};
+        const ALL: usize = 100_000;
+        struct NeverPauses(std::sync::Arc<AtomicUsize>);
+        impl tokio_stream::Stream for NeverPauses {
+            type Item = Result<(), ()>;
+            fn poll_next(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                Poll::Ready((self.0.fetch_add(1, Relaxed) < ALL).then_some(Ok(())))
+            }
+        }
+        let read = std::sync::Arc::new(AtomicUsize::new(0));
+        drain(NeverPauses(read.clone()));
+        while read.load(Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(DRAIN).await;
+        while std::sync::Arc::strong_count(&read) > 1 {
+            tokio::task::yield_now().await;
+        }
+        assert!(read.load(Relaxed) < ALL);
     }
 
     /// The client left in the middle of an answer, while the model says nothing.

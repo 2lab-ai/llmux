@@ -156,7 +156,7 @@ test('only a too-long prompt keeps its words, without the details',async()=>{
  ]) {
   const result=await fakeRun(basic,[{sdk:{type:'assistant',error:'invalid_request',message:{content:[{type:'text',text}]}}}]);
   assert.deepEqual(result.header,{status:400,error_code:'invalid_request'});
-  assert.ok(result.content.includes(JSON.stringify(message)));assert.ok(!result.content.includes('210000'));
+  assert.ok(result.content.includes(JSON.stringify(message)));assert.doesNotMatch(result.content,/210000|user wrote/);
  }
 });
 test('raw API error before message_start has an HTTP failure status',async()=>{

@@ -390,12 +390,10 @@ impl Aggregate {
     /// merged part); every other part is kept as it came.
     fn push_part(&mut self, part: &Value) {
         if let (Some(text), Some(last)) = (part["text"].as_str(), self.parts.last_mut()) {
-            if last["text"].is_string()
-                && last["thought"] == part["thought"]
-                && last.get("thoughtSignature").is_none()
-            {
-                let merged = format!("{}{text}", last["text"].as_str().unwrap_or(""));
-                last["text"] = json!(merged);
+            let goes_on =
+                last["thought"] == part["thought"] && last.get("thoughtSignature").is_none();
+            if let Some(Value::String(so_far)) = last.get_mut("text").filter(|_| goes_on) {
+                so_far.push_str(text);
                 if let Some(signature) = part.get("thoughtSignature") {
                     last["thoughtSignature"] = signature.clone();
                 }
@@ -1043,6 +1041,26 @@ mod tests {
                 "{stop}"
             );
         }
+    }
+
+    /// Each piece is added at the end, up to the one with the signature. Copying the
+    /// answer so far for each of them took twelve seconds here.
+    #[test]
+    fn a_long_answer_is_joined_as_it_comes() {
+        const MANY: usize = 400_000;
+        let start = std::time::Instant::now();
+        let mut answer = Aggregate::default();
+        let mut push = |part| answer.push(&json!({"candidates": [{"content": {"parts": [part]}}]}));
+        for _ in 0..MANY {
+            push(json!({"text": "word "}));
+        }
+        push(json!({"text": "", "thoughtSignature": "signed"}));
+        push(json!({"text": "next"}));
+        let whole = answer.finish().expect("an answer");
+        assert!(start.elapsed().as_secs() < 8);
+        let long = json!({"text": "word ".repeat(MANY), "thoughtSignature": "signed"});
+        let parts = &whole["candidates"][0]["content"]["parts"];
+        assert!(parts == &json!([long, {"text": "next"}]));
     }
 
     #[tokio::test]

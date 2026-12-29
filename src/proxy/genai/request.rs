@@ -9,6 +9,8 @@
 //! strings), `generationConfig` and `labels`; it echoes a model's
 //! `functionCall` back WITHOUT its `id`, so tool ids are minted here.
 
+use std::collections::{HashMap, VecDeque};
+
 use serde_json::{json, Map, Value};
 
 use crate::routing::BackendGroup;
@@ -33,28 +35,33 @@ struct Pending {
     block: Value,
 }
 
-/// The calls of the model turn a `functionResponse` answers: `(id, name,
-/// answered)` in the order they were made.
+/// The calls of the model turn a `functionResponse` answers.
 #[derive(Default)]
-struct OpenCalls(Vec<(String, String, bool)>);
+struct OpenCalls {
+    /// The id of each call in the order they were made, until it is answered.
+    ids: Vec<Option<String>>,
+    /// The places in `ids` of the calls with an id, and of the calls of a tool. A
+    /// call that was answered by its other key is still in line.
+    by_id: HashMap<String, VecDeque<usize>>,
+    by_name: HashMap<String, VecDeque<usize>>,
+}
 
 impl OpenCalls {
+    fn open(&mut self, id: &str, name: &str) {
+        let call = self.ids.len();
+        self.ids.push(Some(id.into()));
+        self.by_id.entry(id.into()).or_default().push_back(call);
+        self.by_name.entry(name.into()).or_default().push_back(call);
+    }
+
     /// Pair a response with a call: its own `id` when it carries one that is
     /// open, else the first unanswered call of the same name.
     fn answer(&mut self, id: Option<&str>, name: &str) -> Option<String> {
-        let slot = id
-            .and_then(|id| {
-                self.0
-                    .iter()
-                    .position(|(call, _, answered)| !answered && call == id)
-            })
-            .or_else(|| {
-                self.0
-                    .iter()
-                    .position(|(_, call, answered)| !answered && call == name)
-            })?;
-        self.0[slot].2 = true;
-        Some(self.0[slot].0.clone())
+        let with_id = id.and_then(|id| self.by_id.get_mut(id));
+        let with_name = self.by_name.get_mut(name);
+        with_id.into_iter().chain(with_name).find_map(|line| {
+            std::iter::from_fn(|| line.pop_front()).find_map(|call| self.ids[call].take())
+        })
     }
 }
 
@@ -124,7 +131,7 @@ pub(crate) fn messages_request(
                 if pending.last().is_none_or(|p| p.role != "assistant") {
                     open = OpenCalls::default();
                 }
-                open.0.push((id.clone(), name.to_string(), false));
+                open.open(&id, name);
                 pending.push(Pending {
                     role: "assistant",
                     block: json!({"type": "tool_use", "id": id, "name": name, "input": args}),
@@ -564,6 +571,61 @@ mod tests {
         assert_eq!(result["tool_use_id"], "call_9");
         assert_eq!(result["content"], r#"{"output":{"k":1}}"#);
         assert_eq!(m["messages"][2]["content"][1]["text"], "next");
+    }
+
+    /// By its id when it has one, else in the order of the calls to the same tool,
+    /// and each call once. A search through all calls for each response took
+    /// ten seconds here.
+    #[test]
+    fn thousands_of_responses_find_their_calls() {
+        const MANY: usize = 100_000;
+        let call = |i: usize| json!({"functionCall": {"name": "f", "id": format!("c{i}")}});
+        let with_id = |i: usize| json!({"functionResponse": {"name": "f", "id": format!("c{i}")}});
+        let without = json!({"functionResponse": {"name": "f"}});
+        let calls: Vec<Value> = (0..MANY).map(call).collect();
+        // Every other one by its id, from the last to the first, then the rest.
+        let order = || (1..MANY).step_by(2).rev().chain((0..MANY).step_by(2));
+        let mut answers: Vec<Value> = order().map(with_id).collect();
+        answers[MANY / 2..].fill(without.clone());
+        let body = |answers: &[Value]| json!({"contents": [{"role": "model", "parts": calls}, {"role": "user", "parts": answers}]});
+        let start = std::time::Instant::now();
+        let m = translate(body(&answers));
+        assert!(start.elapsed().as_secs() < 8);
+        let results = m["messages"][1]["content"].as_array().unwrap();
+        let got = results.iter().filter_map(|r| r["tool_use_id"].as_str());
+        assert!(got.eq(order().map(|i| format!("c{i}"))));
+        answers.push(without);
+        let err = messages_request("m", &body(&answers), BackendGroup::Codex).unwrap_err();
+        assert!(err.contains("answers no functionCall"), "{err}");
+    }
+
+    /// An id that has its answer already says nothing: the name decides.
+    #[test]
+    fn a_second_response_with_one_id_goes_to_the_next_call() {
+        let call = |id: &str| json!({"functionCall": {"name": "f", "id": id}});
+        let m = translate(json!({"contents": [
+            {"role": "model", "parts": [call("c0"), call("c1")]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"name": "f"}},
+                {"functionResponse": {"name": "f", "id": "c0"}},
+            ]},
+        ]}));
+        let results = &m["messages"][1]["content"];
+        assert_eq!(results[0]["tool_use_id"], "c0");
+        assert_eq!(results[1]["tool_use_id"], "c1");
+    }
+
+    /// A call that was given up does not get the result of a later one.
+    #[test]
+    fn a_response_answers_the_last_step_only() {
+        let call = |id: &str| json!({"role": "model", "parts": [{"functionCall": {"name": "f", "id": id}}]});
+        let m = translate(json!({"contents": [
+            call("given up"),
+            {"role": "user", "parts": [{"text": "stop, try again"}]},
+            call("again"),
+            {"role": "user", "parts": [{"functionResponse": {"name": "f"}}]},
+        ]}));
+        assert_eq!(m["messages"][3]["content"][0]["tool_use_id"], "again");
     }
 
     #[test]

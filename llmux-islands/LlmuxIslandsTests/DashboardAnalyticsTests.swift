@@ -73,6 +73,23 @@ final class DashboardAnalyticsTests: XCTestCase {
         XCTAssertEqual(DashFormat.quotedCost(0, priced: true, groupRate: nil), "$0.00")
     }
 
+    func testRateSourceSurvivesInTheTotalsAndInAModelRow() throws {
+        let counts = #""requests":1,"ok":1,"errors":0,"tokens_in":3,"tokens_out":1,"in_flight":0,"cost_usd":1.25,"group_rate":true,"priced":false"#
+        let model = #""group":"codex","model":"m","last_used_ms":12,"accounts":[],"efforts":[],"endpoints":[]"#
+        let totals = try JSONDecoder().decode(SharedOverview.self, from: Data("{\(counts),\"rpm_5m\":0}".utf8)).dashboardProjection
+        let row = try JSONDecoder().decode(SharedModelStatistics.self, from: Data("{\(counts),\(model)}".utf8)).dashboardProjection
+        XCTAssertEqual(DashFormat.quotedCost(totals.costUsd, priced: totals.priced, groupRate: totals.groupRate), "≈$1.25+?")
+        XCTAssertEqual(DashFormat.quotedCost(row.costUsd, priced: row.priced, groupRate: row.groupRate), "≈$1.25+?")
+    }
+
+    func testAnImpossibleAmountIsNotShownAsOne() {
+        for amount in [-1, .nan, .infinity, 1e30] as [Double] {
+            XCTAssertEqual(DashFormat.cost(amount), "—")
+            XCTAssertNil(DashFormat.clientCost(amount))
+            XCTAssertEqual(DashFormat.quotedCost(amount, priced: true, groupRate: nil), "—")
+        }
+    }
+
     // MARK: - Client id labels (#68): raw metadata.user_id JSON → short label
 
     func testClientIDLabelParsesUserIdJSON() {
