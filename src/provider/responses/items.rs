@@ -2,7 +2,7 @@
 
 use super::{AggBlock, BlockKind, BlockState};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 /// Keep the wire type even for ignored items: they occupy addresses but cannot
 /// become a different type of output (in particular, an executable call).
@@ -90,8 +90,13 @@ impl OutputItem {
         self.id.is_none() && self.index.is_none() && self.call.is_none()
     }
 
+    /// Do they share an address? xAI gives all reasoning of an answer one id:
+    /// at another place it names another item. A call must not do that.
     fn overlaps(&self, other: &Self) -> bool {
-        (self.id.is_some() && self.id == other.id)
+        let apart = self.ty == other.ty
+            && self.kind() != Some(BlockKind::ToolUse)
+            && self.index.zip(other.index).is_some_and(|(a, b)| a != b);
+        (self.id.is_some() && self.id == other.id && !apart)
             || (self.index.is_some() && self.index == other.index)
             || (self.call.is_some() && self.call == other.call)
     }
@@ -707,6 +712,19 @@ impl OutputItems {
             .iter()
             .map(|item| OutputItem::parse(&Value::Null, item, None))
             .collect::<Result<_, _>>()?;
+        // The last event has no indexes. Entries with one id are in the order
+        // of the items with it.
+        let mut places: HashMap<&str, VecDeque<Option<u64>>> = HashMap::new();
+        for slot in &self.slots {
+            if let Some(id) = &slot.id {
+                places.entry(id).or_default().push_back(slot.index);
+            }
+        }
+        for entry in &mut batch {
+            let same = entry.id.as_deref().and_then(|id| places.get_mut(id));
+            let place = same.and_then(VecDeque::pop_front).flatten();
+            entry.index = entry.index.or(place);
+        }
         let mut owners: Vec<_> = batch
             .iter()
             .map(|a| self.lookup(a))

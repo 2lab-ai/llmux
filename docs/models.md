@@ -1437,12 +1437,14 @@ a long request flat ([configuration](configuration.md#reference-price-overrides-
 The web-search fee is not a token rate and is not overridden.
 
 **Checked against xAI's own number (2026-12-29).** xAI writes a cost into each
-answer (`usage.cost_in_usd_ticks`, 10^10 to the dollar). In 981 requests of four
-days on the owner's Mac, 155 of them with 200,000 prompt tokens or more, it was
-0.34 times llmux's cost every time, to within a millionth of a dollar. So the
-split into fresh, cached and output tokens, the rates in proportion to each other
-and the long tier are right. llmux shows the list price; xAI books a third of it
-for subscription traffic.
+answer (`usage.cost_in_usd_ticks`, 10^10 to the dollar):
+[the amount billed, after all discounts](https://docs.grok.com/developers/cost-tracking).
+1,060 requests on the owner's Mac, solved for the price of each kind of token
+without llmux's prices, give exactly 0.34 times the list price six times: fresh
+input, cached input and output, below 200,000 prompt tokens and from there on. So
+the rates, the split of the tokens and the long tier are right, and this login has
+66% off its tokens. xAI does not publish that number. A web search is booked at its
+full $0.005 (7 of 7). llmux shows the list price of both.
 
 ### Current OpenAI cache-write reference prices
 

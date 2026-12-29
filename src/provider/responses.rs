@@ -871,8 +871,8 @@ impl ResponsesSseConverter {
     }
 
     /// The announcement of a web search only takes its place, the finished item
-    /// has the result. The last event repeats that item, unchanged in each of
-    /// 40,974 recorded ones (2026-12-29).
+    /// has the result. The last event cannot add to it: OpenAI's lists no items,
+    /// and xAI's gives every search the pages of all of them (2026-12-29).
     fn search_item(&mut self, out: &mut Vec<u8>, item: &Value, id: usize, added: bool) {
         let pos = self
             .position_of(id, None)
@@ -2777,6 +2777,7 @@ mod tests {
                             block["text"] = json!(text.map(|t| t.as_str().unwrap()).concat());
                         }
                         "input_json_delta" => input += delta["partial_json"].as_str().unwrap(),
+                        "signature_delta" => block["signature"] = delta["signature"].clone(),
                         other => panic!("{other}"),
                     }
                 }
@@ -2824,6 +2825,7 @@ mod tests {
         let sources = [
             source("https://one.example"),
             json!({"type": "api"}),
+            source("/posts/b"),
             source("https://b.example"),
         ];
         let first = json!({"type": "search", "queries": ["a", "b"], "sources": sources});
@@ -2961,6 +2963,45 @@ mod tests {
             let message = converter.into_message_json().unwrap();
             assert_eq!(message["content"], json!(expected), "{steps}");
         }
+    }
+
+    /// xAI gives all reasoning of an answer one id, before and after a search.
+    #[test]
+    fn an_id_at_another_place_is_another_item() {
+        let thought = |cipher: &str| json!({"type": "reasoning", "id": "rs", "summary": [], "encrypted_content": cipher});
+        let said = |text: &str| json!({"type": "message", "id": "msg", "content": [{"type": "output_text", "text": text}]});
+        let action = json!({"type": "search", "query": "a", "sources": []});
+        let items = [
+            thought("before"),
+            said("I will look."),
+            search_item("ws", "completed", action),
+            thought("after"),
+            said("Found it."),
+        ];
+        let mut events = answer(&items, usage_fixture());
+        let first = |event: &Value| event["output_index"] == 4;
+        let at = events.iter().position(first).unwrap() + 1;
+        events.insert(at, json!({"type": "response.output_text.delta", "item_id": "msg", "output_index": 4, "content_index": 0, "delta": "Found"}));
+        let grok = ResponsesSseConverter::new().with_tag("grok");
+        let (converter, events) = run_with(
+            grok.with_reasoning_replay(Some(ResponsesFlavor::Grok)),
+            &events,
+        );
+        let thinking = |cipher: &str| {
+            let signature =
+                super::super::responses_request::reasoning_signature(ResponsesFlavor::Grok, cipher);
+            messages_out::thinking("", Some(&signature))
+        };
+        let text = |text: &str| json!({"type": "text", "text": text});
+        let expected = [
+            &[thinking("before"), text("I will look.")][..],
+            &search_blocks("srvtoolu_llmux_2_ws", "a", Some(&[])),
+            &[thinking("after"), text("Found it.")],
+        ]
+        .concat();
+        assert_eq!(streamed_content(&events), expected);
+        let message = converter.into_message_json().unwrap();
+        assert_eq!(message["content"], json!(expected));
     }
 
     /// An answer can end before its searches do. A text waits for them.

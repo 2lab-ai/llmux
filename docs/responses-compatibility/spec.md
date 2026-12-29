@@ -68,7 +68,7 @@ Anthropic accepts, 2026-09-17) live with the rule they justify, in §R1a.
 | `tool_choice.disable_parallel_tool_use: true` | `parallel_tool_calls: false` | same | — |
 | `tool_choice` naming an undeclared tool; `any`/`tool` with no tools | **400** | **400** | — |
 | tool entry with no `name` | **400** | **400** | — |
-| `web_search_*` tool, which Anthropic's servers run (Claude Code's WebSearch) | `{"type":"web_search"}`, which OpenAI's servers run | the same, run by xAI's | `web_search.max_uses` and, on Codex, `web_search.blocked_domains`, when they are given |
+| `web_search_*` tool, which Anthropic's servers run (Claude Code's WebSearch) | `{"type":"web_search"}`, which OpenAI's servers run | the same, run by xAI's | `web_search.max_uses` when it is given |
 | `tool_choice` naming that tool | `"required"`, with the search as the only tool | same | — |
 | `web_fetch_*`, `code_execution_*`, `advisor_*` tool, which Anthropic's servers run too | left out | left out | `server_tools` |
 | `server_tool_use` and `web_search_tool_result` of an earlier assistant turn | omitted, its text stays | same | `server_tool_use`, `web_search_tool_result` |
@@ -194,22 +194,28 @@ one tool, `web_search_20250305`, that Anthropic's servers run. Both backends hav
 | Anthropic | Codex | Grok |
 | --- | --- | --- |
 | `allowed_domains`, `user_location` | the same names, the domains in `filters` | same |
-| `blocked_domains` | `filters.blocked_domains`, with a warning: OpenAI's guide has the field, the types of its SDK do not | `filters.excluded_domains` |
-| `max_uses` | left out and reported. The public API has `max_tool_calls`, but this gateway refuses another limit of that API (`max_output_tokens`, §1), and a refusal would end every search | left out and reported |
+| `blocked_domains` | `filters.blocked_domains` | `filters.excluded_domains` |
+| `max_uses` | left out and reported. The public API has `max_tool_calls`, this gateway refuses it (`400 Unsupported parameter: max_tool_calls`, 2026-12-29) | left out and reported: xAI documents no limit for a request |
 | the pages that a search found | asked for with `include: ["web_search_call.action.sources"]` | sent unasked: the Grok CLI reads them and does not ask |
 
 A domain list goes up as it is; xAI documents a limit of 5. In the answer each search becomes a
 `server_tool_use` and a `web_search_tool_result` at the place where the provider began it, so in
 front of the text that uses it. They go out as soon as the search and the block in front of it
-have ended. The pages come from the finished item, where the Grok CLI and CLIProxyAPI read them
-too. A search that did not finish becomes an `unavailable` error, without a query when it had
-none yet. The ids begin with `srvtoolu_llmux_`: Anthropic encrypts the pages of its own searches
+have ended. The pages come from the finished item: the last event of OpenAI has no items, and the
+one of xAI gives every search the pages of all of them. A path without its site, which xAI lists
+too, is left out. A search that did not finish becomes an `unavailable` error, without a query
+when it had none yet. The ids begin with `srvtoolu_llmux_`: Anthropic encrypts the pages of its own searches
 and could not read these, so they are taken out when the conversation goes back to Claude.
 
 `usage.server_tool_use.web_search_requests` is what the provider bills. OpenAI bills searches and
 not the pages that the model opens, so the finished searches of the answer count. xAI bills both
 ([tool usage](https://docs.grok.com/developers/tools/tool-usage-details)) and sends its own count,
 `usage.num_server_side_tools_used`.
+
+xAI thinks before a search and after it, and gives both `reasoning` items the same id. An item is
+therefore told apart by its `output_index` first: the same id at another place is another item.
+Calls are the exception. There a second place for one id stays an error, so that nothing runs with
+the arguments of another call. Test: `an_id_at_another_place_is_another_item`.
 
 Before, the tool went up as a function of the client without parameters. On Codex the model called
 it, nobody ran it, and Claude Code reported a search without a result as a success. On Grok the
@@ -223,11 +229,14 @@ local mock of each backend that does not do that, 2026-12-29:
 | `tools` | `{"type":"function","name":"web_search","parameters":{"type":"object","properties":{}}}` | `{"type":"web_search"}` |
 | what the model got for `rust 2024 edition release date` | the query and nothing else | the links of both searches and the summary |
 
-llmux has not tried it on the live gateways. CLIProxyAPI runs against both, and found the same three
-things: the tool, `include` for the pages on Codex
-([#6312](https://github.com/router-for-me/CLIProxyAPI/issues/6312)), and on Grok `"required"` with
-the search as the only tool ([#4758](https://github.com/router-for-me/CLIProxyAPI/issues/4758)). The
-Grok CLI 1.0.34 sends the same tool to the same gateway.
+Checked on both live gateways with Claude Code 2.1.358, `grok-4.7` and `gpt-6.2-sol`, on
+2026-12-29. The search returns its links and a summary. A domain list holds: every page came from
+the one allowed site (15 and 12), and a blocked site that the same query otherwise returns stayed
+away. A forced search runs: `"required"` with the search as the only tool, because xAI answers 422
+to a choice that names it ([CLIProxyAPI #4758](https://github.com/router-for-me/CLIProxyAPI/issues/4758)).
+A conversation with a search in it goes on. xAI adds what the search found as a `reasoning` item of
+its own (id `tco_…`, 19 KB); it is replayed like other reasoning, so in the next turn Grok still
+knows the pages, although the search blocks are left out of the history.
 Tests: `a_web_search_runs_on_the_servers_of_the_backend` and
 `a_search_that_the_provider_ran_reads_like_one_of_anthropics`.
 
@@ -263,7 +272,8 @@ A synthetic loop on 2026-12-28 loaded a tool this way and called it on every Cod
 the catalog, `gpt-5.6-luna` to `gpt-6.3-astra`, with its reasoning and cache kept. With the
 tool added to `tools` instead, `gpt-6.2-sol` dropped its reasoning (`prefix_mismatch`). Tests:
 `a_deferred_tool_enters_a_codex_conversation_where_it_was_loaded` and
-`a_deferred_tool_joins_groks_tools_once_it_is_loaded`. Not tried on the live Grok gateway.
+`a_deferred_tool_joins_groks_tools_once_it_is_loaded`. On the live Grok gateway Claude Code
+loaded WebSearch this way and called it in the next step (2026-12-29).
 
 ### R3 — `max_tokens`
 
@@ -461,10 +471,10 @@ CompatibilityReport { omitted_fields: Vec<&'static str>, warnings: Vec<&'static 
 
 `omitted_fields` = fields NOT forwarded (`max_tokens`, `thinking`, `redacted_thinking`,
 `thinking_config`, and the four of the web search in [R2](#r2--tools)).
-`warnings` = that set plus caveats that omit nothing (`max_tokens_semantics`,
-`web_search.blocked_domains`; the gemini translator shares the type and adds
-`system_message_as_user`). Both are sorted and deduped, so a transcript with twenty thinking
-blocks reports `thinking` once and the header value is stable request to request.
+`warnings` = that set plus caveats that omit nothing (`max_tokens_semantics`; the gemini
+translator shares the type and adds `system_message_as_user`). Both are sorted and deduped, so
+a transcript with twenty thinking blocks reports `thinking` once and the header value is stable
+request to request.
 
 The proxy turns the report into `X-Llmux-Omitted-Fields` / `X-Llmux-Compatibility-Warnings`
 and a structured WARN log (`src/proxy/forward.rs`). Those are **machine-readable
