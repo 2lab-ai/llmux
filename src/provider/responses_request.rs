@@ -276,6 +276,7 @@ pub fn build_responses_body(
         "input": prompt.input,
         "store": false,
         "stream": true,
+        "include": ["reasoning.encrypted_content"],
     });
     if let Some(format) = prompt.output_format {
         upstream["text"] = json!({"format": format});
@@ -296,9 +297,6 @@ pub fn build_responses_body(
     if let Some(max_output_tokens) = converted.max_output_tokens {
         upstream["max_output_tokens"] = json!(max_output_tokens);
     }
-    if plan.include_encrypted_reasoning {
-        upstream["include"] = json!(["reasoning.encrypted_content"]);
-    }
     // Reasoning effort: omit to keep the backend default (`None` plan value).
     if let Some(effort) = plan.effort.as_deref() {
         upstream["reasoning"] = json!({ "effort": effort });
@@ -308,16 +306,7 @@ pub fn build_responses_body(
     if plan.priority_tier {
         upstream["service_tier"] = json!("priority");
     }
-    // `prompt_cache_key` is a codex cache hint. This writes the plan's process
-    // id as a placeholder; the codex provider overwrites it with the
-    // shared-prefix key of the translated body (`responses::prefix_cache_key`,
-    // spec §R4), and the native frontend replaces the whole body with the
-    // client's. Grok gets none — its cache
-    // already hits 97.4% (2026-11-09) and cli-chat-proxy documents no routing
-    // scope for the key, so there is nothing measured to gain.
-    if flavor == ResponsesFlavor::Codex {
-        upstream["prompt_cache_key"] = json!(plan.session_id);
-    }
+    upstream["prompt_cache_key"] = json!(super::responses::prefix_cache_key(&upstream));
     Ok((upstream, client_stream))
 }
 
@@ -1796,25 +1785,19 @@ mod tests {
             .to_string()
     }
 
-    fn plan(session: &str) -> RequestPlan<'_> {
-        RequestPlan {
-            upstream_model: "test-model",
-            effort: None,
-            priority_tier: false,
-            include_encrypted_reasoning: false,
-            session_id: session,
-        }
-    }
+    const PLAN: RequestPlan<'static> = RequestPlan {
+        upstream_model: "test-model",
+        effort: None,
+        priority_tier: false,
+    };
 
     fn build(body: &Value, flavor: ResponsesFlavor) -> Value {
-        build_responses_body(body, &plan("sess"), flavor)
-            .expect("build")
-            .0
+        build_responses_body(body, &PLAN, flavor).expect("build").0
     }
 
     /// The `InvalidRequest` message for a body that must be refused.
     fn reject(body: &Value, flavor: ResponsesFlavor) -> String {
-        reject_with(body, &plan("sess"), flavor)
+        reject_with(body, &PLAN, flavor)
     }
 
     fn image_block(media_type: &str, data: &str) -> Value {
@@ -2337,8 +2320,6 @@ mod tests {
             upstream_model: "gpt-6.3-astra",
             effort: None,
             priority_tier: false,
-            include_encrypted_reasoning: false,
-            session_id: "sess",
         }
     }
 
@@ -3175,14 +3156,12 @@ mod tests {
             "tools": [{"name": "get_weather", "description": "Get weather",
                        "input_schema": {"type": "object", "properties": {}}}],
         });
-        let (upstream, client_stream) =
-            build_responses_body(&body, &plan("sess-1"), Codex).expect("build");
+        let (upstream, client_stream) = build_responses_body(&body, &PLAN, Codex).expect("build");
         assert!(client_stream);
         assert_eq!(upstream["instructions"], "be terse");
         assert_eq!(upstream["store"], false);
         assert_eq!(upstream["stream"], true);
         assert_eq!(upstream["model"], "test-model");
-        assert_eq!(upstream["prompt_cache_key"], "sess-1");
         let input = upstream["input"].as_array().expect("input");
         assert_eq!(
             input.len(),
@@ -3431,14 +3410,52 @@ mod tests {
         assert!(!is_reasoning_signature("EqQBCkgIBhABGAIiQL"));
     }
 
+    /// Every turn of a conversation, and every other conversation with the same
+    /// tools (a subagent, a new session), goes to the server that has the prefix
+    /// in its cache. Without the key a step can reach one that has nothing.
     #[test]
-    fn grok_omits_the_process_wide_prompt_cache_key() {
+    fn requests_that_can_share_a_cached_prefix_get_one_cache_key() {
+        let turns = |texts: &[&str]| -> Vec<Value> {
+            let turn = |text| json!({"role": "user", "content": text});
+            texts.iter().map(turn).collect()
+        };
+        let tools = |name: &str| json!([{"name": name, "input_schema": {"type": "object"}}]);
+        let ask = |tools: Value, system: &str, texts: &[&str]| json!({"tools": tools, "system": system, "messages": turns(texts)});
+        for flavor in [Codex, Grok] {
+            let key = |body: &Value| {
+                let key = build(body, flavor)["prompt_cache_key"].clone();
+                assert!(key.is_string(), "{flavor:?} {body}");
+                key
+            };
+            let first = key(&ask(tools("read"), "main", &["one"]));
+            assert_eq!(key(&ask(tools("read"), "main", &["one", "two"])), first);
+            assert_eq!(key(&ask(tools("read"), "a subagent", &["three"])), first);
+            assert_ne!(key(&ask(tools("write"), "main", &["one"])), first);
+
+            // Spelled differently by the client, identical on the wire: one key.
+            let bare = json!({"tools": [{"name": "read"}], "messages": turns(&["x"])});
+            let explicit = json!({"tools": [{"name": "read", "input_schema":
+                {"type": "object", "properties": {}}, "cache_control": {"type": "ephemeral"}}],
+                "messages": turns(&["y"])});
+            assert_eq!(key(&bare), key(&explicit));
+            let string_system = json!({"system": "be terse", "messages": turns(&["x"])});
+            let block_system = json!({"system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=9.9.9;"},
+                {"type": "text", "text": "be terse", "cache_control": {"type": "ephemeral"}},
+            ], "messages": turns(&["x"])});
+            assert_eq!(key(&string_system), key(&block_system));
+        }
+    }
+
+    /// The Codex CLI and the Grok CLI both ask for it with every request. xAI
+    /// also answers with it unasked, which its documents do not promise.
+    #[test]
+    fn both_providers_are_asked_for_the_encrypted_reasoning() {
         let body = json!({"messages": [{"role": "user", "content": "hi"}]});
-        assert!(
-            build(&body, Grok).get("prompt_cache_key").is_none(),
-            "the key's routing scope on cli-chat-proxy is undocumented"
-        );
-        assert_eq!(build(&body, Codex)["prompt_cache_key"], "sess");
+        for flavor in [Codex, Grok] {
+            let asked = json!(["reasoning.encrypted_content"]);
+            assert_eq!(build(&body, flavor)["include"], asked);
+        }
     }
 
     #[test]

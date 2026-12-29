@@ -421,9 +421,9 @@ The translator:
 - replays a matching assistant `llmux-rs1:<provider>:…` signature as an opaque reasoning
   item in its original position. The client carries it, not a server-side history cache.
   Other thinking and redacted thinking are omitted and reported, or refused on non-assistant roles;
-- sends `stream: true`, `store: false` and the resolved model and effort. Codex alone requests
-  encrypted reasoning and optionally priority. Its translated `prompt_cache_key` and `session-id`
-  use the same tool or instruction prefix. Grok omits the key because its routing scope is unverified.
+- sends `stream: true`, `store: false` and the resolved model and effort, asks for the encrypted
+  reasoning, and names the shared tool or instruction prefix in `prompt_cache_key`, so that
+  requests with one prefix reach the server that has it in its cache.
 
 Where the two backends differ. Everything else is the same code; what a user notices is in
 [provider compatibility](../docs/provider-compatibility.md).
@@ -433,9 +433,9 @@ Where the two backends differ. Everything else is the same code; what a user not
 | Model | known ids as they are, aliases to the newest of their kind, else the pin | any `grok-…` as it is, else the pin | `resolve_upstream_model` of each adapter |
 | Effort | the configured one wins; `max` and `ultra` go up as `max` from 5.6 on, else as `xhigh`; `persistent` on 6.3 | the configured one wins; clamped to the model's own list; no field for `none` or an unlisted model | `resolve_reasoning_effort` of each |
 | Speed | `service_tier: "priority"` when `codex.fast` | none | `RequestPlan::priority_tier` |
-| Reasoning kept | asked for with `include`, and `context: "all_turns"` from 5.6 on | sent back as it came, nothing to ask for | `codex.rs::translate_request_at` |
+| Reasoning of earlier turns | `context: "all_turns"` from 5.6 on | nothing to ask for | `codex.rs::translate_request_at` |
 | Verbosity | `low`, as the Codex client sends | not sent | the same |
-| Cache key | `prompt_cache_key` and `session-id` from the shared prefix | none, its scope is unknown | `codex.rs::build_request_with_shape` |
+| Cache key | also as the header `session-id` | in the body only | `codex.rs::wire_request` |
 | `max_tokens` | left out and reported | `max_output_tokens`, with a warning | `responses_request.rs::convert` |
 | Images | PNG, JPEG, WebP, GIF | GIF goes up as PNG | `passthrough_media_types`, `converted_media_types` |
 | Audio | user messages | refused | `audio_data_url` |

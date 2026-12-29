@@ -10,7 +10,7 @@ use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Method};
 use serde_json::Value;
 
-use super::responses::{self, RequestPlan, ResponsesSseConverter, RESPONSES_PATH};
+use super::responses::{RequestPlan, ResponsesSseConverter, RESPONSES_PATH};
 use super::responses_request::{self, ResponsesFlavor};
 use super::{
     bearer, json_body, strip_client_context_suffix, wrong_credential, ProviderError,
@@ -110,13 +110,11 @@ impl GrokShape {
     }
 }
 
-/// Grok's live request shape and endpoint. The shared translator does not
-/// send a `prompt_cache_key` or `x-grok-conv-id` to Grok.
+/// Grok's live request shape and endpoint.
 #[derive(Debug)]
 pub struct GrokProvider {
     base_url: String,
     shape: std::sync::RwLock<GrokShape>,
-    session_id: String,
 }
 
 impl GrokProvider {
@@ -131,7 +129,6 @@ impl GrokProvider {
         Self {
             base_url: base_url.into(),
             shape: std::sync::RwLock::new(shape),
-            session_id: responses::uuid_v4(),
         }
     }
 
@@ -201,8 +198,7 @@ impl GrokProvider {
             return Err(wrong_credential(credential, "grok"));
         };
         let body = json_body(anthropic_body)?;
-        let (upstream_body, client_stream) =
-            translate_request_with(&body, &self.session_id, shape)?;
+        let (upstream_body, client_stream) = translate_request_with(&body, shape)?;
 
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, bearer(access_token)?);
@@ -354,17 +350,14 @@ pub fn effective_request_meta(body: &Value, shape: &GrokShape) -> (String, Optio
 
 /// Translate an Anthropic Messages body into the grok Responses body under
 /// `shape`: grok-shaped requested slugs pass through verbatim, effort
-/// resolves per-model, and the shared core does the rest. NO
-/// `include: [reasoning.encrypted_content]` (OpenAI-specific) and NO
-/// `service_tier` (xAI has no tier) — C1. Content translation and the
-/// compatibility contract are [`super::responses_request`]'s under
-/// [`ResponsesFlavor::Grok`]: images and `tool_choice` are forwarded,
-/// `max_tokens` becomes `max_output_tokens` (with a semantics warning), and
-/// `prompt_cache_key` is NOT sent (the key's routing scope on cli-chat-proxy
-/// is undocumented). See `docs/responses-compatibility/spec.md`.
+/// resolves per-model, and the shared core does the rest. NO `service_tier`
+/// (xAI has no tier) — C1. Content translation and the compatibility contract
+/// are [`super::responses_request`]'s under [`ResponsesFlavor::Grok`]: images
+/// and `tool_choice` are forwarded, and `max_tokens` becomes
+/// `max_output_tokens` (with a semantics warning). See
+/// `docs/responses-compatibility/spec.md`.
 pub fn translate_request_with(
     body: &Value,
-    session_id: &str,
     shape: &GrokShape,
 ) -> Result<(Value, bool), ProviderError> {
     let (upstream_model, effort) = effective_request_meta(body, shape);
@@ -383,8 +376,6 @@ pub fn translate_request_with(
             upstream_model: &upstream_model,
             effort,
             priority_tier: false,
-            include_encrypted_reasoning: false,
-            session_id,
         },
         ResponsesFlavor::Grok,
     )
@@ -435,7 +426,7 @@ mod tests {
             Some("low"),
             "configured effort overrides"
         );
-        let (upstream, _) = translate_request_with(&body, "sess", &pinned).expect("translate");
+        let (upstream, _) = translate_request_with(&body, &pinned).expect("translate");
         assert_eq!(
             upstream["reasoning"]["effort"], "low",
             "override reaches the wire"
@@ -482,22 +473,15 @@ mod tests {
         let mut b = body("grok-4.5");
         b["output_config"] = json!({"effort": "xhigh"});
         let (upstream, stream) =
-            translate_request_with(&b, "sess", &shape("grok-4.5", None)).expect("translate");
+            translate_request_with(&b, &shape("grok-4.5", None)).expect("translate");
         assert!(stream);
         assert_eq!(upstream["model"], "grok-4.5");
         assert_eq!(
             upstream["reasoning"]["effort"], "high",
             "xhigh clamps to high"
         );
-        assert!(
-            upstream.get("include").is_none(),
-            "no encrypted-reasoning include"
-        );
         assert!(upstream.get("service_tier").is_none(), "no service tier");
         assert_eq!(upstream["store"], false);
-        // Codex sends a per-conversation `prompt_cache_key`; grok sends none
-        // (spec §R4: no measured need, routing scope undocumented).
-        assert!(upstream.get("prompt_cache_key").is_none());
     }
 
     /// The grok side of the compatibility contract: the cap IS forwarded
@@ -510,11 +494,10 @@ mod tests {
         let mut b = body("grok-4.6");
         b["max_tokens"] = json!(1024);
         let (upstream, _) =
-            translate_request_with(&b, "s", &shape("grok-4.6", None)).expect("translate");
+            translate_request_with(&b, &shape("grok-4.6", None)).expect("translate");
         assert_eq!(upstream["max_output_tokens"], 1024);
         b["max_tokens"] = json!(1);
-        let (capped, _) =
-            translate_request_with(&b, "s", &shape("grok-4.6", None)).expect("translate");
+        let (capped, _) = translate_request_with(&b, &shape("grok-4.6", None)).expect("translate");
         assert_eq!(
             capped["max_output_tokens"].as_u64(),
             Some(1),
@@ -528,7 +511,7 @@ mod tests {
     #[test]
     fn c1_non_grok_model_uses_pin() {
         let (upstream, _) =
-            translate_request_with(&body("claude-sonnet-5"), "s", &shape("grok-4.5", None))
+            translate_request_with(&body("claude-sonnet-5"), &shape("grok-4.5", None))
                 .expect("translate");
         assert_eq!(upstream["model"], "grok-4.5");
     }
@@ -536,7 +519,7 @@ mod tests {
     #[test]
     fn c1_other_grok_slug_passes_verbatim() {
         let (upstream, _) =
-            translate_request_with(&body("grok-build-0.1"), "s", &shape("grok-4.5", None))
+            translate_request_with(&body("grok-build-0.1"), &shape("grok-4.5", None))
                 .expect("translate");
         assert_eq!(upstream["model"], "grok-build-0.1");
     }
@@ -547,7 +530,7 @@ mod tests {
         let mut b = body("grok-4.5");
         b["output_config"] = json!({"effort": "none"});
         let (upstream, _) =
-            translate_request_with(&b, "s", &shape("grok-4.5", None)).expect("translate");
+            translate_request_with(&b, &shape("grok-4.5", None)).expect("translate");
         assert_eq!(upstream["reasoning"]["effort"], "low");
     }
 
@@ -556,7 +539,7 @@ mod tests {
         let mut b = body("grok-4.3");
         b["output_config"] = json!({"effort": "none"});
         let (upstream, _) =
-            translate_request_with(&b, "s", &shape("grok-4.5", None)).expect("translate");
+            translate_request_with(&b, &shape("grok-4.5", None)).expect("translate");
         assert_eq!(upstream["model"], "grok-4.3");
         assert!(
             upstream.get("reasoning").is_none(),
@@ -566,12 +549,9 @@ mod tests {
 
     #[test]
     fn c4_non_thinking_model_never_gets_reasoning() {
-        let (upstream, _) = translate_request_with(
-            &body("grok-build-0.1"),
-            "s",
-            &shape("grok-4.5", Some("high")),
-        )
-        .expect("translate");
+        let (upstream, _) =
+            translate_request_with(&body("grok-build-0.1"), &shape("grok-4.5", Some("high")))
+                .expect("translate");
         assert!(upstream.get("reasoning").is_none());
     }
 
@@ -580,15 +560,14 @@ mod tests {
         let mut b = body("grok-4.5");
         b["output_config"] = json!({"effort": "turbo"});
         let (upstream, _) =
-            translate_request_with(&b, "s", &shape("grok-4.5", Some("medium"))).expect("translate");
+            translate_request_with(&b, &shape("grok-4.5", Some("medium"))).expect("translate");
         assert_eq!(upstream["reasoning"]["effort"], "medium");
     }
 
     #[test]
     fn c4_no_effort_anywhere_omits_reasoning() {
         let (upstream, _) =
-            translate_request_with(&body("grok-4.5"), "s", &shape("grok-4.5", None))
-                .expect("translate");
+            translate_request_with(&body("grok-4.5"), &shape("grok-4.5", None)).expect("translate");
         assert!(
             upstream.get("reasoning").is_none(),
             "backend default (high) applies"
@@ -675,7 +654,7 @@ mod tests {
             "tools": [{"name": "get_x", "description": "d", "input_schema": {"type": "object"}}],
         });
         let (upstream, _) =
-            translate_request_with(&b, "s", &shape("grok-4.5", None)).expect("translate");
+            translate_request_with(&b, &shape("grok-4.5", None)).expect("translate");
         assert_eq!(upstream["instructions"], "be terse");
         let input = upstream["input"].as_array().unwrap();
         assert_eq!(
@@ -732,7 +711,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
         });
         let (_, client_stream) =
-            translate_request_with(&b, "s", &shape("grok-4.5", None)).expect("translate");
+            translate_request_with(&b, &shape("grok-4.5", None)).expect("translate");
         assert!(!client_stream, "client did not ask for SSE");
         let mut converter =
             ResponsesSseConverter::with_model("grok-4.5".to_string()).with_tag("grok");
@@ -828,8 +807,8 @@ mod tests {
     #[test]
     fn suffixed_pin_reaches_the_wire_as_the_base_slug_with_effort() {
         let b = body("claude-sonnet-5");
-        let (upstream, _) = translate_request_with(&b, "s", &shape("grok-4.7[1m]", Some("xhigh")))
-            .expect("translate");
+        let (upstream, _) =
+            translate_request_with(&b, &shape("grok-4.7[1m]", Some("xhigh"))).expect("translate");
         assert_eq!(upstream["model"], "grok-4.7", "the suffix never ships");
         assert_eq!(
             upstream["reasoning"]["effort"], "xhigh",
@@ -857,7 +836,7 @@ mod tests {
         let mut b = body("grok-4.6");
         b["output_config"] = json!({"effort": "xhigh"});
         let (upstream, _) =
-            translate_request_with(&b, "s", &shape("grok-4.6", None)).expect("translate");
+            translate_request_with(&b, &shape("grok-4.6", None)).expect("translate");
         assert_eq!(upstream["model"], "grok-4.6");
         assert_eq!(
             upstream["reasoning"]["effort"], "xhigh",
@@ -870,7 +849,7 @@ mod tests {
         let mut b = body("grok-4.5");
         b["output_config"] = json!({"effort": "xhigh"});
         let (upstream, _) =
-            translate_request_with(&b, "s", &shape("grok-4.6", None)).expect("translate");
+            translate_request_with(&b, &shape("grok-4.6", None)).expect("translate");
         assert_eq!(upstream["model"], "grok-4.5");
         assert_eq!(
             upstream["reasoning"]["effort"], "high",
@@ -883,7 +862,7 @@ mod tests {
         let mut b = body("grok-4.6");
         b["output_config"] = json!({"effort": "none"});
         let (upstream, _) =
-            translate_request_with(&b, "s", &shape("grok-4.6", None)).expect("translate");
+            translate_request_with(&b, &shape("grok-4.6", None)).expect("translate");
         assert_eq!(
             upstream["reasoning"]["effort"], "low",
             "grok-4.6 level set lacks none"
@@ -896,7 +875,7 @@ mod tests {
         let mut b = body("grok-4.7");
         b["output_config"] = json!({"effort": "xhigh"});
         let (upstream, _) =
-            translate_request_with(&b, "s", &shape("grok-4.7", None)).expect("translate");
+            translate_request_with(&b, &shape("grok-4.7", None)).expect("translate");
         assert_eq!(upstream["model"], "grok-4.7");
         assert_eq!(
             upstream["reasoning"]["effort"], "xhigh",
@@ -912,7 +891,7 @@ mod tests {
             let mut b = body(model);
             b["output_config"] = json!({"effort": "none"});
             let (upstream, _) =
-                translate_request_with(&b, "s", &shape("grok-4.7", None)).expect("translate");
+                translate_request_with(&b, &shape("grok-4.7", None)).expect("translate");
             assert_eq!(upstream["model"], model);
             assert_eq!(
                 upstream["reasoning"]["effort"], "low",
@@ -926,7 +905,7 @@ mod tests {
         let mut b = body("grok-4.7-build-fast");
         b["output_config"] = json!({"effort": "xhigh"});
         let (upstream, _) =
-            translate_request_with(&b, "s", &shape("grok-4.7", None)).expect("translate");
+            translate_request_with(&b, &shape("grok-4.7", None)).expect("translate");
         assert_eq!(upstream["model"], "grok-4.7-build-fast");
         assert_eq!(
             upstream["reasoning"]["effort"], "xhigh",
@@ -941,7 +920,7 @@ mod tests {
     fn grok_47_with_context_suffix_keeps_model_and_effort() {
         let b = body("grok-4.7[1m]");
         let (upstream, _) =
-            translate_request_with(&b, "s", &shape("grok-4.7", Some("xhigh"))).expect("translate");
+            translate_request_with(&b, &shape("grok-4.7", Some("xhigh"))).expect("translate");
         assert_eq!(upstream["model"], "grok-4.7", "`[1m]` never reaches xAI");
         assert_eq!(
             upstream["reasoning"]["effort"], "xhigh",

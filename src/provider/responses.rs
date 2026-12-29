@@ -122,13 +122,6 @@ pub struct RequestPlan<'a> {
     pub effort: Option<String>,
     /// `service_tier: "priority"` (codex fast mode). Grok has no tier.
     pub priority_tier: bool,
-    /// `include: ["reasoning.encrypted_content"]` (OpenAI-specific; grok off).
-    pub include_encrypted_reasoning: bool,
-    /// Sent as `prompt_cache_key` (codex only). The codex provider overwrites
-    /// it with [`prefix_cache_key`] of the translated body; callers that build
-    /// a body directly (tests, probes) get this value. A cache hint, not
-    /// conversation state.
-    pub session_id: &'a str,
 }
 
 /// Total UTF-8 characters of every string anywhere under `value` (recurses
@@ -479,13 +472,14 @@ pub fn requests_thinking(body: &Value) -> bool {
 /// identical the same key, however the client spelled it (a string or a block
 /// `system`, a tool with or without a default schema, a billing-header line).
 ///
-/// The backend caches the rendered prefix tools → instructions → input, and
-/// `prompt_cache_key` / `session-id` pick the route that holds it. Keying by
-/// the prefix gives every request that CAN reuse a cached prefix the same
-/// route — each turn of a conversation, a session's subagents, a new
-/// conversation with the same tool set — and spreads different tool sets
-/// across routes. The key changes only when that prefix itself changes (new
-/// tools mid-conversation), when there is no cached prefix to keep anyway.
+/// Both backends cache the rendered prefix tools → instructions → input on the
+/// server that read it, and the key picks the server: `prompt_cache_key`, on
+/// Codex also as `session-id`. Keying by the prefix gives every request that
+/// CAN reuse a cached prefix the same route — each turn of a conversation, a
+/// session's subagents, a new conversation with the same tool set — and spreads
+/// different tool sets across routes. The key changes only when that prefix
+/// itself changes (new tools mid-conversation), when there is no cached prefix
+/// to keep anyway.
 /// Sharing needs byte-identical tools: a per-session tool description gives
 /// each session its own route (one cold start per session).
 ///
@@ -3479,8 +3473,6 @@ mod tests {
             upstream_model: "test-model",
             effort: None,
             priority_tier: false,
-            include_encrypted_reasoning: false,
-            session_id: "session",
         };
         for (flavor, other) in [
             (ResponsesFlavor::Codex, ResponsesFlavor::Grok),

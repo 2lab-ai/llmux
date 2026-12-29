@@ -236,9 +236,10 @@ class of loss this module exists to stop.
 ### R4 — prior reasoning
 
 **The backend's own reasoning is carried across turns (issue #239, 2026-11-10).** Every
-codex response carries a `reasoning` output item with `encrypted_content` (codex asks for it
-with `include: ["reasoning.encrypted_content"]`; grok returns it unasked). llmux hands it to
-the client and takes it back:
+codex and grok response carries a `reasoning` output item with `encrypted_content`. llmux asks
+both for it with `include: ["reasoning.encrypted_content"]`, as their own clients do; grok also
+sent it unasked (497 of 497 items, 2026-12-28 and 29). llmux hands it to the client and takes
+it back:
 
 1. **Response.** For a client that asked for thinking (`thinking.type` `enabled` or
    `adaptive`), each reasoning item that carries `encrypted_content` becomes one `thinking`
@@ -385,8 +386,24 @@ Measured around the deploy (owner-mac, 2026-11-10):
 
 The native Responses frontend
 keeps the client's own `prompt_cache_key` and routes the `session-id` header with it too.
-Grok still sends no `prompt_cache_key`: its cache hit rate is already 97.4%
-(2026-11-09), so there is no measured need.
+
+**Grok gets the same key (2026-12-29).** xAI stores a cached prompt on the server that read it,
+and `prompt_cache_key` "routes requests with the same key to the same server"
+([Maximizing Cache Hits](https://docs.grok.com/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits)).
+The Grok CLI 1.0.34 sends its session id there with every request (recorded with a local mock).
+llmux sent none. In 981 recorded requests of four days on the owner's Mac (2026-12-24, 25, 28
+and 29), these steps came within 5 minutes of the one before:
+
+| | Steps | Earlier tokens | Not from the cache | Found under a tenth |
+| --- | --- | --- | --- | --- |
+| the prompt only grew | 661 | 97.1M | 1.2% | 10, of 13,794 to 228,101 tokens |
+| a deferred tool joined `tools` on the way | 4 | 0.5M | 97.5% | 3 |
+
+The key is for the first row. It names the prefix and not the conversation for the reason above:
+the 274 first requests of a conversation took 73% of their 8.5M tokens from the cache of
+earlier ones, and a key of their own would send them elsewhere. The second row stays: xAI has no
+way to add a tool behind the conversation ([R2](#r2--tools)). Its own client avoids it with two
+fixed tools, one that searches the others and one that calls them.
 
 ### R5 — the report
 
@@ -557,5 +574,5 @@ for the response-side owner.
   one) would restore continuity; it needs its own provenance design and is deliberately
   absent here. No cross-provider crossover, ever.
 - **Docs owned elsewhere:** `docs/README.md` (index row for this directory),
-  `docs/operational-reference.md` (user-visible codex behavior), `docs/grok/spec.md`
-  (records `prompt_cache_key` as sent — now codex-only). Owed by whoever lands the branch.
+  `docs/operational-reference.md` (user-visible codex behavior). Owed by whoever lands the
+  branch.
