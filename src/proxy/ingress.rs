@@ -461,15 +461,15 @@ async fn adapt_error(
     out
 }
 
-/// Whether a body is text or HTML by its `content-type`, or says nothing. All the
-/// rest is data for programs.
+/// Whether a body is plain text or HTML by its `content-type`, or says nothing. All
+/// the rest is data for programs.
 fn is_for_people(headers: &HeaderMap) -> bool {
     let Some(kind) = headers.get(header::CONTENT_TYPE) else {
         return true;
     };
-    let kind = kind.to_str().unwrap_or_default().to_ascii_lowercase();
-    let kind = kind.split(';').next().unwrap_or_default().trim();
-    kind.starts_with("text/") && kind != "text/json"
+    let kind = kind.as_bytes().split(|byte| *byte == b';').next();
+    let kind = kind.unwrap_or_default().trim_ascii();
+    kind.eq_ignore_ascii_case(b"text/plain") || kind.eq_ignore_ascii_case(b"text/html")
 }
 
 #[cfg(test)]
@@ -943,7 +943,7 @@ mod tests {
         let live = std::sync::Arc::new(crate::proxy::server::SettingsLive::from_config(&config));
         let nameless = "llmux upstream failure (429 Too Many Requests)";
         let as_json = "application/json; charset=utf-8";
-        let as_text = "text/plain; name=quota.json";
+        let as_text = "text/plain; name=\"réponse.json\"";
         for (id, (kind, said, message, code)) in [
             (
                 "Application/Problem+JSON",
@@ -964,7 +964,7 @@ mod tests {
                 Value::Null,
             ),
             (
-                "text/html",
+                "Text/HTML; charset=UTF-8",
                 format!(" <h1>blocked</h1> {key}\n"),
                 "<h1>blocked</h1> sk-ant-api03-AA...",
                 Value::Null,
@@ -977,14 +977,20 @@ mod tests {
             ),
             (as_text, String::new(), nameless, Value::Null),
             (
-                "text/json",
+                "text/x-json",
                 r#"{"debug":{"host":"internal""#.into(),
                 nameless,
                 Value::Null,
             ),
             (
-                "application/json-seq",
+                as_json,
                 format!(r#"["internal",{}1{}]"#, "[".repeat(130), "]".repeat(130)),
+                nameless,
+                Value::Null,
+            ),
+            (
+                "application/xml",
+                "<debug>internal</debug>".into(),
                 nameless,
                 Value::Null,
             ),
@@ -1031,7 +1037,7 @@ mod tests {
                 let refusal = Response::builder()
                     .status(StatusCode::TOO_MANY_REQUESTS)
                     .header(header::RETRY_AFTER, "7")
-                    .header(header::CONTENT_TYPE, kind)
+                    .header(header::CONTENT_TYPE, kind.as_bytes())
                     .body(axum::body::Body::from(said.clone()))
                     .unwrap();
                 let out = adapt(refusal, native, Some(exchange)).await;
