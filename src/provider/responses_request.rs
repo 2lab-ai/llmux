@@ -3422,9 +3422,12 @@ mod tests {
         let tools = |name: &str| json!([{"name": name, "input_schema": {"type": "object"}}]);
         let ask = |tools: Value, system: &str, texts: &[&str]| json!({"tools": tools, "system": system, "messages": turns(texts)});
         for flavor in [Codex, Grok] {
-            let key = |body: &Value| build(body, flavor)["prompt_cache_key"].clone();
+            let key = |body: &Value| {
+                let key = build(body, flavor)["prompt_cache_key"].clone();
+                assert!(key.is_string(), "{flavor:?} {body}");
+                key
+            };
             let first = key(&ask(tools("read"), "main", &["one"]));
-            assert!(first.is_string(), "{flavor:?}");
             assert_eq!(key(&ask(tools("read"), "main", &["one", "two"])), first);
             assert_eq!(key(&ask(tools("read"), "a subagent", &["three"])), first);
             assert_ne!(key(&ask(tools("write"), "main", &["one"])), first);
