@@ -38,8 +38,6 @@ pub enum ConfigError {
     UnsupportedVersion(u32),
     #[error("could not determine config directory")]
     NoConfigDir,
-    #[error("no config path — persistence unavailable")]
-    PersistenceUnavailable,
     #[error("invalid import data: {0}")]
     Invalid(String),
     #[error("account name or identity already exists")]
