@@ -4789,19 +4789,24 @@ mod tests {
                 ResponsesSseConverter::new().with_reasoning_replay(Some(ResponsesFlavor::Codex)),
                 &events,
             );
-            // The stream says the same as the whole answer, block by block.
-            let mut streamed: Vec<Value> = Vec::new();
+            // The stream says the same as the whole answer, block by block: each is
+            // open from its start to its one stop, and no other one meanwhile.
+            let (mut streamed, mut open) = (Vec::<Value>::new(), None);
             for (_, v) in &out {
+                let index = v["index"].as_u64();
                 match v["type"].as_str().unwrap_or_default() {
                     "content_block_start" => {
+                        assert_eq!(open.replace(index), None, "{events:?}");
                         let mut block = v["content_block"].clone();
                         if block["signature"] == "" {
                             block.as_object_mut().unwrap().remove("signature");
                         }
                         streamed.push(block);
                     }
+                    "content_block_stop" => assert_eq!(open.take(), Some(index)),
                     "content_block_delta" => {
-                        let block = &mut streamed[v["index"].as_u64().unwrap() as usize];
+                        assert_eq!(open, Some(index), "{events:?}");
+                        let block = &mut streamed[index.unwrap() as usize];
                         for key in ["text", "thinking"] {
                             if let Some(more) = v["delta"][key].as_str() {
                                 block[key] =
@@ -4819,6 +4824,7 @@ mod tests {
                     _ => {}
                 }
             }
+            assert_eq!(open, None, "{events:?}");
             assert_eq!(json!(streamed), content, "{events:?}");
             assert_eq!(
                 c.into_message_json().unwrap()["content"],

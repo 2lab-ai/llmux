@@ -20,7 +20,7 @@
 //! blocks produced before it.
 
 use std::collections::{HashMap, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
 use serde_json::Value;
 
@@ -60,12 +60,8 @@ impl BlockId {
     }
 
     fn of_ciphertext(ciphertext: &str) -> Option<Self> {
-        if ciphertext.is_empty() {
-            return None;
-        }
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        ciphertext.hash(&mut hasher);
-        Some(Self(hasher.finish()))
+        let hasher = BuildHasherDefault::<DefaultHasher>::default();
+        (!ciphertext.is_empty()).then(|| Self(hasher.hash_one(ciphertext)))
     }
 }
 
@@ -111,8 +107,7 @@ impl SentBack {
     pub fn to_codex(body: &Value) -> Self {
         let items = body["input"].as_array().into_iter().flatten();
         let signed = blocks_of(body).filter_map(|block| {
-            let signature = block["signature"].as_str()?;
-            BlockId::of_ciphertext(replayable_reasoning(signature, ResponsesFlavor::Codex)?)
+            BlockId::of_ciphertext(replayable_reasoning(block, ResponsesFlavor::Codex)?)
         });
         Self {
             model: CODEX,
@@ -389,6 +384,7 @@ mod tests {
                 thinking("llmux-rs1:codex:c1"),
                 thinking("llmux-rs1:grok:other"),
                 thinking("an anthropic signature"),
+                {"type": "text", "text": "a", "signature": "llmux-rs1:codex:not sent on"},
                 {"type": "tool_use", "id": "t", "name": "f", "input": {}},
                 thinking("llmux-rs1:codex:c2"),
             ]},
