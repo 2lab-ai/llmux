@@ -647,10 +647,7 @@ impl Converter {
                 })
                 .collect(),
             terminal: None,
-            created_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+            created_at: crate::calendar::now_secs(),
             id: format!("resp_{}", ulid::Ulid::new()),
             model: request["model"].clone(),
             tools: request.get("tools").cloned().unwrap_or_else(|| json!([])),

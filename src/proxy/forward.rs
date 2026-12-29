@@ -4786,11 +4786,7 @@ mod tests {
     }
 
     fn far_future_ms() -> u64 {
-        (SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_millis() as u64)
-            + 3_600_000
+        crate::calendar::now_ms() + 3_600_000
     }
 
     /// `headers` as they leave for the Anthropic API.
@@ -5106,12 +5102,7 @@ mod tests {
             .pop_front()
             .unwrap_or(Scripted::Ok { body: "{}" });
         let reset_7d = SystemTime::now() + Duration::from_secs(86_400);
-        let epoch = |t: SystemTime| {
-            t.duration_since(UNIX_EPOCH)
-                .expect("future")
-                .as_secs()
-                .to_string()
-        };
+        let epoch = |t| crate::calendar::epoch_secs(t).to_string();
         match next {
             Scripted::Ok { body } => http::Response::builder()
                 .status(200)
@@ -6093,10 +6084,8 @@ mod tests {
             let shared = MockShared::default();
             let script = codex_thought("sealed");
             shared.script.lock().expect("lock").push_back(script);
-            let mut state = two_codex_accounts(&shared).await;
-            let dir = std::env::temp_dir().join(format!("llmux-wire-{}", ulid::Ulid::new()));
-            let path = dir.join("raw-io.jsonl");
-            state.raw_io_path = Some(path.clone());
+            let (mut state, path) = codex_with_raw_store(&shared, true).await;
+            let dir = path.parent().expect("a folder of its own");
             let logs = dir.join("logs");
             let logger = crate::proxy::logging::RequestLogger::new(logs.clone());
             state.logger = Some(Arc::new(logger.expect("log folder")));
@@ -6190,7 +6179,7 @@ mod tests {
                     .any(|e| matches!(e, ActivityEvent::RequestFinished { .. })),
                 "{wire:?}: one row"
             );
-            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 
@@ -6293,10 +6282,7 @@ mod tests {
         };
         let script = [limited.clone(), limited];
         shared.script.lock().expect("lock").extend(script);
-        let mut state = two_codex_accounts(&shared).await;
-        let dir = std::env::temp_dir().join(format!("llmux-refusal-{}", ulid::Ulid::new()));
-        let path = dir.join("raw-io.jsonl");
-        state.raw_io_path = Some(path.clone());
+        let (state, path) = codex_with_raw_store(&shared, true).await;
         let request = codex_request(Wire::CodexCli, "gpt-6.2-sol", &[]);
         let response = forward(&state, request).await;
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -6308,7 +6294,7 @@ mod tests {
         assert_eq!(record.status, Some(429));
         assert_eq!((&record.account, &record.pool), (&None, &None));
         assert_eq!(record.upstream, None);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(path.parent().expect("a folder of its own"));
     }
 
     #[tokio::test]

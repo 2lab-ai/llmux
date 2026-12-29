@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::calendar::now_ms;
 use crate::config::AccountCredential;
 
 /// How often the daemon re-reads every account's plan once all are known.
@@ -191,7 +192,7 @@ pub async fn refresh_plans(
     client: &reqwest::Client,
     upstream: &str,
 ) {
-    let now_ms = epoch_ms();
+    let now_ms = now_ms();
     let mut pass = Vec::new();
     for account in pool.snapshot().accounts {
         let Some(credential) = pool.credential(&account.id) else {
@@ -242,20 +243,13 @@ async fn wait_for_pass(
 /// Whether an account that can have a plan has none in `store`.
 fn plan_missing(store: &PlanStore, pool: &crate::scheduler::AccountPool) -> bool {
     let known = store.all();
-    let now_ms = epoch_ms();
+    let now_ms = now_ms();
     pool.snapshot().accounts.iter().any(|account| {
         !known.contains_key(&account.id.0)
             && pool
                 .credential(&account.id)
                 .is_some_and(|c| plan_source(&c, now_ms) != PlanSource::None)
     })
-}
-
-fn epoch_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

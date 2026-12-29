@@ -238,6 +238,7 @@ fn scope_label(period_type: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calendar::epoch_secs;
 
     /// The 2026-09-17 live capture, VERBATIM (scratchpad
     /// `grok-billing-capture-2026-09-17.txt`).
@@ -245,12 +246,6 @@ mod tests {
 
     /// The 2026-09-17 live 401 body, verbatim.
     const EXPIRED_BODY: &str = r#"{"error":"Invalid or expired credentials (auth_kind=bearer, x_xai_token_auth=xai-grok-cli, upstream=PermissionDenied, reason=no auth context)"}"#;
-
-    use std::time::SystemTime;
-
-    fn epoch_of(at: SystemTime) -> u64 {
-        at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs()
-    }
 
     #[test]
     fn billing_url_appends_the_credits_query_to_the_v1_base() {
@@ -294,7 +289,7 @@ mod tests {
         let seven = parsed.usage.seven_day.expect("weekly window");
         assert!((seven.utilization - 0.65).abs() < 1e-9);
         // 2026-09-22T02:19:18Z
-        assert_eq!(epoch_of(seven.resets_at), 1_790_043_558);
+        assert_eq!(epoch_secs(seven.resets_at), 1_790_043_558);
         assert!(parsed.usage.scoped.is_empty(), "weekly is not a scoped row");
         assert_eq!(
             parsed.period_type.as_deref(),
@@ -372,7 +367,7 @@ mod tests {
             "billingPeriodEnd":"2026-09-22T02:19:18.817992+00:00"}}"#;
         let parsed = parse_billing(body).unwrap();
         assert_eq!(
-            epoch_of(parsed.usage.seven_day.expect("weekly window").resets_at),
+            epoch_secs(parsed.usage.seven_day.expect("weekly window").resets_at),
             1_790_043_558
         );
     }

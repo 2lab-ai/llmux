@@ -2856,7 +2856,7 @@ mod tests {
 
     #[test]
     fn login_expiring_flags_healthy_logins_inside_the_window() {
-        let ms = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let ms = crate::calendar::epoch_ms;
         let mut a = account("a");
         assert_eq!(login_expiring(&a, now()), None, "unknown end");
         a.login_expires_at_ms = Some(ms(now() + Duration::from_secs(6 * 86_400)));

@@ -7,6 +7,7 @@ use serde_json::Value;
 use super::super::auto_classifier::{Route, FIRST_MAIN_WAIT};
 use super::super::internal_requests::{self, Task, LAUNCH_MODEL_HEADER, LAUNCH_TIME_HEADER};
 use super::*;
+use crate::calendar::now_ms;
 use crate::tui::Endpoint;
 
 /// A request whose body is not read yet.
@@ -133,7 +134,7 @@ pub(super) async fn harness_route(
     let hint = header(LAUNCH_MODEL_HEADER).filter(|_| {
         let launched = header(LAUNCH_TIME_HEADER);
         matches!(task, Some(Task::Quota | Task::Title))
-            && internal_requests::fresh_launch(launched, crate::proxy::raw_io::now_ms())
+            && internal_requests::fresh_launch(launched, now_ms())
     });
     // A title can start before its session's first main turn, with no
     // warmup (after `/clear`): wait, bounded, for that main turn so the

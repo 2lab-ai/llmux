@@ -989,6 +989,7 @@ fn jittered(base: Duration, id: &AccountId, now: SystemTime) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calendar::epoch_secs;
     use crate::config::AccountConfig;
     use std::sync::Mutex;
 
@@ -1293,19 +1294,15 @@ mod tests {
 
         let seven = snapshot.seven_day.unwrap();
         assert!((seven.utilization - 0.58).abs() < 1e-9);
-        assert_eq!(epoch_of(seven.resets_at), 1_783_115_999); // 2026-07-03T21:59:59Z
+        assert_eq!(epoch_secs(seven.resets_at), 1_783_115_999); // 2026-07-03T21:59:59Z
 
         assert_eq!(snapshot.scoped.len(), 1, "only the weekly_scoped row");
         let fable = &snapshot.scoped[0];
         assert_eq!(fable.scope_label, "Fable");
         assert_eq!(fable.reading.utilization, 1.0, "percent 100 → fraction 1.0");
-        assert_eq!(epoch_of(fable.reading.resets_at), 1_783_115_999);
+        assert_eq!(epoch_secs(fable.reading.resets_at), 1_783_115_999);
         assert_eq!(fable.severity, LimitSeverity::Critical);
         assert!(fable.is_active);
-    }
-
-    fn epoch_of(at: SystemTime) -> u64 {
-        at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs()
     }
 
     #[test]
@@ -2244,11 +2241,7 @@ mod tests {
     fn live_gemini_account(name: &str) -> AccountConfig {
         let mut account = gemini_account(name, "");
         if let AccountCredential::Gemini { expires_at_ms, .. } = &mut account.credential {
-            *expires_at_ms = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-                .unwrap_or(0)
-                + 3_600_000;
+            *expires_at_ms = crate::calendar::now_ms() + 3_600_000;
         }
         account
     }

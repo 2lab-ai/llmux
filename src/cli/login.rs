@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use crate::auth::{codex, gemini, oauth, openrouter, profile, AuthError};
+use crate::calendar::now_ms;
 use crate::config::{AccountConfig, AccountCredential, Config, GeminiConfig, Upsert};
 
 use super::{prompt_line, CliError, LoginArgs};
@@ -148,7 +149,7 @@ pub fn claude_account(
             tier: profile.tier,
             // Login mints a brand-new token — that IS a refresh for the
             // dashboard's "refreshed ago" display.
-            last_refresh_ms: Some(super::now_ms()),
+            last_refresh_ms: Some(now_ms()),
             // The sign-in's own end, when the token endpoint says it.
             login_expires_at_ms: tokens.login_expires_at_ms,
         },
@@ -512,7 +513,7 @@ pub(super) async fn read_antigravity_store(
         eprintln!("{warning}");
     }
     if let Some(warning) =
-        resolve_store_project(&mut account, client, gemini_config, now_epoch_ms()).await
+        resolve_store_project(&mut account, client, gemini_config, now_ms()).await
     {
         eprintln!("{warning}");
     }
@@ -580,13 +581,6 @@ async fn resolve_store_project(
         }
         Err(err) => Some(gemini::project_unresolved_warning(&err)),
     }
-}
-
-fn now_epoch_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -910,14 +904,10 @@ mod tests {
         let bytes = std::fs::read(&path).expect("read store");
         let _ = std::fs::remove_file(&path);
         let mut account = gemini::account_from_antigravity_store(&bytes).expect("store parses");
-        let warning = resolve_store_project(
-            &mut account,
-            &reqwest::Client::new(),
-            &config,
-            now_epoch_ms(),
-        )
-        .await
-        .expect("a warning");
+        let warning =
+            resolve_store_project(&mut account, &reqwest::Client::new(), &config, now_ms())
+                .await
+                .expect("a warning");
         assert!(
             warning.starts_with("warning: Cloud Code project not resolved yet (")
                 && warning.ends_with(

@@ -209,6 +209,7 @@ fn display_name(model: &Value, id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calendar::epoch_secs;
 
     /// Shaped after the 2026-10-15 live `fetchAvailableModels` probe (spec
     /// "Model catalog + quota" / "Argon availability" rows): three flash
@@ -230,10 +231,6 @@ mod tests {
     /// `date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "2026-10-22T01:50:24Z" +%s`.
     const RESET_EPOCH: u64 = 1_792_633_824;
 
-    fn epoch_of(at: SystemTime) -> u64 {
-        at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs()
-    }
-
     // ---- G12: quota mapping ----
     #[test]
     fn g12_default_model_maps_to_seven_day_and_others_to_scoped_rows() {
@@ -245,7 +242,7 @@ mod tests {
 
         let seven = quota.usage.seven_day.expect("default model window");
         assert_eq!(seven.utilization, 0.0, "remainingFraction 1 → 0% used");
-        assert_eq!(epoch_of(seven.resets_at), RESET_EPOCH);
+        assert_eq!(epoch_secs(seven.resets_at), RESET_EPOCH);
 
         let labels: Vec<&str> = quota
             .usage
@@ -261,7 +258,7 @@ mod tests {
         );
         for scoped in &quota.usage.scoped {
             assert_eq!(scoped.reading.utilization, 0.0);
-            assert_eq!(epoch_of(scoped.reading.resets_at), RESET_EPOCH);
+            assert_eq!(epoch_secs(scoped.reading.resets_at), RESET_EPOCH);
             assert_eq!(scoped.severity, LimitSeverity::Normal);
             assert!(!scoped.is_active);
         }
@@ -281,7 +278,7 @@ mod tests {
         assert_eq!((disabled.1, disabled.2), (None, None));
         let high = &quota.models[0];
         assert_eq!(high.1, Some(1.0));
-        assert_eq!(high.2.map(epoch_of), Some(RESET_EPOCH));
+        assert_eq!(high.2.map(epoch_secs), Some(RESET_EPOCH));
     }
 
     #[test]
@@ -364,13 +361,13 @@ mod tests {
         let quota = parse_quota(body).unwrap();
         let seven = quota.usage.seven_day.expect("omitted zero is a window");
         assert_eq!(seven.utilization, 1.0, "fully spent");
-        assert_eq!(epoch_of(seven.resets_at), RESET_EPOCH);
+        assert_eq!(epoch_secs(seven.resets_at), RESET_EPOCH);
         assert_eq!(quota.usage.scoped.len(), 1);
         assert_eq!(quota.usage.scoped[0].scope_label, "Other");
         assert_eq!(quota.usage.scoped[0].reading.utilization, 1.0);
         let d = quota.models.iter().find(|(id, _, _)| id == "d").unwrap();
         assert_eq!(d.1, Some(0.0), "the served-model lookup sees 0 remaining");
-        assert_eq!(d.2.map(epoch_of), Some(RESET_EPOCH));
+        assert_eq!(d.2.map(epoch_secs), Some(RESET_EPOCH));
     }
 
     #[test]
@@ -388,7 +385,7 @@ mod tests {
             let quota = parse_quota(body.as_bytes()).unwrap_or_else(|err| panic!("{bad}: {err}"));
             let seven = quota.usage.seven_day.expect("the good row's window");
             assert!((seven.utilization - 0.75).abs() < 1e-9, "{bad}");
-            assert_eq!(epoch_of(seven.resets_at), RESET_EPOCH);
+            assert_eq!(epoch_secs(seven.resets_at), RESET_EPOCH);
             assert!(
                 quota.usage.scoped.is_empty(),
                 "{bad}: the bad row yields no window"

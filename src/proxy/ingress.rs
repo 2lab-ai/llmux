@@ -34,7 +34,7 @@
 
 use axum::response::{IntoResponse as _, Response};
 use bytes::Bytes;
-use http::{header, Method, StatusCode};
+use http::{header, HeaderMap, Method, StatusCode};
 use serde_json::Value;
 
 use super::raw_io::Exchange;
@@ -415,9 +415,8 @@ pub(crate) async fn adapt(
 
 /// An answer that is an error, in the envelope of the client's protocol: what the
 /// upstream said (credentials masked), the same status, `retry-after` kept. A page
-/// that is no JSON is quoted, as a Messages client gets to read it too. JSON
-/// without a message is not, nor JSON that cannot be parsed (cut off, or nested
-/// too deep): it can be anything.
+/// for people is quoted, as a Messages client gets to read it too. Data without a
+/// message, or that cannot be parsed, is not: it can be anything.
 async fn adapt_error(
     response: Response,
     native: &NativeInput,
@@ -425,14 +424,13 @@ async fn adapt_error(
 ) -> Response {
     let status = response.status();
     let retry = response.headers().get(header::RETRY_AFTER).cloned();
-    let content_type = response.headers().get(header::CONTENT_TYPE);
-    let json = content_type.is_some_and(|t| t.to_str().is_ok_and(|t| t.contains("json")));
+    let page_for_people = is_for_people(response.headers());
     let received = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
         .unwrap_or_default();
     let page = serde_json::from_slice::<Value>(&received).map_err(|_| {
         let page = String::from_utf8_lossy(&received);
-        let quoted = if json { 0 } else { 2000 };
+        let quoted = if page_for_people { 2000 } else { 0 };
         page.trim().chars().take(quoted).collect::<String>()
     });
     let detail = match &page {
@@ -461,6 +459,17 @@ async fn adapt_error(
         exchange.finish(status, sent, body.to_string().as_bytes(), &received[..]);
     }
     out
+}
+
+/// Whether a body is plain text or HTML by its `content-type`, or says nothing. All
+/// the rest is data for programs.
+fn is_for_people(headers: &HeaderMap) -> bool {
+    let Some(kind) = headers.get(header::CONTENT_TYPE) else {
+        return true;
+    };
+    let kind = kind.as_bytes().split(|byte| *byte == b';').next();
+    let kind = kind.unwrap_or_default().trim_ascii();
+    kind.eq_ignore_ascii_case(b"text/plain") || kind.eq_ignore_ascii_case(b"text/html")
 }
 
 #[cfg(test)]
@@ -933,9 +942,15 @@ mod tests {
         let config = crate::config::Config::default();
         let live = std::sync::Arc::new(crate::proxy::server::SettingsLive::from_config(&config));
         let nameless = "llmux upstream failure (429 Too Many Requests)";
-        let (as_json, as_text) = ("application/json; charset=utf-8", "text/plain");
+        let as_json = "application/json; charset=utf-8";
+        let as_text = "text/plain; name=\"réponse.json\"";
         for (id, (kind, said, message, code)) in [
-            (as_json, coded.to_string(), "Too big.", too_long.clone()),
+            (
+                "Application/Problem+JSON",
+                coded.to_string(),
+                "Too big.",
+                too_long.clone(),
+            ),
             (
                 as_json,
                 json!({"error":{"message":"Prompt is too long."}}).to_string(),
@@ -949,7 +964,7 @@ mod tests {
                 Value::Null,
             ),
             (
-                "text/html",
+                "Text/HTML; charset=UTF-8",
                 format!(" <h1>blocked</h1> {key}\n"),
                 "<h1>blocked</h1> sk-ant-api03-AA...",
                 Value::Null,
@@ -962,7 +977,7 @@ mod tests {
             ),
             (as_text, String::new(), nameless, Value::Null),
             (
-                as_json,
+                "text/x-json",
                 r#"{"debug":{"host":"internal""#.into(),
                 nameless,
                 Value::Null,
@@ -970,6 +985,12 @@ mod tests {
             (
                 as_json,
                 format!(r#"["internal",{}1{}]"#, "[".repeat(130), "]".repeat(130)),
+                nameless,
+                Value::Null,
+            ),
+            (
+                "application/xml",
+                "<debug>internal</debug>".into(),
                 nameless,
                 Value::Null,
             ),
@@ -1016,7 +1037,7 @@ mod tests {
                 let refusal = Response::builder()
                     .status(StatusCode::TOO_MANY_REQUESTS)
                     .header(header::RETRY_AFTER, "7")
-                    .header(header::CONTENT_TYPE, kind)
+                    .header(header::CONTENT_TYPE, kind.as_bytes())
                     .body(axum::body::Body::from(said.clone()))
                     .unwrap();
                 let out = adapt(refusal, native, Some(exchange)).await;

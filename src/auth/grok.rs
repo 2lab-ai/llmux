@@ -12,6 +12,7 @@ use serde_json::Value;
 use super::codex::{jwt_exp_ms, jwt_payload};
 use super::oauth::{urlencode, OAuthTokens};
 use super::{refresh, AuthError};
+use crate::calendar::now_ms;
 use crate::config::{AccountConfig, AccountCredential};
 
 /// OIDC discovery endpoint that resolves the device + token endpoints.
@@ -427,13 +428,6 @@ pub fn account_from_bundle(
             last_refresh_ms: Some(now_ms()),
         },
     })
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

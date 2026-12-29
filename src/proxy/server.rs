@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::extract::{ConnectInfo, Query, State};
 use axum::middleware::Next;
@@ -1143,7 +1143,7 @@ impl AppState {
                 account_manager_grant: manager.then(|| ulid::Ulid::new().to_string()),
                 retired_digests: Vec::new(),
                 suspended: false,
-                created_at_ms: now_epoch_ms(),
+                created_at_ms: crate::calendar::now_ms(),
                 revoked_at_ms: None,
             };
             c.client_keys.push(row.clone());
@@ -1189,7 +1189,7 @@ impl AppState {
         let (key, returned) = self.mutate_client_keys(move |c| {
             let i = Self::live_key(c, &id)?;
             Self::keep_an_admin(c, i)?;
-            c.client_keys[i].revoked_at_ms = Some(now_epoch_ms());
+            c.client_keys[i].revoked_at_ms = Some(crate::calendar::now_ms());
             c.client_keys[i].account_manager_grant = None;
             let key = c.client_keys[i].clone();
             let returned = crate::proxy::pool_admin::release_key(c, &id);
@@ -1219,7 +1219,7 @@ impl AppState {
         let key = self.mutate_client_keys(move |c| {
             let i = Self::live_key(c, &id)?;
             let key = &mut c.client_keys[i];
-            key.retire_digest(digest, now_epoch_ms());
+            key.retire_digest(digest, crate::calendar::now_ms());
             key.key_prefix = prefix;
             Ok(key.clone())
         })?;
@@ -1346,7 +1346,7 @@ impl AppState {
             .pool
             .pending_reset_loans(now)
             .into_iter()
-            .map(|(account, resets_at)| (account.0, epoch_secs(resets_at)))
+            .map(|(account, resets_at)| (account.0, crate::calendar::epoch_secs(resets_at)))
             .collect();
         let due: Vec<String> = self
             .pool
@@ -1367,7 +1367,7 @@ impl AppState {
                     config,
                     &resets,
                     &due,
-                    epoch_secs(now),
+                    crate::calendar::epoch_secs(now),
                 ))
             },
             // A due loan the file no longer holds: the live state is stale.
@@ -1473,7 +1473,7 @@ impl AppState {
             .iter()
             .find(|a| a.id.0 == account)
             .and_then(|a| a.seven_day.as_ref())
-            .map(|window| epoch_secs(window.resets_at));
+            .map(|window| crate::calendar::epoch_secs(window.resets_at));
         let assigned = self.mutate_pool_config(|c| {
             if let Some(permit) = permit {
                 permit
@@ -1483,7 +1483,14 @@ impl AppState {
             guard
                 .check(self, c, account)
                 .map_err(PoolAdminError::Config)?;
-            pool_admin::assign(c, account, pool, until, weekly_reset, epoch_secs(now))
+            pool_admin::assign(
+                c,
+                account,
+                pool,
+                until,
+                weekly_reset,
+                crate::calendar::epoch_secs(now),
+            )
         })?;
         let until = match (assigned.entry.until, &assigned.entry.until_source) {
             (Some(at), _) => at.to_string(),
@@ -2433,7 +2440,7 @@ fn usage_archive_maintenance(
     let Some(db) = usage_db.filter(|p| p.exists()) else {
         return Vec::new();
     };
-    let today = crate::proxy::raw_store::day_of(crate::proxy::raw_io::now_ms());
+    let today = crate::proxy::raw_store::day_of(crate::calendar::now_ms());
     {
         let last = last_day
             .lock()
@@ -2513,7 +2520,7 @@ fn raw_store_maintenance(
             true,
         ));
     }
-    match store.archive_cycle(crate::proxy::raw_io::now_ms(), hot_days, low_disk) {
+    match store.archive_cycle(crate::calendar::now_ms(), hot_days, low_disk) {
         Ok(done) => {
             for a in &done {
                 notes.push((
@@ -2565,10 +2572,7 @@ pub async fn background_refresh_pass(state: &AppState) {
         .scheduler
         .refresh_ahead_secs
         .saturating_mul(1000);
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0);
+    let now_ms = crate::calendar::now_ms();
     // Refresh AT MOST ONE account per pass — the soonest-to-expire. Refreshing
     // every expiring token in one pass was a burst of token-endpoint calls
     // (worst on startup, when many tokens sit inside the 7h window at once),
@@ -2944,7 +2948,9 @@ async fn client_auth(
         Resolution::Allowed(tenant) => {
             let control = is_control_plane(req.uri().path());
             if tenant.retired_secret {
-                let tally = state.keys.note_retired_use(&tenant.id, now_epoch_ms());
+                let tally = state
+                    .keys
+                    .note_retired_use(&tenant.id, crate::calendar::now_ms());
                 if tally.requests == 1 {
                     tracing::warn!(
                         id = %tenant.id,
@@ -3142,13 +3148,6 @@ pub enum KeyAdminError {
     LastAdmin,
 }
 
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
 fn key_admin_error_response(err: KeyAdminError) -> Response {
     match err {
         KeyAdminError::NotFound => relay_error(StatusCode::NOT_FOUND, "client key not found"),
@@ -3325,7 +3324,7 @@ async fn keys_usage_endpoint(
             "durable keys usage is unavailable on this daemon (no config path or the store failed to open)",
         );
     };
-    let now_ms = now_epoch_ms();
+    let now_ms = crate::calendar::now_ms();
     let query = crate::key_usage::UsageQuery::new(window, now_ms).with_models(models);
     let health = store.health();
     let report = {
@@ -3437,12 +3436,6 @@ async fn keys_rotate_endpoint(
     }
 }
 
-pub(crate) fn epoch_secs(at: SystemTime) -> u64 {
-    at.duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 /// One model-scoped window (`limits[]` `weekly_scoped`, e.g. "Fable") as a
 /// `/llmux/status` JSON object. Utilization uses `effective_utilization` — the
 /// same expiry-collapsing convention this endpoint applies to `seven_day`
@@ -3464,7 +3457,7 @@ fn scoped_window_json(
     );
     obj.insert(
         "resets_at".into(),
-        serde_json::json!(epoch_secs(scoped.window.resets_at)),
+        serde_json::json!(crate::calendar::epoch_secs(scoped.window.resets_at)),
     );
     obj.insert(
         "resets_in_secs".into(),
@@ -3554,7 +3547,7 @@ pub fn status_json(
     let window = |w: &Option<crate::scheduler::window::QuotaWindow>| match w {
         Some(w) => serde_json::json!({
             "utilization": w.effective_utilization(now),
-            "resets_at": epoch_secs(w.resets_at),
+            "resets_at": crate::calendar::epoch_secs(w.resets_at),
             "resets_in_secs": w.resets_at
                 .duration_since(now)
                 .map(|d| d.as_secs())
@@ -3602,7 +3595,7 @@ pub fn status_json(
                     "pool_label": account
                         .pool
                         .label(|id| meta.key_names.get(id).map(String::as_str)),
-                    "pool_until": account.lend_until.map(epoch_secs),
+                    "pool_until": account.lend_until.map(crate::calendar::epoch_secs),
                     "status": status,
                     "order": order + 1,
                     "blocked": blocked,
@@ -3640,7 +3633,7 @@ pub fn status_json(
                     "organization_type": plan.and_then(|p| p.organization_type.clone()),
                     "plan_name": plan.and_then(|p| p.plan_name.clone()),
                     "seat_tier": plan.and_then(|p| p.seat_tier.clone()),
-                    "cooldown_until": account.cooldown_until.filter(|_| cooling).map(epoch_secs),
+                    "cooldown_until": account.cooldown_until.filter(|_| cooling).map(crate::calendar::epoch_secs),
                     "in_flight": account.in_flight,
                     // Token health (additive): expiry + last refresh, epoch
                     // ms; null for apikey accounts / unknown expiry / never
@@ -5689,7 +5682,7 @@ fn save_mode_json(
         .filter(|a| crate::scheduler::select::save_held(a, params, now))
         .count();
     serde_json::json!({
-        "until": params.save_until.map(epoch_secs),
+        "until": params.save_until.map(crate::calendar::epoch_secs),
         "active": params.save_until.is_some_and(|until| until > now),
         "held": held,
     })
@@ -5704,7 +5697,7 @@ async fn save_mode_endpoint(
 ) -> Response {
     let now = SystemTime::now();
     if let Some(until) = body.until {
-        let now_secs = epoch_secs(now);
+        let now_secs = crate::calendar::epoch_secs(now);
         if until <= now_secs {
             return relay_error(StatusCode::BAD_REQUEST, "until must be in the future");
         }
@@ -5988,7 +5981,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         let usage = dir.join("usage.sqlite3");
         drop(crate::key_usage::UsageDb::open(&usage).expect("usage db (WAL)"));
-        let past = crate::proxy::raw_io::now_ms() - 3 * 86_400_000;
+        let past = crate::calendar::now_ms() - 3 * 86_400_000;
         let insert = |key: &str| {
             rusqlite::Connection::open(&usage)
                 .expect("open")
@@ -7123,7 +7116,7 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.path().join("llmux.json");
         let state = endpoint_state(&path, vec![oauth_account("a")]);
-        let until = epoch_secs(SystemTime::now()) + 3 * 86_400;
+        let until = crate::calendar::now_secs() + 3 * 86_400;
 
         let response = save_mode_endpoint(
             State(state.clone()),
@@ -7241,7 +7234,7 @@ mod tests {
             Some("a".to_string())
         );
 
-        let until = epoch_secs(now) + 3 * 86_400;
+        let until = crate::calendar::epoch_secs(now) + 3 * 86_400;
         state.set_save_until(Some(until)).expect("save mode on");
         assert_eq!(
             state
@@ -7271,7 +7264,7 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.path().join("llmux.json");
         let state = endpoint_state(&path, vec![oauth_account("a")]);
-        let now = epoch_secs(SystemTime::now());
+        let now = crate::calendar::now_secs();
         for until in [now - 60, now, (now + 3 * 86_400) * 1000] {
             let response = save_mode_endpoint(
                 State(state.clone()),
@@ -9428,10 +9421,7 @@ mod tests {
         let pool = AccountPool::new(&config.accounts);
         let mut state = AppState::new(config, pool.clone(), None, None).expect("state");
         state.config_path = None;
-        let before = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let before = crate::calendar::now_ms();
 
         background_refresh_pass(&state).await;
 
@@ -9588,10 +9578,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = crate::calendar::now_ms();
         let gemini = AccountConfig {
             name: "gemini:g@example.com".into(),
             credential: AccountCredential::Gemini {
@@ -10208,7 +10195,7 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.path().join("llmux.json");
         let (state, before) = pool_write_state(&path);
-        let past = epoch_secs(SystemTime::now()) - 10;
+        let past = crate::calendar::now_secs() - 10;
         let mut refused: Vec<(&str, Response)> = Vec::new();
         for (label, account, pool, until) in [
             ("unknown pool", "a", "ghost", serde_json::Value::Null),
@@ -10616,7 +10603,7 @@ mod tests {
             },
             now,
         );
-        let until = epoch_secs(resets_at) - 3_600;
+        let until = crate::calendar::epoch_secs(resets_at) - 3_600;
         let response = pools_assign_endpoint(
             State(state.clone()),
             assign_request("a", "key:k-1", serde_json::json!("reset")),
@@ -10825,7 +10812,12 @@ mod tests {
         let path = dir.path().join("llmux.json");
         let (state, _) = pool_write_state(&path);
         let now = SystemTime::now();
-        lend_a(&state, &path, Some(epoch_secs(now) - 60), None);
+        lend_a(
+            &state,
+            &path,
+            Some(crate::calendar::epoch_secs(now) - 60),
+            None,
+        );
         let lane = Lane::new(
             Some(crate::routing::BackendGroup::Claude),
             PoolId::for_key("k-1"),
@@ -10884,7 +10876,12 @@ mod tests {
         let path = dir.path().join("llmux.json");
         let (state, _) = pool_write_state(&path);
         let now = SystemTime::now();
-        lend_a(&state, &path, Some(epoch_secs(now) - 60), None);
+        lend_a(
+            &state,
+            &path,
+            Some(crate::calendar::epoch_secs(now) - 60),
+            None,
+        );
         let mut on_disk = crate::config::load_path(&path).expect("load");
         on_disk.accounts.retain(|account| account.name != "a");
         // Compact JSON: a re-save (pretty) would change the bytes.
@@ -10919,7 +10916,12 @@ mod tests {
         let path = dir.path().join("llmux.json");
         let (state, _) = pool_write_state(&path);
         let now = SystemTime::now();
-        lend_a(&state, &path, Some(epoch_secs(now) - 60), None);
+        lend_a(
+            &state,
+            &path,
+            Some(crate::calendar::epoch_secs(now) - 60),
+            None,
+        );
         let mut on_disk = crate::config::load_path(&path).expect("load");
         on_disk.account_pools.remove("a");
         let text = serde_json::to_vec(&on_disk).expect("json");
@@ -10941,7 +10943,7 @@ mod tests {
         let path = dir.path().join("llmux.json");
         drop(pool_write_state(&path));
         let now = SystemTime::now();
-        let until = epoch_secs(now) + 120;
+        let until = crate::calendar::epoch_secs(now) + 120;
         crate::config::update_path(&path, |c| {
             c.account_pools.insert(
                 "a".into(),
@@ -10996,7 +10998,7 @@ mod tests {
         assert_eq!(account_snapshot(&state, "a").lend_until, None);
 
         state.settle_loans(now);
-        let until = epoch_secs(resets_at) - 3_600;
+        let until = crate::calendar::epoch_secs(resets_at) - 3_600;
         let on_disk = crate::config::load_path(&path).expect("load");
         assert_eq!(on_disk.account_pools["a"].until, Some(until));
         assert_eq!(
@@ -11029,7 +11031,12 @@ mod tests {
         let path = dir.path().join("llmux.json");
         let (state, _) = pool_write_state(&path);
         let now = SystemTime::now();
-        lend_a(&state, &path, Some(epoch_secs(now) - 60), None);
+        lend_a(
+            &state,
+            &path,
+            Some(crate::calendar::epoch_secs(now) - 60),
+            None,
+        );
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555))
             .expect("chmod");
         if std::fs::write(dir.path().join("probe"), b"").is_ok() {
@@ -11070,7 +11077,12 @@ mod tests {
         let path = dir.path().join("llmux.json");
         let (state, _) = pool_write_state(&path);
         let now = SystemTime::now();
-        lend_a(&state, &path, Some(epoch_secs(now) - 60), None);
+        lend_a(
+            &state,
+            &path,
+            Some(crate::calendar::epoch_secs(now) - 60),
+            None,
+        );
         let (inside_tx, inside_rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let state = &state;
@@ -11107,7 +11119,12 @@ mod tests {
         let path = dir.path().join("llmux.json");
         let (mut state, _) = pool_write_state(&path);
         let now = SystemTime::now();
-        lend_a(&state, &path, Some(epoch_secs(now) - 60), None);
+        lend_a(
+            &state,
+            &path,
+            Some(crate::calendar::epoch_secs(now) - 60),
+            None,
+        );
         state.config_path = None;
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let subscriber = tracing_subscriber::registry().with(crate::logging::ChannelLayer::new(tx));

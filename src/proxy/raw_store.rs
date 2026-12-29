@@ -56,7 +56,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::raw_io::RawIoRecord;
-use crate::calendar::civil_from_days;
+use crate::calendar::{civil_from_days, now_ms};
 
 /// Schema version recorded in each partition's `meta` table.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -1144,7 +1144,7 @@ impl RawStore {
                 archive_bytes,
                 src_counts,
                 zstd: format!("level {ARCHIVE_LEVEL}, long window 2^{ARCHIVE_WINDOW_LOG}; decode: zstd -d --long=31"),
-                created_ms: super::raw_io::now_ms(),
+                created_ms: now_ms(),
             };
             write_json_atomic(&self.manifest_path(day, generation), &manifest)?;
             generation
@@ -1154,7 +1154,7 @@ impl RawStore {
         // archive decodes again).
         let trash = self.dir("trash");
         fs::create_dir_all(&trash)?;
-        let stamp = super::raw_io::now_ms();
+        let stamp = now_ms();
         for suffix in ["", "-wal", "-shm"] {
             let from = PathBuf::from(format!("{}{suffix}", sealed.display()));
             if from.exists() {
@@ -1207,7 +1207,7 @@ impl RawStore {
             let (Ok(generation), Ok(at_ms)) = (gen.parse::<u32>(), at.parse::<u64>()) else {
                 continue;
             };
-            let old_enough = super::raw_io::now_ms().saturating_sub(at_ms)
+            let old_enough = now_ms().saturating_sub(at_ms)
                 >= u64::try_from(TRASH_MIN_AGE.as_millis()).unwrap_or(u64::MAX);
             if !old_enough && !low_disk {
                 continue;
@@ -1471,7 +1471,7 @@ impl RawStore {
         if cur.exists() && fs::metadata(&cur)?.len() > 0 {
             let to = self
                 .dir("spool")
-                .join(format!("gen-{:013}.jsonl", super::raw_io::now_ms()));
+                .join(format!("gen-{:013}.jsonl", now_ms()));
             fs::rename(&cur, &to)?;
             sync_dir(Some(&self.dir("spool")));
         }
@@ -1583,7 +1583,7 @@ impl RawStore {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "raw-io.jsonl".into());
-            let to = legacy_dir.join(format!("{}.{name}", super::raw_io::now_ms()));
+            let to = legacy_dir.join(format!("{}.{name}", now_ms()));
             fs::rename(path, &to)?;
             sync_dir(Some(&legacy_dir));
             entry.completed = true;

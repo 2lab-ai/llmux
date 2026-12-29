@@ -32,11 +32,12 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+use crate::calendar::epoch_ms;
 use crate::dashboard::{KeyRowDoc, TenantModelDoc, TenantUsageDoc};
 use crate::pricing::PriceClass;
 use crate::tui::activity::{normalize_model, UsageCoverage};
@@ -501,12 +502,6 @@ impl UsageRow {
             Some(index) => format!("{}:{}#sub{index}", self.ts_ms, self.request_id),
         }
     }
-}
-
-fn epoch_ms(at: SystemTime) -> u64 {
-    at.duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1788,6 +1783,7 @@ fn channel_dir(channel: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
 
     struct TempDir(PathBuf);
 

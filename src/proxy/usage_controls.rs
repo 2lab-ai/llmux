@@ -32,6 +32,7 @@ use crate::auth::codex_usage::{
 };
 use crate::auth::gemini_usage;
 use crate::auth::grok_usage::{self, GrokUsageError};
+use crate::calendar::now_ms;
 use crate::config::{AccountCredential, Config};
 use crate::proxy::gemini_project::{self, GeminiProject};
 use crate::proxy::server::AppState;
@@ -684,13 +685,6 @@ fn save_receipts(path: Option<&Path>, entries: &[PendingReset]) -> Result<(), Us
         let _ = std::fs::remove_file(&tmp);
     }
     renamed
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }
 
 /// The usage source for a credential, or `None` when the provider has no
