@@ -37,7 +37,7 @@ brew install 2lab-ai/tap/llmux 2lab-ai/tap/llmux-islands
 ## 처음 쓰는 순서
 
 1. **llmux Islands**를 엽니다. macOS는 응용 프로그램 폴더에, Linux는 앱 메뉴에 있습니다.
-2. **Connect your first account**를 눌러 로그인합니다. Linux v0.2.28에서는 버튼 이름이 **Add account**입니다. 구독이 여러 개면 계정마다 반복합니다.
+2. **Connect your first account**를 눌러 로그인합니다. 구독이 여러 개면 계정마다 반복합니다.
 3. 계정마다 남은 주간 사용량과 초기화 시각이 나오는지 확인합니다.
 
 터미널에서 해도 됩니다.

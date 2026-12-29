@@ -1,8 +1,7 @@
 # llmux Islands for Linux
 
-The [presentation contract](design.md) describes the Linux preview. Linux
-stable v0.2.28 retains the original KDE layout. For installation, interaction
-and verification, see the [Linux guide](../../../llmux-islands-linux/README.md).
+The [presentation contract](design.md) describes the Linux app since
+stable v0.2.29. For installation, interaction and verification, see the [Linux guide](../../../llmux-islands-linux/README.md).
 
 ## Architecture
 

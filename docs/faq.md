@@ -70,7 +70,7 @@ the whole conversation every time.
 
 ## Which features need the preview channel?
 
-As of 2026-10-15, one: the Gemini backend group (`llmux login --gemini`, the `gemini` / `argon` models) is on preview only. Stable v0.2.25 (2026-10-08) contains the Islands setup screens and launcher, authenticated local control between the app and the daemon, `llmux env --codex` and the Haiku 5.5 row. Stable 0.2.24 lacked all four; run `llmux update`. The rolling preview channel carries whatever landed on `main` after the last tag. See [operational-reference.md](operational-reference.md#release-availability).
+As of stable v0.2.29 (2026-12-29), none: that release was cut from the same source as the preview of its day. If a feature is missing, run `llmux update`. The rolling preview channel carries whatever landed on `main` after the last tag. See [operational-reference.md](operational-reference.md#release-availability).
 
 ## Is this a trinity / consensus feature?
 
