@@ -93,7 +93,7 @@ impl OutputItem {
     /// Do they share an address? xAI gives all reasoning of an answer one id:
     /// at another place it names another item. A call must not do that.
     fn overlaps(&self, other: &Self) -> bool {
-        let apart = self.ty == other.ty
+        let apart = (other.ty.is_none() || self.ty == other.ty)
             && self.kind() != Some(BlockKind::ToolUse)
             && self.index.zip(other.index).is_some_and(|(a, b)| a != b);
         (self.id.is_some() && self.id == other.id && !apart)
@@ -712,18 +712,18 @@ impl OutputItems {
             .iter()
             .map(|item| OutputItem::parse(&Value::Null, item, None))
             .collect::<Result<_, _>>()?;
-        // The last event has no indexes. Entries with one id are in the order
-        // of the items with it.
-        let mut places: HashMap<&str, VecDeque<Option<u64>>> = HashMap::new();
-        for slot in &self.slots {
-            if let Some(id) = &slot.id {
-                places.entry(id).or_default().push_back(slot.index);
-            }
+        // The last event has no indexes, but lists the items by them. So do
+        // the entries with one id.
+        let named = |slot: &OutputItem| Some((slot.index?, slot.id.clone()?));
+        let mut known: Vec<_> = self.slots.iter().filter_map(named).collect();
+        known.sort_unstable();
+        let mut places: HashMap<String, VecDeque<u64>> = HashMap::new();
+        for (index, id) in known {
+            places.entry(id).or_default().push_back(index);
         }
         for entry in &mut batch {
-            let same = entry.id.as_deref().and_then(|id| places.get_mut(id));
-            let place = same.and_then(VecDeque::pop_front).flatten();
-            entry.index = entry.index.or(place);
+            let same = entry.id.as_ref().and_then(|id| places.get_mut(id));
+            entry.index = entry.index.or(same.and_then(VecDeque::pop_front));
         }
         let mut owners: Vec<_> = batch
             .iter()

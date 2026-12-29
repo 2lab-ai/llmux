@@ -2825,7 +2825,7 @@ mod tests {
         let sources = [
             source("https://one.example"),
             json!({"type": "api"}),
-            source("/posts/b"),
+            source("/posts/b?from=https://b.example"),
             source("https://b.example"),
         ];
         let first = json!({"type": "search", "queries": ["a", "b"], "sources": sources});
@@ -2982,6 +2982,12 @@ mod tests {
         let first = |event: &Value| event["output_index"] == 4;
         let at = events.iter().position(first).unwrap() + 1;
         events.insert(at, json!({"type": "response.output_text.delta", "item_id": "msg", "output_index": 4, "content_index": 0, "delta": "Found"}));
+        // The end of an item may leave its type out.
+        let end = &mut events[at - 2]["item"];
+        assert_eq!(
+            end.as_object_mut().unwrap().remove("type"),
+            Some(json!("reasoning"))
+        );
         let grok = ResponsesSseConverter::new().with_tag("grok");
         let (converter, events) = run_with(
             grok.with_reasoning_replay(Some(ResponsesFlavor::Grok)),
@@ -3000,8 +3006,17 @@ mod tests {
         ]
         .concat();
         assert_eq!(streamed_content(&events), expected);
+        assert!(events
+            .iter()
+            .any(|(_, event)| event["delta"]["text"] == "Found"));
         let message = converter.into_message_json().unwrap();
         assert_eq!(message["content"], json!(expected));
+        // The last event lists them by place, in whatever order they came.
+        let mut events = answer(&[said("a"), said("b")], usage_fixture());
+        events[..4].rotate_left(2);
+        let (converter, _) = run(&events);
+        let message = converter.into_message_json().unwrap();
+        assert_eq!(message["content"], json!([text("b"), text("a")]));
     }
 
     /// An answer can end before its searches do. A text waits for them.
