@@ -17,7 +17,7 @@ use super::filter::{self, Filter};
 use super::kit::{self, bold, colored, muted, Col, Columns, Cost, Cursor};
 use super::Look;
 use crate::tui::activity::{CompletedBody, InFlight};
-use crate::tui::event::{Endpoint, TokenCounts};
+use crate::tui::event::{is_failure, Endpoint, TokenCounts, CLIENT_CLOSED_REQUEST};
 use crate::tui::format;
 use crate::tui::ui::{self, ClickTarget, MainChrome, THEME};
 
@@ -443,7 +443,7 @@ fn holds(feed: &Feed, item: &Item, field: Option<&'static str>, value: &str) -> 
         .into_iter()
         .any(has),
         Some("status") => match value {
-            "err" | "error" | "failed" => *status >= 400,
+            "err" | "error" | "failed" => is_failure(*status),
             "ok" => *status < 400,
             _ => match value.strip_suffix("xx") {
                 Some(class) => status.to_string().starts_with(class),
@@ -563,6 +563,18 @@ fn kind_cell(kind: Option<&str>) -> Line<'static> {
     Line::from(Span::styled(kind.to_string(), ui::kind_style(kind)))
 }
 
+/// How a request ended, when it did not end well.
+fn state(status: u16, aborted: bool) -> Span<'static> {
+    if is_failure(status) {
+        let style = Style::new().fg(THEME.fail).add_modifier(Modifier::BOLD);
+        Span::styled(status.to_string(), style)
+    } else if aborted || status == CLIENT_CLOSED_REQUEST {
+        colored("cut", THEME.warn)
+    } else {
+        Span::raw("")
+    }
+}
+
 /// One finished entry's cells. `above` is the session of the row above: a
 /// title is written once for a stretch of one conversation.
 fn cells(look: &Look, item: &Item, len: usize, above: Option<&str>) -> Vec<Line<'static>> {
@@ -587,16 +599,7 @@ fn cells(look: &Look, item: &Item, len: usize, above: Option<&str>) -> Vec<Line<
         return row;
     };
     let group = group.as_deref();
-    row[STATE] = Line::from(if *status >= 400 {
-        Span::styled(
-            status.to_string(),
-            Style::new().fg(THEME.fail).add_modifier(Modifier::BOLD),
-        )
-    } else if *aborted {
-        colored("cut", THEME.warn)
-    } else {
-        Span::raw("")
-    });
+    row[STATE] = Line::from(state(*status, *aborted));
     row[MODEL] = look.model(group, model.as_deref(), effort.as_deref());
     if len > 1 {
         row[KIND] = kind_cell(kind.as_deref());
@@ -1081,7 +1084,9 @@ fn facts(look: &Look, number: i64, item: &Item, width: u16) -> Vec<Line<'static>
     };
     let fact = |label: &str, value: Vec<Span<'static>>| kit::fact(label, value, 13, width);
     let plain = |label: &str, value: String| fact(label, vec![Span::raw(value)]);
-    let state = if *status >= 400 {
+    let state = if *status == CLIENT_CLOSED_REQUEST {
+        colored("cut off by the client before the answer", THEME.warn)
+    } else if *status >= 400 {
         colored(format!("failed with {status}"), THEME.fail)
     } else if *aborted {
         colored("cut off by the client", THEME.warn)
@@ -1341,6 +1346,32 @@ mod tests {
                     .as_secs()
             })
             .collect()
+    }
+
+    /// A client that hung up is not a failure of anybody: it shows as `cut`
+    /// and the failures filter leaves it out.
+    #[test]
+    fn a_request_its_client_left_is_cut_and_not_failed() {
+        let (feed, mut requests) = loaded(&[
+            request(1, 502, "claude-opus-5-6", "aaaa"),
+            request(2, CLIENT_CLOSED_REQUEST, "claude-opus-5-6", "aaaa"),
+        ]);
+        for (query, expected) in [
+            ("status:err", vec![1]),
+            ("status:ok", vec![]),
+            ("status:499", vec![2]),
+        ] {
+            requests.set_query(query, &feed);
+            assert_eq!(times(&feed, &requests), expected, "{query}");
+        }
+        for (status, aborted, shown) in [
+            (200, false, ""),
+            (200, true, "cut"),
+            (CLIENT_CLOSED_REQUEST, false, "cut"),
+            (502, false, "502"),
+        ] {
+            assert_eq!(state(status, aborted).content, shown, "{status}");
+        }
     }
 
     #[test]

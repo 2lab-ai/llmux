@@ -206,6 +206,10 @@ See [configuration](configuration.md) for file-only options.
 **요청** shows live and completed requests. Expand a row for its origin,
 account, timing, token counts, cost and input preview. Follow **작업 보기**
 when available or open a completed request's captured record.
+A request whose client hung up before it got an answer says **중단**, with
+status 499, and is listed under **오류·중단**. Neither the errors of its task
+nor the flag for three errors counts it. The error totals under **사용량** do,
+as they count every status from 400 up.
 
 **작업 상세** opens from a task title.
 

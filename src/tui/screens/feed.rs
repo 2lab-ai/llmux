@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use super::kit::Cost;
 use crate::tui::activity::{self, Completed, CompletedBody};
+use crate::tui::event::is_failure;
 use crate::tui::ui;
 
 /// Requests kept. Older ones are read back from disk when asked for.
@@ -60,7 +61,7 @@ impl Item {
 
     pub(crate) fn failed(&self) -> bool {
         match &self.entry.body {
-            CompletedBody::Request { status, .. } => *status >= 400,
+            CompletedBody::Request { status, .. } => is_failure(*status),
             CompletedBody::Note { error, .. } => *error,
         }
     }

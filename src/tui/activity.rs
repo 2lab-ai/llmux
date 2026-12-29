@@ -1315,7 +1315,7 @@ pub(crate) struct ActivityLog {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct HealthCounts {
     pub requests: u64,
-    /// Status >= 400.
+    /// See [`crate::tui::event::is_failure`].
     pub errors: u64,
     pub s429: u64,
     pub s401: u64,
@@ -1326,7 +1326,7 @@ impl HealthCounts {
     /// Fold one finished request's status into the counts.
     fn add_status(&mut self, status: u16) {
         self.requests += 1;
-        if status >= 400 {
+        if crate::tui::event::is_failure(status) {
             self.errors += 1;
         }
         match status {
@@ -3230,8 +3230,10 @@ mod tests {
         log.apply(finished_status(1, Some("a"), None, 500), at(1_000 - 400)); // aged out
         log.apply(finished_status(2, Some("a"), None, 429), at(1_000 - 100));
         log.apply(finished_status(3, Some("a"), None, 200), at(1_000 - 10));
+        // The client hung up: a request, but no error.
+        log.apply(finished_status(4, Some("a"), None, 499), at(1_000 - 5));
         let counts = log.health_counts(at(1_000));
-        assert_eq!(counts.requests, 2);
+        assert_eq!(counts.requests, 3);
         assert_eq!(counts.s429, 1);
         assert_eq!(counts.s5xx, 0, "outside the 5m window");
         assert_eq!(counts.errors, 1);

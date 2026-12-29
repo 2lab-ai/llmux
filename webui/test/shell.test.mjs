@@ -441,6 +441,8 @@ test('the request table and copied rows distinguish partial prices, unknowns and
     if (tokens?.input === 0 && !tokens.missing) assert.ok(html.includes('<dt>입력</dt><dd>0</dd>'));
     assert.ok(copyText([row]).endsWith(`\t${output}\t${cost}`));
   }
+  const left = { id: 5, at: 1000, at_ms: 1000, status: 499 };
+  assert.match(copyText([left]), /\t중단\t/, 'the client hung up');
 });
 
 test('request actions keep distinct focus targets when polling changes row order and duration', () => {

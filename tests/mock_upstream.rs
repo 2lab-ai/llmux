@@ -61,6 +61,8 @@ pub enum ScriptedResponse {
     ClientError { status: u16, body: String },
     /// A client error whose connection breaks inside the body.
     ClientErrorCut { status: u16 },
+    /// Takes the request and never answers, not even with headers.
+    Silent,
 }
 
 impl ScriptedResponse {
@@ -137,6 +139,8 @@ pub struct SeenRequest {
 #[derive(Default)]
 struct Shared {
     script: Mutex<VecDeque<ScriptedResponse>>,
+    /// While true, an SSE answer stops after its first chunk.
+    stream_hold: tokio::sync::watch::Sender<bool>,
     seen: Mutex<Vec<SeenRequest>>,
     /// Requests to `/v1/oauth/token` (the raw-relay path), captured separately
     /// from `seen` so the forward-path tests' `seen()` assertions stay intact.
@@ -201,6 +205,11 @@ impl MockUpstream {
             .lock()
             .expect("script lock")
             .push_back(response);
+    }
+
+    /// Hold SSE answers back after their first chunk, or let them go on.
+    pub fn hold_streams(&self, hold: bool) {
+        self.shared.stream_hold.send_replace(hold);
     }
 
     /// Script `/api/oauth/usage` for the account whose bearer is
@@ -361,12 +370,14 @@ async fn catch_all(
             // Stream the body in deliberately awkward fragments so SSE
             // events split across chunks (and across the `\n\n` terminator).
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+            let mut hold = shared.stream_hold.subscribe();
             tokio::spawn(async move {
                 let bytes = body.into_bytes();
                 for chunk in bytes.chunks(chunk_size.max(1)) {
                     if tx.send(Ok(Bytes::copy_from_slice(chunk))).await.is_err() {
                         return;
                     }
+                    let _ = hold.wait_for(|hold| !*hold).await;
                     tokio::time::sleep(chunk_delay).await;
                 }
             });
@@ -430,6 +441,7 @@ async fn catch_all(
             .header("x-request-id", "req_mock_4xx")
             .body(axum::body::Body::from(body))
             .expect("4xx response"),
+        ScriptedResponse::Silent => std::future::pending().await,
         ScriptedResponse::ClientErrorCut { status } => {
             let start = "{\"type\":\"error\"";
             cut_after(status, "application/json", start.into())

@@ -296,6 +296,27 @@ test('request pages walk older by cursor without repeats or gaps while new reque
   assert.equal(requestPage(live, { limit: 9999 }).limit, 200);
 });
 
+test('a request its client left is no error of the session', () => {
+  const ix = new SessionIndex();
+  const now = Date.now();
+  const sid = '33333333-3333-4333-8333-333333333333';
+  const addTo = (session, status, i) => ix.addRow({ id: i, at_ms: now - 1000 + i, tenant: 'local',
+    user_id: JSON.stringify({ session_id: session }), msg_kind: 'user', model: 'm', status });
+  const add = (status, i) => addTo(sid, status, i);
+  const flagged = session => ix.card(ix.get(session)).flags.some(f => f.id === 'errors');
+  const hours = () => [...ix.hourly.get('local').values()].reduce((a, b) => [a[0] + b.n, a[1] + b.err], [0, 0]);
+  Array(20).fill(499).forEach(add);
+  assert.equal(flagged(sid), false);
+  assert.deepEqual(hours(), [20, 0]);
+  [200, 502].forEach((status, i) => add(status, 100 + i));
+  assert.equal(ix.card(ix.get(sid)).errors, 1);
+  assert.deepEqual(hours(), [22, 1]);
+  // As many real errors do raise the flag.
+  const broken = '44444444-4444-4444-8444-444444444444';
+  Array(20).fill(502).forEach((status, i) => addTo(broken, status, 200 + i));
+  assert.equal(flagged(broken), true);
+});
+
 test('a session keeps its newest 4000 requests and counts the older ones it let go', () => {
   const ix = new SessionIndex();
   const sid = '33333333-3333-3333-3333-333333333333';

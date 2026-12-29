@@ -390,6 +390,12 @@ struct ForwardContext {
     /// trace T1 3d), set at every lease. Activity and raw-io records name it
     /// whenever they name the serving account.
     served_pool: Option<PoolId>,
+    /// The account of the current lease, set with [`Self::served_pool`]: the
+    /// one a request had when its client left.
+    leased: Option<AccountId>,
+    /// The end of this request is reported, or a relay has taken that over.
+    /// Every report is built by [`Self::activity`], which sets it.
+    reported: std::sync::atomic::AtomicBool,
     /// Whether the anthropic provider floats a superseded claude id in this
     /// body to its family alias's owner
     /// ([`crate::provider::anthropic::floats_superseded_ids`], evaluated once
@@ -651,6 +657,8 @@ impl ForwardContext {
     /// Only the validated selection and exact Messages opt-in outlive dispatch.
     /// Never keep the launcher's picker table or raw request headers for metering.
     fn activity(&self, state: &AppState, account: Option<&AccountId>) -> RequestActivity {
+        self.reported
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let meta = self.finished_meta(state);
         let context_model = self.context_model(meta.model.as_deref());
         let codex_context_window =
@@ -725,6 +733,14 @@ impl ForwardContext {
             crate::pricing::PriceClass::NON_INFERENCE
         } else {
             crate::pricing::PriceClass::STANDARD
+        }
+    }
+
+    /// Report the end of a request that nothing has reported yet. A started
+    /// row stays "in progress" on the dashboard until its end arrives.
+    fn end(&self, state: &AppState, status: StatusCode) {
+        if !self.reported.load(std::sync::atomic::Ordering::Relaxed) {
+            self.emit_finished(state, self.leased.as_ref(), status, None);
         }
     }
 
@@ -872,6 +888,8 @@ impl ForwardContext {
             context: Some("gemini".into()),
             message: message.clone(),
         });
+        self.reported
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         state.emit(ActivityEvent::RequestFinished {
             id: self.activity_id,
             endpoint: self.endpoint_origin,
@@ -901,6 +919,26 @@ impl ForwardContext {
             price_class: self.unmetered_class(),
         });
         ingress::error(self.endpoint_origin, StatusCode::BAD_REQUEST, &message)
+    }
+}
+
+/// A request between its start and its answer. When the client hangs up, the
+/// server drops the handler wherever it waits (a refresh, a park, the upstream
+/// headers), and this reports the end that no code after the wait can.
+struct OpenRequest<'a> {
+    state: &'a AppState,
+    ctx: ForwardContext,
+}
+
+impl Drop for OpenRequest<'_> {
+    fn drop(&mut self) {
+        let status = if std::thread::panicking() {
+            StatusCode::INTERNAL_SERVER_ERROR
+        } else {
+            StatusCode::from_u16(crate::tui::CLIENT_CLOSED_REQUEST)
+                .expect("a three-digit status is valid")
+        };
+        self.ctx.end(self.state, status);
     }
 }
 
@@ -1811,7 +1849,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         tenant: tenant.clone(),
         excerpt: classified.excerpt.clone(),
     });
-    let mut ctx = ForwardContext {
+    let ctx = ForwardContext {
         endpoint_origin,
         native: native.clone(),
         ingress_body,
@@ -1841,12 +1879,16 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         group,
         served_by: None,
         served_pool: None,
+        leased: None,
+        reported: std::sync::atomic::AtomicBool::new(false),
         superseded_float,
         compatibility: None,
         auto_classifier,
         gemini_converter: None,
         reasoning: None,
     };
+    let mut open = OpenRequest { state, ctx };
+    let ctx = &mut open.ctx;
     if log_enabled && !ctx.body.is_empty() {
         ctx.log(format!(
             "=== REQUEST BODY ({} bytes) ===\n{}",
@@ -1866,7 +1908,7 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         // Cancellation drops the lease; no partial verdict has been exposed.
         match tokio::time::timeout(
             super::auto_classifier::DEADLINE,
-            run_taxonomy_loop(state, &mut ctx),
+            run_taxonomy_loop(state, ctx),
         )
         .await
         {
@@ -1881,8 +1923,9 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
             }
         }
     } else {
-        run_taxonomy_loop(state, &mut ctx).await
+        run_taxonomy_loop(state, ctx).await
     };
+    ctx.end(state, response.status());
     apply_compatibility_headers(response.headers_mut(), ctx.compatibility.as_ref());
     if let Some(native) = native {
         let exchange = ctx.exchange(state);
@@ -1985,6 +2028,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // 3d), and the activity rows name its pool.
         let lane = lease.lane().clone();
         ctx.served_pool = Some(lane.pool.clone());
+        ctx.leased = Some(account.clone());
         // Routing invariant ([`lease_mismatch`]): a mismatch is a routing bug
         // (the scheduler handed back an out-of-walk, out-of-pool or
         // out-of-group account), never served.
@@ -3921,11 +3965,36 @@ mod tests {
             group: Some(group),
             served_by: None,
             served_pool: None,
+            leased: None,
+            reported: Default::default(),
             superseded_float: false,
             compatibility: None,
             auto_classifier: None,
             gemini_converter: None,
             reasoning: None,
+        }
+    }
+
+    /// Both ends drop the handler. A hang-up is nobody's failure, a panic is.
+    #[test]
+    fn a_dropped_request_ends_once_and_a_panic_ends_it_as_an_error() {
+        for (panics, expected) in [(false, 499), (true, 500)] {
+            let mut state = test_state("http://127.0.0.1:9", vec![oauth_account("a", "at-a")]);
+            let (events, mut ended) = tokio::sync::mpsc::channel(4);
+            state.events = Some(events);
+            let handler = std::panic::AssertUnwindSafe(|| {
+                let _open = OpenRequest {
+                    state: &state,
+                    ctx: ctx_for_group("claude-sonnet-4-5", BackendGroup::Claude),
+                };
+                assert!(!panics, "the handler breaks");
+            });
+            assert_eq!(std::panic::catch_unwind(handler).is_err(), panics);
+            let Ok(ActivityEvent::RequestFinished { status, .. }) = ended.try_recv() else {
+                panic!("the request has no end");
+            };
+            assert_eq!(status, expected);
+            assert!(ended.try_recv().is_err(), "one end");
         }
     }
 

@@ -46,6 +46,8 @@ export const AUX_RE = /SAFETY REVIEWER|Summarize this AI assistant response|<ses
 const MAIN_KINDS = new Set(['user', 'sdk', 'other']); // includes tool-result continuations
 const modelKey = id => typeof id === 'string' ? id.trim().toLowerCase() : '';
 const successful = r => Number.isInteger(r.status) && r.status >= 200 && r.status < 300 && !r.aborted && !r.price_class?.unbilled;
+// 499: the client hung up before it got an answer. Nothing failed.
+const failed = r => r.aborted || (r.status >= 400 && r.status !== 499);
 const measured = r => {
   if (!successful(r) || !r.tokens || r.tokens.missing?.input || r.tokens.missing?.output) return false;
   const t = r.tokens;
@@ -295,7 +297,7 @@ export class SessionIndex {
     const m = this.hourly.get(tenant);
     let b = m.get(h);
     if (!b) { b = { n: 0, err: 0, models: new Map(), accounts: new Map(), cost: 0, incomplete: 0, groupRates: 0 }; m.set(h, b); if (m.size > KEEP_HOURS + 4) for (const k of [...m.keys()].sort((a, c) => a - c).slice(0, m.size - KEEP_HOURS)) m.delete(k); }
-    b.n++; if (r.status >= 400 || r.aborted) b.err++;
+    b.n++; if (failed(r)) b.err++;
     if (r.account) b.accounts.set(r.account, (b.accounts.get(r.account) || 0) + 1);
     addCost(b, r, 1);
   }
@@ -417,7 +419,7 @@ export class SessionIndex {
       group_rate ||= !!quote.group_rate;
     }
     const req10m = rows.filter(r => r.at_ms > now - 10 * 60000).length;
-    const err30m = rows.filter(r => r.at_ms > now - 30 * 60000 && (r.status >= 400 || r.aborted)).length;
+    const err30m = rows.filter(r => r.at_ms > now - 30 * 60000 && failed(r)).length;
     const ctx = this.contextOf(active);
     const lastPromptAt = s.prompts.length ? Math.max(...s.prompts.map(p => p.at)) : null;
     const flags = [];
@@ -453,7 +455,7 @@ export class SessionIndex {
       inflightKinds: s.inflight.map(r => r.kind),
       requests: rows.length, mainRequests: main.length, subagentRequests,
       sideRequests: rows.length - main.length - subagentRequests,
-      errors: rows.filter(r => r.status >= 400 || r.aborted).length,
+      errors: rows.filter(failed).length,
       // Session totals count each request's sub-usages too (#278), as its cost does.
       tokens_in: sum(r => { const t = rowTokens(r); return t.input + t.cache_read + t.cache_creation; }),
       tokens_out: sum(r => rowTokens(r).output),
