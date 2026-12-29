@@ -82,9 +82,15 @@ type Request = http::Request<h2::RecvStream>;
 type Respond = h2::server::SendResponse<Bytes>;
 
 /// 64 KB for each request and no limit for all of them, as Anthropic's server.
-async fn handshake(tcp: TcpStream) -> h2::server::Connection<TcpStream, Bytes> {
+async fn handshake(
+    tcp: TcpStream,
+    one_at_a_time: bool,
+) -> h2::server::Connection<TcpStream, Bytes> {
     let mut server = h2::server::Builder::new();
     server.initial_connection_window_size((1 << 31) - 1);
+    if one_at_a_time {
+        server.max_concurrent_streams(1);
+    }
     server.handshake(tcp).await.expect("handshake")
 }
 
@@ -93,12 +99,22 @@ fn serve<F>(listener: TcpListener, answer: impl Fn(Request, Respond) -> F + Send
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    serve_with(listener, false, answer);
+}
+
+fn serve_with<F>(
+    listener: TcpListener,
+    one_at_a_time: bool,
+    answer: impl Fn(Request, Respond) -> F + Send + Sync + 'static,
+) where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let answer = Arc::new(answer);
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let answer = Arc::clone(&answer);
             tokio::spawn(async move {
-                let mut connection = handshake(tcp).await;
+                let mut connection = handshake(tcp, one_at_a_time).await;
                 while let Some(Ok((request, respond))) = connection.accept().await {
                     tokio::spawn(answer(request, respond));
                 }
@@ -266,25 +282,30 @@ async fn a_request_the_server_did_not_process_goes_out_again() {
 /// What a server got: the encoding, the size on the line, and the request.
 type Got = Arc<Mutex<Vec<(Option<HeaderValue>, usize, Bytes)>>>;
 
-/// A server that answers a request `bad` with 400. With `refusal` it answers what is
-/// compressed with that, before it has read it, and only when `go` lets it.
-async fn picky(refusal: Option<u16>, go: Arc<tokio::sync::Semaphore>) -> (String, Got) {
+/// A server that takes one request at a time and answers `bad` with 400. With
+/// `refusal` it answers what is compressed with that, before it has read it, and does
+/// not end that answer. With `go` it takes more at a time, and waits before it refuses.
+async fn picky(refusal: Option<u16>, go: Option<Arc<tokio::sync::Semaphore>>) -> (String, Got) {
     let (listener, endpoint) = listen().await;
     let got = Got::default();
     let seen = Arc::clone(&got);
-    serve(listener, move |request, mut respond| {
-        let (seen, go) = (Arc::clone(&seen), Arc::clone(&go));
+    let one_at_a_time = go.is_none();
+    serve_with(listener, one_at_a_time, move |request, mut respond| {
+        let (seen, go) = (Arc::clone(&seen), go.clone());
         async move {
-            let mut answer = |status: u16| {
-                let answer = http::Response::builder().status(status).body(());
-                let _ = respond.send_response(answer.expect("response"), true);
-            };
+            let answer = |status: u16| http::Response::builder().status(status).body(());
             let encoding = request.headers().get(CONTENT_ENCODING).cloned();
-            let refusal = refusal.filter(|_| encoding.is_some());
-            if let Some(status) = refusal {
+            if let (Some(status), Some(_)) = (refusal, &encoding) {
                 lock(&seen).push((encoding, 0, Bytes::new()));
-                go.acquire().await.expect("open").forget();
-                return answer(status);
+                if let Some(go) = go {
+                    go.acquire().await.expect("open").forget();
+                }
+                let answer = answer(status).expect("response");
+                let mut open = respond.send_response(answer, false).expect("sent");
+                read(request, Duration::ZERO).await;
+                // Until the client lets go of it.
+                let _ = std::future::poll_fn(|cx| open.poll_reset(cx)).await;
+                return;
             }
             let mut body = Vec::new();
             let mut data = request.into_body();
@@ -298,14 +319,10 @@ async fn picky(refusal: Option<u16>, go: Arc<tokio::sync::Semaphore>) -> (String
             }
             let status = if body == b"bad" { 400 } else { 200 };
             lock(&seen).push((encoding, size, body.into()));
-            answer(status);
+            let _ = respond.send_response(answer(status).expect("response"), true);
         }
     });
     (endpoint, got)
-}
-
-fn always() -> Arc<tokio::sync::Semaphore> {
-    Arc::new(tokio::sync::Semaphore::new(1 << 20))
 }
 
 /// The status that a request with this body ends with.
@@ -320,12 +337,14 @@ async fn status(uplinks: &Uplinks, endpoint: &str, body: Bytes) -> u16 {
 /// Codex requests are JSON, and a long conversation is a megabyte of it.
 #[tokio::test]
 async fn a_request_to_openai_is_compressed_and_no_other() {
-    let (endpoint, got) = picky(None, always()).await;
+    let (endpoint, got) = picky(None, None).await;
     let mut uplinks = uplinks(Duration::from_secs(5));
     assert_eq!(uplinks.zstd, "https://chatgpt.com/backend-api/codex");
-    drop(send(&uplinks, &endpoint, MB).await.expect("answer"));
-    uplinks.zstd = endpoint.clone();
-    drop(send(&uplinks, &endpoint, MB).await.expect("answer"));
+    uplinks.zstd = format!("{endpoint}/codex");
+    for path in ["codex-custom", "codex/"] {
+        let answer = send(&uplinks, &format!("{endpoint}/{path}"), MB).await;
+        drop(answer.expect("answer"));
+    }
     let got = lock(&got);
     let [(None, plain, first), (Some(encoding), packed, second)] = &got[..] else {
         panic!("{} requests", got.len());
@@ -337,8 +356,8 @@ async fn a_request_to_openai_is_compressed_and_no_other() {
 }
 
 /// Nothing here can ask OpenAI. Should it refuse, llmux finds out with the first
-/// request and nobody notices. Once it has taken one, a 400 is about the request. A
-/// 5xx is no refusal: the model may have run.
+/// request and nobody notices. Once it has taken one, a 400 is about the request. Any
+/// other error is no refusal: after a 5xx the model may have run.
 #[tokio::test]
 async fn a_refused_compressed_request_goes_out_plain() {
     // Too much for one round trip, and nothing that zstd could make smaller.
@@ -352,16 +371,16 @@ async fn a_refused_compressed_request_goes_out_plain() {
     .take(300 << 10)
     .collect();
     let (zstd, plain) = (Some(HeaderValue::from_static("zstd")), None);
+    let taken = vec![&zstd, &plain, &zstd, &zstd];
+    let refused = vec![&zstd, &plain, &zstd, &plain, &plain];
     for (refusal, answers, sent) in [
-        (None, [400, 200, 400], vec![&zstd, &plain, &zstd, &zstd]),
-        (
-            Some(415),
-            [400, 200, 400],
-            vec![&zstd, &plain, &zstd, &plain, &plain],
-        ),
+        (None, [400, 200, 400], taken),
+        (Some(415), [400, 200, 400], refused.clone()),
+        (Some(422), [400, 200, 400], refused),
+        (Some(429), [429; 3], vec![&zstd; 3]),
         (Some(502), [502; 3], vec![&zstd; 3]),
     ] {
-        let (endpoint, got) = picky(refusal, always()).await;
+        let (endpoint, got) = picky(refusal, None).await;
         let mut uplinks = uplinks(Duration::from_secs(5));
         uplinks.zstd = endpoint.clone();
         for (body, answer) in ["bad".into(), good.clone(), "bad".into()]
@@ -375,40 +394,44 @@ async fn a_refused_compressed_request_goes_out_plain() {
         let encodings: Vec<_> = got.iter().map(|(encoding, ..)| encoding).collect();
         assert_eq!(encodings, sent, "{refusal:?}");
         let whole = got.iter().filter(|(.., body)| *body == good).count();
-        assert_eq!(whole, usize::from(refusal != Some(502)), "{refusal:?}");
+        assert_eq!(whole, usize::from(answers[1] == 200), "{refusal:?}");
     }
 }
 
 /// Two requests are on their way when the first refusal comes. The second one is
-/// refused after llmux has learned that plain works, and must not be the one that
-/// the client reads.
+/// refused after llmux has learned that plain works, and also when it had learned
+/// before that zstd does: a backend can change its mind.
 #[tokio::test]
 async fn a_request_that_was_already_compressed_goes_out_plain_too() {
-    let go = Arc::new(tokio::sync::Semaphore::new(0));
-    let (endpoint, got) = picky(Some(415), Arc::clone(&go)).await;
-    let mut uplinks = uplinks(Duration::from_secs(5));
-    uplinks.zstd = endpoint.clone();
-    let uplinks = Arc::new(uplinks);
-    let one = || {
-        let (uplinks, endpoint) = (Arc::clone(&uplinks), endpoint.clone());
-        tokio::spawn(async move { status(&uplinks, &endpoint, "good".into()).await })
-    };
-    let in_turn = async {
-        let requests = [one(), one()];
-        while lock(&got).len() < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    for known in [None, Some(true)] {
+        let go = Arc::new(tokio::sync::Semaphore::new(0));
+        let (endpoint, got) = picky(Some(415), Some(Arc::clone(&go))).await;
+        let mut uplinks = uplinks(Duration::from_secs(5));
+        uplinks.zstd = endpoint.clone();
+        if let Some(known) = known {
+            uplinks.takes_zstd.set(known).expect("first");
         }
-        go.add_permits(1);
-        while uplinks.takes_zstd.get().is_none() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        go.add_permits(1);
-        for request in requests {
-            assert_eq!(request.await.expect("task"), 200);
-        }
-    };
-    let in_turn = tokio::time::timeout(Duration::from_secs(10), in_turn);
-    in_turn.await.expect("both are answered");
+        let in_turn = async {
+            for (compressed, plain) in [(2, 0), (2, 1)] {
+                let there = |got: &Got| {
+                    let got = lock(got);
+                    let all = got.len();
+                    let packed = got.iter().filter(|(encoding, ..)| encoding.is_some());
+                    let packed = packed.count();
+                    (packed, all - packed)
+                };
+                while there(&got) != (compressed, plain) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                go.add_permits(1);
+            }
+        };
+        let one = || status(&uplinks, &endpoint, "good".into());
+        let all = async { tokio::join!(in_turn, one(), one()) };
+        let all = tokio::time::timeout(Duration::from_secs(10), all).await;
+        let ((), first, second) = all.expect("both are answered");
+        assert_eq!([first, second], [200, 200], "{known:?}");
+    }
 }
 
 /// Over a line that carries 400 KB per second for all requests together.
@@ -420,7 +443,7 @@ async fn large_requests_take_turns_over_http2() {
     let seen = Arc::clone(&going);
     tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.expect("accept");
-        let mut connection = handshake(tcp).await;
+        let mut connection = handshake(tcp, false).await;
         let free = Arc::new(Mutex::new(Instant::now()));
         while let Some(Ok((request, respond))) = connection.accept().await {
             let (free, seen) = (Arc::clone(&free), Arc::clone(&seen));

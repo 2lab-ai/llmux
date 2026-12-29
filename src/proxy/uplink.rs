@@ -123,15 +123,19 @@ impl Uplinks {
         if status.is_success() && self.takes_zstd.set(true).is_ok() {
             tracing::info!(endpoint, "the upstream takes compressed requests");
         }
-        // Only what says that the request was not read. After a 5xx the model may
-        // have run, and running it again costs quota.
-        let refused = matches!(status.as_u16(), 400 | 415 | 422);
-        if !refused || self.takes_zstd.get() == Some(&true) {
+        // A 415 says that the request was not read, a 400 or 422 can mean it as long
+        // as none was. After a 5xx the model may have run, and once more costs quota.
+        let not_read = match status.as_u16() {
+            415 => true,
+            400 | 422 => self.takes_zstd.get() != Some(&true),
+            _ => false,
+        };
+        if !not_read {
             return Ok(response);
         }
-        let plain = self
-            .send_body(endpoint, req, body, Priority::Now, sent)
-            .await?;
+        // It would keep its place on a connection that takes one request at a time.
+        drop(response);
+        let plain = self.send_body(endpoint, req, body, priority, sent).await?;
         if plain.status().is_success() && self.takes_zstd.set(false).is_ok() {
             tracing::warn!(endpoint, %status, "the upstream refused a compressed request, sending all of them plain from now on");
         }
