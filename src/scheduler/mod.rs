@@ -4004,7 +4004,6 @@ mod tests {
         }
     }
 
-    /// A refresh of the LIVE credential applies, and heals auth health.
     #[test]
     fn update_credential_if_accepts_the_live_credential_and_heals() {
         let pool = AccountPool::new(&[oauth_account("a")]);

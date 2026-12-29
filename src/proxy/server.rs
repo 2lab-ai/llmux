@@ -6344,8 +6344,6 @@ mod tests {
         assert_eq!(scoped[0]["severity"], "critical");
         assert_eq!(scoped[0]["is_active"], true);
 
-        // The legacy weekly window reads 58%; the fixture's retired five_hour
-        // row surfaces nowhere.
         assert!(dev1.get("five_hour").is_none(), "{dev1}");
         assert!(
             (dev1["seven_day"]["utilization"].as_f64().expect("util") - 0.58).abs() < 1e-9,
