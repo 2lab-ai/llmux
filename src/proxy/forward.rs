@@ -7877,30 +7877,17 @@ mod tests {
         assert!(sub_usage[0].price_class.fast, "the entry's own speed");
     }
 
-    /// Drive `sse::transform_body` with a REAL HTTP response (the scripted
-    /// mock) through the REAL codex converter and capture what `finish`
-    /// receives — the integration chain the closures build RequestFinished
-    /// from (review MUST-FIX 4). The client reads everything, or `leaves_after`
-    /// so many events.
-    async fn run_transform(body: String, leaves_after: Option<usize>) -> StreamEnd {
+    /// Drive `sse::transform_body` through the REAL codex converter and capture
+    /// what `finish` receives — the integration chain the closures build
+    /// RequestFinished from (review MUST-FIX 4). The answer comes in one piece. The
+    /// client reads all of it, or leaves after `events`.
+    async fn run_transform(answer: String, events: Option<usize>) -> StreamEnd {
         use tokio_stream::StreamExt as _;
-        let shared = MockShared::default();
-        shared
-            .script
-            .lock()
-            .expect("lock")
-            .push_back(Scripted::OkSseOwned { body });
-        let upstream = spawn_mock(shared.clone()).await;
-        let client = reqwest::Client::new();
-        let response = client
-            .get(format!("{upstream}/v1/responses"))
-            .send()
-            .await
-            .expect("mock reachable");
+        let answer = http::Response::new(reqwest::Body::from(answer));
         let converter = crate::provider::responses::ResponsesSseConverter::new();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let body = crate::proxy::sse::transform_body(
-            response,
+            answer.into(),
             converter,
             BODY_LOG_LIMIT,
             0,
@@ -7916,17 +7903,15 @@ mod tests {
                 });
             },
         );
-        let mut client = body.into_data_stream();
-        for _ in 0..leaves_after.unwrap_or(usize::MAX) {
-            if client.next().await.is_none() {
-                break;
-            }
-        }
-        drop(client);
-        tokio::time::timeout(Duration::from_secs(2), rx)
+        let ended = async {
+            let mut client = body.into_data_stream().take(events.unwrap_or(usize::MAX));
+            while client.next().await.is_some() {}
+            drop(client);
+            rx.await.expect("finish delivered")
+        };
+        tokio::time::timeout(Duration::from_secs(2), ended)
             .await
             .expect("finish ran")
-            .expect("finish delivered")
     }
 
     #[tokio::test]
@@ -7963,18 +7948,13 @@ mod tests {
     #[tokio::test]
     async fn transform_pump_client_disconnect_never_claims_gen_or_failure() {
         // The CLIENT walks away mid-stream — deterministically: the mpsc
-        // channel holds 16 events and the answer comes in one piece, so the pump
-        // MUST block on a full channel, where it does not see that the client
-        // left, and then fail its send. No conditional asserts.
-        let answer = |deltas: usize| {
-            let delta = |i| {
-                format!("event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"chunk {i}\"}}\n\n")
-            };
-            let start = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n";
-            let end = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n";
-            let deltas: String = (0..deltas).map(delta).collect();
-            format!("{start}{deltas}{end}")
-        };
+        // channel holds 16 events and the pump has the whole answer, so it MUST
+        // block on a full channel, where it does not see that the client left,
+        // and then fail its send. No conditional asserts.
+        const START: &str = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n";
+        const DELTA: &str = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"chunk\"}\n\n";
+        const END: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n";
+        let answer = |deltas| format!("{START}{}{END}", DELTA.repeat(deltas));
         // It leaves with the first event in its hand. 16 were in the channel, and
         // the pump waits with the 17th, the last: the one thing that fails to go
         // out is the end of a whole answer.

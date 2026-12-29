@@ -7730,18 +7730,25 @@ mod tests {
 
     /// A change that cannot be saved is refused with the reason, and the daemon
     /// goes on as it was.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_change_that_cannot_be_saved_changes_nothing() {
         fn body<T: serde::de::DeserializeOwned>(json: serde_json::Value) -> axum::Json<T> {
             axum::Json(serde_json::from_value(json).expect("a request"))
         }
         use serde_json::json;
+        use std::os::unix::fs::PermissionsExt as _;
         let dir = TempDir::new();
-        let mut state = endpoint_state(&dir.path().join("llmux.json"), Vec::new());
+        let file = dir.path().join("llmux.json");
+        let mut state = endpoint_state(&file, Vec::new());
         let before = running_config(&state, &state.config);
         let soon = crate::calendar::now_secs() + 3_600;
-        // No config file, and one that cannot be written: a folder.
-        for path in [None, Some(dir.path().to_path_buf())] {
+        // It can be read, and nothing can be written next to it.
+        let read_only = std::fs::Permissions::from_mode(0o555);
+        std::fs::set_permissions(dir.path(), read_only).expect("chmod");
+        // A superuser ignores the mode; no write can be made to fail then.
+        let refused = std::fs::write(dir.path().join("probe"), b"").is_err();
+        for path in [None, refused.then_some(file)] {
             state.config_path = path;
             let on = || State(state.clone());
             for (answer, edit) in [
@@ -7783,6 +7790,8 @@ mod tests {
             }
             assert_eq!(running_config(&state, &state.config), before);
         }
+        let writable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(dir.path(), writable).expect("chmod");
     }
 
     /// Last-active-admin guard: with no legacy key configured, the final
