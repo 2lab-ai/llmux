@@ -835,6 +835,11 @@ impl ResponsesSseConverter {
             // The last event repeats every item.
             if !added && self.searches.iter().all(|search| search.item != id) {
                 self.searches.extend(Search::read(id, item));
+                // At once, so that the client shows it while the model reads on.
+                if self.open_pos.is_none() && self.next_pending().is_none() {
+                    self.ensure_started(out);
+                    self.write_searches(out, self.blocks.len());
+                }
             }
             return if item["type"].is_string() {
                 Ok(()) // Unsupported but still owns its addresses.
@@ -2853,6 +2858,50 @@ mod tests {
         // The searches of an answer count without its tokens too.
         let (converter, _) = run(&answer(&items[1..2], Value::Null));
         assert_eq!(converter.usage().web_search_requests, Some(1));
+    }
+
+    /// Claude Code shows the searches of a running answer.
+    #[test]
+    fn a_search_is_with_the_client_as_soon_as_it_is_done() {
+        let action = json!({"type": "search", "query": "a", "sources": []});
+        let items = [search_item("ws-1", "completed", action)];
+        let mut converter = ResponsesSseConverter::new();
+        let mut shown = Vec::new();
+        for value in answer(&items, usage_fixture()) {
+            let sent = parse_events(converter.on_event(&event(&value)));
+            shown.push(
+                sent.iter()
+                    .filter(|(k, _)| k == "content_block_start")
+                    .count(),
+            );
+        }
+        assert_eq!(shown, [0, 2, 0]);
+    }
+
+    /// Grok can begin an item before the text in front of it has ended.
+    #[test]
+    fn a_search_waits_for_the_text_in_front_of_it() {
+        let said = |id: &str, text: &str| json!({"type": "message", "id": id, "content": [{"type": "output_text", "text": text}]});
+        let action = json!({"type": "search", "query": "a"});
+        let items = [
+            said("m-1", "I will look."),
+            search_item("ws-1", "completed", action),
+            said("m-2", "Found it."),
+        ];
+        let mut events = answer(&items, usage_fixture());
+        let delta = json!({"type": "response.output_text.delta", "output_index": 0,
+                           "item_id": "m-1", "content_index": 0, "delta": "I will look."});
+        // The first text ends after the search.
+        events[1..4].rotate_left(1);
+        events.insert(1, delta);
+        let (converter, events) = run(&events);
+        let mut search = search_blocks("srvtoolu_llmux_ws_1", "a", None);
+        search[1]["content"] = json!([]);
+        let text = |text: &str| json!({"type": "text", "text": text});
+        let expected = [&[text("I will look.")][..], &search, &[text("Found it.")]].concat();
+        assert_eq!(streamed_content(&events), expected);
+        let message = converter.into_message_json().unwrap();
+        assert_eq!(message["content"], json!(expected));
     }
 
     #[test]
