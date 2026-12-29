@@ -50,7 +50,10 @@ impl Search {
 }
 
 fn page(source: &Value) -> Option<Value> {
-    let url = source["url"].as_str()?;
+    // xAI also lists paths without their site.
+    let url = source["url"]
+        .as_str()
+        .filter(|url| url.starts_with("http"))?;
     let title = source["title"].as_str().filter(|title| !title.is_empty());
     Some(
         json!({"type": "web_search_result", "url": url, "title": title.unwrap_or(url),

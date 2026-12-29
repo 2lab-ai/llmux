@@ -189,7 +189,7 @@ fn accepted_image_media_types(flavor: ResponsesFlavor) -> String {
 /// `omitted_fields` names the request fields that are NOT forwarded;
 /// `warnings` is the superset the proxy reports: every omitted field plus
 /// semantic caveats that omit nothing (`max_tokens_semantics` on grok,
-/// `web_search.blocked_domains` on codex, `system_message_as_user` on gemini).
+/// `system_message_as_user` on gemini).
 /// Both are sorted and deduped so the header value is stable across requests.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompatibilityReport {
@@ -1576,8 +1576,8 @@ fn not_a_tool(path: &str, name: &str) -> ProviderError {
 }
 
 /// Anthropic's `web_search_*` tool, which its servers run, as the search that
-/// the servers of the backend run. Both providers' guides have the domains in
-/// `filters` and the place beside it.
+/// the servers of the backend run. Both follow the domains in `filters`
+/// (live, 2026-12-29).
 fn hosted_search(tool: &Value, flavor: ResponsesFlavor, report: &mut CompatibilityReport) -> Value {
     let given = |field: &str| tool.get(field).filter(|value| !value.is_null());
     let mut search = json!({"type": "web_search"});
@@ -1586,11 +1586,7 @@ fn hosted_search(tool: &Value, flavor: ResponsesFlavor, report: &mut Compatibili
     }
     if let Some(domains) = given("blocked_domains") {
         let blocked = match flavor {
-            ResponsesFlavor::Codex => {
-                // OpenAI's guide has the field, the types of its SDK do not.
-                report.warn("web_search.blocked_domains");
-                "blocked_domains"
-            }
+            ResponsesFlavor::Codex => "blocked_domains",
             ResponsesFlavor::Grok => "excluded_domains",
         };
         search["filters"][blocked] = domains.clone();
@@ -1599,7 +1595,7 @@ fn hosted_search(tool: &Value, flavor: ResponsesFlavor, report: &mut Compatibili
         search["user_location"] = place.clone();
     }
     if given("max_uses").is_some() {
-        // No field for it is verified on either backend.
+        // Codex refuses `max_tool_calls` (400), and xAI documents no limit.
         report.omit("web_search.max_uses");
     }
     search
@@ -2960,11 +2956,9 @@ mod tests {
             json!({"messages": [{"role": "user", "content": "hi"}], "tools": [tool]})
         };
         let place = json!({"type": "approximate", "country": "KR"});
-        let warned = ["web_search.blocked_domains"];
-        for (flavor, blocked, asked, unproven) in [
-            (Codex, "blocked_domains", 2, &warned[..]),
-            (Grok, "excluded_domains", 1, &[]),
-        ] {
+        for (flavor, blocked, asked) in
+            [(Codex, "blocked_domains", 2), (Grok, "excluded_domains", 1)]
+        {
             let body = search(json!({"max_uses": 8, "user_location": null}));
             let upstream = build(&body, flavor);
             assert_eq!(upstream["tools"], json!([{"type": "web_search"}]));
@@ -2987,9 +2981,7 @@ mod tests {
             let body = search(json!({"blocked_domains": ["b.example"]}));
             let filters = &build(&body, flavor)["tools"][0]["filters"];
             assert_eq!(filters, &json!({blocked: ["b.example"]}));
-            let report = report(&body, flavor);
-            assert_eq!(report.omitted_fields, [""; 0]);
-            assert_eq!(report.warnings, unproven);
+            assert!(report(&body, flavor).is_empty());
         }
     }
 
