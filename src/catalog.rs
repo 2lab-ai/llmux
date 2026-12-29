@@ -394,16 +394,8 @@ const OR_EFFORTS_NONE: &[&str] = &[];
 /// through verbatim for the ~400 models not listed here (spec §R3 step 3).
 ///
 /// Tuple = (advertised id, upstream slug, display name, max_context, efforts).
-/// Every value is from the live `GET /api/v1/models` probe on 2026-08-21.
-/// Retired 2026-11-18 (#243): `or-ox-alpha` (`stealth/ox-alpha`, the old
-/// default pin), `or-glm-5.2` (`z-ai/glm-5.2:free`), `or-laguna-s-2.1`
-/// (`poolside/laguna-s-2.1:free`) and `or-gpt-oss-20b`
-/// (`openai/gpt-oss-20b:free`) had 0 endpoints on 2026-11-10 and were gone
-/// from `GET /api/v1/models` on 2026-11-18. Retired 2026-12-13:
-/// `or-dots-3-note` (`dots-studio/dots-3-note-preview:free`, gone before its
-/// 2026-12-31 `expiration_date`) and `or-north-mini-code`
-/// (`cohere/north-mini-code:free`) — neither listed in `GET /api/v1/models`,
-/// 0 endpoints. The other four rows were live and free that day.
+/// Every value is from the live `GET /api/v1/models` probe on 2026-08-21; every
+/// row was live and free on 2026-12-13.
 pub(crate) const OPENROUTER_MODELS: &[(&str, &str, &str, u64, &[&str])] = &[
     (
         "or-free",
@@ -1739,8 +1731,8 @@ mod tests {
             "no bare claude-fable-5-2 twin"
         );
         // The `fable` alias MOVED off Fable 5 onto Fable 5.1 (2026-09-02, Fable
-        // 5 is legacy upstream) — same regression this guards for opus-4-8: a
-        // stale alias would keep bare `fable` resolving to the old model.
+        // 5 is legacy upstream): a stale alias would keep bare `fable` resolving
+        // to the old model.
         assert!(find(&entries, "claude-fable-5[1m]").aliases.is_empty());
         // `opus` MOVED off opus-5-5 onto opus-5-6 (2026-12-22, released
         // 2026-12-21; Claude Code 2.1.354 resolves its own `opus` to
@@ -1757,14 +1749,11 @@ mod tests {
         assert!(find(&entries, "claude-opus-5-5").aliases.is_empty());
         // The `opus` alias MOVED off opus-5 onto opus-5-5 (2026-09-23) — the
         // version-pinned `opus-5` STAYS here, because letting it drift to 5.5
-        // would be silent model substitution. Same regression this guards for
-        // opus-4-8: a stale alias would keep bare `opus` resolving to the old
-        // model.
+        // would be silent model substitution.
         assert_eq!(find(&entries, "claude-opus-5[1m]").aliases, vec!["opus-5"]);
         assert!(find(&entries, "claude-opus-5").aliases.is_empty());
-        // The `opus` alias MOVED off 4.8 onto opus-5 — this emptiness is the
-        // regression this test guards (a stale alias would keep bare `opus`
-        // resolving to the old model).
+        // The `opus` alias MOVED off 4.8 onto opus-5: a stale alias would keep
+        // bare `opus` resolving to the old model.
         assert!(find(&entries, "claude-opus-4-8[1m]").aliases.is_empty());
         assert!(find(&entries, "claude-opus-4-6[1m]").aliases.is_empty());
         // `sonnet` MOVED off sonnet-5 onto sonnet-5-5 (2026-10-06), then onto
@@ -2031,7 +2020,7 @@ mod tests {
 
     /// Issue #392: only the 5.6 models keep a conversation on its account, in
     /// every spelling a client sends; the other account-bound models are
-    /// scheduled as before.
+    /// scheduled like any model.
     #[test]
     fn only_the_5_6_models_keep_a_conversation_on_its_account() {
         for model in [

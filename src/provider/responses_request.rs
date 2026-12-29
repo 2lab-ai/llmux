@@ -1,11 +1,6 @@
 //! Anthropic Messages → OpenAI-Responses **request** translation with an
-//! explicit compatibility contract (`docs/responses-compatibility/spec.md`).
-//!
-//! The predecessor translator (`super::responses::build_responses_body`)
-//! silently discarded whatever it could not express: image blocks, nested
-//! tool-result images, `tool_choice`, `max_tokens`, unknown content blocks and
-//! nameless tools all vanished with a log line the client never sees. This
-//! module replaces that policy with two rules:
+//! explicit compatibility contract (`docs/responses-compatibility/spec.md`),
+//! two rules:
 //!
 //! 1. **Convert what the endpoints actually accept.** Base64 images (top level
 //!    and nested in a `tool_result`), every `tool_choice` variant, and — on
@@ -19,9 +14,10 @@
 //! 2. **Never drop the rest silently.** Anything unsupported is a typed
 //!    [`ProviderError::InvalidRequest`] naming the JSON path (HTTP 400 locally,
 //!    no upstream call, no credential refresh). The only tolerated losses are
-//!    the two the wire makes unavoidable — a codex `max_tokens` and prior
-//!    `thinking` state — and those are reported in a
-//!    [`CompatibilityReport`] the proxy turns into response headers.
+//!    the ones the wire makes unavoidable — a codex `max_tokens`, the `thinking`
+//!    config, and reasoning this backend did not produce — and those are
+//!    reported in a [`CompatibilityReport`] the proxy turns into response
+//!    headers.
 //!
 //! Error strings carry the field PATH (`messages[2].content[1].source.data`)
 //! and never the payload itself: a 20 MiB base64 blob must not land in a log.
@@ -515,12 +511,11 @@ fn convert(
         }
     }
 
-    // Generation controls outside the verified mapping. The previous
-    // translator read NONE of these: the turn ran at the backend default while
-    // the client believed it had set a temperature or a stop sequence. Neither
-    // subscription endpoint's acceptance is verified (the public vendor APIs
-    // are not these endpoints), so llmux refuses rather than forwarding on a
-    // public-API assumption — and refuses rather than pretending.
+    // Generation controls outside the verified mapping. Neither subscription
+    // endpoint's acceptance is verified (the public vendor APIs are not these
+    // endpoints), so llmux refuses rather than forwarding on a public-API
+    // assumption — and refuses rather than running at the backend default while
+    // the client believes it set a temperature or a stop sequence.
     for field in ["temperature", "top_p", "top_k"] {
         if body.get(field).is_some_and(|value| !value.is_null()) {
             return Err(invalid(
@@ -666,8 +661,8 @@ fn validate_thinking_config(thinking: &Value) -> Result<(), ProviderError> {
 /// System-role messages never reach here — [`convert_message`] emits them as
 /// `developer` items in place.
 ///
-/// The allowlist is closed: an unknown role used to be rewritten to `user`,
-/// which silently changed WHO said something (a rewrite the client cannot see).
+/// The allowlist is closed: an unknown role sent as `user` would change WHO said
+/// something, where the client cannot see it.
 fn input_role(anthropic_role: &str) -> Option<&'static str> {
     match anthropic_role {
         "user" => Some("user"),
@@ -796,11 +791,9 @@ fn convert_message(
                         let name = nonempty_str(&bpath, block, "name")?;
                         // `input` is the tool's OWN arbitrary JSON — it is
                         // serialized verbatim and never walked as content.
-                        // A MISSING `input` keeps the previous translator's
-                        // `{}` (a no-arg call); an explicit `null` or a
-                        // non-object is malformed and refused, because the old
-                        // path turned it into the literal `"null"` arguments
-                        // string the model then had to parse.
+                        // A MISSING `input` is a call without arguments, `{}`;
+                        // an explicit `null` or a non-object is malformed and
+                        // refused.
                         let arguments = match block.get("input") {
                             None => "{}".to_string(),
                             Some(value) if value.is_object() => value.to_string(),
@@ -3015,9 +3008,9 @@ mod tests {
 
     #[test]
     fn sampling_controls_are_refused_instead_of_quietly_ignored() {
-        // Neither subscription endpoint's acceptance of these is verified, and
-        // the previous translator read none of them: the request simply ran at
-        // the backend default while the client believed it had set one.
+        // Neither subscription endpoint's acceptance of these is verified, and a
+        // request must not run at the backend default while the client believes
+        // it has set one.
         for (field, value) in [
             ("temperature", json!(0.2)),
             ("top_p", json!(0.9)),

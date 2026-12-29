@@ -9,22 +9,21 @@
 //!
 //! ## Price classes (#278, #283)
 //!
-//! Which rates apply depends on facts of the ONE request, not of any total:
-//! its prompt size (long-context tiers: OpenAI `> 272,000`, xAI `>= 200,000`,
-//! Anthropic Haiku 5.5 `> 100,000` prompt tokens bill the WHOLE request at
-//! the long rates), the codex Fast service tier, the UTC day it ran on (dated
-//! rate changes: Gemini 4 Argon and Gemini 4 Carbon from 2026-12-01, the end
-//! of the gpt-5.6-sol promotion from 2026-12-01, Gemini 3.8 Flash from
-//! 2027-01-01, Gemini 4 cache writes from 2027-01-12) and whether it was an
-//! Anthropic refusal that is
-//! not billed. A request's [`PriceClass`] is resolved ONCE, when the request is recorded
-//! ([`PriceClass::resolve`]), from those facts and built-in data only (the
-//! boundaries and the change dates are not configurable), and travels with
-//! the request: the activity log, every aggregate and the key-usage store
-//! keep their tokens per class ([`ClassSplit`]), so no aggregate prices a
-//! mixed total and **aggregate cost == sum of per-request costs**. A request
-//! recorded with no class (every line written before classes existed) is the
-//! standard class and prices exactly as before.
+//! Which rates apply depends on facts of the ONE request, not of any total: its
+//! prompt size (long-context tiers: OpenAI `> 272,000`, xAI `>= 200,000`,
+//! Anthropic Haiku 5.5 `> 100,000` prompt tokens bill the WHOLE request at the
+//! long rates), the codex Fast service tier, the UTC day it ran on (dated rate
+//! changes: Gemini 4 Argon and Gemini 4 Carbon from 2026-12-01, the end of the
+//! gpt-5.6-sol promotion from 2026-12-01, Gemini 3.8 Flash from 2027-01-01,
+//! Gemini 4 cache writes from 2027-01-12) and whether it was an Anthropic
+//! refusal that is not billed. A request's [`PriceClass`] is resolved ONCE,
+//! when the request is recorded ([`PriceClass::resolve`]), from those facts and
+//! built-in data only (the boundaries and the change dates are not
+//! configurable), and travels with the request: the activity log, every
+//! aggregate and the key-usage store keep their tokens per class
+//! ([`ClassSplit`]), so no aggregate prices a mixed total and **aggregate cost
+//! == sum of per-request costs**. A request recorded with no class (every line
+//! written before classes existed) is the standard class.
 //!
 //! All rates are **USD per 1,000,000 tokens**. Rates sourced: claude-api skill
 //! cached 2026-06-04; OpenAI gpt-5.5 pricing 2026-04-23; Opus 5.5 from
@@ -87,9 +86,8 @@ pub struct ModelPrice {
     pub cache_creation: f64,
     /// Cache writes at the EXTENDED TTL — Anthropic 1 hour, OpenAI 12 hours —
     /// USD / 1e6, applied to [`TokenCounts::cache_creation_extended`] (#278).
-    /// `None` = the same as `cache_creation`, so a row or config override
-    /// written without it prices exactly as before the split existed.
-    /// Additive in config: absent when `None`.
+    /// `None` = the same as `cache_creation`. Additive in config: absent when
+    /// `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_extended: Option<f64>,
     /// The rates of a long-context request ([`PriceClass::long_context`]) —
@@ -245,11 +243,11 @@ impl<'de> serde::Deserialize<'de> for RateDay {
 }
 
 /// The facts of ONE request (or one of its sub-usages) that select its rates
-/// (#278, #283). The default is the standard class: what every request
-/// recorded before classes existed is, and what prices exactly as before.
-/// Resolved once, when the request is recorded ([`Self::resolve`]); every
-/// aggregate keeps its tokens per class ([`ClassSplit`]). Serialized with
-/// every default field omitted, so the standard class is `{}`.
+/// (#278, #283). The default is the standard class: what every request recorded
+/// before classes existed is. Resolved once, when the request is recorded
+/// ([`Self::resolve`]); every aggregate keeps its tokens per class
+/// ([`ClassSplit`]). Serialized with every default field omitted, so the
+/// standard class is `{}`.
 #[derive(
     Debug,
     Clone,
@@ -884,10 +882,7 @@ const GPT_5_5_FLAT: ModelPrice = ModelPrice::new(5.0, 30.0, 0.5, 5.0);
 /// read 2026-10-06: $4 in / $0.40 cached / $5 cache write / $20 out
 /// ("promotional pricing … at least through November 21, 2026"; the page
 /// read 2026-11-10 says "until November 30, 2026"). These promotional rates
-/// are history from 2026-12-01 ([`GPT_5_6_SOL_DEC_2026`]). Corrected
-/// from the launch-era $5/$30 row; OpenAI now lists a cache-write rate, so
-/// the "codex has no cache-creation charge" convention no longer holds for
-/// the rows re-read on 2026-10-06.
+/// are history from 2026-12-01 ([`GPT_5_6_SOL_DEC_2026`]).
 ///
 /// Every GPT-5.6 and later row carries the 12-hour cache-write rate, 2.5x its
 /// input rate ("a 12-hour minimum lifetime at a write rate of 2.5× ordinary
@@ -1651,8 +1646,7 @@ pub(crate) fn request_price(
 /// selects: [`ModelPrice::rates`]) `+ web searches ·` [`web_search_fee_usd`];
 /// absent (`None`) counters contribute `0`, and the extended subset is
 /// clamped to `cache_creation`. An unbilled class costs `0.0`. Without a
-/// split or searches the two extra terms are `+ 0.0`, so a standard request
-/// prices bit for bit as before #278.
+/// split or searches the two extra terms are `+ 0.0`.
 pub fn class_cost(
     group: &str,
     model: &str,
@@ -2888,8 +2882,7 @@ mod tests {
 
     #[test]
     fn gpt_5_6_sol_cache_creation_is_five_dollars() {
-        // OpenAI's pricing page lists a cache-write rate since the 2026-10-06
-        // re-read; the old "codex has no cache-creation charge" row is gone.
+        // OpenAI's pricing page lists a cache-write rate (read 2026-10-06).
         let cost = cost_usd(
             "codex",
             "gpt-5.6-sol",
@@ -2901,9 +2894,9 @@ mod tests {
 
     #[test]
     fn sonnet_5_and_5_5_take_the_two_dollar_row_not_the_sonnet_tier() {
-        // Both generations are $2 / $10 / $2.50 writes; Sonnet 5.5 cache
-        // reads are now $0.10 vs Sonnet 5 $0.20. The 4.x ids keep $3 / $15; the
-        // generic prefix fallback still lands there.
+        // Both generations are $2 / $10 / $2.50 writes; Sonnet 5.5 cache reads
+        // are $0.10, Sonnet 5's $0.20. The 4.x ids are $3 / $15, and so is the
+        // generic prefix fallback.
         for model in [
             "claude-sonnet-5-5",
             "claude-sonnet-5",

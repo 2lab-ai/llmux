@@ -14,7 +14,7 @@
 //!
 //! A new client protocol is one more [`Endpoint`] case in [`origin`], one more
 //! [`NativeInput`] variant, and one more arm in each function here; the
-//! compiler flags those arms and `native_request` in `forward/outgoing.rs`. A
+//! compiler flags those arms and `Outgoing::shape` in `forward/outgoing.rs`. A
 //! translated request needs nothing more: it is served like a Messages one.
 //! The compiler does NOT flag these, which a new protocol must check by hand
 //! (what the Gemini API did at each, in brackets):

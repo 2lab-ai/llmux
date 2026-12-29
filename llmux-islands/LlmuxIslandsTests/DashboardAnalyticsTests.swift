@@ -300,7 +300,7 @@ final class DashboardAnalyticsTests: XCTestCase {
             XCTAssertFalse(account.quotaSummary?.contains("5h") ?? false, account.name)
         }
         // An older daemon's account reporting only a 5h window has no
-        // summary (cold): the field is not decoded any more.
+        // summary (cold): the field is not decoded.
         let json = #"{"name": "claude:x@example.com", "type": "oauth", "five_hour": {"utilization": 0.2}}"#
         let only5h = try JSONDecoder().decode(LlmuxDashboardAccount.self, from: Data(json.utf8))
         XCTAssertNil(only5h.quotaSummary)

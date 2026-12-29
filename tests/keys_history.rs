@@ -278,8 +278,8 @@ fn available_models_follow_the_window() {
 }
 
 /// K-3: the offered model list is a WINDOW-only distinct query, never the
-/// filtered aggregate. Selecting A used to make B and C vanish from the
-/// picker, so a filter could only ever be narrowed, never changed.
+/// filtered aggregate: with A selected, B and C stay in the picker, so a filter
+/// can be changed and not only narrowed.
 #[test]
 fn available_models_ignore_the_active_model_filter() {
     let now = 2_000_000_000_000_u64;

@@ -68,10 +68,9 @@ mod palette {
     /// The dashboard's one theme: llmux's own spans and every twolab-tui
     /// widget (key bars, confirm gates, pickers, meters) draw with it. ANSI
     /// colours, so the terminal's palette decides the hues, with labels
-    /// (`text_secondary`) in the terminal's default foreground — as before
-    /// the move to KeyHints — because ANSI grey labels are near-invisible on
-    /// a light-background terminal. Its `selected()` is reverse video, which
-    /// reads with and without colour.
+    /// (`text_secondary`) in the terminal's default foreground, because ANSI
+    /// grey labels are near-invisible on a light-background terminal. Its
+    /// `selected()` is reverse video, which reads with and without colour.
     pub(in crate::tui) const THEME: twolab_tui::Theme = twolab_tui::Theme {
         text_secondary: Color::Reset,
         ..twolab_tui::Theme::ansi()
@@ -2576,13 +2575,10 @@ pub(super) fn abbrev_model<'a>(group: Option<&str>, model: &'a str) -> &'a str {
 }
 
 /// Animated model names and the `max` effort badge are twolab-tui's
-/// [`GradientText`](twolab_tui::gradient_text::GradientText): the same
-/// herdr-derived constants (FREQ 0.30, DRIFT 0.35 per 120 ms tick, luma
-/// 0.45–1.00) moved into the crate, split by grapheme instead of `char` (a
-/// ZWJ emoji in a model id no longer gets one colour per scalar). llmux's
-/// render tick counter becomes the crate's time input here.
+/// [`GradientText`](twolab_tui::gradient_text::GradientText). llmux's render
+/// tick counter becomes the crate's time input here.
 fn gradient_t(frame: usize) -> Duration {
-    // Bounded like the old f32 phase so a long-lived TUI never overflows.
+    // Bounded, so a long-lived TUI never overflows.
     twolab_tui::gradient_text::TICK * ((frame % 1_000_000) as u32)
 }
 
@@ -3076,8 +3072,7 @@ pub(crate) fn login_list(idx: usize) -> twolab_tui::select_list::SelectList {
 }
 
 /// Draw the new-login picker as a card standing on the footer (the footer
-/// row lists its keys). It used to be one footer line that lost OpenRouter,
-/// Gemini and its own Enter/Esc off the right edge at 80 columns.
+/// row lists its keys): in one footer line it would not fit 80 columns.
 fn draw_login_picker(frame: &mut Frame, chrome: &Chrome, hits: &mut Hits) {
     use twolab_tui::render::Renderable;
     let Mode::NewLogin { idx } = chrome.mode else {
@@ -3207,10 +3202,9 @@ fn outcome_spans(outcome: twolab_tui::banner::Outcome, text: &str) -> Vec<Span<'
     spans
 }
 
-/// The footer's status row: the live message with its outcome, cut with `…`
-/// at the width (it used to run off the right edge). Status messages quote
-/// account names ("switched to a@x.com") — any embedded email is masked
-/// under the email-anonymous setting.
+/// The footer's status row: the live message with its outcome, cut with `…` at
+/// the width. Status messages quote account names ("switched to a@x.com") — any
+/// embedded email is masked under the email-anonymous setting.
 fn status_row(msg: Option<&StatusMsg>, mask: bool, width: u16) -> Line<'static> {
     let Some(msg) = msg.filter(|m| !m.text.is_empty()) else {
         return Line::default();
@@ -3717,9 +3711,9 @@ mod tests {
         );
     }
 
-    /// Review P2: a plan the daemon knows only by its upstream values (a tier
-    /// that names no plan) shows those values in the modal, not "unknown",
-    /// and does not by itself open the table's plan columns.
+    /// A plan the daemon knows only by its upstream values (a tier that names
+    /// no plan) shows those values in the modal, not "unknown", and does not by
+    /// itself open the table's plan columns.
     #[test]
     fn account_modal_shows_upstream_values_of_an_unlabelled_plan() {
         let mut view = usage_control_view();

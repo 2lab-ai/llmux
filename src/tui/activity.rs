@@ -350,7 +350,7 @@ type UsageBuckets = std::collections::BTreeMap<u64, HashMap<(String, String), Us
 /// `anchor` INCLUSIVE: `anchor - (retain - 1)`. The `- 1` is the load-bearing
 /// inclusive-window semantic — every fold/merge/read site shares this one
 /// definition so retention and serving can never disagree at the boundary
-/// bucket (review CR).
+/// bucket.
 fn window_floor(anchor: u64, retain: u64) -> u64 {
     anchor.saturating_sub(retain - 1)
 }
@@ -435,7 +435,7 @@ impl PerfCell {
     ) {
         self.requests = self.requests.saturating_add(1);
         // A mid-stream upstream abort is a provider failure even though the
-        // client already received a success status line (review MUST-FIX 8).
+        // client already received a success status line.
         if status < 400 && !aborted {
             self.ok = self.ok.saturating_add(1);
         } else {
@@ -1066,9 +1066,8 @@ pub(crate) struct PersistedRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sub_usage: Vec<SubUsage>,
     /// The request's price class (#278), resolved when it was recorded.
-    /// Additive: omitted when standard, so ordinary lines are byte-identical
-    /// to before, and every pre-field line loads as standard — priced
-    /// exactly as before classes existed.
+    /// Additive: omitted when standard, and a line written before classes
+    /// existed loads as standard.
     #[serde(
         default,
         skip_serializing_if = "crate::pricing::PriceClass::is_standard"
@@ -1268,7 +1267,7 @@ pub(crate) struct ActivityLog {
     /// Monotonic high-water marks (newest hour / local day ever folded):
     /// retention prunes against THESE, never against an individual event's
     /// timestamp, so an out-of-order replayed event can't resurrect an
-    /// expired bucket or rewind the window (review R1 MUST-FIX 1).
+    /// expired bucket or rewind the window.
     usage_hour_hwm: u64,
     usage_day_hwm: u64,
     /// Fixed UTC offset for usage day/month bucketing in tests. `None` in
@@ -1300,12 +1299,12 @@ pub(crate) struct ActivityLog {
     /// per-model heatmap (issue #23). In-memory only — durable persistence is a
     /// follow-up. Keyed by (group, normalized_model, account).
     windowed: WindowedBuckets,
-    /// Per-second health buckets for the header health verdict (glance-triage
-    /// MUST-FIX 3): the verdict window must NEVER be derived from the
-    /// `completed` ring — [`LOG_CAPACITY`] truncation would undercount a storm
-    /// exactly when accuracy matters most. Back = newest second; pruned to
-    /// [`HEALTH_WINDOW`] on every push, at most [`HEALTH_BUCKET_CAP`] entries
-    /// regardless of request rate.
+    /// Per-second health buckets for the header health verdict: the verdict
+    /// window must NEVER be derived from the `completed` ring —
+    /// [`LOG_CAPACITY`] truncation would undercount a storm exactly when
+    /// accuracy matters most. Back = newest second; pruned to [`HEALTH_WINDOW`]
+    /// on every push, at most [`HEALTH_BUCKET_CAP`] entries regardless of
+    /// request rate.
     health: VecDeque<(u64, HealthCounts)>,
 }
 
@@ -1631,7 +1630,7 @@ impl ActivityLog {
         // history lands on its original hours/days/months — same reasoning
         // as the daily chart buckets above. Watermarks merge by max and the
         // trailing windows re-prune, so historical buckets outside the LIVE
-        // window never survive the merge (review R1 MUST-FIX 1).
+        // window never survive the merge.
         for (src, dst) in [
             (history.usage_hourly, &mut self.usage_hourly),
             (history.usage_daily, &mut self.usage_daily),
@@ -1825,20 +1824,20 @@ impl ActivityLog {
         // pricing normalizes anyway, so the cost is identical.
         let key = (group.to_string(), normalize_model(model));
 
-        // Bucket time and retention time are DIFFERENT quantities (review R1
-        // MUST-FIX 1): the event's timestamp picks the bucket, but pruning
-        // runs against a monotonic high-water mark — an out-of-order OLD
-        // event (startup replay behind live traffic) must neither resurrect
-        // an expired bucket nor rewind the retention window. Same
-        // never-rewinds reasoning as the windowed ring's `roll_to`.
+        // Bucket time and retention time are DIFFERENT quantities: the event's
+        // timestamp picks the bucket, but pruning runs against a monotonic
+        // high-water mark — an out-of-order OLD event (startup replay behind
+        // live traffic) must neither resurrect an expired bucket nor rewind the
+        // retention window. Same never-rewinds reasoning as the windowed ring's
+        // `roll_to`.
         //
-        // The hwm advance is CLAMPED to the wall clock (review CR): the hwm
-        // never rewinds, so a single future-dated event (host clock skew, a
-        // corrupt persisted timestamp) would otherwise drag the cutoff years
-        // ahead and silently drop ALL real traffic from the hourly/daily
-        // stores until the wall clock caught up. A future event still folds
-        // into its own bucket — the read side hides buckets past `now`
-        // ([`Self::usage_stats`]) — it just can't move the retention window.
+        // The hwm advance is CLAMPED to the wall clock: the hwm never rewinds,
+        // so a single future-dated event (host clock skew, a corrupt persisted
+        // timestamp) would otherwise drag the cutoff years ahead and silently
+        // drop ALL real traffic from the hourly/daily stores until the wall
+        // clock caught up. A future event still folds into its own bucket — the
+        // read side hides buckets past `now` ([`Self::usage_stats`]) — it just
+        // can't move the retention window.
         let wall_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1895,12 +1894,12 @@ impl ActivityLog {
     /// calendar is the single source of truth for what "a day" means, so
     /// local and attach clients can never disagree.
     ///
-    /// The hourly/daily windows are re-anchored to `now` at READ time (review
-    /// R1 MUST-FIX 1): fold-time pruning follows the event high-water mark
-    /// (bounded memory), but an idle daemon must not advertise stale buckets
-    /// as "trailing 72 h / 180 days" — the serve-side filter is the honest
-    /// window. Buckets PAST `now` (a future-dated persisted record) are
-    /// hidden on every granularity too — never rendered as top rows.
+    /// The hourly/daily windows are re-anchored to `now` at READ time:
+    /// fold-time pruning follows the event high-water mark (bounded memory),
+    /// but an idle daemon must not advertise stale buckets as "trailing 72 h /
+    /// 180 days" — the serve-side filter is the honest window. Buckets PAST
+    /// `now` (a future-dated persisted record) are hidden on every granularity
+    /// too — never rendered as top rows.
     pub(crate) fn usage_stats(&self, now: SystemTime) -> Vec<crate::dashboard::UsageStatDoc> {
         let now_secs = crate::calendar::epoch_secs(now);
         let now_hour = now_secs / 3_600;
@@ -3209,8 +3208,7 @@ mod tests {
     #[test]
     fn health_counts_survive_ring_truncation() {
         // A storm 100 events past LOG_CAPACITY: the completed ring truncates,
-        // the health window must NOT (that undercount was the reason the
-        // verdict gets its own deque — MUST-FIX 3).
+        // the health window must NOT: the verdict has its own deque.
         let mut log = ActivityLog::new(LOG_CAPACITY);
         let total = (LOG_CAPACITY + 100) as u64;
         for i in 0..total {
@@ -3687,8 +3685,8 @@ mod tests {
         }
     }
 
-    /// 2026-10-23 float regression: routing now serves Haiku 4.5 ids on Haiku
-    /// 5.5, but a record persisted BEFORE the float (an older daemon wrote the
+    /// Routing serves Haiku 4.5 ids on Haiku 5.5 since the float of 2026-10-23,
+    /// but a record persisted BEFORE the float (an older daemon wrote the
     /// 4.5 id, and 4.5 served it) must replay as Haiku 4.5 at 4.5 rates — not
     /// be relabeled and repriced as 5.5 by the routing resolver. A record
     /// written after the float names the served `claude-haiku-5-5`.
@@ -3997,7 +3995,7 @@ mod tests {
     /// #278 PR 3: a request's price class (and each sub-usage's) is part of
     /// its persisted line, so a replay rebuilds the same per-class
     /// aggregates; a line written before classes loads as the standard class
-    /// and re-serializes byte for byte (priced exactly as before).
+    /// and re-serializes byte for byte.
     #[test]
     fn price_classes_round_trip_through_the_persisted_log() {
         let old = r#"{"v":1,"ts_ms":1000,"id":8,"method":"POST","path":"/v1/responses","endpoint":"open_ai","account":"a","status":200,"duration_ms":1500,"tokens":{"input":300000,"output":30,"cache_read":4,"cache_creation":6},"group":"codex","model":"gpt-6.1-terra","effort":null,"fast":true,"ttfb_ms":120,"ttft_ms":800,"gen_ms":null,"aborted":false,"user_id":null,"kind":null,"excerpt":null,"tenant":null}"#;
@@ -4603,7 +4601,7 @@ mod tests {
 
     /// Rows of one granularity, in document order (newest bucket first),
     /// read at `now` (the accessor's trailing hourly/daily windows anchor to
-    /// the read time — review R1 MUST-FIX 1).
+    /// the read time).
     fn usage_rows(
         log: &ActivityLog,
         gran: UsageGran,
@@ -4697,8 +4695,7 @@ mod tests {
     /// One definition of a day (#110): the tokens-per-day chart, the perf tab
     /// and the usage tab file the same request under the same date, and the
     /// document says which day is today on that calendar. At UTC+9 a request
-    /// at 08:30 belongs to the new day on all three; the chart and the perf
-    /// tab used to keep it on yesterday until 09:00.
+    /// at 08:30 belongs to the new day on all three.
     #[test]
     fn every_per_day_surface_files_a_request_under_the_same_local_day() {
         let mut log = ActivityLog::new(LOG_CAPACITY);
@@ -4798,10 +4795,10 @@ mod tests {
         );
     }
 
-    /// Review R1 MUST-FIX 1a: an out-of-order OLD event folded AFTER newer
-    /// traffic (startup replay behind live requests) must not resurrect a
-    /// bucket outside the retention window or rewind it — pruning follows the
-    /// high-water mark, not the event's own timestamp.
+    /// An out-of-order OLD event folded AFTER newer traffic (startup replay
+    /// behind live requests) must not resurrect a bucket outside the retention
+    /// window or rewind it — pruning follows the high-water mark, not the
+    /// event's own timestamp.
     #[test]
     fn usage_out_of_order_old_event_cannot_resurrect_expired_buckets() {
         let mut log = ActivityLog::new(LOG_CAPACITY);
@@ -4833,9 +4830,9 @@ mod tests {
         );
     }
 
-    /// Review R1 MUST-FIX 1b: the served hourly/daily windows anchor to the
-    /// READ time — an idle daemon must not advertise stale buckets as
-    /// "trailing 72 h / 180 days". Months are never filtered.
+    /// The served hourly/daily windows anchor to the READ time — an idle daemon
+    /// must not advertise stale buckets as "trailing 72 h / 180 days". Months
+    /// are never filtered.
     #[test]
     fn usage_read_window_anchors_to_now_not_last_event() {
         let mut log = ActivityLog::new(LOG_CAPACITY);
@@ -4856,11 +4853,10 @@ mod tests {
         assert_eq!(usage_rows(&log, UsageGran::Month, read_at).len(), 1);
     }
 
-    /// Review CR (trinity R1 gpt-5.6 MUST-FIX): a single FUTURE-dated event
-    /// (clock skew, corrupt persisted line) must not drag the retention
-    /// window forward and drop real traffic — the hwm advance clamps to the
-    /// wall clock — and the future bucket itself must stay hidden at read
-    /// time (upper bound on every granularity).
+    /// A single FUTURE-dated event (clock skew, corrupt persisted line) must
+    /// not drag the retention window forward and drop real traffic — the hwm
+    /// advance clamps to the wall clock — and the future bucket itself must
+    /// stay hidden at read time (upper bound on every granularity).
     #[test]
     fn usage_future_event_cannot_poison_retention_or_render() {
         let mut log = ActivityLog::new(LOG_CAPACITY);
@@ -4900,10 +4896,10 @@ mod tests {
 
     #[test]
     fn legacy_persisted_line_reads_fast_and_timing_as_unknown() {
-        // Trinity contract C4/C8: a line persisted BEFORE the fast/timing
-        // fields existed must deserialize `fast` to `None` ("unknown") — not
-        // `Some(false)` — and the timing fields to `None`, so legacy history
-        // can never be misfiled into the fast=off / measured series.
+        // A line persisted BEFORE the fast/timing fields existed must
+        // deserialize `fast` to `None` ("unknown") — not `Some(false)` — and
+        // the timing fields to `None`, so legacy history can never be misfiled
+        // into the fast=off / measured series.
         let line = r#"{"v":1,"ts_ms":1000,"id":7,"method":"POST","path":"/v1/messages","account":"a","status":200,"duration_ms":1500,"tokens":{"input":10,"output":30,"cache_read":null,"cache_creation":null},"group":"codex","model":"gpt-5.5","effort":null}"#;
         let record: PersistedRequest = serde_json::from_str(line).expect("legacy line parses");
         assert_eq!(
@@ -4922,11 +4918,10 @@ mod tests {
 
     #[test]
     fn perf_fold_gates_and_series_separation() {
-        // Trinity contract C3/C4 (+ review MUST-FIX 8): throughput samples
-        // need output>0; the measured series needs a positive stream-side
-        // gen span; fast None/Some(false)/Some(true) aggregate as THREE
-        // separate keys; an upstream mid-stream abort counts as an error
-        // even under an HTTP 200.
+        // Throughput samples need output>0; the measured series needs a
+        // positive stream-side gen span; fast None/Some(false)/Some(true)
+        // aggregate as THREE separate keys; an upstream mid-stream abort counts
+        // as an error even under an HTTP 200.
         let mut log = ActivityLog::new(LOG_CAPACITY);
         #[allow(clippy::too_many_arguments)]
         let ev = |id: u64,
@@ -5038,8 +5033,8 @@ mod tests {
 
     #[test]
     fn perf_retention_survives_future_dated_lines_and_day_boundaries() {
-        // Review MUST-FIX: one future-dated line must not prune real history
-        // (hwm clamps to wall+1), and days age out at exactly 90 days.
+        // One future-dated line must not prune real history (hwm clamps to
+        // wall+1), and days age out at exactly 90 days.
         let mut log = ActivityLog::new(LOG_CAPACITY);
         let ev = |id: u64| ActivityEvent::RequestFinished {
             id,

@@ -508,9 +508,8 @@ mod tests {
 
     #[test]
     fn a_body_that_is_not_a_usage_document_is_malformed() {
-        // `{}` and `{"rate_limit":{}}` used to parse as an empty SUCCESS,
-        // which would advance the last-successful-refresh timestamp on a body
-        // carrying no quota information whatsoever.
+        // An empty SUCCESS would advance the last-successful-refresh timestamp
+        // on a body that carries no quota information.
         for body in [
             b"{}".as_slice(),
             br#"{"rate_limit":{}}"#.as_slice(),

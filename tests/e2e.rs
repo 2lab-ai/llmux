@@ -783,17 +783,12 @@ async fn exhausted_pool_returns_429_with_soonest_reset_retry_after() {
 /// "Server is temporarily limiting requests (not your usage limit)"), NOT the
 /// account's quota. Each account gets only a SHORT self-healing park.
 ///
-/// Regression for the heuristic-cooldown LOCKOUT: a retry-after-less 429 burst
-/// briefly parks every account, but the request must NOT hard-refuse for the
-/// full park. Heuristic-degraded selection drops the heuristic-cooldown gate
-/// once the whole pool is parked that way and serves the soonest-freed account.
-/// So after both accounts momentarily 429, the SAME request recovers onto the
-/// soonest-freed account (here the mock's default 200) instead of returning a
-/// 429 lockout.
-///
-/// (Before the fix this test asserted a hard `429` after two attempts — that
-/// encoded the bug: one over-budget request parked the whole pool for 30s and
-/// every later request got a local `429, 0.0s` refuse until the park expired.)
+/// A retry-after-less 429 burst briefly parks every account, but the request
+/// must NOT hard-refuse for the full park. Heuristic-degraded selection drops
+/// the heuristic-cooldown gate once the whole pool is parked that way and
+/// serves the soonest-freed account. So after both accounts momentarily 429,
+/// the SAME request recovers onto the soonest-freed account (here the mock's
+/// default 200) instead of returning a 429 lockout.
 #[tokio::test]
 async fn no_retry_after_429_recovers_via_degraded_mode_not_a_lockout() {
     let mock = MockUpstream::spawn().await;
@@ -2829,7 +2824,7 @@ async fn an_attached_tui_gets_only_what_changed() {
         assert_eq!(doc["accounts"][0]["name"], "a");
     }
 
-    // Without the key the answer is refused as before, whatever it asks for.
+    // Without the key the answer is refused, whatever it asks for.
     let refused = client
         .get(proxy.url("/llmux/dashboard"))
         .header(BASE_HEADER, "none")
@@ -3606,8 +3601,8 @@ async fn switch_endpoint_switches_current_account() {
 
     let client = reqwest::Client::new();
     // Control plane (multi-tenant #22): a wrong key on loopback is NOT
-    // admin — network position is no longer privilege — so the switch is
-    // refused and nothing moves.
+    // admin — network position is no privilege — so the switch is refused and
+    // nothing moves.
     let response = client
         .post(proxy.url("/llmux/switch"))
         .header("x-api-key", "definitely-not-the-key")
@@ -3881,10 +3876,10 @@ async fn opus_request_leases_claude_account() {
     );
 }
 
-/// Routing DISABLED is exactly today's behavior: with a claude + codex
-/// account, a `gpt-5.5` request still lands on the anthropic (claude) account
-/// — codex stays the cross-group overflow pool (cold codex ranks last), so
-/// the model string is irrelevant and the request is a plain passthrough.
+/// With routing DISABLED and a claude + codex account, a `gpt-5.5` request
+/// lands on the anthropic (claude) account: codex is the cross-group overflow
+/// pool (cold codex ranks last), so the model string is irrelevant and the
+/// request is a plain passthrough.
 #[tokio::test]
 async fn routing_disabled_preserves_overflow_behavior() {
     const UPSTREAM_BODY: &str = r#"{"id":"msg_legacy","type":"message"}"#;
@@ -4600,11 +4595,11 @@ fn persisted_line(id: u64, ts_ms: u64, account: &str) -> String {
     )
 }
 
-/// Startup no longer waits on the persisted history (the lazy-load fix):
-/// `ready` fires and `/llmux/status` + proxy traffic answer with hydration
-/// still pending, the historical totals stream in BEHIND live traffic
-/// afterwards, and a request served during hydration is counted exactly once
-/// (the cut excludes live appends from the replay).
+/// Startup does not wait on the persisted history: `ready` fires and
+/// `/llmux/status` + proxy traffic answer with hydration still pending, the
+/// historical totals stream in BEHIND live traffic afterwards, and a request
+/// served during hydration is counted exactly once (the cut excludes live
+/// appends from the replay).
 #[tokio::test]
 async fn readiness_precedes_history_hydration_and_live_requests_survive_it() {
     const HISTORY: u64 = 250;
@@ -9473,9 +9468,9 @@ async fn harness_warmup_never_overrides_a_main_turn_and_codex_tiers_avoid_sol() 
     }
 }
 
-/// Review finding (llmux#288): only a monitor naming a Claude tier is
-/// rerouted. A monitor whose model is an explicit non-tier choice keeps normal
-/// routing even in a Codex or Grok main session.
+/// Only a monitor naming a Claude tier is rerouted. A monitor whose model is an
+/// explicit non-tier choice keeps normal routing even in a Codex or Grok main
+/// session.
 #[tokio::test]
 async fn harness_monitor_naming_a_non_tier_model_is_not_rerouted() {
     let mock = MockUpstream::spawn().await;
@@ -9578,10 +9573,9 @@ async fn harness_title_after_clear_waits_for_the_first_main_turn() {
     );
 }
 
-/// Review finding on #290 (P2): a launch hint fresh when the title arrives
-/// (117.5 s old: 2.5 s of slack for a loaded test host, yet past 120 s once
-/// the 3 s wait has run) must not expire during the bounded wait for a main
-/// turn.
+/// A launch hint fresh when the title arrives (117.5 s old: 2.5 s of slack for
+/// a loaded test host, yet past 120 s once the 3 s wait has run) must not
+/// expire during the bounded wait for a main turn.
 #[tokio::test]
 async fn harness_title_launch_hint_is_judged_at_arrival() {
     let mock = MockUpstream::spawn().await;
@@ -10964,10 +10958,10 @@ async fn me_last_served_is_the_keys_own_last_request() {
     );
 }
 
-/// Review P1 (cache): every `/llmux/*` control-plane answer — an admin's
-/// status, a refusal, the key's own view — is marked never-cache and varying
-/// by the credential, so a shared cache cannot replay one key's answer to
-/// another. `/llmux/models` and the data plane are unchanged.
+/// Every `/llmux/*` control-plane answer — an admin's status, a refusal, the
+/// key's own view — is marked never-cache and varying by the credential, so a
+/// shared cache cannot replay one key's answer to another. `/llmux/models` and
+/// the data plane are unchanged.
 #[tokio::test]
 async fn control_plane_answers_are_never_cached() {
     let mock = MockUpstream::spawn().await;

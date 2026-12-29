@@ -286,7 +286,7 @@ async fn login_gemini() -> Result<(), CliError> {
 async fn login_grok() -> Result<(), CliError> {
     crate::config::load_or_init()?;
     // No-redirect client: the poll POST returns the refresh token, so a
-    // redirect to an off-boundary host must never resend it (review round 3).
+    // redirect to an off-boundary host must never resend it.
     let client = crate::auth::grok::oauth_http_client();
 
     println!("Starting xAI (Grok) device-code login...");

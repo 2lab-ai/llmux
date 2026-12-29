@@ -132,9 +132,9 @@ use view::DashboardView;
 /// invoked from an SSH/tmux session (the browser opens on the host's console,
 /// where the daemon — and the localhost callback — live). Critically, `SSH_*`
 /// env vars routinely LEAK into long-lived tmux sessions, so gating macOS on
-/// `SSH_CONNECTION` produced false "headless" negatives for a user sitting at
-/// their Mac inside tmux (the bug this fixes). Only Linux's `xdg-open` genuinely
-/// needs a reachable display server, so that is the only platform we gate.
+/// `SSH_CONNECTION` would call a user sitting at their Mac inside tmux
+/// "headless". Only Linux's `xdg-open` genuinely needs a reachable display
+/// server, so that is the only platform we gate.
 fn can_open_browser() -> bool {
     let gui_platform = cfg!(any(target_os = "macos", target_os = "windows"));
     let has_display =
@@ -340,12 +340,10 @@ impl Mode {
 /// Keys-panel state (`docs/keys-history/spec.md` K-0): WHICH durable-usage
 /// question the `K` overlay is asking, and the answer it is showing.
 ///
-/// The panel no longer renders the in-memory lifetime aggregates that ride on
-/// the dashboard document — it renders the answer to an explicit
-/// (window, models) query against the durable store, fetched in the
-/// background. That is why `loading`/`error` are first-class here: a pending
-/// or failed query must SAY so, never fall back to unfiltered data wearing a
-/// filtered label.
+/// The panel renders the answer to an explicit (window, models) query against
+/// the durable store, fetched in the background. That is why `loading`/`error`
+/// are first-class here: a pending or failed query must SAY so, never fall back
+/// to unfiltered data wearing a filtered label.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct KeysPanel {
     /// Trailing window (`w` cycles); `all` by default — the pre-existing
@@ -2882,9 +2880,8 @@ impl App {
                 self.keys.available = doc.available_models.clone();
                 self.keys.doc = Some(std::sync::Arc::new(doc));
                 self.keys.error = None;
-                // An open picker offers what this answer observed: opened
-                // during the first load it used to say "no models observed"
-                // over a panel full of models.
+                // An open picker offers what this answer observed: it may have
+                // been opened during the first load.
                 if let Some(working) = self.keys.picker.as_ref().map(KeysPicker::selected) {
                     let options = self.keys_picker_options(&working);
                     if let Some(picker) = self.keys.picker.as_mut() {
@@ -4069,11 +4066,10 @@ impl App {
     /// already-active target, which is the whole point of re-selecting one —
     /// and then commits through the pool.
     ///
-    /// There is deliberately NO client-side eligibility precheck any more. It
-    /// judged CACHED windows, so an account whose quota was reset upstream
-    /// read as exhausted and the TUI refused the very switch that would have
-    /// refreshed it. The pool stays the authority on pause / auth / cooldown
-    /// and refuses with its own reason.
+    /// There is deliberately NO client-side eligibility precheck: it could only
+    /// judge CACHED windows, and would refuse an account whose quota was reset
+    /// upstream the very switch that refreshes it. The pool is the authority on
+    /// pause / auth / cooldown and refuses with its own reason.
     fn try_manual_switch(&mut self, idx: usize, view: Option<&DashboardView>) {
         let Some(view) = view else { return };
         let Some(target) = self.account_at(idx, Some(view)) else {
@@ -4732,7 +4728,7 @@ fn init_terminal() -> std::io::Result<ratatui::DefaultTerminal> {
         // A paste arrives whole (`Event::Paste`): a text field takes it at
         // the caret as one edit, and a line break in a pasted key does not
         // submit half of it. Best effort — a terminal without bracketed
-        // paste types the paste key by key, as before.
+        // paste types the paste key by key.
         let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
         ratatui::Terminal::new(CrosstermBackend::new(std::io::stdout()))
     })
@@ -5343,9 +5339,9 @@ fn reload_roster(
 
 #[cfg(test)]
 mod tests {
-    /// Review P1: `R` reads the config under the write lock and applies it
-    /// before releasing it, so a pool write cannot land between the read and
-    /// the apply (and be undone live by a stale copy).
+    /// `R` reads the config under the write lock and applies it before
+    /// releasing it, so a pool write cannot land between the read and the apply
+    /// (and be undone live by a stale copy).
     #[test]
     fn reload_reads_and_applies_under_the_config_write_lock() {
         let config = crate::config::Config {
@@ -6905,10 +6901,10 @@ mod tests {
         );
     }
 
-    /// The picker refreshes its options when the query lands: `f` pressed
-    /// during the first load used to keep an empty list ("no models
-    /// observed") over a panel full of models. Checks and the cursor row
-    /// survive the refresh.
+    /// The picker refreshes its options when the query lands, so `f` pressed
+    /// during the first load does not keep an empty list ("no models observed")
+    /// over a panel full of models. Checks and the cursor row survive the
+    /// refresh.
     #[test]
     fn the_model_picker_refreshes_its_options_when_the_query_lands() {
         let (view, doc) = keys_view_and_doc();
@@ -7159,7 +7155,7 @@ mod tests {
 
     /// The limits field edits at the caret, takes only what a ceiling can
     /// be (typed or pasted), keeps the text on a parse error, and applies
-    /// through the same `parse_limits_input` as before.
+    /// through `parse_limits_input`.
     #[test]
     fn limits_field_edits_at_the_caret_and_keeps_its_validation() {
         let view = two_account_view();
@@ -7230,9 +7226,9 @@ mod tests {
 
     #[test]
     fn can_open_browser_gates_only_linux_display_not_ssh() {
-        // Regression for the `n` new-login false-"headless": a Mac user inside a
-        // tmux session that leaked SSH_* was wrongly blocked. GUI platforms must
-        // allow regardless of SSH/display; only Linux gates on a display server.
+        // SSH_* leaks into the tmux session of a user who sits at the Mac, so GUI
+        // platforms must allow the new login regardless of SSH/display; only
+        // Linux gates on a display server.
         assert!(
             can_open_browser_decide(true, false),
             "macOS/Windows must allow the browser even with no DISPLAY / under SSH"
@@ -7298,7 +7294,7 @@ mod tests {
         assert_eq!(modal.tab, 1);
         assert_eq!(modal.scroll, 0);
         // ← wraps back around the 2-tab ring. Long lines wrap at the width,
-        // so H/L no longer pan: they are swallowed like any unbound key.
+        // so H/L do not pan: they are swallowed like any unbound key.
         app.on_key(press(KeyCode::Left), None);
         assert_eq!(app.raw_modal.as_ref().unwrap().tab, 0);
         app.on_key(press(KeyCode::Char('L')), None);
@@ -7390,10 +7386,9 @@ mod tests {
     }
 
     #[test]
-    fn burst_of_exports_all_queue_none_dropped(/* MUST-FIX */) {
+    fn burst_of_exports_all_queue_none_dropped() {
         // Two export actions before the event loop drains the queue must both
-        // run — the async path used to be a single slot and silently dropped
-        // the first (a regression from synchronous execution).
+        // run.
         let mut app = remote_app();
         let content = ui::RawContent {
             tabs: vec![ui::RawTabContent {
@@ -7448,7 +7443,7 @@ mod tests {
     }
 
     #[test]
-    fn export_queue_is_bounded_and_rejects_overflow_with_feedback(/* MUST-FIX */) {
+    fn export_queue_is_bounded_and_rejects_overflow_with_feedback() {
         // A spamming user against a wedged exporter must not grow the queue
         // without limit: past the cap the newest is rejected with feedback
         // (already-queued actions are preserved, growth is bounded).
@@ -7599,10 +7594,10 @@ mod tests {
         ));
     }
 
-    /// The manual switch no longer refuses on CACHED state: the account whose
-    /// quota reads 100% (exactly the stale-window case an upstream reset
-    /// fixes) still queues, and so does the ALREADY-ACTIVE account — which is
-    /// how the operator forces a fresh read of it.
+    /// The manual switch does not refuse on CACHED state: the account whose
+    /// quota reads 100% (exactly the stale-window case an upstream reset fixes)
+    /// queues, and so does the ALREADY-ACTIVE account — which is how the
+    /// operator forces a fresh read of it.
     #[test]
     fn manual_switch_queues_for_exhausted_and_already_active_targets() {
         use crate::scheduler::window::{QuotaWindow, WindowSource};
@@ -7660,8 +7655,7 @@ mod tests {
     }
 
     /// Only `y` spends a reset: Enter, every digit, Tab and any other key
-    /// close the gate with nothing queued (review of #233
-    /// — the remove gate had this pinned by key, the reset gate only by text).
+    /// close the gate with nothing queued.
     #[test]
     fn reset_gate_spends_only_on_y() {
         let mut view = control_view();
@@ -8259,8 +8253,8 @@ mod tests {
     }
 
     /// The raw viewer's action flash says how it went and is aged by the
-    /// app's clock when the frame's chrome is built: the draw no longer reads
-    /// `Instant::now()`, and the flash lives as long as the status row's.
+    /// app's clock when the frame's chrome is built, not by the draw, and lives
+    /// as long as the status row's.
     #[test]
     fn raw_flash_carries_its_outcome_and_ages_on_the_app_clock() {
         let view = control_view();

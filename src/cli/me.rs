@@ -534,9 +534,9 @@ mod tests {
         }
     }
 
-    /// Review P1-a: a 3xx is never followed, so the key never reaches the
-    /// host it names; the error names that host. The same holds for the
-    /// shared client of `llmux key` / `llmux pool`.
+    /// A 3xx is never followed, so the key never reaches the host it names; the
+    /// error names that host. The same holds for the shared client of `llmux
+    /// key` / `llmux pool`.
     #[tokio::test]
     async fn a_redirect_is_not_followed_and_the_key_is_not_sent_on() {
         let json = "Content-Type: application/json\r\n";
@@ -561,8 +561,7 @@ mod tests {
         );
     }
 
-    /// Review P2-b: an answer cut off mid-body is a transport failure, not
-    /// malformed JSON.
+    /// An answer cut off mid-body is a transport failure, not malformed JSON.
     #[tokio::test]
     async fn an_answer_cut_short_is_a_transport_error() {
         let (daemon, _) = stub(
@@ -576,8 +575,8 @@ mod tests {
         assert!(!failed.contains("unparseable"), "{failed}");
     }
 
-    /// Review P2-c: a 200 that is not a `/llmux/me` document fails instead
-    /// of printing an empty view.
+    /// A 200 that is not a `/llmux/me` document fails instead of printing an
+    /// empty view.
     #[tokio::test]
     async fn a_200_that_is_not_a_me_document_fails() {
         for body in [
@@ -658,8 +657,8 @@ mod tests {
         );
     }
 
-    /// Review P2-d: operator-named strings are printed with their control
-    /// characters escaped, so a pool name cannot drive the terminal.
+    /// Operator-named strings are printed with their control characters
+    /// escaped, so a pool name cannot drive the terminal.
     #[test]
     fn render_escapes_control_characters() {
         let hostile = "lent\u{1b}]52;c;aGk=\u{7}";

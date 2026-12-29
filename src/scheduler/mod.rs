@@ -23,10 +23,9 @@ use headers::{ParsedRateLimitHeaders, WindowReading};
 use usage::{ScopedLimitReading, UsageSnapshot};
 use window::{QuotaWindow, ScopedQuotaWindow, WindowSource};
 
-/// The group slot used for the legacy (routing-disabled) selection path:
-/// when callers pass `group = None`, a SINGLE shared current slot is used so
-/// behavior is byte-for-byte unchanged. `Claude` is that slot. Routing-on
-/// callers always pass `Some(group)`, so the legacy slot never coexists with
+/// The group slot of the routing-disabled selection path: when callers pass
+/// `group = None`, a SINGLE shared current slot is used, and `Claude` is that
+/// slot. Routing-on callers always pass `Some(group)`, so it never coexists with
 /// real per-group slots in one process.
 const LEGACY_GROUP: BackendGroup = BackendGroup::Claude;
 
@@ -43,7 +42,7 @@ const LEGACY_GROUP: BackendGroup = BackendGroup::Claude;
 /// over-parks. Paired with heuristic-degraded selection
 /// (`select::heuristic_degraded_mode_in`), which serves the soonest-freed account
 /// when an in-flight burst parks the whole group this way — so even this short
-/// park no longer hard-locks the pool.
+/// park does not lock the pool.
 pub const DEFAULT_HEURISTIC_COOLDOWN: Duration = Duration::from_secs(8);
 
 /// Utilization at/above which a window is treated as "critical" for Fable
@@ -945,10 +944,10 @@ impl PoolState {
     /// the core U8 requirement). A scope-blind 429 carries no model info, so the
     /// requested `model` decides the cooldown scope:
     ///
-    /// - `retry_after` present → account-wide RetryAfter park, exactly as today
+    /// - `retry_after` present → account-wide RetryAfter park
     ///   ([`Self::record_429`]).
-    /// - Non-Fable request (no retry-after) → account-wide heuristic park, as
-    ///   today: a non-Fable failure IS whole-account corroboration.
+    /// - Non-Fable request (no retry-after) → account-wide heuristic park: a
+    ///   non-Fable failure IS whole-account corroboration.
     /// - **Fable-family request (no retry-after) → a Fable-only
     ///   cooldown FIRST, ALWAYS** — even when the snapshot says Fable looks
     ///   healthy (the `.prd/13` §2c anomaly), because a same-account non-Fable
@@ -956,11 +955,7 @@ impl PoolState {
     ///   untouched, so non-Fable traffic stays eligible. It escalates to an
     ///   account-wide park ONLY when the 7d window ITSELF reads critical.
     ///
-    /// Returns the [`Cooldown429Reason`] chosen, for logging / status. NB: on
-    /// [`Cooldown429Reason::FableSuspectSnapshotMismatch`] the design also wants
-    /// an immediate usage-poll refresh; that refresh wiring is deferred (the
-    /// recorded reason is the flag) — the load-bearing invariant here is that
-    /// non-Fable stays eligible, which holds regardless.
+    /// Returns the [`Cooldown429Reason`] chosen, for logging / status.
     pub fn record_429_classified(
         &mut self,
         account: &AccountId,
@@ -1537,10 +1532,7 @@ impl AccountPool {
             // request ALSO refuses on its scope-specific gates (Fable
             // cooldown / Fable preemptive exclusion), so it never leases a
             // Fable-dead current. Paused is in the refuse set because pause
-            // is the operator's ABSOLUTE bench (issue #121): the fable slot
-            // used to keep leasing a paused sticky current indefinitely —
-            // the NonFable slot healed on the next evaluation tick, but
-            // nothing re-evaluated `fable_current`.
+            // is the operator's ABSOLUTE bench (issue #121).
             Some(acct) => match select::gate_scoped(
                 acct,
                 params,
@@ -2429,11 +2421,9 @@ mod tests {
         }
     }
 
-    /// Issue #121 (live defect 2026-07-16): a PAUSED fable sticky current
-    /// kept serving new fable leases indefinitely — `Paused` was missing
-    /// from the lease refuse set, and nothing re-evaluated `fable_current`.
-    /// The full heal cycle: pause refuses the lease, the fable evaluation
-    /// moves the slot, the next lease lands on the healthy account.
+    /// Issue #121, a PAUSED fable sticky current. The full heal cycle: pause
+    /// refuses the lease, the fable evaluation moves the slot, the next lease
+    /// lands on the healthy account.
     #[test]
     fn paused_fable_current_is_refused_and_heals_on_the_fable_tick() {
         let pool = AccountPool::new(&[oauth_account("a"), oauth_account("b")]);
@@ -2700,9 +2690,9 @@ mod tests {
 
     #[test]
     fn record_429_without_retry_after_uses_heuristic_default() {
-        // The transient (retry-after-less) park is SHORT: 8s, not the old 30s —
-        // a retry-after-less 429 is a per-minute-window blip, and degraded-mode
-        // selection serves the soonest-freed account meanwhile.
+        // The transient (retry-after-less) park is SHORT: such a 429 is a
+        // per-minute-window blip, and degraded-mode selection serves the
+        // soonest-freed account meanwhile.
         assert_eq!(DEFAULT_HEURISTIC_COOLDOWN, Duration::from_secs(8));
         let mut state = PoolState::from_accounts(&[oauth_account("a")]);
         state.record_429(&id("a"), None, now());
@@ -3113,8 +3103,7 @@ mod tests {
 
     #[test]
     fn non_fable_429_without_retry_after_still_parks_the_whole_account() {
-        // Regression preservation: the pre-W2 whole-account heuristic park is
-        // unchanged for non-Fable (scope-blind corroboration) 429s.
+        // A non-Fable 429 speaks for the whole account, so all of it parks.
         let mut state = PoolState::from_accounts(&[oauth_account("a")]);
         let recorded = state.record_429_classified(&id("a"), None, Some("claude-haiku-4-5"), now());
         assert_eq!(recorded, Cooldown429Reason::AccountAllObserved);
@@ -3132,7 +3121,7 @@ mod tests {
     #[test]
     fn retry_after_fable_429_parks_account_wide_not_scoped() {
         // A retry-after 429 is an explicit upstream instruction → account-wide
-        // RetryAfter park as today, even for a Fable request.
+        // RetryAfter park, even for a Fable request.
         let mut state = PoolState::from_accounts(&[oauth_account("a")]);
         let recorded = state.record_429_classified(
             &id("a"),
@@ -4015,8 +4004,7 @@ mod tests {
         }
     }
 
-    /// A refresh of the LIVE credential still applies (and still heals auth
-    /// health, same as the unguarded call it replaces).
+    /// A refresh of the LIVE credential applies, and heals auth health.
     #[test]
     fn update_credential_if_accepts_the_live_credential_and_heals() {
         let pool = AccountPool::new(&[oauth_account("a")]);

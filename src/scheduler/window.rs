@@ -140,11 +140,11 @@ impl ScopedQuotaWindow {
     }
 }
 
-/// How one usage window should be *displayed*, distinct from the silent
-/// `—`/`0%` collapse the dashboard used to show for every non-populated case
-/// (issue #33). This is a pure, render-only classification: it spends no
-/// tokens, makes no upstream call, and never feeds back into scheduling — it
-/// only makes already-recorded state legible.
+/// How one usage window should be *displayed*: every non-populated case has its
+/// own name, where a `—` or `0%` would hide which one it is (issue #33). This
+/// is a pure, render-only classification: it spends no tokens, makes no
+/// upstream call, and never feeds back into scheduling — it only makes
+/// already-recorded state legible.
 ///
 /// Precedence, strongest "trust this less" signal first:
 /// 1. [`Self::PollDegraded`] — the usage poller has `consecutive_failures > 0`,

@@ -41,11 +41,10 @@ struct LlmuxDashboard: Decodable {
     /// Whether the daemon wants the Fable weekly gauge rendered
     /// (`show_fable_weekly` config). `nil` = old daemon → default ON.
     let showFableWeekly: Bool?
-    /// Data-quality labels (issue #62 U18). The server field ships in a later
-    /// slice — decoded fully optionally so its absence today is not an error.
+    /// Data-quality labels (issue #62 U18). `nil` = a daemon that predates them.
     let dataQuality: LlmuxDashboardDataQuality?
-    /// Operator events list (replaces the single event banner). Additive →
-    /// `[]` for daemons that predate it or carry no events.
+    /// Operator events list. Additive → `[]` for daemons that predate it or
+    /// carry no events.
     let events: [LlmuxEvent]
 
     enum CodingKeys: String, CodingKey {

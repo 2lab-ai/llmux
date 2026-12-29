@@ -268,8 +268,8 @@ mod tests {
         }
     }
 
-    /// Review P1: an expired (or unknown-expiry) Claude token is never sent to
-    /// the profile endpoint — that pass reads "not now", not a 401.
+    /// An expired (or unknown-expiry) Claude token is never sent to the profile
+    /// endpoint — that pass reads "not now", not a 401.
     #[test]
     fn an_expired_claude_token_is_not_used_for_a_profile_read() {
         let now = 1_800_000_000_000u64;
@@ -442,7 +442,7 @@ mod tests {
         assert_eq!(bare.account_type, None);
 
         // organization type only (no tier): still a plan, labelled by the
-        // organization's plan word (review P2)
+        // organization's plan word
         let org_only =
             AccountPlan::from_claude_profile(&profile(None, Some("claude_team"))).unwrap();
         assert_eq!(org_only.label.as_deref(), Some("team"));

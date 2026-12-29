@@ -98,10 +98,8 @@ enum AppSettings {
     /// SwiftUI views can observe it live via `@AppStorage`.
     static let showFableWeeklyKey = Keys.showFableWeekly
 
-    /// Whether the usage tiles show the temporary Fable weekly (7d) row.
-    /// Defaults to ON (opt-out): the feature is short-lived — the upstream Fable
-    /// weekly limit is expected to disappear — so it ships visible but the user
-    /// can turn it off. Absent key (first launch) reads as `true`.
+    /// Whether the usage tiles show the Fable weekly (7d) row. Defaults to ON:
+    /// an absent key (first launch) reads as `true`.
     static var showFableWeekly: Bool {
         get {
             if defaults.object(forKey: Keys.showFableWeekly) == nil {

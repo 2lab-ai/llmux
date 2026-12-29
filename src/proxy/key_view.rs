@@ -533,11 +533,10 @@ mod tests {
         assert_eq!(members[2]["resets_at"], serde_json::Value::Null);
     }
 
-    /// Review W12-1: `last_served` from a pool the key no longer walks
-    /// names neither the pool nor a member, and later moves in that pool
-    /// never change it. Served by `lent`'s 2nd member; `lent` leaves the
-    /// order; then `lent`'s 1st member moves out (which would make the server
-    /// `claude #1`).
+    /// `last_served` from a pool the key no longer walks names neither the pool
+    /// nor a member, and later moves in that pool never change it. Served by
+    /// `lent`'s 2nd member; `lent` leaves the order; then `lent`'s 1st member
+    /// moves out (which would make the server `claude #1`).
     #[test]
     fn last_served_from_a_pool_no_longer_walked_names_neither() {
         let mut snapshot = snapshot();
@@ -595,8 +594,8 @@ mod tests {
         assert_eq!(doc["last_served"]["member"], "claude #1");
     }
 
-    /// Review W12-2: a non-admin view never names another key, even when its
-    /// order or `last_served` holds that key's pool; an admin view does.
+    /// A non-admin view never names another key, even when its order or
+    /// `last_served` holds that key's pool; an admin view does.
     #[test]
     fn a_default_key_never_reads_another_keys_name() {
         let snapshot = snapshot();
@@ -615,9 +614,9 @@ mod tests {
         assert_eq!(admin["last_served"]["pool_label"], "Other");
     }
 
-    /// Review W12-3: a non-admin key reads `plan` only as a known plan word;
-    /// any other label (a pass-through upstream value) reads null there.
-    /// An admin reads the label as is.
+    /// A non-admin key reads `plan` only as a known plan word; any other label
+    /// (a pass-through upstream value) reads null there. An admin reads the
+    /// label as is.
     #[test]
     fn a_default_key_reads_only_known_plan_words() {
         let snapshot = snapshot();

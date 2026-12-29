@@ -22,8 +22,8 @@ import SwiftUI
 // MARK: - Section switcher (neutral + amber, never system blue)
 
 /// Capsule segmented control in the app's own scheme: monospaced small-caps
-/// labels, amber tint on the selected segment. Replaces the system
-/// `.segmented` picker whose bright blue selection pill was a tone violation.
+/// labels, amber tint on the selected segment, where the system `.segmented`
+/// picker has a bright blue pill.
 struct StatsSegmentedControl: View {
     @Binding var selection: StatsSection
 

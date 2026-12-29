@@ -451,29 +451,27 @@ mod tests {
             Duration::ZERO
         ));
         // Consecutive parks keep going while the accumulated time stays under
-        // the budget — this is the 2026-07-10 incident fix (one park is not
-        // enough when a burst frees accounts one by one). Boundary: a park that
-        // lands the accumulated total EXACTLY on the budget is still allowed
-        // (17s + 3s == 20s).
+        // the budget: one park is not enough when a burst frees accounts one by
+        // one. Boundary: a park that lands the accumulated total EXACTLY on the
+        // budget is still allowed (17s + 3s == 20s).
         assert!(should_park_exhausted(
             MAX_EXHAUST_PARK,
             EXHAUST_PARK_BUDGET - MAX_EXHAUST_PARK
         ));
         // But 1ms of overshoot is refused — the budget is a hard cap on TOTAL
-        // parked time, checked BEFORE the sleep (MUST-FIX ①): starting this 3s
-        // park would push the total to 20s + 1ms.
+        // parked time, checked BEFORE the sleep: starting this 3s park would
+        // push the total to 20s + 1ms.
         assert!(!should_park_exhausted(
             MAX_EXHAUST_PARK,
             EXHAUST_PARK_BUDGET - MAX_EXHAUST_PARK + Duration::from_millis(1)
         ));
         // With only 1ms of budget left, a full 3s park overshoots and is
-        // refused (this assertion was TRUE under the pre-check-order bug, which
-        // let the worst-case total reach ~23s).
+        // refused: it would end at ~23s.
         assert!(!should_park_exhausted(
             MAX_EXHAUST_PARK,
             EXHAUST_PARK_BUDGET - Duration::from_millis(1)
         ));
-        // Budget spent → the transient 502 fallback, exactly as before.
+        // Budget spent → the transient 502 fallback.
         assert!(!should_park_exhausted(
             Duration::from_secs(1),
             EXHAUST_PARK_BUDGET

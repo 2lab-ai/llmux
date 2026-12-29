@@ -1,10 +1,8 @@
 //! Why an account was benched for authentication, and what fixes it.
 //!
-//! The pool used to keep only the HTTP status of an auth failure, so every
-//! surface printed `! 400 auth X` for four different situations: a login that
-//! reached its lifetime, a login another daemon rotated away, a grant the
-//! user revoked, and an account the provider refused. Each needs a different
-//! fix, and the operator had to read the daemon log to tell them apart.
+//! One HTTP status stands for four situations: a login that reached its
+//! lifetime, a login another daemon rotated away, a grant the user revoked,
+//! and an account the provider refused. Each needs a different fix.
 //!
 //! [`AuthCause`] is decided once, where the failure happens, from facts the
 //! application owns: which path failed and the OAuth `error` code and

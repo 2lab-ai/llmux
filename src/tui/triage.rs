@@ -20,7 +20,7 @@ use crate::scheduler::{AccountSnapshot, Lane, PoolSnapshot};
 use super::view::DashboardView;
 
 /// A storm needs a SUSTAINED count in the 5m window — a single 429 is normal
-/// backoff and must never flip the verdict (MUST-FIX 3).
+/// backoff and must never flip the verdict.
 pub(crate) const STORM_MIN_EVENTS: u64 = 10;
 
 /// Generic error storm: at least this many errors AND at least half of the
@@ -207,10 +207,10 @@ pub(crate) fn health_verdict(view: &DashboardView, now: SystemTime) -> Vec<Condi
 // Accounts display order
 // ---------------------------------------------------------------------------
 
-/// Urgency tier of one account row: lower = more urgent. It no longer drives
+/// Urgency tier of one account row: lower = more urgent. It does not drive
 /// render order (that is [`display_order`]'s group blocks + [`AccountSort`]);
 /// its only consumer is [`urgent`], the leading `!` marker. in-flight is NOT a
-/// key anywhere here (MUST-FIX 4 — row jitter would destroy position memory).
+/// key anywhere here (row jitter would destroy position memory).
 fn tier(account: &AccountSnapshot, gate: Option<IneligibleReason>) -> u8 {
     match gate {
         Some(IneligibleReason::SevenDayOverThreshold | IneligibleReason::FableWeeklyExhausted) => 0,
@@ -492,9 +492,8 @@ mod tests {
         );
 
         // At a divergence: separator < number < letter. The empty number slot
-        // still sorts first (the owner's TO-BE), but a number now beats a
-        // letter — Finder / `sort -V` order, so `devteam` no longer jumps
-        // ahead of `dev1`.
+        // sorts first, and a number beats a letter — Finder / `sort -V` order,
+        // so `dev1` comes before `devteam`.
         let mut ids = vec![
             "devteam@x",
             "ai2@x",

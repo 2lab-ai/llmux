@@ -51,11 +51,10 @@ pub(crate) fn percent(utilization: f64) -> String {
     twolab_tui::format::percent(utilization)
 }
 
-/// Humanized count in at most six cells: "999", "1.2k", "3.4M", "243.6G",
-/// up through T/P/E. A value that would round to `1000.0` of one unit moves
-/// to the next (`999_999` → `1.0M`), so the unit is never pushed out of a
-/// fixed column (the models table used to show a clipped `243578.5`).
-/// twolab-tui's [`twolab_tui::format::human_count`].
+/// Humanized count in at most six cells: "999", "1.2k", "3.4M", "243.6G", up
+/// through T/P/E. A value that would round to `1000.0` of one unit moves to the
+/// next (`999_999` → `1.0M`), so the unit is never pushed out of a fixed
+/// column. twolab-tui's [`twolab_tui::format::human_count`].
 pub(crate) fn human_count(n: u64) -> String {
     twolab_tui::format::human_count(n)
 }
@@ -163,11 +162,10 @@ pub(crate) fn month_day_hm(at: SystemTime, offset_secs: i64) -> String {
     month_day(at, offset_secs) + " " + &clock_hm(at, offset_secs)
 }
 
-/// Local civil day (whole days since the epoch of the offset-shifted clock)
-/// for an instant. THE one definition of "which local day is this" shared by
-/// the usage fold and its read-time window (review CR — two hand-copied
-/// versions of this shift could silently disagree). Negative locals
-/// (pre-1970 west-of-UTC edge) clamp to day 0 — real traffic can't be there.
+/// Local civil day (whole days since the epoch of the offset-shifted clock) for
+/// an instant. THE one definition of "which local day is this" shared by the
+/// usage fold and its read-time window. Negative locals (pre-1970 west-of-UTC
+/// edge) clamp to day 0 — real traffic can't be there.
 pub(crate) fn local_civil_day(epoch_secs: i64, offset_secs: i64) -> u64 {
     u64::try_from(epoch_secs.saturating_add(offset_secs).div_euclid(86_400)).unwrap_or(0)
 }

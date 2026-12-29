@@ -555,7 +555,7 @@ pub fn uncounted_iterations_with_speeds(
 /// count; a split larger than it is malformed and clamped to it, and without
 /// a total (never seen on the wire) there is nothing to be a subset of, so
 /// `None`. `None` too when the object carries no split — those writes are
-/// priced at the short-TTL rate, as before the split was recorded.
+/// priced at the short-TTL rate.
 pub fn extended_cache_writes(usage: &serde_json::Value, total: Option<u64>) -> Option<u64> {
     let split = extended_split(usage)?;
     total.map(|total| split.min(total))
@@ -2448,7 +2448,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
         observer.observe(MESSAGE_START);
         observer.observe(ADVISOR_DELTA);
         let usage = observer.finish();
-        // Top-level executor counters exactly as before.
+        // The top-level counters are the executor's.
         assert_eq!(usage.input_tokens, Some(1760));
         assert_eq!(usage.output_tokens, Some(531));
         assert_eq!(usage.cache_read_input_tokens, Some(412));
@@ -2799,7 +2799,7 @@ data: {"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"inp
         observer.observe(SPLIT_START);
         observer.observe(r#"data: {"type":"message_delta","usage":{"output_tokens":9}}"#);
         assert_eq!(observer.finish().cache_creation_extended, Some(100));
-        // No split at all: unknown, not zero (priced exactly as before).
+        // No split at all: unknown, not zero.
         let mut observer = UsageObserver::default();
         observer.observe(MESSAGE_START);
         assert_eq!(observer.finish().cache_creation_extended, None);

@@ -4781,8 +4781,8 @@ mod tests {
             input: 1_000,
             ..Default::default()
         };
-        // The sub-usage also carries a search: today's parsers never put one
-        // there, but a sub-usage is priced like any other usage.
+        // The sub-usage also carries a search: the parsers never put one there,
+        // but a sub-usage is priced like any other usage.
         let advisor = crate::tui::SubUsage {
             model: Some("claude-fable-5-2".into()),
             tokens: TokenCounts {
@@ -6575,7 +6575,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Review P2-e: a later served request of the same tenant replaces its
+    /// A later served request of the same tenant replaces its
     /// `last_served` — time, pool and account.
     #[test]
     fn a_later_served_request_replaces_last_served() {

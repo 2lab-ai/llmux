@@ -99,10 +99,10 @@ fn parse_drain_deadline(raw: Option<&str>) -> Duration {
 /// never aborted: a refresh has already rotated the provider-side token the
 /// moment the token endpoint answers, and only the pool CAS + config persist
 /// that follow make that rotation survive the restart. Aborting between the two
-/// would hand the successor a refresh token the provider has just retired —
-/// the very `invalid_grant` this change exists to remove. One refresh is one
-/// HTTP round trip (10s connect timeout) plus a config read-merge-write, so
-/// 30s is slack, not a wait anyone sees.
+/// would hand the successor a refresh token the provider has just retired, and
+/// with it an `invalid_grant`. One refresh is one HTTP round trip (10s connect
+/// timeout) plus a config read-merge-write, so 30s is slack, not a wait anyone
+/// sees.
 pub const REFRESH_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The daemon's background loops, collected so they can be stopped the INSTANT
@@ -887,9 +887,7 @@ impl AppState {
     /// Next activity-event correlation id (never leaves this process). 1-based
     /// to match [`RequestLogger::next_request_id`]: the first request is id 1,
     /// so the codex trace, the request log, and the dashboard feed all show the
-    /// same ascending ids. A bare `fetch_add` would return 0 for the first
-    /// request, which then surfaced as `"id":0` on every trace line in a
-    /// single-request session.
+    /// same ascending ids. A bare `fetch_add` returns 0 for the first request.
     pub fn next_request_id(&self) -> u64 {
         self.request_counter.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -1036,11 +1034,11 @@ impl AppState {
     }
 
     /// Serialize one client-key mutation: load the on-disk config, apply
-    /// `mutate`, and only if it succeeds write the file back and swap the
-    /// live registry snapshot (persist-then-swap; multi-tenant #22 MUST-FIX
-    /// 1). A domain error aborts BEFORE the write, so the file really is
-    /// untouched on failure. The whole sequence runs under the config-write
-    /// lock ([`crate::config::write_lock`]) so concurrent writers can't lose
+    /// `mutate`, and only if it succeeds write the file back and swap the live
+    /// registry snapshot (persist-then-swap; multi-tenant #22). A domain error
+    /// aborts BEFORE the write, so the file really is untouched on failure. The
+    /// whole sequence runs under the config-write lock
+    /// ([`crate::config::write_lock`]) so concurrent writers can't lose
     /// updates.
     ///
     /// Pool membership is re-applied after the swap (`.prd/28` rule 6): a
@@ -1873,9 +1871,9 @@ pub async fn serve(
     // (the log's byte length right now, before any live append) bounds the
     // post-readiness hydration below so a request that finishes while history
     // is still loading is never double-counted. Resuming the cumulative stats
-    // from the (possibly large) log is deliberately NOT done here: it moved to
-    // a background task spawned after the listener is ready, so a big history
-    // can no longer delay startup ("serve first, hydrate later").
+    // from the (possibly large) log is deliberately NOT done here but in a
+    // background task spawned after the listener is ready, so a big history does
+    // not delay startup ("serve first, hydrate later").
     let hydrate_cut = state.hub.arm_persistence(state.activity_log_path.clone());
     if let Some(path) = state
         .activity_log_path
@@ -2078,13 +2076,11 @@ pub async fn serve(
                     }
                 }
                 // The Fable slot heals on the same cadence (issue #121):
-                // `evaluate` above is NonFable-only, and before this the
-                // `fable_current` slot was NEVER re-evaluated — a paused or
-                // otherwise ineligible fable sticky current kept its pin
-                // forever while the account-wide slot moved off within one
-                // tick. Claude lanes only (fable models route there); moves
-                // are logged, not event-emitted: the AccountSwitched feed
-                // row describes the primary current.
+                // `evaluate` above is NonFable-only, and a paused or otherwise
+                // ineligible fable sticky current must not keep its pin. Claude
+                // lanes only (fable models route there); moves are logged, not
+                // event-emitted: the AccountSwitched feed row describes the
+                // primary current.
                 if lane.slot().group == crate::routing::BackendGroup::Claude {
                     let fable_decision = tick_pool.evaluate_in(
                         &lane,
@@ -2225,8 +2221,8 @@ pub async fn serve(
     //    `raw-io.jsonl` and any spool generations into the day partitions
     //    (resumable, reconciled, the source moved to `legacy/` — never
     //    deleted), then seal past days into verified long-window zstd
-    //    archives. Repeats every `RAW_STORE_TICK`. There is no retention
-    //    prune any more: llmux never deletes raw-io data.
+    //    archives. Repeats every `RAW_STORE_TICK`. llmux never deletes raw-io
+    //    data.
     let raw_store_task = state.config.raw_io.enabled.then(|| {
         let path = state.raw_io_path.clone();
         let raw_io = state.config.raw_io;
@@ -2543,9 +2539,9 @@ fn raw_store_maintenance(
 /// The lanes to evaluate on each scheduler pass (`.prd/28-account-lending-
 /// and-key-pools.md` rule 4: every `(group, pool)` lane keeps its own sticky
 /// state): [`PoolSnapshot::lanes`] of the live pool. With routing DISABLED a
-/// single `None` group — the legacy single-slot path, byte-for-byte the old
-/// behavior; with routing ENABLED one group per backend group that has an
-/// account. Per group its `shared` lane, then each other pool with a member.
+/// single `None` group; with routing ENABLED one group per backend group that
+/// has an account. Per group its `shared` lane, then each other pool with a
+/// member.
 pub fn eval_lanes(pool: &AccountPool, routing_enabled: bool) -> Vec<Lane> {
     pool.snapshot().lanes(routing_enabled)
 }
@@ -2785,14 +2781,11 @@ pub fn router(state: AppState) -> Router {
                 .post(genai_post)
                 .fallback(genai_method_not_allowed),
         )
-        // Root reachability ping, answered LOCALLY (Z 2026-07-15, startup-set
-        // bug): Claude Code fires `HEAD /` against its base URL as a
-        // connectivity check on session start. The fallback used to forward
-        // it upstream with a leased credential, which burned a scheduler pick
-        // just to render a `[claude] 404` activity row per new session. A
-        // proxy answers reachability itself. GET/HEAD ONLY (axum serves HEAD
-        // from the GET handler, body elided) — other methods on `/` get an
-        // honest 405 rather than a fake 200 (review MUST-FIX 2).
+        // Root reachability ping, answered LOCALLY: Claude Code fires `HEAD /`
+        // against its base URL as a connectivity check on session start, and the
+        // fallback below would lease an account to forward it. GET/HEAD ONLY
+        // (axum serves HEAD from the GET handler, body elided) — other methods on
+        // `/` get an honest 405 rather than a fake 200.
         .route("/", get(root_ping))
         .fallback(forward_any)
         .layer(axum::middleware::from_fn_with_state(
@@ -4126,9 +4119,9 @@ async fn grok_config_endpoint(
 /// synthesized null-metadata row (see [`crate::catalog`]). Same payload on both
 /// paths.
 ///
-/// Registering root `/models` reserves a path that previously fell through to
-/// the upstream proxy fallback; Anthropic exposes no root `/models`, and
-/// `/v1/models` is the OpenAI-shaped catalog for the Responses frontend.
+/// Root `/models` hides nothing of the upstream: Anthropic exposes no root
+/// `/models`, and `/v1/models` is the OpenAI-shaped catalog for the Responses
+/// frontend.
 async fn models_endpoint(State(state): State<AppState>) -> Response {
     let models = crate::catalog::catalog(&state.grok.model(), state.openrouter.model());
     // Public picker ceiling only. A particular launcher can supply a
@@ -4224,8 +4217,7 @@ pub struct SettingsAck {
 /// for live fields, to the [`SettingsLive`] holders. Returns the applied
 /// field names split into live vs restart-required — the TUI status line and
 /// config-tab labels are driven by this split, so a "wrote but won't apply
-/// until restart" change can never masquerade as live (trinity contract C6:
-/// no silent lies).
+/// until restart" change can never masquerade as live.
 pub fn apply_settings(
     state: &AppState,
     req: &SettingsRequest,
@@ -6068,9 +6060,9 @@ mod tests {
         assert!(!is_control_plane("/"));
     }
 
-    /// Review P2-a: the view never pairs a pool snapshot with a routing it
-    /// was not read under — a routing swap between the two reads makes the
-    /// snapshot be read again, after it.
+    /// The view never pairs a pool snapshot with a routing it was not read
+    /// under — a routing swap between the two reads makes the snapshot be read
+    /// again, after it.
     #[test]
     fn me_rereads_the_snapshot_after_a_routing_swap() {
         let (before, after) = (Arc::new("old order"), Arc::new("new order"));
@@ -6177,8 +6169,7 @@ mod tests {
             other => panic!("expected legacy admin, got {other:?}"),
         }
         // Keyless remote stays denied even with NO key configured at all —
-        // keyless is loopback-only (issue #22 P0-B fix; old `None => true`
-        // behavior is gone deliberately).
+        // keyless is loopback-only (issue #22).
         let reg = KeyRegistry::from_config(&Config::default());
         assert_eq!(reg.resolve(None, false), Resolution::Denied);
     }
@@ -6202,8 +6193,7 @@ mod tests {
         let pool = AccountPool::new(&config.accounts);
         let state = AppState::new(config, pool, None, None).expect("state");
         // The first request must be id 1, not 0: the codex trace, the request
-        // log, and the dashboard feed all key off this id, and a 0 surfaced as
-        // `"id":0` on every trace line in a single-request session.
+        // log, and the dashboard feed all key off this id.
         assert_eq!(state.next_request_id(), 1, "first activity id is 1, not 0");
         assert_eq!(state.next_request_id(), 2);
         assert_eq!(state.next_request_id(), 3);
@@ -6292,9 +6282,9 @@ mod tests {
         // End-to-end proof that a model-scoped (`limits[]` weekly_scoped) window
         // reaches the `/llmux/status` JSON: parse the verbatim live DEV1 usage
         // body, record it, and assert `fable_weekly` + `scoped_limits` are
-        // present with the fixture's 100% / critical / active Fable reading —
-        // while `seven_day` stays exactly as before. A second account
-        // with no scoped rows proves the null/empty shape.
+        // present with the fixture's 100% / critical / active Fable reading,
+        // next to `seven_day`. A second account with no scoped rows proves the
+        // null/empty shape.
         //
         // `now` sits BEFORE the fixture's Fable reset (2026-07-03T21:59:59Z =
         // epoch 1_783_115_999) so `effective_utilization` keeps the 100% value.
@@ -6354,8 +6344,8 @@ mod tests {
         assert_eq!(scoped[0]["severity"], "critical");
         assert_eq!(scoped[0]["is_active"], true);
 
-        // The legacy weekly window stays EXACTLY as today (58%); the
-        // fixture's retired five_hour row surfaces nowhere.
+        // The legacy weekly window reads 58%; the fixture's retired five_hour
+        // row surfaces nowhere.
         assert!(dev1.get("five_hour").is_none(), "{dev1}");
         assert!(
             (dev1["seven_day"]["utilization"].as_f64().expect("util") - 0.58).abs() < 1e-9,
@@ -7340,8 +7330,8 @@ mod tests {
             serde_json::json!(["haiku", "haiku-5-5"])
         );
         assert_eq!(by_id("claude-haiku-5-5[1m]")["max_context"], 1_000_000);
-        // Retired 2026-10-23: Haiku 4.5 ids are served by the `haiku` owner,
-        // so the endpoint no longer advertises a row for them.
+        // Haiku 4.5 ids are served by the `haiku` owner, so the endpoint
+        // advertises no row for them.
         assert!(
             models.iter().all(|m| m["id"] != "claude-haiku-4-5"),
             "the claude-haiku-4-5 row is retired"

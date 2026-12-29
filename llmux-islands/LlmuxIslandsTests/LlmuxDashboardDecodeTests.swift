@@ -31,7 +31,7 @@ final class LlmuxDashboardDecodeTests: XCTestCase {
         XCTAssertEqual(dash.emailAnonymous, false)
         XCTAssertTrue(wire.hasEmailAnonymousField)
         XCTAssertEqual(dash.showFableWeekly, true)
-        // `data_quality` ships in a later slice — absent today, decodes nil.
+        // The 0.2.14 daemon predates `data_quality`.
         XCTAssertNil(dash.dataQuality)
     }
 
@@ -80,7 +80,7 @@ final class LlmuxDashboardDecodeTests: XCTestCase {
         XCTAssertFalse(opus.accounts.isEmpty)
         XCTAssertFalse(opus.efforts.isEmpty)
         XCTAssertFalse(opus.endpoints.isEmpty)
-        // Per-row cost ships in slice S1 — the 0.2.14 daemon omits it.
+        // The 0.2.14 daemon has no cost per row.
         XCTAssertNil(opus.costUsd)
 
         XCTAssertEqual(dash.clientUsage.count, 3)

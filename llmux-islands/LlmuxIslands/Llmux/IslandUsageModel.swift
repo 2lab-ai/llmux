@@ -601,8 +601,7 @@ final class IslandUsageModel: ObservableObject {
     /// state: the server value WINS and is mirrored into the @AppStorage key
     /// as a cache, so every EmailPixelized surface re-renders from it and an
     /// out-of-band flip (TUI, curl) propagates on the next poll. An old
-    /// daemon (`nil`) leaves the local key untouched — today's local-only
-    /// behavior (E7).
+    /// daemon (`nil`) leaves the local key untouched (E7).
     private func applyServerEmailAnonymous(_ server: Bool?) {
         serverEmailAnonymous = server
         if let server, AppSettings.emailAnonymousEnabled != server {
@@ -613,7 +612,7 @@ final class IslandUsageModel: ObservableObject {
     /// The menu's "Email anonymous" toggle action. New daemon: POST the flip
     /// to `/llmux/settings` and reflect the ack (the daemon persists it, and
     /// every other client/TUI follows). Old daemon or never connected: flip
-    /// the local key only, exactly as before the setting became server-owned.
+    /// the local key only.
     func toggleEmailAnonymous() async {
         guard canAdministerServer else { return }
         let current = serverEmailAnonymous ?? AppSettings.emailAnonymousEnabled
