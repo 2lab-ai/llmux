@@ -99,6 +99,16 @@ impl Harness {
     }
 }
 
+/// A server that ends with its test, also when the test fails.
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A captured process result, with helpers for asserting on it.
 struct Output {
     code: Option<i32>,
@@ -1180,69 +1190,61 @@ fn server_exits_at_the_drain_deadline_with_a_connection_still_open() {
     use std::time::{Duration, Instant};
 
     let h = Harness::new();
-    let start = || {
-        let port = {
-            let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
-            probe.local_addr().expect("probe addr").port()
-        };
-        // This test measures local connection drain only. The default immediate
-        // idle sweep would send this fake key to the real upstream and can leave
-        // blocking DNS work running during Tokio runtime teardown.
-        h.seed_config(&format!(
-            r#"{{"version":1,"proxy":{{"port":{port},"api_key":"testkey","idle_probe":{{"enabled":false}}}},"accounts":[{{"name":"fake","type":"apikey","api_key":"sk-ant-test"}}]}}"#
-        ));
+    // This test measures local connection drain only. The default immediate
+    // idle sweep would send this fake key to the real upstream and can leave
+    // blocking DNS work running during Tokio runtime teardown.
+    h.seed_config(
+        r#"{"version":1,"proxy":{"port":0,"api_key":"testkey","idle_probe":{"enabled":false}},"accounts":[{"name":"fake","type":"apikey","api_key":"sk-ant-test"}]}"#,
+    );
 
-        let mut cmd = h.cmd();
-        cmd.arg("server")
-            .arg("--no-tui")
-            .env("LLMUX_SHUTDOWN_DRAIN_DEADLINE_SECS", "1")
-            .env("RUST_LOG", "info")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("spawn llmux server");
-        let stderr = child.stderr.take().expect("child stderr");
-        // Drain stderr on a thread so the child can never block on a full pipe;
-        // collect it for the final assertion.
-        let stderr_lines = std::thread::spawn(move || {
-            let lines = std::io::BufReader::new(stderr).lines();
-            lines.map_while(Result::ok).collect::<Vec<_>>()
-        });
-        (port, child, stderr_lines)
+    let mut cmd = h.cmd();
+    cmd.arg("server")
+        .arg("--no-tui")
+        .env("LLMUX_SHUTDOWN_DRAIN_DEADLINE_SECS", "1")
+        .env("RUST_LOG", "info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = ChildGuard(cmd.spawn().expect("spawn llmux server"));
+    let stderr = child.0.stderr.take().expect("child stderr");
+    // Drain stderr on a thread so the child can never block on a full pipe;
+    // collect it for the final assertion.
+    let (listening, port) = std::sync::mpsc::channel();
+    let stderr_lines = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if let Some((_, port)) = line.split_once("(ANTHROPIC_BASE_URL=http://localhost:") {
+                let port = port.split(')').next().map(str::parse::<u16>);
+                let _ = listening.send(port.expect("a port").expect("a number"));
+            }
+            out.push(line);
+        }
+        out
+    });
+    // The server finds a free port by itself. One that the test looks for can
+    // be taken before the server has it.
+    let Ok(port) = port.recv_timeout(Duration::from_secs(20)) else {
+        let _ = child.0.kill();
+        let joined = stderr_lines.join().expect("stderr thread").join("\n");
+        panic!("the server does not listen\n{joined}");
     };
-    let (mut port, mut child, mut stderr_lines) = start();
 
     // A request that never finishes: declares a 100-byte body, sends 7. The
     // server answers `100 Continue` when it starts to read the body. Without
     // waiting for that, the shutdown can come before the server has seen this
-    // request at all, and then there is nothing to drain. Whoever else answers on
-    // the port, or hangs up, is another test that looks for a free one.
-    let ask = |port: u16| -> std::io::Result<TcpStream> {
-        let mut hang = TcpStream::connect(("127.0.0.1", port))?;
-        hang.write_all(
-            b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n",
-        )?;
-        hang.set_read_timeout(Some(Duration::from_secs(10)))?;
-        let mut interim = [0; 25];
-        hang.read_exact(&mut interim)?;
-        if &interim != b"HTTP/1.1 100 Continue\r\n\r\n" {
-            return Err(std::io::Error::other(interim.escape_ascii().to_string()));
-        }
-        Ok(hang)
-    };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut hang = loop {
-        match ask(port) {
-            Ok(hang) => break hang,
-            Err(err) => assert!(Instant::now() < deadline, "no answer on {port}: {err}"),
-        }
-        // The port can be taken between the probe and the server, which then ends.
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            let said = stderr_lines.join().expect("stderr thread").join("\n");
-            eprintln!("the server ended with {status}, next port\n{said}");
-            (port, child, stderr_lines) = start();
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    // request at all, and then there is nothing to drain.
+    let mut hang = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    hang.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("read timeout");
+    hang.write_all(
+        b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n",
+    )
+    .expect("send the head");
+    let mut interim = [0; 25];
+    hang.read_exact(&mut interim).expect("an interim reply");
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
     hang.write_all(b"partial").expect("send part of the body");
 
     // Ask for shutdown through the control plane, like `llmux stop` does.
@@ -1257,22 +1259,21 @@ fn server_exits_at_the_drain_deadline_with_a_connection_still_open() {
     .expect("send shutdown");
     let mut reply = String::new();
     let _ = ctl.read_to_string(&mut reply);
-    if !reply.starts_with("HTTP/1.1 200") {
-        let _ = child.kill();
-        panic!("shutdown reply: {reply:?}");
-    }
+    assert!(
+        reply.starts_with("HTTP/1.1 200"),
+        "shutdown reply: {reply:?}"
+    );
     let requested_at = Instant::now();
 
     // The PROCESS must exit while `hang` is still open — the deadline is 1s,
     // the settle tail is bounded, so 15s is generous.
     let exit_deadline = requested_at + Duration::from_secs(15);
     let status = loop {
-        if let Some(status) = child.try_wait().expect("try_wait") {
+        if let Some(status) = child.0.try_wait().expect("try_wait") {
             break status;
         }
         if Instant::now() >= exit_deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.0.kill();
             let joined = stderr_lines.join().expect("stderr thread").join("\n");
             panic!("server still alive 15s after shutdown with a hung connection open\n{joined}");
         }
@@ -1397,13 +1398,6 @@ fn islands_connection_cold_start_reads_only_then_authenticates_dashboard() {
     );
     h.seed_config(&format!(r#"{{"version":1,"proxy":{{"port":{port},"idle_probe":{{"enabled":false}}}},"accounts":[]}}"#));
     assert!(!handoff().status.success(), "missing key must fail closed");
-    struct ChildGuard(std::process::Child);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let _server = ChildGuard(
         h.cmd()
             .args(["server", "--no-tui"])
