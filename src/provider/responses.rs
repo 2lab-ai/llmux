@@ -2858,7 +2858,10 @@ mod tests {
             ("codex", ResponsesSseConverter::new(), listed, 2),
             ("grok", grok(), counted.clone(), 3),
         ] {
-            let (converter, events) = run_with(converter, &answer(&items, usage));
+            let mut events = answer(&items, usage);
+            // The client has the first version, so the whole answer keeps it too.
+            events.last_mut().unwrap()["response"]["output"][1]["action"]["sources"] = json!([]);
+            let (converter, events) = run_with(converter, &events);
             let searches = json!({"web_search_requests": billed});
             let end = find(&events, "message_delta");
             assert_eq!(end["usage"]["server_tool_use"], searches);
