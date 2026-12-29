@@ -101,8 +101,7 @@ fn clock(at: SystemTime, offset_secs: i64) -> (u64, u64, u64) {
 }
 
 fn local_secs(at: SystemTime, offset_secs: i64) -> i64 {
-    let epoch = crate::calendar::epoch_secs(at);
-    (epoch as i64).saturating_add(offset_secs)
+    (crate::calendar::epoch_secs(at) as i64).saturating_add(offset_secs)
 }
 
 /// Elapsed seconds with one decimal, for in-flight entries: "3.2s".

@@ -7116,7 +7116,7 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.path().join("llmux.json");
         let state = endpoint_state(&path, vec![oauth_account("a")]);
-        let until = crate::calendar::epoch_secs(SystemTime::now()) + 3 * 86_400;
+        let until = crate::calendar::now_secs() + 3 * 86_400;
 
         let response = save_mode_endpoint(
             State(state.clone()),
@@ -7264,7 +7264,7 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.path().join("llmux.json");
         let state = endpoint_state(&path, vec![oauth_account("a")]);
-        let now = crate::calendar::epoch_secs(SystemTime::now());
+        let now = crate::calendar::now_secs();
         for until in [now - 60, now, (now + 3 * 86_400) * 1000] {
             let response = save_mode_endpoint(
                 State(state.clone()),
@@ -10195,7 +10195,7 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.path().join("llmux.json");
         let (state, before) = pool_write_state(&path);
-        let past = crate::calendar::epoch_secs(SystemTime::now()) - 10;
+        let past = crate::calendar::now_secs() - 10;
         let mut refused: Vec<(&str, Response)> = Vec::new();
         for (label, account, pool, until) in [
             ("unknown pool", "a", "ghost", serde_json::Value::Null),

@@ -34,7 +34,7 @@
 
 use axum::response::{IntoResponse as _, Response};
 use bytes::Bytes;
-use http::{header, Method, StatusCode};
+use http::{header, HeaderMap, Method, StatusCode};
 use serde_json::Value;
 
 use super::raw_io::Exchange;
@@ -415,9 +415,8 @@ pub(crate) async fn adapt(
 
 /// An answer that is an error, in the envelope of the client's protocol: what the
 /// upstream said (credentials masked), the same status, `retry-after` kept. A page
-/// that is no JSON is quoted, as a Messages client gets to read it too. JSON
-/// without a message is not, nor JSON that cannot be parsed (cut off, or nested
-/// too deep): it can be anything.
+/// for people is quoted, as a Messages client gets to read it too. Data without a
+/// message, or that cannot be parsed, is not: it can be anything.
 async fn adapt_error(
     response: Response,
     native: &NativeInput,
@@ -425,14 +424,13 @@ async fn adapt_error(
 ) -> Response {
     let status = response.status();
     let retry = response.headers().get(header::RETRY_AFTER).cloned();
-    let content_type = response.headers().get(header::CONTENT_TYPE);
-    let json = content_type.is_some_and(|t| t.to_str().is_ok_and(is_json));
+    let page_for_people = is_for_people(response.headers());
     let received = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
         .unwrap_or_default();
     let page = serde_json::from_slice::<Value>(&received).map_err(|_| {
         let page = String::from_utf8_lossy(&received);
-        let quoted = if json { 0 } else { 2000 };
+        let quoted = if page_for_people { 2000 } else { 0 };
         page.trim().chars().take(quoted).collect::<String>()
     });
     let detail = match &page {
@@ -463,11 +461,15 @@ async fn adapt_error(
     out
 }
 
-/// Whether a `content-type` names JSON (`application/json`, `text/json`,
-/// `…/problem+json`), whatever its case and its parameters.
-fn is_json(content_type: &str) -> bool {
-    let kind = content_type.split(';').next().unwrap_or_default();
-    kind.trim().to_ascii_lowercase().ends_with("json")
+/// Whether a body is text or HTML by its `content-type`, or says nothing. All the
+/// rest is data for programs.
+fn is_for_people(headers: &HeaderMap) -> bool {
+    let Some(kind) = headers.get(header::CONTENT_TYPE) else {
+        return true;
+    };
+    let kind = kind.to_str().unwrap_or_default().to_ascii_lowercase();
+    let kind = kind.split(';').next().unwrap_or_default().trim();
+    kind.starts_with("text/") && kind != "text/json"
 }
 
 #[cfg(test)]
@@ -943,7 +945,12 @@ mod tests {
         let as_json = "application/json; charset=utf-8";
         let as_text = "text/plain; name=quota.json";
         for (id, (kind, said, message, code)) in [
-            (as_json, coded.to_string(), "Too big.", too_long.clone()),
+            (
+                "Application/Problem+JSON",
+                coded.to_string(),
+                "Too big.",
+                too_long.clone(),
+            ),
             (
                 as_json,
                 json!({"error":{"message":"Prompt is too long."}}).to_string(),
@@ -976,7 +983,7 @@ mod tests {
                 Value::Null,
             ),
             (
-                "Application/Problem+JSON",
+                "application/json-seq",
                 format!(r#"["internal",{}1{}]"#, "[".repeat(130), "]".repeat(130)),
                 nameless,
                 Value::Null,
