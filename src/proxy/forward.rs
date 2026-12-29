@@ -22,7 +22,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use axum::response::{IntoResponse as _, Response};
 use bytes::Bytes;
@@ -38,6 +38,7 @@ use super::server::AppState;
 use super::sse::{self, SseTransform as _};
 use super::threads;
 use super::uplink::{Priority, SendError};
+use crate::calendar::now_ms;
 use crate::catalog::PICKER_ROWS as CONTEXT_ROWS;
 use crate::config::AccountCredential;
 use crate::provider::{
@@ -2718,15 +2719,8 @@ pub(super) fn refreshable_expiry(credential: &AccountCredential) -> Option<u64> 
     }
 }
 
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
 pub(super) fn expiring_soon(expires_at_ms: u64) -> bool {
-    expires_at_ms <= now_epoch_ms().saturating_add(REFRESH_AHEAD_MS)
+    expires_at_ms <= now_ms().saturating_add(REFRESH_AHEAD_MS)
 }
 
 #[derive(Clone)]
@@ -3104,7 +3098,7 @@ async fn install_tokens(
     let installed = tokio::task::spawn_blocking(move || {
         let _config_write = crate::config::write_lock();
         // One timestamp, so pool and file agree on "refreshed N ago".
-        let refreshed_at_ms = now_epoch_ms();
+        let refreshed_at_ms = now_ms();
         let refresh_token = tokens.refresh_token.as_deref();
         let fresh = loop {
             let (mut fresh, held) = pool.credential_with_fingerprint(&id)?;
@@ -4815,7 +4809,7 @@ mod tests {
     }
 
     fn far_future_ms() -> u64 {
-        crate::calendar::now_ms() + 3_600_000
+        now_ms() + 3_600_000
     }
 
     /// `headers` as they leave for the Anthropic API.
@@ -7118,7 +7112,7 @@ mod tests {
             vec![oauth_account("a", "at-a")],
         );
         let params = state.select_params();
-        let recorded_at = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let recorded_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         // The exact call the sweep path makes on a retry-after-less 429.
         state.pool.record_429_classified(
             &AccountId("a".into()),
@@ -8723,7 +8717,7 @@ mod tests {
     async fn gemini_token_still_good_serves_without_an_oauth_client() {
         let shared = MockShared::default();
         let upstream = spawn_mock(shared.clone()).await;
-        let state = unconfigured_gemini_state(&upstream, now_epoch_ms() + 60_000);
+        let state = unconfigured_gemini_state(&upstream, now_ms() + 60_000);
 
         let _ = forward(&state, gemini_request()).await;
 

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
@@ -21,6 +21,7 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::oneshot;
 
 use super::{refresh, AuthError};
+use crate::calendar::now_ms;
 
 /// OAuth client id used by Claude Code / teamclaude.
 pub const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -565,13 +566,6 @@ impl TokenResponse {
                 .map(|secs| now_ms().saturating_add(secs.saturating_mul(1000))),
         }
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 /// Normalize an `expires_at` that may arrive in seconds OR milliseconds:

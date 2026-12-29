@@ -115,7 +115,7 @@ pub(super) async fn ready(
                     context: Some("refresh".into()),
                     message: format!("{account}: {message}"),
                 });
-                if expires_at_ms <= now_epoch_ms() {
+                if expires_at_ms <= now_ms() {
                     return Err(Box::new(bad_gateway(state, ctx, account, &message)));
                 }
             }
