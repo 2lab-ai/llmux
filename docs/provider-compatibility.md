@@ -845,7 +845,7 @@ headers at all, so their **presence** is the signal:
 | Header | Meaning |
 | --- | --- |
 | `X-Llmux-Omitted-Fields` | fields that were **not** sent upstream (e.g. `max_tokens` on Codex and Gemini, `thinking`, `thinking_config`, `server_tools`) |
-| `X-Llmux-Compatibility-Warnings` | the omissions plus semantic caveats (e.g. `max_tokens_semantics` on Grok) |
+| `X-Llmux-Compatibility-Warnings` | the omissions plus semantic caveats (e.g. `max_tokens_semantics` on Grok, `web_search.blocked_domains` on Codex) |
 | `X-Llmux-Token-Count: estimate` | local reference estimate, not a measured provider count |
 
 Two ways to act on them:

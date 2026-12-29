@@ -24,15 +24,20 @@ impl Search {
     /// `None` for `open_page` and `find_in_page`: they go on in a page that a
     /// search found.
     pub(super) fn read(item: usize, received: u64, value: &Value) -> Option<Self> {
-        let action = &value["action"];
-        if value["type"] != "web_search_call" || action["type"] != "search" {
+        let (action, status) = (&value["action"], value["status"].as_str());
+        let completed = status == Some("completed");
+        // A call can end before it has an action.
+        let search = match action["type"].as_str() {
+            Some(kind) => kind == "search",
+            None => status.is_some() && !completed,
+        };
+        if value["type"] != "web_search_call" || !search {
             return None;
         }
         // Anthropic's ids have letters, digits and `_` only.
         let id = value["id"].as_str().unwrap_or_default();
         let id = id.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
         let id = format!("{SEARCH_ID_PREFIX}{item}_{id}");
-        let completed = value["status"] == "completed";
         let pages = action["sources"].as_array().into_iter().flatten();
         let content = if completed {
             pages.filter_map(page).collect()

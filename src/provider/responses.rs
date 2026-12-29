@@ -837,11 +837,8 @@ impl ResponsesSseConverter {
             let search = Search::read(id, self.events_seen, item);
             if let Some(search) = search.filter(|_| !known) {
                 self.searches.push(search);
-                // At once, so that the client shows it while the model reads on.
-                if self.open_pos.is_none() && self.next_pending().is_none() {
-                    self.ensure_started(out);
-                    self.write_searches(out, self.blocks.len());
-                }
+                self.ensure_started(out);
+                self.flush_pending(out);
             }
             return if item["type"].is_string() {
                 Ok(()) // Unsupported but still owns its addresses.
@@ -1318,6 +1315,8 @@ impl ResponsesSseConverter {
         }
         while self.open_pos.is_none() {
             let Some(pos) = self.next_pending() else {
+                // The client shows them while the model reads on.
+                self.write_searches(out, self.blocks.len());
                 return;
             };
             if self.awaiting_confirmation(pos) {
@@ -2752,7 +2751,7 @@ mod tests {
     /// time, each with a start, its deltas and a stop under one index.
     fn streamed_content(events: &[(String, Value)]) -> Vec<Value> {
         let mut content: Vec<Value> = Vec::new();
-        let mut open = None;
+        let (mut open, mut input) = (None, String::new());
         for (kind, event) in events {
             match kind.as_str() {
                 "content_block_start" => {
@@ -2761,24 +2760,26 @@ mod tests {
                     content.push(event["content_block"].clone());
                 }
                 "content_block_delta" => {
-                    let block = &mut content[open.expect("an open block")];
-                    let delta = &event["delta"];
+                    let open = open.expect("an open block");
+                    assert_eq!(event["index"], open);
+                    let (block, delta) = (&mut content[open], &event["delta"]);
                     match delta["type"].as_str().unwrap() {
                         "text_delta" => {
                             let text = [&block["text"], &delta["text"]];
                             block["text"] = json!(text.map(|t| t.as_str().unwrap()).concat());
                         }
-                        "input_json_delta" => {
-                            assert_eq!(block["input"], json!({}));
-                            let input = delta["partial_json"].as_str().unwrap();
-                            block["input"] = serde_json::from_str(input).unwrap();
-                        }
+                        "input_json_delta" => input += delta["partial_json"].as_str().unwrap(),
                         other => panic!("{other}"),
                     }
-                    assert_eq!(event["index"].as_u64(), open.map(|open| open as u64));
                 }
                 "content_block_stop" => {
-                    assert_eq!(event["index"].as_u64(), open.take().map(|open| open as u64));
+                    let open = open.take().expect("an open block");
+                    assert_eq!(event["index"], open);
+                    if !input.is_empty() {
+                        assert_eq!(content[open]["input"], json!({}));
+                        content[open]["input"] = serde_json::from_str(&input).unwrap();
+                        input.clear();
+                    }
                 }
                 _ => {}
             }
@@ -2821,7 +2822,7 @@ mod tests {
             search_item("ws-2", "completed", page),
             said("m-2", "One says yes."),
             search_item("ws-3", "completed", second),
-            search_item("ws-4", "failed", json!({"type": "search", "query": "d"})),
+            search_item("ws-4", "failed", Value::Null),
             said("m-3", "Two agrees."),
         ];
         let text = |text: &str| json!({"type": "text", "text": text});
@@ -2832,122 +2833,135 @@ mod tests {
             &search_blocks("srvtoolu_llmux_1_ws_1", "a; b", Some(one)),
             &[text("One says yes.")],
             &search_blocks("srvtoolu_llmux_4_ws_3", "c", Some(two)),
-            &search_blocks("srvtoolu_llmux_5_ws_4", "d", None),
+            &search_blocks("srvtoolu_llmux_5_ws_4", "", None),
             &[text("Two agrees.")],
         ]
         .concat();
         let (mut counted, listed) = (usage_fixture(), usage_fixture());
         counted["num_server_side_tools_used"] = json!(3);
-        for (tag, usage, billed) in [("codex", listed, 2), ("grok", counted, 3)] {
-            for shown in [items.len(), items.len() - 1] {
-                let converter = ResponsesSseConverter::new().with_tag(tag);
-                let events = answer(&items[..shown], usage.clone());
-                let (converter, events) = run_with(converter, &events);
-                let searches = json!({"web_search_requests": billed});
-                let end = find(&events, "message_delta");
-                assert_eq!(end["usage"]["server_tool_use"], searches);
-                assert_eq!(converter.usage().web_search_requests, Some(billed));
-                let expected = &expected[..shown + 2];
-                assert_eq!(streamed_content(&events), expected, "{tag}");
-                let message = converter.into_message_json().unwrap();
-                assert_eq!(message["content"], json!(expected), "{tag}");
-                assert_eq!(message["usage"]["server_tool_use"], searches);
-            }
+        let grok = || ResponsesSseConverter::new().with_tag("grok");
+        for (tag, converter, usage, billed) in [
+            ("codex", ResponsesSseConverter::new(), listed, 2),
+            ("grok", grok(), counted.clone(), 3),
+        ] {
+            let (converter, events) = run_with(converter, &answer(&items, usage));
+            let searches = json!({"web_search_requests": billed});
+            let end = find(&events, "message_delta");
+            assert_eq!(end["usage"]["server_tool_use"], searches);
+            assert_eq!(converter.usage().web_search_requests, Some(billed));
+            assert_eq!(streamed_content(&events), expected, "{tag}");
+            let message = converter.into_message_json().unwrap();
+            assert_eq!(message["content"], json!(expected), "{tag}");
+            assert_eq!(message["usage"]["server_tool_use"], searches);
         }
         let (converter, events) = run(&answer(&items[..1], usage_fixture()));
         assert_eq!(converter.usage().web_search_requests, None);
         assert!(find(&events, "message_delta")["usage"]["server_tool_use"].is_null());
-        // The searches of an answer count without its tokens too.
-        let (converter, _) = run(&answer(&items[1..2], Value::Null));
-        assert_eq!(converter.usage().web_search_requests, Some(1));
+        // xAI also bills a page that the model opens without a search.
+        let (converter, events) = run_with(grok(), &answer(&items[2..3], counted));
+        assert_eq!(converter.usage().web_search_requests, Some(3));
+        assert_eq!(streamed_content(&events), [Value::Null; 0]);
     }
 
-    /// Claude Code shows the searches of a running answer.
+    /// Claude Code shows the searches of a running answer. What began before a
+    /// search still goes first: Grok can begin an item before it ends another.
     #[test]
-    fn a_search_is_with_the_client_as_soon_as_it_is_done() {
-        let action = json!({"type": "search", "query": "a", "sources": []});
-        let items = [search_item("ws-1", "completed", action)];
-        let mut converter = ResponsesSseConverter::new();
-        let mut shown = Vec::new();
-        for value in answer(&items, usage_fixture()) {
-            let sent = parse_events(converter.on_event(&event(&value)));
-            shown.push(
-                sent.iter()
-                    .filter(|(k, _)| k == "content_block_start")
-                    .count(),
-            );
-        }
-        assert_eq!(shown, [0, 2, 0]);
-    }
-
-    /// Grok can begin an item before the one in front of it has ended.
-    #[test]
-    fn a_search_waits_for_what_began_before_it() {
+    fn a_search_is_shown_when_all_before_it_has_ended() {
         let said = |id: &str| json!({"type": "message", "id": id, "content": [{"type": "output_text", "text": id}]});
-        let call = json!({"type": "function_call", "id": "fc", "call_id": "c", "name": "f", "arguments": "{}"});
+        let call = json!({"type": "function_call", "id": "fc", "call_id": "c", "name": "f", "arguments": "{}", "status": "completed"});
         let action = json!({"type": "search", "query": "a", "sources": []});
         let search = search_item("ws", "completed", action);
-        let mut found = search_blocks("srvtoolu_llmux_ID_ws", "a", None);
-        found[1]["content"] = json!([]);
         let text = |text: &str| json!({"type": "text", "text": text});
         let tool = json!({"type": "tool_use", "id": "c", "name": "f", "input": {}});
-        for (items, order, front) in [
+        // Each step with the number of blocks that begin at it.
+        for (items, steps, others) in [
+            (
+                vec![search.clone(), said("last")],
+                "added 0: 0, done 0: 2, added 1: 1, done 1: 0, end: 0",
+                vec![text("last")],
+            ),
             // The text is still open.
             (
                 vec![said("one"), search.clone(), said("last")],
-                "added 0, delta 0, added 1, done 1, done 0, added 2, done 2",
-                vec![text("one")],
+                "added 0: 1, delta 0: 0, added 1: 0, done 1: 0, done 0: 2, added 2: 1, done 2: 0, end: 0",
+                vec![text("one"), text("last")],
             ),
             // The call is still open, and the text waits for its end.
             (
-                vec![call, said("one"), search, said("last")],
-                "added 0, added 1, delta 1, added 2, done 2, done 0, done 1, added 3, done 3",
-                vec![tool, text("one")],
+                vec![call, said("one"), search.clone(), said("last")],
+                "added 0: 1, added 1: 0, delta 1: 0, added 2: 0, done 2: 0, done 0: 1, done 1: 2, added 3: 1, done 3: 0, end: 0",
+                vec![tool, text("one"), text("last")],
+            ),
+            // Only the last event ends the text.
+            (
+                vec![said("one"), search],
+                "added 0: 1, delta 0: 0, added 1: 0, done 1: 0, end: 2",
+                vec![text("one")],
             ),
         ] {
-            let mut events: Vec<Value> = order
-                .split(", ")
-                .map(|step| {
-                    let (kind, at) = step.split_once(' ').unwrap();
-                    let mut item = items[at.parse::<usize>().unwrap()].clone();
-                    if kind == "delta" {
-                        return json!({"type": "response.output_text.delta", "item_id": item["id"],
-                                      "content_index": 0, "delta": item["content"][0]["text"]});
+            let mut converter = ResponsesSseConverter::new();
+            let mut sent = Vec::new();
+            for step in steps.split(", ") {
+                let (step, begun) = step.split_once(": ").unwrap();
+                let (kind, at) = step.split_once(' ').unwrap_or((step, "0"));
+                let at = at.parse::<usize>().unwrap();
+                let mut item = items[at].clone();
+                let value = match kind {
+                    "end" => json!({"type": "response.completed",
+                        "response": {"status": "completed", "usage": usage_fixture()}}),
+                    "delta" => json!({"type": "response.output_text.delta", "item_id": item["id"],
+                        "output_index": at, "content_index": 0, "delta": item["content"][0]["text"]}),
+                    _ => {
+                        if kind == "added" {
+                            let item = item.as_object_mut().unwrap();
+                            item.retain(|key, _| ["type", "id", "call_id", "name"].contains(&&**key));
+                        }
+                        json!({"type": format!("response.output_item.{kind}"), "output_index": at, "item": item})
                     }
-                    if kind == "added" {
-                        let item = item.as_object_mut().unwrap();
-                        item.retain(|key, _| ["type", "id", "call_id", "name"].contains(&&**key));
-                    }
-                    json!({"type": format!("response.output_item.{kind}"), "item": item})
-                })
-                .collect();
-            events.push(json!({"type": "response.completed",
-                "response": {"status": "completed", "output": items, "usage": usage_fixture()}}));
-            let (converter, events) = run(&events);
-            let at = front.len().to_string();
-            let found: Vec<Value> = found
-                .iter()
-                .map(|block| serde_json::from_str(&block.to_string().replace("ID", &at)).unwrap())
-                .collect();
-            let expected = [front, found, vec![text("last")]].concat();
-            assert_eq!(streamed_content(&events), expected, "{order}");
+                };
+                let events = parse_events(converter.on_event(&event(&value)));
+                let starts = events.iter().filter(|(k, _)| k == "content_block_start");
+                assert_eq!(starts.count().to_string(), begun, "{step} of {steps}");
+                sent.extend(events);
+            }
+            let at = items.iter().position(|item| item["id"] == "ws").unwrap();
+            let id = format!("srvtoolu_llmux_{at}_ws");
+            let mut found = search_blocks(&id, "a", None);
+            found[1]["content"] = json!([]);
+            let expected = [&others[..at], &found, &others[at..]].concat();
+            assert_eq!(streamed_content(&sent), expected, "{steps}");
             let message = converter.into_message_json().unwrap();
-            assert_eq!(message["content"], json!(expected), "{order}");
+            assert_eq!(message["content"], json!(expected), "{steps}");
         }
     }
 
+    /// An answer can end before its searches do.
     #[test]
-    fn a_search_that_the_output_limit_cut_off_is_no_result() {
-        let done = search_item("ws-1", "completed", json!({"type": "search", "query": "a"}));
-        let cut = search_item("ws-2", "searching", json!({"type": "search", "query": "b"}));
-        let mut events = answer(std::slice::from_ref(&done), Value::Null);
+    fn the_last_event_can_be_the_first_with_a_search() {
+        let action = |query: &str| json!({"type": "search", "query": query});
+        let mut whole = search_item("ws-1", "completed", action("a"));
+        whole["action"]["sources"] = json!([{"url": "https://one.example", "title": "One"}]);
+        let cut = search_item("ws-2", "searching", action("b"));
+        let begun = search_item("ws-3", "in_progress", Value::Null);
+        let mut events = answer(&[whole, cut, begun], Value::Null);
+        events.retain(|event| event["type"] != "response.output_item.done");
         let mut end = incomplete_event(Some("max_output_tokens"));
-        end["response"]["output"] = json!([done, cut]);
-        *events.last_mut().unwrap() = end;
+        // The searches of an answer count without its tokens too.
+        end["response"]["usage"] = Value::Null;
+        let last = events.last_mut().unwrap();
+        end["response"]["output"] = last["response"]["output"].take();
+        *last = end;
         let (converter, events) = run(&events);
-        let mut found = search_blocks("srvtoolu_llmux_0_ws_1", "a", None);
-        found[1]["content"] = json!([]);
-        let expected = [found, search_blocks("srvtoolu_llmux_1_ws_2", "b", None)].concat();
+        let expected = [
+            search_blocks(
+                "srvtoolu_llmux_0_ws_1",
+                "a",
+                Some(["https://one.example", "One"]),
+            ),
+            search_blocks("srvtoolu_llmux_1_ws_2", "b", None),
+            search_blocks("srvtoolu_llmux_2_ws_3", "", None),
+        ]
+        .concat();
         assert_eq!(streamed_content(&events), expected);
         assert_eq!(converter.usage().web_search_requests, Some(1));
         let message = converter.into_message_json().unwrap();

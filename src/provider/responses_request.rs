@@ -189,7 +189,7 @@ fn accepted_image_media_types(flavor: ResponsesFlavor) -> String {
 /// `omitted_fields` names the request fields that are NOT forwarded;
 /// `warnings` is the superset the proxy reports: every omitted field plus
 /// semantic caveats that omit nothing (`max_tokens_semantics` on grok,
-/// `system_message_as_user` on gemini).
+/// `web_search.blocked_domains` on codex, `system_message_as_user` on gemini).
 /// Both are sorted and deduped so the header value is stable across requests.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompatibilityReport {
@@ -1544,6 +1544,8 @@ struct Tools {
     deferred: HashMap<String, VecDeque<Value>>,
     /// The names of the ready and of the loaded ones.
     callable: HashSet<String>,
+    /// The name of the search that the backend runs.
+    hosted: Option<String>,
 }
 
 impl Tools {
@@ -1575,21 +1577,29 @@ fn not_a_tool(path: &str, name: &str) -> ProviderError {
 
 /// Anthropic's `web_search_*` tool, which its servers run, as the search that
 /// the servers of the backend run.
-fn hosted_search(tool: &Value, flavor: ResponsesFlavor) -> Value {
+fn hosted_search(tool: &Value, flavor: ResponsesFlavor, report: &mut CompatibilityReport) -> Value {
     let given = |field: &str| tool.get(field).filter(|value| !value.is_null());
-    let blocked = match flavor {
-        ResponsesFlavor::Codex => "blocked_domains",
-        ResponsesFlavor::Grok => "excluded_domains",
-    };
     let mut search = json!({"type": "web_search"});
     if let Some(domains) = given("allowed_domains") {
         search["filters"]["allowed_domains"] = domains.clone();
     }
     if let Some(domains) = given("blocked_domains") {
+        let blocked = match flavor {
+            ResponsesFlavor::Codex => {
+                // OpenAI's guide has the field, the types of its SDK do not.
+                report.warn("web_search.blocked_domains");
+                "blocked_domains"
+            }
+            ResponsesFlavor::Grok => "excluded_domains",
+        };
         search["filters"][blocked] = domains.clone();
     }
     if let Some(place) = given("user_location") {
         search["user_location"] = place.clone();
+    }
+    if given("max_uses").is_some() {
+        // No field for it is verified on either backend.
+        report.omit("web_search.max_uses");
     }
     search
 }
@@ -1614,6 +1624,7 @@ fn convert_tools(
         .as_array()
         .ok_or_else(|| invalid("tools", "expected an array"))?;
     let (mut ready, mut deferred) = (Vec::new(), Vec::new());
+    let mut hosted = None;
     let mut searched_upstream = false;
     for (index, tool) in tools.iter().enumerate() {
         let path = format!("tools[{index}]");
@@ -1640,11 +1651,8 @@ fn convert_tools(
                 )
             })?;
         if kind.starts_with("web_search_") {
-            // No field for it is verified on either backend.
-            if tool.get("max_uses").is_some_and(|max| !max.is_null()) {
-                report.omit("web_search.max_uses");
-            }
-            ready.push((name, hosted_search(tool, flavor)));
+            hosted = Some(name.to_owned());
+            ready.push((name, hosted_search(tool, flavor, report)));
             continue;
         }
         let mut function = Map::new();
@@ -1681,7 +1689,10 @@ fn convert_tools(
     if searched_upstream {
         ready.append(&mut deferred);
     }
-    let mut tools = Tools::default();
+    let mut tools = Tools {
+        hosted,
+        ..Tools::default()
+    };
     for (name, function) in ready {
         tools.callable.insert(name.to_owned());
         tools.ready.push(function);
@@ -1751,7 +1762,7 @@ fn convert_tool_choice(
             if !tools.callable.contains(name) {
                 return Err(not_a_tool("tool_choice.name", name));
             }
-            if name == "web_search" && tools.ready.iter().any(is_hosted_search) {
+            if tools.hosted.as_deref() == Some(name) {
                 tools.ready.retain(is_hosted_search);
                 input.retain(|item| item["type"] != "additional_tools");
                 json!("required")
@@ -2952,9 +2963,11 @@ mod tests {
             json!({"messages": [{"role": "user", "content": "hi"}], "tools": [tool]})
         };
         let place = json!({"type": "approximate", "country": "KR"});
-        for (flavor, blocked, asked) in
-            [(Codex, "blocked_domains", 2), (Grok, "excluded_domains", 1)]
-        {
+        let warned = ["web_search.blocked_domains"];
+        for (flavor, blocked, asked, unproven) in [
+            (Codex, "blocked_domains", 2, &warned[..]),
+            (Grok, "excluded_domains", 1, &[]),
+        ] {
             let body = search(json!({"max_uses": 8, "user_location": null}));
             let upstream = build(&body, flavor);
             assert_eq!(upstream["tools"], json!([{"type": "web_search"}]));
@@ -2977,6 +2990,9 @@ mod tests {
             let body = search(json!({"blocked_domains": ["b.example"]}));
             let filters = &build(&body, flavor)["tools"][0]["filters"];
             assert_eq!(filters, &json!({blocked: ["b.example"]}));
+            let report = report(&body, flavor);
+            assert_eq!(report.omitted_fields, [""; 0]);
+            assert_eq!(report.warnings, unproven);
         }
     }
 
@@ -3001,7 +3017,8 @@ mod tests {
             assert_eq!(forced["input"], free["input"]);
             // The client's own tool of that name stays a function.
             let mut own = tool_body(body["tool_choice"].take());
-            own["tools"] = json!([{"name": "web_search"}]);
+            let other = json!({"type": "web_search_20250305", "name": "lookup"});
+            own["tools"] = json!([{"name": "web_search"}, other]);
             let choice = json!({"type": "function", "name": "web_search"});
             assert_eq!(build(&own, flavor)["tool_choice"], choice);
         }
