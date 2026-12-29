@@ -14,7 +14,8 @@ Kirigami.ApplicationWindow {
     readonly property var connection: uiState.connection || ({})
     readonly property var windowState: uiState.window || ({})
     readonly property string selectedSurface: uiState.navigation || "usage"
-    readonly property int totalInFlight: inFlightTotal(windowState.provider_in_flight)
+    readonly property var inFlight: IslandValues.inFlight(windowState.provider_in_flight)
+    readonly property int totalInFlight: inFlight.reduce((total, provider) => total + provider.count, 0)
     readonly property bool trayNeedsAttention: healthNeedsAttention()
     readonly property bool trayAvailable: trayLoader.item !== null
         && trayLoader.item.available === true
@@ -325,26 +326,9 @@ Kirigami.ApplicationWindow {
         }
     }
 
-    function providerCount(provider) {
-        var counts = windowState.provider_in_flight
-        if (counts === null || typeof counts !== "object")
-            return 0
-        var count = Number(counts[provider])
-        return isFinite(count) && count > 0 ? Math.floor(count) : 0
-    }
-
-    function inFlightTotal(counts) {
-        var total = 0
-        if (counts === null || typeof counts !== "object")
-            return total
-        for (var provider in counts) {
-            if (!Object.prototype.hasOwnProperty.call(counts, provider))
-                continue
-            var count = Number(counts[provider])
-            if (isFinite(count) && count > 0)
-                total += count
-        }
-        return total
+    function providerCount(name) {
+        const running = inFlight.find(provider => provider.name === name)
+        return running ? running.count : 0
     }
 
     function connectionLabel() {
@@ -353,36 +337,6 @@ Kirigami.ApplicationWindow {
         if (uiState.lifecycle === "starting")
             return qsTr("Connecting")
         return qsTr("Offline")
-    }
-
-    function providerDisplayName(provider) {
-        switch (String(provider).toLowerCase()) {
-        case "claude": return qsTr("Claude")
-        case "codex": return qsTr("Codex")
-        case "grok": return qsTr("Grok")
-        case "gemini": return qsTr("Gemini")
-        case "api": return qsTr("API")
-        default: return String(provider)
-        }
-    }
-
-    function providerInFlightSummary() {
-        var counts = windowState.provider_in_flight
-        var providers = []
-        if (counts !== null && typeof counts === "object") {
-            var keys = Object.keys(counts).sort()
-            for (var index = 0; index < keys.length; index += 1) {
-                var count = Number(counts[keys[index]])
-                if (isFinite(count) && count >= 0) {
-                    providers.push(qsTr("%1 %2")
-                        .arg(providerDisplayName(keys[index]))
-                        .arg(Math.floor(count)))
-                }
-            }
-        }
-        if (providers.length > 0)
-            return providers.join(" · ")
-        return qsTr("No provider grouping available")
     }
 
     function healthNeedsAttention() {
@@ -418,7 +372,7 @@ Kirigami.ApplicationWindow {
 
     function trayTooltip() {
         return qsTr("llmux Islands\nProviders: %1\nTotal: %2 in flight\nStatus: %3")
-            .arg(providerInFlightSummary())
+            .arg(IslandValues.inFlightText(inFlight))
             .arg(totalInFlight)
             .arg(trayStatusText())
     }
@@ -692,7 +646,7 @@ Kirigami.ApplicationWindow {
                 }
                 Platform.MenuItem {
                     text: qsTr("Providers: %1 · Total: %2")
-                        .arg(root.providerInFlightSummary())
+                        .arg(IslandValues.inFlightText(root.inFlight))
                         .arg(root.totalInFlight)
                     enabled: false
                 }
