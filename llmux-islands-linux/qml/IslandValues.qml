@@ -41,13 +41,12 @@ QtObject {
     }
 
     function inFlightText(providers) {
-        if (providers.length === 0)
-            return qsTr("No provider grouping available")
         const names = {
             claude: qsTr("Claude"), codex: qsTr("Codex"), grok: qsTr("Grok"),
             gemini: qsTr("Gemini"), api: qsTr("API")
         }
         return providers.map(provider => qsTr("%1 %2")
                 .arg(names[provider.name] || provider.name).arg(provider.count)).join(" · ")
+                || qsTr("No provider grouping available")
     }
 }

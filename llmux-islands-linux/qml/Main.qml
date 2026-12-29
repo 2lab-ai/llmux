@@ -327,8 +327,7 @@ Kirigami.ApplicationWindow {
     }
 
     function providerCount(name) {
-        const running = inFlight.find(provider => provider.name === name)
-        return running ? running.count : 0
+        return inFlight.find(provider => provider.name === name)?.count ?? 0
     }
 
     function connectionLabel() {
