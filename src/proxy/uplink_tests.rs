@@ -442,6 +442,16 @@ async fn a_request_that_was_already_compressed_goes_out_plain_too() {
     }
 }
 
+/// The answer to a compressed request can come after a later one was refused.
+#[test]
+fn a_late_success_does_not_undo_a_refusal() {
+    let uplinks = uplinks(Duration::from_secs(5));
+    let shown = [true, true, false, true, false];
+    let new = shown.map(|takes_zstd| uplinks.learn(takes_zstd));
+    assert_eq!(new, [true, false, true, false, false]);
+    assert_eq!(*lock(&uplinks.takes_zstd), Some(false));
+}
+
 /// Over a line that carries 400 KB per second for all requests together.
 #[tokio::test]
 async fn large_requests_take_turns_over_http2() {

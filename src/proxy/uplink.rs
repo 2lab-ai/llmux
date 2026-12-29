@@ -77,7 +77,7 @@ pub struct Uplinks {
     /// The upstream that gets compressed requests: OpenAI's own for Codex. The Codex
     /// CLI compresses for that one by default (0.179.0, `EnableRequestCompression`).
     zstd: String,
-    /// Whether it takes them, by the last answer that shows it.
+    /// Whether it takes them, once an answer has shown it ([`Self::learn`]).
     takes_zstd: Mutex<Option<bool>>,
 }
 
@@ -120,7 +120,7 @@ impl Uplinks {
             .send_body(endpoint, &packed, small.into(), priority, sent)
             .await?;
         let status = response.status();
-        if status.is_success() && lock(&self.takes_zstd).replace(true) != Some(true) {
+        if status.is_success() && self.learn(true) {
             tracing::info!(endpoint, "the upstream takes compressed requests");
         }
         // A 415 says that the request was not read, a 400 or 422 can mean it as long
@@ -133,10 +133,21 @@ impl Uplinks {
         // It would keep its place on a connection that takes one request at a time.
         drop(response);
         let plain = self.send_body(endpoint, req, body, priority, sent).await?;
-        if plain.status().is_success() && lock(&self.takes_zstd).replace(false) != Some(false) {
+        if plain.status().is_success() && self.learn(false) {
             tracing::warn!(endpoint, %status, "the upstream refused a compressed request, sending all of them plain from now on");
         }
         Ok(plain)
+    }
+
+    /// Remember what an answer shows about compressed requests. `true` when that is
+    /// new. A refusal stays: a success that comes after it is an older one.
+    fn learn(&self, takes_zstd: bool) -> bool {
+        let mut known = lock(&self.takes_zstd);
+        let new = !matches!(*known, Some(false)) && *known != Some(takes_zstd);
+        if new {
+            *known = Some(takes_zstd);
+        }
+        new
     }
 
     /// Send `body` with the rest of `req` when it is its turn, and set `sent` to that
