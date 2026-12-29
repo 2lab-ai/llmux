@@ -11,7 +11,8 @@ pub(crate) const SEARCH_ID_PREFIX: &str = "srvtoolu_llmux_";
 pub(super) struct Search {
     /// The output item it came as.
     pub(super) item: usize,
-    pub(super) failed: bool,
+    /// It can also fail, or the answer ends in the middle of it.
+    pub(super) completed: bool,
     /// A `server_tool_use` and its `web_search_tool_result`.
     pub(super) blocks: [Value; 2],
     /// The position of the block it was written in front of.
@@ -30,16 +31,16 @@ impl Search {
         let id = value["id"].as_str().unwrap_or_default();
         let id = id.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
         let id = format!("{SEARCH_ID_PREFIX}{id}");
-        let failed = value["status"] == "failed";
+        let completed = value["status"] == "completed";
         let pages = action["sources"].as_array().into_iter().flatten();
-        let content = if failed {
-            json!({"type": "web_search_tool_result_error", "error_code": "unavailable"})
-        } else {
+        let content = if completed {
             pages.filter_map(page).collect()
+        } else {
+            json!({"type": "web_search_tool_result_error", "error_code": "unavailable"})
         };
         Some(Self {
             item,
-            failed,
+            completed,
             blocks: [
                 json!({"type": "server_tool_use", "id": id, "name": "web_search",
                        "input": {"query": query(action)}}),

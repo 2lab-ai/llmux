@@ -452,7 +452,7 @@ fn convert(
     let mut tool_choice = None;
     let mut parallel_tool_calls = None;
     if let Some(choice) = body.get("tool_choice").filter(|v| !v.is_null()) {
-        let (choice, parallel) = convert_tool_choice(choice, &tools, &mut report)?;
+        let (choice, parallel) = convert_tool_choice(choice, &mut tools, &mut input)?;
         tool_choice = choice;
         parallel_tool_calls = parallel;
     }
@@ -1697,12 +1697,12 @@ fn convert_tools(
 /// `auto`→`"auto"`, `any`→`"required"`, `none`→`"none"`,
 /// `tool{name}`→ the flat `{"type":"function","name":…}` selector (live receipt:
 /// answered with a call to exactly that function on codex AND grok).
-/// xAI documents none for its own search. `"required"` means the same as long
-/// as the search is the only tool.
+/// xAI documents none for its own search. A search that has to run goes up as
+/// the only tool, which is what `"required"` then means.
 fn convert_tool_choice(
     choice: &Value,
-    tools: &Tools,
-    report: &mut CompatibilityReport,
+    tools: &mut Tools,
+    input: &mut Vec<Value>,
 ) -> Result<(Option<Value>, Option<bool>), ProviderError> {
     if !choice.is_object() {
         return Err(invalid(
@@ -1752,9 +1752,8 @@ fn convert_tool_choice(
                 return Err(not_a_tool("tool_choice.name", name));
             }
             if name == "web_search" && tools.ready.iter().any(is_hosted_search) {
-                if tools.ready.len() > 1 {
-                    report.warn("tool_choice");
-                }
+                tools.ready.retain(is_hosted_search);
+                input.retain(|item| item["type"] != "additional_tools");
                 json!("required")
             } else {
                 json!({"type": "function", "name": name})
@@ -2947,11 +2946,9 @@ mod tests {
     /// a call that nobody runs, and the search ended without a result.
     #[test]
     fn a_web_search_runs_on_the_servers_of_the_backend() {
-        let search = |fields: Value| {
-            let mut tool = json!({"type": "web_search_20250305", "name": "web_search"});
-            for (field, value) in fields.as_object().unwrap() {
-                tool[field] = value.clone();
-            }
+        let search = |mut tool: Value| {
+            tool["type"] = json!("web_search_20250305");
+            tool["name"] = json!("web_search");
             json!({"messages": [{"role": "user", "content": "hi"}], "tools": [tool]})
         };
         let place = json!({"type": "approximate", "country": "KR"});
@@ -2983,22 +2980,27 @@ mod tests {
         }
     }
 
+    /// "Required" alone would let the model call another tool instead.
     #[test]
-    fn a_forced_web_search_is_a_required_one() {
+    fn a_forced_web_search_is_the_only_tool() {
         for flavor in [Codex, Grok] {
-            let mut body = tool_body(json!({"type": "tool", "name": "web_search"}));
-            body["tools"] = json!([{"type": "web_search_20250305", "name": "web_search"}]);
-            assert_eq!(build(&body, flavor)["tool_choice"], "required");
-            assert!(report(&body, flavor).is_empty());
-            // The model could take the other one.
-            let tools = body["tools"].as_array_mut().unwrap();
-            tools.push(json!({"name": "other"}));
-            assert_eq!(build(&body, flavor)["tool_choice"], "required");
-            assert_eq!(report(&body, flavor).warnings, ["tool_choice"]);
+            // `CronList` is loaded on the way.
+            let mut body = tool_search_request(2);
+            let search = json!({"type": "web_search_20250305", "name": "web_search"});
+            body["tools"].as_array_mut().unwrap().push(search);
+            let free = build(&body, flavor);
+            assert!(free["tools"].as_array().unwrap().len() > 1);
+            body["tool_choice"] = json!({"type": "tool", "name": "web_search"});
+            let forced = build(&body, flavor);
+            assert_eq!(forced["tool_choice"], "required");
+            assert_eq!(forced["tools"], json!([{"type": "web_search"}]));
+            let input = forced["input"].as_array().unwrap();
+            assert!(input.iter().all(|item| item["type"] != "additional_tools"));
             // The client's own tool of that name stays a function.
-            body["tools"] = json!([{"name": "web_search"}]);
+            let mut own = tool_body(body["tool_choice"].take());
+            own["tools"] = json!([{"name": "web_search"}]);
             let choice = json!({"type": "function", "name": "web_search"});
-            assert_eq!(build(&body, flavor)["tool_choice"], choice);
+            assert_eq!(build(&own, flavor)["tool_choice"], choice);
         }
     }
 
