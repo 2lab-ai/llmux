@@ -5,7 +5,6 @@
 //! JSON token endpoint).
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -13,6 +12,7 @@ use serde_json::Value;
 
 use super::oauth::{self, OAuthTokens, PkcePair};
 use super::{refresh, AuthError};
+use crate::calendar::now_ms;
 use crate::config::{AccountConfig, AccountCredential};
 
 /// OAuth client id the codex CLI uses for refresh-token grants AND the
@@ -340,13 +340,6 @@ pub fn codex_account_name(email: Option<&str>, account_id: &str) -> String {
             format!("codex:{prefix}")
         }
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

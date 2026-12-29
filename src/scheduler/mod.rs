@@ -1915,7 +1915,7 @@ impl AccountPool {
     ) -> bool {
         let failure = crate::auth_cause::AuthFailure {
             cause,
-            at_ms: crate::account_history::epoch_ms(SystemTime::now()),
+            at_ms: crate::calendar::now_ms(),
         };
         let mut state = self.write();
         if !state.matches_fingerprint(account, expected) {
@@ -4666,11 +4666,7 @@ mod tests {
         drop(lease);
 
         // The end time passes; nothing else changes yet.
-        let ended = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("after the epoch")
-            .as_secs()
-            - 1;
+        let ended = crate::calendar::now_secs() - 1;
         lend_l_until(Some(ended));
         let snapshot = pool.snapshot();
         assert_eq!(snapshot.current_in(&lane, non_fable), Some(&id("l")));

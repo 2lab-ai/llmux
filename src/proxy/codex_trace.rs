@@ -21,7 +21,7 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
-use crate::calendar::{civil_from_days, split_secs};
+use crate::calendar::{civil_from_days, now_secs, split_secs};
 
 /// First `MAX` bytes of a section, on a UTF-8 char boundary, marked truncated.
 const PREVIEW_BYTES: usize = 2048;
@@ -267,16 +267,10 @@ fn preview(value: Option<&Value>) -> String {
     format!("{}…[truncated {} bytes]", &s[..end], s.len() - end)
 }
 
-/// Wall-clock timestamp as RFC3339-ish UTC (`YYYY-MM-DDTHH:MM:SSZ`). Uses
-/// `SystemTime` like the rest of the wall-clock code; durations stay on the
-/// monotonic `Instant` the request already carries.
+/// Wall-clock timestamp as RFC3339-ish UTC (`YYYY-MM-DDTHH:MM:SSZ`). Durations
+/// stay on the monotonic `Instant` the request already carries.
 fn now_rfc3339() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let (days, h, mi, s) = split_secs(secs);
+    let (days, h, mi, s) = split_secs(now_secs());
     let (y, m, d) = civil_from_days(days as i64);
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
 }

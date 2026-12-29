@@ -701,11 +701,7 @@ pub fn translate_request_with(
     session_id: &str,
     shape: &CodexShape,
 ) -> Result<(Value, bool), ProviderError> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    translate_request_at(body, session_id, shape, now)
+    translate_request_at(body, session_id, shape, crate::calendar::now_secs())
 }
 
 /// The Codex client sends each model's default, which is `low` for every model

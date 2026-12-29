@@ -13,10 +13,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::calendar::{epoch_ms, epoch_secs};
 use crate::logging::LogLine;
 use crate::proxy::server::{AppState, UsageTotals, EVALUATE_TICK};
 use crate::scheduler::select::{self, SelectParams};
@@ -2116,7 +2117,7 @@ impl LogLineDoc {
 /// The same number for as long as this process lives.
 fn started_ms() -> u64 {
     static AT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *AT.get_or_init(crate::proxy::raw_io::now_ms)
+    *AT.get_or_init(crate::calendar::now_ms)
 }
 
 /// One page of the daemon's log (`GET /llmux/logs?after=N`): the lines
@@ -2192,18 +2193,6 @@ pub struct DocMeta {
     /// The named pools of the live routing (`.prd/28`), for
     /// [`DashboardDoc::pools`].
     pub named_pools: BTreeMap<String, crate::config::PoolConfig>,
-}
-
-pub(crate) fn epoch_ms(at: SystemTime) -> u64 {
-    at.duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
-fn epoch_secs(at: SystemTime) -> u64 {
-    at.duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// Derive the status word + blocking reason for one account — shared by

@@ -204,10 +204,7 @@ impl RateDay {
 
     /// The UTC day `at` falls on (day 0 for a pre-epoch clock).
     pub fn of(at: std::time::SystemTime) -> Self {
-        let days = at
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() / 86_400)
-            .unwrap_or(0);
+        let days = crate::calendar::epoch_secs(at) / 86_400;
         Self(u32::try_from(days).unwrap_or(u32::MAX))
     }
 

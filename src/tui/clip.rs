@@ -100,10 +100,7 @@ pub(crate) fn save(stem: &str, ext: &str, contents: &str) -> Result<String, Stri
     let dir = dirs::download_dir()
         .filter(|d| d.is_dir())
         .unwrap_or_else(std::env::temp_dir);
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+    let ts = crate::calendar::now_ms();
     let path = dir.join(format!("{stem}-{ts}.{ext}"));
     std::fs::write(&path, contents).map_err(|err| format!("save failed: {err}"))?;
     Ok(path.display().to_string())

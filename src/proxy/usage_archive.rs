@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::raw_store::{day_key, sync_dir, StoreError};
+use crate::calendar::now_ms;
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
@@ -399,7 +400,7 @@ fn publish_day(
         archive_bytes: fs::metadata(&path)?.len(),
         fingerprint,
         zstd: "level 3, long window; decode: zstd -d --long=31".into(),
-        created_ms: super::raw_io::now_ms(),
+        created_ms: now_ms(),
     };
     let final_manifest = dir.join(name(day, generation, "manifest.json"));
     let mtmp = PathBuf::from(format!("{}.tmp", final_manifest.display()));
@@ -1031,7 +1032,7 @@ mod tests {
         let Some(db) = std::env::var_os("LLMUX_USAGE_DB") else {
             return;
         };
-        let today = day_of(crate::proxy::raw_io::now_ms());
+        let today = day_of(now_ms());
         let out = export_usage_days(Path::new(&db), &today, NEVER).expect("export");
         let rows: u64 = out.iter().map(|(_, _, n)| n).sum();
         println!("exported {} days, {rows} rows", out.len());

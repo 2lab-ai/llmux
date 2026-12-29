@@ -12,7 +12,7 @@
 //! capped upstream error body, or a fixed [`AuthError::GeminiAuth`] phrase.
 
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use http::StatusCode;
 use serde_json::{json, Value};
@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use super::codex::jwt_payload;
 use super::oauth::{self, urlencode, OAuthTokens};
 use super::{refresh, AuthError};
-use crate::calendar::parse_rfc3339;
+use crate::calendar::{epoch_ms, now_ms, parse_rfc3339};
 use crate::config::{AccountConfig, AccountCredential};
 
 /// Antigravity's installed-app Google OAuth client — the id + secret every
@@ -601,7 +601,7 @@ pub fn account_from_antigravity_store(bytes: &[u8]) -> Result<AccountConfig, Aut
         .to_string();
     let expires_at_ms = field("expiry")
         .and_then(parse_rfc3339)
-        .map(system_time_ms)
+        .map(epoch_ms)
         .unwrap_or(0);
     let email = value
         .get("id_token")
@@ -660,16 +660,6 @@ fn capped(mut body: String) -> String {
         body.push('…');
     }
     body
-}
-
-fn system_time_ms(at: SystemTime) -> u64 {
-    at.duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn now_ms() -> u64 {
-    system_time_ms(SystemTime::now())
 }
 
 #[cfg(test)]

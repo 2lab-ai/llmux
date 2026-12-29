@@ -41,7 +41,6 @@
 use std::io::Seek as _;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::StatusCode;
@@ -49,6 +48,7 @@ use serde::{Deserialize, Serialize};
 
 use super::server::SettingsLive;
 use super::sse::RawCapture;
+use crate::calendar::now_ms;
 
 /// Schema version of a [`RawIoRecord`] line. Bump on a breaking layout change;
 /// the store keeps lines it cannot parse verbatim, so old/new lines coexist.
@@ -310,15 +310,6 @@ impl Exchange {
         };
         super::raw_store::store_for(&self.path).capture(&record);
     }
-}
-
-/// Wall-clock now, millis since the Unix epoch. Mirrors the idiom in
-/// `tui::activity` / `forward`.
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }
 
 /// How far a record's capture timestamp may sit from the activity entry's

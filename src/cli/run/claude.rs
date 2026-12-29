@@ -301,7 +301,7 @@ pub(super) async fn launch(
     let headers = crate::cli::claude_context::custom_headers(
         std::env::var("ANTHROPIC_CUSTOM_HEADERS").ok().as_deref(),
         launch_model.as_deref(),
-        crate::proxy::raw_io::now_ms(),
+        crate::calendar::now_ms(),
     );
     if headers.is_empty() {
         command.env_remove("ANTHROPIC_CUSTOM_HEADERS");

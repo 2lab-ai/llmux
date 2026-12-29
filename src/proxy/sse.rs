@@ -1509,8 +1509,13 @@ where
             }
         }
         timing.on_stream_end();
-        // Asked before `on_end`: only the upstream's own last event counts.
-        let answered = transform.done();
+        // An answer without its last event is dropped, and that cancels what a client
+        // that left no longer wants. First of all: `finish` writes files.
+        if transform.done() {
+            drain(stream);
+        } else {
+            drop(stream);
+        }
         let tail = Bytes::from(transform.on_end());
         if !tail.is_empty() && !timing.client_gone {
             if tx.send(Ok(tail.clone())).await.is_ok() {
@@ -1534,11 +1539,6 @@ where
             &transform,
             timing,
         );
-        // Any other stream is dropped here, and that cancels what the client no
-        // longer wants.
-        if answered {
-            drain(stream);
-        }
     });
     axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
 }
@@ -1709,6 +1709,8 @@ where
                 }
             }
         }
+        // Cancels what a client that left no longer wants, before anything is written.
+        drop(stream);
         timing.on_stream_end();
         for frame in events.frames(&[], true) {
             usage.observe_relay(&frame, &mut timing, boundary.as_mut());
@@ -1757,25 +1759,18 @@ mod tests {
         );
     }
 
-    /// A converted answer over a connection that the test holds open.
+    /// An answer over a connection that the test holds open.
     fn over_open_connection(
         events: &'static [u8],
     ) -> (
         tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
-        axum::body::Body,
+        reqwest::Response,
     ) {
         let (connection, rest) = tokio::sync::mpsc::channel(1);
         let stream = tokio_stream::iter([Ok(Bytes::from_static(events))])
             .chain(tokio_stream::wrappers::ReceiverStream::new(rest));
-        let body = transform_body(
-            http::Response::new(reqwest::Body::wrap_stream(stream)).into(),
-            crate::provider::responses::ResponsesSseConverter::new(),
-            64,
-            0,
-            |_: &str| {},
-            |_, _, _, _, _, _, _| {},
-        );
-        (connection, body)
+        let answer = http::Response::new(reqwest::Body::wrap_stream(stream));
+        (connection, answer.into())
     }
 
     const DONE: &[u8] = b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n";
@@ -1787,7 +1782,10 @@ mod tests {
     #[tokio::test]
     async fn what_follows_an_answer_is_read_without_the_client() {
         let soon = Duration::from_secs(5);
-        let (connection, body) = over_open_connection(DONE);
+        let (connection, answer) = over_open_connection(DONE);
+        let converter = crate::provider::responses::ResponsesSseConverter::new();
+        let finish = |_, _, _, _, _, _: &_, _| {};
+        let body = transform_body(answer, converter, 64, 0, |_: &str| {}, finish);
         let client = axum::body::to_bytes(body, 8192);
         let body = tokio::time::timeout(soon, client)
             .await
@@ -1806,17 +1804,28 @@ mod tests {
 
     /// The client left in the middle of an answer, while the model says nothing.
     /// Reading on would let the provider finish what nobody wants, at the account's
-    /// cost.
+    /// cost. The connection is dropped before anything is written down.
     #[tokio::test]
     async fn an_answer_that_nobody_waits_for_is_cancelled() {
-        let (connection, body) = over_open_connection(DELTA);
-        let mut body = body.into_data_stream();
-        body.next().await.expect("an event").expect("bytes");
-        drop(body);
-        let at_once = DRAIN / 2;
-        tokio::time::timeout(at_once, connection.closed())
-            .await
-            .expect("the connection is dropped");
+        for converted in [true, false] {
+            let (connection, answer) = over_open_connection(DELTA);
+            let (tell, told) = tokio::sync::oneshot::channel();
+            let end = move || tell.send(connection.is_closed()).expect("the test waits");
+            let event = |_: &str| {};
+            let body = if converted {
+                let converter = crate::provider::responses::ResponsesSseConverter::new();
+                let finish = move |_, _, _, _, _, _: &_, _| end();
+                transform_body(answer, converter, 64, 0, event, finish)
+            } else {
+                let finish = move |_, _, _, _, _| end();
+                passthrough_body(answer, 64, 0, Duration::from_secs(60), event, finish)
+            };
+            let mut body = body.into_data_stream();
+            body.next().await.expect("an event").expect("bytes");
+            drop(body);
+            let dropped = tokio::time::timeout(DRAIN / 2, told).await;
+            assert_eq!(dropped.expect("at once"), Ok(true), "{converted}");
+        }
     }
 
     const MESSAGE_START: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}";
