@@ -7,7 +7,6 @@ use serde_json::Value;
 use super::super::auto_classifier::{Route, FIRST_MAIN_WAIT};
 use super::super::internal_requests::{self, Task, LAUNCH_MODEL_HEADER, LAUNCH_TIME_HEADER};
 use super::*;
-use crate::calendar::now_ms;
 use crate::tui::Endpoint;
 
 /// A request whose body is not read yet.

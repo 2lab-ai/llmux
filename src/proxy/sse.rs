@@ -1825,6 +1825,7 @@ mod tests {
         while read.load(Relaxed) == 0 {
             tokio::task::yield_now().await;
         }
+        assert!(std::sync::Arc::strong_count(&read) > 1, "not at once");
         tokio::time::advance(DRAIN).await;
         while std::sync::Arc::strong_count(&read) > 1 {
             tokio::task::yield_now().await;
