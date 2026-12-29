@@ -170,6 +170,8 @@ pub(super) fn no_lease(
     tries: &mut Tries,
     info: ExhaustInfo,
 ) -> Result<Duration, Box<Response>> {
+    // Nobody serves it, whoever was asked before.
+    ctx.leased = None;
     let select::ExhaustionKind::CooldownBlocked {
         min_expiry,
         upstream_mandated: false,
@@ -179,12 +181,10 @@ pub(super) fn no_lease(
         // parks: a 429 carrying the honest wait — `info.retry_after` is the
         // soonest recovery over the walked lanes ([`combine_exhaustion`]).
         ctx.log("=== ERROR ===\nall accounts exhausted".to_string());
-        ctx.flush_log(state);
         state.emit(ActivityEvent::Error {
             context: Some("scheduler".into()),
             message: format!("all {} in-scope account(s) exhausted", info.eligible),
         });
-        ctx.emit_finished(state, None, StatusCode::TOO_MANY_REQUESTS, None);
         return Err(Box::new(exhausted_response(
             info.retry_after,
             info.eligible,
@@ -211,24 +211,17 @@ pub(super) fn no_lease(
         info.eligible,
         min_expiry.as_secs().max(1)
     );
-    Err(Box::new(still_limited(state, ctx, None, message)))
+    Err(Box::new(still_limited(state, ctx, message)))
 }
 
 /// Every account is cooling down and waiting stopped being cheap: a 502 that
 /// the client repeats promptly, never a "quota used up" with a long wait.
-fn still_limited(
-    state: &AppState,
-    ctx: &mut ForwardContext,
-    account: Option<&AccountId>,
-    message: String,
-) -> Response {
+fn still_limited(state: &AppState, ctx: &mut ForwardContext, message: String) -> Response {
     ctx.log("=== ERROR ===\nall eligible accounts transiently rate-limited".to_string());
-    ctx.flush_log(state);
     state.emit(ActivityEvent::Error {
         context: Some("scheduler".into()),
         message,
     });
-    ctx.emit_finished(state, account, StatusCode::BAD_GATEWAY, None);
     transient_response(TRANSIENT_LIMIT)
 }
 
@@ -303,8 +296,6 @@ pub(super) async fn rate_limited(
     let retry = select::soonest_reset_in(&snapshot, &lane, now);
     let (_, eligible) =
         select::classify_exhaustion_in(&snapshot, &walk.params, &lane, walk.scope, now);
-    ctx.flush_log(state);
-    ctx.emit_finished(state, Some(&account), StatusCode::TOO_MANY_REQUESTS, None);
     Some(exhausted_response(retry, eligible.max(1)))
 }
 
@@ -416,13 +407,11 @@ async fn limited_without_a_time(
             "{} eligible account(s) transiently rate-limited",
             candidates.max(1)
         );
-        return Some(still_limited(state, ctx, Some(&account), message));
+        return Some(still_limited(state, ctx, message));
     }
     if tries.switch() {
         return None;
     }
-    ctx.flush_log(state);
-    ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
     Some(transient_response(TRANSIENT_LIMIT))
 }
 

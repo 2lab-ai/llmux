@@ -255,8 +255,6 @@ async fn relay_whole(
             let err = error_chain(&err);
             tracing::warn!(id = ctx.activity_id, %account, error = %err, "upstream body read failed");
             ctx.log(format!("=== ERROR ===\nbody read failed: {err}"));
-            ctx.flush_log(state);
-            ctx.emit_finished(state, Some(account), StatusCode::BAD_GATEWAY, None);
             return transient_response(&format!("upstream body read failed: {err}"));
         }
     };
@@ -278,7 +276,6 @@ async fn relay_whole(
         bytes.len(),
         body_excerpt(&bytes)
     ));
-    ctx.flush_log(state);
     ctx.note_reply(Some(&upstream_headers));
     ctx.store_raw(state, status, &headers, &bytes, bytes.as_ref().into());
     ctx.emit_finished(state, Some(account), status, Some(usage));
@@ -406,7 +403,6 @@ impl Conversion<'_> {
             "=== RESPONSE BODY ({} bytes) ===\n{excerpt}",
             bytes.len(),
         ));
-        ctx.flush_log(state);
         // A Google ToS suspension is an ACCOUNT verdict, not a request one:
         // bench it (guarded — a re-login since the lease keeps its health) so
         // the scheduler stops sending traffic to it, and tell the operator
@@ -443,7 +439,6 @@ impl Conversion<'_> {
         let out = (status, json, axum::body::Body::from(body.clone())).into_response();
         let received = bytes.as_ref().into();
         ctx.store_raw(state, status, out.headers(), body.as_bytes(), received);
-        ctx.emit_finished(state, Some(account), status, None);
         out
     }
 
@@ -535,7 +530,6 @@ impl Conversion<'_> {
             };
             received.push(&chunk);
             if monitor && received.total() > auto_classifier::RESPONSE_LIMIT {
-                ctx.emit_finished(state, Some(account), StatusCode::BAD_GATEWAY, None);
                 return error_response(
                     StatusCode::BAD_GATEWAY,
                     "api_error",
@@ -568,7 +562,6 @@ impl Conversion<'_> {
             // reported billable usage. Keep the transient HTTP failure either way.
             let message = format!("{served} upstream stream failed: {err}");
             ctx.log(format!("=== ERROR ===\n{message}"));
-            ctx.flush_log(state);
             trace.write_error(&message, seen, took);
             ctx.activity(state, Some(account)).finish(
                 StatusCode::BAD_GATEWAY,
@@ -636,7 +629,6 @@ impl Conversion<'_> {
         let failed = !result.status().is_success();
         ctx.activity(state, Some(account))
             .finish(result.status(), usage, class, timing, failed);
-        ctx.flush_log(state);
         result
     }
 }

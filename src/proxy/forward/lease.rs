@@ -6,7 +6,6 @@ use super::*;
 /// The client's answer when the leased account is none of the request's lanes'
 /// ([`lease_mismatch`]).
 pub(super) fn misrouted(
-    state: &AppState,
     ctx: &mut ForwardContext,
     walk: &Walk<'_>,
     lease: &AccountLease,
@@ -22,9 +21,7 @@ pub(super) fn misrouted(
     );
     ctx.log(format!("routing bug: {mismatch}"));
     Some(own_error(
-        state,
         ctx,
-        account,
         (StatusCode::INTERNAL_SERVER_ERROR, "proxy_error"),
         "internal routing error: account/group mismatch",
     ))
@@ -116,7 +113,7 @@ pub(super) async fn ready(
                     message: format!("{account}: {message}"),
                 });
                 if expires_at_ms <= now_ms() {
-                    return Err(Box::new(bad_gateway(state, ctx, account, &message)));
+                    return Err(Box::new(bad_gateway(ctx, &message)));
                 }
             }
             RefreshOutcome::Permanent {
@@ -174,7 +171,7 @@ pub(super) async fn ready(
                 context: Some("upstream".into()),
                 message: format!("{account}: {message}"),
             });
-            Err(Box::new(bad_gateway(state, ctx, account, &message)))
+            Err(Box::new(bad_gateway(ctx, &message)))
         }
     }
 }
@@ -198,8 +195,6 @@ pub(super) async fn upstream_failed(
         context: Some("upstream".into()),
         message: format!("{} from {account}: {detail}", status.as_u16()),
     });
-    ctx.flush_log(state);
-    ctx.emit_finished(state, Some(account), StatusCode::BAD_GATEWAY, None);
     transient_response(&format!("upstream returned {status}"))
 }
 
