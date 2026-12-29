@@ -8376,16 +8376,18 @@ async fn auto_classifier_without_a_verdict_in_a_minute_leaves_its_row_and_its_lo
     let main = post_messages(&client, &proxy, &main).await;
     main.bytes().await.expect("the main turn");
     let monitor = auto_classifier_request("s", true).to_string();
-    let a_minute = async {
-        while mock.seen().len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let answer = post_messages(&client, &proxy, &monitor);
+    tokio::pin!(answer);
+    while mock.seen().len() < 2 {
+        tokio::select! {
+            early = &mut answer => panic!("nobody was asked: {}", early.status()),
+            () = tokio::time::sleep(Duration::from_millis(10)) => {}
         }
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(61)).await;
-        tokio::time::resume();
-    };
-    let (answer, ()) = tokio::join!(post_messages(&client, &proxy, &monitor), a_minute);
-    assert_eq!(answer.status(), 504);
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    assert_eq!(answer.await.status(), 504);
 
     finished_origins(&proxy, 2).await;
     let doc = get_dashboard(&proxy, Some(E2E_ADMIN_KEY)).await;

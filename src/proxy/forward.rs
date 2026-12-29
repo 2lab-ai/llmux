@@ -733,9 +733,8 @@ impl ForwardContext {
     /// write its log and end its row. A started row stays "in progress" on the
     /// dashboard until then. Nothing is left to do here after a relay.
     fn end(&mut self, state: &AppState, status: StatusCode) {
-        let sections = std::mem::take(&mut self.sections);
-        if let Some(logger) = state.logger.as_ref().filter(|_| !sections.is_empty()) {
-            logger.write(self.request_id, sections);
+        if let Some(logger) = state.logger.as_ref().filter(|_| !self.sections.is_empty()) {
+            logger.write(self.request_id, std::mem::take(&mut self.sections));
         }
         if !self.reported.load(std::sync::atomic::Ordering::Relaxed) {
             self.emit_finished(state, self.leased.as_ref(), status, None);
@@ -1951,9 +1950,11 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
     state.trigger_idle_probes(group);
 
     loop {
-        // The raw record shows what this attempt sent, or nothing.
+        // The raw record shows what this attempt sent, or nothing, and the row who
+        // has the request, or nobody.
         ctx.sent_to = None;
         ctx.upstream = None;
+        ctx.leased = None;
         let walk = Walk {
             order: &order,
             group,
@@ -1979,11 +1980,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                     tokio::time::sleep(wait).await;
                     continue;
                 }
-                Err(response) => {
-                    // Nobody serves it, whoever was asked before.
-                    ctx.leased = None;
-                    return *response;
-                }
+                Err(response) => return *response,
             },
         };
         tries.leased();
@@ -6261,6 +6258,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The account, the pool and the status of every request that has ended.
+    fn ends(
+        rows: &mut tokio::sync::mpsc::Receiver<ActivityEvent>,
+    ) -> Vec<(Option<String>, Option<String>, u16)> {
+        std::iter::from_fn(|| rows.try_recv().ok())
+            .filter_map(|event| match event {
+                ActivityEvent::RequestFinished {
+                    account,
+                    pool,
+                    status,
+                    ..
+                } => Some((account, pool, status)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// While every account cools down, nobody has the request. Its client leaves,
+    /// and the row does not name the account that was asked before.
+    #[tokio::test]
+    async fn a_client_that_leaves_during_a_cooldown_was_served_by_nobody() {
+        let shared = MockShared::default();
+        let limited = Scripted::Rate { retry_after: None };
+        shared.script.lock().expect("lock").push_back(limited);
+        let mut state = two_accounts(&shared).await;
+        let (events, mut rows) = tokio::sync::mpsc::channel(64);
+        state.events = Some(events);
+        // `b` is free again in two and a half seconds: worth a wait.
+        let (b, fable) = (AccountId("b".into()), "claude-fable-5");
+        let limited = SystemTime::now() - Duration::from_millis(5_500);
+        state
+            .pool
+            .record_429_classified(&b, None, Some(fable), limited);
+        let waits = || {
+            let accounts = state.pool.snapshot().accounts;
+            bearers(&shared).len() == 1 && accounts.iter().all(|a| a.in_flight == 0)
+        };
+        let turn = r#"{"model":"claude-fable-5","messages":[{"role":"user","content":"hi"}]}"#;
+        tokio::select! {
+            _ = forward(&state, client_request(turn)) => panic!("nobody can serve it yet"),
+            () = until(waits) => {}
+        }
+        assert_eq!(ends(&mut rows), [(None, None, 499)]);
+    }
+
     /// llmux's own refusal is nobody's answer: its row and its record name no
     /// account, and the record has no upstream half, whoever was asked before.
     #[tokio::test]
@@ -6278,18 +6320,7 @@ mod tests {
         let response = forward(&state, request).await;
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(bearers(&shared).len(), 2, "both were asked");
-        let ends: Vec<_> = std::iter::from_fn(|| rows.try_recv().ok())
-            .filter_map(|event| match event {
-                ActivityEvent::RequestFinished {
-                    account,
-                    pool,
-                    status,
-                    ..
-                } => Some((account, pool, status)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(ends, [(None, None, 429)]);
+        assert_eq!(ends(&mut rows), [(None, None, 429)]);
         let records = crate::proxy::raw_io::load_all(&path);
         let [record] = &records[..] else {
             panic!("{} records", records.len());
