@@ -212,11 +212,7 @@ impl CodexProvider {
     ) -> Result<(ProviderRequest, bool), ProviderError> {
         let auth = Self::codex_auth(credential)?;
         let body = json_body(anthropic_body)?;
-        let (mut upstream_body, client_stream) =
-            translate_request_with(&body, &self.session_id, shape)?;
-        // Keyed by what goes on the wire: the translated tools/instructions.
-        upstream_body["prompt_cache_key"] =
-            Value::String(responses::prefix_cache_key(&upstream_body));
+        let (upstream_body, client_stream) = translate_request_with(&body, shape)?;
         Ok((self.wire_request(auth, &upstream_body)?, client_stream))
     }
 
@@ -311,8 +307,8 @@ impl CodexProvider {
 
 /// [`translate_request_with`] the default [`CodexShape`].
 #[cfg(test)]
-pub fn translate_request(body: &Value, session_id: &str) -> Result<(Value, bool), ProviderError> {
-    translate_request_with(body, session_id, &CodexShape::default())
+pub fn translate_request(body: &Value) -> Result<(Value, bool), ProviderError> {
+    translate_request_with(body, &CodexShape::default())
 }
 
 /// Upstream slugs the ChatGPT-account codex backend is known to accept
@@ -704,10 +700,9 @@ pub fn effective_request_meta(body: &Value, shape: &CodexShape) -> (String, Opti
 /// the client's `output_config.effort` ([`resolve_reasoning_effort`]).
 pub fn translate_request_with(
     body: &Value,
-    session_id: &str,
     shape: &CodexShape,
 ) -> Result<(Value, bool), ProviderError> {
-    translate_request_at(body, session_id, shape, crate::calendar::now_secs())
+    translate_request_at(body, shape, crate::calendar::now_secs())
 }
 
 /// The Codex client sends each model's default, which is `low` for every model
@@ -719,7 +714,6 @@ const NATIVE_VERBOSITY: &str = "low";
 /// ends its input with [`persistent_turn_message`] for that time.
 fn translate_request_at(
     body: &Value,
-    session_id: &str,
     shape: &CodexShape,
     now_secs: u64,
 ) -> Result<(Value, bool), ProviderError> {
@@ -750,8 +744,6 @@ fn translate_request_at(
             upstream_model: &upstream_model,
             effort: effort.map(wire_effort),
             priority_tier: shape.fast,
-            include_encrypted_reasoning: true,
-            session_id,
         },
         ResponsesFlavor::Codex,
     )?;
@@ -800,7 +792,7 @@ mod tests {
                 {"role": "user", "content": [{"type": "text", "text": "again"}]}
             ]
         });
-        let (upstream, client_stream) = translate_request(&body, "sess-1").expect("translate");
+        let (upstream, client_stream) = translate_request(&body).expect("translate");
         assert!(client_stream);
         assert_eq!(upstream["model"], CODEX_MODEL, "model always rewritten");
         assert_eq!(upstream["instructions"], "You are helpful.");
@@ -811,7 +803,10 @@ mod tests {
         // parallelize, and xAI rejects a choice without tools.
         assert!(upstream.get("parallel_tool_calls").is_none());
         assert!(upstream.get("tools").is_none());
-        assert_eq!(upstream["prompt_cache_key"], "sess-1");
+        assert_eq!(
+            upstream["prompt_cache_key"],
+            responses::prefix_cache_key(&upstream)
+        );
         assert_eq!(upstream["include"][0], "reasoning.encrypted_content");
         let input = upstream["input"].as_array().expect("input");
         assert_eq!(input.len(), 3);
@@ -835,7 +830,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         });
         let (upstream, _) =
-            translate_request_with(&body, "sess-1", &CodexShape::default()).expect("translate");
+            translate_request_with(&body, &CodexShape::default()).expect("translate");
         assert!(
             upstream.get("max_tokens").is_none(),
             "max_tokens must not be forwarded to the codex responses API, got {upstream:?}"
@@ -859,7 +854,7 @@ mod tests {
             fast: true,
             effort: Some("XHIGH".to_string()),
         };
-        let (upstream, _) = translate_request_with(&body, "s", &shape).expect("translate");
+        let (upstream, _) = translate_request_with(&body, &shape).expect("translate");
         assert_eq!(upstream["model"], "gpt-5.5-codex", "model is config-driven");
         // codex stores "fast" but sends service_tier=priority on the wire.
         assert_eq!(upstream["service_tier"], "priority");
@@ -880,23 +875,23 @@ mod tests {
         ] {
             let body = json!({ "model": slug, "messages": [{"role":"user","content":"hi"}] });
             let (upstream, _) =
-                translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+                translate_request_with(&body, &CodexShape::default()).expect("translate");
             assert_eq!(upstream["model"], slug, "known slug passes through");
         }
         // The bare gpt-5.6 id is rejected upstream — mapped to the sol tier.
         let body = json!({ "model": "GPT-5.6", "messages": [{"role":"user","content":"hi"}] });
         let (upstream, _) =
-            translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+            translate_request_with(&body, &CodexShape::default()).expect("translate");
         assert_eq!(upstream["model"], "gpt-5.6-sol");
         // Same for the bare gpt-6 id, whose generation has a single tier.
         let body = json!({ "model": "GPT-6", "messages": [{"role":"user","content":"hi"}] });
         let (upstream, _) =
-            translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+            translate_request_with(&body, &CodexShape::default()).expect("translate");
         assert_eq!(upstream["model"], "gpt-6-astra");
         // Model-less requests keep the pin.
         let body = json!({ "messages": [{"role":"user","content":"hi"}] });
         let (upstream, _) =
-            translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+            translate_request_with(&body, &CodexShape::default()).expect("translate");
         assert_eq!(upstream["model"], CODEX_MODEL);
     }
 
@@ -938,7 +933,7 @@ mod tests {
         ] {
             let body = json!({ "model": alias, "messages": [{"role":"user","content":"hi"}] });
             let (upstream, _) =
-                translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+                translate_request_with(&body, &CodexShape::default()).expect("translate");
             assert_eq!(upstream["model"], expected, "alias {alias} → {expected}");
         }
     }
@@ -972,7 +967,7 @@ mod tests {
             );
             let body = json!({ "model": requested, "messages": [{"role":"user","content":"hi"}] });
             let (upstream, _) =
-                translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+                translate_request_with(&body, &CodexShape::default()).expect("translate");
             assert_eq!(upstream["model"], "gpt-6.1-terra", "{requested}");
             let (model, _, _) = provider.request_meta(body.to_string().as_bytes());
             assert_eq!(model, "gpt-6.1-terra", "{requested} recorded");
@@ -990,7 +985,7 @@ mod tests {
                     "messages": [{"role":"user","content":"hi"}],
                 });
                 let (upstream, _) =
-                    translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+                    translate_request_with(&body, &CodexShape::default()).expect("translate");
                 assert_eq!(upstream["reasoning"]["effort"], wire, "{sent} on {model}");
             }
             let shape = CodexShape {
@@ -1044,7 +1039,7 @@ mod tests {
             );
             let body = json!({ "model": requested, "messages": [{"role":"user","content":"hi"}] });
             let (upstream, _) =
-                translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+                translate_request_with(&body, &CodexShape::default()).expect("translate");
             assert_eq!(upstream["model"], expected, "{requested}");
             let (model, _, _) = provider.request_meta(body.to_string().as_bytes());
             assert_eq!(model, expected, "{requested} recorded");
@@ -1076,7 +1071,7 @@ mod tests {
                     "messages": [{"role":"user","content":"hi"}],
                 });
                 let (upstream, _) =
-                    translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+                    translate_request_with(&body, &CodexShape::default()).expect("translate");
                 assert_eq!(upstream["reasoning"]["effort"], wire, "{sent} on {model}");
             }
             let shape = CodexShape {
@@ -1127,7 +1122,7 @@ mod tests {
             );
             let body = json!({ "model": requested, "messages": [{"role":"user","content":"hi"}] });
             let (upstream, _) =
-                translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+                translate_request_with(&body, &CodexShape::default()).expect("translate");
             assert_eq!(upstream["model"], "gpt-6.3-astra", "{requested}");
             let (model, _, _) = provider.request_meta(body.to_string().as_bytes());
             assert_eq!(model, "gpt-6.3-astra", "{requested} recorded");
@@ -1166,7 +1161,7 @@ mod tests {
                     "messages": [{"role":"user","content":"hi"}],
                 });
                 let (upstream, _) =
-                    translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+                    translate_request_with(&body, &CodexShape::default()).expect("translate");
                 assert_eq!(upstream["reasoning"]["effort"], wire, "{sent} on {model}");
             }
             let shape = CodexShape {
@@ -1220,7 +1215,7 @@ mod tests {
         let body =
             json!({ "model": "gpt-5.6-sol[1m]", "messages": [{"role":"user","content":"hi"}] });
         let (upstream, _) =
-            translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+            translate_request_with(&body, &CodexShape::default()).expect("translate");
         assert_eq!(upstream["model"], "gpt-5.6-sol");
     }
 
@@ -1235,7 +1230,7 @@ mod tests {
             "messages": [{"role":"user","content":"hi"}],
         });
         let (upstream, _) =
-            translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+            translate_request_with(&body, &CodexShape::default()).expect("translate");
         assert_eq!(upstream["reasoning"]["effort"], "max");
     }
 
@@ -1409,7 +1404,7 @@ mod tests {
             assert_eq!(effort.as_deref(), Some("max"), "{m}");
             // ...and the request that goes upstream says max, never ultra.
             let (upstream, _) =
-                translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+                translate_request_with(&body, &CodexShape::default()).expect("translate");
             assert_eq!(upstream["reasoning"]["effort"], "max", "{m}");
         }
         // Below the extended families it still clamps to xhigh.
@@ -1437,7 +1432,7 @@ mod tests {
             "output_config": { "effort": "HIGH" },
             "messages": [{"role":"user","content":"hi"}],
         });
-        let (upstream, _) = translate_request_with(&body, "s", &shape).expect("translate");
+        let (upstream, _) = translate_request_with(&body, &shape).expect("translate");
         assert_eq!(
             upstream["reasoning"]["effort"], "high",
             "bypass: request effort rides through"
@@ -1448,7 +1443,7 @@ mod tests {
             effort: Some("xhigh".to_string()),
             ..shape.clone()
         };
-        let (upstream, _) = translate_request_with(&body, "s", &pinned).expect("translate");
+        let (upstream, _) = translate_request_with(&body, &pinned).expect("translate");
         assert_eq!(
             upstream["reasoning"]["effort"], "xhigh",
             "configured effort overrides the request"
@@ -1462,7 +1457,7 @@ mod tests {
                 "output_config": { "effort": e },
                 "messages": [{"role":"user","content":"hi"}],
             });
-            let (upstream, _) = translate_request_with(&body, "s", &shape).expect("translate");
+            let (upstream, _) = translate_request_with(&body, &shape).expect("translate");
             assert_eq!(upstream["reasoning"]["effort"], wire, "{e}");
         }
 
@@ -1472,7 +1467,7 @@ mod tests {
             "output_config": { "effort": "max" },
             "messages": [{"role":"user","content":"hi"}],
         });
-        let (upstream, _) = translate_request_with(&body, "s", &shape).expect("translate");
+        let (upstream, _) = translate_request_with(&body, &shape).expect("translate");
         assert_eq!(upstream["reasoning"]["effort"], "xhigh");
 
         // Invalid request efforts under bypass yield no reasoning field at
@@ -1483,9 +1478,9 @@ mod tests {
             "output_config": { "effort": "turbo" },
             "messages": [{"role":"user","content":"hi"}],
         });
-        let (upstream, _) = translate_request_with(&body, "s", &shape).expect("translate");
+        let (upstream, _) = translate_request_with(&body, &shape).expect("translate");
         assert_eq!(upstream["reasoning"]["effort"], serde_json::Value::Null);
-        let (upstream, _) = translate_request_with(&body, "s", &pinned).expect("translate");
+        let (upstream, _) = translate_request_with(&body, &pinned).expect("translate");
         assert_eq!(upstream["reasoning"]["effort"], "xhigh");
     }
 
@@ -1547,7 +1542,7 @@ mod tests {
         let body =
             json!({ "model": "unknown-model", "messages": [{"role":"user","content":"hi"}] });
         let (upstream, _) =
-            translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+            translate_request_with(&body, &CodexShape::default()).expect("translate");
         assert_eq!(upstream["model"], CODEX_MODEL);
         assert!(
             upstream.get("service_tier").is_none(),
@@ -1566,7 +1561,7 @@ mod tests {
                 fast: false,
                 effort: Some(e.to_string()),
             };
-            let (upstream, _) = translate_request_with(&body, "s", &shape).expect("translate");
+            let (upstream, _) = translate_request_with(&body, &shape).expect("translate");
             assert!(
                 upstream["reasoning"].get("effort").is_none(),
                 "effort {e:?} should be treated as unset"
@@ -1583,7 +1578,7 @@ mod tests {
             ],
             "messages": [{"role": "user", "content": "x"}]
         });
-        let (upstream, client_stream) = translate_request(&body, "s").expect("translate");
+        let (upstream, client_stream) = translate_request(&body).expect("translate");
         assert!(!client_stream, "stream defaults to false");
         assert_eq!(upstream["instructions"], "Line one.\nLine two.");
     }
@@ -1602,7 +1597,7 @@ mod tests {
                 {"role": "user", "content": "say OK"}
             ]
         });
-        let (upstream, _) = translate_request(&body, "s").expect("translate");
+        let (upstream, _) = translate_request(&body).expect("translate");
         let input = upstream["input"].as_array().expect("input");
         assert_eq!(input.len(), 2, "operator note, then the user turn");
         assert_eq!(input[0]["role"], "developer");
@@ -1636,7 +1631,7 @@ mod tests {
                 {"role": "user", "content": "say OK"}
             ]
         });
-        let (upstream, _) = translate_request(&body, "s").expect("translate");
+        let (upstream, _) = translate_request(&body).expect("translate");
         let input = upstream["input"].as_array().expect("input");
         let roles: Vec<&str> = input
             .iter()
@@ -1663,7 +1658,7 @@ mod tests {
                 {"role": "user", "content": "say OK"}
             ]
         });
-        let (upstream, _) = translate_request(&body, "s").expect("translate");
+        let (upstream, _) = translate_request(&body).expect("translate");
         let input = upstream["input"].as_array().expect("input");
         assert_eq!(input.len(), 2);
         assert_eq!(input[0]["role"], "developer");
@@ -1681,7 +1676,7 @@ mod tests {
         let body = json!({
             "messages": [{"role": "tool", "content": "result text"}]
         });
-        let err = translate_request(&body, "s").expect_err("unknown role");
+        let err = translate_request(&body).expect_err("unknown role");
         let ProviderError::InvalidRequest(message) = err else {
             panic!("expected InvalidRequest, got {err:?}");
         };
@@ -1701,7 +1696,7 @@ mod tests {
                 {"role": "user", "content": "go"}
             ]
         });
-        let (upstream, _) = translate_request(&body, "s").expect("translate");
+        let (upstream, _) = translate_request(&body).expect("translate");
         assert_eq!(upstream["instructions"], "");
         let input = upstream["input"].as_array().expect("input");
         assert_eq!(input.len(), 2);
@@ -1731,7 +1726,7 @@ mod tests {
             ],
             "tool_choice": {"type": "auto"}
         });
-        let (upstream, _) = translate_request(&body, "s").expect("translate");
+        let (upstream, _) = translate_request(&body).expect("translate");
         let input = upstream["input"].as_array().expect("input");
         assert_eq!(input.len(), 4, "user text, assistant text, call, output");
         assert_eq!(input[1]["type"], "message");
@@ -1779,7 +1774,7 @@ mod tests {
                 ]}
             ]
         });
-        let (upstream, _) = translate_request(&body, "s").expect("translate");
+        let (upstream, _) = translate_request(&body).expect("translate");
         let input = upstream["input"].as_array().expect("input");
         assert_eq!(input.len(), 2, "one user item, one assistant item");
         assert_eq!(input[0]["content"][0]["type"], "input_image");
@@ -1796,7 +1791,7 @@ mod tests {
             {"type": "image", "source": {"type": "base64", "data": "..."}},
         ]}]});
         assert!(matches!(
-            translate_request(&broken, "s"),
+            translate_request(&broken),
             Err(ProviderError::InvalidRequest(_))
         ));
     }
@@ -1826,7 +1821,7 @@ mod tests {
             ] {
                 let body = json!({"model":model, "output_config":config,
                     "messages":[{"role":"user","content":"hi"}]});
-                let (upstream, _) = translate_request(&body, "s").unwrap();
+                let (upstream, _) = translate_request(&body).unwrap();
                 assert_eq!(upstream["model"], model);
                 assert_eq!(upstream["text"]["verbosity"], "low", "{model}");
                 assert_eq!(
@@ -1849,7 +1844,7 @@ mod tests {
     #[test]
     fn translate_rejects_missing_messages() {
         assert!(matches!(
-            translate_request(&json!({"model": "m"}), "s"),
+            translate_request(&json!({"model": "m"})),
             Err(ProviderError::InvalidRequest(_))
         ));
     }
@@ -1952,68 +1947,6 @@ mod tests {
             assert!(matches!(translated, Err(ProviderError::Auth(_))));
             assert!(matches!(native, Err(ProviderError::Auth(_))));
         }
-    }
-
-    /// #240: one key per shared PREFIX. Every turn of a conversation, and every
-    /// other conversation with the same tool set (a subagent, a new session),
-    /// sends the same `session-id` / `prompt_cache_key`, so they can reuse one
-    /// cached prefix; another tool set gets another key.
-    #[test]
-    fn build_request_keys_the_cache_by_the_shared_prefix() {
-        let provider = CodexProvider::new("https://chatgpt.example/backend-api/codex");
-        let keys = |body: &Value| {
-            let (req, _) = provider
-                .build_request(body.to_string().as_bytes(), &codex_credential())
-                .expect("build");
-            let header = req.headers["session-id"]
-                .to_str()
-                .expect("ascii")
-                .to_string();
-            let sent: Value = serde_json::from_slice(&req.body).expect("json");
-            assert_eq!(sent["prompt_cache_key"], header.as_str());
-            header
-        };
-        let tools = json!([{"name": "read", "input_schema": {"type": "object"}}]);
-        let turn1 = json!({"tools": tools, "system": "main", "messages": [
-            {"role": "user", "content": "task one"},
-        ]});
-        let turn2 = json!({"tools": tools, "system": "main", "messages": [
-            {"role": "user", "content": "task one"},
-            {"role": "assistant", "content": "done"},
-            {"role": "user", "content": "next"},
-        ]});
-        let subagent = json!({"tools": tools, "system": "a subagent", "messages": [
-            {"role": "user", "content": "task two"},
-        ]});
-        let other_tools = json!({"tools": [{"name": "write", "input_schema": {"type": "object"}}],
-                                 "system": "main", "messages": [
-            {"role": "user", "content": "task one"},
-        ]});
-        let key = keys(&turn1);
-        assert_eq!(keys(&turn2), key, "a later turn keeps the key");
-        assert_eq!(keys(&subagent), key, "same tools: one shared route");
-        assert_ne!(keys(&other_tools), key, "another tool set gets its own");
-        assert_ne!(key, provider.session_id, "never the per-process id");
-        // Spelled differently by the client, identical on the wire: one key.
-        let bare = json!({"tools": [{"name": "read"}], "messages": [
-            {"role": "user", "content": "x"},
-        ]});
-        let explicit = json!({"tools": [{"name": "read", "input_schema":
-            {"type": "object", "properties": {}}, "cache_control": {"type": "ephemeral"}}],
-            "messages": [{"role": "user", "content": "y"}]});
-        assert_eq!(
-            keys(&bare),
-            keys(&explicit),
-            "default schema, cache_control"
-        );
-        let string_system = json!({"system": "be terse", "messages": [
-            {"role": "user", "content": "x"},
-        ]});
-        let block_system = json!({"system": [
-            {"type": "text", "text": "x-anthropic-billing-header: cc_version=9.9.9;"},
-            {"type": "text", "text": "be terse", "cache_control": {"type": "ephemeral"}},
-        ], "messages": [{"role": "user", "content": "x"}]});
-        assert_eq!(keys(&string_system), keys(&block_system), "system spelling");
     }
 
     /// #239: a reasoning item that carries `encrypted_content` comes back to a
@@ -2157,7 +2090,7 @@ mod tests {
                 {"type": "tool_result", "tool_use_id": "call_1", "content": "12:34"},
             ]},
         ]});
-        let (upstream, _) = translate_request(&next_turn, "s").expect("translate");
+        let (upstream, _) = translate_request(&next_turn).expect("translate");
         let input = upstream["input"].as_array().expect("input");
         assert_eq!(
             input[1],
@@ -3054,7 +2987,7 @@ mod tests {
         for model in ["gpt-6.3-astra", "gpt-6.3-astra[1m]", "gpt-6.3", "astra"] {
             let body = effort_body(model, "persistent");
             let (upstream, _) =
-                translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+                translate_request_with(&body, &CodexShape::default()).expect("translate");
             assert_eq!(upstream["reasoning"]["effort"], "disabled", "{model}");
             let (served, effort, _) = effective_request_meta(&body, &CodexShape::default());
             assert_eq!(served, "gpt-6.3-astra", "{model}");
@@ -3067,7 +3000,7 @@ mod tests {
         // A native Codex client already translated its pick to `disabled`.
         let body = effort_body("gpt-6.3-astra", "Disabled");
         let (upstream, _) =
-            translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+            translate_request_with(&body, &CodexShape::default()).expect("translate");
         assert_eq!(upstream["reasoning"]["effort"], "disabled");
         let (_, effort, _) = effective_request_meta(&body, &CodexShape::default());
         assert_eq!(effort.as_deref(), Some("persistent"));
@@ -3088,7 +3021,7 @@ mod tests {
         ] {
             let body = effort_body(model, "persistent");
             let (upstream, _) =
-                translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+                translate_request_with(&body, &CodexShape::default()).expect("translate");
             assert_eq!(upstream["reasoning"]["effort"], wire, "{model}");
         }
     }
@@ -3100,10 +3033,10 @@ mod tests {
             ..CodexShape::default()
         };
         let on_63 = effort_body("gpt-6.3-astra", "low");
-        let (upstream, _) = translate_request_with(&on_63, "s", &pinned).expect("translate");
+        let (upstream, _) = translate_request_with(&on_63, &pinned).expect("translate");
         assert_eq!(upstream["reasoning"]["effort"], "disabled");
         let on_62 = effort_body("gpt-6.2-astra", "low");
-        let (upstream, _) = translate_request_with(&on_62, "s", &pinned).expect("translate");
+        let (upstream, _) = translate_request_with(&on_62, &pinned).expect("translate");
         assert_eq!(upstream["reasoning"]["effort"], "max");
     }
 
@@ -3119,7 +3052,7 @@ mod tests {
         let rewritten: Value = serde_json::from_slice(&with).expect("json");
         assert_eq!(rewritten["output_config"]["effort"], "persistent");
         let (upstream, _) =
-            translate_request_with(&rewritten, "s", &CodexShape::default()).expect("translate");
+            translate_request_with(&rewritten, &CodexShape::default()).expect("translate");
         assert_eq!(upstream["reasoning"]["effort"], "disabled");
         // Everything else in the body is untouched.
         assert_eq!(rewritten["messages"], body["messages"]);
@@ -3159,7 +3092,7 @@ mod tests {
             effort: Some("high".to_string()),
             ..CodexShape::default()
         };
-        let (upstream, _) = translate_request_with(&rewritten, "s", &pinned).expect("translate");
+        let (upstream, _) = translate_request_with(&rewritten, &pinned).expect("translate");
         assert_eq!(upstream["reasoning"]["effort"], "high");
     }
 
@@ -3209,8 +3142,8 @@ mod tests {
     #[test]
     fn a_persistent_turn_carries_the_codex_budget_instructions_last() {
         let body = agent_body("gpt-6.3-astra[1m]", "persistent");
-        let (upstream, _) = translate_request_at(&body, "s", &CodexShape::default(), DEC_14_0920)
-            .expect("translate");
+        let (upstream, _) =
+            translate_request_at(&body, &CodexShape::default(), DEC_14_0920).expect("translate");
         let last = upstream["input"]
             .as_array()
             .and_then(|a| a.last())
@@ -3246,9 +3179,8 @@ mod tests {
             ("gpt-5.6-sol", "persistent"),
         ] {
             let body = agent_body(model, effort);
-            let (upstream, _) =
-                translate_request_at(&body, "s", &CodexShape::default(), DEC_14_0920)
-                    .expect("translate");
+            let (upstream, _) = translate_request_at(&body, &CodexShape::default(), DEC_14_0920)
+                .expect("translate");
             assert!(developer_texts(&upstream).is_empty(), "{model} {effort}");
         }
     }
@@ -3288,9 +3220,9 @@ mod tests {
     fn persistent_instructions_keep_the_conversation_and_add_one_item() {
         let plain = agent_body("gpt-6.3-astra", "max");
         let persistent = agent_body("gpt-6.3-astra", "persistent");
-        let (a, _) = translate_request_at(&plain, "s", &CodexShape::default(), DEC_14_0920)
-            .expect("translate");
-        let (b, _) = translate_request_at(&persistent, "s", &CodexShape::default(), DEC_14_0920)
+        let (a, _) =
+            translate_request_at(&plain, &CodexShape::default(), DEC_14_0920).expect("translate");
+        let (b, _) = translate_request_at(&persistent, &CodexShape::default(), DEC_14_0920)
             .expect("translate");
         let a = a["input"].as_array().expect("input").clone();
         let b = b["input"].as_array().expect("input").clone();
@@ -3307,8 +3239,7 @@ mod tests {
             ..CodexShape::default()
         };
         let body = effort_body("gpt-6.3-astra", "low");
-        let (upstream, _) =
-            translate_request_at(&body, "s", &pinned, DEC_14_0920).expect("translate");
+        let (upstream, _) = translate_request_at(&body, &pinned, DEC_14_0920).expect("translate");
         assert_eq!(upstream["reasoning"]["effort"], "disabled");
         assert!(developer_texts(&upstream).is_empty());
     }
@@ -3333,8 +3264,8 @@ mod tests {
         // not the 24-hour instructions.
         let mut body = agent_body("gpt-6.3-astra", "persistent");
         body["tool_choice"] = json!({"type": "none"});
-        let (upstream, _) = translate_request_at(&body, "s", &CodexShape::default(), DEC_14_0920)
-            .expect("translate");
+        let (upstream, _) =
+            translate_request_at(&body, &CodexShape::default(), DEC_14_0920).expect("translate");
         assert_eq!(upstream["reasoning"]["effort"], "disabled");
         assert!(developer_texts(&upstream).is_empty());
     }

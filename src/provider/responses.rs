@@ -122,13 +122,6 @@ pub struct RequestPlan<'a> {
     pub effort: Option<String>,
     /// `service_tier: "priority"` (codex fast mode). Grok has no tier.
     pub priority_tier: bool,
-    /// `include: ["reasoning.encrypted_content"]` (OpenAI-specific; grok off).
-    pub include_encrypted_reasoning: bool,
-    /// Sent as `prompt_cache_key` (codex only). The codex provider overwrites
-    /// it with [`prefix_cache_key`] of the translated body; callers that build
-    /// a body directly (tests, probes) get this value. A cache hint, not
-    /// conversation state.
-    pub session_id: &'a str,
 }
 
 /// Total UTF-8 characters of every string anywhere under `value` (recurses
@@ -479,12 +472,12 @@ pub fn requests_thinking(body: &Value) -> bool {
 /// identical the same key, however the client spelled it (a string or a block
 /// `system`, a tool with or without a default schema, a billing-header line).
 ///
-/// The backend caches the rendered prefix tools → instructions → input, and
-/// `prompt_cache_key` / `session-id` pick the route that holds it. Keying by
-/// the prefix gives every request that CAN reuse a cached prefix the same
-/// route — each turn of a conversation, a session's subagents, a new
-/// conversation with the same tool set — and spreads different tool sets
-/// across routes. The key changes only when that prefix itself changes (new
+/// Both backends cache the rendered prefix tools → instructions → input on the
+/// server that read it, and the key picks the server: `prompt_cache_key`, on
+/// Codex also as `session-id`. Keying by the prefix gives every request that
+/// CAN reuse a cached prefix the same route — each turn of a conversation, a
+/// session's subagents, a new conversation with the same tool set — and spreads
+/// different tool sets across routes. The key changes only when that prefix itself changes (new
 /// tools mid-conversation), when there is no cached prefix to keep anyway.
 /// Sharing needs byte-identical tools: a per-session tool description gives
 /// each session its own route (one cold start per session).
@@ -495,6 +488,11 @@ pub fn requests_thinking(body: &Value) -> bool {
 /// different instructions: 16,640 of 16,845 cached under a shared key, 0
 /// under its own — the tools part is shared before the instructions differ.
 /// A per-conversation key (#275) therefore threw that prefix away.
+///
+/// Without a key Grok lost the prompt now and then: 10 of 661 steps that only
+/// added to the conversation found under a tenth of it in the cache, the largest
+/// of 228,101 tokens (2026-12-24 to 29). xAI routes "requests with the same key to
+/// the same server" (docs.grok.com, "Maximizing Cache Hits").
 pub fn prefix_cache_key(upstream: &Value) -> String {
     use sha2::{Digest as _, Sha256};
     let tools = upstream
@@ -3479,8 +3477,6 @@ mod tests {
             upstream_model: "test-model",
             effort: None,
             priority_tier: false,
-            include_encrypted_reasoning: false,
-            session_id: "session",
         };
         for (flavor, other) in [
             (ResponsesFlavor::Codex, ResponsesFlavor::Grok),

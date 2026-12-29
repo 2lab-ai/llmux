@@ -92,12 +92,11 @@
    `system` → `instructions`; system-role msgs → in-place `developer` items (2026-11-09; were folded into `instructions`) ·
    `tools[]` → `responses::tools_to_functions` →
    upstream JSON `{model:"grok-4.5", instructions, input, tools,
-   parallel_tool_calls:true, store:false, stream:true, prompt_cache_key:session_id,
-   reasoning:{effort:"high"}}` (NO `include`, NO `service_tier`; `reasoning` OMITTED
+   parallel_tool_calls:true, store:false, stream:true,
+   include:["reasoning.encrypted_content"], prompt_cache_key,
+   reasoning:{effort:"high"}}` (NO `service_tier`; `reasoning` OMITTED
    entirely for models outside the thinking-levels table, e.g. grok-build-0.1;
-   `session_id` = per-process `uuid_v4()`, one per `GrokProvider` instance — same
-   stability contract as codex's `prompt_cache_key`, codex.rs:79-83; it is NOT
-   per-conversation) →
+   the key is `responses::prefix_cache_key` of this body, as on codex) →
    headers: `Authorization: Bearer {access_token}`, `Accept: text/event-stream`,
    and (upstream == official cli-chat-proxy) identity trio
    `X-XAI-Token-Auth: xai-grok-cli` / `x-grok-client-version: 1.0.34` /

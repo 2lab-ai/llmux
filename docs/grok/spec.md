@@ -94,15 +94,11 @@ core with thin per-provider adapters.
     `/responses`;
   - identity headers `X-XAI-Token-Auth` / `x-grok-client-version` / `User-Agent`
     attached only when upstream is the official cli-chat-proxy host;
-  - **No process-wide conversation routing key**: omit both `x-grok-conv-id` and body
-    `prompt_cache_key`. Correction 2026-09-11: the [official public Responses reference](https://docs.x.ai/developers/rest-api-reference/inference/responses.md)
-    describes `prompt_cache_key` as plumbed to `x-grok-conv-id` and used for routing; the
-    old claim that it is a pure cache hint was not justified. Removing it avoids an unproven
-    shared routing scope; neither a known data leak nor its absence has been established;
-  - `service_tier` never sent; `include: ["reasoning.encrypted_content"]` is not requested
-    because this adapter has no ciphertext-replay contract/cache. xAI's public API does
-    document this include option; it is **not** OpenAI-exclusive. Foreign Anthropic thinking
-    signatures are never converted into xAI encrypted content;
+  - `prompt_cache_key` and `include: ["reasoning.encrypted_content"]`, as the Grok CLI sends
+    them (since 2026-12-29, [spec §R4](../responses-compatibility/spec.md#r4--prior-reasoning)).
+    The header `x-grok-conv-id` would do the same as the key and is not sent;
+  - `service_tier` never sent. Foreign Anthropic thinking signatures are never converted into
+    xAI encrypted content;
   - effort is **per-model capability, not provider-global**: a static thinking-levels
     table (source: CLIProxyAPI registry models.json:2411-2520; `grok-4.7` /
     `grok-4.7-build-fast` from live cli-chat-proxy /v1/models 2026-09-23) —
@@ -366,8 +362,7 @@ Only synthetic outcomes are summarized here; no raw account/user payloads are pu
    even if identity headers change requirements. (CLIProxyAPI pins the same way.)
 2. **Subscription/public wire drift**: R6's dated fixtures establish only those observed
    requests. Larger limits, future models, and broader multimodal forms need new evidence;
-   public API documentation alone is insufficient. `prompt_cache_key` is deliberately omitted,
-   not a field to re-enable merely because one request accepts it.
+   public API documentation alone is insufficient.
 3. **429 body shape drift**: matching is substring-based on `code`/`error` fields,
    mirroring CLIProxyAPI exactly.
 

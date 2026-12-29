@@ -216,9 +216,8 @@ caller tools execute in Codex. Supported controls and explicit refusals are defi
   text and usage intact; other incomplete reasons become SSE error / aggregate HTTP 502.
   Truncated tool arguments must never become an executable repaired `{}` call. Valid upstream
   text, reasoning summaries, and tool calls are not heuristically scrubbed or reclassified.
-- Grok omits `prompt_cache_key`: routing scope on its gateway is unverified. Translated
-  Codex requests key on the shared tool or instruction prefix. Native Codex requests
-  keep the caller's cache key. See `tests/e2e/coding_turns.rs` for the two-turn checks.
+- Translated Codex and Grok requests key the provider's prompt cache on the shared tool or
+  instruction prefix. Native Codex requests keep the caller's cache key. See `tests/e2e/coding_turns.rs` for the two-turn checks.
 
 Normative detail, official source pins, and bounded synthetic gateway receipts (`gpt-5.6-sol` /
 `grok-4.6`, 2026-09-11): [operational compatibility reference](../docs/operational-reference.md#codex--grok-compatibility-contract).
