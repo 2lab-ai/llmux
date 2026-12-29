@@ -205,10 +205,9 @@ core with thin per-provider adapters.
   passes the **requested slug through verbatim** when it is grok-shaped
   (`grok-` prefix), else rewrites to `shape.model` — the exact
   `resolve_upstream_model` contract codex has on master (codex.rs:~280).
-- Effort: Claude Code's effort setting arrives as `output_config.effort` and wins over
-  the configured shape effort, clamped to grok's `low|medium|high` (R1). So
-  `/model grok-4.5` + effort high ≙ how `gpt-5.6-sol` is used today (live config
-  `codex.default_model = "gpt-5.6-sol"`, `~/.config/llmux.json`).
+- Effort: Claude Code's effort setting arrives as `output_config.effort`. A configured
+  `grok.reasoning_effort` wins over it (since 2026-07-15, as for codex); without one the
+  client's value goes up, clamped to the levels of the model (R1).
 - Live shape control: `POST /llmux/grok {default_model?, reasoning_effort?}` — same
   request/persist contract as `POST /llmux/codex` (server.rs:1089-1140): partial
   update, apply live, persist via `config::update_path`. This is the **daemon HTTP
