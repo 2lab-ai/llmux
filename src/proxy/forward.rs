@@ -528,14 +528,6 @@ impl ForwardContext {
         }
     }
 
-    fn flush_log(&mut self, state: &AppState) {
-        if let Some(logger) = &state.logger {
-            if self.log_enabled {
-                logger.write(self.request_id, std::mem::take(&mut self.sections));
-            }
-        }
-    }
-
     /// A harness override is known even before a lease. Otherwise use the
     /// backend that served the request, not the originally selected group.
     fn finished_meta(&self, state: &AppState) -> FinishedMeta {
@@ -737,9 +729,13 @@ impl ForwardContext {
         }
     }
 
-    /// Report the end of a request that nothing has reported yet. A started
-    /// row stays "in progress" on the dashboard until its end arrives.
-    fn end(&self, state: &AppState, status: StatusCode) {
+    /// The one end of a request that no relay has taken over, whoever answered it:
+    /// write its log and end its row. A started row stays "in progress" on the
+    /// dashboard until then. Nothing is left to do here after a relay.
+    fn end(&mut self, state: &AppState, status: StatusCode) {
+        if let Some(logger) = state.logger.as_ref().filter(|_| !self.sections.is_empty()) {
+            logger.write(self.request_id, std::mem::take(&mut self.sections));
+        }
         if !self.reported.load(std::sync::atomic::Ordering::Relaxed) {
             self.emit_finished(state, self.leased.as_ref(), status, None);
         }
@@ -884,7 +880,6 @@ impl ForwardContext {
         let requested = self.model.as_deref().unwrap_or("gemini");
         let message = format!("{requested}: {GEMINI_CLAUDE_CODE_REFUSAL}");
         self.log(format!("=== ERROR ===\n{message}"));
-        self.flush_log(state);
         state.emit(ActivityEvent::Error {
             context: Some("gemini".into()),
             message: message.clone(),
@@ -1394,49 +1389,27 @@ struct CompatibilityCheck {
 }
 
 /// Local `400 invalid_request_error` for a request llmux refuses on its own
-/// — logged, finished, and returned without touching the upstream.
-fn invalid_request_response(
-    state: &AppState,
-    ctx: &mut ForwardContext,
-    account: &AccountId,
-    message: &str,
-) -> Response {
+/// without touching the upstream.
+fn invalid_request_response(ctx: &mut ForwardContext, message: &str) -> Response {
     own_error(
-        state,
         ctx,
-        account,
         (StatusCode::BAD_REQUEST, "invalid_request_error"),
         message,
     )
 }
 
 /// The 502 of a request that llmux could not bring to an answer.
-fn bad_gateway(
-    state: &AppState,
-    ctx: &mut ForwardContext,
-    account: &AccountId,
-    message: &str,
-) -> Response {
-    own_error(
-        state,
-        ctx,
-        account,
-        (StatusCode::BAD_GATEWAY, "proxy_error"),
-        message,
-    )
+fn bad_gateway(ctx: &mut ForwardContext, message: &str) -> Response {
+    own_error(ctx, (StatusCode::BAD_GATEWAY, "proxy_error"), message)
 }
 
-/// An error that is llmux's own, not the backend's: logged, finished, answered.
+/// An error that is llmux's own, not the backend's.
 fn own_error(
-    state: &AppState,
     ctx: &mut ForwardContext,
-    account: &AccountId,
     (status, kind): (StatusCode, &str),
     message: &str,
 ) -> Response {
     ctx.log(format!("=== ERROR ===\n{message}"));
-    ctx.flush_log(state);
-    ctx.emit_finished(state, Some(account), status, None);
     error_response(status, kind, message)
 }
 
@@ -1481,17 +1454,12 @@ impl CompatTarget {
 fn compatibility_gate(
     state: &AppState,
     ctx: &mut ForwardContext,
-    account: &AccountId,
     group: BackendGroup,
     target: CompatTarget,
 ) -> Result<CompatibilityCheck, Box<Response>> {
     let mode = match compatibility_mode(&ctx.headers) {
         Ok(mode) => mode,
-        Err(message) => {
-            return Err(Box::new(invalid_request_response(
-                state, ctx, account, &message,
-            )))
-        }
+        Err(message) => return Err(Box::new(invalid_request_response(ctx, &message))),
     };
     // A body that will not parse has no honest answer on either path: the
     // relay would 502 on it later, and the count path used to answer "1
@@ -1505,9 +1473,7 @@ fn compatibility_gate(
     };
     let Ok(body) = serde_json::from_slice::<serde_json::Value>(checked_body) else {
         return Err(Box::new(invalid_request_response(
-            state,
             ctx,
-            account,
             "request body is not valid JSON",
         )));
     };
@@ -1529,15 +1495,13 @@ fn compatibility_gate(
     let (mut report, count_prompt) = match validated {
         Ok(result) => result,
         Err(ProviderError::InvalidRequest(message)) => {
-            return Err(Box::new(invalid_request_response(
-                state, ctx, account, &message,
-            )));
+            return Err(Box::new(invalid_request_response(ctx, &message)));
         }
         // Anything else is OUR failure, not the client's — keep the 502
         // taxonomy for it.
         Err(err) => {
             let message = format!("{group} request validation failed: {err}");
-            return Err(Box::new(bad_gateway(state, ctx, account, &message)));
+            return Err(Box::new(bad_gateway(ctx, &message)));
         }
     };
     if ctx
@@ -1562,9 +1526,7 @@ fn compatibility_gate(
             "{group} cannot serve this request without loss: {}",
             report.warnings.join(", ")
         );
-        return Err(Box::new(invalid_request_response(
-            state, ctx, account, &message,
-        )));
+        return Err(Box::new(invalid_request_response(ctx, &message)));
     }
     if !report.warnings.is_empty() {
         log_loss(ctx, group, &report);
@@ -1914,14 +1876,11 @@ pub async fn forward(state: &AppState, req: axum::extract::Request) -> Response 
         .await
         {
             Ok(response) => response,
-            Err(_) => {
-                ctx.emit_finished(state, None, StatusCode::GATEWAY_TIMEOUT, None);
-                error_response(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "api_error",
-                    "auto classifier timed out without a verdict",
-                )
-            }
+            Err(_) => own_error(
+                ctx,
+                (StatusCode::GATEWAY_TIMEOUT, "api_error"),
+                "auto classifier timed out without a verdict",
+            ),
         }
     } else {
         run_taxonomy_loop(state, ctx).await
@@ -1991,9 +1950,11 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
     state.trigger_idle_probes(group);
 
     loop {
-        // The raw record shows what this attempt sent, or nothing.
+        // The raw record shows what this attempt sent, or nothing, and the row who
+        // has the request, or nobody.
         ctx.sent_to = None;
         ctx.upstream = None;
+        ctx.leased = None;
         let walk = Walk {
             order: &order,
             group,
@@ -2033,7 +1994,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // Routing invariant ([`lease_mismatch`]): a mismatch is a routing bug
         // (the scheduler handed back an out-of-walk, out-of-pool or
         // out-of-group account), never served.
-        if let Some(answer) = lease::misrouted(state, ctx, &walk, &lease) {
+        if let Some(answer) = lease::misrouted(ctx, &walk, &lease) {
             return answer;
         }
         lease::announce(state, ctx, group, &lease, holders.first());
@@ -2058,7 +2019,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // token grant, a project lookup or an upstream call. A count makes no
         // upstream call at all, so it must not refresh either.
         if let Some(target) = CompatTarget::of(served, &request_path, count_tokens) {
-            let check = match compatibility_gate(state, ctx, &account, served, target) {
+            let check = match compatibility_gate(state, ctx, served, target) {
                 Ok(check) => check,
                 Err(response) => return *response,
             };
@@ -2066,14 +2027,8 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 ctx.served_by = Some(served);
                 drop(lease);
                 return match count_prompt(prompt).await {
-                    Ok(estimate) => translate_count_tokens_response(
-                        state,
-                        ctx,
-                        &account,
-                        served,
-                        Some(estimate),
-                    ),
-                    Err(_) => bad_gateway(state, ctx, &account, "local token estimate unavailable"),
+                    Ok(estimate) => translate_count_tokens_response(ctx, served, Some(estimate)),
+                    Err(_) => bad_gateway(ctx, "local token estimate unavailable"),
                 };
             }
             ctx.compatibility = Some(check.report);
@@ -2082,11 +2037,10 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         // operator changes the pin while this lease refreshes its token.
         let grok_shape =
             (ctx.native.is_some() && served == BackendGroup::Grok).then(|| state.grok.shape());
-        let translated =
-            match outgoing::messages_of(state, ctx, served, &account, grok_shape.as_ref()) {
-                Ok(translated) => translated,
-                Err(response) => return *response,
-            };
+        let translated = match outgoing::messages_of(state, ctx, served, grok_shape.as_ref()) {
+            Ok(translated) => translated,
+            Err(response) => return *response,
+        };
         // A native answer goes back as it is.
         let serves_native = ctx.native.is_some() && translated.is_none();
 
@@ -2099,7 +2053,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 if tries.switch() {
                     continue;
                 }
-                return bad_gateway(state, ctx, &account, why);
+                return bad_gateway(ctx, why);
             }
             Err(response) => return *response,
         };
@@ -2115,14 +2069,12 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
         if served.serves_messages_only() && ctx.native.is_none() {
             if count_tokens {
                 drop(lease);
-                return translate_count_tokens_response(state, ctx, &account, served, None);
+                return translate_count_tokens_response(ctx, served, None);
             }
             if request_path != "/v1/messages" {
                 drop(lease);
                 return own_error(
-                    state,
                     ctx,
-                    &account,
                     (StatusCode::NOT_IMPLEMENTED, "not_supported_error"),
                     &format!(
                         "{served} accounts only serve /v1/messages (requested {request_path})"
@@ -2252,8 +2204,6 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                             auth_cause = cause;
                         }
                         RefreshOutcome::Failed { status } => {
-                            ctx.flush_log(state);
-                            ctx.emit_finished(state, Some(&account), StatusCode::BAD_GATEWAY, None);
                             drop(lease);
                             let status = status
                                 .map_or_else(String::new, |s| format!(" (HTTP {})", s.as_u16()));
@@ -2268,7 +2218,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                                 context: Some("refresh".into()),
                                 message: format!("{account}: {message}"),
                             });
-                            return bad_gateway(state, ctx, &account, &message);
+                            return bad_gateway(ctx, &message);
                         }
                     }
                 }
@@ -2286,7 +2236,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 drop(lease);
                 if !tries.switch() {
                     let why = "all accounts rejected authentication";
-                    return bad_gateway(state, ctx, &account, why);
+                    return bad_gateway(ctx, why);
                 }
             }
             UpstreamSignal::Transient => {
@@ -2297,7 +2247,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 drop(lease);
                 if !tries.switch() {
                     let why = "persistent upstream errors on every account";
-                    return bad_gateway(state, ctx, &account, why);
+                    return bad_gateway(ctx, why);
                 }
             }
         }
@@ -3363,9 +3313,7 @@ async fn count_prompt(prompt: responses_request::Prompt) -> Result<u64, Provider
 /// Local counts never create inference usage. Gemini and OpenRouter retain
 /// the original source heuristic; Responses preflight supplies its own count.
 fn translate_count_tokens_response(
-    state: &AppState,
     ctx: &mut ForwardContext,
-    account: &AccountId,
     served: BackendGroup,
     validated: Option<u64>,
 ) -> Response {
@@ -3377,8 +3325,6 @@ fn translate_count_tokens_response(
     ctx.log(format!(
         "=== RESPONSE ({served} count_tokens estimate: {estimate}) ==="
     ));
-    ctx.flush_log(state);
-    ctx.emit_finished(state, Some(account), StatusCode::OK, None);
     let body = serde_json::json!({ "input_tokens": estimate });
     let mut response = axum::Json(body).into_response();
     if validated.is_some() {
@@ -3969,18 +3915,31 @@ mod tests {
         }
     }
 
-    /// Both ends drop the handler. A hang-up is nobody's failure, a panic is.
-    #[test]
-    fn a_dropped_request_ends_once_and_a_panic_ends_it_as_an_error() {
-        for (panics, expected) in [(false, 499), (true, 500)] {
+    /// All three drop the handler: an answer, a hang-up, which is nobody's failure,
+    /// and a panic, which is.
+    #[tokio::test]
+    async fn a_dropped_request_ends_once_and_a_panic_ends_it_as_an_error() {
+        for (answered, panics, expected) in [
+            (Some(StatusCode::NOT_FOUND), false, 404),
+            (None, false, 499),
+            (None, true, 500),
+        ] {
             let mut state = test_state("http://127.0.0.1:9", vec![oauth_account("a", "at-a")]);
+            let logs = std::env::temp_dir().join(format!("llmux-dropped-{}", ulid::Ulid::new()));
+            let logger = crate::proxy::logging::RequestLogger::new(logs.clone());
+            state.logger = Some(Arc::new(logger.expect("log folder")));
             let (events, mut ended) = tokio::sync::mpsc::channel(4);
             state.events = Some(events);
             let handler = std::panic::AssertUnwindSafe(|| {
-                let _open = OpenRequest {
-                    state: &state,
-                    ctx: ctx_for_group("claude-sonnet-4-5", BackendGroup::Claude),
-                };
+                let mut ctx = ctx_for_group("claude-sonnet-4-5", BackendGroup::Claude);
+                ctx.log_enabled = true;
+                ctx.log("as far as it got".into());
+                let mut open = OpenRequest { state: &state, ctx };
+                if let Some(status) = answered {
+                    open.ctx.end(&state, status);
+                    // A second log would get a name of its own.
+                    std::thread::sleep(Duration::from_millis(2));
+                }
                 assert!(!panics, "the handler breaks");
             });
             assert_eq!(std::panic::catch_unwind(handler).is_err(), panics);
@@ -3989,6 +3948,12 @@ mod tests {
             };
             assert_eq!(status, expected);
             assert!(ended.try_recv().is_err(), "one end");
+            assert_eq!(request_log(&logs).await, "as far as it got");
+            // Every log is written by a task of its own.
+            let tasks = tokio::runtime::Handle::current().metrics();
+            until(|| tasks.num_alive_tasks() == 0).await;
+            assert_eq!(std::fs::read_dir(&logs).expect("logs").count(), 1);
+            let _ = std::fs::remove_dir_all(&logs);
         }
     }
 
@@ -6295,8 +6260,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// llmux's own refusal is nobody's answer: its record names no account and has
-    /// no upstream half, whoever was asked before.
+    /// The account, the pool and the status of every request that has ended.
+    fn ends(
+        rows: &mut tokio::sync::mpsc::Receiver<ActivityEvent>,
+    ) -> Vec<(Option<String>, Option<String>, u16)> {
+        std::iter::from_fn(|| rows.try_recv().ok())
+            .filter_map(|event| match event {
+                ActivityEvent::RequestFinished {
+                    account,
+                    pool,
+                    status,
+                    ..
+                } => Some((account, pool, status)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// While every account cools down, nobody has the request. Its client leaves,
+    /// and the row does not name the account that was asked before.
+    #[tokio::test]
+    async fn a_client_that_leaves_during_a_cooldown_was_served_by_nobody() {
+        let shared = MockShared::default();
+        let limited = Scripted::Rate { retry_after: None };
+        shared.script.lock().expect("lock").push_back(limited);
+        let mut state = two_accounts(&shared).await;
+        let logs = std::env::temp_dir().join(format!("llmux-cooldown-{}", ulid::Ulid::new()));
+        let logger = crate::proxy::logging::RequestLogger::new(logs.clone());
+        state.logger = Some(Arc::new(logger.expect("log folder")));
+        let (events, mut rows) = tokio::sync::mpsc::channel(64);
+        state.events = Some(events);
+        let b = AccountId("b".into());
+        let waits = || {
+            // `b` is free again in two and a half seconds, which is worth a wait.
+            // Said at every look, so that a slow machine does not use them up.
+            let limited = SystemTime::now() - Duration::from_millis(5_500);
+            let fable = Some("claude-fable-5");
+            state.pool.record_429_classified(&b, None, fable, limited);
+            let accounts = state.pool.snapshot().accounts;
+            bearers(&shared).len() == 1 && accounts.iter().all(|a| a.in_flight == 0)
+        };
+        let turn = r#"{"model":"claude-fable-5","messages":[{"role":"user","content":"hi"}]}"#;
+        tokio::select! {
+            _ = forward(&state, client_request(turn)) => panic!("nobody can serve it yet"),
+            () = until(waits) => {}
+        }
+        assert_eq!(ends(&mut rows), [(None, None, 499)]);
+        let log = request_log(&logs).await;
+        assert!(log.contains("=== RESPONSE 429"), "{log}");
+        let _ = std::fs::remove_dir_all(&logs);
+    }
+
+    /// llmux's own refusal is nobody's answer: its row and its record name no
+    /// account, and the record has no upstream half, whoever was asked before.
     #[tokio::test]
     async fn a_refusal_of_llmux_is_not_on_record_as_the_upstreams() {
         let shared = MockShared::default();
@@ -6305,11 +6321,14 @@ mod tests {
         };
         let script = [limited.clone(), limited];
         shared.script.lock().expect("lock").extend(script);
-        let (state, path) = codex_with_raw_store(&shared, true).await;
+        let (mut state, path) = codex_with_raw_store(&shared, true).await;
+        let (events, mut rows) = tokio::sync::mpsc::channel(64);
+        state.events = Some(events);
         let request = codex_request(Wire::CodexCli, "gpt-6.2-sol", &[]);
         let response = forward(&state, request).await;
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(bearers(&shared).len(), 2, "both were asked");
+        assert_eq!(ends(&mut rows), [(None, None, 429)]);
         let records = crate::proxy::raw_io::load_all(&path);
         let [record] = &records[..] else {
             panic!("{} records", records.len());
@@ -8405,10 +8424,20 @@ mod tests {
 
     /// A token endpoint that counts its grants and answers each after 200 ms.
     async fn token_endpoint(status: StatusCode, body: &'static str) -> (String, Arc<AtomicUsize>) {
+        token_endpoint_during(status, body, || {}).await
+    }
+
+    /// [`token_endpoint`] with something that happens while a grant is under way.
+    async fn token_endpoint_during(
+        status: StatusCode,
+        body: &'static str,
+        meanwhile: impl Fn() + Clone + Send + Sync + 'static,
+    ) -> (String, Arc<AtomicUsize>) {
         let grants = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&grants);
         let answer = move || {
             counted.fetch_add(1, SeqCst);
+            meanwhile();
             async move {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 (status, body)
@@ -8483,6 +8512,40 @@ mod tests {
             let _ = refreshing(&state, &id).await.unwrap();
             assert_eq!(grants.load(SeqCst), 2, "{status}");
         }
+    }
+
+    /// The owner signs in again while a request renews the old login. The request
+    /// goes out with the new one.
+    #[tokio::test]
+    async fn a_login_during_a_refresh_serves_the_request_that_waited_for_it() {
+        let account = |access: &str, refresh: &str, ends: u64| {
+            let mut account = oauth_account("a", access);
+            if let AccountCredential::Oauth {
+                refresh_token,
+                expires_at_ms,
+                ..
+            } = &mut account.credential
+            {
+                (*refresh_token, *expires_at_ms) = (refresh.into(), ends);
+            }
+            account
+        };
+        let shared = MockShared::default();
+        let served = Scripted::RequireBearer {
+            accept: &["at-relogin"],
+            body: r#"{"ok":1}"#,
+        };
+        shared.script.lock().expect("lock").push_back(served);
+        let upstream = spawn_mock(shared.clone()).await;
+        let mut state = test_state(&upstream, vec![account("at-old", "rt-old", 1)]);
+        let pool = state.pool.clone();
+        let new = account("at-relogin", "rt-relogin", far_future_ms());
+        let login = move || pool.reload_accounts(std::slice::from_ref(&new));
+        let (url, _) = token_endpoint_during(StatusCode::OK, NEW_TOKENS, login).await;
+        state.refresher = Arc::new(crate::proxy::refresh::RefreshCoalescer::with_token_url(url));
+        let response = forward(&state, client_request("{}")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(bearers(&shared), ["Bearer at-relogin"]);
     }
 
     fn gemini(project: &str) -> AccountConfig {
@@ -9467,7 +9530,7 @@ mod tests {
         earlier.omit("text.format");
         ctx.compatibility = Some(earlier);
         let grok = BackendGroup::Grok;
-        let refused = outgoing::messages_of(&state, &mut ctx, grok, &AccountId("a".into()), None);
+        let refused = outgoing::messages_of(&state, &mut ctx, grok, None);
         let status = refused.err().map(|answer| answer.status());
         assert_eq!(status, Some(StatusCode::BAD_REQUEST));
         assert!(ctx.compatibility.is_none());
@@ -9842,7 +9905,7 @@ mod tests {
                 scope,
                 params,
             };
-            let refused = lease::misrouted(&state, &mut ctx, &walk, &lease);
+            let refused = lease::misrouted(&mut ctx, &walk, &lease);
             assert_eq!(refused.map(|r| r.status()), answer);
         }
     }

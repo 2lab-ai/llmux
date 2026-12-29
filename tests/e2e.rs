@@ -12,9 +12,11 @@ mod mock_upstream;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use llmux::config::{self, AccountConfig, AccountCredential, Config};
+use llmux::proxy::logging::RequestLogger;
 use llmux::proxy::server::{serve, AppState};
 use llmux::scheduler::select::SelectParams;
 use llmux::scheduler::{AccountId, AccountPool};
@@ -160,7 +162,11 @@ impl Proxy {
         config::save_path(&config_path, &config).expect("seed config");
 
         let pool = AccountPool::new(&config.accounts);
-        let mut state = AppState::new(config, pool.clone(), None, None).expect("app state");
+        let logs = tmp.path().join(REQUEST_LOGS);
+        let logger = logs
+            .is_dir()
+            .then(|| Arc::new(RequestLogger::new(logs).expect("log folder")));
+        let mut state = AppState::new(config, pool.clone(), logger, None).expect("app state");
         // Persist refreshed tokens into the tempdir config, never the real
         // user config (AppState::new defaulted to the env-resolved path).
         state.config_path = Some(config_path.clone());
@@ -190,6 +196,31 @@ impl Proxy {
     fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{}", self.addr.port(), path)
     }
+}
+
+/// Where [`Proxy`] keeps one log per request, when [`with_request_logs`] made it.
+const REQUEST_LOGS: &str = "requests";
+
+/// For [`Proxy::spawn_prepared`]: `--log-to`.
+fn with_request_logs(dir: &Path) {
+    std::fs::create_dir(dir.join(REQUEST_LOGS)).expect("log folder");
+}
+
+/// The logs of the `count` requests so far, in their order.
+async fn request_logs(proxy: &Proxy, count: usize) -> Vec<String> {
+    let dir = proxy.config_path.with_file_name(REQUEST_LOGS);
+    let mut logs = Vec::new();
+    for _ in 0..500 {
+        let mut files: Vec<_> = std::fs::read_dir(&dir).expect("logs").flatten().collect();
+        files.sort_by_key(|file| file.file_name());
+        let read = |file: std::fs::DirEntry| std::fs::read_to_string(file.path()).expect("log");
+        logs = files.into_iter().map(read).collect();
+        if logs.len() == count && logs.iter().all(|log| !log.is_empty()) {
+            return logs;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{} logs for {count} requests", logs.len());
 }
 
 /// Claude-Code-shaped request: JSON POST with a client-side `x-api-key`
@@ -8331,6 +8362,58 @@ async fn auto_classifier_silent_stream_errors_without_success_verdict() {
     assert!(body.get("content").is_none());
 }
 
+/// A monitor that has no verdict after a minute ends as a 504. Its row says who
+/// was asked, also after a restart, and its log how far it got.
+#[tokio::test]
+async fn auto_classifier_without_a_verdict_in_a_minute_leaves_its_row_and_its_log() {
+    let mock = MockUpstream::spawn().await;
+    let working = classifier_response_sse("Working.");
+    mock.push(ScriptedResponse::sse_plain(&working, 128));
+    mock.push(ScriptedResponse::Silent);
+    let config = routing_config(&mock, vec![codex_account("cx", "at")], "error");
+    let proxy = Proxy::spawn_prepared(config, with_request_logs).await;
+    let client = reqwest::Client::new();
+    let main = auto_main_request("s", "sol").to_string();
+    let main = post_messages(&client, &proxy, &main).await;
+    main.bytes().await.expect("the main turn");
+    let monitor = auto_classifier_request("s", true).to_string();
+    let answer = post_messages(&client, &proxy, &monitor);
+    tokio::pin!(answer);
+    while mock.seen().len() < 2 {
+        tokio::select! {
+            early = &mut answer => panic!("nobody was asked: {}", early.status()),
+            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    assert_eq!(answer.await.status(), 504);
+
+    finished_origins(&proxy, 2).await;
+    let doc = get_dashboard(&proxy, Some(E2E_ADMIN_KEY)).await;
+    let doc: serde_json::Value = doc.json().await.expect("dashboard document");
+    let rows = doc["activity"]["completed"].as_array().expect("completed");
+    let late: Vec<_> = rows.iter().filter(|r| r["status"] == 504).collect();
+    assert_eq!(late.len(), 1, "{rows:?}");
+    assert_eq!(late[0]["account"], "cx", "{}", late[0]);
+    let history = proxy.config_path.with_file_name("activity.jsonl");
+    let history = std::fs::read_to_string(history).expect("history");
+    let lines = history.lines().map(serde_json::from_str);
+    let lines = lines.map(|l| l.expect("json"));
+    let late: Vec<serde_json::Value> = lines
+        .filter(|l: &serde_json::Value| l["status"] == 504)
+        .collect();
+    assert_eq!(late.len(), 1, "{history}");
+    assert_eq!(late[0]["account"], "cx", "{}", late[0]);
+    let logs = request_logs(&proxy, 2).await;
+    assert!(logs[1].contains("security monitor"), "{}", logs[1]);
+    let (_, asked) = logs[1]
+        .split_once("=== REQUEST (account: cx")
+        .expect("asked");
+    assert!(asked.contains("timed out without a verdict"), "{asked}");
+}
+
 /// Exercise Rust's real subprocess boundary without requiring npm or a paid
 /// account. The bridge's own tests separately verify SDK enums produce these
 /// envelopes; this fixture verifies lease/refresh/account semantics over HTTP.
@@ -8572,6 +8655,33 @@ async fn responses_sdk_other_errors_keep_request_and_refresh_semantics() {
             "do not bench a credential for request/transient failure: {code}"
         );
     }
+}
+
+/// The process ends without a word. The client gets a 502, and the log says why.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_sdk_that_dies_leaves_a_request_log() {
+    let _lock = ENV_LOCK.lock().await;
+    let fixture = SdkProcessFixture::new();
+    std::fs::write(fixture.dir.path().join("error"), "").expect("nothing to say");
+    let mock = MockUpstream::spawn().await;
+    let config = Config {
+        upstream: mock.base_url(),
+        accounts: vec![oauth_account("a", "at-sdk-rejected")],
+        ..Default::default()
+    };
+    let proxy = Proxy::spawn_prepared(config, with_request_logs).await;
+    let response = reqwest::Client::new()
+        .post(proxy.url("/v1/responses"))
+        .bearer_auth(E2E_ADMIN_KEY)
+        .json(&serde_json::json!({"model":"claude-haiku-4-5","input":"hi"}))
+        .send()
+        .await
+        .expect("an answer");
+    assert_eq!(response.status(), 502);
+    let logs = request_logs(&proxy, 1).await;
+    let why = "=== ERROR ===\nClaude Agent SDK exited before a valid response";
+    assert!(logs[0].contains(why), "{}", logs[0]);
 }
 
 // Sanitized shapes from Claude Code 2.1.292 captures #50/#55, 2026-10-07.

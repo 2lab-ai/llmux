@@ -43,10 +43,10 @@ brew install 2lab-ai/tap/llmux 2lab-ai/tap/llmux-islands
 Already using the stable CLI? Run `brew install --cask 2lab-ai/tap/llmux-islands`.
 
 1. Open **llmux Islands** from Applications on macOS or your application menu on Linux. On Linux you can also run `llmux-islands-linux`.
-2. Choose **Connect your first account** (**Add account** on Linux v0.2.28) and sign in. Repeat for each subscription.
+2. Choose **Connect your first account** and sign in. Repeat for each subscription.
 3. Check each account’s weekly quota and reset time. With a local daemon, **Start coding** opens Claude Code or Codex in a project folder you choose.
 
-**Start coding** ships on macOS since v0.2.25 and on Linux in [preview](#install). Linux stable v0.2.28 keeps the earlier layout. See the [Islands guide](docs/llmux-islands.md#first-launch) for terminal support and setup.
+**Start coding** ships on macOS since v0.2.25 and on Linux since v0.2.29. See the [Islands guide](docs/llmux-islands.md#first-launch) for terminal support and setup.
 
 ## Claude implements, GPT reviews — inside the same Claude Code
 

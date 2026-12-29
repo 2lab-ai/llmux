@@ -24,7 +24,6 @@ pub(super) fn messages_of(
     state: &AppState,
     ctx: &mut ForwardContext,
     served: BackendGroup,
-    account: &AccountId,
     grok_shape: Option<&GrokShape>,
 ) -> Result<Option<Value>, Box<Response>> {
     let Some(native) = &ctx.native else {
@@ -43,9 +42,7 @@ pub(super) fn messages_of(
             ctx.compatibility = report;
             Ok(body)
         }
-        Err(detail) => Err(Box::new(invalid_request_response(
-            state, ctx, account, &detail,
-        ))),
+        Err(detail) => Err(Box::new(invalid_request_response(ctx, &detail))),
     }
 }
 
@@ -134,19 +131,8 @@ impl Outgoing {
         )
         .map_err(|err| {
             Box::new(match err {
-                ProviderError::InvalidRequest(detail) => {
-                    invalid_request_response(state, ctx, account, &detail)
-                }
-                err => {
-                    ctx.log(format!("=== ERROR ===\nprovider rewrite failed: {err}"));
-                    ctx.flush_log(state);
-                    ctx.emit_finished(state, Some(account), StatusCode::BAD_GATEWAY, None);
-                    error_response(
-                        StatusCode::BAD_GATEWAY,
-                        "proxy_error",
-                        &format!("request rewrite failed: {err}"),
-                    )
-                }
+                ProviderError::InvalidRequest(detail) => invalid_request_response(ctx, &detail),
+                err => bad_gateway(ctx, &format!("request rewrite failed: {err}")),
             })
         })
     }
@@ -340,14 +326,7 @@ impl Outgoing {
                     account_rejected = sdk.account_rejected;
                     Ok((sdk.response, None))
                 }
-                Err(detail) => {
-                    ctx.emit_finished(state, Some(account), StatusCode::BAD_GATEWAY, None);
-                    return Err(Box::new(error_response(
-                        StatusCode::BAD_GATEWAY,
-                        "proxy_error",
-                        &detail,
-                    )));
-                }
+                Err(detail) => return Err(Box::new(bad_gateway(ctx, &detail))),
             }
         } else if let Some(threaded) = &mut threaded {
             let sent = threaded.send(state, ctx, &endpoint, req, account).await;
@@ -380,12 +359,10 @@ impl Outgoing {
             Err(err) => {
                 tracing::warn!(id = ctx.activity_id, %account, error = %err, "transient upstream error");
                 ctx.log(format!("=== ERROR ===\ntransient: {err}"));
-                ctx.flush_log(state);
                 state.emit(ActivityEvent::Error {
                     context: Some("upstream".into()),
                     message: format!("{NO_ANSWER} {account}: {err}"),
                 });
-                ctx.emit_finished(state, Some(account), StatusCode::BAD_GATEWAY, None);
                 Err(Box::new(transient_response(&err.to_string())))
             }
         }

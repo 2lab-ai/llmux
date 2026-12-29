@@ -1,8 +1,8 @@
 # llmux Islands
 
 Islands shows account usage and reset times in a native panel on macOS and Linux.
-The Linux **preview** adds the compact workspace, project launcher and four Statistics tabs.
-Linux stable v0.2.28 keeps the previous layout. [Choose a channel](#install).
+On Linux, the compact workspace, project launcher and four Statistics tabs came with v0.2.29.
+[Choose a channel](#install).
 
 Both apps read the daemon dashboard. For local control they request a key for the configured port through a private pipe to the installed CLI. The apps never read `~/.config/llmux.json` or stored provider credentials.
 
@@ -14,7 +14,7 @@ Older recording (2026-07-02, previous UI): [GIF](../screenshots/llmux-islands-de
 
 ## What it shows
 
-- **Usage** shows Claude, Codex, Grok, Gemini and API-key accounts. Compare the remaining 7-day quota with the live reset countdown. A missing reading shows `--`. In Linux preview, select the account count for in-flight work, token information and operation results.
+- **Usage** shows Claude, Codex, Grok, Gemini and API-key accounts. Compare the remaining 7-day quota with the live reset countdown. A missing reading shows `--`. On Linux, select the account count for in-flight work, token information and operation results.
 - **Fable weekly** appears behind the main bar when available. In `60% (40%)`, 60% remains for the account and 40% for Fable. The lavender segments show what is left, dashed outlines show what was used, and red indicates a limiting window. Hover to compare both resets. Use ☰ → **Show Fable weekly (7d)** to hide the second reading.
 - **Show token expiry** in ☰ adds the key row. The setting defaults to off. Expiration warnings remain visible.
 - **NEEDS ATTENTION** groups sign-in failures, exhausted or low quota, and degraded accounts. **–** moves the current rows below the tiles. **×** dismisses them. New issues appear above the tiles. A recurring issue can return after 90 successful checks without it. Linux keeps these choices in memory until quit. macOS saves them on that Mac.
@@ -29,9 +29,9 @@ Recent-activity rows use a dark gray background for requests received through th
 
 ## Lend a subscription to a key (pools)
 
-With a [pool-aware daemon](operational-reference.md#subscription-pools), right-click a tile or use **⋯** on Linux. On Linux v0.2.28, first select **Advanced**.
+With a [pool-aware daemon](operational-reference.md#subscription-pools), right-click a tile or use **⋯** on Linux.
 
-In Linux preview, pointing at an action or moving to it with the arrow keys highlights it in blue. **Remove…** uses red and asks for confirmation.
+On Linux, pointing at an action or moving to it with the arrow keys highlights it in blue. **Remove…** uses red and asks for confirmation.
 
 - **Pool → Global** makes the subscription available to every key.
 - **Pool → a key** gives that key exclusive access before it uses global subscriptions.
@@ -41,9 +41,9 @@ The current choice is checked. Set named pools with `llmux pool assign` or HTTP.
 
 ## Native presentation boundaries
 
-macOS uses SwiftUI and AppKit. Linux preview uses Qt Quick and Kirigami with the same workspace layout. Both consume the shared Rust account state, actions and privacy rules.
+macOS uses SwiftUI and AppKit. Linux uses Qt Quick and Kirigami with the same workspace layout. Both consume the shared Rust account state, actions and privacy rules.
 
-On Linux preview, open **☰** and select **Usage** or **Statistics**. **×** returns to the previous page. The workspace and Statistics use up to 600 logical pixels of content width. The menu uses up to 480. Scroll inside a panel to reach longer lists.
+On Linux, open **☰** and select **Usage** or **Statistics**. **×** returns to the previous page. The workspace and Statistics use up to 600 logical pixels of content width. The menu uses up to 480. Scroll inside a panel to reach longer lists.
 
 | Linux shortcut | Action |
 | --- | --- |
@@ -60,7 +60,7 @@ See the [Linux guide](../llmux-islands-linux/README.md#desktop-behavior) for tra
 
 ## Requirements
 
-- macOS 14 or later on Apple silicon (the v0.2.28 app is arm64 only), or Linux (x86_64 or arm64) with glibc 2.39+, Qt 6.8+, Kirigami 6 and LayerShellQt 6.
+- macOS 14 or later on Apple silicon (the app is arm64 only), or Linux (x86_64 or arm64) with glibc 2.39+, Qt 6.8+, Kirigami 6 and LayerShellQt 6.
   On Linux, install the [runtime packages for your distribution](../llmux-islands-linux/README.md#install-with-homebrew) first.
 - llmux CLI from the same release as the app (the cask installs it).
 - For Start coding, install Claude Code or Codex and a [supported terminal](#first-launch).
@@ -101,7 +101,7 @@ Homebrew selects the app for this computer.
   The setup screens and Start coding launcher below have shipped since v0.2.25.
 - **Linux** installs `llmux-islands-linux` for your CPU. Open **llmux Islands (Homebrew)**
   or **llmux Islands (Homebrew Preview)** from the application menu, or run
-  `llmux-islands-linux`. Choose **Connect account** in preview or **Add account** on stable v0.2.28.
+  `llmux-islands-linux`. Choose **Connect account**.
 
 Use `llmux update` to upgrade both the CLI and the app on the active channel. The casks conflict, so switch
 the installed cask and CLI together with `llmux channel preview` or
@@ -120,15 +120,15 @@ brew trust --cask 2lab-ai/tap/llmux-islands-preview
 
 Where the closed label is visible, click it or hover for 0.3 seconds. A hover-opened panel closes 0.5 seconds after you leave. Moving back cancels the close. Clicking inside pins the panel. Click the top center or press Esc to close it. Clicking outside also closes a focused panel when it loses focus. Open dialogs, the project picker and active editors take priority.
 
-On Linux preview, the overlay stays visible when closed on Plasma Wayland. On desktops with a tray and no layer shell, reopen the panel from the tray. On a Mac with a camera notch the mascot and provider counts split around the camera. The short startup animation runs once at launch, including when you subsequently change displays.
+On Linux, the overlay stays visible when closed on Plasma Wayland. On desktops with a tray and no layer shell, reopen the panel from the tray. On a Mac with a camera notch the mascot and provider counts split around the camera. The short startup animation runs once at launch, including when you subsequently change displays.
 
 ## First launch
 
-1. Choose **Connect your first account** and select a provider. Follow the browser or device-code instructions. On Linux stable v0.2.28, use **Add account**.
-2. On macOS or Linux preview, choose **Claude Code** or **Codex** under **Start coding**. Select **Choose project folder**. On macOS the picker appears above the island. On Plasma Wayland the island folds while the picker is active and returns when you choose or cancel. Choosing a folder starts no coding session.
+1. Choose **Connect your first account** and select a provider. Follow the browser or device-code instructions.
+2. Choose **Claude Code** or **Codex** under **Start coding**. Select **Choose project folder**. On macOS the picker appears above the island. On Plasma Wayland the island folds while the picker is active and returns when you choose or cancel. Choosing a folder starts no coding session.
 3. Select **Open in Terminal** to request `llmux run` or `llmux run --codex` in that folder. **Copy command** puts the quoted command on the clipboard instead. Check the terminal for the client’s result.
 
-Linux preview detects Konsole, GNOME Terminal, kitty, Alacritty, WezTerm, foot, Xfce Terminal and xterm. macOS uses Terminal. If no supported terminal is available or macOS denies Automation, use **Copy command**. A missing client has a separate **Copy install command** action.
+Linux detects Konsole, GNOME Terminal, kitty, Alacritty, WezTerm, foot, Xfce Terminal and xterm. macOS uses Terminal. If no supported terminal is available or macOS denies Automation, use **Copy command**. A missing client has a separate **Copy install command** action.
 
 Project launch requires a local connection. For a remote daemon, use your configured CLI directly. The Linux launcher remembers the client and folder across page changes for the current session only. It does not save the path to app settings.
 
@@ -162,7 +162,7 @@ Click the notch again or click outside it to hide the island. macOS has no menu-
 
 ## Email anonymous mode
 
-Turn on **Email anonymous** in ☰ before screen sharing. The live Usage view masks identities and keeps the actual readings. Linux preview pixelates the already masked names. For synthetic data, use fixture captures.
+Turn on **Email anonymous** in ☰ before screen sharing. The live Usage view masks identities and keeps the actual readings. Linux pixelates the already masked names. For synthetic data, use fixture captures.
 
 ## Privacy-safe screen captures
 
