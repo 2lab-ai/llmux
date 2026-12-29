@@ -45,10 +45,10 @@ pub(crate) struct DashboardView {
     /// document and the renderer, so local and attach render identically.
     pub model_usage: Vec<crate::dashboard::ModelUsageDoc>,
     /// Issued client keys (metadata only — never secrets). The keys panel's
-    /// NUMBERS no longer ride on the document: they come from the durable
-    /// keys-usage query (`docs/keys-history/spec.md` K), so only the roster is
-    /// needed here. `DashboardDoc::tenant_usage` stays on the wire for
-    /// existing API consumers.
+    /// NUMBERS come from the durable keys-usage query
+    /// (`docs/keys-history/spec.md` K), so only the roster is needed here.
+    /// `DashboardDoc::tenant_usage` stays on the wire for existing API
+    /// consumers.
     pub client_keys: Vec<crate::dashboard::KeyRowDoc>,
     /// Windowed (24h/72h) per-account/per-model heatmap slices (issue #23),
     /// carried straight from the document so local + attach render the same.
@@ -93,10 +93,9 @@ pub(crate) struct DashboardView {
     pub gradient: crate::tui::ui::GradientCfg,
     /// Whether the accounts table renders the model-scoped "Fable" weekly gauge
     /// (fable-usage U9a — config `show_fable_weekly`, default ON). Carried on
-    /// the view so the one shared renderer honors it in both TUI backends;
-    /// when off the table renders exactly as before W3. The scoped data itself
-    /// always reaches the view (see [`AccountSnapshot::scoped_limits`] rebuilt
-    /// below) — this flag only gates the render.
+    /// the view so the one shared renderer honors it in both TUI backends. The
+    /// scoped data itself always reaches the view (see
+    /// [`AccountSnapshot::scoped_limits`] rebuilt below).
     pub show_fable_weekly: bool,
     /// Accounts-table domain abbreviations (config `domain_abbrev`, carried on
     /// the document): render `ai3@example.com` as `ai3@ex`. Render-only
@@ -1023,11 +1022,9 @@ mod tests {
 
     #[test]
     fn from_doc_carries_in_flight_group_and_model_for_the_badge() {
-        // Regression (issue #2 2a): the in-flight model badge never rendered
-        // because InFlightDoc dropped group/model on the wire and from_doc
-        // hardcoded None. Assert they now survive the HubDoc→JSON→from_doc
-        // round-trip the real `dashboard` uses (the unit test that constructs
-        // InFlight directly bypassed exactly this hop).
+        // The in-flight model badge needs group and model (issue #2 2a): they
+        // survive the HubDoc→JSON→from_doc round-trip the real `dashboard` uses,
+        // which a test that constructs InFlight directly bypasses.
         let mut json = doc_json();
         let infl = &mut json["activity"]["in_flight"][0];
         infl["group"] = serde_json::json!("claude");
@@ -1721,9 +1718,9 @@ mod tests {
         assert_eq!(plan_summary(&personal).as_deref(), Some("promax"));
     }
 
-    /// Review P2: a plan with upstream values only (a tier that names no
-    /// plan, no organization type) still reaches the view, so the modal can
-    /// show the raw tier instead of "unknown".
+    /// A plan with upstream values only (a tier that names no plan, no
+    /// organization type) still reaches the view, so the modal can show the raw
+    /// tier instead of "unknown".
     #[test]
     fn a_plan_with_upstream_values_only_reaches_the_view() {
         let mut wire = doc_json();

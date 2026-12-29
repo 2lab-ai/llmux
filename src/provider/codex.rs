@@ -806,10 +806,9 @@ mod tests {
         assert_eq!(upstream["instructions"], "You are helpful.");
         assert_eq!(upstream["stream"], true);
         assert_eq!(upstream["store"], false);
-        // A tool-LESS request now omits the `tools`/`tool_choice`/
-        // `parallel_tool_calls` trio (there is nothing to choose or
-        // parallelize, and xAI rejects a choice without tools) — previously
-        // this body shipped `tools: []` + `parallel_tool_calls: true`.
+        // A tool-LESS request omits the `tools`/`tool_choice`/
+        // `parallel_tool_calls` trio: there is nothing to choose or
+        // parallelize, and xAI rejects a choice without tools.
         assert!(upstream.get("parallel_tool_calls").is_none());
         assert!(upstream.get("tools").is_none());
         assert_eq!(upstream["prompt_cache_key"], "sess-1");
@@ -1283,10 +1282,8 @@ mod tests {
 
     #[test]
     fn request_meta_records_the_resolved_model_not_the_shape_pin() {
-        // Live regression: with the shape pinned to gpt-5.6-sol, a request for
-        // gpt-5.5 was recorded as gpt-5.6-sol in the activity log even though
-        // gpt-5.5 is what actually went upstream (and what the response
-        // echoed). The recorded model must be the per-request resolved slug.
+        // With the shape pinned to gpt-5.6-sol, a request for gpt-5.5 goes
+        // upstream as gpt-5.5, and that is the model to record.
         let provider = CodexProvider::with_shape(
             "https://chatgpt.com/backend-api/codex",
             CodexShape {
@@ -1675,11 +1672,10 @@ mod tests {
         assert_eq!(input[1]["role"], "user");
     }
 
-    /// An unrecognized role is now REFUSED instead of degrading to `user`.
-    /// The old coercion silently rewrote who said something — a semantic
-    /// change the client could not see — and the Anthropic API it emulates
-    /// does not accept these roles either. (The original point of this test
-    /// stands: the role never becomes `system`, the one role codex forbids.)
+    /// An unrecognized role is REFUSED. Sent as `user` it would change who said
+    /// something, where the client cannot see it, and the Anthropic API does not
+    /// accept these roles either. Nor does it become `system`, the one role
+    /// codex forbids.
     #[test]
     fn translate_unknown_role_is_refused_not_rewritten() {
         let body = json!({
@@ -1758,16 +1754,16 @@ mod tests {
         assert_eq!(tools[0]["description"], "Get weather");
         assert_eq!(tools[0]["strict"], false);
         assert_eq!(tools[0]["parameters"]["type"], "object");
-        // `tool_choice` is no longer ignored: `auto` is forwarded as the
-        // Responses string of the same name (compatibility spec R2).
+        // `auto` is the Responses string of the same name (compatibility spec
+        // R2).
         assert_eq!(upstream["tool_choice"], "auto");
     }
 
-    /// The compatibility flip for the codex flavor: a VALID user image is
-    /// converted (it was dropped), prior thinking is still omitted (neither
-    /// endpoint can replay a foreign provider's reasoning), and an image the
-    /// endpoint cannot take is an `InvalidRequest`, never a silent drop.
-    /// Exhaustive cases live in `provider::responses_request::tests`.
+    /// The codex flavor: a VALID user image is converted, prior thinking is
+    /// omitted (neither endpoint can replay a foreign provider's reasoning),
+    /// and an image the endpoint cannot take is an `InvalidRequest`, never a
+    /// silent drop. Exhaustive cases live in
+    /// `provider::responses_request::tests`.
     #[test]
     fn translate_keeps_images_omits_thinking_and_rejects_bad_images() {
         let body = json!({
@@ -1794,8 +1790,8 @@ mod tests {
         assert_eq!(input[0]["content"][1]["text"], "what is this");
         assert_eq!(input[1]["content"][0]["text"], "a cat", "thinking omitted");
 
-        // The pre-change fixture (no media_type, non-base64 data) is now a
-        // typed client error instead of a vanished image.
+        // No media_type and no base64: a typed client error, not a vanished
+        // image.
         let broken = json!({"messages": [{"role": "user", "content": [
             {"type": "image", "source": {"type": "base64", "data": "..."}},
         ]}]});
@@ -2259,12 +2255,12 @@ mod tests {
 
     #[test]
     fn first_content_delta_detection_skips_framing_and_counts_thinking() {
-        // Perf telemetry v1 (trinity contract C1/C8, converter path): the
-        // pump latches TTFT on the first converter OUTPUT that carries a
-        // content_block_delta. Framing (`response.created` → message_start)
-        // must NOT trigger it; a reasoning-summary delta (thinking) MUST —
-        // thinking time belongs inside the post-delta window so the
-        // numerator (output_tokens, thinking included) and denominator agree.
+        // Perf telemetry v1, converter path: the pump latches TTFT on the first
+        // converter OUTPUT that carries a content_block_delta. Framing
+        // (`response.created` → message_start) must NOT trigger it; a
+        // reasoning-summary delta (thinking) MUST — thinking time belongs
+        // inside the post-delta window so the numerator (output_tokens,
+        // thinking included) and denominator agree.
         let mut converter = CodexSseConverter::new();
         let framing = converter.on_event(&event(
             json!({"type": "response.created", "response": {"id": "resp_1"}}),

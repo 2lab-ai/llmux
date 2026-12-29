@@ -26,9 +26,8 @@ struct LlmuxAccountRecord: Decodable {
     let sevenDay: LlmuxWindow?
     /// The Fable weekly (7d) usage window. Optional on purpose: an OLD daemon
     /// omits `fable_weekly` entirely, and the daemon reports `null` for an
-    /// account with no Fable weekly limit — both decode to `nil`. This window
-    /// is temporary (the upstream limit is expected to disappear) so it carries
-    /// its own severity/is_active rather than reusing `LlmuxWindow`.
+    /// account with no Fable weekly limit — both decode to `nil`. It has a
+    /// severity and `is_active`, which `LlmuxWindow` has not.
     let fableWeekly: LlmuxScopedWindow?
     let inFlight: Int?
     let tokenExpiresAtMs: UInt64?

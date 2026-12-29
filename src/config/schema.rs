@@ -64,8 +64,7 @@ pub struct Config {
     pub agy: AgyConfig,
     #[serde(default)]
     pub scheduler: SchedulerConfig,
-    /// Model→backend-group routing (default: disabled — exactly today's
-    /// overflow behavior). See [`RoutingConfig`].
+    /// Model→backend-group routing (default: disabled). See [`RoutingConfig`].
     #[serde(default)]
     pub routing: RoutingConfig,
     /// API-equivalent pricing overrides (Feature D). Keyed by the *normalized*
@@ -134,11 +133,9 @@ pub struct Config {
     #[serde(default)]
     pub tui_gradient: TuiGradient,
     /// Render the model-scoped "Fable" weekly gauge in the dashboard accounts
-    /// table (fable-usage U9a). Display-only, default ON. This feature is
-    /// TEMPORARY — the upstream Fable weekly limit is expected to disappear
-    /// within ~a week — so it is opt-OUT: set `false` to render the accounts
-    /// table exactly as before (no `Fbl` column / marker, no width taken). The
-    /// daemon always COLLECTS and emits the scoped data (`/llmux/status`,
+    /// table (fable-usage U9a). Display-only, default ON; `false` leaves out
+    /// the `Fbl` column and its marker, and no width is taken. The daemon
+    /// always COLLECTS and emits the scoped data (`/llmux/status`,
     /// `/llmux/dashboard`); this flag only gates the TUI's rendering of it.
     /// Additive (`#[serde(default = "default_true")]`): a config written before
     /// this field loads with the gauge ON.
@@ -740,12 +737,11 @@ fn default_gradient_codex() -> String {
     "#56dcdc".to_string()
 }
 
-/// Model→backend-group routing config. When `enabled` is false (the
-/// default), routing is OFF and the scheduler behaves exactly as before:
-/// no group filter anywhere, codex accounts stay the cross-group overflow
-/// pool. When `enabled` is true, an inbound request's `model` selects a
-/// backend group (claude vs codex) and the scheduler picks within that
-/// group, sticky per group.
+/// Model→backend-group routing config. When `enabled` is false (the default),
+/// routing is OFF: there is no group filter anywhere, and codex accounts are
+/// the cross-group overflow pool. When `enabled` is true, an inbound request's
+/// `model` selects a backend group (claude vs codex) and the scheduler picks
+/// within that group, sticky per group.
 ///
 /// Empty `claude_models` / `codex_models` keep the builtin rules for that
 /// group (see [`crate::routing::Classifier`]); a non-empty list replaces the

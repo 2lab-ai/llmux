@@ -2,10 +2,10 @@
 //! proxied request holding the verbatim request body and the response body
 //! delivered to the client, so the actual traffic can be replayed/audited
 //! offline. Records are persisted in the day-partitioned store
-//! ([`super::raw_store`], `$XDG_STATE_HOME/llmux/store/raw-io/`); the old
-//! single `raw-io.jsonl` is only read now — imported once by the store and
-//! scanned by [`find_record`] while that import is still pending. Nothing in
-//! this module deletes raw-io data (the startup retention prune is gone).
+//! ([`super::raw_store`], `$XDG_STATE_HOME/llmux/store/raw-io/`). The single
+//! `raw-io.jsonl` of an older version is only read: imported once by the store,
+//! and scanned by [`find_record`] while that import is still pending. Nothing in
+//! this module deletes raw-io data.
 //!
 //! This is DISTINCT from activity persistence (`activity.jsonl`), which keeps
 //! per-request *metadata* (status, tokens, model). This store keeps the payload
@@ -369,18 +369,17 @@ pub fn load_all(path: &std::path::Path) -> Vec<RawIoRecord> {
 /// the log BACKWARDS from the end (clicks land on recent entries; the file can
 /// be tens of GB, so a forward scan would read all of it for every lookup).
 ///
-/// Among the in-window id matches the one with the CLOSEST capture timestamp
-/// to `at_ms` wins — never the first (= newest) match. The id alone is NOT
-/// unique across daemon restarts (per-process counter), and two runs less
-/// than the window apart can BOTH have an in-window record for the same id;
-/// capture and completion are stamped at the same terminal moment on the same
-/// host, so the true record sits within fold-lag milliseconds of `at_ms` and
-/// min-distance selection is effectively exact (trinity review R2, gpt-5.6
-/// MUST-FIX 1). Records are appended in capture-time order, so the scan
-/// early-exits once it walks past `at_ms - FIND_TS_WINDOW_MS` (or, with a
-/// candidate in hand, past the point where anything older must lose). Corrupt/
-/// foreign lines are skipped. Strictly best-effort and read-only: any IO
-/// error yields `None` (or the best candidate so far), never a panic.
+/// Among the in-window id matches the one with the CLOSEST capture timestamp to
+/// `at_ms` wins — never the first (= newest) match. The id alone is NOT unique
+/// across daemon restarts (per-process counter), and two runs less than the
+/// window apart can BOTH have an in-window record for the same id; capture and
+/// completion are stamped at the same terminal moment on the same host, so the
+/// true record sits within fold-lag milliseconds of `at_ms` and min-distance
+/// selection is effectively exact. Records are appended in capture-time order,
+/// so the scan early-exits once it walks past `at_ms - FIND_TS_WINDOW_MS` (or,
+/// with a candidate in hand, past the point where anything older must lose).
+/// Corrupt or foreign lines are skipped. Strictly best-effort and read-only:
+/// any IO error yields `None` (or the best candidate so far), never a panic.
 pub(crate) fn find_record_jsonl(
     path: &std::path::Path,
     id: u64,

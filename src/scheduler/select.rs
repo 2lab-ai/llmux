@@ -117,8 +117,8 @@ impl IneligibleReason {
 /// The Fable-scope classification of an inbound request (fable-usage W2). The
 /// selector threads this so a Fable request is additionally gated by an
 /// account's Fable-scoped cooldown / preemptive Fable exclusion, while a
-/// non-Fable request IGNORES that state (identical to pre-W2 behavior — the
-/// default for every display / status / degraded-mode caller too).
+/// non-Fable request IGNORES that state (the default for every display, status
+/// and degraded-mode caller too).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestScope {
     /// Not a Fable-family request — ignores all Fable-scoped state.
@@ -226,9 +226,8 @@ pub fn gate(
 ///   refused if it holds a live Fable-scoped cooldown ([`IneligibleReason::
 ///   FableCoolingDown`]) or its Fable weekly bucket is preemptively
 ///   constraining ([`IneligibleReason::FableWeeklyExhausted`]).
-/// - A [`RequestScope::NonFable`] request is byte-for-byte the old [`gate`]:
-///   Fable-scoped state is IGNORED, so a Fable-exhausted account still serves
-///   non-Fable traffic — the whole point of U8.
+/// - For a [`RequestScope::NonFable`] request, Fable-scoped state is IGNORED, so
+///   a Fable-exhausted account still serves non-Fable traffic.
 pub fn gate_scoped(
     account: &AccountSnapshot,
     params: &SelectParams,
@@ -358,7 +357,7 @@ pub fn freshest_live_fetch(account: &AccountSnapshot, now: SystemTime) -> Option
 /// `group` scopes the decision to one backend group when `Some` (routing on)
 /// — staleness in the codex group must not flip the claude group into
 /// headers-only mode and vice versa. `None` (routing off) considers every
-/// account, exactly as before.
+/// account.
 pub fn headers_only_mode(
     snapshot: &PoolSnapshot,
     params: &SelectParams,
@@ -604,13 +603,13 @@ pub fn pick_in_avoiding(
             .min_by(|a, b| fable_ranked(a, b, params, now));
         let chosen = match (anchor, best) {
             (Some(anchor), Some(best)) => {
-                // A COLD challenger can never be "clearly better" (review
-                // M2): with no live Fable window it scores a phantom FULL
-                // bucket at urgency 1.0, which would out-score a half-used
-                // far-reset anchor — hunting an evidence-free account splits
-                // prompt-cache locality for nothing. Cold is a valid ANCHOR
-                // (seed/stay) and a valid fallback when the anchor is
-                // ineligible, but a proactive switch requires live evidence.
+                // A COLD challenger can never be "clearly better": with no live
+                // Fable window it scores a phantom FULL bucket at urgency 1.0,
+                // which would out-score a half-used far-reset anchor — hunting
+                // an evidence-free account splits prompt-cache locality for
+                // nothing. Cold is a valid ANCHOR (seed/stay) and a valid
+                // fallback when the anchor is ineligible, but a proactive
+                // switch requires live evidence.
                 let best_has_live_evidence =
                     live_reset(&best.fable_weekly().map(|s| s.window), now).is_some();
                 let clearly_better = mode != crate::config::SchedulerMode::RoundRobin
@@ -849,9 +848,8 @@ pub fn account_score(account: &AccountSnapshot, params: &SelectParams, now: Syst
 ///
 /// `urgency` is HYPERBOLIC (`week / time-left`, clamped), not the main
 /// lane's linear ramp: the linear ramp under-discriminates near the reset
-/// (38h-left vs 3h-left differ by ×1.19 — inside `SWITCH_MARGIN`, so the
-/// live defect this fixes — a FULL bucket resetting in 3h ignored in favor
-/// of a 93% bucket resetting in 1d14h — would survive a linear ramp). The
+/// (38h-left vs 3h-left differ by ×1.19, inside `SWITCH_MARGIN`, so a FULL
+/// bucket resetting in 3h could lose to a 93% one resetting in 1d14h). The
 /// hyperbola is the required burn RATE: remaining budget over the time
 /// left to burn it (3h-left ≈ 56×, 38h ≈ 4.4×, 6d ≈ 1.2×), so imminent
 /// resets win decisively while far resets leave stickiness in charge. A
@@ -2991,12 +2989,11 @@ mod tests {
         a
     }
 
-    /// The live fleet from the bug report: six idle Claude accounts, all far
-    /// under their limits, 7d resets spread 1.3d–6.4d. The OLD scheduler picked
-    /// dev1 (most headroom) and camped ai2 — both with the LONGEST runway —
-    /// while ai3/notify (barely-used quota, resets ~1 day) sat unused. The fix
-    /// must pick the soonest-resetting *usable* account and proactively leave
-    /// the long-runway current.
+    /// A live fleet: six idle Claude accounts, all far under their limits, 7d
+    /// resets spread 1.3d–6.4d. dev1 has the most headroom and ai2 is current,
+    /// both with the LONGEST runway; ai3/notify have barely-used quota and reset
+    /// in ~1 day. The scheduler must pick the soonest-resetting *usable* account
+    /// and proactively leave the long-runway current.
     fn owner_fleet() -> Vec<AccountSnapshot> {
         vec![
             acct7("ai2", 0.04, 101),   // 4d5h
@@ -3368,8 +3365,7 @@ mod tests {
         );
 
         // (d) Current auth-broken: the selector abandons it, so the head is the
-        //     eligible challenger and the broken current sinks to the tail —
-        //     the display no longer pins an ineligible current to row 0.
+        //     eligible challenger and the broken current sinks to the tail.
         let mut dead = acct7("cur", 0.05, 6);
         dead.healthy = false;
         let snap = pool_groups(vec![dead, acct7("alive", 0.10, 100)], &[(claude, "cur")]);
@@ -3726,10 +3722,9 @@ mod tests {
         a
     }
 
-    /// Live defect 2026-07-16: two subscriptions — the fable lane camped a
-    /// 93%-remaining bucket resetting in 1d14h while a FULL bucket resetting
-    /// in 3h went unburned and expired. Use-it-or-lose-it must win: the
-    /// hyperbolic urgency (needed burn rate) makes the imminent reset
+    /// Two subscriptions: the current's Fable bucket has 93% left and resets in
+    /// 1d14h, the other one's is FULL and resets in 3h. Use-it-or-lose-it must
+    /// win: the hyperbolic urgency (needed burn rate) makes the imminent reset
     /// decisive over stickiness.
     #[test]
     fn fable_lane_burns_the_soon_resetting_full_bucket_first() {

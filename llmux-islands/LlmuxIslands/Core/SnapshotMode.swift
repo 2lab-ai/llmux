@@ -224,7 +224,7 @@ enum SnapshotMode {
     private static func renderUsage(into dir: URL) throws -> [String] {
         // Deterministic fixture accounts with demo fake emails — no daemon
         // dependency, and the production daemon is never queried. Dashboard
-        // stays nil: the default panel never renders analytics anymore.
+        // stays nil: the default panel renders no analytics.
         let model = IslandUsageModel.shared
         model.tiles = fixtureTiles()
         model.connection = .online

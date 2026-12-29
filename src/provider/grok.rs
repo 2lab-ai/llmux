@@ -764,9 +764,9 @@ mod tests {
     /// Claude Code parses `[1m]` out of the model string client-side, but a
     /// raw client (curl/SDK) — and any routing rule that forwards the catalog
     /// id verbatim — sends it as-is. Stripping it first keeps BOTH the
-    /// passthrough and the pin path working, and (the actual regression) keeps
-    /// the resolved slug findable in [`GROK_THINKING_LEVELS`], so `reasoning`
-    /// is not silently dropped. Codex precedent: `codex.rs`
+    /// passthrough and the pin path working, and keeps the resolved slug
+    /// findable in [`GROK_THINKING_LEVELS`], so `reasoning` is not silently
+    /// dropped. Codex precedent: `codex.rs`
     /// `client_context_suffix_is_stripped_before_resolution`.
     #[test]
     fn client_context_suffix_is_stripped_before_resolution() {
@@ -789,10 +789,10 @@ mod tests {
     /// The PIN side of the same strip. A config may legitimately carry the
     /// picker's `[1m]` spelling (that is how an operator makes the
     /// 1M-denominated row the advertised family default — see
-    /// `catalog::GROK_MODELS`), and before this fix the suffix rode the pin to
-    /// xAI on every path that returns it: a model-less request, a bare `grok`,
-    /// and a non-grok-shaped body on fallback. `grok-4.7[1m]` is not an
-    /// upstream slug and is in no thinking-level table.
+    /// `catalog::GROK_MODELS`). `grok-4.7[1m]` is not an upstream slug and is in
+    /// no thinking-level table, so the suffix is stripped on every path that
+    /// returns the pin: a model-less request, a bare `grok`, and a
+    /// non-grok-shaped body on fallback.
     #[test]
     fn pinned_context_suffix_is_stripped_on_every_path() {
         // (a) model-less request, (b) bare family alias.
@@ -822,10 +822,9 @@ mod tests {
         );
     }
 
-    /// End to end through the translator, which is where the regression bit:
-    /// a suffixed PIN plus a body Claude sent to the grok fallback must reach
-    /// the wire as the base slug AND still find its thinking levels, so the
-    /// configured effort survives instead of being silently dropped.
+    /// End to end through the translator: a suffixed PIN plus a body Claude sent
+    /// to the grok fallback must reach the wire as the base slug AND still find
+    /// its thinking levels, so the configured effort is not silently dropped.
     #[test]
     fn suffixed_pin_reaches_the_wire_as_the_base_slug_with_effort() {
         let b = body("claude-sonnet-5");
@@ -935,10 +934,9 @@ mod tests {
         );
     }
 
-    /// The regression the `[1m]` strip exists for: a client sending the
-    /// catalog id VERBATIM used to reach upstream as `grok-4.7[1m]`, which is
-    /// in no thinking-level table, so `reasoning` was dropped entirely
-    /// (observed live: `model="grok-4.7[1m]" effort="-"`).
+    /// What the `[1m]` strip is for: a client sends the catalog id VERBATIM.
+    /// `grok-4.7[1m]` is in no thinking-level table, so with the suffix
+    /// `reasoning` would be dropped.
     #[test]
     fn grok_47_with_context_suffix_keeps_model_and_effort() {
         let b = body("grok-4.7[1m]");

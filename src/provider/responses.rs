@@ -2562,8 +2562,8 @@ mod tests {
     #[test]
     fn truncated_tool_arguments_never_become_an_executable_empty_input() {
         // The cap lands mid-argument JSON. Parsing `{"command":"rm -rf /tm`
-        // fails, and the old fallback turned it into `{}` — a syntactically
-        // valid, RUNNABLE tool call with its arguments silently erased.
+        // fails, and `{}` in its place would be a syntactically valid, RUNNABLE
+        // tool call with its arguments silently erased.
         let (converter, _) = run(&[
             json!({"type": "response.created", "response": {"id": "resp_cut"}}),
             json!({"type": "response.output_item.added",

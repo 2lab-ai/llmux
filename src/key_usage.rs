@@ -1,10 +1,8 @@
 //! Durable per-tenant usage store (`docs/keys-history/spec.md`, trace K).
 //!
-//! The keys panel used to read LIFETIME aggregates the activity fold keeps in
-//! RAM: no windows, no filters, and everything older than the in-memory ring
-//! only as long as `activity.jsonl` could be replayed at boot. This module is
-//! the durable half: ONE indexed SQLite table of finished-request metadata,
-//! queried with an exact rolling window + model filter and nothing else.
+//! What the keys panel shows: ONE indexed SQLite table of finished-request
+//! metadata, queried with an exact rolling window + model filter and nothing
+//! else. The activity fold's aggregates in RAM have neither.
 //!
 //! Deliberate boundaries:
 //!
@@ -2266,8 +2264,8 @@ mod tests {
     }
 
     /// A v2 store (#278 PR 1: `requests`, no split columns) is migrated to v3
-    /// (and on to the current version) in place on open; its rows keep pricing exactly as before (no split,
-    /// no searches), and reopening is a no-op.
+    /// (and on to the current version) in place on open; its rows keep their
+    /// price (no split, no searches), and reopening is a no-op.
     #[test]
     fn a_v2_store_is_migrated_to_v3_and_prices_as_before() {
         let tmp = TempDir::new();
@@ -3097,9 +3095,8 @@ mod tests {
     }
 
     /// A v3 store (#278 PR 2) is migrated to v4 in place on open: its rows
-    /// have no class, so they stay standard and price exactly as before —
-    /// even a row whose prompt would be long-context today. Reopening is a
-    /// no-op.
+    /// have no class, so they stay standard and keep their price — even a row
+    /// whose prompt would be long-context today. Reopening is a no-op.
     #[test]
     fn a_v3_store_is_migrated_to_v4_and_prices_as_before() {
         let tmp = TempDir::new();

@@ -1222,12 +1222,11 @@ fn format_headers(headers: &HeaderMap) -> String {
 const REDACTED_NAME_MARKS: [&str; 5] = ["auth", "key", "token", "secret", "cookie"];
 
 /// Whether a header's value must be redacted from raw-io capture, by name
-/// (lowercase per `HeaderName`). A substring heuristic instead of a fixed
-/// name list (trinity review R2): the known llmux inbound surface is
-/// `authorization` / `x-api-key` / cookies, but a future backend introducing
-/// e.g. `x-goog-api-key` or `x-amz-security-token` must fail SAFE (redacted)
-/// rather than silently persist to the append-only log until someone
-/// remembers to extend a list.
+/// (lowercase per `HeaderName`). A substring heuristic instead of a fixed name
+/// list: the known llmux inbound surface is `authorization` / `x-api-key` /
+/// cookies, but a future backend introducing e.g. `x-goog-api-key` or
+/// `x-amz-security-token` must fail SAFE (redacted) rather than silently
+/// persist to the append-only log until someone remembers to extend a list.
 fn header_is_sensitive(name: &str) -> bool {
     REDACTED_NAME_MARKS.iter().any(|mark| name.contains(mark))
 }
@@ -1461,9 +1460,7 @@ fn compatibility_gate(
         Ok(mode) => mode,
         Err(message) => return Err(Box::new(invalid_request_response(ctx, &message))),
     };
-    // A body that will not parse has no honest answer on either path: the
-    // relay would 502 on it later, and the count path used to answer "1
-    // token" — a fabricated number dressed as a count.
+    // A body that will not parse can neither be relayed nor counted.
     // Strict clients validate the ORIGINAL controls, including stops. Compat
     // alone permits the narrowly recognized local classifier-stop adapter.
     let checked_body = if mode == CompatibilityMode::Strict {
@@ -2305,8 +2302,8 @@ struct ExhaustInfo {
 /// The lanes of a request's walk (`.prd/28` trace T1 3c): one per pool of
 /// `order`, in order, keeping only the lanes with at least one member of
 /// `group` (any group under `None`). A walk with no member anywhere keeps
-/// the `shared` lane alone, so an empty pool answers exactly as before (a
-/// routed group no lane has is already a 404 in [`resolve_group`]).
+/// the `shared` lane alone, which answers for the empty pool (a routed group no
+/// lane has is already a 404 in [`resolve_group`]).
 fn walk_lanes(snapshot: &PoolSnapshot, order: &[PoolId], group: Option<BackendGroup>) -> Vec<Lane> {
     let lanes: Vec<Lane> = order
         .iter()
@@ -2728,14 +2725,10 @@ const REVOKED_HINT: &str =
 
 /// Render the upstream reason a refresh died, for the operator-facing message.
 ///
-/// WHY this exists: the message used to be "refresh token dead; re-login
-/// required" and nothing else, which hid the only distinction that changes what
-/// the operator should DO. On a shared host (2026-09-10..21) a retired daemon kept
-/// draining for 25 days and its background refresh loop kept rotating the same
-/// OAuth refresh-token family as its successor; the loser saw `invalid_grant
-/// "Refresh token not found or invalid"` and benched a perfectly good account.
-/// Re-logging in would have been undone by the next tick — the actual fix was
-/// killing the zombie daemon.
+/// The reason decides what the operator should DO. A second daemon that rotates
+/// the same refresh-token family makes the provider answer `invalid_grant
+/// "Refresh token not found or invalid"` here: its next refresh undoes a
+/// re-login, so what helps is to stop that daemon.
 ///
 /// Both anthropic and grok answer `{"error": ..., "error_description": ...}`,
 /// so the preference order is `error_description` (the actionable sentence),
@@ -3527,7 +3520,7 @@ mod tests {
             ),
             (Some(248), Some(100), Some(3))
         );
-        // No split, no server tools: both unknown — priced exactly as before.
+        // No split, no server tools: both unknown.
         let t = token_counts(&usage_from_json_body(
             br#"{"usage":{"input_tokens":1,"cache_creation_input_tokens":5,"output_tokens":1}}"#,
         ));
@@ -3663,7 +3656,7 @@ mod tests {
 
     /// A STRUCTURED reason is still upstream-authored text headed for the
     /// activity log: a token echoed back inside `error_description` must be
-    /// masked exactly as it would be in a raw body (review M1).
+    /// masked exactly as it would be in a raw body.
     #[test]
     fn refresh_death_detail_masks_credentials_inside_structured_fields() {
         let body = r#"{"error":"invalid_grant","error_description":"token sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789 rejected; header was Bearer eyJhbGciOiJSUzI1NiJ9SECRETSECRETSECRET"}"#;
@@ -4299,8 +4292,8 @@ mod tests {
     /// (history keeps Haiku 4.5), so the record written now must name the
     /// served id — in the in-flight row (`routed_meta`) and the finished one
     /// alike. A request that does not float reached Haiku 4.5 and keeps the
-    /// inbound id; every other model keeps the inbound string as before — an
-    /// alias stays the alias.
+    /// inbound id; every other model keeps the inbound string — an alias stays
+    /// the alias.
     #[test]
     fn claude_meta_records_the_served_id_only_for_a_floated_superseded_id() {
         let state = test_state("http://127.0.0.1:9", vec![oauth_account("a", "at-a")]);
@@ -7166,18 +7159,15 @@ mod tests {
 
     #[tokio::test]
     async fn fable_429_burst_rides_out_consecutive_grace_parks_to_200() {
-        // 2026-07-10 incident regression: under an org-level 429 burst the
-        // fable-scoped cooldowns free account by account, so ONE grace park
-        // wakes into a still-parked pool. The old one-shot `parked_exhausted`
-        // bool then answered the transient 502; the park BUDGET must instead
-        // keep waiting (each park ≤ MAX_EXHAUST_PARK, total ≤
+        // Under an org-level 429 burst the fable-scoped cooldowns free account
+        // by account, so ONE grace park wakes into a still-parked pool. The park
+        // BUDGET keeps waiting (each park ≤ MAX_EXHAUST_PARK, total ≤
         // EXHAUST_PARK_BUDGET) until an account frees and the request ends 200.
         //
         // Timeline (parks backdated so each remaining wait is ~1s):
         //   t≈0   both accounts fable-parked → exhaustion → grace park #1 (~1s)
         //   t≈1   a frees → leased → upstream 429s again (burst not over) →
         //         a re-parked 8s → exhaustion again → grace park #2 (~1s)
-        //         [before the fix: 502 HERE — the one-shot park was spent]
         //   t≈2   b frees → leased → upstream 200 → request succeeds.
         let shared = MockShared::default();
         {
@@ -7242,16 +7232,13 @@ mod tests {
 
     #[tokio::test]
     async fn non_fable_opus_429_burst_paces_on_cooldown_then_200_not_instant_502() {
-        // 2026-07-13T23:01Z incident: a NON-Fable request (claude-opus-4-8)
-        // records ACCOUNT-WIDE heuristic cooldowns on a retry-after-less 429,
-        // but `heuristic_degraded_mode_in` keeps leasing straight through them, so
-        // the pool never reaches CooldownBlocked exhaustion and the #83
-        // grace-park budget is unreachable. Production saw one opus-4-8 request
-        // sweep 8 accounts 13× in ~8s and 502 the client, while the upstream
-        // burst cleared ~20-30s later (a wait would have returned 200).
+        // A NON-Fable request (claude-opus-4-8) records ACCOUNT-WIDE heuristic
+        // cooldowns on a retry-after-less 429, but `heuristic_degraded_mode_in`
+        // keeps leasing straight through them, so the pool never reaches
+        // CooldownBlocked exhaustion and the grace-park budget.
         //
-        // The fix: once the request has 429-swept every in-scope candidate
-        // (here both accounts) it paces for `sweep_park_duration()` — the 8s
+        // Once the request has 429-swept every in-scope candidate (here both
+        // accounts) it paces for `sweep_park_duration()` — the 8s
         // DEFAULT_HEURISTIC_COOLDOWN plus the 50ms SWEEP_PARK_CLOCK_MARGIN —
         // instead of hammering, then reprobes into the recovered pool → 200.
         //   attempt 1: a → 429 (heuristic cooldown), swept={a}, b still free
@@ -7318,14 +7305,13 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_non_fable_429_bursts_stay_within_aggregate_attempt_cap() {
-        // gpt56 MUST-FIX: the sweep-pacing must not AMPLIFY load under
-        // concurrency. Three non-Fable (opus-4-8) requests hit the same
-        // 2-account pool while it is bursting; each must sweep at most one lap
-        // (2 accounts) and reprobe once, so the aggregate upstream attempt
-        // count stays bounded (no thundering herd of retries) and every request
-        // still rides the burst out to 200. Interleaving is nondeterministic,
-        // so ONLY the aggregate cap + all-200 are asserted, never per-request
-        // ordering.
+        // The sweep-pacing must not AMPLIFY load under concurrency. Three
+        // non-Fable (opus-4-8) requests hit the same 2-account pool while it is
+        // bursting; each must sweep at most one lap (2 accounts) and reprobe
+        // once, so the aggregate upstream attempt count stays bounded (no
+        // thundering herd of retries) and every request still rides the burst
+        // out to 200. Interleaving is nondeterministic, so ONLY the aggregate
+        // cap + all-200 are asserted, never per-request ordering.
         let shared = MockShared::default();
         {
             let mut script = shared.script.lock().expect("lock");
@@ -7450,10 +7436,9 @@ mod tests {
 
     #[test]
     fn heuristic_429_lockout_still_leases_an_account_not_a_hard_refuse() {
-        // The bug: a retry-after-less (Heuristic) 429 burst parks the WHOLE
-        // pool, after which every request used to get a hard local 429 for the
-        // full park (the lockout). With degraded-mode selection the next
-        // request must still acquire a lease — the soonest-freed account.
+        // A retry-after-less (Heuristic) 429 burst parks the WHOLE pool. With
+        // degraded-mode selection the next request still acquires a lease — the
+        // soonest-freed account.
         let upstream = "http://127.0.0.1:9"; // never reached by acquire_lease
         let state = test_state(
             upstream,
@@ -7499,13 +7484,11 @@ mod tests {
 
     #[test]
     fn degraded_mode_does_not_bypass_7d_ceiling_via_sticky_current() {
-        // Regression: in heuristic-degraded mode `acquire_lease` used to try the
-        // sticky fast-path FIRST. `lease_in` ignores the 7d ceiling for the
-        // sticky current and, in degraded mode, also drops the Heuristic cooldown
-        // gate — so a current that is BOTH Heuristic-cooled AND over its quota
-        // got re-leased, bypassing the ceiling `pick` enforces and never reaching
-        // the soonest-freed ranking. The fix routes degraded selection through
-        // `pick`, which gates 7d and picks the quota-clean soonest-freed peer.
+        // `lease_in` ignores the 7d ceiling for the sticky current and, in
+        // degraded mode, also drops the Heuristic cooldown gate: it would lease a
+        // current that is BOTH Heuristic-cooled AND over its quota. Degraded
+        // selection goes through `pick`, which gates 7d and picks the quota-clean
+        // soonest-freed peer.
         let upstream = "http://127.0.0.1:9"; // never reached by acquire_lease
         let state = test_state(
             upstream,
@@ -7879,8 +7862,8 @@ mod tests {
 
     /// Drive `sse::transform_body` through the REAL codex converter and capture
     /// what `finish` receives — the integration chain the closures build
-    /// RequestFinished from (review MUST-FIX 4). The answer comes in one piece. The
-    /// client reads all of it, or leaves after `events`.
+    /// RequestFinished from. The answer comes in one piece. The client reads
+    /// all of it, or leaves after `events`.
     async fn run_transform(answer: String, events: Option<usize>) -> StreamEnd {
         use tokio_stream::StreamExt as _;
         let answer = http::Response::new(reqwest::Body::from(answer));
@@ -8022,9 +8005,9 @@ mod tests {
 
     #[tokio::test]
     async fn sse_passthrough_records_ttfb_and_first_output_delta() {
-        // Perf telemetry v1 (trinity contract C1/C8, passthrough path): the
-        // finished event carries TTFB (first body chunk) and TTFT (first
-        // content_block_delta — thinking deltas count) as millis offsets.
+        // Perf telemetry v1, passthrough path: the finished event carries TTFB
+        // (first body chunk) and TTFT (first content_block_delta — thinking
+        // deltas count) as millis offsets.
         const SSE_BODY: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hm\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n\n";
         let shared = MockShared::default();
         shared
@@ -8807,8 +8790,7 @@ mod tests {
 
     // ---- .prd/28 account lending: a request walks its key's pools (T1) ----
 
-    /// The single-lane lease the pre-walk tests above exercise: the `shared`
-    /// lane of `group`, exactly the old per-group entry point.
+    /// The lease of one lane, for the tests above: the `shared` lane of `group`.
     fn acquire_lease(
         state: &AppState,
         group: Option<BackendGroup>,
@@ -9922,15 +9904,9 @@ mod tests {
             .expect("seconds")
     }
 
-    /// With no pools, the window-blocked 429's `retry-after` is what
-    /// `origin/main` 334e9f7 answers for the same snapshot (its pool-wide
-    /// `soonest_reset`, select.rs:1180-1193 there) whenever the request's
-    /// lane holds every account with a reset: routing off, or one backend
-    /// group. With routing on and another group resetting sooner, the answer
-    /// is the request's own group's reset — trace rev 3's recorded change
-    /// (a Codex reset no longer answers a Claude request).
+    /// With routing off every account is one group.
     #[tokio::test]
-    async fn a_poolless_window_429_answers_as_before_within_its_group() {
+    async fn a_poolless_window_429_answers_the_reset_of_its_own_group() {
         let upstream = "http://127.0.0.1:9"; // never reached
                                              // Routing off: every account is the legacy lane's.
         let state = pool_state(
@@ -9962,8 +9938,8 @@ mod tests {
             "soonest of all, got {secs}"
         );
 
-        // Routing on, two groups (trace rev 3): Claude answers its own reset,
-        // where 334e9f7 answered the sooner Codex one.
+        // Routing on, two groups: Claude answers its own reset, not the sooner
+        // Codex one.
         let state = pool_state(
             upstream,
             vec![oauth_account("a", "at-a"), codex_account("cx", "at-cx")],
@@ -9982,7 +9958,7 @@ mod tests {
     /// A poll (not response headers) puts A, K's warm current, over its 7d
     /// ceiling. The lease fast path leaves the ceiling to the evaluation
     /// tick, so K's next request is still served by A — exactly as a warm
-    /// `shared` current is today — and after the tick K is served from
+    /// `shared` current is — and after the tick K is served from
     /// `shared`. Response headers would move it at once (scenario 3); these
     /// answers carry none.
     #[tokio::test]

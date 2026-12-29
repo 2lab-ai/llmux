@@ -300,13 +300,13 @@ pub fn load_or_init() -> Result<Config, ConfigError> {
 pub fn load_or_init_path(path: &Path) -> Result<Config, ConfigError> {
     if path.exists() {
         let mut config = load_path(path)?;
-        // Admin-0 self-heal (multi-tenant #22 review MUST-FIX): since the
-        // control plane requires an admin credential EVEN on loopback, a
-        // pre-existing config with `api_key: null` and no active admin client
-        // key would boot a daemon whose entire `/llmux/*` surface is 403 with
-        // no in-band recovery (key issuance sits behind the same gate). Mint
-        // and persist the shared admin key here — the same one first-run
-        // would have created — so an admin credential always exists.
+        // Admin-0 self-heal (multi-tenant #22): since the control plane
+        // requires an admin credential EVEN on loopback, a pre-existing config
+        // with `api_key: null` and no active admin client key would boot a
+        // daemon whose entire `/llmux/*` surface is 403 with no in-band
+        // recovery (key issuance sits behind the same gate). Mint and persist
+        // the shared admin key here — the same one first-run would have created
+        // — so an admin credential always exists.
         let has_admin_client_key = config.client_keys.iter().any(|k| {
             matches!(k.kind, schema::ClientKeyKind::Admin)
                 && !k.suspended
@@ -1313,11 +1313,11 @@ mod tests {
         }
     }
 
-    /// Admin-0 self-heal (multi-tenant #22 review MUST-FIX): a PRE-EXISTING
-    /// config with no `proxy.api_key` and no admin client key would boot a
-    /// daemon whose whole control plane is 403 with no in-band recovery —
-    /// `load_or_init` must mint and persist the admin key instead. A plain
-    /// `load` (used by pure readers) stays non-writing.
+    /// Admin-0 self-heal (multi-tenant #22): a PRE-EXISTING config with no
+    /// `proxy.api_key` and no admin client key would boot a daemon whose whole
+    /// control plane is 403 with no in-band recovery — `load_or_init` must mint
+    /// and persist the admin key instead. A plain `load` (used by pure readers)
+    /// stays non-writing.
     #[test]
     fn load_or_init_heals_admin_zero_config() {
         let dir = TempDir::new();

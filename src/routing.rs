@@ -112,13 +112,10 @@ impl BackendGroup {
     /// i.e. it has no `/v1/messages/count_tokens` sibling and no other
     /// Anthropic endpoint. True for every non-Anthropic group.
     ///
-    /// This is a DIFFERENT question from [`Self::needs_body_translation`], and
-    /// conflating them has already cost one defect: `count_tokens`'s local
-    /// estimate used to hang off the translate flag, so when OpenRouter joined
-    /// as a non-translating group its `count_tokens` calls were proxied to an
-    /// endpoint that live-probes 404 (2026-08-21) — on a path Claude Code hits
-    /// for every context measurement. Two questions, two predicates, both
-    /// exhaustive.
+    /// This is a DIFFERENT question from [`Self::needs_body_translation`]:
+    /// OpenRouter takes a Messages body untranslated, and answers 404 to
+    /// `count_tokens` (probed 2026-08-21), which Claude Code calls for every
+    /// context measurement. Two questions, two predicates, both exhaustive.
     pub fn serves_messages_only(self) -> bool {
         match self {
             Self::Codex | Self::Grok | Self::OpenRouter | Self::Gemini => true,

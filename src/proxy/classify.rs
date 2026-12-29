@@ -72,9 +72,9 @@ pub fn classify(path: &str, body: &[u8]) -> Classified {
 
 /// The family fingerprints (docs/system-prompts/families.md), most specific
 /// first. `system` = concatenated system text; `last_user` = the newest
-/// user-role text block; `max_tokens` = the body's output cap (control
-/// probes pin it to 1 — review MUST-FIX 1: the text alone must not reroute
-/// a legitimate prompt that happens to say "quota").
+/// user-role text block; `max_tokens` = the body's output cap (control probes
+/// pin it to 1: the text alone must not reroute a legitimate prompt that
+/// happens to say "quota").
 fn kind_from_signatures(system: &str, last_user: &str, max_tokens: Option<u64>) -> &'static str {
     // Control families identified by the system contract.
     if system.contains("security monitor for autonomous AI coding agents") {
@@ -305,7 +305,7 @@ mod tests {
             (
                 // A REAL prompt that merely says "quota" (no max_tokens: 1
                 // signature) must stay a plain user turn — the quota kind
-                // changes routing (review MUST-FIX 1).
+                // changes routing.
                 body(
                     "You are Claude Code, Anthropic's official CLI for Claude.",
                     "quota",

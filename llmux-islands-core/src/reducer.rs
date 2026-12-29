@@ -786,7 +786,7 @@ impl Core {
             // A pool refusal is the one daemon body a receipt carries, and it
             // can echo the account: name it as the receipt target does,
             // whatever the display preference. Other operations' messages are
-            // the executor's own text and keep today's contract.
+            // the executor's own text and stay as they are.
             safe_message = safe_message.replace(raw_id, &display_receipt_target(raw_id));
         }
         self.append_receipt(VerificationReceipt {

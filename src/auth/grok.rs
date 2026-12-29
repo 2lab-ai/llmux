@@ -72,7 +72,7 @@ impl GrokDeviceCode {
 /// `ValidateOAuthEndpoint`, xai.go:47-64). Parsed with `reqwest::Url` — the
 /// EXACT parser the outgoing request will use — so a crafted authority
 /// (`https://evil.example\@auth.x.ai/…` and friends) cannot read differently
-/// here than on the wire (external review round 2).
+/// here than on the wire.
 fn validate_endpoint(raw: &str, field: &'static str) -> Result<String, AuthError> {
     let raw = raw.trim();
     match parsed_https_host(raw) {
@@ -112,16 +112,15 @@ fn parsed_https_host(raw: &str) -> Option<String> {
     url.host_str().map(str::to_string)
 }
 
-/// A reqwest client for grok OAuth calls with redirects DISABLED (external
-/// review round 3): the device-poll and refresh POSTs carry secrets (the
-/// minted refresh token / the refresh token itself), and a 307/308 to an
-/// off-boundary host would otherwise resend the body there. The daemon's
-/// shared client is already `Policy::none()` (server.rs); this is the
-/// constructor the CLI paths use so every grok token call is redirect-safe.
-/// FAILS CLOSED (external review round 4): `ClientBuilder::build` only errors
-/// on a static TLS/resolver init fault, never at runtime — but a security
-/// control must never silently degrade to a redirect-FOLLOWING client, so a
-/// build failure aborts rather than falls back to the default policy.
+/// A reqwest client for grok OAuth calls with redirects DISABLED: the
+/// device-poll and refresh POSTs carry secrets (the minted refresh token / the
+/// refresh token itself), and a 307/308 to an off-boundary host would otherwise
+/// resend the body there. The daemon's shared client is already
+/// `Policy::none()` (server.rs); this is the constructor the CLI paths use so
+/// every grok token call is redirect-safe. FAILS CLOSED: `ClientBuilder::build`
+/// only errors on a static TLS/resolver init fault, never at runtime — but a
+/// security control must never silently degrade to a redirect-FOLLOWING client,
+/// so a build failure aborts rather than falls back to the default policy.
 pub fn oauth_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -336,12 +335,12 @@ pub async fn refresh_grok_at(
     token_endpoint: &str,
     refresh_token: &str,
 ) -> Result<OAuthTokens, AuthError> {
-    // Validate on EVERY use, not just at discovery (external review
-    // MUST-FIX, 2026-07-14): the persisted endpoint comes from the config
-    // file and would otherwise receive the refresh token wherever it points.
-    // A non-x.ai persisted value falls back to fresh discovery instead of
-    // being trusted. Loopback stays allowed — local mocks/tests can't
-    // exfiltrate off-host, and whoever controls loopback controls the host.
+    // Validate on EVERY use, not just at discovery: the persisted endpoint
+    // comes from the config file and would otherwise receive the refresh token
+    // wherever it points. A non-x.ai persisted value falls back to fresh
+    // discovery instead of being trusted. Loopback stays allowed — local
+    // mocks/tests can't exfiltrate off-host, and whoever controls loopback
+    // controls the host.
     let trimmed = token_endpoint.trim();
     let token_endpoint = if trimmed.is_empty() {
         discover(client).await?.token_endpoint
@@ -443,10 +442,10 @@ mod tests {
         assert!(validate_endpoint("http://auth.x.ai/token", "f").is_err());
         assert!(validate_endpoint("https://auth.example.com/token", "f").is_err());
         assert!(validate_endpoint("", "f").is_err());
-        // Authority-confusion vectors (external review round 2/3): assert the
-        // EXACT host reqwest::Url resolves AND the validation result, so a
-        // future parser behavior change fails this test loudly rather than
-        // silently widening the boundary.
+        // Authority-confusion vectors: assert the EXACT host reqwest::Url
+        // resolves AND the validation result, so a future parser behavior
+        // change fails this test loudly rather than silently widening the
+        // boundary.
         let backslash = r"https://evil.example\@auth.x.ai/token";
         let parsed_host = reqwest::Url::parse(backslash)
             .ok()

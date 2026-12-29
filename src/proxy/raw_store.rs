@@ -17,14 +17,13 @@
 //!
 //! # Row shape: metadata columns + the verbatim line
 //!
-//! Each row keeps the EXACT JSON line the old `append` would have written
-//! (`line` BLOB) plus the metadata columns the readers filter on (ts, id,
-//! model, account, user_id, tokens). Storage is lossless by construction: an
-//! unparseable or partial legacy line is stored verbatim with `parsed = 0`.
-//! The column set maps 1:1 onto a future server DBMS (Postgres: one
-//! partitioned metadata table + a body column/blob store) — the reason this
-//! module exposes a narrow API (insert / find / iterate / import / archive)
-//! instead of SQLite filenames.
+//! Each row keeps the record's EXACT JSON line (`line` BLOB) plus the metadata
+//! columns the readers filter on (ts, id, model, account, user_id, tokens).
+//! Storage is lossless by construction: an unparseable or partial legacy line
+//! is stored verbatim with `parsed = 0`. The column set maps 1:1 onto a future
+//! server DBMS (Postgres: one partitioned metadata table + a body column/blob
+//! store) — the reason this module exposes a narrow API (insert / find /
+//! iterate / import / archive) instead of SQLite filenames.
 //!
 //! # Why day archives are `jsonl.zst` with a long window
 //!

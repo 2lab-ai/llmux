@@ -730,8 +730,8 @@ impl<F: UsageFetcher> UsagePoller<F> {
     ///
     /// The daemon reports ready only after this pass, so it never runs a
     /// gemini project lookup (`loadCodeAssist`/`onboardUser` can take tens of
-    /// seconds): a project-less account is skipped here exactly as before and
-    /// resolves on its next scheduled poll ([`Self::tick`]).
+    /// seconds): a project-less account is skipped here and resolves on its next
+    /// scheduled poll ([`Self::tick`]).
     pub async fn prime(&mut self, now: SystemTime) {
         for id in self.refresh_schedule(now) {
             if self.schedule.get(&id).is_some_and(|e| e.next_at <= now) {
@@ -936,11 +936,11 @@ impl<F: UsageFetcher> UsagePoller<F> {
 
     /// [`crate::proxy::gemini_project::ensure_project`] for a gemini account
     /// that [awaits a lookup](crate::proxy::gemini_project::awaits_lookup),
-    /// when [`Self::with_gemini_projects`] wired the handle. `None` = keep
-    /// today's skip: not such an account, no handle, a re-login in flight
-    /// (its successor is polled next), or the lookup failed — logged, never
-    /// retried before this account's next scheduled poll, and never an
-    /// error: a missing usage source does not climb the backoff ladder.
+    /// when [`Self::with_gemini_projects`] wired the handle. `None` = skip the
+    /// account: not such an account, no handle, a re-login in flight (its
+    /// successor is polled next), or the lookup failed — logged, never retried
+    /// before this account's next scheduled poll, and never an error: a missing
+    /// usage source does not climb the backoff ladder.
     async fn resolve_gemini_project(
         &self,
         account: &AccountId,
@@ -1210,11 +1210,9 @@ mod tests {
 
     #[test]
     fn low_utilization_accounts_are_not_misread_as_full() {
-        // Regression for the live 2026-06-14 bug. Both accounts were ~1% used
-        // and fully available, but the old per-response scale guess
-        // (`max_raw > 1.0` ⇒ percentage, else fraction) read every window
-        // whose values were all ≤ 1.0 as fractions and recorded 1.0 == 100%,
-        // gating them as exhausted.
+        // Both accounts are ~1% used and fully available. The values are always
+        // percentages: read as a fraction, 1.0 would be 100% and gate them as
+        // exhausted.
 
         // ai2@: seven_day=1.0  (== 1%, NOT 100%)
         let ai2 = br#"{
@@ -1286,10 +1284,9 @@ mod tests {
     #[test]
     fn dev1_fixture_yields_legacy_windows_and_a_fable_scoped_reading() {
         // The verbatim live capture (.prd/13-usage-raw-sources.md §Carrier 1):
-        // legacy seven_day parses exactly as before (the retired five_hour
-        // row is ignored), AND the limits[] weekly_scoped row becomes a
-        // "Fable" scoped reading at 100% / critical / active. session +
-        // weekly_all rows are skipped.
+        // the legacy seven_day parses (the retired five_hour row is ignored),
+        // AND the limits[] weekly_scoped row becomes a "Fable" scoped reading
+        // at 100% / critical / active. session + weekly_all rows are skipped.
         let snapshot = parse_usage_body(DEV1_USAGE_FIXTURE.as_bytes()).unwrap();
 
         let seven = snapshot.seven_day.unwrap();
@@ -1999,10 +1996,9 @@ mod tests {
         }
     }
 
-    /// Grok accounts USED to be skipped by the poller (only the `Oauth` arm
-    /// existed), so their 7d gauge stayed empty forever. They are now polled
-    /// through the billing endpoint — with the grok upstream, the account's own
-    /// token and its `subject` — and the reading lands on `seven_day`.
+    /// Grok accounts are polled through the billing endpoint — with the grok
+    /// upstream, the account's own token and its `subject` — and the reading
+    /// lands on `seven_day`.
     #[tokio::test]
     async fn grok_accounts_are_polled_via_billing() {
         let pool = AccountPool::new(&[grok_account("g")]);
@@ -2407,7 +2403,7 @@ mod tests {
         assert_eq!(project_on_disk(&path), "proj-lazy");
     }
 
-    /// The lookup failing keeps today's skip: no quota read, no window, no
+    /// A failed lookup skips the account: no quota read, no window, no
     /// failure on the ladder (the next attempt is the next scheduled poll,
     /// never a tight retry), no bench, nothing persisted.
     #[tokio::test]

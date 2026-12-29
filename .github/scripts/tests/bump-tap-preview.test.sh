@@ -5,9 +5,8 @@
 # local bare repo, so the real clone/render/commit/push path runs with real git
 # and no network or credential.
 #
-# The bug this pins: the publish step used to skip on a missing credential and
-# `exit 0` on a failed push, so a preview could publish while brew users kept
-# the old build. Every failure mode below must exit non-zero.
+# Every failure mode below must exit non-zero: a missing credential or a failed
+# push that passes would publish a preview while brew users keep the old build.
 set -euo pipefail
 
 SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bump-tap-preview.sh"

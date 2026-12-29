@@ -280,15 +280,14 @@ enum CompactUsageGauges {
 /// (owner 2026-11-26: one bar, one text, e.g. `60% (40%)`).
 ///
 /// Fable is a limit INSIDE the weekly one — Fable traffic draws on both — so
-/// the two values share one scale but are not stacked parts of one whole:
-/// the 7d remaining fills the segments exactly as before, and Fable is the
-/// same segmented bar one layer down — behind the 7d bar, shifted down and
-/// to the right like a stacked card, used-up segments as dashed outlines (owner
-/// 2026-11-27: the earlier stripe through the segments covered the 7d fill).
-/// A stacked or colour-mixed bar would read as "parts of 7d" and cannot show
-/// Fable having MORE left than 7d; the bar behind shows both. The text keeps
-/// the 7d value first and puts Fable in brackets in the Fable colour, so the
-/// colour is the legend.
+/// the two values share one scale but are not stacked parts of one whole: the
+/// 7d remaining fills the segments, and Fable is the same segmented bar one
+/// layer down — behind the 7d bar, shifted down and to the right like a stacked
+/// card, used-up segments as dashed outlines (owner 2026-11-27: a stripe
+/// through the segments covers the 7d fill). A stacked or colour-mixed bar
+/// would read as "parts of 7d" and cannot show Fable having MORE left than 7d;
+/// the bar behind shows both. The text keeps the 7d value first and puts Fable
+/// in brackets in the Fable colour, so the colour is the legend.
 enum SevenDayReadout {
     static let segmentCount = 10
     /// Gap between two segments of the bar, in points.

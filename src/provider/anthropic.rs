@@ -156,16 +156,15 @@ fn is_gate_shaped_system(text: &str) -> bool {
 
 /// Rewrite a client-supplied model that is a curated claude ALIAS (`opus`,
 /// `sonnet`, `haiku`, …) to its catalog id, so the alias `GET /models`
-/// advertises is actually honored upstream: before this hook a bare `opus` was
-/// forwarded verbatim and 404'd at api.anthropic.com. Mapping lives in
-/// [`crate::catalog::CLAUDE_MODELS`] behind
+/// advertises is actually honored upstream: api.anthropic.com answers 404 to a
+/// bare `opus`. Mapping lives in [`crate::catalog::CLAUDE_MODELS`] behind
 /// [`crate::catalog::resolve_claude_alias`], so a new curated row carries its
 /// aliases automatically and anything that is not an alias (a real id, a
-/// foreign slug) passes through untouched — passthrough stays passthrough.
-/// The one exception is a superseded id
-/// ([`crate::catalog::SUPERSEDED_CLAUDE_IDS`], 2026-10-23: the Haiku 4.5 ids):
-/// when `superseded_float` ([`floats_superseded_ids`]) holds it is rewritten
-/// to its family alias's current owner; otherwise it passes through as before.
+/// foreign slug) passes through untouched — passthrough stays passthrough. The
+/// one exception is a superseded id ([`crate::catalog::SUPERSEDED_CLAUDE_IDS`],
+/// 2026-10-23: the Haiku 4.5 ids): when `superseded_float`
+/// ([`floats_superseded_ids`]) holds it is rewritten to its family alias's
+/// current owner; otherwise it passes through.
 fn resolve_client_alias(value: &mut serde_json::Value, superseded_float: bool) -> bool {
     let Some(model) = value.get("model").and_then(serde_json::Value::as_str) else {
         return false;
@@ -475,9 +474,8 @@ mod tests {
     }
 
     /// The curated aliases `GET /models` advertises must be honored upstream:
-    /// a bare `opus` used to be forwarded verbatim and 404 at
-    /// api.anthropic.com. Alias resolution runs BEFORE the `[1m]` strip, so
-    /// the two compose into the real upstream id.
+    /// api.anthropic.com answers 404 to a bare `opus`. Alias resolution runs
+    /// BEFORE the `[1m]` strip, so the two compose into the real upstream id.
     #[test]
     fn normalize_body_resolves_curated_claude_aliases() {
         // `opus` / `sonnet` float to 5.6 since 2026-12-22; the 5.5 version
@@ -499,10 +497,7 @@ mod tests {
         assert_eq!(normalized_model("claude-fable-5-1[1m]"), "claude-fable-5-1");
     }
 
-    /// An alias may arrive with the Claude-Code-local `[1m]` suffix attached.
-    /// Alias resolution runs BEFORE the suffix strip, so before the fix
-    /// `opus[1m]` matched no alias, was then reduced to a bare `opus`, and
-    /// 404'd at api.anthropic.com.
+    /// `[1m]` is Claude Code's own context suffix.
     #[test]
     fn normalize_body_resolves_an_alias_carrying_the_client_context_suffix() {
         assert_eq!(normalized_model("fable[1m]"), "claude-fable-5-2");
