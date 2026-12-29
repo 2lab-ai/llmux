@@ -729,9 +729,9 @@ impl ForwardContext {
         }
     }
 
-    /// The one end of a request that no relay has taken over, whoever answered it:
-    /// write its log and end its row. A started row stays "in progress" on the
-    /// dashboard until then. Nothing is left to do here after a relay.
+    /// The one end of a request, whoever answered it: write its log, unless a
+    /// stream took that along, and end its row, unless something has reported that
+    /// already. A started row stays "in progress" on the dashboard until then.
     fn end(&mut self, state: &AppState, status: StatusCode) {
         if let Some(logger) = state.logger.as_ref().filter(|_| !self.sections.is_empty()) {
             logger.write(self.request_id, std::mem::take(&mut self.sections));
@@ -7877,28 +7877,17 @@ mod tests {
         assert!(sub_usage[0].price_class.fast, "the entry's own speed");
     }
 
-    /// Drive `sse::transform_body` with a REAL HTTP response (the scripted
-    /// mock) through the REAL codex converter and capture what `finish`
-    /// receives — the integration chain the closures build RequestFinished
-    /// from (review MUST-FIX 4).
-    async fn run_transform(body: String, drop_client: bool) -> StreamEnd {
-        let shared = MockShared::default();
-        shared
-            .script
-            .lock()
-            .expect("lock")
-            .push_back(Scripted::OkSseOwned { body });
-        let upstream = spawn_mock(shared.clone()).await;
-        let client = reqwest::Client::new();
-        let response = client
-            .get(format!("{upstream}/v1/responses"))
-            .send()
-            .await
-            .expect("mock reachable");
+    /// Drive `sse::transform_body` through the REAL codex converter and capture
+    /// what `finish` receives — the integration chain the closures build
+    /// RequestFinished from (review MUST-FIX 4). The answer comes in one piece. The
+    /// client reads all of it, or leaves after `events`.
+    async fn run_transform(answer: String, events: Option<usize>) -> StreamEnd {
+        use tokio_stream::StreamExt as _;
+        let answer = http::Response::new(reqwest::Body::from(answer));
         let converter = crate::provider::responses::ResponsesSseConverter::new();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let body = crate::proxy::sse::transform_body(
-            response,
+            answer.into(),
             converter,
             BODY_LOG_LIMIT,
             0,
@@ -7914,15 +7903,15 @@ mod tests {
                 });
             },
         );
-        if drop_client {
-            drop(body); // client walks away → tx.send fails inside the pump
-        } else {
-            let _ = axum::body::to_bytes(body, usize::MAX).await;
-        }
-        tokio::time::timeout(Duration::from_secs(2), rx)
+        let ended = async {
+            let mut client = body.into_data_stream().take(events.unwrap_or(usize::MAX));
+            while client.next().await.is_some() {}
+            drop(client);
+            rx.await.expect("finish delivered")
+        };
+        tokio::time::timeout(Duration::from_secs(2), ended)
             .await
             .expect("finish ran")
-            .expect("finish delivered")
     }
 
     #[tokio::test]
@@ -7931,7 +7920,7 @@ mod tests {
         // first_content (thinking counts) and yield a positive gen span at
         // upstream EOF, with no failure signals.
         let body = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\nevent: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"hm\"}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":7}}}\n\n".to_string();
-        let end = run_transform(body, false).await;
+        let end = run_transform(body, None).await;
         assert!(end.timing.first_byte.is_some(), "ttfb latched");
         assert!(
             end.timing.first_content.is_some(),
@@ -7946,7 +7935,7 @@ mod tests {
         // response.failed under a clean HTTP 200 → the converter preserves
         // the failure; the closure's provider-error signal comes from it.
         let body = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"boom\"}}}\n\n".to_string();
-        let end = run_transform(body, false).await;
+        let end = run_transform(body, None).await;
         assert!(!end.timing.client_gone);
         assert!(end.error.is_none(), "the transport is fine");
         assert!(end.provider_failed(), "the converter says so to the client");
@@ -7959,24 +7948,19 @@ mod tests {
     #[tokio::test]
     async fn transform_pump_client_disconnect_never_claims_gen_or_failure() {
         // The CLIENT walks away mid-stream — deterministically: the mpsc
-        // channel holds 16 events, the stream carries 30+ output deltas, and
-        // the receiver is dropped without reading, so the pump MUST block on
-        // a full channel and then fail its send. No conditional asserts.
-        let mut body = String::from(
-            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n",
-        );
-        for i in 0..30 {
-            body.push_str(&format!(
-                "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"chunk {i}\"}}\n\n"
-            ));
-        }
-        body.push_str(
-            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n",
-        );
-        // The same when the one thing it did not take was the whole answer.
-        let whole = run_transform(CODEX_DONE.into(), true).await;
+        // channel holds 16 events and the pump has the whole answer, so it MUST
+        // block on a full channel, where it does not see that the client left,
+        // and then fail its send. No conditional asserts.
+        const START: &str = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n";
+        const DELTA: &str = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"chunk\"}\n\n";
+        const END: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n";
+        let answer = |deltas| format!("{START}{}{END}", DELTA.repeat(deltas));
+        // It leaves with the first event in its hand. 16 were in the channel, and
+        // the pump waits with the 17th, the last: the one thing that fails to go
+        // out is the end of a whole answer.
+        let whole = run_transform(answer(15), Some(1)).await;
         assert!(whole.timing.client_gone);
-        let mut end = run_transform(body, true).await;
+        let mut end = run_transform(answer(30), Some(1)).await;
         assert!(end.timing.client_gone, "the receiver was dropped");
         assert_eq!(
             end.timing.gen_ms(),

@@ -792,15 +792,22 @@ impl AppState {
         params
     }
 
+    /// The file that every setting is saved in. `llmux server` has always read
+    /// one before it gets here; without one (a test) no change is taken, because
+    /// a restart would forget it.
+    fn config_file(&self) -> Result<&std::path::Path, crate::config::ConfigError> {
+        self.config_path
+            .as_deref()
+            .ok_or(crate::config::ConfigError::NoConfigDir)
+    }
+
     /// Turn save mode on (`Some(epoch secs)`) or off (`None`) live, persisted
     /// to config `scheduler.save_until`. Persist first: a failed write leaves
     /// the live scheduler untouched. Then every group is re-evaluated at once
     /// (as a pause does through `apply_roster`), so a held current account is
     /// moved off before the next request.
     pub fn set_save_until(&self, until: Option<u64>) -> Result<(), crate::config::ConfigError> {
-        let Some(path) = &self.config_path else {
-            return Err(crate::config::ConfigError::PersistenceUnavailable);
-        };
+        let path = self.config_file()?;
         // Persist and publish as one step: two concurrent calls must not leave
         // the file holding one cutoff and the live scheduler the other.
         let _config_write = crate::config::write_lock();
@@ -831,10 +838,7 @@ impl AppState {
     ) -> Result<crate::config::SchedulerMode, crate::config::ConfigError> {
         // Persist FIRST (config-editor contract): a failed write must leave
         // the live scheduler untouched — never let disk and runtime diverge.
-        // No config path = nothing to persist → refuse rather than diverge.
-        let Some(path) = &self.config_path else {
-            return Err(crate::config::ConfigError::PersistenceUnavailable);
-        };
+        let path = self.config_file()?;
         let _config_write = crate::config::write_lock();
         crate::config::update_path(path, |c| c.scheduler.mode = mode)?;
         self.round_robin.store(
@@ -947,9 +951,7 @@ impl AppState {
         api_key: &str,
         create_only: bool,
     ) -> Result<(String, crate::config::Upsert), crate::config::ConfigError> {
-        let Some(path) = &self.config_path else {
-            return Err(crate::config::ConfigError::NoConfigDir);
-        };
+        let path = self.config_file()?;
         let mut resolved = String::new();
         let mut outcome = crate::config::Upsert::Added;
         let _config_write = crate::config::write_lock();
@@ -1008,9 +1010,7 @@ impl AppState {
         guard: &AccountGuard,
         permit: Option<&managed::Permit>,
     ) -> Result<bool, crate::config::ConfigError> {
-        let Some(path) = &self.config_path else {
-            return Err(crate::config::ConfigError::NoConfigDir);
-        };
+        let path = self.config_file()?;
         let mut known = false;
         let _config_write = crate::config::write_lock();
         let merged = crate::config::try_update_path(path, |c| {
@@ -1050,11 +1050,7 @@ impl AppState {
     where
         F: FnOnce(&mut Config) -> Result<T, KeyAdminError>,
     {
-        let Some(path) = &self.config_path else {
-            return Err(KeyAdminError::Config(
-                crate::config::ConfigError::NoConfigDir,
-            ));
-        };
+        let path = self.config_file().map_err(KeyAdminError::Config)?;
         let _config_write = crate::config::write_lock();
         let mut config = crate::config::load_path(path).map_err(KeyAdminError::Config)?;
         let value = mutate(&mut config)?;
@@ -1240,9 +1236,7 @@ impl AppState {
         name: &str,
         limits: crate::config::AccountLimits,
     ) -> Result<bool, crate::config::ConfigError> {
-        let Some(path) = &self.config_path else {
-            return Err(crate::config::ConfigError::NoConfigDir);
-        };
+        let path = self.config_file()?;
         let mut known = false;
         let _config_write = crate::config::write_lock();
         let merged = crate::config::update_path(path, |c| {
@@ -1300,11 +1294,7 @@ impl AppState {
         mutate: impl FnOnce(&mut Config) -> Result<T, PoolAdminError>,
         apply_unchanged: impl FnOnce(&T) -> bool,
     ) -> Result<T, PoolAdminError> {
-        let Some(path) = &self.config_path else {
-            return Err(PoolAdminError::Config(
-                crate::config::ConfigError::NoConfigDir,
-            ));
-        };
+        let path = self.config_file().map_err(PoolAdminError::Config)?;
         let _config_write = crate::config::write_lock();
         let mut config = crate::config::load_path(path).map_err(PoolAdminError::Config)?;
         let read = config.clone();
@@ -1628,9 +1618,7 @@ impl AppState {
         &self,
         mutate: impl Fn(&mut Vec<crate::config::EventBanner>),
     ) -> Result<Vec<crate::config::EventBanner>, crate::config::ConfigError> {
-        let Some(path) = &self.config_path else {
-            return Err(crate::config::ConfigError::NoConfigDir);
-        };
+        let path = self.config_file()?;
         let _config_write = crate::config::write_lock();
         let merged = crate::config::update_path(path, |c| mutate(&mut c.events))?;
         *self
@@ -1655,9 +1643,7 @@ impl AppState {
         guard: &AccountGuard,
         permit: Option<&managed::Permit>,
     ) -> Result<bool, crate::config::ConfigError> {
-        let Some(path) = &self.config_path else {
-            return Err(crate::config::ConfigError::NoConfigDir);
-        };
+        let path = self.config_file()?;
         let mut removed = false;
         let _config_write = crate::config::write_lock();
         let merged = crate::config::try_update_path(path, |c| {
@@ -1707,9 +1693,7 @@ impl AppState {
                 "inject_account accepts only oauth/codex credentials".into(),
             ));
         }
-        let Some(path) = &self.config_path else {
-            return Err(crate::config::ConfigError::NoConfigDir);
-        };
+        let path = self.config_file()?;
         // Oauth/codex/grok credentials carry a stable `account_uuid`, so
         // `upsert_account` dedupes them however the caller named them. An
         // openrouter credential has NO such identity — its KEY is the identity
@@ -2893,12 +2877,7 @@ fn auth_error(status: StatusCode, message: &str) -> Response {
         "type": "error",
         "error": { "type": "authentication_error", "message": message },
     });
-    (
-        status,
-        [(header::CONTENT_TYPE, "application/json")],
-        body.to_string(),
-    )
-        .into_response()
+    (status, axum::Json(body)).into_response()
 }
 
 /// Two-axis client auth (multi-tenant #22): the LIVE key registry resolves
@@ -3242,12 +3221,7 @@ async fn keys_new_endpoint(
             // Shown once: the caller must store it now (only the digest is kept).
             json["key"] = serde_json::Value::String(secret);
             json["ok"] = serde_json::Value::Bool(true);
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "application/json")],
-                json.to_string(),
-            )
-                .into_response()
+            axum::Json(json).into_response()
         }
         Err(err) => key_admin_error_response(err),
     }
@@ -3278,13 +3252,10 @@ async fn keys_list_endpoint(State(state): State<AppState>) -> Response {
             json
         })
         .collect();
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        serde_json::json!({ "keys": keys, "account_management": true,"guarded_writes":true })
-            .to_string(),
+    axum::Json(
+        serde_json::json!({ "keys": keys, "account_management": true,"guarded_writes":true }),
     )
-        .into_response()
+    .into_response()
 }
 
 /// Query parameters of `GET /llmux/keys/usage` (keys-history K-1/K-2).
@@ -3372,18 +3343,7 @@ async fn keys_usage_endpoint(
         health,
         now_ms,
     );
-    match serde_json::to_string(&doc) {
-        Ok(body) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            body,
-        )
-            .into_response(),
-        Err(err) => relay_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("keys usage serialization failed: {err}"),
-        ),
-    }
+    axum::Json(doc).into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -3400,11 +3360,7 @@ async fn keys_suspend_endpoint(
     body: axum::extract::Json<KeySuspendRequest>,
 ) -> Response {
     match state.set_client_key_suspended(&body.id, body.suspended) {
-        Ok(row) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::json!({ "ok": true, "key": client_key_json(&row) }).to_string(),
-        )
+        Ok(row) => axum::Json(serde_json::json!({ "ok": true, "key": client_key_json(&row) }))
             .into_response(),
         Err(err) => key_admin_error_response(err),
     }
@@ -3422,11 +3378,7 @@ async fn keys_remove_endpoint(
     body: axum::extract::Json<KeyIdRequest>,
 ) -> Response {
     match state.revoke_client_key(&body.id) {
-        Ok(row) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::json!({ "ok": true, "key": client_key_json(&row) }).to_string(),
-        )
+        Ok(row) => axum::Json(serde_json::json!({ "ok": true, "key": client_key_json(&row) }))
             .into_response(),
         Err(err) => key_admin_error_response(err),
     }
@@ -3442,12 +3394,7 @@ async fn keys_rotate_endpoint(
         Ok((row, secret)) => {
             let mut json = serde_json::json!({ "ok": true, "key": client_key_json(&row) });
             json["key"]["key"] = serde_json::Value::String(secret);
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "application/json")],
-                json.to_string(),
-            )
-                .into_response()
+            axum::Json(json).into_response()
         }
         Err(err) => key_admin_error_response(err),
     }
@@ -3895,11 +3842,8 @@ struct RawIoQuery {
 async fn logs_endpoint(State(state): State<AppState>, Query(q): Query<LogsQuery>) -> Response {
     const PAGE: usize =
         crate::tui::logs::LOG_CONSOLE_CAPACITY + crate::tui::logs::LOG_TROUBLE_CAPACITY;
-    json_ok(
-        &state
-            .hub
-            .logs_since(q.after, q.limit.unwrap_or(PAGE).min(PAGE)),
-    )
+    let limit = q.limit.unwrap_or(PAGE).min(PAGE);
+    axum::Json(state.hub.logs_since(q.after, limit)).into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -3927,18 +3871,7 @@ async fn raw_io_endpoint(State(state): State<AppState>, Query(q): Query<RawIoQue
     .await
     .unwrap_or(Lookup::NotFound);
     match found {
-        Lookup::Found(record) => match serde_json::to_string(&record) {
-            Ok(body) => (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "application/json")],
-                body,
-            )
-                .into_response(),
-            Err(err) => relay_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("raw-io serialize failed: {err}"),
-            ),
-        },
+        Lookup::Found(record) => axum::Json(record).into_response(),
         Lookup::Archived(day) => relay_error(
             StatusCode::NOT_FOUND,
             &format!(
@@ -3964,14 +3897,9 @@ async fn raw_io_status_endpoint(State(state): State<AppState>) -> Response {
     let status =
         tokio::task::spawn_blocking(move || crate::proxy::raw_store::store_for(&path).status())
             .await;
-    match status.map(|s| serde_json::to_string(&s)) {
-        Ok(Ok(body)) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            body,
-        )
-            .into_response(),
-        _ => relay_error(
+    match status {
+        Ok(status) => axum::Json(status).into_response(),
+        Err(_) => relay_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "raw-io status unavailable",
         ),
@@ -4000,7 +3928,7 @@ async fn switch_endpoint(
     body: axum::extract::Json<SwitchRequest>,
 ) -> Response {
     match state.manual_switch(&body.account).await {
-        Ok(response) => json_ok(&response),
+        Ok(response) => axum::Json(response).into_response(),
         Err(err @ crate::proxy::usage_controls::UsageControlError::SwitchRefused(_)) => {
             relay_error(StatusCode::CONFLICT, &err.to_string())
         }
@@ -4008,31 +3936,10 @@ async fn switch_endpoint(
     }
 }
 
-/// Serialize a usage-control response, or 500 if that somehow fails.
-fn json_ok<T: serde::Serialize>(value: &T) -> Response {
-    match serde_json::to_string(value) {
-        Ok(body) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            body,
-        )
-            .into_response(),
-        Err(err) => relay_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("response serialize failed: {err}"),
-        ),
-    }
-}
-
 /// Typed usage-control failure → its HTTP status plus the machine-readable
 /// body (`code`, message, and the request ids a client needs to continue).
 fn usage_control_error(err: crate::proxy::usage_controls::UsageControlError) -> Response {
-    (
-        err.status(),
-        [(header::CONTENT_TYPE, "application/json")],
-        err.body().to_string(),
-    )
-        .into_response()
+    (err.status(), axum::Json(err.body())).into_response()
 }
 
 /// Body of `POST /llmux/refresh-usage`: an account name, or none for every
@@ -4055,7 +3962,7 @@ async fn refresh_usage_endpoint(
 ) -> Response {
     let request = body.map(|b| b.0).unwrap_or_default();
     match state.refresh_usage(request.account.as_deref()).await {
-        Ok(response) => json_ok(&response),
+        Ok(response) => axum::Json(response).into_response(),
         Err(err) => usage_control_error(err),
     }
 }
@@ -4073,7 +3980,7 @@ async fn reset_credits_endpoint(
     Query(query): Query<AccountQuery>,
 ) -> Response {
     match state.reset_credits(&query.account).await {
-        Ok(response) => json_ok(&response),
+        Ok(response) => axum::Json(response).into_response(),
         Err(err) => usage_control_error(err),
     }
 }
@@ -4088,7 +3995,7 @@ async fn consume_reset_endpoint(
     body: axum::extract::Json<crate::proxy::usage_controls::ConsumeRequest>,
 ) -> Response {
     match state.consume_reset(&body.0).await {
-        Ok(response) => json_ok(&response),
+        Ok(response) => axum::Json(response).into_response(),
         Err(err) => usage_control_error(err),
     }
 }
@@ -4131,37 +4038,25 @@ async fn codex_config_endpoint(
     }
     // Persist FIRST (config-editor contract): a failed write leaves the
     // live shape untouched and surfaces the error — live-then-persist would
-    // let disk and runtime diverge behind a 200. No config path = nothing to
-    // persist → refuse rather than diverge.
-    let Some(path) = &state.config_path else {
-        return relay_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "config write failed: no config path — persistence unavailable",
-        );
-    };
-    if let Err(err) = crate::config::update_path(path, |c| {
-        c.codex.default_model = shape.model.clone();
-        c.codex.fast = shape.fast;
-        c.codex.reasoning_effort = shape.effort.clone();
-    }) {
-        return relay_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("config write failed: {err}"),
-        );
+    // let disk and runtime diverge behind a 200.
+    let saved = state.config_file().and_then(|path| {
+        crate::config::update_path(path, |c| {
+            c.codex.default_model = shape.model.clone();
+            c.codex.fast = shape.fast;
+            c.codex.reasoning_effort = shape.effort.clone();
+        })
+    });
+    if let Err(err) = saved {
+        return config_refused(err, "change the codex settings");
     }
     state.codex.set_shape(shape.clone());
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        serde_json::json!({
-            "ok": true,
-            "fast": shape.fast,
-            "default_model": shape.model,
-            "reasoning_effort": shape.effort,
-        })
-        .to_string(),
-    )
-        .into_response()
+    axum::Json(serde_json::json!({
+        "ok": true,
+        "fast": shape.fast,
+        "default_model": shape.model,
+        "reasoning_effort": shape.effort,
+    }))
+    .into_response()
 }
 
 /// Partial update for `POST /llmux/grok` (docs/grok/spec.md §R4, C10 —
@@ -4203,37 +4098,24 @@ async fn grok_config_endpoint(
             );
         }
     }
-    // Persist FIRST (config-editor contract): a failed write leaves the
-    // live shape untouched and surfaces the error; no config path refuses.
-    let Some(path) = &state.config_path else {
-        return relay_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "config write failed: no config path — persistence unavailable",
-        );
-    };
-    if let Err(err) = crate::config::update_path(path, |c| {
-        c.grok.default_model = shape.model.clone();
-        c.grok.reasoning_effort = shape.effort.clone();
-    }) {
-        return relay_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("config write failed: {err}"),
-        );
-    }
-    let persisted = true;
-    state.grok.set_shape(shape.clone());
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        serde_json::json!({
-            "ok": true,
-            "default_model": shape.model,
-            "reasoning_effort": shape.effort,
-            "persisted": persisted,
+    // Persist FIRST, as in [`codex_config_endpoint`].
+    let saved = state.config_file().and_then(|path| {
+        crate::config::update_path(path, |c| {
+            c.grok.default_model = shape.model.clone();
+            c.grok.reasoning_effort = shape.effort.clone();
         })
-        .to_string(),
-    )
-        .into_response()
+    });
+    if let Err(err) = saved {
+        return config_refused(err, "change the grok settings");
+    }
+    state.grok.set_shape(shape.clone());
+    axum::Json(serde_json::json!({
+        "ok": true,
+        "default_model": shape.model,
+        "reasoning_effort": shape.effort,
+        "persisted": true,
+    }))
+    .into_response()
 }
 
 /// `GET /models` and `GET /llmux/models` — the catalog of KNOWN models: a
@@ -4263,12 +4145,7 @@ async fn models_endpoint(State(state): State<AppState>) -> Response {
             value
         })
         .collect();
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        serde_json::json!({ "models": models }).to_string(),
-    )
-        .into_response()
+    axum::Json(serde_json::json!({ "models": models })).into_response()
 }
 
 /// `POST /llmux/settings` partial update. Omitted fields are unchanged.
@@ -4452,72 +4329,67 @@ fn apply_settings_in(
     }
 
     // ---- persist all requested fields in ONE read-merge-write. ----
-    // A persistent editor must not pretend: with no config path there is
-    // nothing to write, and flipping holders anyway would silently diverge
-    // runtime from disk (review MUST-FIX 4).
     // Held through the live flips below: persist and publish as one step.
     let _config_write = crate::config::write_lock();
-    if let Some(path) = &state.config_path {
-        crate::config::update_path(path, |c| {
-            if let Some(v) = req.email_anonymous {
-                c.email_anonymous = v;
-            }
-            if let Some(v) = req.tui_effects {
-                c.tui_effects = v;
-            }
-            if theme.is_some() {
-                c.tui_theme = theme;
-            }
-            if let Some(v) = req.show_fable_weekly {
-                c.show_fable_weekly = v;
-            }
-            if let Some(q) = quota {
-                c.quota_display = q;
-            }
-            if let Some(v) = req.routing_enabled {
-                c.routing.enabled = v;
-            }
-            if let Some(v) = req.raw_io_enabled {
-                c.raw_io.enabled = v;
-            }
-            if let Some(v) = req.seven_day_max {
-                c.scheduler.seven_day_max = v;
-            }
-            if let Some(v) = req.fable_weekly_max {
-                c.scheduler.fable_weekly_max = v;
-            }
-            if let Some(v) = req.usage_max_age_secs {
-                c.scheduler.usage_max_age_secs = v;
-            }
-            if let Some(v) = req.raw_io_max_body_bytes {
-                c.raw_io.max_body_bytes = usize::try_from(v).unwrap_or(usize::MAX);
-            }
-            if let Some(v) = &req.routing_default_group {
-                c.routing.default_group = v.clone();
-            }
-            if let Some(v) = &req.routing_on_empty_group {
-                c.routing.on_empty_group = v.clone();
-            }
-            if let Some(v) = req.tui_gradient_speed {
-                c.tui_gradient.speed = v;
-            }
-            if let Some(v) = &req.upstream {
-                c.upstream = v.clone();
-            }
-            if let Some(v) = &req.codex_upstream {
-                c.codex.upstream = v.clone();
-            }
-            if let Some(v) = req.proxy_port {
-                c.proxy.port = v;
-            }
-            if let Some(v) = req.proxy_max_request_bytes {
-                c.proxy.max_request_bytes = usize::try_from(v).unwrap_or(usize::MAX);
-            }
-        })
-        .map_err(|err| format!("config write failed: {err}"))?;
-    } else {
-        return Err("config write failed: no config path — persistence unavailable".into());
-    }
+    let not_saved = |err: crate::config::ConfigError| format!("config write failed: {err}");
+    let path = state.config_file().map_err(not_saved)?;
+    crate::config::update_path(path, |c| {
+        if let Some(v) = req.email_anonymous {
+            c.email_anonymous = v;
+        }
+        if let Some(v) = req.tui_effects {
+            c.tui_effects = v;
+        }
+        if theme.is_some() {
+            c.tui_theme = theme;
+        }
+        if let Some(v) = req.show_fable_weekly {
+            c.show_fable_weekly = v;
+        }
+        if let Some(q) = quota {
+            c.quota_display = q;
+        }
+        if let Some(v) = req.routing_enabled {
+            c.routing.enabled = v;
+        }
+        if let Some(v) = req.raw_io_enabled {
+            c.raw_io.enabled = v;
+        }
+        if let Some(v) = req.seven_day_max {
+            c.scheduler.seven_day_max = v;
+        }
+        if let Some(v) = req.fable_weekly_max {
+            c.scheduler.fable_weekly_max = v;
+        }
+        if let Some(v) = req.usage_max_age_secs {
+            c.scheduler.usage_max_age_secs = v;
+        }
+        if let Some(v) = req.raw_io_max_body_bytes {
+            c.raw_io.max_body_bytes = usize::try_from(v).unwrap_or(usize::MAX);
+        }
+        if let Some(v) = &req.routing_default_group {
+            c.routing.default_group = v.clone();
+        }
+        if let Some(v) = &req.routing_on_empty_group {
+            c.routing.on_empty_group = v.clone();
+        }
+        if let Some(v) = req.tui_gradient_speed {
+            c.tui_gradient.speed = v;
+        }
+        if let Some(v) = &req.upstream {
+            c.upstream = v.clone();
+        }
+        if let Some(v) = &req.codex_upstream {
+            c.codex.upstream = v.clone();
+        }
+        if let Some(v) = req.proxy_port {
+            c.proxy.port = v;
+        }
+        if let Some(v) = req.proxy_max_request_bytes {
+            c.proxy.max_request_bytes = usize::try_from(v).unwrap_or(usize::MAX);
+        }
+    })
+    .map_err(not_saved)?;
 
     // ---- flip live holders (only after the persist succeeded). ----
     let live = &state.settings_live;
@@ -4613,18 +4485,13 @@ async fn settings_endpoint(
             return relay_error(status, &err);
         }
     };
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        serde_json::to_string(&SettingsAck {
-            ok: true,
-            applied: applied.iter().map(|s| s.to_string()).collect(),
-            restart_required: restart_required.iter().map(|s| s.to_string()).collect(),
-            email_anonymous: state.email_anonymous.load(Ordering::Relaxed),
-        })
-        .unwrap_or_else(|_| "{\"ok\":true}".into()),
-    )
-        .into_response()
+    axum::Json(SettingsAck {
+        ok: true,
+        applied: applied.iter().map(|s| s.to_string()).collect(),
+        restart_required: restart_required.iter().map(|s| s.to_string()).collect(),
+        email_anonymous: state.email_anonymous.load(Ordering::Relaxed),
+    })
+    .into_response()
 }
 
 /// Every setting's stored, default and running value ([`crate::settings`]).
@@ -4714,9 +4581,8 @@ pub fn set_setting(
         return Err(SetError::Refused("read-only in demo mode".into()));
     }
     let path = state
-        .config_path
-        .as_ref()
-        .ok_or_else(|| SetError::Write("this daemon has no config file".into()))?;
+        .config_file()
+        .map_err(|_| SetError::Write("this daemon has no config file".into()))?;
     // Held from the read to the live change, as every other writer does.
     let stored = {
         let _config_write = crate::config::write_lock();
@@ -4804,7 +4670,7 @@ fn apply_setting(state: &AppState, key: &str, stored: &Config) {
 /// value, for the dashboard's Settings screen.
 async fn settings_page_endpoint(State(state): State<AppState>) -> Response {
     match settings_page(&state) {
-        Ok(page) => json_ok(&page),
+        Ok(page) => axum::Json(page).into_response(),
         Err(err) => relay_error(StatusCode::INTERNAL_SERVER_ERROR, &err),
     }
 }
@@ -4816,7 +4682,7 @@ async fn settings_set_endpoint(
     body: axum::extract::Json<crate::settings::SetRequest>,
 ) -> Response {
     match set_setting(&state, &body) {
-        Ok(ack) => json_ok(&ack),
+        Ok(ack) => axum::Json(ack).into_response(),
         Err(err @ SetError::Refused(_)) => relay_error(StatusCode::BAD_REQUEST, &err.to_string()),
         Err(err) => relay_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
@@ -4887,20 +4753,15 @@ async fn add_account_endpoint(
     };
 
     match state.add_apikey_account_checked(requested_name, api_key, body.create_only) {
-        Ok((name, outcome)) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::json!({
-                "ok": true,
-                "name": name,
-                "type": "apikey",
-                "added": matches!(outcome, crate::config::Upsert::Added),
-                // Masked echo only — never the raw key (AGENTS.md credential rule).
-                "api_key_masked": crate::proxy::logging::mask_credentials(api_key),
-            })
-            .to_string(),
-        )
-            .into_response(),
+        Ok((name, outcome)) => axum::Json(serde_json::json!({
+            "ok": true,
+            "name": name,
+            "type": "apikey",
+            "added": matches!(outcome, crate::config::Upsert::Added),
+            // Masked echo only — never the raw key (AGENTS.md credential rule).
+            "api_key_masked": crate::proxy::logging::mask_credentials(api_key),
+        }))
+        .into_response(),
         Err(crate::config::ConfigError::AccountConflict) => relay_error(
             StatusCode::CONFLICT,
             "account name or identity already exists",
@@ -4968,19 +4829,14 @@ async fn inject_account_endpoint(
     let kind = account.credential.kind();
 
     match state.inject_account_checked(account, body.0.web_login_name.as_deref(), None) {
-        Ok((name, outcome)) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::json!({
-                "ok": true,
-                "name": name,
-                "type": kind,
-                "added": matches!(outcome, crate::config::Upsert::Added),
-                "access_token_masked": access_token_masked,
-            })
-            .to_string(),
-        )
-            .into_response(),
+        Ok((name, outcome)) => axum::Json(serde_json::json!({
+            "ok": true,
+            "name": name,
+            "type": kind,
+            "added": matches!(outcome, crate::config::Upsert::Added),
+            "access_token_masked": access_token_masked,
+        }))
+        .into_response(),
         Err(crate::config::ConfigError::Invalid(msg)) => relay_error(StatusCode::BAD_REQUEST, &msg),
         Err(crate::config::ConfigError::ProviderChanged) => relay_error(
             StatusCode::PRECONDITION_FAILED,
@@ -5041,11 +4897,8 @@ async fn login_start_endpoint(
             "provider must be 'claude', 'codex', 'grok', 'openrouter', or 'gemini'",
         );
     };
-    if state.config_path.is_none() {
-        return relay_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "config persistence disabled; cannot add account",
-        );
+    if let Err(err) = state.config_file() {
+        return config_refused(err, "add account");
     }
     let state_id = ulid::Ulid::new().to_string();
     if !state.logins.begin(state_id.clone()) {
@@ -5079,17 +4932,12 @@ async fn login_start_endpoint(
     });
     state.logins.attach_handle(&state_id, handle);
 
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        serde_json::json!({
-            "ok": true,
-            "state": state_id,
-            "provider": provider.as_str(),
-        })
-        .to_string(),
-    )
-        .into_response()
+    axum::Json(serde_json::json!({
+        "ok": true,
+        "state": state_id,
+        "provider": provider.as_str(),
+    }))
+    .into_response()
 }
 
 /// Run the provider's browser login on the daemon and inject the resulting
@@ -5218,12 +5066,7 @@ async fn login_status_endpoint(
         }
         None => return relay_error(StatusCode::NOT_FOUND, "unknown or expired login state"),
     };
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        body.to_string(),
-    )
-        .into_response()
+    axum::Json(body).into_response()
 }
 
 /// `POST /llmux/login/cancel` `{"state":"…"}` — abandon an in-progress login
@@ -5238,12 +5081,7 @@ async fn login_cancel_endpoint(
     if cancelled {
         tracing::info!("login cancelled");
     }
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        serde_json::json!({ "ok": true, "cancelled": cancelled }).to_string(),
-    )
-        .into_response()
+    axum::Json(serde_json::json!({ "ok": true, "cancelled": cancelled })).into_response()
 }
 
 /// A manager's roster read can race a CLI replacement. Check the live
@@ -5359,11 +5197,7 @@ async fn remove_account_endpoint(
     }
 
     match state.remove_account_checked(&name, &body.guard, None) {
-        Ok(true) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::json!({ "ok": true, "name": name, "removed": true }).to_string(),
-        )
+        Ok(true) => axum::Json(serde_json::json!({ "ok": true, "name": name, "removed": true }))
             .into_response(),
         Ok(false) => relay_error(
             StatusCode::NOT_FOUND,
@@ -5395,12 +5229,10 @@ async fn pause_account_endpoint(
         return relay_error(StatusCode::BAD_REQUEST, "account is required");
     }
     match state.set_account_paused_checked(&name, body.paused, &body.guard, None) {
-        Ok(true) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::json!({ "ok": true, "account": name, "paused": body.paused }).to_string(),
-        )
-            .into_response(),
+        Ok(true) => {
+            axum::Json(serde_json::json!({ "ok": true, "account": name, "paused": body.paused }))
+                .into_response()
+        }
         Ok(false) => relay_error(
             StatusCode::NOT_FOUND,
             &format!("account {name:?} not found"),
@@ -5447,12 +5279,7 @@ async fn account_limits_endpoint(
         fable_weekly_max: body.fable_weekly_max,
     };
     match state.set_account_limits(&name, limits) {
-        Ok(true) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::json!({ "ok": true, "account": name }).to_string(),
-        )
-            .into_response(),
+        Ok(true) => axum::Json(serde_json::json!({ "ok": true, "account": name })).into_response(),
         Ok(false) => relay_error(
             StatusCode::NOT_FOUND,
             &format!("account {name:?} not found"),
@@ -5478,12 +5305,9 @@ fn pool_write_response<T>(
     entry: impl FnOnce(T) -> serde_json::Value,
 ) -> Response {
     match result {
-        Ok(value) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::json!({ "ok": true, "entry": entry(value) }).to_string(),
-        )
-            .into_response(),
+        Ok(value) => {
+            axum::Json(serde_json::json!({ "ok": true, "entry": entry(value) })).into_response()
+        }
         Err(PoolAdminError::Invalid(reason)) => relay_error(StatusCode::BAD_REQUEST, &reason),
         Err(PoolAdminError::Config(err)) => config_refused(err, "change pools"),
     }
@@ -5726,16 +5550,11 @@ async fn save_mode_endpoint(
         }
     }
     match state.set_save_until(body.until) {
-        Ok(()) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::json!({
-                "ok": true,
-                "save_mode": save_mode_json(&state.pool.snapshot(), &state.select_params(), now),
-            })
-            .to_string(),
-        )
-            .into_response(),
+        Ok(()) => axum::Json(serde_json::json!({
+            "ok": true,
+            "save_mode": save_mode_json(&state.pool.snapshot(), &state.select_params(), now),
+        }))
+        .into_response(),
         Err(err) => config_refused(err, "change save mode"),
     }
 }
@@ -5755,12 +5574,7 @@ struct SchedulerModeRequest {
 async fn reset_usage_endpoint(State(state): State<AppState>) -> Response {
     let accounts = state.pool.reset_usage();
     tracing::info!(accounts, "usage force-reset to cold (operator command)");
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        serde_json::json!({ "ok": true, "accounts": accounts }).to_string(),
-    )
-        .into_response()
+    axum::Json(serde_json::json!({ "ok": true, "accounts": accounts })).into_response()
 }
 
 /// `POST /llmux/scheduler-mode` — flip the selection algorithm live (TUI `S`;
@@ -5770,12 +5584,9 @@ async fn scheduler_mode_endpoint(
     body: axum::extract::Json<SchedulerModeRequest>,
 ) -> Response {
     match state.set_scheduler_mode(body.mode) {
-        Ok(mode) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::json!({ "ok": true, "mode": mode.label() }).to_string(),
-        )
-            .into_response(),
+        Ok(mode) => {
+            axum::Json(serde_json::json!({ "ok": true, "mode": mode.label() })).into_response()
+        }
         Err(err) => config_refused(err, "change the scheduler mode"),
     }
 }
@@ -5802,12 +5613,7 @@ struct EventsRequest {
 
 /// Build the shared `{ "ok": true, "events": [...] }` 200 response.
 fn ok_events(events: Vec<crate::config::EventBanner>) -> Response {
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        serde_json::json!({ "ok": true, "events": events }).to_string(),
-    )
-        .into_response()
+    axum::Json(serde_json::json!({ "ok": true, "events": events })).into_response()
 }
 
 /// `POST /llmux/events` — upsert or remove ONE top-of-dashboard event banner
@@ -5899,12 +5705,7 @@ async fn events_endpoint(
 async fn shutdown(State(state): State<AppState>) -> Response {
     tracing::info!("shutdown requested via /llmux/shutdown");
     state.shutdown.notify_one();
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        r#"{"ok":true}"#.to_string(),
-    )
-        .into_response()
+    axum::Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 /// `POST /v1/oauth/token` relayed RAW to upstream — Claude Code's own token
@@ -7915,9 +7716,9 @@ mod tests {
                 "config persistence disabled; cannot pause account",
             ),
             (
-                ConfigError::PersistenceUnavailable,
+                ConfigError::UnsupportedVersion(9),
                 500,
-                "config write failed: no config path — persistence unavailable",
+                "config write failed: unsupported config version 9",
             ),
         ] {
             let response = config_refused(err, "pause account");
@@ -7925,6 +7726,72 @@ mod tests {
             let body = response_json(response).await;
             assert_eq!(body["error"]["message"], reason, "{body}");
         }
+    }
+
+    /// A change that cannot be saved is refused with the reason, and the daemon
+    /// goes on as it was.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_change_that_cannot_be_saved_changes_nothing() {
+        fn body<T: serde::de::DeserializeOwned>(json: serde_json::Value) -> axum::Json<T> {
+            axum::Json(serde_json::from_value(json).expect("a request"))
+        }
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        let file = dir.path().join("llmux.json");
+        let mut state = endpoint_state(&file, Vec::new());
+        let before = running_config(&state, &state.config);
+        let soon = crate::calendar::now_secs() + 3_600;
+        // It can be read, and nothing can be written next to it.
+        let read_only = std::fs::Permissions::from_mode(0o555);
+        std::fs::set_permissions(dir.path(), read_only).expect("chmod");
+        // A superuser ignores the mode; no write can be made to fail then.
+        let refused = std::fs::write(dir.path().join("probe"), b"").is_err();
+        for path in [None, refused.then_some(file)] {
+            state.config_path = path;
+            let on = || State(state.clone());
+            for (answer, edit) in [
+                (
+                    codex_config_endpoint(on(), body(json!({"fast": !before.codex.fast}))).await,
+                    Some("change the codex settings"),
+                ),
+                (
+                    grok_config_endpoint(on(), body(json!({"default_model": "grok-9"}))).await,
+                    Some("change the grok settings"),
+                ),
+                (
+                    save_mode_endpoint(on(), body(json!({"until": soon}))).await,
+                    Some("change save mode"),
+                ),
+                (
+                    scheduler_mode_endpoint(on(), body(json!({"mode": "round-robin"}))).await,
+                    Some("change the scheduler mode"),
+                ),
+                (
+                    settings_endpoint(on(), body(json!({"seven_day_max": 0.5}))).await,
+                    None,
+                ),
+            ] {
+                let status = answer.status();
+                let answer = response_json(answer).await;
+                let reason = answer["error"]["message"].as_str().expect("a reason");
+                match edit.filter(|_| state.config_path.is_none()) {
+                    Some(edit) => {
+                        assert_eq!(status, 503, "{reason}");
+                        let expected = format!("config persistence disabled; cannot {edit}");
+                        assert_eq!(reason, expected);
+                    }
+                    None => {
+                        assert_eq!(status, 500, "{reason}");
+                        assert!(reason.starts_with("config write failed: "), "{reason}");
+                    }
+                }
+            }
+            assert_eq!(running_config(&state, &state.config), before);
+        }
+        let writable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(dir.path(), writable).expect("chmod");
     }
 
     /// Last-active-admin guard: with no legacy key configured, the final
