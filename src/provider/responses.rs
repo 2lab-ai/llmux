@@ -833,8 +833,10 @@ impl ResponsesSseConverter {
         }
         let Some(kind) = self.items.kind(id) else {
             // The last event repeats every item.
-            if !added && self.searches.iter().all(|search| search.item != id) {
-                self.searches.extend(Search::read(id, item));
+            let known = added || self.searches.iter().any(|search| search.item == id);
+            let search = Search::read(id, self.events_seen, item);
+            if let Some(search) = search.filter(|_| !known) {
+                self.searches.push(search);
                 // At once, so that the client shows it while the model reads on.
                 if self.open_pos.is_none() && self.next_pending().is_none() {
                     self.ensure_started(out);
@@ -1138,9 +1140,13 @@ impl ResponsesSseConverter {
     }
 
     /// Anthropic's order: the search, what it found, then the text that uses it.
+    /// A block that waited since before the search still goes first.
     fn write_searches(&mut self, out: &mut Vec<u8>, before: usize) {
-        let new = self.searches.iter_mut().filter(|s| s.before.is_none());
-        for search in new {
+        let begun = self.blocks.get(before).map_or(u64::MAX, |b| b.received);
+        for search in &mut self.searches {
+            if search.before.is_some() || search.received > begun {
+                continue;
+            }
             search.before = Some(before);
             for block in &search.blocks {
                 messages_out::whole_block(out, self.next_index, block);
@@ -1390,15 +1396,6 @@ impl ResponsesSseConverter {
         }
     }
 
-    /// xAI counts what it bills. OpenAI bills the searches that it lists.
-    fn billed_searches(&self) -> Option<u64> {
-        let listed = self.searches.iter().filter(|search| search.completed);
-        let usage = self.raw_usage.as_ref();
-        let counted = usage.and_then(|usage| usage["num_server_side_tools_used"].as_u64());
-        let billed = counted.unwrap_or(listed.count() as u64);
-        (billed > 0).then_some(billed)
-    }
-
     /// Terminal Anthropic tail (`message_delta` + `message_stop`) for one
     /// upstream response. Its `usage` is already folded by
     /// [`Self::record_usage`]. `forced_stop` overrides the
@@ -1600,12 +1597,9 @@ impl ResponsesSseConverter {
             let here = self.searches.iter().filter(move |s| s.before == Some(pos));
             here.flat_map(|search| search.blocks.clone())
         };
-        let mut content: Vec<Value> = Vec::new();
-        for (pos, block) in self.blocks.iter().enumerate() {
-            content.extend(found(pos));
-            content.extend(whole(block));
-        }
-        content.extend(found(self.blocks.len()));
+        let content: Vec<Value> = (0..=self.blocks.len())
+            .flat_map(|pos| found(pos).chain(self.blocks.get(pos).and_then(whole)))
+            .collect();
         // Keyed by the tool uses actually in `content`: a capped turn's
         // dropped calls are not in the aggregate, so they are not keyed.
         let safeguard_results = self.safeguards_requested.then(|| {
@@ -1870,8 +1864,13 @@ impl SseTransform for ResponsesSseConverter {
     }
 
     fn usage(&self) -> StreamUsage {
+        // xAI counts what it bills. OpenAI bills the searches that it lists.
+        let listed = self.searches.iter().filter(|search| search.completed);
+        let usage = self.raw_usage.as_ref();
+        let counted = usage.and_then(|usage| usage["num_server_side_tools_used"].as_u64());
+        let billed = counted.unwrap_or(listed.count() as u64);
         StreamUsage {
-            web_search_requests: self.billed_searches(),
+            web_search_requests: (billed > 0).then_some(billed),
             ..self.usage.clone()
         }
     }
@@ -2739,10 +2738,10 @@ mod tests {
         let mut events = Vec::new();
         for (index, item) in items.iter().enumerate() {
             let start = json!({"type": item["type"], "id": item["id"]});
-            for (event, item) in [("added", &start), ("done", item)] {
-                let event = format!("response.output_item.{event}");
-                events.push(json!({"type": event, "output_index": index, "item": item}));
-            }
+            events.extend([
+                json!({"type": "response.output_item.added", "output_index": index, "item": start}),
+                json!({"type": "response.output_item.done", "output_index": index, "item": item}),
+            ]);
         }
         events.push(json!({"type": "response.completed",
             "response": {"status": "completed", "output": items, "usage": usage}}));
@@ -2765,7 +2764,10 @@ mod tests {
                     let block = &mut content[open.expect("an open block")];
                     let delta = &event["delta"];
                     match delta["type"].as_str().unwrap() {
-                        "text_delta" => block["text"] = delta["text"].clone(),
+                        "text_delta" => {
+                            let text = [&block["text"], &delta["text"]];
+                            block["text"] = json!(text.map(|t| t.as_str().unwrap()).concat());
+                        }
                         "input_json_delta" => {
                             assert_eq!(block["input"], json!({}));
                             let input = delta["partial_json"].as_str().unwrap();
@@ -2827,10 +2829,10 @@ mod tests {
         let two = ["https://two.example", "Two"];
         let expected = [
             &[text("I will look.")][..],
-            &search_blocks("srvtoolu_llmux_ws_1", "a; b", Some(one)),
+            &search_blocks("srvtoolu_llmux_1_ws_1", "a; b", Some(one)),
             &[text("One says yes.")],
-            &search_blocks("srvtoolu_llmux_ws_3", "c", Some(two)),
-            &search_blocks("srvtoolu_llmux_ws_4", "d", None),
+            &search_blocks("srvtoolu_llmux_4_ws_3", "c", Some(two)),
+            &search_blocks("srvtoolu_llmux_5_ws_4", "d", None),
             &[text("Two agrees.")],
         ]
         .concat();
@@ -2878,30 +2880,60 @@ mod tests {
         assert_eq!(shown, [0, 2, 0]);
     }
 
-    /// Grok can begin an item before the text in front of it has ended.
+    /// Grok can begin an item before the one in front of it has ended.
     #[test]
-    fn a_search_waits_for_the_text_in_front_of_it() {
-        let said = |id: &str, text: &str| json!({"type": "message", "id": id, "content": [{"type": "output_text", "text": text}]});
-        let action = json!({"type": "search", "query": "a"});
-        let items = [
-            said("m-1", "I will look."),
-            search_item("ws-1", "completed", action),
-            said("m-2", "Found it."),
-        ];
-        let mut events = answer(&items, usage_fixture());
-        let delta = json!({"type": "response.output_text.delta", "output_index": 0,
-                           "item_id": "m-1", "content_index": 0, "delta": "I will look."});
-        // The first text ends after the search.
-        events[1..4].rotate_left(1);
-        events.insert(1, delta);
-        let (converter, events) = run(&events);
-        let mut search = search_blocks("srvtoolu_llmux_ws_1", "a", None);
-        search[1]["content"] = json!([]);
+    fn a_search_waits_for_what_began_before_it() {
+        let said = |id: &str| json!({"type": "message", "id": id, "content": [{"type": "output_text", "text": id}]});
+        let call = json!({"type": "function_call", "id": "fc", "call_id": "c", "name": "f", "arguments": "{}"});
+        let action = json!({"type": "search", "query": "a", "sources": []});
+        let search = search_item("ws", "completed", action);
+        let mut found = search_blocks("srvtoolu_llmux_ID_ws", "a", None);
+        found[1]["content"] = json!([]);
         let text = |text: &str| json!({"type": "text", "text": text});
-        let expected = [&[text("I will look.")][..], &search, &[text("Found it.")]].concat();
-        assert_eq!(streamed_content(&events), expected);
-        let message = converter.into_message_json().unwrap();
-        assert_eq!(message["content"], json!(expected));
+        let tool = json!({"type": "tool_use", "id": "c", "name": "f", "input": {}});
+        for (items, order, front) in [
+            // The text is still open.
+            (
+                vec![said("one"), search.clone(), said("last")],
+                "added 0, delta 0, added 1, done 1, done 0, added 2, done 2",
+                vec![text("one")],
+            ),
+            // The call is still open, and the text waits for its end.
+            (
+                vec![call, said("one"), search, said("last")],
+                "added 0, added 1, delta 1, added 2, done 2, done 0, done 1, added 3, done 3",
+                vec![tool, text("one")],
+            ),
+        ] {
+            let mut events: Vec<Value> = order
+                .split(", ")
+                .map(|step| {
+                    let (kind, at) = step.split_once(' ').unwrap();
+                    let mut item = items[at.parse::<usize>().unwrap()].clone();
+                    if kind == "delta" {
+                        return json!({"type": "response.output_text.delta", "item_id": item["id"],
+                                      "content_index": 0, "delta": item["content"][0]["text"]});
+                    }
+                    if kind == "added" {
+                        let item = item.as_object_mut().unwrap();
+                        item.retain(|key, _| ["type", "id", "call_id", "name"].contains(&&**key));
+                    }
+                    json!({"type": format!("response.output_item.{kind}"), "item": item})
+                })
+                .collect();
+            events.push(json!({"type": "response.completed",
+                "response": {"status": "completed", "output": items, "usage": usage_fixture()}}));
+            let (converter, events) = run(&events);
+            let at = front.len().to_string();
+            let found: Vec<Value> = found
+                .iter()
+                .map(|block| serde_json::from_str(&block.to_string().replace("ID", &at)).unwrap())
+                .collect();
+            let expected = [front, found, vec![text("last")]].concat();
+            assert_eq!(streamed_content(&events), expected, "{order}");
+            let message = converter.into_message_json().unwrap();
+            assert_eq!(message["content"], json!(expected), "{order}");
+        }
     }
 
     #[test]
@@ -2913,9 +2945,9 @@ mod tests {
         end["response"]["output"] = json!([done, cut]);
         *events.last_mut().unwrap() = end;
         let (converter, events) = run(&events);
-        let mut found = search_blocks("srvtoolu_llmux_ws_1", "a", None);
+        let mut found = search_blocks("srvtoolu_llmux_0_ws_1", "a", None);
         found[1]["content"] = json!([]);
-        let expected = [found, search_blocks("srvtoolu_llmux_ws_2", "b", None)].concat();
+        let expected = [found, search_blocks("srvtoolu_llmux_1_ws_2", "b", None)].concat();
         assert_eq!(streamed_content(&events), expected);
         assert_eq!(converter.usage().web_search_requests, Some(1));
         let message = converter.into_message_json().unwrap();

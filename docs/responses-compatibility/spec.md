@@ -200,7 +200,7 @@ one tool, `web_search_20250305`, that Anthropic's servers run. Both backends hav
 
 A domain list goes up as it is; xAI documents a limit of 5. In the answer each search becomes a
 `server_tool_use` and a `web_search_tool_result` in front of the text that uses it. The pages come
-from the finished item, where both the Grok CLI and the proxy below read them. A search that did
+from the finished item, where the Grok CLI and CLIProxyAPI read them too. A search that did
 not finish becomes an `unavailable` error. The ids begin with `srvtoolu_llmux_`: Anthropic encrypts
 the pages of its own searches and could not read these, so they are taken out when the
 conversation goes back to Claude.
@@ -210,18 +210,23 @@ not the pages that the model opens, so the finished searches of the answer count
 ([tool usage](https://docs.grok.com/developers/tools/tool-usage-details)) and sends its own count,
 `usage.num_server_side_tools_used`.
 
-Before, the tool went up as a function of the client without parameters. The model called it,
-nobody ran it, and Claude Code reported a search without a result as a success. The same search
-with Claude Code 2.1.358 and a local mock of each backend, 2026-12-29:
+Before, the tool went up as a function of the client without parameters. On Codex the model called
+it, nobody ran it, and Claude Code reported a search without a result as a success. On Grok the
+text may have come back without its pages: xAI is
+[said](https://github.com/router-for-me/CLIProxyAPI/blob/main/internal/runtime/executor/xai_executor_request.go)
+to run a client's function with this name itself. The same search with Claude Code 2.1.358 and a
+local mock of each backend that does not do that, 2026-12-29:
 
 | | Before | Now |
 | --- | --- | --- |
 | `tools` | `{"type":"function","name":"web_search","parameters":{"type":"object","properties":{}}}` | `{"type":"web_search"}` |
 | what the model got for `rust 2024 edition release date` | the query and nothing else | the links of both searches and the summary |
 
-Not tried on the live gateways. The Grok CLI 1.0.34 sends the same tool to the same gateway, and
-another proxy sends the same tool and `include` to the Codex backend
-([CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/internal/translator/codex/claude/codex_claude_request.go)).
+llmux has not tried it on the live gateways. CLIProxyAPI runs against both, and found the same three
+things: the tool, `include` for the pages on Codex
+([#6312](https://github.com/router-for-me/CLIProxyAPI/issues/6312)), and on Grok `"required"` with
+the search as the only tool ([#4758](https://github.com/router-for-me/CLIProxyAPI/issues/4758)). The
+Grok CLI 1.0.34 sends the same tool to the same gateway.
 Tests: `a_web_search_runs_on_the_servers_of_the_backend` and
 `a_search_that_the_provider_ran_reads_like_one_of_anthropics`.
 

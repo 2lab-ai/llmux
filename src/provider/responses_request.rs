@@ -1576,7 +1576,7 @@ fn not_a_tool(path: &str, name: &str) -> ProviderError {
 /// Anthropic's `web_search_*` tool, which its servers run, as the search that
 /// the servers of the backend run.
 fn hosted_search(tool: &Value, flavor: ResponsesFlavor) -> Value {
-    let given = |field: &str| tool.get(field).filter(|v| !v.is_null() && *v != &json!([]));
+    let given = |field: &str| tool.get(field).filter(|value| !value.is_null());
     let blocked = match flavor {
         ResponsesFlavor::Codex => "blocked_domains",
         ResponsesFlavor::Grok => "excluded_domains",
@@ -2955,7 +2955,7 @@ mod tests {
         for (flavor, blocked, asked) in
             [(Codex, "blocked_domains", 2), (Grok, "excluded_domains", 1)]
         {
-            let body = search(json!({"max_uses": 8, "blocked_domains": [], "user_location": null}));
+            let body = search(json!({"max_uses": 8, "user_location": null}));
             let upstream = build(&body, flavor);
             assert_eq!(upstream["tools"], json!([{"type": "web_search"}]));
             let include = [
@@ -2988,14 +2988,17 @@ mod tests {
             let mut body = tool_search_request(2);
             let search = json!({"type": "web_search_20250305", "name": "web_search"});
             body["tools"].as_array_mut().unwrap().push(search);
-            let free = build(&body, flavor);
+            let mut free = build(&body, flavor);
             assert!(free["tools"].as_array().unwrap().len() > 1);
             body["tool_choice"] = json!({"type": "tool", "name": "web_search"});
             let forced = build(&body, flavor);
             assert_eq!(forced["tool_choice"], "required");
             assert_eq!(forced["tools"], json!([{"type": "web_search"}]));
-            let input = forced["input"].as_array().unwrap();
-            assert!(input.iter().all(|item| item["type"] != "additional_tools"));
+            let input = free["input"].as_array_mut().unwrap();
+            let all = input.len();
+            input.retain(|item| item["type"] != "additional_tools");
+            assert_eq!(input.len() < all, flavor == Codex);
+            assert_eq!(forced["input"], free["input"]);
             // The client's own tool of that name stays a function.
             let mut own = tool_body(body["tool_choice"].take());
             own["tools"] = json!([{"name": "web_search"}]);
