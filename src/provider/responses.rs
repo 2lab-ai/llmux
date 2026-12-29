@@ -289,8 +289,12 @@ struct AggBlock {
     received: u64,
     kind: BlockKind,
     item: usize,
-    /// `None` identifies the signed reasoning block, separate from summaries.
+    /// `None` identifies the signed reasoning block, separate from summaries,
+    /// and a web search.
     part: Option<u64>,
+    /// A web search of the provider. It has the kind and the place of a signed
+    /// reasoning block, and goes out in one piece.
+    search: Option<Search>,
     phase: Option<String>,
     /// Each wire start can cover only a slice of this upstream part. Record
     /// byte ranges, not copies of the text; publish only on a valid terminal.
@@ -323,8 +327,9 @@ struct AggBlock {
 }
 
 impl AggBlock {
-    /// The place of an announced reasoning item that has not finished: its
-    /// signature can still change, and a sent one cannot be taken back.
+    /// The place of an announced item that has not finished. The signature of
+    /// reasoning can still change, and a sent one cannot be taken back. A web
+    /// search has no result yet.
     fn reserved(&self) -> bool {
         self.kind == BlockKind::Thinking && self.part.is_none() && self.state == BlockState::Open
     }
@@ -585,8 +590,6 @@ pub struct ResponsesSseConverter {
     confirmed_tools_only: bool,
     saw_refusal: bool,
     items: OutputItems,
-    /// The web searches that the provider ran, in order.
-    searches: Vec<Search>,
     boundary: ResponseBoundary,
 }
 
@@ -624,7 +627,6 @@ impl ResponsesSseConverter {
             confirmed_tools_only: false,
             saw_refusal: false,
             items: OutputItems::default(),
-            searches: Vec::new(),
             boundary: ResponseBoundary::default(),
         }
     }
@@ -765,6 +767,7 @@ impl ResponsesSseConverter {
             received: self.events_seen,
             kind,
             part,
+            search: None,
             item,
             phase,
             phase_segments: Vec::new(),
@@ -832,13 +835,8 @@ impl ResponsesSseConverter {
             return Err("missing or conflicting output item type");
         }
         let Some(kind) = self.items.kind(id) else {
-            // The last event repeats every item.
-            let known = added || self.searches.iter().any(|search| search.item == id);
-            let search = Search::read(id, self.events_seen, item);
-            if let Some(search) = search.filter(|_| !known) {
-                self.searches.push(search);
-                self.ensure_started(out);
-                self.flush_pending(out);
+            if item["type"] == "web_search_call" {
+                self.search_item(out, item, id, added);
             }
             return if item["type"].is_string() {
                 Ok(()) // Unsupported but still owns its addresses.
@@ -870,6 +868,23 @@ impl ResponsesSseConverter {
             self.flush_pending(out);
         }
         Ok(())
+    }
+
+    /// The announcement of a web search only takes its place, the finished item
+    /// has the result. The last event repeats that item, unchanged in each of
+    /// 40,974 recorded ones (2026-12-29).
+    fn search_item(&mut self, out: &mut Vec<u8>, item: &Value, id: usize, added: bool) {
+        let pos = self
+            .position_of(id, None)
+            .unwrap_or_else(|| self.push_block(id, None, BlockKind::Thinking));
+        let block = &mut self.blocks[pos];
+        let search = block.search.get_or_insert_default();
+        if !added && block.state == BlockState::Open {
+            *search = Search::read(id, item);
+            block.state = BlockState::Done;
+            self.ensure_started(out);
+            self.flush_pending(out);
+        }
     }
 
     fn message_item(
@@ -1097,7 +1112,14 @@ impl ResponsesSseConverter {
         if self.blocks[pos].wire_index.is_some() {
             return; // Resume the same item, not a second public start.
         }
-        self.write_searches(out, pos);
+        if let Some(search) = &self.blocks[pos].search {
+            for block in &search.blocks {
+                messages_out::whole_block(out, self.next_index, block);
+                self.next_index += 1;
+            }
+            self.blocks[pos].wired = true;
+            return;
+        }
         if !matches!(self.phase_delivery, PhaseDelivery::IndexedReturn)
             || self.blocks[pos].kind != BlockKind::Text
         {
@@ -1134,22 +1156,6 @@ impl ResponsesSseConverter {
             }
         };
         messages_out::block_start(out, index, content_block);
-    }
-
-    /// Anthropic's order: the search, what it found, then the text that uses it.
-    /// A block that waited since before the search still goes first.
-    fn write_searches(&mut self, out: &mut Vec<u8>, before: usize) {
-        let begun = self.blocks.get(before).map_or(u64::MAX, |b| b.received);
-        for search in &mut self.searches {
-            if search.before.is_some() || search.received > begun {
-                continue;
-            }
-            search.before = Some(before);
-            for block in &search.blocks {
-                messages_out::whole_block(out, self.next_index, block);
-                self.next_index += 1;
-            }
-        }
     }
 
     /// Emit only to the block's own live index. A block without one stays
@@ -1315,8 +1321,6 @@ impl ResponsesSseConverter {
         }
         while self.open_pos.is_none() {
             let Some(pos) = self.next_pending() else {
-                // The client shows them while the model reads on.
-                self.write_searches(out, self.blocks.len());
                 return;
             };
             if self.awaiting_confirmation(pos) {
@@ -1449,7 +1453,6 @@ impl ResponsesSseConverter {
             Some(_) => self.mark_interrupted_tools(),
         }
         self.flush_all(out);
-        self.write_searches(out, self.blocks.len());
         // Publish only after validating the whole turn, before the caller can
         // see message_stop. A rejected snapshot must never seed a replay.
         if let PhaseDelivery::Client(Some(session)) = &self.phase_delivery {
@@ -1592,12 +1595,13 @@ impl ResponsesSseConverter {
                 ))
             }
         };
-        let found = |pos| {
-            let here = self.searches.iter().filter(move |s| s.before == Some(pos));
-            here.flat_map(|search| search.blocks.clone())
-        };
-        let content: Vec<Value> = (0..=self.blocks.len())
-            .flat_map(|pos| found(pos).chain(self.blocks.get(pos).and_then(whole)))
+        let content: Vec<Value> = self
+            .blocks
+            .iter()
+            .flat_map(|block| match &block.search {
+                Some(search) => search.blocks.clone(),
+                None => whole(block).into_iter().collect(),
+            })
             .collect();
         // Keyed by the tool uses actually in `content`: a capped turn's
         // dropped calls are not in the aggregate, so they are not keyed.
@@ -1863,8 +1867,10 @@ impl SseTransform for ResponsesSseConverter {
     }
 
     fn usage(&self) -> StreamUsage {
-        // xAI counts what it bills. OpenAI bills the searches that it lists.
-        let listed = self.searches.iter().filter(|search| search.completed);
+        // xAI sends its own count with every answer. OpenAI bills the searches,
+        // not the pages that the model opens.
+        let searches = self.blocks.iter().filter_map(|block| block.search.as_ref());
+        let listed = searches.filter(|search| search.completed && !search.blocks.is_empty());
         let usage = self.raw_usage.as_ref();
         let counted = usage.and_then(|usage| usage["num_server_side_tools_used"].as_u64());
         let billed = counted.unwrap_or(listed.count() as u64);
@@ -2757,7 +2763,9 @@ mod tests {
                 "content_block_start" => {
                     assert_eq!(open.replace(content.len()), None);
                     assert_eq!(event["index"], content.len());
-                    content.push(event["content_block"].clone());
+                    let block = &event["content_block"];
+                    assert!(block.get("input").is_none_or(|input| *input == json!({})));
+                    content.push(block.clone());
                 }
                 "content_block_delta" => {
                     let open = open.expect("an open block");
@@ -2776,7 +2784,6 @@ mod tests {
                     let open = open.take().expect("an open block");
                     assert_eq!(event["index"], open);
                     if !input.is_empty() {
-                        assert_eq!(content[open]["input"], json!({}));
                         content[open]["input"] = serde_json::from_str(&input).unwrap();
                         input.clear();
                     }
@@ -2792,13 +2799,15 @@ mod tests {
         json!({"type": "web_search_call", "id": id, "status": status, "action": action})
     }
 
-    /// A search with its result, or `None` for one that found nothing out.
-    fn search_blocks(id: &str, query: &str, page: Option<[&str; 2]>) -> [Value; 2] {
-        let content = match page {
-            Some([url, title]) => {
-                json!([{"type": "web_search_result", "url": url, "title": title,
-                        "encrypted_content": "", "page_age": null}])
-            }
+    /// A search with the address and title of each page, or `None` for one that
+    /// did not finish.
+    fn search_blocks(id: &str, query: &str, pages: Option<&[[&str; 2]]>) -> [Value; 2] {
+        let page = |[url, title]: &[&str; 2]| {
+            json!({"type": "web_search_result", "url": url, "title": title,
+                   "encrypted_content": "", "page_age": null})
+        };
+        let content = match pages {
+            Some(pages) => pages.iter().map(page).collect(),
             None => json!({"type": "web_search_tool_result_error", "error_code": "unavailable"}),
         };
         [
@@ -2811,8 +2820,13 @@ mod tests {
     fn a_search_that_the_provider_ran_reads_like_one_of_anthropics() {
         let said = |id: &str, text: &str| json!({"type": "message", "id": id, "content": [{"type": "output_text", "text": text}]});
         // OpenAI has several queries and no titles.
-        let first = json!({"type": "search", "queries": ["a", "b"],
-                           "sources": [{"type": "url", "url": "https://one.example"}]});
+        let source = |url: &str| json!({"type": "url", "url": url});
+        let sources = [
+            source("https://one.example"),
+            json!({"type": "api"}),
+            source("https://b.example"),
+        ];
+        let first = json!({"type": "search", "queries": ["a", "b"], "sources": sources});
         let page = json!({"type": "open_page", "url": "https://one.example"});
         let second = json!({"type": "search", "query": "c",
                             "sources": [{"url": "https://two.example", "title": "Two"}]});
@@ -2826,13 +2840,13 @@ mod tests {
             said("m-3", "Two agrees."),
         ];
         let text = |text: &str| json!({"type": "text", "text": text});
-        let one = ["https://one.example", "https://one.example"];
-        let two = ["https://two.example", "Two"];
+        let one = ["https://one.example", "https://b.example"].map(|url| [url, url]);
+        let two = [["https://two.example", "Two"]];
         let expected = [
             &[text("I will look.")][..],
-            &search_blocks("srvtoolu_llmux_1_ws_1", "a; b", Some(one)),
+            &search_blocks("srvtoolu_llmux_1_ws_1", "a; b", Some(&one)),
             &[text("One says yes.")],
-            &search_blocks("srvtoolu_llmux_4_ws_3", "c", Some(two)),
+            &search_blocks("srvtoolu_llmux_4_ws_3", "c", Some(&two)),
             &search_blocks("srvtoolu_llmux_5_ws_4", "", None),
             &[text("Two agrees.")],
         ]
@@ -2886,11 +2900,17 @@ mod tests {
                 "added 0: 1, delta 0: 0, added 1: 0, done 1: 0, done 0: 2, added 2: 1, done 2: 0, end: 0",
                 vec![text("one"), text("last")],
             ),
-            // The next text begins before this one has ended.
+            // The next text begins before the one in front of the search has ended.
             (
                 vec![said("one"), search.clone(), said("last")],
-                "added 0: 1, delta 0: 0, added 1: 0, done 1: 0, added 2: 3, done 0: 0, done 2: 0, end: 0",
+                "added 0: 1, delta 0: 0, added 1: 0, done 1: 0, added 2: 0, done 0: 3, done 2: 0, end: 0",
                 vec![text("one"), text("last")],
+            ),
+            // The search is still running, and the text waits for its end.
+            (
+                vec![search.clone(), said("last")],
+                "added 0: 0, added 1: 0, delta 1: 0, done 0: 3, done 1: 0, end: 0",
+                vec![text("last")],
             ),
             // The call is still open, and the text waits for its end.
             (
@@ -2932,8 +2952,7 @@ mod tests {
             }
             let at = items.iter().position(|item| item["id"] == "ws").unwrap();
             let id = format!("srvtoolu_llmux_{at}_ws");
-            let mut found = search_blocks(&id, "a", None);
-            found[1]["content"] = json!([]);
+            let found = search_blocks(&id, "a", Some(&[]));
             let expected = [&others[..at], &found, &others[at..]].concat();
             assert_eq!(streamed_content(&sent), expected, "{steps}");
             let message = converter.into_message_json().unwrap();
@@ -2941,16 +2960,20 @@ mod tests {
         }
     }
 
-    /// An answer can end before its searches do.
+    /// An answer can end before its searches do. A text waits for them.
     #[test]
-    fn the_last_event_can_be_the_first_with_a_search() {
+    fn the_last_event_can_end_a_search() {
         let action = |query: &str| json!({"type": "search", "query": query});
         let mut whole = search_item("ws-1", "completed", action("a"));
         whole["action"]["sources"] = json!([{"url": "https://one.example", "title": "One"}]);
         let cut = search_item("ws-2", "searching", action("b"));
         let begun = search_item("ws-3", "in_progress", Value::Null);
-        let mut events = answer(&[whole, cut, begun], Value::Null);
-        events.retain(|event| event["type"] != "response.output_item.done");
+        let one = [["https://one.example", "One"]];
+        let said = json!({"type": "message", "id": "m-1", "content": [{"type": "output_text", "text": "So."}]});
+        let mut events = answer(&[whole, cut, begun, said], Value::Null);
+        events.retain(|event| {
+            event["type"] != "response.output_item.done" || event["item"]["type"] == "message"
+        });
         let mut end = incomplete_event(Some("max_output_tokens"));
         // The searches of an answer count without its tokens too.
         end["response"]["usage"] = Value::Null;
@@ -2959,13 +2982,10 @@ mod tests {
         *last = end;
         let (converter, events) = run(&events);
         let expected = [
-            search_blocks(
-                "srvtoolu_llmux_0_ws_1",
-                "a",
-                Some(["https://one.example", "One"]),
-            ),
-            search_blocks("srvtoolu_llmux_1_ws_2", "b", None),
-            search_blocks("srvtoolu_llmux_2_ws_3", "", None),
+            &search_blocks("srvtoolu_llmux_0_ws_1", "a", Some(&one))[..],
+            &search_blocks("srvtoolu_llmux_1_ws_2", "b", None),
+            &search_blocks("srvtoolu_llmux_2_ws_3", "", None),
+            &[json!({"type": "text", "text": "So."})],
         ]
         .concat();
         assert_eq!(streamed_content(&events), expected);

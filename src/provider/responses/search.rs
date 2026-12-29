@@ -7,54 +7,45 @@ use serde_json::{json, Value};
 /// them out of a conversation that goes back to Claude.
 pub(crate) const SEARCH_ID_PREFIX: &str = "srvtoolu_llmux_";
 
-#[derive(Debug)]
+/// What a `web_search_call` came to. Empty until it ends.
+#[derive(Debug, Default)]
 pub(super) struct Search {
-    /// The output item it came as, and the event that ended it.
-    pub(super) item: usize,
-    pub(super) received: u64,
-    /// It can also fail, or the answer ends in the middle of it.
     pub(super) completed: bool,
-    /// A `server_tool_use` and its `web_search_tool_result`.
-    pub(super) blocks: [Value; 2],
-    /// The position of the block it was written in front of.
-    pub(super) before: Option<usize>,
+    /// A `server_tool_use` and its `web_search_tool_result`. None for a page
+    /// that the model opens: it goes on in what a search found.
+    pub(super) blocks: Vec<Value>,
 }
 
 impl Search {
-    /// `None` for `open_page` and `find_in_page`: they go on in a page that a
-    /// search found.
-    pub(super) fn read(item: usize, received: u64, value: &Value) -> Option<Self> {
+    pub(super) fn read(item: usize, value: &Value) -> Self {
         let (action, status) = (&value["action"], value["status"].as_str());
         let completed = status == Some("completed");
-        // A call can end before it has an action.
-        let search = match action["type"].as_str() {
-            Some(kind) => kind == "search",
-            None => status.is_some() && !completed,
+        let content = match (action["type"].as_str(), status) {
+            (Some("search"), Some("completed")) => {
+                let pages = action["sources"].as_array().into_iter().flatten();
+                pages.filter_map(page).collect()
+            }
+            // It failed, or the answer ended in the middle of it.
+            (Some("search"), _) | (None, Some(_)) => {
+                json!({"type": "web_search_tool_result_error", "error_code": "unavailable"})
+            }
+            _ => {
+                return Self {
+                    completed,
+                    blocks: Vec::new(),
+                }
+            }
         };
-        if value["type"] != "web_search_call" || !search {
-            return None;
-        }
         // Anthropic's ids have letters, digits and `_` only.
         let id = value["id"].as_str().unwrap_or_default();
         let id = id.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
         let id = format!("{SEARCH_ID_PREFIX}{item}_{id}");
-        let pages = action["sources"].as_array().into_iter().flatten();
-        let content = if completed {
-            pages.filter_map(page).collect()
-        } else {
-            json!({"type": "web_search_tool_result_error", "error_code": "unavailable"})
-        };
-        Some(Self {
-            item,
-            received,
-            completed,
-            blocks: [
-                json!({"type": "server_tool_use", "id": id, "name": "web_search",
-                       "input": {"query": query(action)}}),
-                json!({"type": "web_search_tool_result", "tool_use_id": id, "content": content}),
-            ],
-            before: None,
-        })
+        let blocks = vec![
+            json!({"type": "server_tool_use", "id": id, "name": "web_search",
+                   "input": {"query": query(action)}}),
+            json!({"type": "web_search_tool_result", "tool_use_id": id, "content": content}),
+        ];
+        Self { completed, blocks }
     }
 }
 

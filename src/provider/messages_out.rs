@@ -91,8 +91,9 @@ pub(super) fn block_delta(out: &mut Vec<u8>, index: usize, delta: Value) {
 /// A block that is known whole. Clients read the input of a call from its delta.
 pub(super) fn whole_block(out: &mut Vec<u8>, index: usize, block: &Value) {
     let mut start = block.clone();
-    let input = start.get_mut("input");
-    let input = input.map(|input| std::mem::replace(input, json!({})));
+    let input = start
+        .get_mut("input")
+        .map(|input| std::mem::replace(input, json!({})));
     block_start(out, index, start);
     if let Some(input) = input {
         block_delta(out, index, BlockKind::ToolUse.delta(&input.to_string()));

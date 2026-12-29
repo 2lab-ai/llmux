@@ -199,12 +199,12 @@ one tool, `web_search_20250305`, that Anthropic's servers run. Both backends hav
 | the pages that a search found | asked for with `include: ["web_search_call.action.sources"]` | sent unasked: the Grok CLI reads them and does not ask |
 
 A domain list goes up as it is; xAI documents a limit of 5. In the answer each search becomes a
-`server_tool_use` and a `web_search_tool_result` in front of the text that uses it, sent as soon
-as the search and the block in front of it have ended. The pages come from the finished item,
-where the Grok CLI and CLIProxyAPI read them too. A search that did not finish becomes an
-`unavailable` error, without a query when it had none yet. The ids begin with `srvtoolu_llmux_`:
-Anthropic encrypts the pages of its own searches and could not read these, so they are taken out
-when the conversation goes back to Claude.
+`server_tool_use` and a `web_search_tool_result` at the place where the provider began it, so in
+front of the text that uses it. They go out as soon as the search and the block in front of it
+have ended. The pages come from the finished item, where the Grok CLI and CLIProxyAPI read them
+too. A search that did not finish becomes an `unavailable` error, without a query when it had
+none yet. The ids begin with `srvtoolu_llmux_`: Anthropic encrypts the pages of its own searches
+and could not read these, so they are taken out when the conversation goes back to Claude.
 
 `usage.server_tool_use.web_search_requests` is what the provider bills. OpenAI bills searches and
 not the pages that the model opens, so the finished searches of the answer count. xAI bills both

@@ -1576,7 +1576,8 @@ fn not_a_tool(path: &str, name: &str) -> ProviderError {
 }
 
 /// Anthropic's `web_search_*` tool, which its servers run, as the search that
-/// the servers of the backend run.
+/// the servers of the backend run. Both providers' guides have the domains in
+/// `filters` and the place beside it.
 fn hosted_search(tool: &Value, flavor: ResponsesFlavor, report: &mut CompatibilityReport) -> Value {
     let given = |field: &str| tool.get(field).filter(|value| !value.is_null());
     let mut search = json!({"type": "web_search"});
@@ -1616,17 +1617,17 @@ const NOT_HOSTED: [&str; 3] = ["web_fetch_", "code_execution_", "advisor_"];
 /// dropping it would leave the model announcing a capability that silently
 /// does not exist.
 fn convert_tools(
-    tools: &Value,
+    given: &Value,
     flavor: ResponsesFlavor,
     report: &mut CompatibilityReport,
 ) -> Result<Tools, ProviderError> {
-    let tools = tools
+    let given = given
         .as_array()
         .ok_or_else(|| invalid("tools", "expected an array"))?;
+    let mut tools = Tools::default();
     let (mut ready, mut deferred) = (Vec::new(), Vec::new());
-    let mut hosted = None;
     let mut searched_upstream = false;
-    for (index, tool) in tools.iter().enumerate() {
+    for (index, tool) in given.iter().enumerate() {
         let path = format!("tools[{index}]");
         if !tool.is_object() {
             return Err(invalid(&path, "expected an object"));
@@ -1651,7 +1652,7 @@ fn convert_tools(
                 )
             })?;
         if kind.starts_with("web_search_") {
-            hosted = Some(name.to_owned());
+            tools.hosted = Some(name.to_owned());
             ready.push((name, hosted_search(tool, flavor, report)));
             continue;
         }
@@ -1689,10 +1690,6 @@ fn convert_tools(
     if searched_upstream {
         ready.append(&mut deferred);
     }
-    let mut tools = Tools {
-        hosted,
-        ..Tools::default()
-    };
     for (name, function) in ready {
         tools.callable.insert(name.to_owned());
         tools.ready.push(function);
