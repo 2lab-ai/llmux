@@ -1180,45 +1180,43 @@ fn server_exits_at_the_drain_deadline_with_a_connection_still_open() {
     use std::time::{Duration, Instant};
 
     let h = Harness::new();
-    let port = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
-        probe.local_addr().expect("probe addr").port()
-    };
-    // This test measures local connection drain only. The default immediate
-    // idle sweep would send this fake key to the real upstream and can leave
-    // blocking DNS work running during Tokio runtime teardown.
-    h.seed_config(&format!(
-        r#"{{"version":1,"proxy":{{"port":{port},"api_key":"testkey","idle_probe":{{"enabled":false}}}},"accounts":[{{"name":"fake","type":"apikey","api_key":"sk-ant-test"}}]}}"#
-    ));
+    let start = || {
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
+            probe.local_addr().expect("probe addr").port()
+        };
+        // This test measures local connection drain only. The default immediate
+        // idle sweep would send this fake key to the real upstream and can leave
+        // blocking DNS work running during Tokio runtime teardown.
+        h.seed_config(&format!(
+            r#"{{"version":1,"proxy":{{"port":{port},"api_key":"testkey","idle_probe":{{"enabled":false}}}},"accounts":[{{"name":"fake","type":"apikey","api_key":"sk-ant-test"}}]}}"#
+        ));
 
-    let mut cmd = h.cmd();
-    cmd.arg("server")
-        .arg("--no-tui")
-        .env("LLMUX_SHUTDOWN_DRAIN_DEADLINE_SECS", "1")
-        .env("RUST_LOG", "info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn llmux server");
-    let stderr = child.stderr.take().expect("child stderr");
-    // Drain stderr on a thread so the child can never block on a full pipe;
-    // collect it for the final assertion.
-    let stderr_lines = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        for line in std::io::BufReader::new(stderr)
-            .lines()
-            .map_while(Result::ok)
-        {
-            out.push(line);
-        }
-        out
-    });
+        let mut cmd = h.cmd();
+        cmd.arg("server")
+            .arg("--no-tui")
+            .env("LLMUX_SHUTDOWN_DRAIN_DEADLINE_SECS", "1")
+            .env("RUST_LOG", "info")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn llmux server");
+        let stderr = child.stderr.take().expect("child stderr");
+        // Drain stderr on a thread so the child can never block on a full pipe;
+        // collect it for the final assertion.
+        let stderr_lines = std::thread::spawn(move || {
+            let lines = std::io::BufReader::new(stderr).lines();
+            lines.map_while(Result::ok).collect::<Vec<_>>()
+        });
+        (port, child, stderr_lines)
+    };
+    let (mut port, mut child, mut stderr_lines) = start();
 
     // A request that never finishes: declares a 100-byte body, sends 7. The
     // server answers `100 Continue` when it starts to read the body. Without
     // waiting for that, the shutdown can come before the server has seen this
     // request at all, and then there is nothing to drain. Whoever else answers on
     // the port, or hangs up, is another test that looks for a free one.
-    let ask = || -> std::io::Result<TcpStream> {
+    let ask = |port: u16| -> std::io::Result<TcpStream> {
         let mut hang = TcpStream::connect(("127.0.0.1", port))?;
         hang.write_all(
             b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n",
@@ -1233,9 +1231,15 @@ fn server_exits_at_the_drain_deadline_with_a_connection_still_open() {
     };
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut hang = loop {
-        match ask() {
+        match ask(port) {
             Ok(hang) => break hang,
             Err(err) => assert!(Instant::now() < deadline, "no answer on {port}: {err}"),
+        }
+        // The port can be taken between the probe and the server, which then ends.
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            let said = stderr_lines.join().expect("stderr thread").join("\n");
+            eprintln!("the server ended with {status}, next port\n{said}");
+            (port, child, stderr_lines) = start();
         }
         std::thread::sleep(Duration::from_millis(50));
     };
