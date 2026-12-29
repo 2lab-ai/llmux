@@ -7,7 +7,7 @@ use std::error::Error;
 use std::fmt;
 use std::future::Future as _;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
@@ -77,8 +77,8 @@ pub struct Uplinks {
     /// The upstream that gets compressed requests: OpenAI's own for Codex. The Codex
     /// CLI compresses for that one by default (0.179.0, `EnableRequestCompression`).
     zstd: String,
-    /// Whether it takes them, once it has shown that.
-    takes_zstd: OnceLock<bool>,
+    /// Whether it takes them, by the last answer that shows it.
+    takes_zstd: Mutex<Option<bool>>,
 }
 
 impl Uplinks {
@@ -89,7 +89,7 @@ impl Uplinks {
             silence,
             lines: Mutex::default(),
             zstd: crate::config::schema::DEFAULT_CODEX_UPSTREAM.to_string(),
-            takes_zstd: OnceLock::new(),
+            takes_zstd: Mutex::default(),
         })
     }
 
@@ -108,7 +108,7 @@ impl Uplinks {
             Method::GET | Method::HEAD => Bytes::new(),
             _ => req.body.clone(),
         };
-        let zstd = endpoint == self.zstd && self.takes_zstd.get() != Some(&false);
+        let zstd = endpoint == self.zstd && *lock(&self.takes_zstd) != Some(false);
         let packed = (zstd && !body.is_empty()).then(|| zstd::encode_all(&body[..], ZSTD_LEVEL));
         let Some(Ok(small)) = packed else {
             return self.send_body(endpoint, req, body, priority, sent).await;
@@ -120,23 +120,20 @@ impl Uplinks {
             .send_body(endpoint, &packed, small.into(), priority, sent)
             .await?;
         let status = response.status();
-        if status.is_success() && self.takes_zstd.set(true).is_ok() {
+        if status.is_success() && lock(&self.takes_zstd).replace(true) != Some(true) {
             tracing::info!(endpoint, "the upstream takes compressed requests");
         }
         // A 415 says that the request was not read, a 400 or 422 can mean it as long
         // as none was. After a 5xx the model may have run, and once more costs quota.
-        let not_read = match status.as_u16() {
-            415 => true,
-            400 | 422 => self.takes_zstd.get() != Some(&true),
-            _ => false,
-        };
+        let not_read = status == 415
+            || matches!(status.as_u16(), 400 | 422) && *lock(&self.takes_zstd) != Some(true);
         if !not_read {
             return Ok(response);
         }
         // It would keep its place on a connection that takes one request at a time.
         drop(response);
         let plain = self.send_body(endpoint, req, body, priority, sent).await?;
-        if plain.status().is_success() && self.takes_zstd.set(false).is_ok() {
+        if plain.status().is_success() && lock(&self.takes_zstd).replace(false) != Some(false) {
             tracing::warn!(endpoint, %status, "the upstream refused a compressed request, sending all of them plain from now on");
         }
         Ok(plain)

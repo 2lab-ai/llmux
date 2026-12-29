@@ -53,8 +53,8 @@ The raw log keeps 8 MB of a request, so the progress lines were larger than that
 8. **Requests to OpenAI's own Codex backend are compressed** (zstd, level 3), as the Codex CLI does by default (0.179.0,
    `EnableRequestCompression`). 3,181 recorded requests of two days: 413 MB become 157 MB. Every 64 KB costs a round trip, and
    1,572 of them needed more than one, now 685. One that is refused (415, and 400 or 422 as long as none
-   was answered since the start) goes out again as it is, and when that works the first time, all later ones do. `server.log` has one
-   line that says which it is.
+   was answered since the start) goes out again as it is, and when that works, all later ones do. `server.log` has a line when
+   llmux learns which it is.
    The raw log has the request before the compression. Any other `codex.upstream` gets plain JSON, like the other providers:
    Anthropic's API is reported to refuse zstd ([33](33-claude-threads.md)).
 

@@ -376,6 +376,7 @@ async fn a_refused_compressed_request_goes_out_plain() {
     for (refusal, answers, sent) in [
         (None, [400, 200, 400], taken),
         (Some(415), [400, 200, 400], refused.clone()),
+        (Some(400), [400, 200, 400], refused.clone()),
         (Some(422), [400, 200, 400], refused),
         (Some(429), [429; 3], vec![&zstd; 3]),
         (Some(502), [502; 3], vec![&zstd; 3]),
@@ -399,38 +400,45 @@ async fn a_refused_compressed_request_goes_out_plain() {
 }
 
 /// Two requests are on their way when the first refusal comes. The second one is
-/// refused after llmux has learned that plain works, and also when it had learned
-/// before that zstd does: a backend can change its mind.
+/// refused after llmux has learned that plain works. It may have learned before that
+/// zstd does: a backend can change its mind, and the next request goes out plain.
 #[tokio::test]
 async fn a_request_that_was_already_compressed_goes_out_plain_too() {
-    for known in [None, Some(true)] {
+    for (refusal, known) in [(415, None), (422, None), (415, Some(true))] {
         let go = Arc::new(tokio::sync::Semaphore::new(0));
-        let (endpoint, got) = picky(Some(415), Some(Arc::clone(&go))).await;
+        let (endpoint, got) = picky(Some(refusal), Some(Arc::clone(&go))).await;
         let mut uplinks = uplinks(Duration::from_secs(5));
         uplinks.zstd = endpoint.clone();
-        if let Some(known) = known {
-            uplinks.takes_zstd.set(known).expect("first");
-        }
+        *lock(&uplinks.takes_zstd) = known;
         let in_turn = async {
-            for (compressed, plain) in [(2, 0), (2, 1)] {
-                let there = |got: &Got| {
-                    let got = lock(got);
-                    let all = got.len();
-                    let packed = got.iter().filter(|(encoding, ..)| encoding.is_some());
-                    let packed = packed.count();
-                    (packed, all - packed)
-                };
-                while there(&got) != (compressed, plain) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                go.add_permits(1);
+            while lock(&got).len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            go.add_permits(1);
+            while *lock(&uplinks.takes_zstd) != Some(false) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            go.add_permits(1);
         };
         let one = || status(&uplinks, &endpoint, "good".into());
         let all = async { tokio::join!(in_turn, one(), one()) };
         let all = tokio::time::timeout(Duration::from_secs(10), all).await;
         let ((), first, second) = all.expect("both are answered");
-        assert_eq!([first, second], [200, 200], "{known:?}");
+        assert_eq!(
+            [first, second, one().await],
+            [200; 3],
+            "{refusal} {known:?}"
+        );
+        let got = lock(&got);
+        let packed: Vec<_> = got
+            .iter()
+            .map(|(encoding, ..)| encoding.is_some())
+            .collect();
+        assert_eq!(
+            packed,
+            [true, true, false, false, false],
+            "{refusal} {known:?}"
+        );
     }
 }
 
