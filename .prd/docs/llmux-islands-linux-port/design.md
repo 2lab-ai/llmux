@@ -1,8 +1,7 @@
 # llmux Islands presentation contract
 
-The Linux preview follows the shipped macOS workspace, Statistics and menu
-hierarchy. Stable Linux v0.2.28 retains the earlier presentation. The SwiftUI
-and Qt shells share Rust state, actions and privacy rules. Each renders its
+The Linux app follows the shipped macOS workspace, Statistics and menu
+hierarchy, in stable since v0.2.29. The SwiftUI and Qt shells share Rust state, actions and privacy rules. Each renders its
 own native controls.
 
 ## Linux geometry and motion

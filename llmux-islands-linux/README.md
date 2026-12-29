@@ -1,7 +1,7 @@
 # llmux Islands for Linux
 
-**Preview** brings the macOS workspace layout to Linux with a native Qt Quick panel.
-Linux stable v0.2.28 keeps the earlier layout. Both use the same daemon API.
+The macOS workspace layout on Linux, in a native Qt Quick panel and with the same daemon API.
+It came to stable with v0.2.29.
 See [Islands](../docs/llmux-islands.md) for account setup and usage controls.
 The shared [Rust core](../llmux-islands-core/) projects usage, privacy settings,
 actions and receipts. Dark gray activity rows identify [OpenAI requests](../docs/codex-frontend/activity.md),

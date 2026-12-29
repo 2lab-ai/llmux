@@ -1446,7 +1446,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "llmux"
-version = "0.2.28"
+version = "0.2.29"
 dependencies = [
  "axum",
  "base64 0.22.1",

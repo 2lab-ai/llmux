@@ -286,13 +286,13 @@ the upgrade is **unknown**; existing logs are not silently imported.
 
 See the [latest stable release](https://github.com/2lab-ai/llmux/releases/latest) for the current version. Preview tracks `main`.
 
-**Linux Islands** first shipped on Homebrew with v0.2.28. That stable build retains the earlier layout. The [compact workspace](llmux-islands.md#native-presentation-boundaries), local **Start coding** launcher, attention controls and four Statistics tabs are in preview. Install the preview cask with its CLI or [switch channels](llmux-islands.md#install).
+**Linux Islands** first shipped on Homebrew with v0.2.28. The [compact workspace](llmux-islands.md#native-presentation-boundaries), local **Start coding** launcher, attention controls and four Statistics tabs came with v0.2.29.
 
-[Claude WebUI sign-in](web-dashboard.md#connect-a-subscription) uses a one-time code that the operator pastes in the current source WebUI. Automatic return is not available for Claude. The earlier preview Islands handoff is superseded; stable v0.2.28 does not include either WebUI flow. See the [verification scope](../webui/README.md#approval-and-automatic-return) before treating a synthetic browser result as a live provider receipt.
+[Claude WebUI sign-in](web-dashboard.md#connect-a-subscription) uses a one-time code that the operator pastes in the current source WebUI. Automatic return is not available for Claude. The earlier preview Islands handoff is superseded; no stable release includes either WebUI flow. See the [verification scope](../webui/README.md#approval-and-automatic-return) before treating a synthetic browser result as a live provider receipt.
 
-The table below compares earlier stable releases through v0.2.27 with preview.
+The table below compares earlier stable releases through v0.2.27 with v0.2.29, which was cut from the same source as the preview of its day.
 
-| Feature | Stable 0.2.25 (2026-10-08) | Stable 0.2.26 (2026-10-26) | Stable 0.2.27 (2026-11-21) | Preview |
+| Feature | Stable 0.2.25 (2026-10-08) | Stable 0.2.26 (2026-10-26) | Stable 0.2.27 (2026-11-21) | Stable 0.2.29 (2026-12-29) and preview |
 |---|---|---|---|---|
 | Authentication/usage history, re-login poll recovery, transient refresh handling | no | no | yes | yes |
 | Classified auth-failure cause (`! 400 login expired`, `needs action:` block in `status`, `auth_failure` object, cause-first dashboard verdict); benched accounts not usage-polled | no | no | yes | yes |
@@ -307,7 +307,7 @@ The table below compares earlier stable releases through v0.2.27 with preview.
 | Numeric combined auth states in `status` / Islands | yes | yes | yes | yes |
 | Gemini backend group (`llmux login --gemini`, the dashboard picker's Gemini row, `gemini` / `argon` models, Islands Gemini tiles) | no | yes | yes | yes |
 | Gemini 4 Neon, Carbon and Hydrogen with `neon` / `carbon` / `hydrogen` aliases; every Gemini 4 thinking level as its own model id, as in Antigravity's picker (`gemini-4-neon-high` / `-xhigh` / `-medium` / `-low`); Antigravity client identity 2.34.0 with the persisted 2.23.1 default migrated at load ([models](models.md#model-sweep-2026-11-21)) | no | no | yes | yes |
-| Claude Agent SDK bridge for Claude on the Codex and agy frontends (Node.js 18.14 or later): 0.3.321 (Claude Code 2.1.321, the Fable 5.2 floor) on stable 0.2.27; 0.3.354 (Claude Code 2.1.354, the Opus 5.6 / Sonnet 5.6 floor) in preview | no | no | yes | yes |
+| Claude Agent SDK bridge for Claude on the Codex and agy frontends (Node.js 18.14 or later): 0.3.321 (Claude Code 2.1.321, the Fable 5.2 floor) on stable 0.2.27; 0.3.354 (Claude Code 2.1.354, the Opus 5.6 / Sonnet 5.6 floor) on stable 0.2.29 and in preview | no | no | yes | yes |
 | Claude Opus 5.6 and Sonnet 5.6 rows (`opus` → `claude-opus-5-6[1m]`, `sonnet` → `claude-sonnet-5-6[1m]`, new `opus-5-6` / `sonnet-5-6`; `opus-5-5` / `sonnet-5-5` stay on 5.5), Gemini Helium level rows (`helium` → `gemini-helium-high`), their prices, and adaptive thinking at `low` instead of thinking off on Sonnet 5.6 and Opus 5.6, on the native Messages path and on the Codex / agy routes ([models](models.md#model-sweep-2026-12-22)) | no | no | no | yes |
 | `gemini` → `gemini-helium-high` (512K window) and `gemini.default_model` with the same default; a stored `gemini-3.8-flash-high` moves at load. Before: Gemini 3.8 Flash for both ([models](models.md#model-sweep-2026-12-27)) | no | no | no | yes |
 | The dashboard's seven screens ([The dashboard](#the-dashboard)); before them, one overview with ten tabs, a `z` fold and a compact list (`V`) | no | no | no | yes |
