@@ -298,7 +298,9 @@ An answer goes back through `relay` (its own bytes) or `relay_translate` (a conv
 between). They stay two functions; what they share is the end. `RelayCapture::finish`
 counts the usage, stores the raw record, writes the request log, publishes the row and
 lets go of the account, in this order, for every stream. A native ingress converts once
-more, so its raw record and its row wait for `ingress::adapt`.
+more, so its raw record and its row wait for `ingress::adapt`. Whatever else ends a
+request (an answer in one piece, an error, a client that leaves before there is one) ends
+it in `ForwardContext::end`: it writes the request log, and the row if nothing has yet.
 
 A converted answer is whole with its last event, as it is for the Codex CLI. The client
 goes on and the account is free then. The rest of the connection is read in the
@@ -323,7 +325,7 @@ must not break, with their tests in `src/proxy/forward.rs`, or where it says so 
 | A passed-through stream reaches the client byte for byte | `sse_stream_is_byte_identical_and_usage_recorded`, `sse_stream_passes_through_byte_identical_under_fragmentation` (e2e) |
 | The account is leased until the last byte and free after it | `every_wire_ends_with_one_row_one_log_and_one_record`, `idle_upstream_stall_aborts_stream_and_releases_lease` (e2e), `responses_disconnect_releases_lease_without_waiting_for_idle_timeout` (e2e) |
 | An account is never switched in the middle of an answer | `threshold_crossing_switches_next_request_but_not_in_flight` (e2e), `switch_to_does_not_cancel_in_flight_leases` (scheduler) |
-| One row, one request log and one raw record per request, whatever the client speaks | `every_wire_ends_with_one_row_one_log_and_one_record`, `a_stream_that_breaks_off_is_a_failure_with_a_reason`, `a_refusal_of_llmux_is_not_on_record_as_the_upstreams` |
+| One row, one request log and one raw record per request, whatever the client speaks | `every_wire_ends_with_one_row_one_log_and_one_record`, `a_stream_that_breaks_off_is_a_failure_with_a_reason`, `a_dropped_request_ends_once_and_a_panic_ends_it_as_an_error`, `a_refusal_of_llmux_is_not_on_record_as_the_upstreams` |
 | An answer is whole with its last event: nobody waits for what the connection does later, and a break before it is a failure | `a_whole_answer_outlives_its_connection` (e2e), `what_follows_an_answer_is_read_without_the_client` (sse), `a_finished_gemini_answer_outlives_its_connection` (e2e), `translated_tool_bytes_need_confirmation_even_on_a_reset` (sse), `codex_failed_non_streaming_request_books_its_reported_usage` (e2e) |
 | A client that leaves in the middle of an answer cancels it at the provider | `an_answer_that_nobody_waits_for_is_cancelled` (sse), `a_client_that_leaves_ends_its_row_and_fails_nobody`, `responses_disconnect_releases_lease_without_waiting_for_idle_timeout` (e2e) |
 | A conversation goes on from a whole answer with a good status, also when the connection broke behind it, and from no other | `a_claude_conversation_sends_only_its_new_messages` (e2e), `a_turn_that_failed_is_continued_by_the_next_attempt` (e2e), `answers_that_must_not_be_continued_are_not_remembered` (`src/proxy/threads_tests.rs`) |
