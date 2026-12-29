@@ -226,14 +226,16 @@ vendor keys (item 2) matter more under the CJK-first default.
     the remote accounts' quota.
 
 ### 9. Web search on non-Claude backends
+- **Done for GPT and Grok (2026-12-29):** Claude Code's WebSearch runs on OpenAI's and xAI's
+  servers ([spec §R2](../docs/responses-compatibility/spec.md#r2--tools)). Step 0 found that it had
+  ended without a result and looked like a success. What is left: Gemini, API-key models, and a
+  Codex CLI request that Grok or Gemini serves.
 - **What:** when a Claude Code WebSearch tool request is routed to GPT, Grok or an API-key model,
   llmux runs the search through a configured provider (vendor-native search where it exists, else a
   search API key) instead of refusing or dropping the tool.
 - **Why:** 56 authors; the keyword "搜索" also matches issues about magpie's own search box, so
-  this is coarse. llmux has no search executor for non-Claude backends: a nameless server tool is
-  refused (`src/provider/responses_request.rs:1217-1241`). A Codex CLI request served by Gemini
-  drops web_search silently (`docs/provider-compatibility.md:218-220`). Step 0 measures what
-  Claude Code's WebSearch does in a GPT session today (not yet measured).
+  this is coarse. A Codex CLI request served by Grok or Gemini leaves out `tools.web_search` and
+  reports it.
 - **Acceptance:** a GPT-routed Claude Code turn that asks for a web search returns cited results;
   with no search provider configured, the omission is named in `X-Llmux-Omitted-Fields`.
 

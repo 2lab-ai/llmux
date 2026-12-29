@@ -302,7 +302,9 @@ fn is_quota_content(content: &serde_json::Value) -> bool {
 /// `Invalid signature in thinking block`. The same holds for a block whose
 /// signature llmux minted to carry a Responses backend's own reasoning
 /// (`llmux-rs1:…`, issue #239): it is not an Anthropic signature, so it is
-/// stripped too. Anthropic-signed blocks carry any other non-empty signature
+/// stripped too, and so is a web search that such a backend ran
+/// ([`super::responses::SEARCH_ID_PREFIX`]): Anthropic encrypts the content of
+/// its own results. Anthropic-signed blocks carry any other non-empty signature
 /// and pass through untouched; `redacted_thinking`
 /// (signed inside its `data`, no `signature` field by design) is never
 /// touched. A message whose content array is left EMPTY by the strip is
@@ -325,24 +327,27 @@ pub(crate) fn strip_foreign_thinking(value: &mut serde_json::Value) -> bool {
         };
         let before = content.len();
         content.retain_mut(|block| {
-            if block.get("type").and_then(serde_json::Value::as_str) == Some("text") {
-                if let Some(fields) = block.as_object_mut() {
-                    changed |= fields
-                        .remove(super::responses_request::PHASE_FIELD)
-                        .is_some();
+            let foreign_search = |id: &serde_json::Value| {
+                id.as_str()
+                    .is_some_and(|id| id.starts_with(super::responses::SEARCH_ID_PREFIX))
+            };
+            match block["type"].as_str() {
+                Some("text") => {
+                    if let Some(fields) = block.as_object_mut() {
+                        changed |= fields
+                            .remove(super::responses_request::PHASE_FIELD)
+                            .is_some();
+                    }
+                    true
                 }
-                return true;
+                Some("thinking") => block["signature"].as_str().is_some_and(|signature| {
+                    !signature.is_empty()
+                        && !super::responses_request::is_reasoning_signature(signature)
+                }),
+                Some("server_tool_use") => !foreign_search(&block["id"]),
+                Some("web_search_tool_result") => !foreign_search(&block["tool_use_id"]),
+                _ => true,
             }
-            block.get("type").and_then(serde_json::Value::as_str) != Some("thinking")
-                || block
-                    .get("signature")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|signature| {
-                        !signature.is_empty()
-                            && !crate::provider::responses_request::is_reasoning_signature(
-                                signature,
-                            )
-                    })
         });
         if content.len() == before {
             return true;
@@ -1089,5 +1094,26 @@ mod tests {
             serde_json::json!([{"type": "text", "text": "a"}])
         );
         assert_eq!(messages[2]["content"][0]["signature"], "EqQBCkgIBhABGAIiQL");
+    }
+
+    /// Anthropic encrypts the pages of its own searches and wants them back. It
+    /// would refuse the ones that llmux wrote for another provider's search.
+    #[test]
+    fn only_a_search_of_another_provider_is_taken_out() {
+        let search = |id: &str| {
+            [
+                serde_json::json!({"type": "server_tool_use", "id": id, "name": "web_search", "input": {"query": "q"}}),
+                serde_json::json!({"type": "web_search_tool_result", "tool_use_id": id, "content": []}),
+            ]
+        };
+        let text = [serde_json::json!({"type": "text", "text": "a"})];
+        let turn = |content: &[serde_json::Value]| serde_json::json!({"messages": [{"role": "assistant", "content": content}]});
+        let mut own = turn(&[&search("srvtoolu_01Ab")[..], &text].concat());
+        let before = own.clone();
+        assert!(!strip_foreign_thinking(&mut own));
+        assert_eq!(own, before);
+        let mut foreign = turn(&[&search("srvtoolu_llmux_ws_1")[..], &text].concat());
+        assert!(strip_foreign_thinking(&mut foreign));
+        assert_eq!(foreign, turn(&text));
     }
 }

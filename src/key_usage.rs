@@ -329,7 +329,7 @@ pub struct UsageRow {
     pub cache_read: u64,
     pub cache_creation: u64,
     /// The extended-TTL subset of `cache_creation` (Anthropic 1h, OpenAI
-    /// 12h) and the Anthropic web searches (#278); 0 when not reported.
+    /// 12h) and the web searches (#278); 0 when not reported.
     pub cache_creation_extended: u64,
     pub web_search_requests: u64,
     /// `None` = the request itself (one request). `Some(n)` = the request's

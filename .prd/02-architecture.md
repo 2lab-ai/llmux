@@ -403,8 +403,11 @@ The translator:
 - preserves valid user PNG/JPEG base64 images, including nested tool-result images, as
   `input_image` with a data-URI `image_url`; ordered multimodal tool outputs use content arrays;
 - rejects URL images, invalid base64/MIME/size (>20 MiB decoded), forbidden-role images,
-  unknown/unsupported blocks, malformed tool structures and nameless/server tools with field
+  unknown/unsupported blocks, malformed tool structures and nameless tools with field
   paths (no payload contents) in `InvalidRequest`, rather than dropping them;
+- turns Anthropic's `web_search_*` tool into the backend's own search, and the searches in the
+  answer back into `server_tool_use` and `web_search_tool_result`. Other tools that only
+  Anthropic's servers run are left out and reported as `server_tools`;
 - translates choices `auto`→`auto`, `any`→`required`, `none`→`none`, `tool{name}`→flat named
   function selector and inverts boolean `disable_parallel_tool_use`. Named tools must exist;
   `any`/`tool` need tools. Both providers' no-tools requests omit `tools`/`tool_choice`/`parallel_tool_calls`;
@@ -435,6 +438,7 @@ Where the two backends differ. Everything else is the same code; what a user not
 | Speed | `service_tier: "priority"` when `codex.fast` | none | `RequestPlan::priority_tier` |
 | Reasoning of earlier turns | `context: "all_turns"` from 5.6 on | nothing to ask for | `codex.rs::translate_request_at` |
 | Verbosity | `low`, as the Codex client sends | not sent | the same |
+| Web search | asks for the pages it found | sends them unasked; its name for blocked domains is `excluded_domains` | `responses_request.rs::hosted_search`, `build_responses_body` |
 | Cache key | also as the header `session-id` | in the body only | `codex.rs::wire_request` |
 | `max_tokens` | left out and reported | `max_output_tokens`, with a warning | `responses_request.rs::convert` |
 | Images | PNG, JPEG, WebP, GIF | GIF goes up as PNG | `passthrough_media_types`, `converted_media_types` |

@@ -4,8 +4,8 @@
 //! output, cache reads, cache writes and (#278) extended-TTL cache writes —
 //! Anthropic 1h, OpenAI 12h, priced on the subset a request reported
 //! ([`TokenCounts::cache_creation_extended`]); provider/model-specific rates
-//! must not be inferred from a universal multiplier. Anthropic web searches
-//! add a per-search fee ([`ANTHROPIC_WEB_SEARCH_USD`]).
+//! must not be inferred from a universal multiplier. A web search on the
+//! provider's servers adds its fee ([`web_search_fee_usd`]).
 //!
 //! ## Price classes (#278, #283)
 //!
@@ -1842,23 +1842,20 @@ pub(crate) struct ShareQuote {
     pub group_rate: bool,
 }
 
-/// Anthropic's server web-search fee: "$10 USD per 1,000 searches, plus
-/// standard token costs" (https://platform.claude.com/docs/en/about-claude/pricing,
-/// "Web search tool", read 2026-11-11). Web fetch is "no additional cost"
-/// on the same page, so it is not counted.
-pub const ANTHROPIC_WEB_SEARCH_USD: f64 = 10.0 / 1_000.0;
-
-/// The per-search fee of `group`'s server web search, USD: Anthropic's for
-/// the claude group, `0.0` elsewhere. A provider fee, not a token rate, so a
-/// config `pricing` override (token rates) does not change it. Only Anthropic
-/// reports a per-request count llmux reads (`server_tool_use`); xAI publishes
-/// per-call prices but its per-tool usage counts are not documented, and the
-/// grok translate path refuses server tools.
+/// What one web search on the servers of `group` costs besides its tokens, USD.
+/// A provider fee, not a token rate, so a config `pricing` override (token
+/// rates) does not change it. Per 1,000 searches:
+///
+/// - Anthropic $10 (https://platform.claude.com/docs/en/about-claude/pricing,
+///   "Web search tool", read 2026-11-11). Web fetch is "no additional cost" on
+///   the same page, so it is not counted.
+/// - OpenAI $10 (https://developers.openai.com/api/docs/pricing, read 2026-12-29).
+/// - xAI $5 (https://docs.grok.com/developers/pricing, read 2026-12-29).
 pub fn web_search_fee_usd(group: &str) -> f64 {
-    if group.eq_ignore_ascii_case("claude") {
-        ANTHROPIC_WEB_SEARCH_USD
-    } else {
-        0.0
+    match group.to_ascii_lowercase().as_str() {
+        "claude" | "codex" => 10.0 / 1_000.0,
+        "grok" => 5.0 / 1_000.0,
+        _ => 0.0,
     }
 }
 
@@ -3815,10 +3812,7 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_web_searches_cost_ten_dollars_per_thousand() {
-        // platform.claude.com/docs/en/about-claude/pricing ("Web search
-        // tool", read 2026-11-11): $10 per 1,000 searches plus tokens; web
-        // fetch has no additional charge (not counted).
+    fn a_web_search_costs_the_fee_of_its_provider() {
         let searches = |n: u64| TokenCounts {
             input: 1_000_000,
             web_search_requests: Some(n),
@@ -3837,8 +3831,12 @@ mod tests {
             cost_usd("claude", "claude-opus-5-5", &searches(3), &overrides),
             1.0 + 0.03,
         );
-        // Only Anthropic's fee is modeled.
-        approx(cost_usd("codex", "gpt-5.5", &searches(3), &empty()), 5.0);
+        approx(
+            cost_usd("codex", "gpt-5.5", &searches(3), &empty()),
+            5.0 + 0.03,
+        );
+        let grok = |n| cost_usd("grok", "grok-4.7", &searches(n), &empty());
+        approx(grok(3) - grok(0), 0.015);
         assert_eq!(
             class_cost(
                 "openrouter",

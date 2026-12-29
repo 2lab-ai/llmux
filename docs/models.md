@@ -1422,7 +1422,10 @@ never on an aggregate's summed tokens.
 Writes a response does not report as 1-hour take the 5-minute rate and those it
 does the 1-hour rate (`usage.cache_creation.ephemeral_1h_input_tokens`, since
 2026-11-11; earlier history has no split and keeps the 5-minute price). Each
-request's server web searches add $10 per 1,000. Claude fast mode and US-only
+request's web searches on the provider's servers add their fee: $10 per 1,000
+at Anthropic and [OpenAI](https://developers.openai.com/api/docs/pricing), $5 at
+[xAI](https://docs.grok.com/developers/pricing), which also counts every page
+that the model opens (both read 2026-12-29). Claude fast mode and US-only
 inference are priced from what the response reports (`usage.speed`,
 `usage.inference_geo`). Aggregates keep the
 1-hour write subset, the search count and the tokens of each non-standard
@@ -1432,6 +1435,14 @@ take precedence: an override without `cache_creation_extended` prices 1-hour
 writes at its own `cache_creation` rate, and one without `long_context` prices
 a long request flat ([configuration](configuration.md#reference-price-overrides-pricing)).
 The web-search fee is not a token rate and is not overridden.
+
+**Checked against xAI's own number (2026-12-29).** xAI writes a cost into each
+answer (`usage.cost_in_usd_ticks`, 10^10 to the dollar). In 981 requests of four
+days on the owner's Mac, 155 of them with 200,000 prompt tokens or more, it was
+0.34 times llmux's cost every time, to within a millionth of a dollar. So the
+split into fresh, cached and output tokens, the rates in proportion to each other
+and the long tier are right. llmux shows the list price; xAI books a third of it
+for subscription traffic.
 
 ### Current OpenAI cache-write reference prices
 

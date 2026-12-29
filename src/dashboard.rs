@@ -1205,7 +1205,7 @@ pub struct UsageStatDoc {
     #[serde(default)]
     pub cache_creation: u64,
     /// Extended-TTL subset of `cache_creation` (Anthropic 1h, OpenAI 12h)
-    /// and Anthropic web searches (#278). Additive: omitted when 0.
+    /// and web searches (#278). Additive: omitted when 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_creation_extended: u64,
     #[serde(default, skip_serializing_if = "is_zero")]

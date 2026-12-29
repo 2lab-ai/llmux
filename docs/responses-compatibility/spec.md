@@ -67,7 +67,11 @@ Anthropic accepts, 2026-09-17) live with the rule they justify, in §R1a.
 | `tool_choice` `auto` / `any` / `none` / `tool{name}` | `"auto"` / `"required"` / `"none"` / `{"type":"function","name":…}` | same | — |
 | `tool_choice.disable_parallel_tool_use: true` | `parallel_tool_calls: false` | same | — |
 | `tool_choice` naming an undeclared tool; `any`/`tool` with no tools | **400** | **400** | — |
-| tool entry with no `name` (server-side tool) | **400** | **400** | — |
+| tool entry with no `name` | **400** | **400** | — |
+| `web_search_*` tool, which Anthropic's servers run (Claude Code's WebSearch) | `{"type":"web_search"}`, which OpenAI's servers run | the same, run by xAI's | `web_search.max_uses` and, on Codex, `web_search.blocked_domains`, when they are given |
+| `tool_choice` naming that tool | `"required"`, with the search as the only tool | same | — |
+| `web_fetch_*`, `code_execution_*`, `advisor_*` tool, which Anthropic's servers run too | left out | left out | `server_tools` |
+| `server_tool_use` and `web_search_tool_result` of an earlier assistant turn | omitted, its text stays | same | `server_tool_use`, `web_search_tool_result` |
 | `max_tokens` (positive integer) | omitted | `max_output_tokens` | `max_tokens` (codex) / `max_tokens_semantics` (grok) |
 | `max_tokens` 0, negative, fractional, string, explicit `null` | **400** | **400** | — |
 | `max_tokens` absent | no cap sent | no cap sent | — |
@@ -180,8 +184,52 @@ with no tools. Validation still runs first, so `{"type":"any"}` with no tools is
 not a vacuous omission.
 
 A tool entry with no `name` is refused. Dropping it (the old behavior) leaves the model
-believing in a capability that silently does not exist; llmux cannot forward or execute a
-server-side tool, and will not invent one.
+believing in a capability that silently does not exist.
+
+**Web search (since 2026-12-29).** For its WebSearch, Claude Code sends a request of its own with
+one tool, `web_search_20250305`, that Anthropic's servers run. Both backends have such a search
+([OpenAI](https://developers.openai.com/api/docs/guides/tools-web-search),
+[xAI](https://docs.grok.com/developers/tools/web-search)), so the request asks for theirs:
+
+| Anthropic | Codex | Grok |
+| --- | --- | --- |
+| `allowed_domains`, `user_location` | the same names, the domains in `filters` | same |
+| `blocked_domains` | `filters.blocked_domains`, with a warning: OpenAI's guide has the field, the types of its SDK do not | `filters.excluded_domains` |
+| `max_uses` | left out and reported. The public API has `max_tool_calls`, but this gateway refuses another limit of that API (`max_output_tokens`, §1), and a refusal would end every search | left out and reported |
+| the pages that a search found | asked for with `include: ["web_search_call.action.sources"]` | sent unasked: the Grok CLI reads them and does not ask |
+
+A domain list goes up as it is; xAI documents a limit of 5. In the answer each search becomes a
+`server_tool_use` and a `web_search_tool_result` at the place where the provider began it, so in
+front of the text that uses it. They go out as soon as the search and the block in front of it
+have ended. The pages come from the finished item, where the Grok CLI and CLIProxyAPI read them
+too. A search that did not finish becomes an `unavailable` error, without a query when it had
+none yet. The ids begin with `srvtoolu_llmux_`: Anthropic encrypts the pages of its own searches
+and could not read these, so they are taken out when the conversation goes back to Claude.
+
+`usage.server_tool_use.web_search_requests` is what the provider bills. OpenAI bills searches and
+not the pages that the model opens, so the finished searches of the answer count. xAI bills both
+([tool usage](https://docs.grok.com/developers/tools/tool-usage-details)) and sends its own count,
+`usage.num_server_side_tools_used`.
+
+Before, the tool went up as a function of the client without parameters. On Codex the model called
+it, nobody ran it, and Claude Code reported a search without a result as a success. On Grok the
+text may have come back without its pages: xAI is
+[said](https://github.com/router-for-me/CLIProxyAPI/blob/main/internal/runtime/executor/xai_executor_request.go)
+to run a client's function with this name itself. The same search with Claude Code 2.1.358 and a
+local mock of each backend that does not do that, 2026-12-29:
+
+| | Before | Now |
+| --- | --- | --- |
+| `tools` | `{"type":"function","name":"web_search","parameters":{"type":"object","properties":{}}}` | `{"type":"web_search"}` |
+| what the model got for `rust 2024 edition release date` | the query and nothing else | the links of both searches and the summary |
+
+llmux has not tried it on the live gateways. CLIProxyAPI runs against both, and found the same three
+things: the tool, `include` for the pages on Codex
+([#6312](https://github.com/router-for-me/CLIProxyAPI/issues/6312)), and on Grok `"required"` with
+the search as the only tool ([#4758](https://github.com/router-for-me/CLIProxyAPI/issues/4758)). The
+Grok CLI 1.0.34 sends the same tool to the same gateway.
+Tests: `a_web_search_runs_on_the_servers_of_the_backend` and
+`a_search_that_the_provider_ran_reads_like_one_of_anthropics`.
 
 **Deferred tools (since 2026-12-28).** Claude Code names most of its tools in the text only.
 When the model needs one, it calls `ToolSearch`; the next request then has the tool in `tools`
@@ -412,11 +460,11 @@ CompatibilityReport { omitted_fields: Vec<&'static str>, warnings: Vec<&'static 
 ```
 
 `omitted_fields` = fields NOT forwarded (`max_tokens`, `thinking`, `redacted_thinking`,
-`thinking_config`).
-`warnings` = that set plus caveats that omit nothing (`max_tokens_semantics`; the gemini
-translator shares the type and adds `system_message_as_user`). Both
-are sorted and deduped, so a transcript with twenty thinking blocks reports `thinking`
-once and the header value is stable request to request.
+`thinking_config`, and the four of the web search in [R2](#r2--tools)).
+`warnings` = that set plus caveats that omit nothing (`max_tokens_semantics`,
+`web_search.blocked_domains`; the gemini translator shares the type and adds
+`system_message_as_user`). Both are sorted and deduped, so a transcript with twenty thinking
+blocks reports `thinking` once and the header value is stable request to request.
 
 The proxy turns the report into `X-Llmux-Omitted-Fields` / `X-Llmux-Compatibility-Warnings`
 and a structured WARN log (`src/proxy/forward.rs`). Those are **machine-readable
