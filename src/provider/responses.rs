@@ -2886,6 +2886,12 @@ mod tests {
                 "added 0: 1, delta 0: 0, added 1: 0, done 1: 0, done 0: 2, added 2: 1, done 2: 0, end: 0",
                 vec![text("one"), text("last")],
             ),
+            // The next text begins before this one has ended.
+            (
+                vec![said("one"), search.clone(), said("last")],
+                "added 0: 1, delta 0: 0, added 1: 0, done 1: 0, added 2: 3, done 0: 0, done 2: 0, end: 0",
+                vec![text("one"), text("last")],
+            ),
             // The call is still open, and the text waits for its end.
             (
                 vec![call, said("one"), search.clone(), said("last")],
