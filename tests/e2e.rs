@@ -8388,7 +8388,8 @@ async fn auto_classifier_without_a_verdict_in_a_minute_leaves_its_row_and_its_lo
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(61)).await;
     tokio::time::resume();
-    assert_eq!(answer.await.status(), 504);
+    let answer = tokio::time::timeout(Duration::from_secs(20), answer).await;
+    assert_eq!(answer.expect("a minute is over").status(), 504);
 
     finished_origins(&proxy, 2).await;
     let doc = get_dashboard(&proxy, Some(E2E_ADMIN_KEY)).await;
@@ -8664,9 +8665,8 @@ async fn an_sdk_that_dies_leaves_a_request_log() {
     let _lock = ENV_LOCK.lock().await;
     let fixture = SdkProcessFixture::new();
     std::fs::write(fixture.dir.path().join("error"), "").expect("nothing to say");
-    let mock = MockUpstream::spawn().await;
     let config = Config {
-        upstream: mock.base_url(),
+        upstream: "http://127.0.0.1:9".into(),
         accounts: vec![oauth_account("a", "at-sdk-rejected")],
         ..Default::default()
     };

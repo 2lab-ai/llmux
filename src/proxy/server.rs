@@ -792,8 +792,9 @@ impl AppState {
         params
     }
 
-    /// The file that every setting is saved in. A daemon without one refuses a
-    /// change: it must not run on what a restart forgets.
+    /// The file that every setting is saved in. `llmux server` has always read
+    /// one before it gets here; without one (a test) no change is taken, because
+    /// a restart would forget it.
     fn config_file(&self) -> Result<&std::path::Path, crate::config::ConfigError> {
         self.config_path
             .as_deref()
@@ -4896,11 +4897,8 @@ async fn login_start_endpoint(
             "provider must be 'claude', 'codex', 'grok', 'openrouter', or 'gemini'",
         );
     };
-    if state.config_path.is_none() {
-        return relay_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "config persistence disabled; cannot add account",
-        );
+    if let Err(err) = state.config_file() {
+        return config_refused(err, "add account");
     }
     let state_id = ulid::Ulid::new().to_string();
     if !state.logins.begin(state_id.clone()) {
@@ -7730,53 +7728,61 @@ mod tests {
         }
     }
 
-    /// A daemon without a config file refuses every change, and goes on as it was.
+    /// A change that cannot be saved is refused with the reason, and the daemon
+    /// goes on as it was.
     #[tokio::test]
-    async fn without_a_config_file_nothing_is_changed() {
+    async fn a_change_that_cannot_be_saved_changes_nothing() {
         fn body<T: serde::de::DeserializeOwned>(json: serde_json::Value) -> axum::Json<T> {
             axum::Json(serde_json::from_value(json).expect("a request"))
         }
         use serde_json::json;
         let dir = TempDir::new();
         let mut state = endpoint_state(&dir.path().join("llmux.json"), Vec::new());
-        state.config_path = None;
         let before = running_config(&state, &state.config);
-        let (on, soon) = (
-            || State(state.clone()),
-            crate::calendar::now_ms() / 1000 + 3600,
-        );
-        for (answer, status, reason) in [
-            (
-                codex_config_endpoint(on(), body(json!({"fast": !before.codex.fast}))).await,
-                503,
-                "config persistence disabled; cannot change the codex settings",
-            ),
-            (
-                grok_config_endpoint(on(), body(json!({"default_model": "grok-9"}))).await,
-                503,
-                "config persistence disabled; cannot change the grok settings",
-            ),
-            (
-                save_mode_endpoint(on(), body(json!({"until": soon}))).await,
-                503,
-                "config persistence disabled; cannot change save mode",
-            ),
-            (
-                scheduler_mode_endpoint(on(), body(json!({"mode": "round-robin"}))).await,
-                503,
-                "config persistence disabled; cannot change the scheduler mode",
-            ),
-            (
-                settings_endpoint(on(), body(json!({"seven_day_max": 0.5}))).await,
-                500,
-                "config write failed: could not determine config directory",
-            ),
-        ] {
-            assert_eq!(answer.status(), status, "{reason}");
-            let body = response_json(answer).await;
-            assert_eq!(body["error"]["message"], reason, "{body}");
+        let soon = crate::calendar::now_secs() + 3_600;
+        // No config file, and one that cannot be written: a folder.
+        for path in [None, Some(dir.path().to_path_buf())] {
+            state.config_path = path;
+            let on = || State(state.clone());
+            for (answer, edit) in [
+                (
+                    codex_config_endpoint(on(), body(json!({"fast": !before.codex.fast}))).await,
+                    Some("change the codex settings"),
+                ),
+                (
+                    grok_config_endpoint(on(), body(json!({"default_model": "grok-9"}))).await,
+                    Some("change the grok settings"),
+                ),
+                (
+                    save_mode_endpoint(on(), body(json!({"until": soon}))).await,
+                    Some("change save mode"),
+                ),
+                (
+                    scheduler_mode_endpoint(on(), body(json!({"mode": "round-robin"}))).await,
+                    Some("change the scheduler mode"),
+                ),
+                (
+                    settings_endpoint(on(), body(json!({"seven_day_max": 0.5}))).await,
+                    None,
+                ),
+            ] {
+                let status = answer.status();
+                let answer = response_json(answer).await;
+                let reason = answer["error"]["message"].as_str().expect("a reason");
+                match edit.filter(|_| state.config_path.is_none()) {
+                    Some(edit) => {
+                        assert_eq!(status, 503, "{reason}");
+                        let expected = format!("config persistence disabled; cannot {edit}");
+                        assert_eq!(reason, expected);
+                    }
+                    None => {
+                        assert_eq!(status, 500, "{reason}");
+                        assert!(reason.starts_with("config write failed: "), "{reason}");
+                    }
+                }
+            }
+            assert_eq!(running_config(&state, &state.config), before);
         }
-        assert_eq!(running_config(&state, &state.config), before);
     }
 
     /// Last-active-admin guard: with no legacy key configured, the final
