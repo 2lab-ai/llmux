@@ -20,7 +20,7 @@ src/
   config/              # ~/.config/llmux.json load/save, atomic read-merge-write
     mod.rs schema.rs migrate.rs
   auth/
-    oauth.rs           # Claude PKCE flow, token exchange, refresh (coalesced)
+    oauth.rs           # Claude PKCE flow, token exchange, refresh grant
     codex.rs           # Codex auth.json import + OpenAI token refresh
     refresh.rs         # what every token refresh shares: retry, dead-login verdict, form request
     usage_http.rs      # what every usage reader shares: bounded request, checked address
@@ -41,6 +41,7 @@ src/
       relay.rs         # the way back: verbatim or converted, one end for every stream
       convert.rs       # which stream converter an answer gets
     forward.rs         # request rewrite, provider dispatch, retry taxonomy, refresh choke point
+    refresh.rs         # token refresh jobs: shared per credential, outlive the request, retry waits
     ingress.rs         # client protocol per request: origin, decode, error envelope, native backend, return adapt
     auto_classifier.rs # bounded main-session context + monitor verdict adapter
     internal_requests.rs # scoped utility/subagent signatures and alias mapping
@@ -120,10 +121,14 @@ and renders the same ratatui layout without binding the proxy port.
 - In-flight requests hold an `AccountLease` (Drop-based guard incrementing/decrementing a
   per-account counter). Switching away never cancels leased requests; the lease pins the
   credential clone for the request lifetime.
-- Claude OAuth refresh uses `RefreshCoalescer`: concurrent refresh callers for the same account
-  await the same outcome.
-- Codex refresh uses the OpenAI refresh-token grant; it is not coalesced in v0.1 because it is
-  rare and idempotent enough for the single-user daemon.
+- A token refresh is one job of the daemon, for every provider that has one
+  (`proxy/refresh.rs`, `RefreshCoalescer`): token grant, then pool and config file in one step
+  under the config write lock. Callers with the same refresh token wait for the same job, and
+  dropping a caller does not stop it. A provider retires the old refresh token when it answers,
+  so a job cut short loses the login. `serve` returns only after the running jobs end
+  (`REFRESH_SETTLE_TIMEOUT`).
+- The background pass refreshes one account per tick, the soonest to expire. An account that
+  failed waits 15 minutes, doubled up to 2 hours (`RefreshRetries`), and does not hold up the rest.
 - Config writes are read-merge-write and atomic. Refresh updates include `last_refresh_ms` so the
   UI can prove the daemon is actually maintaining credentials.
 - DashboardHub is the single fold target for activity/log/poller/switch events. Both local TUI and

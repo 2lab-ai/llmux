@@ -2167,27 +2167,24 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                 let mut auth_status = response.status();
                 ctx.log("=== RESPONSE 401 ===".to_string());
                 drop(response);
-                // Gemini too: Google access tokens live ~1h, and without one
-                // forced refresh a 401 would bench the account (sticky until
-                // re-login) for what a token grant fixes.
-                let oauth = matches!(
-                    credential,
+                // Without one forced refresh a 401 would bench the account
+                // (sticky until re-login) for what a token grant fixes. Every
+                // kind is listed, so a new one does not compile until it is
+                // decided here. A dead refresh below replaces the cause with
+                // its own, more specific one.
+                let (refreshes, mut auth_cause) = match &credential {
                     AccountCredential::Oauth { .. }
-                        | AccountCredential::Codex { .. }
-                        | AccountCredential::Gemini { .. }
-                );
-                // A key was rejected outright (nothing to refresh); a token
-                // was rejected, and a dead refresh below replaces this with
-                // the refresh's own, more specific cause.
-                let mut auth_cause = if matches!(
-                    credential,
-                    AccountCredential::Apikey { .. } | AccountCredential::OpenRouter { .. }
-                ) {
-                    crate::auth_cause::AuthCause::KeyRejected
-                } else {
-                    crate::auth_cause::AuthCause::TokenRejected
+                    | AccountCredential::Codex { .. }
+                    | AccountCredential::Grok { .. }
+                    | AccountCredential::Gemini { .. } => {
+                        (true, crate::auth_cause::AuthCause::TokenRejected)
+                    }
+                    // A key was rejected outright: nothing to refresh.
+                    AccountCredential::Apikey { .. } | AccountCredential::OpenRouter { .. } => {
+                        (false, crate::auth_cause::AuthCause::KeyRejected)
+                    }
                 };
-                if oauth && !force_refreshed.contains(&account) {
+                if refreshes && !force_refreshed.contains(&account) {
                     force_refreshed.insert(account.clone());
                     // `Superseded` retries for the same reason `Refreshed`
                     // does: the pool now holds a credential this request has
@@ -2667,7 +2664,7 @@ fn resolve_group(
 /// expires, and neither does `OpenRouter` — its PKCE exchange yields a
 /// long-lived API key rather than an access/refresh pair
 /// (docs/openrouter/spec.md §R1).
-fn refreshable_expiry(credential: &AccountCredential) -> Option<u64> {
+pub(super) fn refreshable_expiry(credential: &AccountCredential) -> Option<u64> {
     match credential {
         AccountCredential::Oauth { expires_at_ms, .. }
         | AccountCredential::Codex { expires_at_ms, .. }
@@ -2688,6 +2685,7 @@ pub(super) fn expiring_soon(expires_at_ms: u64) -> bool {
     expires_at_ms <= now_epoch_ms().saturating_add(REFRESH_AHEAD_MS)
 }
 
+#[derive(Clone)]
 pub(crate) enum RefreshOutcome {
     /// New tokens are live in the pool (and persisted); use this credential.
     Refreshed(AccountCredential),
@@ -2711,11 +2709,12 @@ pub(crate) enum RefreshOutcome {
     /// this account's refresh token, so it never benches the account or asks
     /// for a re-login. `message` is the operator-facing fix.
     Misconfigured { message: String },
-    /// The account was RE-CREDENTIALED (a re-login) while this refresh was in
-    /// flight, so its tokens were discarded rather than applied
-    /// (`docs/keys-history/relogin-trace.md` B2). Nothing was written to the
-    /// pool or the config file; the caller must fall back to whatever the pool
-    /// holds now, and must NOT treat this as an auth failure.
+    /// The pool holds another credential for the account by now: a re-login
+    /// landed while this refresh was in flight and its tokens were discarded
+    /// (`docs/keys-history/relogin-trace.md` B2), or the credential was
+    /// retired before the refresh began and nothing was sent. Nothing was
+    /// written to the pool or the config file; the caller must fall back to
+    /// whatever the pool holds now, and must NOT treat this as an auth failure.
     Superseded,
 }
 
@@ -2811,26 +2810,66 @@ fn collapse_and_truncate(text: &str, limit: usize) -> String {
     }
 }
 
-/// Refresh an oauth credential through the [`crate::auth::oauth::RefreshCoalescer`] (concurrent
-/// callers share one in-flight refresh), update the pool, and persist the
-/// new tokens via read-merge-write `config::update_path` (off the runtime's
-/// worker threads — file IO via `spawn_blocking`). `pub(crate)` because the
-/// server's background refresh task reuses this exact path, so request-time
-/// and background refreshes coalesce.
+/// Refresh an oauth credential: token grant, pool update, and the new tokens
+/// in the config file. All of it is one job of the daemon
+/// ([`super::refresh::RefreshCoalescer`]): callers with the same refresh token
+/// share it, and it runs to its end when they hang up. `pub(crate)` because
+/// the server's background refresh task uses this exact path, so request-time
+/// and background refreshes share a job too.
 ///
 /// `expected` is the fingerprint `credential` was captured WITH (a lease's
 /// pinned fingerprint, or one `credential_with_fingerprint` returned in the
-/// same lock). Both writes -- pool and config file -- are gated on it, so a
-/// refresh that started from a credential a re-login has since retired writes
-/// NOTHING and reports [`RefreshOutcome::Superseded`]
-/// (`docs/keys-history/relogin-trace.md` B2/B3).
+/// same lock). A caller whose credential is not the account's any more gets
+/// [`RefreshOutcome::Superseded`], and the tokens of a refresh that a re-login
+/// overtook are written nowhere (`docs/keys-history/relogin-trace.md` B2/B3).
 pub(crate) async fn refresh_credential(
     state: &AppState,
     account: &AccountId,
     credential: &AccountCredential,
     expected: &AccountFingerprint,
-    source: &str,
+    source: &'static str,
 ) -> RefreshOutcome {
+    let Some(spent) = credential.refresh_token() else {
+        return RefreshOutcome::Failed { status: None };
+    };
+    let start = || {
+        let (state, account) = (state.clone(), account.clone());
+        let (credential, expected) = (credential.clone(), expected.clone());
+        async move { refresh_now(&state, &account, &credential, &expected, source).await }
+    };
+    let outcome = state.refresher.run(account, spent, expected, start).await;
+    // The owner may have signed in again while this caller waited, or within
+    // the minute a failure is kept. The outcome is the old login's then.
+    let held = state.pool.credential_with_fingerprint(account);
+    let overtaken = match &outcome {
+        RefreshOutcome::Refreshed(fresh) => held.is_none_or(|(held, _)| held != *fresh),
+        RefreshOutcome::Permanent { .. } | RefreshOutcome::Failed { .. } => {
+            held.is_none_or(|(_, held)| held != *expected)
+        }
+        RefreshOutcome::Misconfigured { .. } | RefreshOutcome::Superseded => false,
+    };
+    if overtaken {
+        return RefreshOutcome::Superseded;
+    }
+    outcome
+}
+
+/// The job of [`refresh_credential`].
+async fn refresh_now(
+    state: &AppState,
+    account: &AccountId,
+    credential: &AccountCredential,
+    expected: &AccountFingerprint,
+    source: &'static str,
+) -> RefreshOutcome {
+    // The caller held on to a credential that was refreshed or replaced in the
+    // meantime. Its refresh token is spent: sending it again gets the login
+    // revoked at a provider that watches for reuse.
+    if state.pool.fingerprint(account).as_ref() != Some(expected) {
+        return RefreshOutcome::Superseded;
+    }
+    let has_spent_token =
+        |held: &AccountCredential| held.refresh_token() == credential.refresh_token();
     state
         .hub
         .account_history
@@ -2843,17 +2882,10 @@ pub(crate) async fn refresh_credential(
             "auth unchanged",
             SystemTime::now(),
         ));
-    // (refresh_token, identity for persistence, refresh future) per kind.
-    // Anthropic refreshes coalesce via the RefreshCoalescer; codex refreshes
-    // go direct to the OpenAI token endpoint (form-encoded grant) — the
-    // coalescer stays anthropic-specific by design (v1; a concurrent codex
-    // double-refresh is harmless, OpenAI refresh tokens are reusable).
     let outcome = match credential {
         AccountCredential::Oauth { refresh_token, .. } => {
-            state
-                .refresher
-                .refresh(&state.client, &account.0, refresh_token)
-                .await
+            let token_url = state.refresher.token_url();
+            crate::auth::oauth::refresh_at(&state.client, token_url, refresh_token).await
         }
         AccountCredential::Codex { refresh_token, .. } => {
             crate::auth::codex::refresh_codex_at(
@@ -2869,8 +2901,7 @@ pub(crate) async fn refresh_credential(
             ..
         } => {
             // Grok refreshes hit the token endpoint persisted at login
-            // (OIDC-discovered; re-discovered inside when blank). Same
-            // no-coalescer rationale as codex (C8).
+            // (OIDC-discovered; re-discovered inside when blank).
             crate::auth::grok::refresh_grok_at(&state.client, token_endpoint, refresh_token).await
         }
         // Nothing to refresh: an anthropic API key and an OpenRouter key are
@@ -2879,7 +2910,7 @@ pub(crate) async fn refresh_credential(
             return RefreshOutcome::Failed { status: None }
         }
         // Google `refresh_token` grant against the configured token URL
-        // (docs/gemini/spec.md §R2); no coalescer, same rationale as codex.
+        // (docs/gemini/spec.md §R2).
         // Without the operator-configured OAuth client there is no grant to
         // send: no IO, and a configuration verdict instead of a token one.
         AccountCredential::Gemini { refresh_token, .. } => match state.gemini_oauth_client() {
@@ -2902,106 +2933,9 @@ pub(crate) async fn refresh_credential(
     };
     match outcome {
         Ok(tokens) => {
-            // One refresh timestamp shared by the pool credential and the
-            // persisted config so both views agree on "refreshed N ago".
-            let refreshed_at_ms = now_epoch_ms();
-            let (fresh, ident) = match credential {
-                AccountCredential::Oauth {
-                    account_uuid,
-                    refresh_token,
-                    tier,
-                    login_expires_at_ms,
-                    ..
-                } => (
-                    AccountCredential::Oauth {
-                        account_uuid: account_uuid.clone(),
-                        access_token: tokens.access_token.clone(),
-                        refresh_token: tokens
-                            .refresh_token
-                            .clone()
-                            .unwrap_or_else(|| refresh_token.clone()),
-                        expires_at_ms: tokens.expires_at_ms,
-                        tier: tier.clone(),
-                        last_refresh_ms: Some(refreshed_at_ms),
-                        // A refresh reports the same sign-in's end and can
-                        // never extend it: keep the earliest known end (a slow
-                        // response computes a slightly later one), and keep
-                        // the known one when a response omits it.
-                        login_expires_at_ms: crate::auth::oauth::earliest_login_end(
-                            *login_expires_at_ms,
-                            tokens.login_expires_at_ms,
-                        ),
-                    },
-                    non_empty_or(account_uuid, &account.0),
-                ),
-                AccountCredential::Codex {
-                    account_id,
-                    refresh_token,
-                    ..
-                } => (
-                    AccountCredential::Codex {
-                        account_id: account_id.clone(),
-                        access_token: tokens.access_token.clone(),
-                        refresh_token: tokens
-                            .refresh_token
-                            .clone()
-                            .unwrap_or_else(|| refresh_token.clone()),
-                        expires_at_ms: tokens.expires_at_ms,
-                        last_refresh_ms: Some(refreshed_at_ms),
-                    },
-                    non_empty_or(account_id, &account.0),
-                ),
-                AccountCredential::Grok {
-                    subject,
-                    refresh_token,
-                    token_endpoint,
-                    ..
-                } => (
-                    AccountCredential::Grok {
-                        subject: subject.clone(),
-                        access_token: tokens.access_token.clone(),
-                        refresh_token: tokens
-                            .refresh_token
-                            .clone()
-                            .unwrap_or_else(|| refresh_token.clone()),
-                        expires_at_ms: tokens.expires_at_ms,
-                        token_endpoint: token_endpoint.clone(),
-                        last_refresh_ms: Some(refreshed_at_ms),
-                    },
-                    non_empty_or(subject, &account.0),
-                ),
-                // Email and project survive a refresh; the refresh token
-                // rotates only when Google returns a new one.
-                AccountCredential::Gemini {
-                    email,
-                    refresh_token,
-                    project_id,
-                    ..
-                } => (
-                    AccountCredential::Gemini {
-                        email: email.clone(),
-                        access_token: tokens.access_token.clone(),
-                        refresh_token: tokens
-                            .refresh_token
-                            .clone()
-                            .unwrap_or_else(|| refresh_token.clone()),
-                        expires_at_ms: tokens.expires_at_ms,
-                        project_id: project_id.clone(),
-                        last_refresh_ms: Some(refreshed_at_ms),
-                    },
-                    non_empty_or(email, &account.0),
-                ),
-                AccountCredential::Apikey { .. } | AccountCredential::OpenRouter { .. } => {
-                    unreachable!("filtered above")
-                }
-            };
-            // Guarded apply: a re-login that landed while this refresh was in
-            // flight owns the account now, and these tokens were minted from
-            // the credential it retired (relogin-trace B2).
-            if !state
-                .pool
-                .update_credential_if(account, expected, fresh.clone())
-            {
+            let spent = credential.refresh_token().map(str::to_string);
+            let installed = install_tokens(state, account, spent, tokens.clone()).await;
+            let Some((fresh, saved)) = installed else {
                 tracing::info!(
                     account = %account,
                     "token refresh superseded by a newer credential; discarded"
@@ -3019,7 +2953,7 @@ pub(crate) async fn refresh_credential(
                         SystemTime::now(),
                     ));
                 return RefreshOutcome::Superseded;
-            }
+            };
             state
                 .hub
                 .account_history
@@ -3036,12 +2970,15 @@ pub(crate) async fn refresh_credential(
                 account: account.0.clone(),
                 expires_at_ms: tokens.expires_at_ms,
             });
-            persist_tokens(state, account, ident, expected, &tokens, refreshed_at_ms).await;
+            record_saved_tokens(state, account, saved);
             RefreshOutcome::Refreshed(fresh)
         }
         Err(crate::auth::AuthError::RefreshPermanent { status, body }) => {
             let reason = crate::account_history::oauth_reason(&body);
-            let current = state.pool.fingerprint(account).as_ref() == Some(expected);
+            let current = state
+                .pool
+                .credential(account)
+                .is_some_and(|held| has_spent_token(&held));
             state
                 .hub
                 .account_history
@@ -3097,63 +3034,86 @@ pub(crate) async fn refresh_credential(
     }
 }
 
-fn non_empty_or(preferred: &str, fallback: &str) -> String {
-    if preferred.is_empty() {
-        fallback.to_string()
-    } else {
-        preferred.to_string()
-    }
-}
+/// What became of refreshed tokens in the config file: saved, or refused
+/// because the stored account has another refresh token. `None`: persistence
+/// is off.
+type SavedTokens = Option<Result<bool, crate::config::ConfigError>>;
 
-/// Persist refreshed tokens with read-merge-write semantics. Persistence
-/// failure is logged, never fatal: the pool already has the live tokens.
+/// Give the tokens of a refresh to their account, in the pool and in the
+/// config file. Both under the config write lock, like every other change of
+/// the two: a reload in between would put the spent token back into the pool,
+/// and the next refresh could reach the file before this one.
 ///
-/// The write is GUARDED by the digest of the credential the refresh started
-/// from (`expected`), compared against the row on disk INSIDE the
-/// read-merge-write closure. The pool CAS and this write are necessarily two
-/// steps, so a re-login can land between them; without the guard the stale
-/// refresh would overwrite the re-login's row and the next restart would lose
-/// it (`docs/keys-history/relogin-trace.md` B3).
-async fn persist_tokens(
+/// The tokens belong to the account as it is NOW, as long as it still has the
+/// refresh token that was `spent`; it may have changed otherwise while the
+/// grant ran (its project was found, the file was reloaded). Another token
+/// belongs to a re-login, which owns the account (`docs/keys-history/
+/// relogin-trace.md` B2/B3): then nothing is written, and the answer is `None`.
+async fn install_tokens(
     state: &AppState,
     account: &AccountId,
-    ident: String,
-    expected: &AccountFingerprint,
-    tokens: &crate::auth::oauth::OAuthTokens,
-    refreshed_at_ms: u64,
-) {
-    let Some(path) = state.config_path.clone() else {
-        return;
-    };
-    let access = tokens.access_token.clone();
-    let refresh = tokens.refresh_token.clone();
-    let expires = tokens.expires_at_ms;
-    let login_expires = tokens.login_expires_at_ms;
-    let expected_digest = expected.digest.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let mut refused = false;
+    spent: Option<String>,
+    tokens: crate::auth::oauth::OAuthTokens,
+) -> Option<(AccountCredential, SavedTokens)> {
+    let (pool, path) = (state.pool.clone(), state.config_path.clone());
+    let id = account.clone();
+    let installed = tokio::task::spawn_blocking(move || {
         let _config_write = crate::config::write_lock();
-        let merged = crate::config::update_path(&path, |config| {
-            refused = !config.update_oauth_tokens_if(
-                &ident,
-                |stored| crate::scheduler::credential_digest(stored) == expected_digest,
-                &access,
-                refresh.as_deref(),
-                expires,
+        // One timestamp, so pool and file agree on "refreshed N ago".
+        let refreshed_at_ms = now_epoch_ms();
+        let refresh_token = tokens.refresh_token.as_deref();
+        let fresh = loop {
+            let (mut fresh, held) = pool.credential_with_fingerprint(&id)?;
+            if fresh.refresh_token() != spent.as_deref() {
+                return None;
+            }
+            fresh.renew(
+                &tokens.access_token,
+                refresh_token,
+                tokens.expires_at_ms,
                 refreshed_at_ms,
-                login_expires,
+                tokens.login_expires_at_ms,
             );
+            if pool.update_credential_if(&id, &held, fresh.clone()) {
+                break fresh;
+            }
+        };
+        let saved = path.map(|path| {
+            let ident = fresh.account_uuid().unwrap_or(&id.0);
+            let mut saved = false;
+            crate::config::update_path(&path, |config| {
+                saved = config.update_oauth_tokens_if(
+                    ident,
+                    |stored| stored.refresh_token() == spent.as_deref(),
+                    &tokens.access_token,
+                    refresh_token,
+                    tokens.expires_at_ms,
+                    refreshed_at_ms,
+                    tokens.login_expires_at_ms,
+                );
+            })
+            .map(|_| saved)
         });
-        (merged, refused)
+        Some((fresh, saved))
     })
     .await;
-    let (outcome, reason) = match &result {
-        Ok((Ok(_), false)) => ("success", "rotated credentials saved atomically"),
-        Ok((Ok(_), true)) => (
+    installed.unwrap_or_else(|err| {
+        tracing::warn!(account = %account, error = %err, "installing refreshed tokens failed");
+        None
+    })
+}
+
+/// Note what became of the tokens in the config file. A failed write is never
+/// fatal: the pool has the live tokens.
+fn record_saved_tokens(state: &AppState, account: &AccountId, saved: SavedTokens) {
+    let Some(saved) = saved else { return };
+    let (outcome, reason) = match &saved {
+        Ok(true) => ("success", "rotated credentials saved atomically"),
+        Ok(false) => (
             "discarded",
             "stored credential changed; old refresh not saved",
         ),
-        _ => (
+        Err(_) => (
             "failed",
             "credential persistence failed; restart may lose rotated token",
         ),
@@ -3170,13 +3130,12 @@ async fn persist_tokens(
             "runtime credential unchanged",
             SystemTime::now(),
         ));
-    match result {
-        Ok((Ok(_), false)) => {}
-        Ok((Ok(_), true)) => tracing::info!(
+    match saved {
+        Ok(true) => {}
+        Ok(false) => tracing::info!(
             "refreshed tokens not persisted: the stored credential moved on (re-login)"
         ),
-        Ok((Err(err), _)) => tracing::warn!(error = %err, "failed to persist refreshed tokens"),
-        Err(err) => tracing::warn!(error = %err, "token persistence task failed"),
+        Err(err) => tracing::warn!(error = %err, "failed to persist refreshed tokens"),
     }
 }
 
@@ -3508,6 +3467,7 @@ fn token_counts(usage: &sse::StreamUsage) -> TokenCounts {
 mod tests {
     use std::collections::VecDeque;
     use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::sync::{Arc, Mutex};
 
     use axum::routing::post;
@@ -6487,7 +6447,7 @@ mod tests {
         }
         let upstream = spawn_mock(shared.clone()).await;
         let mut state = test_state(&upstream, vec![oauth_account("a", "at-stale")]);
-        state.refresher = Arc::new(crate::auth::oauth::RefreshCoalescer::with_token_url(
+        state.refresher = Arc::new(crate::proxy::refresh::RefreshCoalescer::with_token_url(
             format!("{upstream}/mock/token"),
         ));
         // Seed a config file so persistence is exercised end-to-end.
@@ -6550,7 +6510,7 @@ mod tests {
             &upstream,
             vec![oauth_account("a", "at-a"), oauth_account("b", "at-b")],
         );
-        state.refresher = Arc::new(crate::auth::oauth::RefreshCoalescer::with_token_url(
+        state.refresher = Arc::new(crate::proxy::refresh::RefreshCoalescer::with_token_url(
             format!("{upstream}/mock/token"),
         ));
 
@@ -6692,9 +6652,9 @@ mod tests {
                     }
                 }
                 let mut state = test_state(&upstream, vec![a, oauth_account("b", "at-b")]);
-                state.refresher = Arc::new(crate::auth::oauth::RefreshCoalescer::with_token_url(
-                    token_url,
-                ));
+                state.refresher = Arc::new(
+                    crate::proxy::refresh::RefreshCoalescer::with_token_url(token_url),
+                );
                 assert_eq!(
                     forward(&state, client_request("{}")).await.status(),
                     StatusCode::OK
@@ -6755,7 +6715,7 @@ mod tests {
                 });
             let upstream = spawn_mock(shared).await;
             let mut state = test_state(&upstream, vec![oauth_account("a", "at-a")]);
-            state.refresher = Arc::new(crate::auth::oauth::RefreshCoalescer::with_token_url(
+            state.refresher = Arc::new(crate::proxy::refresh::RefreshCoalescer::with_token_url(
                 token_url,
             ));
             assert_eq!(
@@ -6821,7 +6781,7 @@ mod tests {
         let shared = MockShared::default();
         let upstream = spawn_mock(shared.clone()).await;
         let mut state = test_state(&upstream, vec![oauth_account("a", "at-a")]);
-        state.refresher = Arc::new(crate::auth::oauth::RefreshCoalescer::with_token_url(
+        state.refresher = Arc::new(crate::proxy::refresh::RefreshCoalescer::with_token_url(
             format!("{upstream}/mock/token"),
         ));
         let (dir, config_path) = seeded_config(&state);
@@ -6881,7 +6841,7 @@ mod tests {
         let shared = MockShared::default();
         let upstream = spawn_mock(shared.clone()).await;
         let mut state = test_state(&upstream, vec![oauth_account("a", "at-a")]);
-        state.refresher = Arc::new(crate::auth::oauth::RefreshCoalescer::with_token_url(
+        state.refresher = Arc::new(crate::proxy::refresh::RefreshCoalescer::with_token_url(
             format!("{upstream}/mock/token"),
         ));
 
@@ -8350,6 +8310,322 @@ mod tests {
             Some(credential),
             "credential untouched"
         );
+    }
+
+    /// A request can hold a credential for minutes and meet its 401 after
+    /// another one has refreshed it. The refresh token it holds is spent, so
+    /// it must take the pool's new credential and send nothing.
+    #[tokio::test]
+    async fn a_retired_credential_is_never_sent_to_the_token_endpoint_again() {
+        let (token_endpoint, grants) = token_endpoint(StatusCode::OK, NEW_TOKENS).await;
+        let grok = AccountConfig {
+            name: "g".into(),
+            credential: AccountCredential::Grok {
+                subject: "sub".into(),
+                access_token: "at-old".into(),
+                refresh_token: "rt-old".into(),
+                expires_at_ms: 1,
+                token_endpoint,
+                last_refresh_ms: None,
+            },
+        };
+        let state = test_state("http://127.0.0.1:9", vec![grok]);
+        let id = AccountId("g".into());
+        let (held, fingerprint) = state.pool.credential_with_fingerprint(&id).unwrap();
+
+        let first = refresh_credential(&state, &id, &held, &fingerprint, "test").await;
+        assert!(matches!(first, RefreshOutcome::Refreshed(_)));
+        let late = refresh_credential(&state, &id, &held, &fingerprint, "test").await;
+        assert!(matches!(late, RefreshOutcome::Superseded));
+        assert_eq!(grants.load(SeqCst), 1);
+    }
+
+    /// A token endpoint that counts its grants and answers each after 200 ms.
+    async fn token_endpoint(status: StatusCode, body: &'static str) -> (String, Arc<AtomicUsize>) {
+        let grants = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&grants);
+        let answer = move || {
+            counted.fetch_add(1, SeqCst);
+            async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                (status, body)
+            }
+        };
+        let app = Router::new().route("/token", post(answer));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (url, grants)
+    }
+
+    const NEW_TOKENS: &str =
+        r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}"#;
+
+    /// `refresh_credential` with what the pool holds now, as its own task.
+    fn refreshing(state: &AppState, id: &AccountId) -> tokio::task::JoinHandle<RefreshOutcome> {
+        let (state, id) = (state.clone(), id.clone());
+        let (held, fingerprint) = state.pool.credential_with_fingerprint(&id).unwrap();
+        tokio::spawn(
+            async move { refresh_credential(&state, &id, &held, &fingerprint, "test").await },
+        )
+    }
+
+    async fn until(done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out");
+    }
+
+    /// The refresh failed, and then the owner signed in again. The failure is
+    /// the old login's: a request that still holds that one takes the new.
+    /// Until then the failure is shared, without another grant.
+    #[tokio::test]
+    async fn a_failed_refresh_says_nothing_about_a_later_login() {
+        for (status, body) in [
+            (StatusCode::BAD_REQUEST, r#"{"error":"invalid_grant"}"#),
+            (StatusCode::TOO_MANY_REQUESTS, "{}"),
+        ] {
+            let (url, grants) = token_endpoint(status, body).await;
+            let mut state = test_state("http://127.0.0.1:9", vec![oauth_account("a", "at-a")]);
+            state.refresher =
+                Arc::new(crate::proxy::refresh::RefreshCoalescer::with_token_url(url));
+            let id = AccountId("a".into());
+            let (held, fingerprint) = state.pool.credential_with_fingerprint(&id).unwrap();
+
+            for _ in 0..2 {
+                let failed = refresh_credential(&state, &id, &held, &fingerprint, "test").await;
+                match failed {
+                    RefreshOutcome::Permanent { status: got, .. } => {
+                        assert_eq!((status, got), (StatusCode::BAD_REQUEST, status));
+                    }
+                    RefreshOutcome::Failed { status: got } => {
+                        assert_eq!((status, got), (StatusCode::TOO_MANY_REQUESTS, Some(status)));
+                    }
+                    _ => panic!("{status}: not a failure"),
+                }
+            }
+            assert_eq!(grants.load(SeqCst), 1, "{status}: one grant for both");
+            let mut relogin = oauth_account("a", "at-relogin");
+            if let AccountCredential::Oauth { refresh_token, .. } = &mut relogin.credential {
+                *refresh_token = "rt-relogin".into();
+            }
+            state.pool.reload_accounts(&[relogin]);
+            let late = refresh_credential(&state, &id, &held, &fingerprint, "test").await;
+            assert!(matches!(late, RefreshOutcome::Superseded), "{status}");
+            // The new login itself is tried, whatever happened to the old one.
+            let _ = refreshing(&state, &id).await.unwrap();
+            assert_eq!(grants.load(SeqCst), 2, "{status}");
+        }
+    }
+
+    fn gemini(project: &str) -> AccountConfig {
+        AccountConfig {
+            name: "a".into(),
+            credential: AccountCredential::Gemini {
+                email: "a@example.com".into(),
+                access_token: "at-a".into(),
+                refresh_token: "rt-a".into(),
+                expires_at_ms: 1,
+                project_id: project.into(),
+                last_refresh_ms: None,
+            },
+        }
+    }
+
+    /// A daemon with `account` in the pool and in its config file, whose
+    /// refreshes go to `token_url`. The directory is the caller's to remove.
+    fn state_with_config_file(
+        account: AccountConfig,
+        token_url: &str,
+    ) -> (AppState, std::path::PathBuf, std::path::PathBuf) {
+        let mut state = test_state("http://127.0.0.1:9", vec![account]);
+        state.refresher = Arc::new(crate::proxy::refresh::RefreshCoalescer::with_token_url(
+            token_url,
+        ));
+        state.config.gemini.token_url = token_url.into();
+        state.gemini_oauth = Some(crate::auth::gemini::GeminiOAuthClient {
+            id: "id".into(),
+            secret: "secret".into(),
+        });
+        let (dir, config_path) = seeded_config(&state);
+        state.config_path = Some(config_path.clone());
+        (state, dir, config_path)
+    }
+
+    /// Google sends no new refresh token: the account keeps the one it has,
+    /// and spends it again as soon as the next refresh is due.
+    #[tokio::test]
+    async fn a_refresh_token_that_does_not_rotate_is_kept_and_used_again() {
+        const ACCESS_TOKEN_ONLY: &str = r#"{"access_token":"at-new","expires_in":60}"#;
+        let (url, grants) = token_endpoint(StatusCode::OK, ACCESS_TOKEN_ONLY).await;
+        let (state, dir, config_path) = state_with_config_file(gemini("proj-1"), &url);
+        let id = AccountId("a".into());
+        for grant in 1..=2 {
+            let outcome = refreshing(&state, &id).await.unwrap();
+            assert!(matches!(outcome, RefreshOutcome::Refreshed(_)));
+            assert_eq!(grants.load(SeqCst), grant);
+            let in_pool = state.pool.credential(&id).expect("account");
+            let json = serde_json::to_value(&in_pool).unwrap();
+            assert_eq!(json["access_token"], "at-new");
+            assert_eq!(json["refresh_token"], "rt-a");
+            let on_disk = crate::config::load_path(&config_path).expect("config");
+            assert_eq!(on_disk.accounts[0].credential, in_pool);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The account changes while its refresh runs, and keeps its refresh
+    /// token: the file was reloaded with a newer access token, or its Cloud
+    /// Code project was found. The token is spent once, and the new ones go to
+    /// the account as it is now. Dropping them would lose the login.
+    #[tokio::test]
+    async fn an_account_that_changes_during_its_refresh_gets_the_new_tokens() {
+        let (url, grants) = token_endpoint(StatusCode::OK, NEW_TOKENS).await;
+        for (before, after) in [
+            (
+                oauth_account("a", "at-a"),
+                oauth_account("a", "at-reloaded"),
+            ),
+            (gemini(""), gemini("proj-1")),
+        ] {
+            grants.store(0, SeqCst);
+            let (state, dir, config_path) = state_with_config_file(before, &url);
+            let id = AccountId("a".into());
+
+            let first = refreshing(&state, &id);
+            until(|| grants.load(SeqCst) == 1).await;
+            crate::config::update_path(&config_path, |c| c.accounts = vec![after.clone()])
+                .expect("reload");
+            state.pool.reload_accounts(std::slice::from_ref(&after));
+            let second = refreshing(&state, &id);
+            for outcome in [first.await.unwrap(), second.await.unwrap()] {
+                assert!(matches!(outcome, RefreshOutcome::Refreshed(_)));
+            }
+
+            assert_eq!(grants.load(SeqCst), 1, "the refresh token is spent once");
+            let on_disk = crate::config::load_path(&config_path).expect("config");
+            let in_pool = state.pool.credential(&id).expect("account");
+            assert_eq!(on_disk.accounts[0].credential, in_pool);
+            let json = serde_json::to_value(&in_pool).unwrap();
+            assert_eq!(json["access_token"], "at-new");
+            assert_eq!(json["refresh_token"], "rt-new");
+            assert_eq!(
+                json.get("project_id").and_then(|p| p.as_str()),
+                (json["type"] == "gemini").then_some("proj-1")
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A refresh got its tokens while somebody else holds the config lock, and
+    /// that one changes the account in the file and in the pool. Every such
+    /// change in the daemon has this shape. Runs `change` in that moment and
+    /// returns what the pool and the file hold once everything is done.
+    async fn change_under_the_lock_during_a_refresh(
+        change: fn(&AppState, &std::path::Path),
+    ) -> (Vec<RefreshOutcome>, AccountCredential, AccountCredential) {
+        let (url, grants) = token_endpoint(StatusCode::OK, NEW_TOKENS).await;
+        let mut state = test_state("http://127.0.0.1:9", vec![oauth_account("a", "at-a")]);
+        state.refresher = Arc::new(crate::proxy::refresh::RefreshCoalescer::with_token_url(url));
+        let (dir, config_path) = seeded_config(&state);
+        state.config_path = Some(config_path.clone());
+        let id = AccountId("a".into());
+
+        let (locked, is_locked) = std::sync::mpsc::channel::<()>();
+        let writer = {
+            let (state, path) = (state.clone(), config_path.clone());
+            std::thread::spawn(move || {
+                let _held = crate::config::write_lock();
+                locked.send(()).unwrap();
+                while grants.load(SeqCst) == 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // The answer takes 200 ms; then the refresh waits for the lock.
+                std::thread::sleep(Duration::from_millis(600));
+                change(&state, &path);
+            })
+        };
+        is_locked.recv().unwrap();
+        let waiting = [refreshing(&state, &id), refreshing(&state, &id)];
+        let mut outcomes = Vec::new();
+        for outcome in waiting {
+            outcomes.push(outcome.await.unwrap());
+        }
+        writer.join().unwrap();
+        let on_disk = crate::config::load_path(&config_path).expect("config");
+        let _ = std::fs::remove_dir_all(&dir);
+        let in_pool = state.pool.credential(&id).expect("account");
+        (outcomes, in_pool, on_disk.accounts[0].credential.clone())
+    }
+
+    /// A reload reads the file and applies it to the pool. It must not bring
+    /// back the token that the refresh has just spent.
+    #[tokio::test]
+    async fn a_reload_during_a_refresh_does_not_restore_the_spent_token() {
+        let (outcomes, in_pool, on_disk) = change_under_the_lock_during_a_refresh(|state, path| {
+            let config = crate::config::load_path(path).expect("reload");
+            state.pool.reload_accounts(&config.accounts);
+        })
+        .await;
+        assert_eq!(in_pool.refresh_token(), Some("rt-new"));
+        assert_eq!(on_disk, in_pool);
+        for outcome in outcomes {
+            assert!(matches!(outcome, RefreshOutcome::Refreshed(fresh) if fresh == in_pool));
+        }
+    }
+
+    /// The owner signs in again. Everybody who waits for the refresh gets the
+    /// new login, and its tokens are written nowhere.
+    #[tokio::test]
+    async fn a_login_during_a_refresh_supersedes_it_for_everybody() {
+        let (outcomes, in_pool, on_disk) = change_under_the_lock_during_a_refresh(|state, path| {
+            let mut relogin = oauth_account("a", "at-relogin");
+            if let AccountCredential::Oauth { refresh_token, .. } = &mut relogin.credential {
+                *refresh_token = "rt-relogin".into();
+            }
+            let relogin = std::slice::from_ref(&relogin);
+            crate::config::update_path(path, |c| c.accounts = relogin.to_vec()).expect("write");
+            state.pool.reload_accounts(relogin);
+        })
+        .await;
+        assert_eq!(in_pool.refresh_token(), Some("rt-relogin"));
+        assert_eq!(on_disk, in_pool);
+        for outcome in outcomes {
+            assert!(matches!(outcome, RefreshOutcome::Superseded));
+        }
+    }
+
+    /// A failure is the failure of what was tried. The operator corrects the
+    /// token endpoint of a Grok account and keeps the login: the next refresh
+    /// goes to the new address, although the old one failed a second ago.
+    #[tokio::test]
+    async fn a_corrected_token_endpoint_is_tried_at_once() {
+        let (wrong, _) =
+            token_endpoint(StatusCode::BAD_REQUEST, r#"{"error":"invalid_grant"}"#).await;
+        let (right, grants) = token_endpoint(StatusCode::OK, NEW_TOKENS).await;
+        let grok = |token_endpoint: &str| AccountConfig {
+            name: "g".into(),
+            credential: AccountCredential::Grok {
+                subject: "sub".into(),
+                access_token: "at-old".into(),
+                refresh_token: "rt-old".into(),
+                expires_at_ms: 1,
+                token_endpoint: token_endpoint.into(),
+                last_refresh_ms: None,
+            },
+        };
+        let state = test_state("http://127.0.0.1:9", vec![grok(&wrong)]);
+        let id = AccountId("g".into());
+        let failed = refreshing(&state, &id).await.unwrap();
+        assert!(matches!(failed, RefreshOutcome::Permanent { .. }));
+        state.pool.reload_accounts(&[grok(&right)]);
+        let fresh = refreshing(&state, &id).await.unwrap();
+        assert!(matches!(fresh, RefreshOutcome::Refreshed(_)));
+        assert_eq!(grants.load(SeqCst), 1);
     }
 
     /// An already-expired gemini token with no OAuth client: answered with

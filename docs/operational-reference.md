@@ -256,6 +256,16 @@ usage/reset-inventory read; it is not the token-refresh error. After a request
 keeps auth eligible; permanent refresh rejection or a second request 401 still
 excludes the current credential.
 
+A token refresh belongs to the daemon, for every kind of account that has one
+(Claude, Codex, Grok, Gemini). Requests that meet the same expired token wait
+for one refresh, and the new tokens reach the pool and `llmux.json` even when
+every client has hung up; a stopping daemon waits up to 30 seconds for that. A
+failed refresh answers requests with the same token for 60 seconds, unless the
+account was signed in again. The background refresh takes one account every 10
+minutes, the one that expires first; an account whose refresh failed is left out
+for 15 minutes, then 30, 60 and at most 120, so the others get their turn. A
+request that needs its token does not wait for that.
+
 A changed credential from re-login / re-registration clears the previous poll
 health and makes that account due for fresh usage on the next scheduling pass,
 subject to the shared 10-second poll spacing. A fresh failed read starts a new
@@ -854,7 +864,7 @@ Scheduler knobs:
 | `seven_day_max` | `0.99` | Max 7-day utilization before an account is ineligible. |
 | `usage_poll_secs` | `300` | Per-account OAuth usage poll interval. |
 | `usage_max_age_secs` | `600` | Usage older than this is stale; stale accounts are skipped unless all are stale. |
-| `refresh_ahead_secs` | `25200` | Background refresh threshold; default 7 hours before token expiry. |
+| `refresh_ahead_secs` | `25200` | Background refresh threshold; default 7 hours before token expiry. [What a refresh does](#account-authentication-and-usage-history-preview). |
 
 Codex request-shaping is also settable live from the dashboard's Codex group: `default_model` (the model slug sent upstream, default `gpt-5.6-sol`), `fast` (sends `service_tier: "priority"` when `true`), and `reasoning_effort` (`none`|`minimal`|`low`|`medium`|`high`|`xhigh`|`max`, plus `ultra` on `gpt-6.3-astra`, `gpt-6.2-sol`/`-astra`, `gpt-6.1-sol`/`-terra`, `gpt-6-astra`, `gpt-6-sol` and `gpt-5.6-sol`/`-terra`, and `persistent` on `gpt-6.3-astra`; `max`/`ultra` clamp to `xhigh` below the gpt-5.6 family; omitted by default). A client that cannot send an effort in the body names it per request with the `x-llmux-effort` header ([persistent effort](provider-compatibility.md#codex-persistent-effort)). Grok request-shaping is the same minus `fast` (xAI has no service tier): `default_model` (default `grok-4.7`) and `reasoning_effort` (`none`|`low`|`medium`|`high`|`xhigh`, clamped per model at request time; omitted by default). Gemini has no live request-shaping: its keys are config-file only, and the thinking level is part of the model id, chosen by the client effort on a bare Gemini 4 id ([configuration](configuration.md#gemini-backend)).
 

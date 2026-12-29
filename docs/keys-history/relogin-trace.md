@@ -60,6 +60,17 @@ refuses when it no longer matches the credential the refresh started from. The
 comparison therefore happens under the same read-merge-write that does the
 write; it cannot be lost between check and write.
 
+**Since 2026-12-28 (B2 and B3)** both guards compare the REFRESH TOKEN the grant
+spent, not the whole credential. A re-login always brings another one, so it is
+still never overwritten. An account that changed in any other way while the
+refresh ran (its Gemini project was found, the file was reloaded) still has the
+spent token, and gets the new ones: before, they were discarded and the login was
+lost. A caller that waited checks the pool once more before it uses a result.
+The pool and the file also change in ONE step now, under the config write lock
+that a reload and a re-login hold for the same two changes. So neither can land
+between them: a reload used to read the old row there and put the spent token
+back into the pool.
+
 **B4 — stale usage poll.** `UsagePoller::poll_account` read the credential,
 awaited the fetch, then recorded usage / an auth failure against whatever the
 account had become (`src/scheduler/usage.rs:452-467`). A 403 earned by `C_old`

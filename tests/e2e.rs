@@ -94,6 +94,8 @@ struct Proxy {
     addr: SocketAddr,
     pool: AccountPool,
     config_path: PathBuf,
+    /// The running `serve` call; it ends when the daemon would exit.
+    served: tokio::task::JoinHandle<Result<(), llmux::proxy::ProxyError>>,
     _tmp: TempDir,
 }
 
@@ -174,12 +176,13 @@ impl Proxy {
         state.usage_control_state_path = Some(tmp.path().join("usage-resets.json"));
 
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(serve(state, Some(ready_tx)));
+        let served = tokio::spawn(serve(state, Some(ready_tx)));
         let addr = ready_rx.await.expect("proxy ready");
         Self {
             addr,
             pool,
             config_path,
+            served,
             _tmp: tmp,
         }
     }
@@ -3622,6 +3625,9 @@ async fn switch_endpoint_switches_current_account() {
         "a refused switch leaves the current account unchanged"
     );
 }
+
+#[path = "e2e/token_refresh.rs"]
+mod token_refresh;
 
 // ---------------------------------------------------------------------------
 // 10. Graceful shutdown endpoint

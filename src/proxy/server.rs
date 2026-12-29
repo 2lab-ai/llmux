@@ -22,8 +22,8 @@ use http::{header, HeaderValue, StatusCode};
 use super::idle_probe::ReqwestProber;
 use super::logging::RequestLogger;
 use super::pool_admin::{self, PoolAdminError};
+use super::refresh::RefreshCoalescer;
 use super::{forward, ProxyError};
-use crate::auth::oauth::RefreshCoalescer;
 use crate::config::{AccountConfig, AccountCredential, Config};
 use crate::dashboard::{self, DashboardHub};
 use crate::dashboard_wire;
@@ -93,11 +93,12 @@ fn parse_drain_deadline(raw: Option<&str>) -> Duration {
         .unwrap_or(SHUTDOWN_DRAIN_DEADLINE)
 }
 
-/// How long the exiting daemon waits for a token refresh that was in flight
-/// when shutdown landed. The refresh loop is stopped COOPERATIVELY, never
-/// aborted: a refresh has already rotated the provider-side token the moment
-/// the token endpoint answers, and only the pool CAS + config persist that
-/// follow make that rotation survive the restart. Aborting between the two
+/// How long the exiting daemon waits for token refreshes that were in flight
+/// when shutdown landed, whether the refresh loop or a request began them
+/// ([`RefreshCoalescer::settle`]). The refresh loop is stopped COOPERATIVELY,
+/// never aborted: a refresh has already rotated the provider-side token the
+/// moment the token endpoint answers, and only the pool CAS + config persist
+/// that follow make that rotation survive the restart. Aborting between the two
 /// would hand the successor a refresh token the provider has just retired —
 /// the very `invalid_grant` this change exists to remove. One refresh is one
 /// HTTP round trip (10s connect timeout) plus a config read-merge-write, so
@@ -612,6 +613,8 @@ pub struct AppState {
     /// re-attempted with a fresh key after a crash. Tests point it at a
     /// tempdir, same pattern as `activity_log_path`.
     pub usage_control_state_path: Option<PathBuf>,
+    /// Accounts the background token refresh leaves alone after a failure.
+    pub refresh_retries: Arc<super::refresh::RefreshRetries>,
 }
 
 impl AppState {
@@ -756,6 +759,7 @@ impl AppState {
             // (`cli::daemon::state_dir`, which this crate does not re-implement).
             usage_control_state_path: crate::cli::daemon::activity_log_path()
                 .map(|p| p.with_file_name("usage-resets.json")),
+            refresh_retries: Arc::default(),
         })
     }
 
@@ -2346,6 +2350,7 @@ pub async fn serve(
     });
 
     let shutdown = state.shutdown.clone();
+    let refresher = Arc::clone(&state.refresher);
     let on_shutdown = Arc::clone(&background);
     let usage_archive_stop_tail = Arc::clone(&usage_archive_stop);
     // Fires once the graceful drain has begun — the drain deadline below is
@@ -2401,11 +2406,14 @@ pub async fn serve(
     // reason it is the only stop the loops get.
     background.stop_all();
     usage_archive_stop_tail.store(true, Ordering::Relaxed);
-    // Let an in-flight token refresh settle (pool CAS + config persist) before
-    // the process goes away. Bounded so a hung token endpoint cannot turn the
-    // exiting daemon into a new kind of zombie; past the bound, abort and go.
+    // Let in-flight token refreshes settle (pool CAS + config persist) before
+    // the process goes away. Requests began some of them, and the drain above
+    // does not wait for those whose client is gone. Bounded so a hung token
+    // endpoint cannot turn the exiting daemon into a new kind of zombie; past
+    // the bound, abort and go.
     let mut refresh_task = refresh_task;
-    if tokio::time::timeout(REFRESH_SETTLE_TIMEOUT, &mut refresh_task)
+    let settled = async { tokio::join!(&mut refresh_task, refresher.settle()) };
+    if tokio::time::timeout(REFRESH_SETTLE_TIMEOUT, settled)
         .await
         .is_err()
     {
@@ -2414,6 +2422,7 @@ pub async fn serve(
             REFRESH_SETTLE_TIMEOUT.as_secs()
         );
         refresh_task.abort();
+        refresher.abort();
     }
     // Blocking-pool tasks cannot be interrupted once running; `abort` here only
     // cancels them if they have not started. The runtime waits for running
@@ -2561,11 +2570,10 @@ pub fn eval_lanes(pool: &AccountPool, routing_enabled: bool) -> Vec<Lane> {
 /// account (anthropic oauth, codex, grok, gemini) whose access token expires
 /// within `scheduler.refresh_ahead_secs` (gemini:
 /// [`GEMINI_REFRESH_AHEAD_MS`]). Reuses the request-time path
-/// ([`forward::refresh_credential`]: coalescer for anthropic, direct token
-/// grant for the others, pool update, persistence). Auth-failed accounts are
-/// skipped — a dead refresh token must not be retried every tick (re-login
-/// heals via `update_credential`); transient failures are simply retried on
-/// the next tick.
+/// ([`forward::refresh_credential`]). Auth-failed accounts are skipped — a
+/// dead refresh token must not be retried every tick (re-login heals via
+/// `update_credential`); after a transient failure the account waits its turn
+/// out ([`super::refresh::RefreshRetries`]) and the next tick is another's.
 pub async fn background_refresh_pass(state: &AppState) {
     let ahead_ms = state
         .config
@@ -2634,6 +2642,10 @@ pub async fn background_refresh_pass(state: &AppState) {
         if expires_at_ms.saturating_sub(now_ms) >= account_ahead_ms {
             continue;
         }
+        let retries = &state.refresh_retries;
+        if retries.is_waiting(&account.id, &fingerprint, Instant::now()) {
+            continue;
+        }
         if candidate
             .as_ref()
             .is_none_or(|(_, _, _, soonest)| expires_at_ms < *soonest)
@@ -2654,10 +2666,7 @@ pub async fn background_refresh_pass(state: &AppState) {
     .await
     {
         forward::RefreshOutcome::Refreshed(fresh) => {
-            if let AccountCredential::Oauth { expires_at_ms, .. }
-            | AccountCredential::Codex { expires_at_ms, .. }
-            | AccountCredential::Gemini { expires_at_ms, .. } = fresh
-            {
+            if let Some(expires_at_ms) = forward::refreshable_expiry(&fresh) {
                 let hours = expires_at_ms.saturating_sub(now_ms) as f64 / 3_600_000.0;
                 tracing::info!(
                     account = %account_id,
@@ -2691,7 +2700,15 @@ pub async fn background_refresh_pass(state: &AppState) {
         // The account was re-credentialed mid-refresh; nothing was written and
         // nothing is wrong — the next tick sees the new token's expiry.
         forward::RefreshOutcome::Superseded => {}
-        forward::RefreshOutcome::Failed { .. } => {} // transient — next tick retries
+        forward::RefreshOutcome::Failed { .. } => {
+            let retries = &state.refresh_retries;
+            let wait = retries.failed(&account_id, &fingerprint, Instant::now());
+            tracing::info!(
+                account = %account_id,
+                "background token refresh: next try in {} min",
+                wait.as_secs() / 60
+            );
+        }
         // Unreachable for gemini (skipped above while unconfigured); a
         // configuration failure never benches either way.
         forward::RefreshOutcome::Misconfigured { .. } => {}

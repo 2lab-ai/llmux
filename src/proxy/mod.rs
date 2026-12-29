@@ -19,6 +19,7 @@ pub mod pool_admin;
 pub mod progress;
 pub mod raw_io;
 pub mod raw_store;
+pub mod refresh;
 pub mod responses;
 pub mod server;
 pub mod sse;

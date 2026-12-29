@@ -145,6 +145,12 @@ struct Shared {
     usage: Mutex<HashMap<String, String>>,
     token_hits: AtomicUsize,
     token_delay: Mutex<Duration>,
+    /// While true, the token endpoint takes grants and answers none.
+    token_hold: tokio::sync::watch::Sender<bool>,
+    /// The refresh token the token endpoint answers with a 503.
+    token_outage: Mutex<Option<String>>,
+    /// Answer of the catch-all route once the script is empty.
+    default_response: Mutex<Option<ScriptedResponse>>,
 }
 
 /// In-process Anthropic simulator bound to a random localhost port.
@@ -219,6 +225,23 @@ impl MockUpstream {
     /// race window for the concurrency test).
     pub fn set_token_delay(&self, delay: Duration) {
         *self.shared.token_delay.lock().expect("delay lock") = delay;
+    }
+
+    /// Hold back the answers of the token endpoint, or let them go.
+    pub fn hold_tokens(&self, hold: bool) {
+        self.shared.token_hold.send_replace(hold);
+    }
+
+    /// Answer every grant of `refresh_token` with a 503.
+    pub fn fail_refresh(&self, refresh_token: &str) {
+        *self.shared.token_outage.lock().expect("outage lock") = Some(refresh_token.to_string());
+    }
+
+    /// Answer every request after the script with this, not
+    /// [`Self::DEFAULT_OK`]. A background usage read then cannot take the
+    /// answer a client request was scripted to get.
+    pub fn set_default(&self, response: ScriptedResponse) {
+        *self.shared.default_response.lock().expect("default lock") = Some(response);
     }
 
     /// Requests received by the catch-all route so far, in order.
@@ -312,6 +335,10 @@ async fn catch_all(
         .lock()
         .expect("script lock")
         .pop_front()
+        .or_else(|| {
+            let default = shared.default_response.lock().expect("default lock");
+            default.clone()
+        })
         .unwrap_or_else(|| ScriptedResponse::ok(MockUpstream::DEFAULT_OK));
 
     match next {
@@ -465,6 +492,16 @@ async fn token_endpoint(
     let delay = *shared.token_delay.lock().expect("delay lock");
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
+    }
+    let mut hold = shared.token_hold.subscribe();
+    let _ = hold.wait_for(|hold| !*hold).await;
+    // JSON (Claude) and form (the others) both carry the token verbatim.
+    let outage = shared.token_outage.lock().expect("outage lock").clone();
+    if outage.is_some_and(|token| String::from_utf8_lossy(&body).contains(&token)) {
+        return http::Response::builder()
+            .status(503)
+            .body(axum::body::Body::empty())
+            .expect("token outage");
     }
     http::Response::builder()
         .status(200)
