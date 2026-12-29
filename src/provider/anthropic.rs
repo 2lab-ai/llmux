@@ -497,8 +497,7 @@ mod tests {
         assert_eq!(normalized_model("claude-fable-5-1[1m]"), "claude-fable-5-1");
     }
 
-    /// An alias may arrive with the Claude-Code-local `[1m]` suffix attached,
-    /// and is resolved all the same.
+    /// `[1m]` is Claude Code's own context suffix.
     #[test]
     fn normalize_body_resolves_an_alias_carrying_the_client_context_suffix() {
         assert_eq!(normalized_model("fable[1m]"), "claude-fable-5-2");

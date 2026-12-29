@@ -790,9 +790,9 @@ mod tests {
     /// picker's `[1m]` spelling (that is how an operator makes the
     /// 1M-denominated row the advertised family default — see
     /// `catalog::GROK_MODELS`). `grok-4.7[1m]` is not an upstream slug and is in
-    /// no thinking-level table, so the suffix goes on every path that returns
-    /// the pin: a model-less request, a bare `grok`, and a non-grok-shaped body
-    /// on fallback.
+    /// no thinking-level table, so the suffix is stripped on every path that
+    /// returns the pin: a model-less request, a bare `grok`, and a
+    /// non-grok-shaped body on fallback.
     #[test]
     fn pinned_context_suffix_is_stripped_on_every_path() {
         // (a) model-less request, (b) bare family alias.

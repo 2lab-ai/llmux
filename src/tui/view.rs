@@ -93,10 +93,9 @@ pub(crate) struct DashboardView {
     pub gradient: crate::tui::ui::GradientCfg,
     /// Whether the accounts table renders the model-scoped "Fable" weekly gauge
     /// (fable-usage U9a — config `show_fable_weekly`, default ON). Carried on
-    /// the view so the one shared renderer honors it in both TUI backends;
-    /// when off the table has no such column. The scoped data itself
-    /// always reaches the view (see [`AccountSnapshot::scoped_limits`] rebuilt
-    /// below) — this flag only gates the render.
+    /// the view so the one shared renderer honors it in both TUI backends. The
+    /// scoped data itself always reaches the view (see
+    /// [`AccountSnapshot::scoped_limits`] rebuilt below).
     pub show_fable_weekly: bool,
     /// Accounts-table domain abbreviations (config `domain_abbrev`, carried on
     /// the document): render `ai3@example.com` as `ai3@ex`. Render-only
